@@ -137,6 +137,18 @@ Engagement graphs are thousands of nodes, not millions. They live in Postgres ta
 
 Speed: an indexed lookup takes well under a millisecond. A Knight step is bound by tool runtime (seconds to minutes) and model latency (seconds), so the database is never the bottleneck. NoSQL would give up transactions and joins and gain nothing Knight needs; JSONB already covers schemaless tool output.
 
+### Job queue and caching
+
+Runners pull jobs from a Postgres table with `SELECT ... FOR UPDATE SKIP LOCKED`, which gives each job to exactly one runner and survives restarts. No Redis. Rate limits live in the egress proxy, and model and knowledge base caching is in-process. Redis or a message broker is added only if a deployment runs enough runners that Postgres polling shows up in measurements.
+
+### Proxies
+
+| Proxy | Where | Job |
+|-------|-------|-----|
+| Ingress (Caddy, Traefik or Envoy) | In front of the API server, enterprise mode only | TLS and mTLS termination, load balancing across API replicas |
+| Egress proxy (Envoy) | Between every web, identity, ai and mcp lane and the targets | Enforces the scope allowlist at the network layer, records every request and response as evidence, rate limits per target to protect fragile systems, gives every run fixed announced source IPs for white cell deconfliction |
+| Runner firewall (nftables) | On each runner | Covers non-HTTP traffic (nmap, raw TCP) the egress proxy cannot see; same allowlist, generated from the scope file |
+
 ## 9. Knowledge base
 
 Public, versioned sources, mirrored locally and read-only. Each source is pinned to a release, so a run records exactly what Knight knew.
