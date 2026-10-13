@@ -12,6 +12,7 @@ Status: design. Only the policy gate runs; the milestone table in the [roadmap](
 | A scope to write | The [scope file specification](scope.md) and the [example scope](../examples/scope/lab.yaml) |
 | A model to choose | [Choosing a model](models.md), before a first run |
 | A change to make | The [security checklist](security-checklist.md) and [maintenance](maintenance.md) |
+| A governance or audit review | The [GRC overview](grc.md), then [LIMITATIONS.md](../LIMITATIONS.md) |
 | A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
 
 ## All documents
@@ -27,6 +28,7 @@ Status: design. Only the policy gate runs; the milestone table in the [roadmap](
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
 | [standards.md](standards.md) | Standards Knight supports and claims it never makes |
+| [grc.md](grc.md) | Governance, risk register and control catalog for a governance, risk and compliance (GRC) reviewer, with each control's status and evidence |
 | [models.md](models.md) | Choosing a model per role; provider policies and refusals |
 | [tools/](tools/README.md) | One page per lane: tools, paid alternatives, risk class, swapping |
 | [threats/](threats/README.md) | Threats by industry, MCP compromise, attacks on AI agents |

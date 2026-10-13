@@ -96,7 +96,7 @@ The approval expires after 10 minutes unless `--ttl` says otherwise, and never l
 
 ## Documents
 
-Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md).
+Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md). For a governance, risk and compliance (GRC) review, read the [GRC overview](docs/grc.md): roles, the risk register, the control catalog and where the evidence for each control lives.
 
 ## Responsible use
 
