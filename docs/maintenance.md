@@ -34,7 +34,7 @@ Every job below is in `.github/workflows/ci.yml`.
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
 | Weekly | Tools past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
 | Weekly | Updates to GitHub Actions, Python and Node dependencies proposed as pull requests | Dependabot (`.github/dependabot.yml`) |
-| Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (M4) |
+| Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 
 The diagram render check warns instead of failing until `docs/diagrams/.rendered.json` is first recorded. The example scope's window warns 60 days before it ends.
 

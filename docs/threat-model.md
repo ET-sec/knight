@@ -214,7 +214,7 @@ These remain after every designed control is built.
 
 ## 7. Gaps and limitations
 
-The gaps marked on this page, along with legal questions and unbuilt features, are tracked in [../LIMITATIONS.md](../LIMITATIONS.md). Before public release (M4), Knight is attacked by an independent reviewer, and every finding is fixed or added there.
+The gaps marked on this page, along with legal questions and unbuilt features, are tracked in [../LIMITATIONS.md](../LIMITATIONS.md). Before public release (the last roadmap milestone, after every other milestone is finished and tested), Knight is attacked by an independent reviewer, and every finding is fixed or added there.
 
 ## Sources
 
