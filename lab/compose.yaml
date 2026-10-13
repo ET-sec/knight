@@ -1,0 +1,32 @@
+# The bundled lab. `knight lab up` starts it; `knight lab down` removes it.
+#
+# Juice Shop is deliberately vulnerable, so it sits on an internal network:
+# no published ports and no route to the internet. Lane containers join the
+# `knight-lab` network and reach it by name at juice-shop.lab.test:3000.
+# The image is pinned by digest; change tag and digest together.
+name: knight-lab
+
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:v20.3.0@sha256:cea5a4af4aacee498c491491af0408934ec81d004035c0a02ef3e54395e3bf27
+    networks:
+      lab:
+        aliases: [juice-shop.lab.test]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 768m
+    pids_limit: 256
+    restart: "no"
+    healthcheck:
+      # The image is distroless: node lives at /nodejs/bin and there is no shell or curl.
+      # Checks the lab name, not localhost, so a healthy lab proves the name resolves.
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://juice-shop.lab.test:3000/rest/admin/application-version').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+
+networks:
+  lab:
+    name: knight-lab
+    internal: true

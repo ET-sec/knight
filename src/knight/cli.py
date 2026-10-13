@@ -1,9 +1,9 @@
 """The `knight` command.
 
 Today it covers what M1 needs first: making a signing key, signing and
-verifying a scope, signing an approval for one exact call, and asking the
-gate about one call against a verified scope and approval. Nothing here runs
-a tool.
+verifying a scope, signing an approval for one exact call, asking the gate
+about one call against a verified scope and approval, and starting and
+stopping the bundled lab. Nothing here runs a tool.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, approval, gate, scope
+from knight import __version__, approval, gate, lab, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -71,6 +71,28 @@ def _check(args: argparse.Namespace) -> int:
     return 2
 
 
+def _lab_up(args: argparse.Namespace) -> int:
+    lab.up()
+    print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
+    return 0
+
+
+def _lab_down(args: argparse.Namespace) -> int:
+    lab.down()
+    print("lab is down")
+    return 0
+
+
+def _lab_status(args: argparse.Namespace) -> int:
+    services = lab.status()
+    if not services:
+        print("lab is not running")
+        return 1
+    for name, health in sorted(services.items()):
+        print(f"{name}: {health}")
+    return 0 if all(h == "healthy" for h in services.values()) else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -116,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--approval", help="signed approval for this call, from `knight approve`")
     check.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     check.set_defaults(func=_check)
+
+    lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")
+    lab_sub = lab_cmd.add_subparsers(dest="action", required=True)
+    lab_sub.add_parser("up", help="start the lab and wait until it is healthy").set_defaults(func=_lab_up)
+    lab_sub.add_parser("down", help="stop the lab and remove its containers").set_defaults(func=_lab_down)
+    lab_sub.add_parser("status", help="show each lab service's health").set_defaults(func=_lab_status)
     return parser
 
 
@@ -123,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError) as exc:
         print(f"refuse: {exc}", file=sys.stderr)
         return 2
 
