@@ -1,0 +1,120 @@
+"""The egress guard: one firewall per call, open to one address.
+
+Before a tool starts, the harness starts a guard container on the right
+network and gives it the address the gate approved. The guard sets its
+firewall to drop everything except loopback and that address, prints
+`ready`, and waits. The tool then runs inside the guard's network namespace
+(`--network container:<guard>`) with no capabilities, so it cannot change
+the rules, and every packet it sends to any other address is dropped.
+
+On a halt the harness tells every guard of the engagement to drop all
+traffic before it kills the containers, so packets stop even before the
+tool process dies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from knight.gate import repo_root
+
+LAB_NETWORK = "knight-lab"
+EGRESS_NETWORK = "knight-egress"
+READY_SECONDS = 15
+
+
+class GuardError(Exception):
+    """The guard image could not be built, or a guard did not come up."""
+
+
+def _docker() -> str:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise GuardError("`docker` is not on PATH")
+    return docker
+
+
+def image_tag(root: Path | None = None) -> str:
+    """Tagged by the hash of its sources, so a changed guard is always rebuilt."""
+    src = (root or repo_root()) / "guard"
+    digest = hashlib.sha256()
+    for name in ("Dockerfile", "guard.sh"):
+        digest.update((src / name).read_bytes())
+    return f"knight-guard:{digest.hexdigest()[:16]}"
+
+
+def ensure_image() -> str:
+    docker, tag = _docker(), image_tag()
+    have = subprocess.run([docker, "image", "inspect", tag], capture_output=True, check=False)
+    if have.returncode != 0:
+        built = subprocess.run(
+            [docker, "build", "-q", "-t", tag, str(repo_root() / "guard")],
+            capture_output=True, text=True, timeout=600, check=False,
+        )
+        if built.returncode != 0:
+            raise GuardError(f"cannot build the egress guard: {built.stderr.strip()[-300:]}")
+    return tag
+
+
+def ensure_egress_network() -> None:
+    docker = _docker()
+    have = subprocess.run([docker, "network", "inspect", EGRESS_NETWORK], capture_output=True, check=False)
+    if have.returncode != 0:
+        subprocess.run([docker, "network", "create", EGRESS_NETWORK], capture_output=True, check=False)
+
+
+def start(address: str, network: str, name: str, run_id: str, engagement: str) -> str:
+    """Start a guard open only to `address`; return its name once its firewall is in place."""
+    docker, tag = _docker(), ensure_image()
+    if network == EGRESS_NETWORK:
+        ensure_egress_network()
+    proc = subprocess.run(
+        [
+            docker, "run", "-d", "--rm", "--name", name,
+            "--label", f"knight.run={run_id}",
+            "--label", f"knight.engagement={engagement}",
+            "--label", "knight.role=guard",
+            "--network", network,
+            "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
+            "--security-opt", "no-new-privileges:true",
+            "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
+            "--memory", "32m", "--pids-limit", "16",
+            tag, address,
+        ],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    if proc.returncode != 0:
+        raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
+    deadline = time.monotonic() + READY_SECONDS
+    while time.monotonic() < deadline:
+        logs = subprocess.run([docker, "logs", name], capture_output=True, text=True, check=False)
+        if "ready" in logs.stdout:
+            return name
+        if subprocess.run([docker, "inspect", name], capture_output=True, check=False).returncode != 0:
+            raise GuardError(f"egress guard exited before its firewall was ready: {logs.stderr.strip()[-300:]}")
+        time.sleep(0.1)
+    stop(name)
+    raise GuardError("egress guard did not report ready")
+
+
+def stop(name: str) -> None:
+    subprocess.run([_docker(), "rm", "-f", name], capture_output=True, check=False)
+
+
+def drop_all(engagement: str) -> list[str]:
+    """Tell every guard of the engagement to drop all traffic. Returns the guards told."""
+    docker = shutil.which("docker")
+    if docker is None:
+        return []
+    found = subprocess.run(
+        [docker, "ps", "-q", "--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    ids = found.stdout.split()
+    for cid in ids:
+        subprocess.run([docker, "exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop"], capture_output=True, timeout=10, check=False)
+    return ids

@@ -21,6 +21,9 @@ live = pytest.mark.skipif(
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    from knight import guard
+
+    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
     return tmp_path / "home"
 
 

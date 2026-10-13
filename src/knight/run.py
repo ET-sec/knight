@@ -10,14 +10,16 @@ Order matters, and every step fails closed:
    operator passed an override, which goes into the run record.
 5. Resolve a hostname from inside the network the tool will use, without
    sending anything to the target, and ask the gate again with the address.
-6. Spend the approval's nonce, then start the tool: a container with no
-   shell, the binary as entrypoint, no capabilities, a read-only root, a
-   non-root user and memory, process and time limits.
+6. Spend the approval's nonce, start an egress guard whose firewall lets
+   traffic reach only the approved address, then start the tool inside the
+   guard's network: a container with no shell, the binary as entrypoint, no
+   capabilities, a read-only root, a non-root user and memory, process and
+   time limits.
 7. Store the output under its SHA-256 and write a run record. Refusals are
    recorded too, with the gate's reasons.
 
-Targets outside the bundled lab are refused until egress rules exist that
-keep a tool on the address the gate approved (roadmap M1).
+Lab targets run on the lab's internal network; every other target runs on
+the `knight-egress` bridge, behind the same per-call guard.
 """
 
 from __future__ import annotations
@@ -35,7 +37,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, doctor, gate, lab, parse, profile
+import ipaddress
+
+from knight import approval, audit, doctor, gate, guard, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -125,12 +129,25 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
     return path
 
 
-def network_for(target: str) -> str:
-    if gate_canonical(target).endswith(".lab.test"):
-        return lab.NETWORK
-    raise RunError(
-        f"target {target!r} is outside the bundled lab; other targets wait for the egress rules that hold a tool to its approved address (roadmap M1)"
+def lab_subnets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    docker = shutil.which("docker")
+    if docker is None:
+        return []
+    proc = subprocess.run(
+        [docker, "network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"],
+        capture_output=True, text=True, check=False,
     )
+    return [ipaddress.ip_network(s) for s in proc.stdout.split()] if proc.returncode == 0 else []
+
+
+def network_for(target: str) -> str:
+    """Lab names and lab addresses use the internal lab network; everything else the egress bridge."""
+    name = gate_canonical(target)
+    if name.endswith(".lab.test"):
+        return lab.NETWORK
+    if gate.is_ip_literal(name) and any(ipaddress.ip_address(name) in net for net in lab_subnets()):
+        return lab.NETWORK
+    return guard.EGRESS_NETWORK
 
 
 def gate_canonical(t: str) -> str:
@@ -172,6 +189,8 @@ def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engag
     """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target."""
     if gate.is_ip_literal(target):
         return target
+    if network == guard.EGRESS_NETWORK:
+        guard.ensure_egress_network()
     name = f"knight-resolve-{secrets.token_hex(4)}"
     proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement), name, 60)
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
@@ -270,13 +289,25 @@ def execute(
     if audit.halted(call["engagement"]):
         return refuse(["engagement halted by kill switch before the tool started"])
     name = f"knight-{secrets.token_hex(6)}"
+    guard_name = f"{name}-guard"
+    try:
+        guard.start(address, network, guard_name, call["run_id"], call["engagement"])
+    except guard.GuardError as exc:
+        return refuse([str(exc)])
+    extra["egress"] = {"network": network, "allowed": address}
     started = time.monotonic()
     try:
-        proc = _container(container_argv(prof, argv, network, name, call["run_id"], call["engagement"]), name, int(prof.data.get("timeout_seconds", 1800)))
+        proc = _container(
+            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"]),
+            name,
+            int(prof.data.get("timeout_seconds", 1800)),
+        )
     except RunError as exc:
         result = Result("failed", call, reasons=[str(exc)], argv=argv)
         result.record = write_record(result, extra)
         return result
+    finally:
+        guard.stop(guard_name)
     extra["seconds"] = round(time.monotonic() - started, 3)
     if audit.halted(call["engagement"]):
         result = Result("halted", call, reasons=["the engagement was halted while the tool ran; its container was killed"], argv=argv, exit_code=proc.returncode)

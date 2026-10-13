@@ -162,13 +162,17 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     tmp.write_text(json.dumps(doc), encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
+    from knight import guard
+
+    # Guards drop every packet first, then the containers die.
+    dropped = guard.drop_all(engagement)
     killed = stop_containers(engagement)
     # A call the gate allowed just before the halt file landed may start its
     # container a moment later; a second sweep catches it.
     time.sleep(SECOND_SWEEP_SECONDS)
     killed += stop_containers(engagement)
-    append(engagement, "halt", {**doc, "containers_killed": killed})
-    return {**doc, "containers_killed": killed}
+    append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed})
+    return {**doc, "guards_dropped": dropped, "containers_killed": killed}
 
 
 def resume(engagement: str, operator: str, private_key: Path, public_key: Path) -> None:

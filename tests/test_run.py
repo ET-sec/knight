@@ -44,6 +44,9 @@ def home(tmp_path, monkeypatch):
 
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    from knight import guard
+
+    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
     return tmp_path / "home"
 
 
@@ -78,8 +81,13 @@ class FakeDocker:
 @pytest.fixture
 def docker(monkeypatch):
     fake = FakeDocker()
+    fake.guards = []
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement: fake.guards.append((address, network, name)) or name)
+    monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
+    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
+    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
     return fake
 
 
@@ -171,7 +179,9 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     for flag in ("--cap-drop", "--read-only", "no-new-privileges:true", "--network"):
         assert flag in tool_cmd
     assert tool_cmd[tool_cmd.index("--user") + 1] == "65534:65534"
-    assert tool_cmd[tool_cmd.index("--network") + 1] == "knight-lab"
+    assert docker.guards[0][:2] == ("172.18.0.2", "knight-lab")
+    assert tool_cmd[tool_cmd.index("--network") + 1] == f"container:{docker.guards[0][2]}"
+    assert docker.guards[-1][0] == "stopped"
     assert tool_cmd[tool_cmd.index("--entrypoint") + 1] == "/usr/bin/nmap"
     assert tool_cmd[-1] == "172.18.0.2"
     assert "juice-shop.lab.test" not in tool_cmd
@@ -235,14 +245,35 @@ def test_an_unresolvable_name_is_refused(verified, home, docker):
 
 
 @needs_opa
-def test_targets_outside_the_lab_wait_for_egress_rules(tmp_path, home, docker, monkeypatch):
+def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_path, home, docker):
     s = scope.load(EXAMPLE)
     s["targets"] = ["10.20.0.5"]
+    s.pop("knowledge", None)
     s["authorization"].update({"signature_verified": True, "owned": [{"range": "10.20.0.5", "statement": "mine"}]})
     result = run.execute(dict(SCAN, target="10.20.0.5"), s, tmp_path / "unused.pub")
+    assert result.status == "done", result.reasons
+    assert docker.guards[0][:2] == ("10.20.0.5", "knight-egress")
+    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5"}
+
+
+def test_network_choice(monkeypatch):
+    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
+    assert run.network_for("Juice-Shop.lab.test.") == "knight-lab"
+    assert run.network_for("172.18.0.9") == "knight-lab"
+    assert run.network_for("10.20.0.5") == "knight-egress"
+    assert run.network_for("example.com") == "knight-egress"
+
+
+@needs_opa
+def test_a_guard_that_fails_refuses_the_call(verified, home, docker, monkeypatch):
+    def broken(*a, **k):
+        raise run.guard.GuardError("egress guard did not report ready")
+
+    monkeypatch.setattr(run.guard, "start", broken)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused"
-    assert "outside the bundled lab" in result.reasons[0]
-    assert docker.calls == []
+    assert "did not report ready" in result.reasons[0]
+    assert all("-sL" in c for c in docker.calls)
 
 
 def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, docker):
@@ -290,6 +321,9 @@ def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
 @needs_opa
 def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(run.guard, "start", lambda *a: a[2])
+    stopped = []
+    monkeypatch.setattr(run.guard, "stop", stopped.append)
     killed = []
 
     def fake(cmd, **kwargs):
@@ -307,6 +341,7 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     assert result.status == "failed"
     assert "killed" in result.reasons[0]
     assert killed and killed[0].startswith("knight-")
+    assert stopped and stopped[0].endswith("-guard")  # the guard goes too
 
 
 # --- approvals, nonces and the rootful runtime ---------------------------------

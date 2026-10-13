@@ -1,0 +1,132 @@
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from knight import guard
+
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running",
+)
+NMAP = "instrumentisto/nmap:7.98-r2@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827"
+
+
+class Fake:
+    def __init__(self, ready=True, inspect_ok=True, run_ok=True):
+        self.calls = []
+        self.ready, self.inspect_ok, self.run_ok = ready, inspect_ok, run_ok
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        sub = cmd[1]
+        if sub == "logs":
+            return subprocess.CompletedProcess(cmd, 0, "ready\n" if self.ready else "", "iptables failed")
+        if sub == "inspect" or cmd[1:3] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0 if self.inspect_ok else 1, "", "")
+        if sub == "run":
+            return subprocess.CompletedProcess(cmd, 0 if self.run_ok else 1, "id\n", "no such image")
+        if sub == "ps":
+            return subprocess.CompletedProcess(cmd, 0, "g1\ng2\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    def install(**kw):
+        f = Fake(**kw)
+        monkeypatch.setattr(guard.shutil, "which", lambda n: "/usr/bin/docker")
+        monkeypatch.setattr(guard.subprocess, "run", f)
+        monkeypatch.setattr(guard, "ensure_image", lambda: "knight-guard:test")
+        monkeypatch.setattr(guard, "READY_SECONDS", 0.3)
+        return f
+    return install
+
+
+def test_image_tag_follows_the_sources():
+    assert guard.image_tag().startswith("knight-guard:")
+    assert len(guard.image_tag().split(":")[1]) == 16
+
+
+def test_guard_runs_with_only_the_capabilities_it_needs(fake):
+    f = fake()
+    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001") == "g"
+    cmd = next(c for c in f.calls if c[1] == "run")
+    assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"] == ["NET_ADMIN", "NET_RAW"]
+    assert "--read-only" in cmd and "knight.role=guard" in cmd
+    assert cmd[-2:] == ["knight-guard:test", "172.18.0.2"]
+
+
+def test_guard_that_never_reports_ready_is_removed(fake):
+    f = fake(ready=False)
+    with pytest.raises(guard.GuardError, match="did not report ready"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+    assert ["/usr/bin/docker", "rm", "-f", "g"] in f.calls
+
+
+def test_guard_that_exits_early_is_reported(fake):
+    fake(ready=False, inspect_ok=False)
+    with pytest.raises(guard.GuardError, match="exited before"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+
+
+def test_guard_that_cannot_start_is_reported(fake):
+    fake(run_ok=False)
+    with pytest.raises(guard.GuardError, match="did not start"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+
+
+def test_egress_network_is_created_when_needed(fake):
+    f = fake(inspect_ok=False)
+    guard.ensure_egress_network()
+    assert ["/usr/bin/docker", "network", "create", "knight-egress"] in f.calls
+
+
+def test_drop_all_tells_every_guard(fake):
+    f = fake()
+    assert guard.drop_all("lab-001") == ["g1", "g2"]
+    execs = [c for c in f.calls if c[1] == "exec"]
+    assert [c[2] for c in execs] == ["g1", "g2"] and all(c[-1] == "drop" for c in execs)
+
+
+def test_no_docker(monkeypatch):
+    monkeypatch.setattr(guard.shutil, "which", lambda n: None)
+    assert guard.drop_all("lab-001") == []
+    with pytest.raises(guard.GuardError):
+        guard.ensure_image()
+
+
+# --- the real thing --------------------------------------------------------------
+
+
+def _scan(guard_name, address, ports):
+    return subprocess.run(
+        ["docker", "run", "--rm", "--network", f"container:{guard_name}", "--cap-drop", "ALL", "--user", "65534:65534",
+         "--read-only", "--entrypoint", "nmap", NMAP, "-n", "-Pn", "-sT", "-p", ports, "--max-retries", "0", "--host-timeout", "8s", address],
+        capture_output=True, text=True, check=False,
+    ).stdout
+
+
+@live
+def test_real_guard_allows_only_the_approved_address():
+    from knight import lab, run
+
+    lab.up()
+    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", "lab-001")
+    name = guard.start(address, "knight-lab", "knight-test-guard", "g", "lab-001")
+    try:
+        assert "3000/tcp open" in _scan(name, address, "3000")
+        gateway = address.rsplit(".", 1)[0] + ".1"
+        assert "open" not in _scan(name, gateway, "53,80")
+        tamper = subprocess.run(
+            ["docker", "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "0",
+             "--entrypoint", "iptables", guard.image_tag(), "-P", "OUTPUT", "ACCEPT"],
+            capture_output=True, text=True, check=False,
+        )
+        assert tamper.returncode != 0
+        assert len(guard.drop_all("lab-001")) == 1
+        assert "3000/tcp open" not in _scan(name, address, "3000")  # dropped on halt
+    finally:
+        guard.stop(name)

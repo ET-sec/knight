@@ -59,7 +59,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | The gate uses its own clock; the engagement window cannot be reopened by the caller | auto | `policy` job |
 | Kill switch halts on any value other than an explicit false | auto | `policy` job |
 | The harness supplies halt state as its own unsigned data document, separate from the signed scope | planned | M1 ([scope.md](scope.md)) |
-| Halt drops egress and stops lane containers within 5 seconds, with the database or API down | planned | M1 exit test |
+| Halt drops egress and stops lane containers within 5 seconds, with the database or API down | auto (live) | `test_real_halt_stops_a_running_scan_within_five_seconds` and `test_real_guard_allows_only_the_approved_address` under `KNIGHT_LAB_TESTS=1`: guards drop all traffic, then containers die (0.3 seconds in the drill); the halt is a local file and needs no database or API |
 | Rate limits apply per target across all lanes and runners | planned | M2 |
 | The example scope matches the scope schema, does not claim a verified signature, and its window does not lapse unnoticed | auto | `repo-checks` job: schema check, warning 60 days before the window ends |
 
