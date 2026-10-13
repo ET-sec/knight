@@ -36,7 +36,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | The scope's signature is checked before the gate sees it, and a flag written in the file is ignored | auto | policy job, command tests (`tests/test_scope.py`) |
 | The approval's signature is checked before the gate sees it | auto | `tests/test_approval.py` in the CI command tests: `knight gate check` verifies the ed25519 signature, the operator, every bound field and the expiry, then sets `signature_verified`; the gate only reads the flag |
 | A standing approval in the scope covers only its exact lane, tool, profile and target | auto | `policy` job |
-| Approval nonces are spent when the job is claimed, so an approval cannot be reused | planned | M1, with the run loop. The ledger that refuses a second spend is built and tested (`test_a_nonce_is_spent_once`) |
+| Approval nonces are spent when the job is claimed, so an approval cannot be reused | auto | `test_an_approval_works_once` and `test_a_refused_call_does_not_spend_the_nonce`: `knight run` spends the nonce after the gate allows the call and before the tool starts |
 | No component can approve its own request; in team mode the requester cannot be the approver | planned | Team mode (Later) |
 | Agents hold handles to secrets and loot, never the values | planned | M1 |
 

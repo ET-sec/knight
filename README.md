@@ -13,7 +13,8 @@ Knight is an open source red team agent for authorized security testing, in the 
 | Per-call approvals: the operator signs one exact exploit or capture call with an expiry and a one-time nonce, and `knight gate check` verifies it before the gate sees it (`knight approve`) | Built and tested in CI; part of milestone M1 |
 | The bundled lab: Juice Shop at `juice-shop.lab.test` on an internal Docker network with no internet route (`knight lab up`, `down`, `status`) | Built; unit tests in CI, and a live test that starts the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
 | `knight doctor`: Python, OPA and the gate's own tests, Docker, rootless or rootful runtime, lab health, and owner-only permissions on Knight's state and your signing key (`--key`) | Built and tested in CI; part of milestone M1 |
-| Harness loop, scout lane, audit log, runtime halt | Rest of M1 in the [roadmap](docs/roadmap.md) |
+| `knight run`: one call through profile, approval, gate by name, rootless check, resolution inside the tool's network, gate by address, nonce spend, then the tool in a hardened container (no shell, no capabilities, read-only root, non-root user, limits); output stored under its SHA-256 with a run record, refusals recorded too. Tool profiles in [profiles/](profiles/), nmap first. Lab targets only until the egress rules land | Built and tested in CI; a live test scans the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
+| Scout parser and asset list, audit chain, runtime halt, egress rules | Rest of M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -71,6 +72,15 @@ knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/expl
 ```sh
 knight doctor --key /tmp/operator.key
 ```
+
+To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, which is what `knight approve` signs for exploit class tools:
+
+```sh
+echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test","inputs":{"port_profile":"top100"}}' > /tmp/scan.json
+knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/scan.json
+```
+
+It prints `done`, the evidence hash and the run record path under `~/.knight` (or `$KNIGHT_HOME`).
 
 To start the lab (needs Docker):
 

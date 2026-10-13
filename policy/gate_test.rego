@@ -526,3 +526,52 @@ test_resolved_decoy_names_reason if {
 }
 
 test_internal_mode_with_proof_has_no_reasons if count(reasons_with(recon, with_auth(internal_auth))) == 0
+
+# --- resolved address -------------------------------------------------------
+
+resolved(addr) := object.union(recon, {"resolved_address": addr})
+
+test_resolved_in_scope_address_allowed if allowed(resolved("10.20.0.5"))
+
+test_resolved_excluded_address_denied if {
+	not allowed(resolved("10.20.0.17"))
+	"resolved address \"10.20.0.17\" of \"juice-shop\" is excluded" in reasons(resolved("10.20.0.17"))
+}
+
+test_resolved_address_of_excluded_name_denied if {
+	s := object.union(scope, {"resolved": {"tunnel": ["10.20.0.9"]}})
+	not allowed_with(resolved("10.20.0.9"), s)
+	"resolved address \"10.20.0.9\" of \"juice-shop\" is excluded" in reasons_with(resolved("10.20.0.9"), s)
+}
+
+test_resolved_address_of_decoy_denied if {
+	s := object.union(scope, {"resolved": {"keycloak": ["10.20.0.7"]}})
+	not allowed_with(resolved("10.20.0.7"), s)
+	"resolved address \"10.20.0.7\" of \"juice-shop\" is flagged as a decoy, lane stops" in reasons_with(resolved("10.20.0.7"), s)
+}
+
+test_resolved_decoy_address_entry_denied if {
+	s := object.union(scope, {"flagged_decoys": ["10.20.0.8"]})
+	not allowed_with(resolved("10.20.0.8"), s)
+}
+
+test_resolved_address_must_be_an_ip if {
+	not allowed(resolved("juice-shop"))
+	not allowed(resolved(42))
+	"resolved_address 42 is not an IP address" in reasons(resolved(42))
+}
+
+test_letter_mode_allows_a_public_resolved_address if allowed(resolved("203.0.113.10"))
+
+test_self_owned_lab_name_resolving_to_private_allowed if {
+	s := owned_scope(["juice-shop.lab.test"])
+	allowed_with(object.union(resolved("172.18.0.2"), {"target": "juice-shop.lab.test"}), s)
+	allowed_with(object.union(resolved("::1"), {"target": "juice-shop.lab.test"}), s)
+}
+
+test_self_owned_lab_name_resolving_to_public_denied if {
+	s := owned_scope(["juice-shop.lab.test"])
+	call := object.union(resolved("203.0.113.10"), {"target": "juice-shop.lab.test"})
+	not allowed_with(call, s)
+	"resolved address \"203.0.113.10\" of \"juice-shop.lab.test\" is not loopback or private, which a self_owned scope cannot reach" in reasons_with(call, s)
+}

@@ -1,0 +1,31 @@
+# nmap service scan for the scout lane. Field reference: docs/tools/scout.md.
+#
+# The harness fills only the {slots} below, each as a whole argument, so no
+# value can add a flag. {resolved_ip} is the address the harness resolved and
+# the gate approved; nmap never resolves names itself (-n). The image is the
+# upstream instrumentisto build, pinned by digest; change tag and digest
+# together.
+id: nmap.service_scan
+tool: nmap
+lane: scout
+class: recon
+image: instrumentisto/nmap:7.98-r2@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827
+binary: /usr/bin/nmap
+version: "7.98"
+license: NPSL-0.95
+attack: [T1046, T1595.001]
+inputs:
+  port_profile: {type: enum, values: [top100, top1000], default: top100}
+argv_by_profile:
+  top100: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "100", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
+  top1000: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
+# A list scan with -sL sends nothing to the target; the harness uses it to
+# resolve a hostname from inside the network the scan will run on.
+resolve_argv: [nmap, -sL, -oX, "-", "{target}"]
+forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
+capabilities: []
+timeout_seconds: 1800
+memory: 512m
+pids: 128
+parser: nmap_xml_v1
+evidence: [stdout_xml]

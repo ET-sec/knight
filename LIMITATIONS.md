@@ -6,7 +6,7 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-The policy gate, scope signing, per-call approval signing, `knight doctor` and the bundled lab run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab and `knight run` for the nmap scout profile against the lab run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 
@@ -14,11 +14,11 @@ The policy gate, scope signing, per-call approval signing, `knight doctor` and t
 |-----|--------|-----------|
 | The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself. `knight` verifies the scope and approval signatures and refuses a spent approval before it asks the gate, but anything that calls OPA directly can set either flag | M1, the run loop as the only path from a call to a tool |
 | The kill switch is read from the scope document | The gate reads `halted` from the same data as the signed scope. The harness will supply halt state as a separate document it writes at runtime | M1 |
-| Hostnames are not resolved by the gate | The gate matches hostnames by name and IP addresses as networks. The harness must resolve a hostname and ask the gate again with the address before any packet leaves | M1, harness re-check with tests |
+| The gate does not resolve hostnames | `knight run` resolves a hostname itself, from inside the network the tool will use, and asks the gate again with the address (`resolved_address`). The gate refuses an excluded or decoy address and, in `self_owned` mode, any address that is not loopback or private. A caller that asks OPA directly can leave the address out | M1 egress rules, which hold the tool to the approved address |
 | One operator signs approvals | Team mode's two-person approvals and an `internal` mode second approver cannot be expressed yet | Team mode ([team-mode.md](docs/team-mode.md)) |
 | Targets are hosts and networks only | Repositories, network segments named by label, artifacts and cloud accounts have no target type in the scope, so lanes that test them cannot be gated yet | M5 to M7 and Later, as each lane lands |
 | Plan batch approvals | One signature over an approved plan is designed and not built; today each exploit or capture call needs its own approval or a standing approval in the scope | M2 |
-| Address changes after signing | The gate refuses the recorded addresses of excluded and decoy hostnames. A host that changes address after the scope is signed, including through DNS rebinding, is only caught once the egress layer re-checks resolved addresses | M1, egress rules from resolved addresses; address change handling not yet designed |
+| Address changes after the check | `knight run` hands the tool the address the gate approved and nmap runs with `-n`, so the tool does not look the name up again. Until egress rules exist, nothing stops a tool from connecting somewhere else, which is why `knight run` refuses every target outside the bundled lab today | M1, egress rules from resolved addresses |
 | The audit chain has no outside anchor | A hash chain shows edits and deletions inside the log, but nothing yet anchors its head outside the machine that writes it | Not yet scheduled |
 | Legal hold | Data handling describes a legal hold, but no milestone builds a flag that stops retention deletes | Not yet scheduled |
 | Emulation technique screening | Nothing yet screens an emulation plan for steps that clear or tamper with logs, which the out-of-scope list forbids | M6, with the emulate lane |

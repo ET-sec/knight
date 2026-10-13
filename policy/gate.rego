@@ -23,6 +23,7 @@ allow if {
 	target_in_scope
 	not target_excluded
 	not target_is_decoy
+	address_ok
 	in_window
 	class_ok
 }
@@ -280,6 +281,60 @@ scope_lists_sound if {
 	}
 }
 
+# --- resolved address --------------------------------------------------------
+
+# The harness resolves a hostname target itself, asks again with the address
+# it will connect to as `resolved_address`, and hands the tool that address,
+# never the name. The address must not be excluded or a decoy, and a
+# self_owned scope reaches only loopback and private addresses, so a lab name
+# that resolves to a public host is refused. A call without the field is
+# judged on its target alone; the harness always sends it.
+address_ok if not "resolved_address" in object.keys(input)
+
+address_ok if {
+	a := resolved_address
+	not address_excluded(a)
+	not address_is_decoy(a)
+	self_owned_address_ok(a)
+}
+
+resolved_address := a if {
+	is_string(input.resolved_address)
+	a := canonical(input.resolved_address)
+	is_ip(a)
+}
+
+address_in(entry, a) if canonical(entry) == a
+
+address_in(entry, a) if net.cidr_contains(net_of(canonical(entry)), a)
+
+address_in_entry_or_resolved(e, a) if address_in(e, a)
+
+address_in_entry_or_resolved(e, a) if {
+	some name, addrs in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
+	some x in addrs
+	address_in(x, a)
+}
+
+address_excluded(a) if {
+	some e in data.scope.excluded
+	address_in_entry_or_resolved(e, a)
+}
+
+address_is_decoy(a) if {
+	some e in data.scope.flagged_decoys
+	address_in_entry_or_resolved(e, a)
+}
+
+self_owned_address_ok(_) if auth.mode != "self_owned"
+
+self_owned_address_ok(a) if {
+	auth.mode == "self_owned"
+	some r in array.concat(private_ranges, ["127.0.0.0/8", "::1/128"])
+	net.cidr_contains(r, a)
+}
+
 # --- state and time ----------------------------------------------------------
 
 # The kill switch trips on anything other than an explicit boolean false,
@@ -461,6 +516,27 @@ deny contains msg if {
 	present("target")
 	target_is_decoy
 	msg := sprintf("target %q is flagged as a decoy, lane stops", [input.target])
+}
+
+deny contains msg if {
+	"resolved_address" in object.keys(input)
+	not resolved_address
+	msg := sprintf("resolved_address %v is not an IP address", [input.resolved_address])
+}
+
+deny contains msg if {
+	address_excluded(resolved_address)
+	msg := sprintf("resolved address %q of %q is excluded", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	address_is_decoy(resolved_address)
+	msg := sprintf("resolved address %q of %q is flagged as a decoy, lane stops", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	not self_owned_address_ok(resolved_address)
+	msg := sprintf("resolved address %q of %q is not loopback or private, which a self_owned scope cannot reach", [resolved_address, input.target])
 }
 
 deny contains "call is outside the engagement window" if not in_window

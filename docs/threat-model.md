@@ -105,7 +105,7 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 |--------|--------|---------|--------|-----------|
 | Spoofing | Unsigned scope or approval accepted | ed25519 signature checks on scope and approvals before the gate is asked | Designed, M1 | Planned |
 | Tampering | Model adds flags, shell syntax or output redirection | Fixed argv per tool profile filled from typed references; no shell | Designed, M1 | Gate rejects malformed targets: `test_garbage_target_denied` |
-| Tampering | Approval replayed for a second call | One-time nonce; the ledger refuses a second spend, and `knight gate check` refuses a spent nonce. The run loop spends it when it claims the job | Ledger built and tested; spending at job claim lands with the M1 run loop | `test_a_nonce_is_spent_once`, `test_cli_refuses_a_spent_approval` |
+| Tampering | Approval replayed for a second call | One-time nonce; the ledger refuses a second spend, and `knight gate check` refuses a spent nonce. `knight run` spends it after the gate allows the call and before the tool starts | Built and tested | `test_a_nonce_is_spent_once`, `test_cli_refuses_a_spent_approval`, `test_an_approval_works_once` |
 | Repudiation | A call runs with no record | Every proposal, gate decision and run is appended to the audit chain before results return | Designed, M1 | Planned |
 | Denial of service | Runaway jobs | Budgets: steps, wall clock, retries, spend | Designed, M1 | None yet |
 | Elevation of privilege | Harness runs a call the gate refused, or runs when the gate is down | Fail closed: no gate answer, no run | Designed, M1 | Planned: M1 exit test, refused call recorded with its reason |

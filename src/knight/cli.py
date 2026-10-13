@@ -3,7 +3,8 @@
 Today it covers what M1 needs first: making a signing key, signing and
 verifying a scope, signing an approval for one exact call, asking the gate
 about one call against a verified scope and approval, starting and
-stopping the bundled lab, and checking the machine with `knight doctor`. Nothing here runs a tool.
+stopping the bundled lab, checking the machine with `knight doctor`, and
+running one checked call with `knight run`. Nothing here runs a tool.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, approval, doctor, gate, lab, scope
+from knight import __version__, approval, doctor, gate, lab, profile, run, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -69,6 +70,33 @@ def _check(args: argparse.Namespace) -> int:
     for reason in decision.reasons:
         print(f"  - {reason}")
     return 2
+
+
+def _run(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    call = approval.load_json(Path(args.call), "call")
+    signed = approval.load_json(Path(args.approval), "approval") if args.approval else None
+    result = run.execute(
+        call,
+        verified,
+        Path(args.pub),
+        approval_doc=signed,
+        ledger_path=Path(args.ledger) if args.ledger else None,
+        allow_rootful=args.allow_rootful,
+        dry_run=args.dry_run,
+    )
+    if result.status == "dry_run":
+        # The call with its argument hash, ready for `knight approve`.
+        print(json.dumps(result.call, indent=2))
+        print("argv: " + " ".join(result.argv), file=sys.stderr)
+        return 0
+    print(result.status)
+    for reason in result.reasons:
+        print(f"  - {reason}")
+    if result.evidence_sha256:
+        print(f"evidence: {result.evidence_sha256}")
+    print(f"record: {result.record}")
+    return {"done": 0, "refused": 2}.get(result.status, 1)
 
 
 def _lab_up(args: argparse.Namespace) -> int:
@@ -149,6 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     check.set_defaults(func=_check)
 
+    run_cmd = sub.add_parser("run", help="check one call, run its tool in a container and keep the output")
+    run_cmd.add_argument("--scope", required=True)
+    run_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    run_cmd.add_argument("--call", required=True, help="JSON file with one call: engagement, run_id, lane, tool, target, inputs")
+    run_cmd.add_argument("--approval", help="signed approval for this call, from `knight approve`")
+    run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
+    run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
+    run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and the command, run nothing")
+    run_cmd.set_defaults(func=_run)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.set_defaults(func=_doctor)
@@ -165,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError) as exc:
         print(f"refuse: {exc}", file=sys.stderr)
         return 2
 

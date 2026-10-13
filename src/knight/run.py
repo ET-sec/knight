@@ -1,0 +1,258 @@
+"""The run loop for one call: check it, run the tool, keep the output.
+
+Order matters, and every step fails closed:
+
+1. Load the tool profile and build the argument template. The approval binds
+   the hash of that template, so the command that runs is the one approved.
+2. Verify the approval, if the call carries one, and refuse a spent nonce.
+3. Ask the gate about the call by name, before any lookup happens.
+4. Refuse exploit and capture work on a rootful container runtime unless the
+   operator passed an override, which goes into the run record.
+5. Resolve a hostname from inside the network the tool will use, without
+   sending anything to the target, and ask the gate again with the address.
+6. Spend the approval's nonce, then start the tool: a container with no
+   shell, the binary as entrypoint, no capabilities, a read-only root, a
+   non-root user and memory, process and time limits.
+7. Store the output under its SHA-256 and write a run record. Refusals are
+   recorded too, with the gate's reasons.
+
+Targets outside the bundled lab are refused until egress rules exist that
+keep a tool on the address the gate approved (roadmap M1).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from knight import approval, doctor, gate, lab, profile
+
+REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
+GATED_CLASSES = {"exploit", "capture"}
+MAX_OUTPUT = 64 * 1024 * 1024
+ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
+
+
+class RunError(Exception):
+    """The call cannot run, for a reason the run record names."""
+
+
+@dataclass
+class Result:
+    status: str  # "dry_run", "refused", "done" or "failed"
+    call: dict[str, Any]
+    reasons: list[str] = field(default_factory=list)
+    argv: list[str] = field(default_factory=list)
+    evidence_sha256: str | None = None
+    exit_code: int | None = None
+    record: Path | None = None
+
+
+def knight_home() -> Path:
+    return approval.default_ledger().parent
+
+
+def _private_dir(path: Path) -> Path:
+    """Create each missing level owner-only; mkdir's mode covers only the last one otherwise."""
+    for level in reversed([path, *path.parents]):
+        if not level.exists():
+            level.mkdir(mode=0o700)
+    return path
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def store_evidence(data: bytes) -> str:
+    """Keep tool output under its SHA-256. Identical output is stored once."""
+    digest = hashlib.sha256(data).hexdigest()
+    path = _private_dir(knight_home() / "evidence") / digest
+    if not path.exists():
+        _write_private(path, data)
+    return digest
+
+
+def write_record(result: Result, extra: dict[str, Any]) -> Path:
+    run_dir = _private_dir(knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", result.call["run_id"]))
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    path = run_dir / f"{stamp}-{result.call['tool']}-{result.status}.json"
+    call = {k: v for k, v in result.call.items() if k != "approval"}
+    body = {
+        "time": stamp,
+        "status": result.status,
+        "call": call,
+        "reasons": result.reasons,
+        "argv": result.argv,
+        "evidence_sha256": result.evidence_sha256,
+        "exit_code": result.exit_code,
+        **extra,
+    }
+    _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    return path
+
+
+def network_for(target: str) -> str:
+    if gate_canonical(target).endswith(".lab.test"):
+        return lab.NETWORK
+    raise RunError(
+        f"target {target!r} is outside the bundled lab; other targets wait for the egress rules that hold a tool to its approved address (roadmap M1)"
+    )
+
+
+def gate_canonical(t: str) -> str:
+    return t.lower().rstrip(".")
+
+
+def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str) -> list[str]:
+    docker = shutil.which("docker")
+    if docker is None:
+        raise RunError("`docker` is not on PATH")
+    cmd = [
+        docker, "run", "--rm", "--name", name,
+        "--label", f"knight.run={run_id}",
+        "--network", network,
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges:true",
+        "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--user", "65534:65534",
+        "--memory", str(prof.data.get("memory", "512m")),
+        "--pids-limit", str(prof.data.get("pids", 128)),
+        "--cpus", "1",
+    ]
+    for cap in prof.data.get("capabilities") or []:
+        cmd += ["--cap-add", cap]
+    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
+    return cmd + ["--entrypoint", prof.binary, prof.image, *argv[1:]]
+
+
+def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
+        raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
+
+
+def resolve(prof: profile.Profile, target: str, network: str, run_id: str) -> str:
+    """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target."""
+    if gate.is_ip_literal(target):
+        return target
+    name = f"knight-resolve-{secrets.token_hex(4)}"
+    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id), name, 60)
+    found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
+    if proc.returncode != 0 or not found:
+        raise RunError(f"cannot resolve {target!r} on the {network} network")
+    return found[0]
+
+
+def execute(
+    call: dict[str, Any],
+    verified_scope: dict[str, Any],
+    public_key: Path,
+    approval_doc: dict[str, Any] | None = None,
+    ledger_path: Path | None = None,
+    allow_rootful: bool = False,
+    dry_run: bool = False,
+) -> Result:
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address")}
+    missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
+    if missing:
+        raise RunError(f"call is missing {', '.join(missing)}")
+    inputs = call.get("inputs") or {}
+    if not isinstance(inputs, dict):
+        raise RunError("call inputs must be a mapping")
+    rate = (verified_scope.get("limits") or {}).get("requests_per_second_per_target", profile.DEFAULT_RATE)
+    if not isinstance(rate, int) or isinstance(rate, bool) or not 1 <= rate <= 10000:
+        raise RunError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
+    slots = {"target": call["target"], "limits.requests_per_second_per_target": str(rate)}
+    try:
+        prof = profile.load(call["lane"], call["tool"])
+        template = prof.argv(inputs, slots)
+    except profile.ProfileError as exc:
+        result = Result("refused", call, reasons=[str(exc)])
+        if not dry_run:
+            result.record = write_record(result, {})
+        return result
+    digest = profile.args_sha256(template)
+    if call.get("args_sha256") not in (None, digest):
+        raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
+    call["args_sha256"] = digest
+    extra: dict[str, Any] = {"image": prof.image, "profile_id": prof.data.get("id")}
+    if dry_run:
+        return Result("dry_run", call, argv=template)
+
+    def refuse(reasons: list[str]) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template)
+        result.record = write_record(result, extra)
+        return result
+
+    ledger = approval.Ledger(ledger_path or approval.default_ledger())
+    try:
+        if approval_doc is not None:
+            try:
+                call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key)
+            except approval.ApprovalError as exc:
+                return refuse([str(exc)])
+            if ledger.is_spent(approval_doc["nonce"]):
+                return refuse([f"approval nonce {approval_doc['nonce']} was already used"])
+        decision = gate.ask(call, verified_scope)
+        if not decision.allow:
+            return refuse(decision.reasons)
+        try:
+            network = network_for(call["target"])
+        except RunError as exc:
+            return refuse([str(exc)])
+        if prof.tool_class in GATED_CLASSES:
+            runtime = doctor.rootless()
+            if runtime.status != doctor.OK:
+                if not allow_rootful:
+                    return refuse([f"{prof.tool_class} class work needs a rootless runtime: {runtime.detail}"])
+                extra["rootful_override"] = True
+        try:
+            address = resolve(prof, call["target"], network, call["run_id"])
+        except RunError as exc:
+            return refuse([str(exc)])
+        call["resolved_address"] = address
+        decision = gate.ask(call, verified_scope)
+        if not decision.allow:
+            return refuse(decision.reasons)
+        if approval_doc is not None:
+            ledger.spend(approval_doc)
+    finally:
+        ledger.close()
+
+    argv = prof.argv(inputs, {**slots, "resolved_ip": address})
+    name = f"knight-{secrets.token_hex(6)}"
+    started = time.monotonic()
+    try:
+        proc = _container(container_argv(prof, argv, network, name, call["run_id"]), name, int(prof.data.get("timeout_seconds", 1800)))
+    except RunError as exc:
+        result = Result("failed", call, reasons=[str(exc)], argv=argv)
+        result.record = write_record(result, extra)
+        return result
+    extra["seconds"] = round(time.monotonic() - started, 3)
+    if len(proc.stdout) > MAX_OUTPUT:
+        result = Result("failed", call, reasons=[f"output larger than {MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
+        result.record = write_record(result, extra)
+        return result
+    result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
+    result.evidence_sha256 = store_evidence(proc.stdout)
+    if proc.stderr:
+        extra["stderr_sha256"] = store_evidence(proc.stderr)
+    if proc.returncode != 0:
+        result.reasons = [f"tool exited with {proc.returncode}"]
+    result.record = write_record(result, extra)
+    return result

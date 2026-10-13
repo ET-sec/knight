@@ -6,6 +6,7 @@ scope and the call, and returns its answer. It never decides anything itself.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import shutil
 import subprocess
@@ -21,6 +22,14 @@ from knight.scope import ScopeError
 class Decision:
     allow: bool
     reasons: list[str]
+
+
+def is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
 
 
 def repo_root() -> Path:

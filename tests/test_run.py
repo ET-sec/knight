@@ -1,0 +1,367 @@
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import approval, cli, doctor, profile, run, scope
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
+)
+
+SCAN = {
+    "engagement": "lab-001",
+    "run_id": "r1",
+    "lane": "scout",
+    "tool": "nmap",
+    "target": "juice-shop.lab.test",
+    "inputs": {"port_profile": "top100"},
+}
+REAL_RUN = subprocess.run
+REAL_WHICH = shutil.which
+
+
+def only_docker(name):
+    return "/usr/bin/docker" if name == "docker" else REAL_WHICH(name)
+NMAP_XML = b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    return tmp_path / "home"
+
+
+@pytest.fixture
+def verified(tmp_path):
+    path = tmp_path / "lab.yaml"
+    shutil.copy(EXAMPLE, path)
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+class FakeDocker:
+    """Answers the resolve list scan and the tool run without Docker."""
+
+    def __init__(self, address=b'<address addr="172.18.0.2" addrtype="ipv4"/>', returncode=0, stdout=NMAP_XML):
+        self.calls = []
+        self.address = address
+        self.returncode = returncode
+        self.stdout = stdout
+
+    def __call__(self, cmd, **kwargs):
+        if cmd[0] != "/usr/bin/docker":
+            return REAL_RUN(cmd, **kwargs)  # the gate's own opa call
+        self.calls.append(cmd)
+        if "-sL" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, self.address, b"")
+        return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, b"")
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    fake = FakeDocker()
+    monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    return fake
+
+
+# --- profiles -----------------------------------------------------------------
+
+
+def test_nmap_profile_is_pinned_and_never_resolves_names():
+    prof = profile.load("scout", "nmap")
+    assert "@sha256:" in prof.image
+    for argv in prof.data["argv_by_profile"].values():
+        assert "-n" in argv and argv[-1] == "{resolved_ip}"
+
+
+def test_slot_values_cannot_become_flags():
+    with pytest.raises(profile.ProfileError, match="flag"):
+        profile.fill(["nmap", "{target}"], {"target": "--script=evil"})
+
+
+def test_slot_values_stay_one_argument():
+    assert profile.fill(["nmap", "{target}"], {"target": "a b"}) == ["nmap", "a b"]
+
+
+def test_unknown_port_profile_is_refused():
+    with pytest.raises(profile.ProfileError, match="port_profile"):
+        profile.load("scout", "nmap").template({"port_profile": "all_tcp"})
+
+
+def _write(tmp_path, data):
+    path = tmp_path / "profiles" / "scout"
+    path.mkdir(parents=True)
+    (path / "nmap.yaml").write_text(yaml.safe_dump(data))
+    return tmp_path
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"image": "instrumentisto/nmap:latest"}, "not pinned"),
+        ({"argv_by_profile": {"top100": ["nmap", "--script", "x", "{resolved_ip}"]}}, "forbidden flag"),
+        ({"argv_by_profile": {"top100": ["nmap", "--script=x", "{resolved_ip}"]}}, "forbidden flag"),
+        ({"argv_by_profile": {"top100": ["nmap", "{shell}"]}}, "unknown slot"),
+        ({"argv_by_profile": {"top100": ["nmap", "-p{ports}"]}}, "whole argument"),
+        ({"argv_by_profile": {"top100": ["sh", "-c", "nmap"]}}, "must start with nmap"),
+        ({"argv_by_profile": {"top100": ["nmap", 7]}}, "not a string"),
+        ({"lane": "web"}, "not scout/nmap"),
+    ],
+)
+def test_unsafe_profiles_are_refused(tmp_path, change, message):
+    data = dict(profile.load("scout", "nmap").data, **change)
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("scout", "nmap", root=_write(tmp_path, data))
+
+
+def test_profile_missing_a_key_is_refused(tmp_path):
+    data = dict(profile.load("scout", "nmap").data)
+    del data["forbidden_flags"]
+    with pytest.raises(profile.ProfileError, match="missing forbidden_flags"):
+        profile.load("scout", "nmap", root=_write(tmp_path, data))
+
+
+def test_profile_not_a_mapping_is_refused(tmp_path):
+    with pytest.raises(profile.ProfileError, match="not a mapping"):
+        profile.load("scout", "nmap", root=_write(tmp_path, ["x"]))
+
+
+def test_path_tricks_in_lane_or_tool_are_refused():
+    with pytest.raises(profile.ProfileError, match="bad lane"):
+        profile.load("../scout", "nmap")
+
+
+# --- run loop -----------------------------------------------------------------
+
+
+def test_dry_run_prints_the_hash_and_runs_nothing(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2], dry_run=True)
+    assert result.status == "dry_run"
+    assert result.call["args_sha256"] == profile.args_sha256(result.argv)
+    assert result.argv[-1] == "{resolved_ip}"
+    assert docker.calls == []
+    assert not home.exists()
+
+
+@needs_opa
+def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    resolve_cmd, tool_cmd = docker.calls
+    assert "-sL" in resolve_cmd
+    for flag in ("--cap-drop", "--read-only", "no-new-privileges:true", "--network"):
+        assert flag in tool_cmd
+    assert tool_cmd[tool_cmd.index("--user") + 1] == "65534:65534"
+    assert tool_cmd[tool_cmd.index("--network") + 1] == "knight-lab"
+    assert tool_cmd[tool_cmd.index("--entrypoint") + 1] == "/usr/bin/nmap"
+    assert tool_cmd[-1] == "172.18.0.2"
+    assert "juice-shop.lab.test" not in tool_cmd
+    evidence = home / "evidence" / result.evidence_sha256
+    assert evidence.read_bytes() == NMAP_XML
+    assert evidence.stat().st_mode & 0o077 == 0
+    record = json.loads(result.record.read_text())
+    assert record["call"]["resolved_address"] == "172.18.0.2"
+    assert record["image"].startswith("instrumentisto/nmap")
+
+
+@needs_opa
+def test_an_out_of_scope_call_is_refused_before_any_lookup(verified, home, docker):
+    result = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    assert result.status == "refused"
+    assert 'target "keycloak.lab.test" is not in scope' in result.reasons
+    assert docker.calls == []
+    assert json.loads(result.record.read_text())["status"] == "refused"
+
+
+@needs_opa
+def test_a_lab_name_resolving_to_a_public_address_is_refused(verified, home, docker):
+    docker.address = b'<address addr="203.0.113.10" addrtype="ipv4"/>'
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert any("not loopback or private" in r for r in result.reasons)
+    assert len(docker.calls) == 1
+
+
+@needs_opa
+def test_an_unresolvable_name_is_refused(verified, home, docker):
+    docker.address = b"Failed to resolve"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert "cannot resolve" in result.reasons[0]
+
+
+@needs_opa
+def test_targets_outside_the_lab_wait_for_egress_rules(tmp_path, home, docker, monkeypatch):
+    s = scope.load(EXAMPLE)
+    s["targets"] = ["10.20.0.5"]
+    s["authorization"].update({"signature_verified": True, "owned": [{"range": "10.20.0.5", "statement": "mine"}]})
+    result = run.execute(dict(SCAN, target="10.20.0.5"), s, tmp_path / "unused.pub")
+    assert result.status == "refused"
+    assert "outside the bundled lab" in result.reasons[0]
+    assert docker.calls == []
+
+
+def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, docker):
+    with pytest.raises(run.RunError, match="args_sha256"):
+        run.execute(dict(SCAN, args_sha256="0" * 64), verified[0], verified[2])
+
+
+def test_a_tool_without_a_profile_is_refused_and_recorded(verified, home, docker):
+    result = run.execute(dict(SCAN, lane="infra", tool="metasploit"), verified[0], verified[2])
+    assert result.status == "refused"
+    assert "no usable profile" in result.reasons[0]
+    assert result.record.exists()
+
+
+@pytest.mark.parametrize("rate", ["50; rm", -1, 0, True, 10001])
+def test_bad_rate_limits_are_refused(verified, home, docker, rate):
+    s = dict(verified[0], limits={"requests_per_second_per_target": rate})
+    with pytest.raises(run.RunError, match="requests_per_second_per_target"):
+        run.execute(dict(SCAN), s, verified[2])
+
+
+def test_missing_fields_are_refused(verified, home):
+    with pytest.raises(run.RunError, match="target"):
+        run.execute({k: v for k, v in SCAN.items() if k != "target"}, verified[0], verified[2])
+    with pytest.raises(run.RunError, match="inputs"):
+        run.execute(dict(SCAN, inputs=["top100"]), verified[0], verified[2])
+
+
+@needs_opa
+def test_a_failing_tool_is_recorded_as_failed(verified, home, docker):
+    docker.returncode = 1
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["tool exited with 1"]
+
+
+@needs_opa
+def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run, "MAX_OUTPUT", 10)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert not (home / "evidence").exists()
+
+
+@needs_opa
+def test_a_hung_tool_is_killed(verified, home, monkeypatch):
+    monkeypatch.setattr(run.shutil, "which", only_docker)
+    killed = []
+
+    def fake(cmd, **kwargs):
+        if cmd[0] != "/usr/bin/docker":
+            return REAL_RUN(cmd, **kwargs)
+        if "-sL" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
+        if cmd[1] == "kill":
+            killed.append(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert "killed" in result.reasons[0]
+    assert killed and killed[0].startswith("knight-")
+
+
+# --- approvals, nonces and the rootful runtime ---------------------------------
+
+
+@pytest.fixture
+def exploit_profile(tmp_path, monkeypatch):
+    """A scout-shaped profile marked exploit class, to drive the approval path."""
+    data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root))
+
+
+def _approve(verified, call):
+    dry = run.execute(dict(call), verified[0], verified[2], dry_run=True)
+    return approval.sign(dry.call, "operator-1", verified[1])
+
+
+def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_profile, monkeypatch):
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.WARN, "rootful"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused"
+    assert "rootless runtime" in result.reasons[0]
+    over = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed, allow_rootful=True)
+    assert over.status == "done"
+    assert json.loads(over.record.read_text())["rootful_override"] is True
+
+
+def test_an_approval_works_once(verified, home, docker, exploit_profile, monkeypatch):
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
+    again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert again.status == "refused"
+    assert "already used" in again.reasons[0]
+
+
+def test_a_forged_approval_is_refused_and_recorded(verified, home, docker, exploit_profile):
+    signed = _approve(verified, SCAN)
+    signed["target"] = "other.lab.test"
+    result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused"
+    assert "does not match its contents" in result.reasons[0]
+    assert docker.calls == []
+
+
+def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit_profile, monkeypatch):
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(False, ["no"]))
+    signed = _approve(verified, SCAN)
+    assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "refused"
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+
+
+# --- command line -----------------------------------------------------------------
+
+
+@needs_opa
+def test_cli_run_exit_codes(verified, home, docker, tmp_path, capsys):
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(SCAN))
+    base = ["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(call)]
+    assert cli.main([*base, "--dry-run"]) == 0
+    assert '"args_sha256"' in capsys.readouterr().out
+    assert cli.main(base) == 0
+    assert "done" in capsys.readouterr().out
+    call.write_text(json.dumps(dict(SCAN, target="keycloak.lab.test")))
+    assert cli.main(base) == 2
+    docker.returncode = 3
+    call.write_text(json.dumps(SCAN))
+    assert cli.main(base) == 1
+
+
+# --- the real thing ---------------------------------------------------------------
+
+
+@live
+def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
+    from knight import lab
+
+    lab.up()
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    xml = (home / "evidence" / result.evidence_sha256).read_text()
+    assert 'portid="3000"' in xml and 'state="open"' in xml
