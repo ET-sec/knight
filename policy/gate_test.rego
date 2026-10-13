@@ -71,12 +71,27 @@ test_lane_cannot_borrow_another_lanes_tool if {
 
 test_unknown_lane_denied if not allowed(object.union(recon, {"lane": "planner"}))
 
-test_unclassified_tool_denied if {
-	lanes := object.union(gate.lane_tools, {"scout": {"nmap", "newtool"}})
+test_tool_missing_from_catalog_denied if not allowed(object.union(recon, {"tool": "newtool"}))
+
+test_tool_without_class_denied if {
+	tools := object.union(data.catalog.tools, {"newtool": {"lanes": ["scout"], "status": "current"}})
 	not gate.allow with input as object.union(recon, {"tool": "newtool"})
 		with data.scope as scope
 		with time.now_ns as noon
-		with gate.lane_tools as lanes
+		with data.catalog.tools as tools
+}
+
+test_retired_tool_denied if {
+	tools := object.union(data.catalog.tools, {"nmap": object.union(data.catalog.tools.nmap, {"status": "retired"})})
+	not gate.allow with input as recon
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools as tools
+}
+
+test_playwright_allowed_in_two_lanes if {
+	allowed(object.union(recon, {"lane": "web", "tool": "playwright"}))
+	allowed(object.union(recon, {"lane": "ai", "tool": "playwright"}))
 }
 
 # --- scope matching --------------------------------------------------------

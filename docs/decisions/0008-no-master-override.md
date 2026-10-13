@@ -1,0 +1,37 @@
+# 0008: No universal override key or passkey
+
+Status: accepted, 2026-10-13
+
+Acronyms: Request for Comments (RFC), Internet Protocol (IP), Web Authentication (WebAuthn), Domain Name System (DNS), Internet Protocol version 6 (IPv6).
+
+## Context
+
+Knight refuses a call that has no signed scope, falls outside the scope, needs an approval it does not have, or arrives after the kill switch. Users will ask for a way past those refusals: a test on their own home lab with no paperwork, a demo in front of a class, a lab whose scope file was lost. One proposed answer is a master override: a key, passkey or flag that tells Knight to skip the gate.
+
+Knight is open source under Apache 2.0. Anything compiled into it, or any secret that unlocks it, is published to everyone who reads the repository.
+
+## Decision
+
+Knight ships no universal override. There is no built-in key, passkey, environment variable or hidden flag that disables the gate or the scope check.
+
+Instead, Knight offers four narrow paths:
+
+1. **Self-attested scope for systems the operator owns.** `knight init --self-owned` creates a scope in which the operator attests ownership instead of attaching a third party's authorization letter. It is limited to private address ranges (RFC 1918 IPv4, RFC 4193 unique local IPv6, loopback) and the bundled lab. Public addresses and public hostnames are refused. The attestation, the operator's identity and the ranges are recorded in the audit log and printed on every report from that run.
+2. **Per-install generated keys.** Each install generates its own approval and signing keys on first run. Nothing about one install's keys helps against another's.
+3. **Signed policy changes in team mode.** A user with the admin role can change policy, but only through a signed change (WebAuthn in team mode) that is recorded in the audit chain, goes through the policy tests, and is shown on the next report.
+4. **Forking.** Apache 2.0 lets anyone fork Knight and change the gate. A fork is a different tool under its own name and its own responsibility; Knight's run records and reports state the version and commit they came from, so a forked run cannot pass as a Knight run.
+
+## Alternatives considered
+
+**A master passkey or key held by the maintainers.** Why not: in open source code, the verification logic is public. Either the key is in the repository, which makes it a public backdoor, or it is held privately, which makes the maintainers a single point of compromise for every install and puts them in the position of approving other people's tests. Both are worse than no key.
+
+**An override flag such as `--force` or `--no-gate`.** Why not: anything that reads the planner's output or the operator's shell history could use it, including an injected instruction that reaches an agent client driving Knight. It would also turn every safety claim in the documentation into "unless someone typed the flag".
+
+**An unlock code that expires or is bound to a machine.** Why not: still a backdoor; it only changes how long it lasts.
+
+## Consequences
+
+- Some legitimate users will be slowed down: a tester whose client's scope is outside private ranges must write a real scope with an authorization reference. That is the intended cost.
+- The self-owned path must be tested hard: address canonicalization, IPv4-mapped IPv6, DNS names that resolve to public addresses, and rebinding. Those tests are locked and cannot change in the same pull request as the rule they cover.
+- Contributions that add any form of global override are declined, and CONTRIBUTING.md says so.
+- Forks are allowed and expected. The license grants that right; Knight's records make it clear which code produced a run.

@@ -1,0 +1,28 @@
+# 0003: Open Policy Agent for the policy gate
+
+Status: accepted, 2026-10-13 (records a choice already made at milestone M0)
+
+Acronyms: Open Policy Agent (OPA), Cloud Native Computing Foundation (CNCF), classless inter-domain routing (CIDR), continuous integration (CI).
+
+## Context
+
+Every tool call passes a gate that decides on lane, tool, target, engagement window, approval, decoys and the kill switch. The gate must fail closed, be reviewable by people who are not Knight's authors, and carry a test for every rule. Milestone M0 built it in OPA's Rego language with 38 tests passing under `conftest verify` and `opa test` ([roadmap.md](../roadmap.md)).
+
+## Decision
+
+Keep OPA. The gate is `policy/gate.rego` with its tests in `policy/gate_test.rego`. The harness calls OPA as a library or a local sidecar, never over a network the target can reach. If OPA is unavailable, nothing runs.
+
+OPA status on 2026-10-13: Apache 2.0, a graduated CNCF project, latest release v1.21.2 on 2026-10-12 ([repository](https://github.com/open-policy-agent/opa)).
+
+## Alternatives considered
+
+**Cedar.** Apache 2.0, actively maintained, latest command line release 4.13.0 on 2026-09-15 ([repository](https://github.com/cedar-policy/cedar)). Cedar's strengths are a small, analyzable language and a clean principal, action, resource model, and it has an IP address extension for range checks. Why not: the gate already exists in Rego with tests, Knight's decisions lean on data lookups over the scope file (exclusions, decoys, standing approvals, per-target ownership) that Rego expresses directly, and the policy testing tools Knight relies on (`opa test`, `conftest`) are part of the OPA ecosystem. A rewrite would buy formal analysis Knight does not use yet.
+
+**Checks written in Python inside the harness.** Why not: policy would mix with the code it is meant to constrain, so a reviewer could not read the rules without reading the dispatcher. A separate policy file with its own required reviewers and locked tests is easier to audit and harder to weaken by accident in an unrelated pull request.
+
+## Consequences
+
+- Contributors must learn enough Rego to change a rule. The policy tests and examples lower that cost.
+- OPA holds no running state, so budgets and spend caps stay in the harness, not the gate (synthesis, conflict 3).
+- Addresses are canonicalized in the harness before they reach the gate; Rego compares canonical forms with `net.cidr_contains`.
+- If Cedar's analysis tooling becomes useful (for example, proving that no rule allows an exploit-class tool without approval), the gate's inputs are plain JSON and a parallel Cedar policy can be tested against the same fixtures.

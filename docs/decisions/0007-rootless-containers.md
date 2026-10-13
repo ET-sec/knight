@@ -1,0 +1,32 @@
+# 0007: Rootless containers by default, Kubernetes for team mode only
+
+Status: accepted, 2026-10-13
+
+Acronyms: virtual machine (VM), central processing unit (CPU), secure computing mode (seccomp), Windows Subsystem for Linux 2 (WSL2).
+
+## Context
+
+Knight's runner starts one container per lane, and lanes handle hostile content from targets. Docker's own documentation says the daemon "requires root privileges unless you opt-in to Rootless mode" and that "only trusted users should be allowed to control your Docker daemon" ([Docker engine security](https://docs.docker.com/engine/security/)). Anything that can reach a rootful Docker socket can become root on the host.
+
+## Decision
+
+- **Rootless by default.** Solo mode runs on rootless Podman or rootless Docker ([Podman rootless tutorial](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md), [Docker rootless mode](https://docs.docker.com/engine/security/rootless/)). The runner and every lane run as an unprivileged user, so a container escape lands as that user.
+- **The container socket is never mounted into a container.** Lanes cannot start other containers.
+- **Every lane container** runs as a non-root user with a read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network, a seccomp profile, and memory, CPU and process limits. The scout lane alone receives `NET_RAW` and `NET_ADMIN`, and only when the scope allows raw scans.
+- **Stronger isolation on request:** gVisor or Kata Containers for lanes that touch hostile content (web, ai, mcp); a disposable VM for the reverse engineering lane.
+- **Kubernetes only in team mode,** through a Helm chart with Pod Security Standards at `restricted` ([Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)), one namespace per engagement, NetworkPolicies generated from the scope, and a RuntimeClass for gVisor.
+- `knight doctor` reports whether the runtime is rootless. Exploit-class work on a rootful runtime is refused unless the operator passes `--allow-rootful`, and that choice is written to the audit log.
+
+## Alternatives considered
+
+**Rootful Docker as the default.** It is what most people have installed. Why not: a lane escape would become host root on the operator's machine, which may hold client evidence and keys. The cost of rootless (some setup, slower raw networking on some hosts) is smaller than that risk.
+
+**Kubernetes as a requirement.** Why not: it adds a cluster to a first run that should take 15 minutes, and a single host gets the important properties (unprivileged user, dropped capabilities, egress rules) without it. Teams that already run Kubernetes get scheduling and namespace isolation from the chart.
+
+**VMs for every lane.** Why not: strong isolation but slow to start and heavy on a laptop. Knight uses a VM where the content is most dangerous (binaries under reverse engineering) and offers gVisor or Kata elsewhere.
+
+## Consequences
+
+- Install documentation covers rootless setup on Linux, macOS (through the Podman machine or Docker Desktop VM) and WSL2 on a best-effort basis.
+- Some raw scan features behave differently under rootless networking; the scout lane documents the limits and `knight doctor` checks them.
+- The `--allow-rootful` escape hatch exists because some lab hosts cannot run rootless; it is visible in every run record that used it.

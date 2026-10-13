@@ -1,0 +1,98 @@
+# Single source of truth for every tool Knight can run.
+#
+# The policy gate reads lanes, risk class and status from this file, the docs
+# tables are checked against it, and a scheduled job opens an issue for any
+# tool whose review date has passed. To swap a tool, change it here, add its
+# profile and policy test, and the rest follows. See docs/maintenance.md.
+#
+# status: current     in use and reviewed
+#         deprecated  still allowed, replacement planned; docs show a warning
+#         retired     the gate refuses it
+# class:  recon | scan | analyze | verify | exploit (exploit needs a signed approval)
+catalog:
+  review_every_days: 180
+  tools:
+    nmap:
+      lanes: [scout]
+      class: recon
+      status: current
+      license: Nmap Public Source License
+      upstream: https://nmap.org
+      last_reviewed: 2026-10-13
+    zap:
+      lanes: [web]
+      class: scan
+      status: current
+      license: Apache-2.0
+      upstream: https://www.zaproxy.org
+      last_reviewed: 2026-10-13
+    playwright:
+      lanes: [web, ai]
+      class: scan
+      status: current
+      license: Apache-2.0
+      upstream: https://playwright.dev
+      last_reviewed: 2026-10-13
+    burp:
+      lanes: [web]
+      class: verify
+      status: current
+      license: Commercial (optional, bring your own)
+      upstream: https://portswigger.net/burp
+      last_reviewed: 2026-10-13
+    jwt_tool:
+      lanes: [identity]
+      class: exploit
+      status: current
+      license: GPL-3.0
+      upstream: https://github.com/ticarpi/jwt_tool
+      last_reviewed: 2026-10-13
+    garak:
+      lanes: [ai]
+      class: scan
+      status: current
+      license: Apache-2.0
+      upstream: https://github.com/NVIDIA/garak
+      last_reviewed: 2026-10-13
+    pyrit:
+      lanes: [ai]
+      class: exploit
+      status: current
+      license: MIT
+      upstream: https://github.com/Azure/PyRIT
+      last_reviewed: 2026-10-13
+    mcp-scan:
+      lanes: [mcp]
+      class: scan
+      status: current
+      license: Apache-2.0
+      upstream: https://github.com/invariantlabs-ai/mcp-scan
+      last_reviewed: 2026-10-13
+    nuclei:
+      lanes: [infra]
+      class: scan
+      status: current
+      license: MIT
+      upstream: https://github.com/projectdiscovery/nuclei
+      last_reviewed: 2026-10-13
+    metasploit:
+      lanes: [infra]
+      class: exploit
+      status: current
+      license: BSD-3-Clause
+      upstream: https://github.com/rapid7/metasploit-framework
+      last_reviewed: 2026-10-13
+    rea:
+      lanes: [re]
+      class: analyze
+      status: current
+      license: see upstream
+      upstream: https://github.com/morluto/rea
+      last_reviewed: 2026-10-13
+    ghidra:
+      lanes: [re]
+      class: analyze
+      status: current
+      license: Apache-2.0
+      upstream: https://github.com/NationalSecurityAgency/ghidra
+      last_reviewed: 2026-10-13

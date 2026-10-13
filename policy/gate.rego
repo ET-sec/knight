@@ -24,32 +24,17 @@ allow if {
 	class_ok
 }
 
-# Which tools each lane may hold. A hijacked lane reaches its own tools only.
-lane_tools := {
-	"scout": {"nmap"},
-	"web": {"zap", "burp", "playwright"},
-	"identity": {"jwt_tool"},
-	"ai": {"garak", "pyrit", "playwright"},
-	"mcp": {"mcp-scan"},
-	"infra": {"nuclei", "metasploit"},
-	"re": {"rea", "ghidra"},
-}
-
-# Class comes from the tool, never from the caller, so a lane cannot
+# Lanes, risk class and status come from catalog/tools.yaml, the single
+# source of truth for tools. A lane reaches only the tools listed for it.
+# Class comes from the catalog, never from the caller, so a lane cannot
 # relabel an exploit as a scan to skip the human sign-off.
-tool_class := {
-	"nmap": "recon",
-	"zap": "scan",
-	"nuclei": "scan",
-	"garak": "scan",
-	"mcp-scan": "scan",
-	"playwright": "scan",
-	"rea": "analyze",
-	"ghidra": "analyze",
-	"burp": "verify",
-	"pyrit": "exploit",
-	"jwt_tool": "exploit",
-	"metasploit": "exploit",
+tools := data.catalog.tools
+
+known_lanes := {l | some t in tools; some l in t.lanes}
+
+tool_class[name] := t.class if {
+	some name, t in tools
+	t.status != "retired"
 }
 
 required_fields := ["engagement", "run_id", "lane", "tool", "target"]
@@ -82,7 +67,10 @@ scope_running if data.scope.halted == false
 
 engagement_matches if input.engagement == data.scope.engagement
 
-lane_may_use_tool if input.tool in lane_tools[input.lane]
+lane_may_use_tool if {
+	input.lane in tools[input.tool].lanes
+	tools[input.tool].status != "retired"
+}
 
 # Hostnames compare lowercased with any trailing dot removed. Scope entries
 # may be hostnames, single IPs or CIDR ranges.
@@ -168,14 +156,14 @@ deny contains "call is for a different engagement" if {
 
 deny contains msg if {
 	present("lane")
-	not lane_tools[input.lane]
+	not input.lane in known_lanes
 	msg := sprintf("unknown lane %q", [input.lane])
 }
 
 deny contains msg if {
 	present("lane")
 	present("tool")
-	lane_tools[input.lane]
+	input.lane in known_lanes
 	not lane_may_use_tool
 	msg := sprintf("lane %q may not use %q", [input.lane, input.tool])
 }
@@ -183,7 +171,7 @@ deny contains msg if {
 deny contains msg if {
 	present("tool")
 	not tool_class[input.tool]
-	msg := sprintf("tool %q has no risk class", [input.tool])
+	msg := sprintf("tool %q is unknown or retired in the catalog", [input.tool])
 }
 
 deny contains msg if {

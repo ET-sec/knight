@@ -1,0 +1,32 @@
+# Architecture decision records
+
+Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history.
+
+Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software development kit (SDK).
+
+| # | Decision | Status |
+|---|----------|--------|
+| [0001](0001-own-harness.md) | Knight runs its own harness on standard parts; no framework or assistant runtime executes tools | Accepted |
+| [0002](0002-planner-framework.md) | LangGraph for planner state and checkpoints, with no tools bound | Accepted |
+| [0003](0003-policy-engine.md) | OPA for the policy gate | Accepted |
+| [0004](0004-database.md) | One Postgres database with JSONB, pgvector available but unused for prose in v1 | Accepted |
+| [0005](0005-no-model-router.md) | Provider SDKs plus one OpenAI-compatible endpoint, no model router | Accepted |
+| [0006](0006-solo-and-team-modes.md) | Two modes, solo and team, and no enterprise mode | Accepted |
+| [0007](0007-rootless-containers.md) | Rootless containers by default, Kubernetes for team mode only | Accepted |
+| [0008](0008-no-master-override.md) | No universal override key or passkey | Accepted |
+| [0009](0009-telemetry.md) | OpenTelemetry spans to local JSONL, optional backends, a separate audit chain | Accepted |
+
+## Format
+
+```
+# NNNN: Decision in sentence case
+
+Status: proposed | accepted | superseded by NNNN, date
+
+## Context
+## Decision
+## Alternatives considered
+## Consequences
+```
+
+Related documents: [architecture.md](../architecture.md), [roadmap.md](../roadmap.md), [models.md](../models.md).

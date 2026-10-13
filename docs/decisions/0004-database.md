@@ -1,0 +1,35 @@
+# 0004: One Postgres database, with JSONB and pgvector available
+
+Status: accepted, 2026-10-13
+
+Acronyms: JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques and Common Knowledge (ATT&CK), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE).
+
+## Context
+
+Knight stores typed findings, the attack graph, decision records, approvals with their nonces, the job queue, planner checkpoints ([0002](0002-planner-framework.md)), the hash-chained audit log and knowledge base lookups by ATT&CK, CWE and CVE id. Records have a stable core and a varying tail (each tool profile emits different fields). Several writes must be atomic together: consuming an approval nonce and recording the call it authorized is one transaction, or replay becomes possible.
+
+Design principle 7 says one database.
+
+## Decision
+
+Postgres in both modes: one container in solo mode, managed or replicated in team mode ([0006](0006-solo-and-team-modes.md)).
+
+- Stable fields are columns with constraints. The varying tail of a finding or tool output is JSONB, validated against Knight's JSON schemas before insert.
+- The attack graph is two tables (nodes and edges) queried with recursive SQL. Engagement graphs are small, from tens to a few thousand nodes.
+- The audit chain is an append-only table; each row carries the hash of the previous row, and the application role has no update or delete grant on it.
+- The pgvector extension is installed but v1 does not use similarity search over prose. Knowledge base lookups are exact, by id. Similarity search over guides or past reports adds a poisoning path with no proven benefit (synthesis, over-engineering item 4), so it waits for a measured need.
+
+## Alternatives considered
+
+**A document database (NoSQL).** Why not: Knight's integrity rests on multi-row transactions (nonce consumption plus audit entry plus job state) and foreign keys between findings, evidence and decisions. JSONB gives document flexibility where it is needed without giving those up.
+
+**A graph database.** Why not: the attack graph is small and is one part of the data, not the whole. A second database means a second backup, a second access control model and a second failure mode for fail-closed checks. Recursive SQL handles path queries at this size.
+
+**SQLite for solo mode.** Attractive for a zero-service first run. Why not: two database engines means two dialects, two migration paths and two sets of tests for every query, and the LangGraph Postgres checkpointer and row locking for the job queue would need second implementations. A Postgres container starts in seconds under Docker Compose, which keeps the 15-minute first run within reach.
+
+## Consequences
+
+- Solo mode needs a container runtime even for the smallest run. `knight doctor` checks for it.
+- Schema migrations are versioned and run in CI against both modes.
+- Backups, encryption at rest and retention are one problem, not several.
+- If retrieval over prose is added later, it uses pgvector in the same database, indexes only Knight-authored fields, and is separated per tenant.
