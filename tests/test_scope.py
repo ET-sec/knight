@@ -120,3 +120,29 @@ def test_cli_refuses_tampered_scope(lab, keys, tmp_path, capsys):
     call.write_text("{}")
     assert cli.main(["gate", "check", "--scope", str(lab), "--pub", str(keys[1]), "--call", str(call)]) == 2
     assert "does not match" in capsys.readouterr().err
+
+
+def test_a_signed_scope_that_breaks_the_schema_is_refused(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["exclusions"] = ["typo for excluded"]
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="unknown field 'exclusions'"):
+        scope.verify(lab, keys[1])
+
+
+def test_an_unquoted_window_time_is_refused(lab, keys):
+    lab.write_text(lab.read_text().replace('"2026-10-13T00:00:00Z"', "2026-10-13T00:00:00Z"))
+    with pytest.raises(scope.ScopeError, match="quote timestamps"):
+        scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="no readable signature"):
+        scope.verify(lab, keys[1])  # signing refused, so there is nothing to verify
+
+
+def test_duplicate_provided_material_is_refused(lab, keys):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"]["knowledge"] = {"level": "white_box", "provided": ["source_code", "source_code"]}
+    lab.write_text(yaml.safe_dump(doc))
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="unique"):
+        scope.verify(lab, keys[1])

@@ -1,0 +1,25 @@
+import ast
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _resources():
+    tree = ast.parse((ROOT / "setup.py").read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "RESOURCES":
+            return ast.literal_eval(node.value)
+    raise AssertionError("setup.py has no RESOURCES list")
+
+
+def test_every_bundled_resource_exists_and_ships_in_the_sdist():
+    manifest = (ROOT / "MANIFEST.in").read_text().split("\n")
+    for name in _resources():
+        assert (ROOT / name).is_dir(), name
+        assert f"graft {name}" in manifest, name
+
+
+def test_everything_the_code_reads_from_repo_root_is_bundled():
+    bundled = set(_resources())
+    for needed in ("policy", "catalog", "profiles", "guard", "lab", "schemas", "examples/scope"):
+        assert needed in bundled

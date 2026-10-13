@@ -17,6 +17,7 @@ from pathlib import Path
 import getpass
 
 from knight import __version__, approval, audit, dispatch, doctor, gate, lab, parse, profile, run, scope
+from knight.output import terminal as t
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -45,7 +46,7 @@ def _approve(args: argparse.Namespace) -> int:
     signed = approval.sign(call, operator, Path(args.key), args.ttl)
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
-    print(f"approved {call['tool']} on {call['target']} for run {call['run_id']} until {signed['expires']}; wrote {out}")
+    print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
     return 0
 
 
@@ -70,7 +71,7 @@ def _check(args: argparse.Namespace) -> int:
         return 0
     print("refuse")
     for reason in decision.reasons:
-        print(f"  - {reason}")
+        print(f"  - {t(reason)}")
     return 2
 
 
@@ -104,7 +105,7 @@ def _run(args: argparse.Namespace) -> int:
             recheck=lambda: scope.verify(Path(args.scope), Path(args.pub)),
         )
         for n, r in enumerate(results):
-            print(f"{n:>3}  {r.status:<8} {r.call.get('tool', '?')} {r.call.get('target', '?')}  {'; '.join(r.reasons)}")
+            print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
         counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
         if counts["halted"]:
@@ -128,15 +129,15 @@ def _run(args: argparse.Namespace) -> int:
     if result.status == "dry_run":
         # The call with its argument hash, ready for `knight approve`.
         print(json.dumps(result.call, indent=2))
-        print("argv: " + " ".join(result.argv), file=sys.stderr)
+        print("argv: " + t(" ".join(result.argv)), file=sys.stderr)
         return 0
     print(result.status)
     for reason in result.reasons:
-        print(f"  - {reason}")
+        print(f"  - {t(reason)}")
     if result.evidence_sha256:
         print(f"evidence: {result.evidence_sha256}")
     if result.assets is not None:
-        print(f"assets: {len(result.assets)} port records (knight assets {result.call['run_id']})")
+        print(f"assets: {len(result.assets)} port records (knight assets {t(result.call['run_id'])})")
     print(f"record: {result.record}")
     return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
 
@@ -168,9 +169,9 @@ def _audit_show(args: argparse.Namespace) -> int:
     for e in audit.read(args.engagement):
         d = e["data"]
         what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip() if e["kind"] == "call" else d.get("reason") or d.get("nonce") or d.get("operator", "")
-        print(f"{e['seq']:>4}  {e['time']}  {e['kind']:<15} {what}")
+        print(f"{e['seq']:>4}  {e['time']}  {t(e['kind']):<15} {t(what)}")
         for reason in d.get("reasons") or []:
-            print(f"{'':>6}- {reason}")
+            print(f"{'':>6}- {t(reason)}")
     return 0
 
 
@@ -183,9 +184,9 @@ def _assets(args: argparse.Namespace) -> int:
         print("no assets recorded")
         return 1
     for a in rows:
-        name = f"{a['target']} ({a['address']})"
-        service = " ".join(x for x in (a["service"], a["product"], a["version"]) if x)
-        print(f"{name:<36} {a['port']}/{a['protocol']:<5} {a['state'] or '':<9} {service}  [service {a['basis']['service']}]")
+        name = f"{t(a['target'])} ({t(a['address'])})"
+        service = " ".join(t(x) for x in (a["service"], a["product"], a["version"]) if x)
+        print(f"{name:<36} {a['port']}/{t(a['protocol']):<5} {t(a['state']):<9} {service}  [service {a['basis']['service']}]")
     return 0
 
 
@@ -207,7 +208,7 @@ def _lab_status(args: argparse.Namespace) -> int:
         print("lab is not running")
         return 1
     for name, health in sorted(services.items()):
-        print(f"{name}: {health}")
+        print(f"{t(name)}: {t(health)}")
     return 0 if all(h == "healthy" for h in services.values()) else 1
 
 
@@ -215,7 +216,7 @@ def _doctor(args: argparse.Namespace) -> int:
     checks = doctor.run_all(Path(args.key) if args.key else None)
     width = max(len(c.name) for c in checks)
     for c in checks:
-        print(f"{c.status:<4}  {c.name:<{width}}  {c.detail}")
+        print(f"{c.status:<4}  {c.name:<{width}}  {t(c.detail)}")
     failed = [c for c in checks if c.status == doctor.FAIL]
     print(f"\n{len(failed)} failed, {sum(c.status == doctor.WARN for c in checks)} warnings")
     return 1 if failed else 0
@@ -323,7 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError) as exc:
-        print(f"refuse: {exc}", file=sys.stderr)
+        print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 
 

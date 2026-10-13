@@ -21,6 +21,9 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
+
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = [p for p in ROOT.rglob("*.md") if "node_modules" not in p.parts]
 DIAGRAMS = ROOT / "docs/diagrams"
@@ -227,69 +230,6 @@ def check_lane_views(errors: list[str]) -> None:
 
 
 # --- scope files -----------------------------------------------------------
-
-
-def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> None:
-    """Checks the subset of JSON Schema used by schemas/scope.schema.json."""
-    if "$ref" in schema:
-        target = root
-        for part in schema["$ref"].lstrip("#/").split("/"):
-            target = target[part]
-        validate(value, target, root, where, errors)
-    for sub in schema.get("allOf", []):
-        validate(value, sub, root, where, errors)
-    if "if" in schema:
-        probe: list[str] = []
-        validate(value, schema["if"], root, where, probe)
-        if not probe and "then" in schema:
-            validate(value, schema["then"], root, where, errors)
-    kinds = {
-        "object": dict,
-        "array": list,
-        "string": str,
-        "boolean": bool,
-        "integer": int,
-        "number": (int, float),
-    }
-    if "type" in schema:
-        want = schema["type"]
-        ok = isinstance(value, kinds[want]) and not (want in {"integer", "number"} and isinstance(value, bool))
-        if not ok:
-            errors.append(f"{where}: expected {want}, found {type(value).__name__}")
-            return
-    if "const" in schema and value != schema["const"]:
-        errors.append(f"{where}: must be {schema['const']!r}")
-    if "enum" in schema and value not in schema["enum"]:
-        errors.append(f"{where}: {value!r} is not one of {schema['enum']}")
-    if isinstance(value, str):
-        if len(value) < schema.get("minLength", 0):
-            errors.append(f"{where}: must not be empty")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
-            errors.append(f"{where}: {value!r} does not match {schema['pattern']}")
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        if "minimum" in schema and value < schema["minimum"]:
-            errors.append(f"{where}: below {schema['minimum']}")
-        if "maximum" in schema and value > schema["maximum"]:
-            errors.append(f"{where}: above {schema['maximum']}")
-    if isinstance(value, list):
-        if len(value) < schema.get("minItems", 0):
-            errors.append(f"{where}: needs at least {schema['minItems']} item(s)")
-        if "items" in schema:
-            for i, item in enumerate(value):
-                validate(item, schema["items"], root, f"{where}[{i}]", errors)
-    if isinstance(value, dict):
-        props = schema.get("properties", {})
-        for key in schema.get("required", []):
-            if key not in value:
-                errors.append(f"{where}: missing required field '{key}'")
-        extra = schema.get("additionalProperties", True)
-        for key, item in value.items():
-            if key in props:
-                validate(item, props[key], root, f"{where}.{key}", errors)
-            elif extra is False:
-                errors.append(f"{where}: unknown field '{key}'")
-            elif isinstance(extra, dict):
-                validate(item, extra, root, f"{where}.{key}", errors)
 
 
 def parse_time(s: str) -> dt.datetime:

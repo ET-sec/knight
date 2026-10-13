@@ -33,6 +33,10 @@ def is_ip_literal(value: str) -> bool:
 
 
 def repo_root() -> Path:
+    """Where the gate, catalog, profiles, guard and lab live: bundled in an installed package, or the source tree."""
+    bundled = Path(__file__).resolve().parent / "_resources"
+    if bundled.is_dir():
+        return bundled
     return Path(__file__).resolve().parents[2]
 
 

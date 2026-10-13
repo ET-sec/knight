@@ -56,9 +56,14 @@ def unverified(scope: dict[str, Any]) -> dict[str, Any]:
 
 def canonical_bytes(scope: dict[str, Any]) -> bytes:
     """The exact bytes a signature covers."""
-    return json.dumps(
-        unverified(scope), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    try:
+        return json.dumps(
+            unverified(scope), sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except TypeError as exc:
+        # YAML turns an unquoted timestamp into a date object, which has no
+        # single canonical text form, so it cannot be signed.
+        raise ScopeError(f"scope holds a value that is not plain text, a number or a list ({exc}); quote timestamps") from exc
 
 
 def generate_key(private_path: Path, public_path: Path) -> None:
@@ -115,6 +120,14 @@ def verify(scope_path: Path, public_key_path: Path) -> dict[str, Any]:
         _public_key(public_key_path).verify(signature, canonical_bytes(scope))
     except InvalidSignature as exc:
         raise ScopeError(f"signature on {scope_path} does not match its contents") from exc
+    # A correct signature over a malformed scope is still refused: the schema
+    # catches a misspelled field the gate would otherwise just not read.
+    from knight.schema import check_scope
+
+    problems = check_scope({"scope": unverified(scope)})
+    if problems:
+        shown = "; ".join(problems[:5]) + (f"; and {len(problems) - 5} more" if len(problems) > 5 else "")
+        raise ScopeError(f"{scope_path} does not match the scope schema: {shown}")
     verified = unverified(scope)
     auth = verified.get("authorization")
     if not isinstance(auth, dict):
