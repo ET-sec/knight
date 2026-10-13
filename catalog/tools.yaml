@@ -9,7 +9,11 @@
 #         deprecated  still allowed, replacement planned; docs show a warning
 #         proposed    documented, not yet integrated; the gate refuses it
 #         retired     the gate refuses it
-# class:  recon | scan | analyze | verify | exploit (exploit needs a signed approval)
+# class:  recon | scan | analyze | verify | exploit | capture
+#         exploit and capture need an approval; capture also needs a segment
+#         listed under `capture` in the scope.
+# profiles: optional map of profile name to class. When present, the call's
+#         class comes from the requested profile and an unknown profile is refused.
 catalog:
   review_every_days: 180
   tools:
@@ -27,6 +31,9 @@ catalog:
       status: current
       license: Apache-2.0
       upstream: https://www.zaproxy.org
+      profiles:
+        baseline: scan
+        active: exploit
       last_reviewed: 2026-10-13
     playwright:
       lanes: [web, ai]
@@ -38,7 +45,7 @@ catalog:
     burp:
       lanes: [web]
       class: verify
-      status: current
+      status: proposed
       license: Commercial (optional, bring your own)
       upstream: https://portswigger.net/burp
       last_reviewed: 2026-10-13
@@ -49,6 +56,9 @@ catalog:
       status: current
       license: GPL-3.0
       upstream: https://github.com/ticarpi/jwt_tool
+      profiles:
+        offline: analyze
+        live: exploit
       last_reviewed: 2026-10-13
     garak:
       lanes: [ai]
@@ -78,6 +88,10 @@ catalog:
       status: current
       license: MIT
       upstream: https://github.com/projectdiscovery/nuclei
+      profiles:
+        detect: scan
+        default-logins: exploit
+        kev-verify: exploit
       last_reviewed: 2026-10-13
     metasploit:
       lanes: [infra]
@@ -85,6 +99,8 @@ catalog:
       status: current
       license: BSD-3-Clause
       upstream: https://github.com/rapid7/metasploit-framework
+      profiles:
+        check: exploit
       last_reviewed: 2026-10-13
     rea:
       lanes: [re]
@@ -102,7 +118,7 @@ catalog:
       last_reviewed: 2026-10-13
     tshark:
       lanes: [capture]
-      class: analyze
+      class: capture
       status: current
       license: GPL-2.0
       upstream: https://www.wireshark.org

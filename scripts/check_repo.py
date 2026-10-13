@@ -71,7 +71,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     every = data["review_every_days"]
     today = dt.date.today()
     required = {"lanes", "class", "status", "license", "upstream", "last_reviewed"}
-    classes = {"recon", "scan", "analyze", "verify", "exploit"}
+    classes = {"recon", "scan", "analyze", "verify", "exploit", "capture"}
     statuses = {"current", "deprecated", "proposed", "retired"}
     tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in (ROOT / "docs/tools").glob("*.md"))
     for name, t in data["tools"].items():

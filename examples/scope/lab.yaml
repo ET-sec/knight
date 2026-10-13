@@ -1,4 +1,6 @@
 # Engagement scope for the local lab. Knight reads nothing outside this list.
+# The harness verifies the operator's signature over this file and sets
+# authorization.signature_verified; an unsigned scope is refused by the gate.
 scope:
   engagement: lab-001
   operator: operator-1
@@ -6,7 +8,12 @@ scope:
   window:
     start: "2026-10-13T00:00:00Z"
     end: "2026-12-31T23:59:59Z"
+  authorization:
+    mode: self_owned
+    owner_statement: "I own and operate every target in this lab."
   targets:
-    - juice-shop
+    - juice-shop.lab.test
   excluded: []
   flagged_decoys: []
+  capture: []
+  standing_approvals: []

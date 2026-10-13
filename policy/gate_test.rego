@@ -21,6 +21,9 @@ scope := {
 	"excluded": ["tunnel", "10.20.0.16/28"],
 	"flagged_decoys": ["keycloak"],
 	"window": {"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00Z"},
+	"authorization": {"signature_verified": true, "mode": "letter", "letter_sha256": "f00d"},
+	"capture": ["10.20.0.0/24"],
+	"standing_approvals": [],
 }
 
 recon := {
@@ -36,6 +39,10 @@ allowed(i) if gate.allow with input as i with data.scope as scope with time.now_
 allowed_with(i, s) if gate.allow with input as i with data.scope as s with time.now_ns as noon
 
 reasons(i) := r if r := gate.deny with input as i with data.scope as scope with time.now_ns as noon
+
+reasons_with(i, s) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as noon
+
+with_auth(a) := object.union(scope, {"authorization": a})
 
 # --- baseline --------------------------------------------------------------
 
@@ -145,6 +152,7 @@ exploit := {
 	"run_id": "r1",
 	"lane": "infra",
 	"tool": "metasploit",
+	"profile": "check",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
 }
@@ -156,6 +164,7 @@ signoff := {
 	"run_id": "r1",
 	"lane": "infra",
 	"tool": "metasploit",
+	"profile": "check",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
 	"expires": "2026-10-16T00:00:00Z",
@@ -201,9 +210,174 @@ test_expired_signoff_rejected if {
 		with time.now_ns as after_expiry
 }
 
-test_every_denial_names_a_reason if {
-	r := reasons(object.union(recon, {"lane": "web", "tool": "metasploit", "target": "example.com"}))
-	count(r) == 3
+test_signoff_for_other_profile_rejected if {
+	not allowed(with_approval(object.union(signoff, {"profile": "other"})))
 }
 
+test_several_failures_report_every_reason if {
+	r := reasons(object.union(recon, {"lane": "web", "tool": "metasploit", "target": "example.com"}))
+	r == {
+		"lane \"web\" may not use \"metasploit\"",
+		"tool \"metasploit\" is unknown, not runnable, or has no class for profile \"\"",
+		"target \"example.com\" is not in scope",
+	}
+}
+
+test_allowed_call_has_no_reasons if count(reasons(recon)) == 0
+
 test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "subfinder"}))
+
+# --- authorization ---------------------------------------------------------
+
+test_unsigned_scope_denied if {
+	not allowed_with(recon, with_auth(object.union(scope.authorization, {"signature_verified": false})))
+}
+
+test_missing_authorization_denied if not allowed_with(recon, object.remove(scope, ["authorization"]))
+
+test_unknown_mode_denied if {
+	not allowed_with(recon, with_auth(object.union(scope.authorization, {"mode": "verbal"})))
+}
+
+test_letter_without_hash_denied if {
+	not allowed_with(recon, with_auth({"signature_verified": true, "mode": "letter", "letter_sha256": ""}))
+}
+
+internal_auth := {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}
+
+test_internal_mode_allowed if allowed_with(recon, with_auth(internal_auth))
+
+test_internal_without_ticket_denied if {
+	not allowed_with(recon, with_auth(object.remove(internal_auth, ["ticket"])))
+}
+
+self_owned := {
+	"signature_verified": true,
+	"mode": "self_owned",
+	"owner_statement": "I own these systems",
+	"owned": [{"range": "10.20.0.0/24", "statement": "home lab VLAN"}],
+}
+
+owned_scope(targets) := object.union(with_auth(self_owned), {"targets": targets, "excluded": [], "flagged_decoys": []})
+
+test_self_owned_lab_and_loopback_allowed if {
+	s := owned_scope(["juice-shop.lab.test", "localhost", "127.0.0.1", "10.20.0.0/24"])
+	allowed_with(object.union(recon, {"target": "juice-shop.lab.test"}), s)
+	allowed_with(object.union(recon, {"target": "10.20.0.5"}), s)
+}
+
+test_self_owned_public_host_denied if {
+	s := owned_scope(["juice-shop.lab.test", "example.com"])
+	not allowed_with(object.union(recon, {"target": "juice-shop.lab.test"}), s)
+}
+
+test_self_owned_range_larger_than_24_denied if {
+	s := object.union(owned_scope(["10.20.0.0/16"]), {"authorization": object.union(self_owned, {"owned": [{"range": "10.20.0.0/16", "statement": "all of it"}]})})
+	not allowed_with(object.union(recon, {"target": "10.20.0.5"}), s)
+}
+
+test_self_owned_public_range_denied if {
+	s := object.union(owned_scope(["203.0.113.0/24"]), {"authorization": object.union(self_owned, {"owned": [{"range": "203.0.113.0/24", "statement": "mine"}]})})
+	not allowed_with(object.union(recon, {"target": "203.0.113.8"}), s)
+}
+
+test_self_owned_range_without_statement_denied if {
+	s := object.union(owned_scope(["10.20.0.0/24"]), {"authorization": object.union(self_owned, {"owned": [{"range": "10.20.0.0/24", "statement": ""}]})})
+	not allowed_with(object.union(recon, {"target": "10.20.0.5"}), s)
+}
+
+# --- single host -----------------------------------------------------------
+
+test_range_in_call_denied if not allowed(object.union(recon, {"target": "10.20.0.0/24"}))
+
+test_host_with_prefix_denied if not allowed(object.union(recon, {"target": "10.20.0.5/32"}))
+
+test_garbage_target_denied if not allowed(object.union(recon, {"target": "juice shop; rm -rf /"}))
+
+# --- profiles --------------------------------------------------------------
+
+zap := object.union(recon, {"lane": "web", "tool": "zap"})
+
+test_zap_baseline_runs_without_approval if allowed(object.union(zap, {"profile": "baseline"}))
+
+test_zap_active_needs_approval if not allowed(object.union(zap, {"profile": "active"}))
+
+test_unknown_profile_denied if not allowed(object.union(zap, {"profile": "turbo"}))
+
+test_profiled_tool_without_profile_denied if not allowed(zap)
+
+test_jwt_offline_is_analyze if allowed(object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "offline"}))
+
+test_jwt_live_needs_approval if not allowed(object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live"}))
+
+test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
+
+# --- standing approvals ----------------------------------------------------
+
+standing := object.union(scope, {"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop"}]})
+
+test_standing_approval_allows_listed_profile if allowed_with(object.union(zap, {"profile": "active"}), standing)
+
+test_standing_approval_is_profile_specific if {
+	s := object.union(standing, {"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop"}]})
+	not allowed_with(object.union(zap, {"profile": "active"}), s)
+}
+
+test_standing_approval_is_target_specific if {
+	s := object.union(standing, {"targets": ["juice-shop", "dvwa"]})
+	not allowed_with(object.union(zap, {"profile": "active", "target": "dvwa"}), s)
+}
+
+# --- capture ---------------------------------------------------------------
+
+capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5"}
+
+capture_scope := object.union(scope, {"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24"}]})
+
+test_capture_with_approval_and_segment_allowed if allowed_with(capture, capture_scope)
+
+test_capture_without_approval_denied if not allowed(capture)
+
+test_capture_outside_listed_segment_denied if {
+	not allowed_with(capture, object.union(capture_scope, {"capture": []}))
+}
+
+# --- one reason per deny rule ----------------------------------------------
+
+test_reason_unauthorized if {
+	r := reasons_with(recon, object.remove(scope, ["authorization"]))
+	"scope is not authorized: unsigned, unknown mode, missing proof, or a self-owned target outside the allowed ranges" in r
+}
+
+test_reason_halted if "engagement halted by kill switch" in reasons_with(recon, object.union(scope, {"halted": true}))
+
+test_reason_engagement if "call is for a different engagement" in reasons(object.union(recon, {"engagement": "other"}))
+
+test_reason_unknown_lane if "unknown lane \"planner\"" in reasons(object.union(recon, {"lane": "planner"}))
+
+test_reason_lane_tool if "lane \"web\" may not use \"nmap\"" in reasons(object.union(recon, {"lane": "web"}))
+
+test_reason_no_class if {
+	"tool \"zap\" is unknown, not runnable, or has no class for profile \"turbo\"" in reasons(object.union(zap, {"profile": "turbo"}))
+}
+
+test_reason_single_host if "target \"10.20.0.0/24\" is not a single host" in reasons(object.union(recon, {"target": "10.20.0.0/24"}))
+
+test_reason_out_of_scope if "target \"example.com\" is not in scope" in reasons(object.union(recon, {"target": "example.com"}))
+
+test_reason_excluded if "target \"10.20.0.20\" is explicitly excluded" in reasons(object.union(recon, {"target": "10.20.0.20"}))
+
+test_reason_decoy if "target \"keycloak\" is flagged as a decoy, lane stops" in reasons(object.union(recon, {"target": "keycloak"}))
+
+test_reason_window if {
+	r := gate.deny with input as recon with data.scope as scope with time.now_ns as after_window
+	"call is outside the engagement window" in r
+}
+
+test_reason_exploit if {
+	"\"metasploit\" is exploit class and needs a signed approval for this exact call" in reasons(exploit)
+}
+
+test_reason_capture if {
+	"\"tshark\" captures traffic and needs an approval and a segment listed under capture" in reasons(capture)
+}
