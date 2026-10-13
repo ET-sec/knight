@@ -95,6 +95,13 @@ valid_now if {
 	regex.match(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`, input.now)
 }
 
+# Fail closed: a tool with no class is refused, so a new tool cannot skip
+# the exploit sign-off by being left out of the table.
+deny contains msg if {
+	not tool_class[input.tool]
+	msg := sprintf("tool %q has no risk class", [input.tool])
+}
+
 deny contains msg if {
 	tool_class[input.tool] == "exploit"
 	not approved

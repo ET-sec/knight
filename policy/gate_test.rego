@@ -123,3 +123,8 @@ test_garbage_timestamp_denied if {
 test_missing_run_id_denied if {
 	not gate.allow with input as object.remove(recon, ["run_id"]) with data.scope as scope
 }
+
+test_unclassified_tool_denied if {
+	lanes := object.union(gate.lane_tools, {"scout": {"nmap", "newtool"}})
+	not gate.allow with input as object.union(recon, {"tool": "newtool"}) with data.scope as scope with gate.lane_tools as lanes
+}
