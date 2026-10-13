@@ -59,7 +59,7 @@ catalog:
       class: exploit
       status: current
       license: MIT
-      upstream: https://github.com/Azure/PyRIT
+      upstream: https://github.com/microsoft/PyRIT
       last_reviewed: 2026-10-13
     mcp-scan:
       lanes: [mcp]
@@ -68,6 +68,7 @@ catalog:
       license: Apache-2.0
       upstream: https://github.com/invariantlabs-ai/mcp-scan
       last_reviewed: 2026-10-13
+      notes: run local-only; remote analysis sends tool names and descriptions to a third party
     nuclei:
       lanes: [infra]
       class: scan
