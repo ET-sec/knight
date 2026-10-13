@@ -1,0 +1,69 @@
+# Engagement kit
+
+> **Template only.** This is not legal advice and no lawyer has reviewed these templates. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
+
+Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Secure Hash Algorithm 256 (SHA-256), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR).
+
+These templates are the paperwork around a Knight engagement. They are written in plain English and drafted with reference to public testing guidance: NIST SP 800-115, PTES, the PCI DSS penetration testing guidance, the FedRAMP penetration test guidance and TIBER-EU. None of them satisfies any regulation by itself. Whether an engagement meets a given regime is decided by the organization, its assessor and its regulator ([../docs/standards.md](../docs/standards.md)).
+
+Every template leaves governing law and jurisdiction blank as `[governing law: ________]`. Fill-in fields look like `[Client legal name]`. Example parties are called Example Corp.
+
+## The templates
+
+| Template | Use it to | Signed by |
+|----------|-----------|-----------|
+| [authorization-letter.md](authorization-letter.md) | Record the system owner's written permission and the signer's authority to grant it | The client's authorized signatory, and the tester |
+| [rules-of-engagement.md](rules-of-engagement.md) | Agree targets, exclusions, windows, techniques, stop conditions, contacts and data handling | Both parties |
+| [scope-worksheet.md](scope-worksheet.md) | Run the interview that `knight init` turns into a scope file | The operator, checked by the client contact |
+| [third-party-checklist.md](third-party-checklist.md) | Check hosting, cloud, SaaS and model provider testing rules before any target is listed | The operator |
+| [data-handling.md](data-handling.md) | Agree how evidence, captures and credentials are stored, kept, held and destroyed | Both parties |
+| [findings-report.md](findings-report.md) | Write the full and sanitized report, with a reproduce block per finding and a "not tested and why" section | The tester of record |
+| [cleanup-attestation.md](cleanup-attestation.md) | State what Knight changed and how each change was reverted | The tester of record, acknowledged by the client |
+
+## Order of use
+
+1. Third-party checklist, so every hosting and provider rule is known before targets are fixed.
+2. Scope worksheet, filled in with the client contact.
+3. Rules of engagement and data handling, agreed and signed.
+4. Authorization letter, signed by someone with authority over every target.
+5. `knight init` builds the scope file from the worksheet. The operator signs it.
+6. The engagement runs.
+7. Cleanup attestation, then the findings report.
+
+## How the templates map to the scope file
+
+The scope file is described in [../docs/scope.md](../docs/scope.md) and checked against [../schemas/scope.schema.json](../schemas/scope.schema.json). The policy gate ([../policy/gate.rego](../policy/gate.rego)) reads it on every tool call. The table shows where each scope field comes from.
+
+| Scope field | Comes from | Read by the gate today |
+|-------------|------------|------------------------|
+| `engagement` | Scope worksheet, section 1; the engagement id on the authorization letter and rules of engagement | Yes. Every call must name the same id |
+| `operator` | Scope worksheet, section 2 | Yes. Per-call approvals must be signed by this identity |
+| `halted` | Set to `false` by `knight init`; the kill switch | Yes. Anything other than a literal `false` halts every call |
+| `window.start`, `window.end` | Rules of engagement, section 4; scope worksheet, section 3 | Yes, on the gate's own clock |
+| `authorization.mode` | Scope worksheet, section 9 | Yes |
+| `authorization.letter_sha256` | SHA-256 hash of the signed authorization letter together with the signed rules of engagement (mode `letter`) | Yes. Must be present for mode `letter` |
+| `authorization.approver`, `authorization.ticket` | Internal approver and change ticket (mode `internal`) | Yes. Both must be present for mode `internal` |
+| `authorization.owner_statement`, `authorization.owned` | Ownership statement and owned private ranges (mode `self_owned`) | Yes. Every target must be loopback, the bundled lab, or a listed private range no larger than a /24 (IPv4) or /120 (IPv6) |
+| `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, IP addresses or CIDR ranges; each call names one host |
+| `excluded` | Authorization letter, schedule B; rules of engagement, section 3; scope worksheet, section 5 | Yes. Wins over `targets` |
+| `flagged_decoys` | Scope worksheet, section 6 | Yes. The lane stops at a decoy |
+| `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment |
+| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement |
+| `white_cell`, `source_ips` | Rules of engagement, section 7 | Planned |
+| `limits` | Rules of engagement, section 5 | Planned |
+| `model_policy`, `ai_endpoints` | Third-party checklist, section 4; data handling, section 5 | Planned |
+| `capture_consent` | Authorization letter, section 4 | Planned |
+
+The scope file never vouches for itself. The harness verifies the operator's signature over the file and sets `authorization.signature_verified`; the gate refuses any scope where that field is not `true`. The harness check is planned for milestone M1 ([../docs/roadmap.md](../docs/roadmap.md)).
+
+## Open legal questions
+
+The questions a lawyer would need to answer about these templates, including interception law for capture, safe harbor wording, data protection roles and export controls, are listed in [../LIMITATIONS.md](../LIMITATIONS.md).
+
+## Sources
+
+- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B (Rules of Engagement template): https://csrc.nist.gov/pubs/sp/800/115/final
+- PTES, Pre-engagement Interactions: http://www.pentest-standard.org/index.php/Pre-engagement
+- PCI Security Standards Council, Information Supplement: Penetration Testing Guidance: https://listings.pcisecuritystandards.org/documents/Penetration-Testing-Guidance-v1_1.pdf
+- FedRAMP Penetration Test Guidance: https://www.fedramp.gov/resources/documents/CSP_Penetration_Test_Guidance.pdf
+- European Central Bank, TIBER-EU framework: https://www.ecb.europa.eu/paym/cyber-resilience/tiber-eu/html/index.en.html

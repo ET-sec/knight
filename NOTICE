@@ -1,0 +1,6 @@
+Knight
+Copyright 2026 Emmanuel Tigoue
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+It includes no third-party code. The tools Knight runs are installed separately
+and keep their own licenses, listed in catalog/tools.yaml.

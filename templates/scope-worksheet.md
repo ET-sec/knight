@@ -1,0 +1,121 @@
+# Scope worksheet
+
+> **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
+
+Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
+
+This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned for milestone M1) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
+
+**Governing law for the engagement documents:** `[governing law: ________]`
+
+---
+
+## 1. Engagement
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| What is the engagement id? Use the same id on the letter and the rules of engagement. | `[engagement id]` | `engagement` |
+| Who is the client? | `[Client legal name]` | Not in the scope file; on the letter |
+
+## 2. Operator and tester of record
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Whose signing identity approves exploit and capture steps? | `[operator identity]` | `operator` |
+| Who is the tester of record who signs the report? | `[full name]` | Recorded with the run and the report |
+
+## 3. Window
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| When may testing start? Give date, time and time zone offset. | `[YYYY-MM-DDThh:mm:ss+hh:mm]` | `window.start` |
+| When must testing end? | `[timestamp]` | `window.end` |
+
+The gate checks the window on its own clock. A call one second after `window.end` is refused.
+
+## 4. Targets
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | `[list]` | `targets` |
+| For each target, who owns or controls it? | `[list]` | Checked against the third-party checklist |
+
+Each tool call names one host. The harness expands ranges into one call per host so exclusions and decoys are checked for every address.
+
+## 5. Exclusions
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Which hosts or ranges inside the targets must never be touched? | `[list]` | `excluded` |
+
+Exclusions win over targets. If an excluded system is named by hostname, also list its addresses, because the gate compares addresses as networks.
+
+## 6. Decoys
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Has the client planted decoys, honeypots or canaries that Knight should stop at if it reaches them? | `[list, or none disclosed]` | `flagged_decoys` |
+
+## 7. Capture
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Does the authorization letter permit traffic capture? | `[yes / no]` | |
+| If yes, on which segments? | `[list]` | `capture` |
+| What consent reference covers each segment? | `[list]` | `capture_consent` (planned) |
+
+Leave `capture` empty unless section 4 of the authorization letter names the segment.
+
+## 8. Standing approvals
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. | `[list]` | `standing_approvals` |
+
+An entry without a profile matches only calls that name no profile. Anything not listed needs a signed approval for the exact call.
+
+## 9. Authorization mode
+
+Pick one. The gate refuses a scope whose proof for the chosen mode is missing.
+
+| Mode | When to use it | Questions | Scope fields |
+|------|----------------|-----------|--------------|
+| `letter` | A consultant or third party testing for a client | What is the SHA-256 hash of the signed authorization letter and the signed rules of engagement? | `authorization.mode: letter`, `authorization.letter_sha256` |
+| `internal` | An in-house team testing its own organization | Who approved the test, and what is the change or engagement ticket id? | `authorization.mode: internal`, `authorization.approver`, `authorization.ticket` |
+| `self_owned` | An individual testing systems they own, or the bundled lab | What is your ownership statement? Which private ranges do you own, each with its own statement? | `authorization.mode: self_owned`, `authorization.owner_statement`, `authorization.owned` |
+
+In `self_owned` mode every target must be loopback, a `*.lab.test` host from the bundled lab, or a private range no larger than a /24 (IPv4) or /120 (IPv6) listed under `authorization.owned` with its own statement. A private address on its own is not treated as owned.
+
+Do not write `authorization.signature_verified` in the file. The harness sets it after it checks the operator's signature.
+
+## 10. Planned fields
+
+The schema accepts these today and the gate does not read them yet. Answer them so the record is complete.
+
+| Question | Answer | Scope field |
+|----------|--------|-------------|
+| What rate and spend limits apply? | `[values]` | `limits` |
+| Which source IP addresses will be announced to the client? | `[list]` | `source_ips` |
+| Who can confirm or stop the test on the client side? | `[names and contacts]` | `white_cell` |
+| May target data reach a hosted model, and which ones? | `[local_only / allowlist]` | `model_policy` |
+| Which chat or AI endpoints are in scope, which provider sits behind each, and has the client accepted the provider risk? | `[list]` | `ai_endpoints` |
+| Which test accounts may Knight sign in as? Give vault handles, never passwords. | `[list]` | `accounts` |
+| Which assets are crown jewels, standard or low value? | `[list]` | `assets` |
+
+## 11. Review
+
+- [ ] Every target appears in schedule A of the authorization letter, or in the internal approval, or is self owned as defined above.
+- [ ] Every exclusion and decoy is listed, with addresses for hostnames.
+- [ ] The window matches the rules of engagement.
+- [ ] Capture segments match the letter.
+- [ ] Standing approvals match the rules of engagement.
+- [ ] The third-party checklist is complete for every target.
+- [ ] The client contact has checked this worksheet: `[name]`, `[date]`.
+
+---
+
+## Sources
+
+- NIST SP 800-115, Technical Guide to Information Security Testing and Assessment, Appendix B: https://csrc.nist.gov/pubs/sp/800/115/final
+- PTES, Pre-engagement Interactions (scoping): http://www.pentest-standard.org/index.php/Pre-engagement
+- PCI Security Standards Council, Information Supplement: Penetration Testing Guidance (scoping and segmentation): https://listings.pcisecuritystandards.org/documents/Penetration-Testing-Guidance-v1_1.pdf

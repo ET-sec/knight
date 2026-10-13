@@ -1,0 +1,30 @@
+name: Feature or tool proposal
+description: Propose a change, a new lane, or a new tool for the catalog.
+labels: [proposal]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Proposals that add a way around the policy gate, the scope, approvals or the kill switch are closed (decision 0008).
+        To add a tool, read docs/maintenance.md, "Swapping or adding a tool", first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What a tester cannot do today, and why it matters.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: For a tool, include its lane, the risk class of each profile, its license and upstream URL.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Safety
+      description: How the gate, approvals and the out-of-scope list apply to this change.
+    validations:
+      required: true

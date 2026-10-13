@@ -1,0 +1,42 @@
+name: Bug report
+description: Something in Knight does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems in Knight go through private vulnerability reporting, not here.
+        Do not paste credentials, real target names, addresses or captured data.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did
+      description: Commands and inputs, with targets replaced by example.com or documentation addresses.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Include the gate's refusal reasons or the error output.
+    validations:
+      required: true
+  - type: checkboxes
+    id: authorized
+    attributes:
+      label: Authorization
+      options:
+        - label: Any testing behind this report was against systems I own or was authorized to test.
+          required: true
