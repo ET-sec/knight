@@ -1,6 +1,6 @@
 # Threat landscape research for Knight (2025 to October 2026)
 
-Status: research, 2026-10-13. Every factual claim carries a source link. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED. Knight lanes named here come from `docs/ARCHITECTURE.md` section 10.
+Status: research, 2026-10-13. Every factual claim carries a source link. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED. Knight lanes named here come from `docs/architecture.md` section 10.
 
 Acronyms used: ATT&CK (MITRE Adversarial Tactics, Techniques and Common Knowledge), ATLAS (MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems), CTID (MITRE Center for Threat-Informed Defense), AEL (ATT&CK Evaluations Library), KEV (CISA Known Exploited Vulnerabilities catalog), CISA (Cybersecurity and Infrastructure Security Agency), DBIR (Verizon Data Breach Investigations Report), GTIG (Google Threat Intelligence Group), MDDR (Microsoft Digital Defense Report), MFA (multi-factor authentication), SSO (single sign-on), OAuth (Open Authorization), SaaS (software as a service), CI/CD (continuous integration and continuous delivery), MCP (Model Context Protocol), LLM (large language model), RCE (remote code execution), VPN (virtual private network), EDR (endpoint detection and response), IdP (identity provider), AiTM (adversary in the middle), DPRK (Democratic People's Republic of Korea, North Korea).
 
@@ -14,7 +14,7 @@ Acronyms used: ATT&CK (MITRE Adversarial Tactics, Techniques and Common Knowledg
 
 ## Top techniques table
 
-Lane key: scout, web, identity, ai, mcp, infra, cicd, cloud-audit, re. GAP means no lane or tool in `ARCHITECTURE.md` section 10 exercises it today. PARTIAL means a lane exists but the listed tools do not test this technique.
+Lane key: scout, web, identity, ai, mcp, infra, cicd, cloud-audit, re. GAP means no lane or tool in `architecture.md` section 10 exercises it today. PARTIAL means a lane exists but the listed tools do not test this technique.
 
 | # | Technique | ATT&CK / ATLAS id | Evidence source | Knight lane or GAP |
 |---|-----------|-------------------|-----------------|--------------------|

@@ -31,7 +31,7 @@ Research date: 2026-10-13. Scope: offensive security testing regimes, procuremen
 
 ## Procurement checklist
 
-What a security, legal and procurement review will ask of a tool that runs inside the network and calls an AI model. Items marked with a Knight status from the current `PLAN.md` and `ARCHITECTURE.md`.
+What a security, legal and procurement review will ask of a tool that runs inside the network and calls an AI model. Items marked with a Knight status from the current `roadmap.md` and `architecture.md`.
 
 **Who stands behind it**
 - Legal entity, support terms, security contact, vulnerability response time. Knight: `SECURITY.md` planned, no entity or support statement. An open source project with no vendor cannot hand over a SOC 2 report or sign an MSA indemnity; buyers then fall back to code-level evidence (below) and their own risk acceptance.
@@ -87,7 +87,7 @@ What a security, legal and procurement review will ask of a tool that runs insid
 
 ## Gaps in Knight
 
-Ranked by how likely each is to block procurement or an audit. Section references are to `PLAN.md` (P) and `ARCHITECTURE.md` (A).
+Ranked by how likely each is to block procurement or an audit. Section references are to `roadmap.md` (P) and `architecture.md` (A).
 
 | # | Gap | Why it blocks | Concrete change | Touches |
 |---|-----|---------------|-----------------|---------|

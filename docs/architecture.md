@@ -1,8 +1,8 @@
 # Knight architecture
 
-Status: design, 2026-10-13. Nothing here is claimed as built unless the milestone table in `PLAN.md` says so.
+Status: design, 2026-10-13. Nothing here is claimed as built unless the milestone table in [roadmap.md](roadmap.md) says so. Standards language follows [standards.md](standards.md); decision logic is in [how-knight-decides.md](how-knight-decides.md).
 
-Knight is an open source, threat-informed red team agent. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps a legal-grade evidence chain, and scores itself against the defender's detections.
+Knight is an open source, threat-informed red team agent. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps an evidence chain built for audit review, and scores itself against the defender's detections.
 
 ## 1. Design principles
 
@@ -77,7 +77,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 |---|-------|-------|
 | 1 | Typed parsing with caps | Instructions hidden in banners, headers, page text |
 | 2 | Quarantined reader (dual-LLM pattern) | Instructions in prose the planner needs summarized |
-| 3 | Taint tracking (CaMeL style) | A target-supplied value becoming a new target or argument |
+| 3 | Reference-only arguments and taint marks (ideas from the CaMeL design, without its fixed-plan guarantee, since Knight replans) | A target-supplied value becoming a new target or argument |
 | 4 | Policy gate, out of process, fail closed | Out-of-scope calls, unapproved exploits, forged approvals |
 | 5 | Network egress allowlist per lane container | A fully hijacked lane with the gate bypassed |
 | 6 | Canary credential + independent monitor (Falco) | Silent misbehavior; halts the run |
@@ -216,7 +216,7 @@ All images are multi-architecture (amd64 + arm64). CI tests all three platforms.
 ## 13. Engagement lifecycle
 
 1. `knight init`: scope worksheet, authorization letter hash, rules of engagement, white cell contacts, source IPs announced.
-2. Recon, classify, decide, exploit, verify (see `PLAN.md` section 4).
+2. Recon, classify, decide, exploit, verify (see `roadmap.md` section 4).
 3. Stop conditions at any time: halt, real attacker found (stop and escalate), sensitive data found (prove by metadata only), fragile system behavior (back off).
 4. Cleanup: every change Knight made is reverted from its change log; cleanup attestation generated.
 5. Report: findings, evidence chain, Joust score, ATT&CK and ATLAS mapping, exports (Markdown, HTML, PDF, SARIF, JSON).
@@ -272,7 +272,7 @@ Built against NIST SP 800-207: no request is trusted because of where it comes f
 
 ### Single-operator mode
 
-The same model with smaller parts: local Keycloak or a local passkey, vault PKI instead of SPIRE, everything on one machine. Security properties are identical; only the number of moving parts changes.
+The same model with smaller parts: local Keycloak or a local passkey, vault PKI instead of SPIRE, everything on one machine. Solo mode is weaker in specific ways, listed in section 23.
 
 ## 18. Scale
 
@@ -427,3 +427,15 @@ Knight writes every trace once, in the OpenTelemetry GenAI format. Where it goes
 - Team, or anyone who wants dashboards: Langfuse (it accepts OpenTelemetry), Datadog, Honeycomb, Grafana Tempo or any other backend.
 
 Langfuse is the recommended viewer. It is not the default because a self-hosted Langfuse brings its own database, ClickHouse, Redis and object storage, which is too heavy for a first run. The audit chain, which is the record of truth, does not depend on any of them.
+
+## 24. Container privileges
+
+The real risk with Docker is the daemon: anything that can talk to the Docker socket can become root on the host. Knight's runner starts lane containers, so it is designed around that.
+
+- **Rootless by default.** Solo mode runs on rootless Podman or rootless Docker. The runner and every lane run as an unprivileged user; a container escape lands as that user, not root.
+- **The socket is never mounted into a container.** Lanes cannot start other containers.
+- **Every lane container:** non-root user, read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network, seccomp profile, memory, CPU and process limits. The scout lane alone receives `NET_RAW` and `NET_ADMIN` for raw scans, and only when the scope allows them.
+- **Stronger isolation on request:** gVisor or Kata Containers as the container runtime for lanes that touch hostile content (web, ai, mcp); a disposable VM for the reverse engineering lane.
+- **Kubernetes for team mode, not as a requirement.** A Helm chart deploys the control plane and runners with Pod Security Standards set to `restricted`, one namespace per engagement, NetworkPolicies generated from the scope, and RuntimeClass for gVisor. Kubernetes adds isolation and scheduling for teams that already run it; it is not needed to run Knight safely.
+
+`knight doctor` reports whether the runtime is rootless and refuses exploit-class work on a rootful runtime unless the operator passes `--allow-rootful` and the choice is written to the audit log.

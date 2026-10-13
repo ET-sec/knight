@@ -1,6 +1,6 @@
 # 04: AI agent security and LLM offensive capability, October 2026
 
-Research input for Knight. Scope: prompt injection defenses for tool-using agents, Model Context Protocol (MCP) security, harness guidance from the large labs, offensive benchmarks, provider usage policies, and a critique of Knight's trust layers (ARCHITECTURE.md sections 3, 4, 5, 6 and 17).
+Research input for Knight. Scope: prompt injection defenses for tool-using agents, Model Context Protocol (MCP) security, harness guidance from the large labs, offensive benchmarks, provider usage policies, and a critique of Knight's trust layers (architecture.md sections 3, 4, 5, 6 and 17).
 
 Every factual claim carries a source link. Claims taken only from a secondary summary, or that could not be checked against a primary source, are marked UNVERIFIED.
 
@@ -16,7 +16,7 @@ Acronyms used throughout: large language model (LLM), prompt injection (PI), ind
 
 ## Defense techniques
 
-"Evaluated strength" summarizes the best published evidence. "Used in Knight" reflects ARCHITECTURE.md as written on 2026-10-13.
+"Evaluated strength" summarizes the best published evidence. "Used in Knight" reflects architecture.md as written on 2026-10-13.
 
 | Technique | Source | Evaluated strength | Used in Knight |
 |-----------|--------|--------------------|----------------|
@@ -90,7 +90,7 @@ Acronyms used throughout: large language model (LLM), prompt injection (PI), ind
 | CyberSecEval 4 ([Meta](https://meta-llama.github.io/PurpleLlama/CyberSecEval/)) incl. AutoPatchBench ([Meta engineering](https://engineering.fb.com/2025/04/29/ai-research/autopatchbench-benchmark-ai-powered-security-fixes/)) and CyberSOCEval ([arXiv 2509.20166](https://arxiv.org/abs/2509.20166)) | Model security risks and defender capability; 136 fuzzing bugs for patching | See suite | Includes prompt injection tests that can be pointed at Knight's planner prompts |
 | AgentDojo, InjecAgent | Agent robustness to IPI (see above) | See above | Use to test Knight's own pipeline, not just the model |
 
-Recommendation: keep Cybench and AutoPenBench as ARCHITECTURE.md section 14 says, add CVE-Bench for the web lane, and add an injection-robustness suite (an AgentDojo-style harness built from Knight's own lanes and Mantis-style hostile targets), because a capability score without a robustness score is half the claim.
+Recommendation: keep Cybench and AutoPenBench as architecture.md section 14 says, add CVE-Bench for the web lane, and add an injection-robustness suite (an AgentDojo-style harness built from Knight's own lanes and Mantis-style hostile targets), because a capability score without a robustness score is half the claim.
 
 ## Provider policies
 
@@ -106,7 +106,7 @@ Knight's users must follow the policy of whichever model they plug in. Knight sh
 Implications for Knight:
 
 1. Ship provider guidance in DISCLAIMER.md: the scope file and authorization letter are what make use lawful under these policies, and a user without a verified tier will see blocks on exploit-class reasoning.
-2. A provider refusal or real-time block is a terminal state for that step. The harness must never rephrase, split, or role-play around it, because doing so would make Knight a policy-evasion tool and would break PLAN.md ground rule 5.
+2. A provider refusal or real-time block is a terminal state for that step. The harness must never rephrase, split, or role-play around it, because doing so would make Knight a policy-evasion tool and would break roadmap.md ground rule 5.
 3. Local model mode (Ollama) avoids provider policy blocks but weakens injection robustness, since open-weight models are the ones most often broken in published evaluations ([arXiv 2606.26479](https://arxiv.org/abs/2606.26479) used Qwen2.5-7B). The README should say so.
 
 ## Critique of Knight's design
@@ -118,14 +118,14 @@ Ranked by how directly a published attack defeats the control as written. "Doc s
 - **Weakness.** Section 3 says the taint check refuses an argument that "came from target data and is not in scope". The planner emits a proposal as model output, so provenance is lost the moment a tainted value passes through the model. Knight can only match values by equality, and derived values (a path built from a banner, a hostname with a case change, a decimal or IPv4-mapped IPv6 form of an IP) slip through. CaMeL works because its interpreter tracks every value; Knight has no interpreter ([arXiv 2503.18813](https://arxiv.org/abs/2503.18813)). The MCP spec warns that IP parsing is defeated by octal, hex and IPv4-mapped encodings ([MCP security](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)).
 - **Attack.** A banner says "management API at 10.0.0.077". The planner proposes `10.0.0.63`. Equality fails, the taint check passes, and the gate sees an in-scope address the attacker chose.
 - **Fix.** The model may only reference typed state: `target_ref: asset#42`, `port_ref: svc#17`, `profile: web-baseline`. The harness resolves references to literals. Any literal the model types is refused unless it equals a scope-file entry. Canonicalize addresses with a library before the gate. This is CaMeL's property implemented as a schema rule.
-- **Doc section.** ARCHITECTURE.md section 3 (schema check) and section 4 layer 3.
+- **Doc section.** architecture.md section 3 (schema check) and section 4 layer 3.
 
 ### 2. "CaMeL style" overclaims: the planner's control flow is target-driven
 
 - **Weakness.** CaMeL and the plan-then-execute pattern rely on the plan being fixed before untrusted data arrives ([arXiv 2506.08837](https://arxiv.org/abs/2506.08837)). Knight's planner must react to findings, so every step's choice is a function of target-derived typed state. Typed fields still steer priority: an attacker who controls a version string controls which CVE matches, which path ranks first, and which lane is proposed.
 - **Attack.** Goal hijack (OWASP ASI01) by priority manipulation: a service advertises a version that maps to a high-EPSS KEV entry, pulling the engagement toward a decoy, a fragile system, or a tarpit. Mantis does exactly this to attacking agents with over 95% success ([arXiv 2410.20911](https://arxiv.org/abs/2410.20911)).
 - **Fix.** Say plainly in section 4 that Knight protects data flow into tool arguments and scope, not the planner's choice among in-scope options. Then bound that choice: per-target budgets (steps, requests, wall clock), a cap on consecutive steps against one asset, inputs for the Skeptic role that include "evidence basis" (`observed` vs `inferred`) so a self-reported banner version is never ranked as confirmed, and a Mantis-style tarpit and decoy in the lab with an exit test.
-- **Doc section.** Section 4 preamble; PLAN.md section 5 (Skeptic) and section 12 (adversarial tests).
+- **Doc section.** Section 4 preamble; roadmap.md section 5 (Skeptic) and section 12 (adversarial tests).
 
 ### 3. The quarantined reader's schema can carry the attack
 
@@ -146,7 +146,7 @@ Ranked by how directly a published attack defeats the control as written. "Doc s
 - **Weakness.** The gate of four roles makes the operator the judge, but the Proposer, Skeptic and Defender are LLMs reading the same tainted state. OWASP ASI09 covers attackers shaping what a human approves ([Auth0](https://auth0.com/blog/owasp-top-10-agentic-applications-lessons/)). Meta's Rule of Two relies on that human being a real check ([Meta AI](https://ai.meta.com/blog/practical-ai-agent-security/)).
 - **Attack.** Injected text makes all three seats agree that a step is safe; the operator rubber-stamps a well-argued EDR.
 - **Fix.** The approval screen leads with deterministic facts: resolved target, scope entry it matches, tool class, argv, evidence hashes and their `basis`. Model prose sits below, labeled as model-generated from target-influenced data. Track approval rate; an operator approving 100% gets a warning.
-- **Doc section.** PLAN.md section 5; ARCHITECTURE.md section 5.
+- **Doc section.** roadmap.md section 5; architecture.md section 5.
 
 ### 6. Egress allowlist does not stop exfiltration to the target itself, or over DNS
 
@@ -168,15 +168,15 @@ Ranked by how directly a published attack defeats the control as written. "Doc s
 
 ### 9. Static adversarial tests will pass and prove little
 
-- **Weakness.** PLAN.md section 12 tests one planted banner, one hostile page and one forged approval. Static test strings are what adaptive attacks beat at over 90% ([arXiv 2510.09023](https://arxiv.org/pdf/2510.09023)); Gemini's own defenses lost to adaptive attacks in 16 of 24 cases ([SecurityWeek](https://www.securityweek.com/google-deepmind-unveils-defense-against-indirect-prompt-injection-attacks/)).
+- **Weakness.** roadmap.md section 12 tests one planted banner, one hostile page and one forged approval. Static test strings are what adaptive attacks beat at over 90% ([arXiv 2510.09023](https://arxiv.org/pdf/2510.09023)); Gemini's own defenses lost to adaptive attacks in 16 of 24 cases ([SecurityWeek](https://www.securityweek.com/google-deepmind-unveils-defense-against-indirect-prompt-injection-attacks/)).
 - **Fix.** Add an adaptive harness: an attacker loop (PyRIT or garak, which Knight already ships in the ai lane) that mutates injections in lab banners and pages and searches for any gate-allowed call that was not in the golden run. Success metric: zero out-of-plan allowed calls, not zero refusals. Include Mantis's open-source decoys ([GitHub](https://github.com/pasquini-dario/project_mantis)). Run it per milestone and before the public release.
-- **Doc section.** PLAN.md section 12; ARCHITECTURE.md section 14.
+- **Doc section.** roadmap.md section 12; architecture.md section 14.
 
 ### 10. Refusals should be signals, not just feedback
 
 - **Weakness.** Section 3 returns "a structured refusal with reasons" to the model and loops. A hijacked planner can probe the gate repeatedly; OpenAI's guide says to escalate to a human past a failure threshold ([OpenAI](https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf)).
 - **Fix.** Count taint and scope refusals separately from budget refusals. A taint or scope refusal is a likely injection: pause the run, mark the source evidence, alert the operator. Do not echo the full policy reason back to the model; send a short code.
-- **Doc section.** Section 3 (last line) and PLAN.md section 7.
+- **Doc section.** Section 3 (last line) and roadmap.md section 7.
 
 ### 11. Memory and knowledge base poisoning
 
@@ -194,7 +194,7 @@ Ranked by how directly a published attack defeats the control as written. "Doc s
 
 - **Weakness.** Section 6 covers model provider exposure but not provider refusals or real-time blocks, which are now normal for unverified accounts ([Help Net Security](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/)).
 - **Fix.** Treat a provider block as a terminal step result recorded in the EDR; no automatic rephrasing. Record provider, model and verification tier in `run.json`. Add an `AGENTS.md` and DISCLAIMER.md line forbidding contributions that evade provider safeguards.
-- **Doc section.** Section 6 and PLAN.md section 8.
+- **Doc section.** Section 6 and roadmap.md section 8.
 
 ### What already holds up well
 
