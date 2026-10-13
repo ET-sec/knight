@@ -268,3 +268,32 @@ Scaling is horizontal on the execution plane:
 Exfiltration testing never moves real data. Knight plants a canary file of synthetic records and measures whether, how fast and through which channel it can leave, capped in size. Proof of reach is metadata and hashes.
 
 No separate high-throughput plugin is planned. If a deployment ever measures the control plane as the bottleneck, the first steps are read replicas and a message broker, in that order.
+
+## 19. Communication styles
+
+### How Knight's own parts talk
+
+| Path | Style | Why |
+|------|-------|-----|
+| Operator and integrations to API | REST over HTTPS, OpenAPI spec | Simple, cacheable, every tool speaks it |
+| Live run view in CLI or web UI | Server-Sent Events (SSE) | Server to client stream only; simpler than WebSockets and passes through proxies |
+| Runner to control plane | HTTPS long polling over mTLS (runner always initiates) | Keeps runners free of inbound ports; gRPC streaming is the upgrade path if measured need appears |
+| Harness to lanes | MCP: stdio for local lanes, Streamable HTTP for remote runners | One standard tool boundary per lane |
+| Knight to the outside (Slack, Teams, Telegram, SIEM, ticketing) | Outbound webhooks, HMAC signed, timestamped, retried with backoff | Notifications for approval requests, halts, findings |
+| Detections into the Joust | Pull from SIEM APIs; optional signed inbound webhook from Falco, Squire or similar | Pull is the default because it needs no open port |
+
+Inbound webhooks never carry authority. A chat message can say an approval is waiting; the approval itself happens in Knight with a WebAuthn signature.
+
+### What Knight tests on targets
+
+| Style | Common flaws | Lane and tools |
+|-------|--------------|----------------|
+| REST and OpenAPI | Broken object and function level authorization, mass assignment | web: ZAP, schemathesis |
+| GraphQL | Introspection left on, query depth abuse, batching to bypass rate limits | web: ZAP, graphql-cop |
+| WebSockets | Cross-site WebSocket hijacking, no auth after the upgrade, message injection | web: ZAP, Burp |
+| Server-Sent Events | Missing auth on the stream, data leaks across users | web |
+| Webhooks (target receives) | No signature check, replay accepted, oversized payloads | web |
+| Webhooks (target sends to a URL you register) | SSRF (server-side request forgery) to internal services and cloud metadata | web, verified through the canary listener |
+| gRPC | Server reflection left on, missing per-method authorization, plaintext | web: grpcurl |
+| Message brokers (Kafka, RabbitMQ, MQTT, Redis, NATS) | Unauthenticated access, readable or writable topics that privileged workers consume | infra: nmap, nuclei |
+| MCP (JSON-RPC) | Tool poisoning, token passthrough, missing authorization | mcp: mcp-scan, fuzz harness |
