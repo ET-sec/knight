@@ -1,0 +1,32 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css">
+<style>
+.wrap{display:grid;grid-template-columns:1fr 380px;gap:36px;margin-top:30px}
+.meta{display:flex;gap:28px;margin-top:22px;font-family:'JetBrains Mono',monospace;font-size:15px;color:var(--sub)}
+.meta b{color:var(--text);font-weight:500}
+.step{display:grid;grid-template-columns:56px 200px 1fr;background:var(--node);border:1.5px solid var(--stroke);border-radius:6px}
+.step+.ln{height:18px;margin-left:27px;border-left:2.5px solid var(--green)}
+.step .n{font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:700;display:flex;align-items:center;justify-content:center;border-right:1.5px solid var(--stroke)}
+.step .h{padding:14px 16px;font-size:18px;font-weight:600}
+.step .t{padding:14px 18px;font-size:15.5px;color:var(--sub);line-height:1.45}
+.step .t.m{font-family:'JetBrains Mono',monospace;font-size:14px;color:var(--text)}
+.side .box{margin-bottom:16px}
+.side li{font-size:15.5px;color:var(--sub);margin:8px 0 0 18px;line-height:1.4}
+</style></head><body>
+<h1>Reverse engineering lane: inside a sealed room</h1>
+<p class="lede">Unknown binaries are opened in a disposable virtual machine with no network. Only typed findings come out.</p>
+<div class="meta"><span>target <b>lab binary agent-updater</b></span><span>tool <b>ghidra, rea</b></span><span>class <b>analyze</b></span><span>approval <b>not needed for this class</b></span></div>
+<div class="wrap"><div>
+<div class="step" style="border-color:var(--orange)"><div class="n o">1</div><div class="h o">Proposal</div><div class="t m">lane=re tool=rea target=artifact#5 profile=strings-and-imports</div></div><div class="ln"></div>
+<div class="step" style="border-color:var(--green)"><div class="n g">2</div><div class="h g">Gate</div><div class="t">Lane may use the tool, target in scope and not a decoy, inside the window, run not halted</div></div><div class="ln"></div>
+
+<div class="step"><div class="n g">3</div><div class="h">Run</div><div class="t">The binary is copied into a fresh VM; REA and Ghidra list strings, imports and functions; the VM is destroyed afterward</div></div><div class="ln"></div>
+<div class="step"><div class="n g">4</div><div class="h">Typed fields</div><div class="t m">string at offset 0x4a10 matches an API key pattern, value redacted, import of an HTTP client, basis: observed</div></div><div class="ln"></div>
+<div class="step"><div class="n g">5</div><div class="h">Verify</div><div class="t">A second pass with a different tool finds the same string at the same offset</div></div><div class="ln"></div>
+<div class="step" style="border-color:var(--bone)"><div class="n b">6</div><div class="h b">Report line</div><div class="t">High. Hardcoded credential in a shipped binary. CWE-798. Validated by a reviewer before the report is signed.</div></div>
+</div><div class="side">
+<div class="box"><h3>What keeps this lane contained</h3><ul><li>No network from the VM</li><li>Version-pinned tools, scanned before use</li><li>Secrets are hashed and redacted, never copied out</li></ul></div>
+<div class="box"><h3>Evidence kept</h3><p>Raw output under its SHA-256 hash, the argument hash, tool version, coverage and limits, and an audit log entry for every gate decision.</p></div>
+<div class="box"><h3>More detail</h3><p class="mono" style="font-size:14px;color:var(--green)">docs/tools/reverse-engineering.md</p></div>
+</div></div>
+<div class="foot"><span>Knight / lanes / re</span><span>example on the bundled lab; names and values are illustrative</span></div>
+</body></html>

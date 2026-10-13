@@ -1,0 +1,32 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css">
+<style>
+.wrap{display:grid;grid-template-columns:1fr 380px;gap:36px;margin-top:30px}
+.meta{display:flex;gap:28px;margin-top:22px;font-family:'JetBrains Mono',monospace;font-size:15px;color:var(--sub)}
+.meta b{color:var(--text);font-weight:500}
+.step{display:grid;grid-template-columns:56px 200px 1fr;background:var(--node);border:1.5px solid var(--stroke);border-radius:6px}
+.step+.ln{height:18px;margin-left:27px;border-left:2.5px solid var(--green)}
+.step .n{font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:700;display:flex;align-items:center;justify-content:center;border-right:1.5px solid var(--stroke)}
+.step .h{padding:14px 16px;font-size:18px;font-weight:600}
+.step .t{padding:14px 18px;font-size:15.5px;color:var(--sub);line-height:1.45}
+.step .t.m{font-family:'JetBrains Mono',monospace;font-size:14px;color:var(--text)}
+.side .box{margin-bottom:16px}
+.side li{font-size:15.5px;color:var(--sub);margin:8px 0 0 18px;line-height:1.4}
+</style></head><body>
+<h1>Capture lane: what crosses the wire</h1>
+<p class="lede">Traffic is recorded only on segments the scope lists. The lane reports what an observer on that segment could see, without keeping the sensitive parts.</p>
+<div class="meta"><span>target <b>lab segment app-net</b></span><span>tool <b>tshark, zeek</b></span><span>class <b>analyze</b></span><span>approval <b>not needed for this class</b></span></div>
+<div class="wrap"><div>
+<div class="step" style="border-color:var(--orange)"><div class="n o">1</div><div class="h o">Proposal</div><div class="t m">lane=capture tool=zeek target=segment#2 profile=passive-10m</div></div><div class="ln"></div>
+<div class="step" style="border-color:var(--green)"><div class="n g">2</div><div class="h g">Gate</div><div class="t">Lane may use the tool, target in scope and not a decoy, inside the window, run not halted</div></div><div class="ln"></div>
+
+<div class="step"><div class="n g">3</div><div class="h">Run</div><div class="t">tshark records ten minutes on the listed segment; Zeek turns it into connection, HTTP and TLS logs</div></div><div class="ln"></div>
+<div class="step"><div class="n g">4</div><div class="h">Typed fields</div><div class="t m">service pair app-01 to db-01, protocol plaintext, authentication present, values redacted, capture hash recorded</div></div><div class="ln"></div>
+<div class="step"><div class="n g">5</div><div class="h">Verify</div><div class="t">A second capture window shows the same unencrypted service pair</div></div><div class="ln"></div>
+<div class="step" style="border-color:var(--bone)"><div class="n b">6</div><div class="h b">Report line</div><div class="t">Medium. Credentials cross an internal segment unencrypted. CWE-319, ATT&amp;CK T1040. Validated by a reviewer before the report is signed.</div></div>
+</div><div class="side">
+<div class="box"><h3>What keeps this lane contained</h3><ul><li>Only segments listed under capture in the scope</li><li>Raw capture encrypted and hashed; secrets never written to reports</li><li>Retention follows the engagement&#x27;s data handling rules</li></ul></div>
+<div class="box"><h3>Evidence kept</h3><p>Raw output under its SHA-256 hash, the argument hash, tool version, coverage and limits, and an audit log entry for every gate decision.</p></div>
+<div class="box"><h3>More detail</h3><p class="mono" style="font-size:14px;color:var(--green)">docs/tools/README.md</p></div>
+</div></div>
+<div class="foot"><span>Knight / lanes / capture</span><span>example on the bundled lab; names and values are illustrative</span></div>
+</body></html>
