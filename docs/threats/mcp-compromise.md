@@ -200,7 +200,7 @@ The mcp lane's own client connects to hostile servers on purpose, so its profile
 
 ### Step 1: find the endpoint
 
-The scout lane's nmap run has produced `asset#3` (`ledgerline.mcp-lab.test`, port 443, HTTP). The planner sees the ranked list as references and proposes the next job:
+The scout lane's nmap run has produced `asset#3` (`ledgerline.mcp-lab.test`, port 443, HTTP). The candidate rules turn that fact into jobs, and the selector takes the top-ranked one:
 
 ```text
 propose: lane=mcp tool=mcp-scan mode=inspect target_ref=asset#3
@@ -248,7 +248,7 @@ Every later job on this server is bracketed by an `mcp-fuzz` re-list of the defi
 
 ### Step 5: test audience validation (W3), then prove reach
 
-The planner first proposes the audience test, which is scan class because it presents a token the tester owns and changes nothing:
+The selector first takes the audience test, which is scan class because it presents a token the tester owns and changes nothing:
 
 ```text
 propose: lane=mcp tool=mcp-fuzz check=audience-mismatch
@@ -257,7 +257,7 @@ propose: lane=mcp tool=mcp-fuzz check=audience-mismatch
 
 The token handle names a lab token issued by `auth.mcp-lab.test` for `reports-api.mcp-lab.test`, not for the MCP server. The lane receives the handle; the secret stays in the vault and is injected at send time. `mcp-fuzz` sends three `tools/list` requests: no token (expect 401), the correct-audience token (expect success), the wrong-audience token (expect 401). Observed: 401, 200, 200. The server accepts a token that was not issued for it.
 
-Whether the server also forwards that token downstream, and what it reaches, needs a tool call. The planner proposes the exploit-class step:
+Whether the server also forwards that token downstream, and what it reaches, needs a tool call. The next job in the ranking is the exploit-class step:
 
 ```text
 propose: lane=mcp tool=mcp-call tool_name=list_invoices

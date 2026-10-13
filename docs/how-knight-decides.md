@@ -1,16 +1,16 @@
 # How Knight decides
 
-Status: design. Of everything on this page, the policy gate, signed scopes and approvals, and `knight run` for one call run today. The formula, planner, verifier and reporter arrive in milestones M1 to M3 ([roadmap.md](roadmap.md)).
+Status: design. Of everything on this page, the policy gate, signed scopes and approvals, `knight run`, the parsers and the audit chain run today. The formula, the selector, the advisor, the verifier and the reporter arrive in milestones M2 and M3 ([roadmap.md](roadmap.md)). The selector is deterministic by owner decision ([decision 0010](decisions/0010-deterministic-selector.md)).
 
 Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP).
 
-Every choice Knight makes falls into one of three kinds: rules in code, scores from a formula, and judgment from a model or a person. This page lists which is which, so a reviewer can tell exactly where a model has influence and where it has none.
+Every choice Knight makes falls into one of three kinds: rules in code, scores from a formula, and judgment from a person. A model can suggest and summarize, and it never chooses. This page lists which is which, so a reviewer can tell exactly where a model has influence and where it has none.
 
 ## The short version
 
 - **Code decides what is allowed.** The policy gate, the harness and the stop conditions are deterministic by design. The same input always gives the same answer, and no model can change it.
-- **A formula decides priority.** Findings are ranked by a published scoring formula whose weights live in config and are printed in every decision record.
-- **A model chooses among options code has already allowed and ranked.** It picks the next job from the top of the ranked list, writes the Skeptic and Defender arguments, and writes summaries. Every model choice is recorded with its inputs.
+- **A formula decides priority, and the top of the ranking runs next.** Jobs are ranked by a published scoring formula whose weights live in config and are printed in every decision record. The selector takes the top-ranked job, and ties break in a fixed order. The same inputs always give the same plan.
+- **A model only advises.** The advisor can propose extra candidate jobs, the quarantined reader turns prose into typed fields, and the Skeptic and Defender roles write notes. A proposed job goes through the same formula and the same gate as every other job, and runs only if it ranks first. Every model call is recorded with its inputs and output.
 - **A person decides anything with real consequence:** exploit steps, scope, which findings are valid, and the final report.
 
 ## Who decides what
@@ -22,7 +22,8 @@ Every choice Knight makes falls into one of three kinds: rules in code, scores f
 | How risky a call is | The catalog, by tool or by tool profile, never by the caller | Yes | `class` or `profiles` in `catalog/tools.yaml`, exposed as `call_class` in the gate |
 | The exact command line | Tool profile template filled from typed references | Yes | The profile YAML and the argument hash |
 | Priority of each finding | Scoring formula | Yes | The score breakdown in the decision record |
-| Which job runs next | Planner model, limited to the top of the ranked list | No, but recorded | The decision record: options shown, option chosen, cited evidence |
+| Which jobs are candidates | Candidate rules in code, from the attack graph, plus at most a few typed proposals from the advisor | Rules yes; advisor proposals are recorded | The decision record lists every candidate and where it came from |
+| Which job runs next | The selector: the top-ranked candidate, ties broken in a fixed order | Yes | The decision record: every candidate, its score, its rank, the tie-break used |
 | Skeptic and Defender arguments | Models | No, advisory only | The decision record |
 | Whether an exploit or capture step runs | The operator's signature over the exact call, or a standing approval in the signed scope | Human | The signed approval and its nonce, or the scope's `standing_approvals` |
 | Whether a finding is reproduced | Verifier with a second tool against fixed criteria per finding type | Yes | The verifier's evidence record |
@@ -43,33 +44,60 @@ priority = reach x impact x likelihood x confidence
 | likelihood | 1.0 if confirmed exploitable in this engagement or listed as exploited (CISA KEV or VulnCheck KEV); 0.7 if a public exploit, a reviewed Metasploit module or a nuclei template exists; otherwise the larger of the EPSS probability and 0.1. Findings with no CVE use the default for their CWE class from `knight.toml` (0.6 for high-severity classes), printed in the decision record | 0.1 to 1 |
 | confidence | observed 1.0, derived 0.8, inferred 0.5 (for example a version read from a banner), unknown 0.3 | 0.3 to 1 |
 
-Ties go to the job with the lower estimated cost. The tier values, confidence values, likelihood floor and CWE defaults are in `knight.toml`, and the decision record prints every factor, so anyone can recompute a ranking by hand.
+A job takes the priority of the finding it works on. A job on an asset with no finding yet (recon and enumeration) takes the asset's reach times the exploration weight from `knight.toml`, with likelihood and confidence at their defaults. The tier values, the exploration weight, confidence values, likelihood floor and CWE defaults are in `knight.toml`, and the decision record prints every factor, so anyone can recompute a ranking by hand.
 
 EPSS estimates whether exploitation of a CVE is observed anywhere on the internet in the next 30 days. It says nothing about whether this instance, in this engagement, can be exploited, and new CVEs start low, which is why the floor is 0.1 and a known public exploit lifts likelihood to 0.7. A version read only from a banner is not ranked against CVEs at all until a check confirms it, because Debian, Ubuntu and Red Hat backport fixes without changing the version string.
 
 A worked example: a chat endpoint that can reach client documents (crown jewel, one hop: reach 1.5), a prompt injection weakness rated high (impact 0.8), no CVE so likelihood uses the CWE default (0.6), observed directly (confidence 1.0). Priority = 1.5 x 0.8 x 0.6 x 1.0 = 0.72. An SSH server on a standard asset two hops from the nearest crown jewel (reach 2 / 3 = 0.67), CVSS 9.8 (0.98), EPSS 0.1% so the floor applies (0.1), confirmed by a version check (confidence 0.8). Priority = 0.67 x 0.98 x 0.1 x 0.8 = 0.053. The chat endpoint goes first, and the record shows why.
 
+## The selector
+
+The selector is plain code. Given the same inputs it returns the same ranked plan on every machine.
+
+**Candidates.** Candidate rules in code turn facts in the attack graph into jobs. Each job is typed: lane, tool, profile and one target reference. For example, an open HTTP service on an in-scope asset yields a web lane baseline job, and a confirmed product version with a known CVE yields a verifier check job. The rules are versioned with Knight, so a reviewer can read why each candidate exists.
+
+**Ranking.** Every candidate is scored by the priority formula. Scores are computed at fixed precision (six decimal places), so floating point differences between machines cannot reorder the list. The selector sorts by:
+
+1. Priority, highest first
+2. Estimated cost, lowest first
+3. Origin: candidates from rules before candidates from the advisor
+4. The job key (lane, tool, profile, target reference) in plain text order
+
+The fourth key is unique, so the order is total and no two runs can break a tie differently.
+
+**Selection.** The top job goes to the gate. If the gate refuses it, the refusal is recorded and the next job is tried. A refusal never feeds back into the score.
+
+**What counts as the same inputs.** The plan record stores a hash of each input: the signed scope, the attack graph (built only from parsed tool output, each fact tied to an evidence hash), the knowledge base snapshot (CVE, CVSS, EPSS and KEV data as of a recorded date), the weights in `knight.toml`, the candidate rule version and the advisor's recorded proposals. `knight plan --check` recomputes the plan from those inputs and fails if a single rank differs. Knowledge base data changes daily, so a plan is reproduced against its recorded snapshot, not today's feed.
+
+**The advisor's limits.** Each round the advisor may propose at most a few jobs (the cap is in `knight.toml`, default 5). A proposal must name a lane, tool and profile from the catalog and a target reference that already exists in the graph, or it is dropped. The advisor cannot set any factor of the formula: a proposed job is scored from the same graph facts as every other job. It runs only if it ranks first, and a tie with a rule candidate goes to the rule candidate.
+
+**No model required.** With `advisor = "off"` Knight plans with rules and the formula alone, and every plan is reproducible from its inputs with no recordings. With the advisor on, its proposals are recorded, so replaying a run with the recorded proposals gives the same plan.
+
+**What this gives up.** A formula only finds paths its rules describe. An advisor that could choose might spot a creative chain the rules rank low. The advisor can still propose that chain, and it runs if the facts score it highest. If it does not, the operator sees it in the decision record and can add a rule or run it by hand with a signed approval.
+
+**Why not set the model's temperature to 0.** Temperature 0 makes a model more repeatable, not deterministic: the same prompt can still give different output across runs, hardware and model versions. Determinism comes from taking the model out of the choice.
+
 ## How a step moves through Knight
 
 1. **Recon** runs tools in the scout lane. Output is parsed into typed fields by code. Every field carries its basis (observed, derived, inferred, unknown).
 2. **Classify** looks up each finding in the local knowledge base (CVE, CVSS, EPSS, KEV, CWE) and computes its priority. No model is involved in the numbers.
-3. **Decide.** The planner model sees the top of the ranked list as references (`asset#42`, `finding#7`), never as raw target text. It proposes a job. The Skeptic and Defender seats argue. Their arguments are recorded but cannot change the gate or the formula.
+3. **Decide.** Candidate rules turn the graph into candidate jobs. The advisor, if one is configured, sees typed fields and references (`asset#42`, `finding#7`), never raw target text, and may propose a few more. Every candidate is scored by the formula, and the selector takes the top one (see [The selector](#the-selector)). Before an exploit-class step the Skeptic and Defender seats write notes for the operator. Notes are recorded and cannot change the gate, the formula or the ranking.
 4. **Approve.** Recon, scanning, analysis and verification run without asking. Exploit and capture steps need the operator's signature over the exact call, or a standing approval in the signed scope for that lane, tool, profile and target. From M2, one signature over an approved plan batch is expanded by the harness into per-call approvals, so the gate's rule does not change.
 5. **Run.** The harness fills the tool profile from the references, hashes the arguments, asks the gate, runs the tool with no shell, and stores the raw output under its hash.
 6. **Verify.** The verifier reproduces the finding with a different tool against fixed criteria. A finding it cannot reproduce stays out of the report and is listed in the attempt log. For model-dependent findings (ai and mcp lanes) the criterion is a success rate: the verifier repeats the attempt n times (n set in the profile, default 10), the finding counts as reproduced when it succeeds at least once against the canary oracle, and the report states k of n.
 7. **Validate.** A human reviewer marks each reproduced finding valid or not.
 8. **Report.** The reporter writes only from stored evidence. The tester of record signs the report hash.
 
-## What Knight's planner, reader and parser never do
+## What Knight's advisor, reader and parser never do
 
 - Write a command line, a URL, an IP address or JavaScript
-- See raw target text (the planner gets typed fields and references; the quarantined reader sees text but answers only with enums, booleans and byte-range references under a fixed schema)
-- Approve anything, change the scope, or lift a limit
+- See raw target text (the advisor gets typed fields and references; the quarantined reader sees text but answers only with enums, booleans and byte-range references under a fixed schema)
+- Choose which job runs, approve anything, change the scope, or lift a limit
 - Decide that a finding is valid
 - Retry or reword a request that a model provider refused
 
-Some lane tools run their own model against the target, such as PyRIT's attacker model in the ai lane. That model is part of the tool and sits outside Knight's decision loop: it runs inside the lane container, behind the egress proxy, under an exploit-class approval that fixes its objective and turn limit, and its output reaches the planner only as typed fields.
+Some lane tools run their own model against the target, such as PyRIT's attacker model in the ai lane. That model is part of the tool and sits outside Knight's decision loop: it runs inside the lane container, behind the egress proxy, under an exploit-class approval that fixes its objective and turn limit, and its output reaches the planner only as typed fields, through the parsers.
 
 ## Reproducing a run
 
-The gate, the formula, the parsers and the verifier give the same results for the same inputs. Model outputs are not deterministic, so every model call is recorded with its exact inputs and output. Replaying a run substitutes the recorded outputs, which makes the whole run reproducible. `knight demo` (milestone M4) will work this way.
+The gate, the formula, the selector, the parsers and the verifier give the same results for the same inputs. Model outputs are not deterministic, but no model output decides anything: the advisor's proposals are inputs to the selector, recorded like every other input. Replaying a run substitutes the recorded proposals, reader answers and notes, which makes the whole run reproducible. With the advisor off, no recordings are needed. `knight demo` (milestone M4) will work this way.

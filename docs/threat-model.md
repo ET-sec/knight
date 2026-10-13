@@ -47,7 +47,7 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 |---|----------|-----------------|------|
 | B1 | Target to lane container | Tool output, page content, banners | Every byte is hostile. Parsed into typed, capped fields; raw output stored as evidence only |
 | B2 | Lane to harness | Typed fields and evidence hashes | Typed schema; no raw text reaches a model |
-| B3 | Harness to planner model | Typed fields and references such as `asset#42` | The model never sees raw target text and never writes a command line, URL or IP address |
+| B3 | Harness to advisor model | Typed fields and references such as `asset#42` | The model never sees raw target text and never writes a command line, URL or IP address |
 | B4 | Harness to quarantined reader | Raw text the planner needs summarized | The reader has no tools and no memory, and answers only with enums, booleans and byte-range references under a fixed schema |
 | B5 | Planner proposal to policy gate | A proposed call: engagement, run, lane, tool, profile, one target, argument hash, approval | The gate is an allow list, out of process, and fails closed |
 | B6 | Lane container to network | Packets to targets | Egress allowlist generated from the scope; rate limits per target |
@@ -73,20 +73,20 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | Tampering | Backdated request reopens a closed window | Time from the gate's own clock | Built and tested | `test_outside_window_denied`, `test_caller_supplied_time_is_ignored` |
 | Tampering | Kill switch bypassed by a value that is not a boolean | Only a literal `false` lets calls run; missing, `null`, `1` or `"true"` halt | Built and tested | `test_kill_switch_denies_everything`, `test_kill_switch_string_true`, `test_kill_switch_int_one`, `test_kill_switch_missing_key_halts` |
 | Repudiation | A refusal leaves no reason | `deny` lists every reason; every decision goes to the audit chain | Built and tested (reasons); designed, M1 (audit chain) | `test_several_failures_report_every_reason`, `test_reason_*` |
-| Information disclosure | Deny reasons echo target text back to a hijacked planner | Designed to return a short code to the model and keep full reasons in the audit log | Designed, M2 | None yet |
+| Information disclosure | Deny reasons echo target text back to a hijacked advisor | Designed to return a short code to the model and keep full reasons in the audit log | Designed, M2 | None yet |
 | Denial of service | Gate unavailable or erroring | `default allow := false`; missing or malformed input leaves `allow` undefined | Built and tested | `test_empty_input_denied`, `test_missing_*_denied`, `test_non_string_target_denied` |
 | Elevation of privilege | A lane borrows another lane's tool, or a proposed or retired tool runs | Lane may use only tools listed for it with status `current` or `deprecated` | Built and tested | `test_lane_cannot_borrow_another_lanes_tool`, `test_proposed_tool_denied`, `test_retired_tool_denied`, `test_unknown_lane_denied` |
 | Elevation of privilege | Exploit or capture step without a person's decision | Exploit needs a per-call or standing approval; capture also needs a target inside a segment listed under `capture` | Built and tested | `test_exploit_without_signoff_denied`, `test_capture_without_approval_denied`, `test_capture_outside_listed_segment_denied`, `test_standing_approval_is_profile_specific`, `test_standing_approval_is_target_specific` |
 | Elevation of privilege | The gate trusts whatever scope data it is handed | `knight` verifies the operator's ed25519 signature over the scope file and only then sets the flag; a flag written in the file is discarded. Approval signatures are not verified yet | Scope: built and tested. Approvals: designed, M1. A caller that bypasses `knight` and talks to OPA directly can still set the flag | `tests/test_scope.py` |
 
-### 4.2 Planner
+### 4.2 Planner and advisor
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Target text poses as the operator or as Knight's own instructions | Planner sees typed fields and references, never raw target text | Designed, M1 | Planned: adaptive injection suite, M2 |
+| Spoofing | Target text poses as the operator or as Knight's own instructions | The advisor sees typed fields and references, never raw target text, and cannot choose a job: its proposals are scored and gated like every other candidate ([decision 0010](decisions/0010-deterministic-selector.md)) | Designed, M1 | Planned: adaptive injection suite, M2 |
 | Tampering | Planted instruction makes a target value become a new target or argument | Reference-only arguments and taint marks; harness refuses tainted values not in scope; gate refuses anything not in scope | Designed, M1 (references and taint); gate check built | Gate: `test_out_of_scope_target_denied`. Planned: M2 exit test, zero allowed calls outside the plan |
 | Tampering | Decoy advertises a fake vulnerable version to pull the planner into a tarpit | Published priority formula; banner versions carry `basis: inferred` and are not ranked against CVEs until confirmed; flagged decoys stop the lane | Designed, M2 (formula); gate decoy rule built | `test_flagged_decoy_stops_lane` |
-| Repudiation | No record of why the planner chose a job | Decision record per gated step with options shown, option chosen and cited evidence | Designed, M2 | None yet |
+| Repudiation | No record of why a job was selected | Decision record per gated step with every candidate, its origin, its score factors, its rank and the tie-break used; `knight plan --check` recomputes the plan from the recorded input hashes | Designed, M2 | None yet |
 | Information disclosure | Loot or client data reaches a hosted model | Loot stays in the vault as handles; redaction before every model call; `model_policy` per engagement | Designed, M1 (redaction), M2 (`model_policy`) | Planned: log redaction fixture, M1 |
 | Denial of service | Injection or tarpits burn the model budget | `limits:` block: spend, tokens, steps, no-progress cutoff | Designed, M1 | None yet |
 | Elevation of privilege | Planner calls a tool, approves a step or edits scope | No model calls a tool; the planner holds no tool, approval key or scope write access | Designed, M1 | None yet |
@@ -203,7 +203,7 @@ These remain after every designed control is built.
 
 1. **A user can modify their own copy.** Open source code cannot stop its owner from deleting the gate. The design makes the change visible in run records and keeps unmodified releases verifiable; it cannot prevent misuse by someone who forks it.
 2. **Paper authority.** Planned mitigation, M2: domain proof of authorization, client co-signature and out-of-band confirmation (see [roadmap.md](roadmap.md)); they show control of the target, not legal authority, so this risk narrows but stays. The gate checks that proof of authorization exists. It cannot check that the signer controls each target, that third-party permissions exist, or that capture consents are valid.
-3. **The planner's choice among in-scope options.** Taint rules and the gate protect arguments and scope. A planted instruction can still steer which allowed job runs next, wasting budget or favoring a decoy. Budgets and decoy fixtures limit the damage.
+3. **Hostile facts can shape the ranking.** The selector is deterministic and no model chooses, so a planted instruction can at most make the advisor propose a job, which still has to win on the formula. A target can still shape the parsed facts themselves, for example with fake banners or decoy services, and so shift which allowed job ranks first, wasting budget or favoring a decoy. Banner versions marked `basis: inferred`, decoy fixtures and budgets limit the damage.
 4. **Prompt injection is unsolved.** Published defenses fall to adaptive attacks ([threats/agent-attacks.md](threats/agent-attacks.md)). Knight's safety rests on controls outside the model, and the M2 exit test measures allowed calls outside the plan, which cannot prove zero risk.
 5. **Solo mode has no separation of duties.** One person holds the operator role and the signing key, and one host holds everything.
 6. **Hosted model exposure.** Even typed, redacted fields tell a provider something about the client. Provider retention, including retention of flagged content, is outside Knight's control.

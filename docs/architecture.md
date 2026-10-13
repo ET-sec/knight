@@ -43,7 +43,8 @@ Knight is an open source red team agent that plans from threat intelligence. It 
 
 | Component | Job | Holds |
 |-----------|-----|-------|
-| Planner | Code that classifies and scores findings and builds the attack graph, plus one model call that picks the next job from the ranked list; runs the decision review and assigns jobs | Typed findings, graph, knowledge base lookups. No tools. |
+| Planner | Code that classifies and scores findings, builds the attack graph from parsed tool output, turns it into candidate jobs and selects the top-ranked one ([decision 0010](decisions/0010-deterministic-selector.md)); runs the decision review and assigns jobs | Typed findings, graph, knowledge base lookups. No tools. |
+| Advisor | An optional model that proposes a few extra candidate jobs by reference and writes the Skeptic and Defender notes. It never chooses: its proposals are scored and gated like every other candidate | Typed fields and references only. No tools. |
 | Quarantined reader | Reads raw text (pages, docs, banners) when a field is not enough | No tools, no memory; answers only with enums, booleans and byte-range references into stored evidence, under a fixed schema |
 | Harness | The loop: model proposal, validation, gate, execution, evidence, parsing, trace | The only code path that runs tools |
 | Policy gate | Decides every call: authorization, lane, tool and profile class, single host, target, window, approval, decoys, kill switch | OPA policy, scope data and the tool catalog (`catalog/tools.yaml`) |
@@ -54,12 +55,13 @@ Knight is an open source red team agent that plans from threat intelligence. It 
 | Evidence store | Raw artifacts by SHA-256, encrypted per engagement | |
 | Audit chain | Hash-chained log of every decision and call | Append-only |
 
-**Decision review.** Before an exploit-class step, two model seats, the Skeptic and the Defender, argue against the proposed job. Their arguments are recorded in the decision record and are advisory: they cannot change the gate, the priority formula or the approval.
+**Decision review.** Before an exploit-class step, two model seats, the Skeptic and the Defender, argue against the selected job. Their arguments are recorded in the decision record for the operator and are advisory: they cannot change the gate, the priority formula, the ranking or the approval.
 
 ## 3. The harness loop
 
 ```
-proposal = model(goal, typed state, tool catalog for this lane)
+candidates = rules(graph) + advisor proposals (typed, capped, optional)
+job = selector(candidates)   (formula score, fixed tie-break, deterministic)
   -> schema check   (unknown tool or bad argument types: refuse)
   -> taint check    (argument came from target data and is not in scope: refuse)
   -> gate           (OPA: authorization, lane, tool and profile class, single host,
@@ -69,10 +71,10 @@ proposal = model(goal, typed state, tool catalog for this lane)
   -> evidence       (hash raw output, encrypt, store, record coverage and limits)
   -> parse          (raw output to typed fields; caps on length and charset)
   -> trace          (append to audit chain, write OpenTelemetry span)
-  -> back to model as typed fields, or a structured refusal with reasons
+  -> back into the graph as typed fields, or a structured refusal with reasons
 ```
 
-The model picks from typed parameters only (target, port list, profile name). It never writes command line flags, so it cannot add `--script` or redirect output. Each call names exactly one host; ranges belong in the scope, and the harness expands them into one call per host so exclusions and decoys are checked for every address.
+A job holds typed parameters only (target reference, port list, profile name), whether it came from a rule or from the advisor. No model writes command line flags, so it cannot add `--script` or redirect output. Each call names exactly one host; ranges belong in the scope, and the harness expands them into one call per host so exclusions and decoys are checked for every address.
 
 ## 4. Trust layers for untrusted input
 
@@ -416,20 +418,20 @@ Knight ships no model. The person running it chooses one per role in `knight.tom
 
 ```toml
 [models]
-planner  = "anthropic:<model-id>"     # picks the next job and writes the decision review arguments
+advisor  = "anthropic:<model-id>"     # proposes candidate jobs and writes the decision review notes; "off" plans with rules alone
 reader   = "ollama:<local-model>"     # quarantined reader; small and local is fine
 parser   = "ollama:<local-model>"     # fills schemas from tool output
 ```
 
 | Option | Good for | Watch out for |
 |--------|----------|---------------|
-| Hosted API (Anthropic, OpenAI, Google) | Best planning quality, no hardware | Cost (capped by `limits:`), client data leaves the network (governed by `model_policy`), provider usage policies; offensive security use may need the provider's verified access program, and a provider refusal ends that step. Knight never switches models to get past a refusal |
-| Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost | Needs a GPU for a capable planner; small local models plan poorly, so expect lower solve rates and say so in the report |
-| Mixed (recommended default) | Strong hosted planner, local reader and parser | Target data reaches the hosted model only through typed fields after redaction |
+| Hosted API (Anthropic, OpenAI, Google) | Best advisor quality, no hardware | Cost (capped by `limits:`), client data leaves the network (governed by `model_policy`), provider usage policies; offensive security use may need the provider's verified access program, and a provider refusal ends that step. Knight never switches models to get past a refusal |
+| Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost | Needs a GPU for a capable advisor; small local models propose poorly, so expect fewer useful proposals and say so in the report |
+| Mixed (recommended default) | Strong hosted advisor, local reader and parser | Target data reaches the hosted model only through typed fields after redaction |
 
 Connections use each provider's own SDK plus one generic OpenAI-compatible endpoint, which covers Ollama, vLLM, LM Studio and most gateways. No third-party model router is a dependency.
 
-Knight is built to need the model as little as possible: tools do the work, the model picks the next step from typed references, and parsing is deterministic code where it can be. A weaker model makes Knight slower and less thorough. Safety stays the same, because every safety property sits outside the model.
+Knight is built to need the model as little as possible: tools do the work, code selects the next step, and parsing is deterministic code where it can be. The model only adds proposals and notes. A weaker model makes Knight less thorough, and with the advisor off Knight still plans. Safety stays the same, because every safety property sits outside the model.
 
 `knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` replays a recorded golden run with recorded model responses, so a first-time user sees a full engagement without an API key or a GPU.
 

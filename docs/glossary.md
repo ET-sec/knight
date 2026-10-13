@@ -10,7 +10,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
 | Harness | The code loop that takes a model's proposed action, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
-| Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the proposed job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
+| Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the selected job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
 | Decision record | The record written for each decision: options, scores, arguments, choice, reason |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
 | Scope file | Signed YAML that lists the authorization, targets, exclusions, decoys, time window, capture segments, limits and standing approvals. The gate refuses any tool call outside it. See [scope.md](scope.md) |
@@ -46,7 +46,9 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
 | `model_policy` | The scope field that limits which model providers an engagement may use |
 | Tester of record | The named, qualified person who validates findings and signs the report |
-| Planner | Code that classifies and scores findings and builds the attack graph, plus one model call that picks the next job from the ranked list by reference; it holds no tools |
+| Planner | Code that classifies and scores findings, builds the attack graph and selects the next job; it holds no tools |
+| Selector | The part of the planner that takes the top-ranked candidate job, with ties broken in a fixed order, so the same inputs always give the same plan |
+| Advisor | An optional model that proposes candidate jobs by reference and writes Skeptic and Defender notes. It never chooses which job runs |
 | Verifier | The component that reproduces each finding with a second tool against fixed criteria |
 | Attempt log | Every step tried, including failures and findings the verifier could not reproduce |
 | Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |

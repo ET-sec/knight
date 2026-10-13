@@ -15,6 +15,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0007](0007-rootless-containers.md) | Rootless containers by default, Kubernetes for team mode only | Accepted |
 | [0008](0008-no-master-override.md) | No universal override key or passkey | Accepted |
 | [0009](0009-telemetry.md) | OpenTelemetry spans to local JSONL, optional backends, a separate audit chain | Accepted |
+| [0010](0010-deterministic-selector.md) | A deterministic selector picks the next job; the model only advises | Accepted |
 
 ## Format
 

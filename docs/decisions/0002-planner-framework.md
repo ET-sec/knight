@@ -43,3 +43,7 @@ Use LangGraph for the planner's state graph only, as already shown in [architect
 - One more dependency tree in the planner (`langchain-core` and its dependencies), pinned by hash and scanned like every other dependency.
 - Because nodes are plain functions and the model adapters are Knight's own, leaving LangGraph later means rewriting the graph wiring and checkpointing, not the planner logic.
 - The planner remains free of tool execution regardless of the library, which is what [0001](0001-own-harness.md) requires.
+
+## Notes
+
+- 2026-10-13: [0010](0010-deterministic-selector.md) removes the model call that picked the next job. The decide node is plain code that takes the top-ranked candidate, and the model only advises. The choice of LangGraph for state, checkpoints and interrupts is unchanged.

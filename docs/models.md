@@ -15,7 +15,7 @@ Two things in this file are not Knight's call and never will be:
 
 | Role | What it does | What it needs | What it never gets |
 |------|--------------|---------------|--------------------|
-| Planner | Picks the next job from the top of the ranked list by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`) and writes the Skeptic and Defender arguments in the decision review. Classification and scoring are code, not the model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
+| Advisor (optional) | Proposes a few candidate jobs by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`) and writes the Skeptic and Defender notes in the decision review. It never chooses: classification, scoring and selection are code ([decision 0010](decisions/0010-deterministic-selector.md)), and with `advisor = "off"` Knight plans without a model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
 | Quarantined reader | Reads one raw document (a page, a banner, a file) when a typed field is not enough, and answers with enums, booleans and byte-range references into stored evidence | Structured output that follows a JSON schema strictly; small and local is fine | Tools, memory between calls, any free-text output field |
 | Parser | Fills a schema from tool output when no deterministic parser exists yet | Strict structured output, low latency, low cost | Tools, memory, anything the planner sees directly |
 
@@ -52,8 +52,8 @@ What stays blocked even with verified access:
 
 Notes that affect Knight users directly:
 
-- The OpenAI help article that describes the program returned HTTP 403 to this check. Its details come from the secondary sources listed. Whether Trusted Access for Cyber covers API keys, or only ChatGPT and Codex accounts, is **UNVERIFIED**; one source states plainly that it does not say ([Biometric Update](https://www.biometricupdate.com/202607/openai-requires-hardware-backed-passkeys-for-trusted-cyber-access)). Ask OpenAI before you rely on it for Knight's planner.
-- Without Red Team Access, Anthropic's real-time controls blocked all 50 CyScenarioBench trials in the test reported by Help Net Security; with it, 34 of 50 completed ([Help Net Security](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/)). A student or solo tester with no organization behind them should expect exploit-class planning to be refused on Anthropic's API. Choose the planner for an engagement before it starts, based on data handling and the provider's terms; Knight never changes models to get past a refusal.
+- The OpenAI help article that describes the program returned HTTP 403 to this check. Its details come from the secondary sources listed. Whether Trusted Access for Cyber covers API keys, or only ChatGPT and Codex accounts, is **UNVERIFIED**; one source states plainly that it does not say ([Biometric Update](https://www.biometricupdate.com/202607/openai-requires-hardware-backed-passkeys-for-trusted-cyber-access)). Ask OpenAI before you rely on it for Knight's advisor.
+- Without Red Team Access, Anthropic's real-time controls blocked all 50 CyScenarioBench trials in the test reported by Help Net Security; with it, 34 of 50 completed ([Help Net Security](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/)). A student or solo tester with no organization behind them should expect advice on exploit-class steps to be refused on Anthropic's API. Knight still plans those steps with rules and the formula; only the advisor's proposals and notes are lost. Choose the advisor for an engagement before it starts, based on data handling and the provider's terms; Knight never changes models to get past a refusal.
 - Knight cannot check which tier your account holds. You declare it in `knight.toml`, and Knight records your declaration (see [How Knight records the model](#how-knight-records-the-model)).
 
 ### Data retention defaults
@@ -87,7 +87,7 @@ The Anthropic adapter leaves server-side fallback off. Model choice is fixed for
 You can drive the Knight command line from an agent client such as Claude Code, Codex or any MCP-capable client. Two things follow:
 
 - **The same provider policies apply.** The agent client sends your prompts and Knight's output to its provider under your account. Anthropic's policy makes you responsible for "actions those agents take through tools, browsers, or connected systems" ([Anthropic Usage Policy](https://www.anthropic.com/legal/aup)). The client's model may refuse to help with an offensive step, and if it does, that refusal is final for the same reasons as above.
-- **Offensive work may need the provider's verified access** on the account the client signs in with, not only on the API key Knight's planner uses. An organization's Red Team Access does not carry over to a personal account.
+- **Offensive work may need the provider's verified access** on the account the client signs in with, not only on the API key Knight's advisor uses. An organization's Red Team Access does not carry over to a personal account.
 
 Knight's own gate, scope and approvals still apply. The agent client is one more operator interface; it cannot sign approvals on your behalf, and Knight is designed to refuse approval signatures that did not come from the operator's key; the gate today trusts a verified flag set by the planned harness.
 
@@ -101,7 +101,7 @@ Running weights on your own hardware keeps target data on your machine and remov
 |-----------------------------------------------|---------|----------------------------------------------------|--------|
 | DeepSeek (V4.1-Flash, V4-Pro, V3.2, R1) | MIT | None in the license text. MIT has no use policy. | [DeepSeek-V4.1-Flash LICENSE](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/LICENSE), [DeepSeek-V3.2 card](https://huggingface.co/deepseek-ai/DeepSeek-V3.2) |
 | Qwen (Qwen3.8-27B, Qwen3 series) | Apache 2.0 | None in the license text | [Qwen3.8-27B card](https://huggingface.co/Qwen/Qwen3.8-27B), [Qwen3-32B LICENSE](https://huggingface.co/Qwen/Qwen3-32B/blob/main/LICENSE) |
-| Qwen (Qwen3.8-Flash-Next) | Qwen Community License 1.0 | No use-based restriction on security testing. It requires a separate license for commercial "Model as a Service" or "AI Work Assistant" businesses, with an exception for internal use. Running it as Knight's local planner for your own engagements reads as internal use; reselling Knight as a service is an open question listed in [LIMITATIONS.md](../LIMITATIONS.md). | [Qwen3.8-Flash-Next LICENSE](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
+| Qwen (Qwen3.8-Flash-Next) | Qwen Community License 1.0 | No use-based restriction on security testing. It requires a separate license for commercial "Model as a Service" or "AI Work Assistant" businesses, with an exception for internal use. Running it as Knight's local advisor for your own engagements reads as internal use; reselling Knight as a service is an open question listed in [LIMITATIONS.md](../LIMITATIONS.md). | [Qwen3.8-Flash-Next LICENSE](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
 | Qwen (Qwen3.8-2.4T-A95B) | Custom license (`qwen3.8-max`), not read in this check | UNVERIFIED | [Model page](https://huggingface.co/Qwen/Qwen3.8-2.4T-A95B) |
 | Gemma 4 (E2B, E4B, 12B, 26B-A4B, 31B) | Apache 2.0 | The license is Apache 2.0, but Google's Gemma documentation still lists a Gemma Prohibited Use Policy beside the Gemma 4 license. That policy (last modified February 21, 2024) bars using Gemma or derivatives for "content for deceptive or fraudulent activities, scams, phishing, or malware" and "Attempts to override or circumvent safety filters", and has no security research exception. **Whether that policy binds Gemma 4 under Apache 2.0 is ambiguous.** Read both pages yourself. | [Gemma 4 license](https://ai.google.dev/gemma/docs/gemma_4_license), [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy), [gemma-4-31B-it card](https://huggingface.co/google/gemma-4-31B-it) |
 | Gemma 3 and earlier | Gemma Terms of Use, which incorporate the Gemma Prohibited Use Policy | Same policy text as above; no security research exception. Generating exploit code or payloads could fall under "malware". | [Gemma Prohibited Use Policy](https://ai.google.dev/gemma/prohibited_use_policy) |
@@ -129,7 +129,7 @@ The license on downloaded weights and the terms of the same vendor's hosted API 
 
 If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope. Knight is designed to refuse to start a run whose `knight.toml` points any role at a hosted endpoint, and `knight doctor` will flag a local inference server bound to a public address.
 
-### Hardware for a capable local planner
+### Hardware for a capable local advisor
 
 The figures below are estimates from parameter counts (about half a byte per parameter at 4-bit quantization, one byte at 8-bit, plus room for the context cache). They are not measured Knight results. METRICS.md will publish measured solve rates per model once the lab answer key exists (roadmap milestone M4).
 
@@ -152,13 +152,13 @@ These are starting points chosen on license, size, policy and the vendor's state
 
 | Need | Recommendation | Why | Condition |
 |------|----------------|-----|-----------|
-| Best hosted planner | Anthropic's strongest current Claude model, on an organization account with Cyber Verification Red Team Access | Anthropic's policy has an explicit authorized-testing exemption, and Red Team Access is the only program with a published offensive scenario result (34 of 50 CyScenarioBench trials completed, against 0 of 50 without it) | Organizations only. Without Red Team Access, expect exploit-class planning to be refused; those steps go to "not tested and why". Check retention: Covered Models cannot run under ZDR. |
+| Best hosted advisor | Anthropic's strongest current Claude model, on an organization account with Cyber Verification Red Team Access | Anthropic's policy has an explicit authorized-testing exemption, and Red Team Access is the only program with a published offensive scenario result (34 of 50 CyScenarioBench trials completed, against 0 of 50 without it) | Organizations only. Without Red Team Access, expect advice on exploit-class steps to be refused; the selector still ranks them, and the operator decides without the advisor's notes. Check retention: Covered Models cannot run under ZDR. |
 | Hosted alternative | OpenAI, with Trusted Access for Cyber | Individuals can qualify after identity verification and a hardware passkey | Whether the program covers API keys is UNVERIFIED; confirm with OpenAI first |
-| Best local planner, one 24 GB GPU | Qwen3.8-27B at 4-bit | Apache 2.0 with no use restriction; dense 27B fits with context headroom; vendor states stronger agent planning and tool use | Expect a lower solve rate than a frontier hosted model |
-| Local planner, 24 GB GPU, second choice | Gemma 4 31B or 26B-A4B | Apache 2.0 weights, 256K context | The Gemma Prohibited Use Policy may or may not apply to Gemma 4; read it before choosing |
-| Best local planner, larger server | DeepSeek V4.1-Flash or GLM-5.3-Flash | Both MIT, both large MoE models with long context and agent-oriented training | Needs a multi-GPU server. Run the weights locally; the hosted DeepSeek service stores data in the PRC. |
+| Best local advisor, one 24 GB GPU | Qwen3.8-27B at 4-bit | Apache 2.0 with no use restriction; dense 27B fits with context headroom; vendor states stronger agent planning and tool use | Expect a lower solve rate than a frontier hosted model |
+| Local advisor, 24 GB GPU, second choice | Gemma 4 31B or 26B-A4B | Apache 2.0 weights, 256K context | The Gemma Prohibited Use Policy may or may not apply to Gemma 4; read it before choosing |
+| Best local advisor, larger server | DeepSeek V4.1-Flash or GLM-5.3-Flash | Both MIT, both large MoE models with long context and agent-oriented training | Needs a multi-GPU server. Run the weights locally; the hosted DeepSeek service stores data in the PRC. |
 | Larger server, smaller footprint | Mistral Small 4 119B | Apache 2.0, fits one 80 GB GPU at 4-bit | |
-| Best small local reader and parser | Qwen3-4B or Qwen3-8B; Gemma 4 E4B as an alternative | Apache 2.0, small enough to run beside the planner, structured output works through Ollama and vLLM | Keep them local. `knight doctor` runs a schema conformance test before the first run. |
+| Best small local reader and parser | Qwen3-4B or Qwen3-8B; Gemma 4 E4B as an alternative | Apache 2.0, small enough to run beside the advisor, structured output works through Ollama and vLLM | Keep them local. `knight doctor` runs a schema conformance test before the first run. |
 
 ## How Knight records the model
 
@@ -167,7 +167,7 @@ Every run writes the model configuration into `run.json` and into the first entr
 ```json
 {
   "models": {
-    "planner": {
+    "advisor": {
       "provider": "anthropic",
       "endpoint": "https://api.anthropic.com",
       "model_id": "<model-id as sent>",

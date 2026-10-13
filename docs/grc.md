@@ -64,10 +64,10 @@ The roles below come from [architecture.md sections 5 and 17](architecture.md#5-
 | Record | What it holds | Where | Status |
 |--------|---------------|-------|--------|
 | Architecture decision records | Each design choice: context, decision, alternatives that lost, consequences. A decision changes only through a new record that supersedes it; factual corrections are dated notes | [decisions/](decisions/README.md) | In use |
-| Decision records per gated step during an engagement | Options shown to the planner, the option chosen, cited evidence, every factor of the priority score, and the Skeptic and Defender arguments | The engagement's database | Designed, M2 |
+| Decision records per gated step during an engagement | Every candidate and its origin (rule or advisor), every factor of its score, its rank, the tie-break used, the job selected, the input hashes, and the Skeptic and Defender notes | The engagement's database | Designed, M2 |
 | The plan of record | Milestones and their exit tests | [roadmap.md](roadmap.md) | In use |
 
-[How Knight decides](how-knight-decides.md) lists every decision in the system and whether code, a formula, a model or a person makes it. Code decides what is allowed, a published formula decides priority, a model chooses only among options code has already allowed and ranked, and a person decides exploit steps, scope, which findings are valid and the final report.
+[How Knight decides](how-knight-decides.md) lists every decision in the system and whether code, a formula, a model or a person makes it. Code decides what is allowed, a published formula decides priority and the top-ranked job runs, a model only advises and never chooses, and a person decides exploit steps, scope, which findings are valid and the final report.
 
 [Decision 0008](decisions/0008-no-master-override.md) records that Knight ships no universal override: no key, passkey, environment variable or hidden flag disables the gate or the scope check. The four legitimate paths are a self-attested scope for systems the operator owns, per-install generated keys, signed policy changes in team mode, and forking under the license, where the fork is a different tool under its own name.
 
