@@ -6,7 +6,7 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-The policy gate, scope signing, per-call approval signing and the bundled lab run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing, per-call approval signing, `knight doctor` and the bundled lab run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 

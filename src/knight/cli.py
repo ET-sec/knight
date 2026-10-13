@@ -2,8 +2,8 @@
 
 Today it covers what M1 needs first: making a signing key, signing and
 verifying a scope, signing an approval for one exact call, asking the gate
-about one call against a verified scope and approval, and starting and
-stopping the bundled lab. Nothing here runs a tool.
+about one call against a verified scope and approval, starting and
+stopping the bundled lab, and checking the machine with `knight doctor`. Nothing here runs a tool.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, approval, gate, lab, scope
+from knight import __version__, approval, doctor, gate, lab, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -93,6 +93,16 @@ def _lab_status(args: argparse.Namespace) -> int:
     return 0 if all(h == "healthy" for h in services.values()) else 1
 
 
+def _doctor(args: argparse.Namespace) -> int:
+    checks = doctor.run_all(Path(args.key) if args.key else None)
+    width = max(len(c.name) for c in checks)
+    for c in checks:
+        print(f"{c.status:<4}  {c.name:<{width}}  {c.detail}")
+    failed = [c for c in checks if c.status == doctor.FAIL]
+    print(f"\n{len(failed)} failed, {sum(c.status == doctor.WARN for c in checks)} warnings")
+    return 1 if failed else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -138,6 +148,10 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--approval", help="signed approval for this call, from `knight approve`")
     check.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     check.set_defaults(func=_check)
+
+    doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
+    doc.add_argument("--key", help="also check that this private signing key is owner-only")
+    doc.set_defaults(func=_doctor)
 
     lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")
     lab_sub = lab_cmd.add_subparsers(dest="action", required=True)

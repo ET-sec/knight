@@ -12,7 +12,8 @@ Knight is an open source red team agent for authorized security testing, in the 
 | Scope signing and verification, and a gate check against a verified scope (`knight scope`, `knight gate check`) | Built and tested in CI; the first part of milestone M1 |
 | Per-call approvals: the operator signs one exact exploit or capture call with an expiry and a one-time nonce, and `knight gate check` verifies it before the gate sees it (`knight approve`) | Built and tested in CI; part of milestone M1 |
 | The bundled lab: Juice Shop at `juice-shop.lab.test` on an internal Docker network with no internet route (`knight lab up`, `down`, `status`) | Built; unit tests in CI, and a live test that starts the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
-| Harness loop, lab, scout lane | Rest of M1 in the [roadmap](docs/roadmap.md) |
+| `knight doctor`: Python, OPA and the gate's own tests, Docker, rootless or rootful runtime, lab health, and owner-only permissions on Knight's state and your signing key (`--key`) | Built and tested in CI; part of milestone M1 |
+| Harness loop, scout lane, audit log, runtime halt | Rest of M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -63,6 +64,12 @@ An exploit class call also needs an approval for that exact call. With `/tmp/exp
 ```sh
 knight approve --scope /tmp/lab.yaml --key /tmp/operator.key --call /tmp/exploit.json --out /tmp/approval.json
 knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/exploit.json --approval /tmp/approval.json
+```
+
+`knight doctor` checks the machine first. Each line is ok, warn or fail, and it exits nonzero on any fail:
+
+```sh
+knight doctor --key /tmp/operator.key
 ```
 
 To start the lab (needs Docker):

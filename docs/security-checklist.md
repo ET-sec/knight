@@ -78,7 +78,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| Runtime is rootless; `knight doctor` refuses exploit work on a rootful runtime without an explicit, logged override | planned | M1 |
+| Runtime is rootless; `knight doctor` refuses exploit work on a rootful runtime without an explicit, logged override | planned | M1: `knight doctor` reports rootless or rootful today (`test_rootless_detection`); the refusal and the logged override land with the run loop |
 | The container socket is never mounted into any container | planned | M1: compose and Helm lint in CI |
 | Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | planned | M1: compose and Helm lint in CI |
 | Only the scout lane (raw scan profiles, when the scope allows them) and the capture lane (on a sensor runner, for listed segments) may receive `NET_RAW` | planned | M1: compose and Helm lint in CI |
