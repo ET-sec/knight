@@ -70,7 +70,7 @@ Each call names exactly one host: a hostname or a single IP address. A range or 
 
 | Field | Type | Used in mode | Meaning |
 |-------|------|--------------|---------|
-| `signature_verified` | boolean | all | Set by the harness after it verifies the operator's signature over the scope file. The gate refuses the scope unless it is `true`. Never write it in a scope file; the schema check refuses a file that does. |
+| `signature_verified` | boolean | all | Set by `knight` after it verifies the operator's ed25519 signature over the scope file (`knight scope verify`, `knight gate check`). The signature sits in a detached `<scope>.sig` file and covers a canonical JSON encoding of the scope, so reformatting the YAML keeps it valid and changing any value breaks it. The gate refuses the scope unless it is `true`. Never write it in a scope file; the schema check refuses a file that does. |
 | `mode` | `letter`, `internal` or `self_owned` | all | How the authority is proven. Any other value is refused. |
 | `letter_sha256` | 64 lowercase hex characters | `letter` | SHA-256 of the signed authorization letter and rules of engagement. |
 | `approver` | string | `internal` | The internal approver's identity. |

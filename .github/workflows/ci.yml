@@ -36,6 +36,16 @@ jobs:
         run: opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.knight.gate_test.example_allows_lab_call; x == true'
       - name: Every line of the gate is covered by a test
         run: opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null
+      # The knight command (scope signing and gate check) is tested against the
+      # same gate, so it runs in this job where OPA is installed.
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Command tests (scope signing, verification, gate check)
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q
 
   repo-checks:
     runs-on: ubuntu-latest

@@ -1,0 +1,61 @@
+"""Asking the policy gate about one call.
+
+The gate is the OPA policy in `policy/`. This module hands it the verified
+scope and the call, and returns its answer. It never decides anything itself.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from knight.scope import ScopeError
+
+
+@dataclass(frozen=True)
+class Decision:
+    allow: bool
+    reasons: list[str]
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None) -> Decision:
+    """Run the gate for one call. Any failure to get an answer is a refusal."""
+    opa = shutil.which("opa")
+    if opa is None:
+        raise ScopeError("Open Policy Agent (`opa`) is not on PATH")
+    root = root or repo_root()
+    with tempfile.TemporaryDirectory() as tmp:
+        data_file = Path(tmp) / "scope.json"
+        input_file = Path(tmp) / "input.json"
+        data_file.write_text(json.dumps({"scope": verified_scope}), encoding="utf-8")
+        input_file.write_text(json.dumps(call), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                opa, "eval", "--format", "json",
+                "-d", str(root / "policy" / "gate.rego"),
+                "-d", str(root / "catalog"),
+                "-d", str(data_file),
+                "-i", str(input_file),
+                "data.knight.gate",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    if proc.returncode != 0:
+        return Decision(False, [f"gate error: {proc.stderr.strip() or 'no output'}"])
+    try:
+        value = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+    except (ValueError, KeyError, IndexError):
+        return Decision(False, ["gate returned no decision"])
+    return Decision(value.get("allow") is True, sorted(value.get("deny", [])))

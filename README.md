@@ -9,7 +9,8 @@ Knight is an open source red team agent for authorized security testing, in the 
 | Component | State |
 |-----------|-------|
 | Policy gate ([policy/gate.rego](policy/gate.rego)) reading the tool catalog ([catalog/tools.yaml](catalog/tools.yaml)) | Built and tested in continuous integration (CI) |
-| Harness, lab, scout lane | Next milestone, M1 in the [roadmap](docs/roadmap.md) |
+| Scope signing and verification, and a gate check against a verified scope (`knight scope`, `knight gate check`) | Built and tested in CI; the first part of milestone M1 |
+| Harness loop, lab, scout lane | Rest of M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -43,7 +44,17 @@ Read [how Knight decides](docs/how-knight-decides.md) for which choices are code
 
 ## Install
 
-Nothing installs yet. The gate runs with Open Policy Agent alone, as shown above. The harness and the `knight` command arrive in milestone M1 as the Python package `knightsec`, because `knight` is taken on the Python Package Index.
+Knight is not on the Python Package Index yet; it will be published there as `knightsec`, because `knight` is taken. From a clone, with Python 3.11 or later and Open Policy Agent on your path:
+
+```sh
+pip install -e .
+cp examples/scope/lab.yaml /tmp/lab.yaml
+knight scope keygen --private /tmp/operator.key --public /tmp/operator.pub
+knight scope sign /tmp/lab.yaml --key /tmp/operator.key
+knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/ok.json
+```
+
+The last command prints `allow` (`/tmp/ok.json` is the call from the gate demo above). Change any value in `/tmp/lab.yaml` and it refuses, because the signature no longer matches. `knight` sets `signature_verified` only after the signature checks out, and ignores any value written in the file. It runs no tools yet.
 
 ## Documents
 

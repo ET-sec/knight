@@ -2,3 +2,8 @@ node_modules/
 .gitleaks.local.toml
 .githooks/authors.allow
 __pycache__/
+.venv/
+*.egg-info/
+.pytest_cache/
+*.key
+*.sig

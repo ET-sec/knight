@@ -12,7 +12,7 @@ Only the policy gate and its tests run. The harness, lanes, verifier, reports, l
 
 | Gap | Effect | Closed by |
 |-----|--------|-----------|
-| The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself; the harness must verify the scope and approval signatures before it asks the gate. Until the harness exists, nothing verifies them | M1, harness signature checks with tests |
+| The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself. `knight` verifies the scope signature before it asks the gate, but approval signatures are not verified yet, and anything that calls OPA directly can set either flag | M1, approval signature checks in the harness |
 | The kill switch is read from the scope document | The gate reads `halted` from the same data as the signed scope. The harness will supply halt state as a separate document it writes at runtime | M1 |
 | Hostnames are not resolved by the gate | The gate matches hostnames by name and IP addresses as networks. The harness must resolve a hostname and ask the gate again with the address before any packet leaves | M1, harness re-check with tests |
 | One operator signs approvals | Team mode's two-person approvals and an `internal` mode second approver cannot be expressed yet | Team mode ([team-mode.md](docs/team-mode.md)) |
