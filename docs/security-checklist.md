@@ -88,7 +88,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| Every gate decision, allowed or refused, is appended to the hash-chained audit log | planned | M1 |
+| Every gate decision, allowed or refused, is appended to the hash-chained audit log | auto | `tests/test_audit.py` and `test_every_outcome_lands_in_the_audit_chain`: every `knight run` outcome, approval spend, halt and resume is chained; `knight audit verify` catches an edited, deleted, reordered or rehashed entry |
 | Altering or deleting an audit entry is detected by chain verification | planned | M1 |
 | Evidence is stored under its SHA-256 hash and encrypted per engagement | planned | M1 |
 | Traces are exported in OpenTelemetry format and can be forwarded to the organization's SIEM | planned | M1 |

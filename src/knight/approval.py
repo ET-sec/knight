@@ -132,7 +132,8 @@ class Ledger:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.touch(mode=0o600, exist_ok=True)
-        self._db = sqlite3.connect(path, isolation_level=None)
+        # Wait for another writer instead of failing at once when runs overlap.
+        self._db = sqlite3.connect(path, isolation_level=None, timeout=30)
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS spent ("
             "nonce TEXT PRIMARY KEY, engagement TEXT NOT NULL, run_id TEXT NOT NULL, spent_at TEXT NOT NULL)"

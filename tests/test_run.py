@@ -40,7 +40,10 @@ NMAP_XML = (
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
+    from knight import audit
+
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     return tmp_path / "home"
 
 
@@ -395,3 +398,94 @@ def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
     xml = (home / "evidence" / result.evidence_sha256).read_text()
     assert 'portid="3000"' in xml and 'state="open"' in xml
     assert any(a["port"] == 3000 and a["state"] == "open" for a in result.assets)
+
+
+# --- audit chain and halt in the run loop ---------------------------------------
+
+
+@needs_opa
+def test_every_outcome_lands_in_the_audit_chain(verified, home, docker):
+    from knight import audit
+
+    run.execute(dict(SCAN), verified[0], verified[2])
+    run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    entries = audit.read("lab-001")
+    assert [e["data"]["status"] for e in entries] == ["done", "refused"]
+    assert entries[1]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
+    assert audit.verify(audit.chain_path("lab-001")) == 2
+
+
+@needs_opa
+def test_a_halt_file_refuses_new_calls(verified, home, docker, monkeypatch):
+    from knight import audit
+
+    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
+    audit.halt("lab-001", "drill", "tester")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert "engagement halted by kill switch" in result.reasons
+    assert docker.calls == []
+
+
+@needs_opa
+def test_a_halt_during_the_tool_marks_the_call_halted(verified, home, docker, monkeypatch):
+    from knight import audit
+
+    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
+    real = docker.__call__
+
+    def halting(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and "-sL" not in cmd:
+            audit.halt("lab-001", "drill", "tester")
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", halting)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted"
+
+
+def test_unsafe_engagement_or_run_ids_are_refused(verified, home):
+    for field in ("engagement", "run_id"):
+        with pytest.raises(run.RunError, match=field):
+            run.execute(dict(SCAN, **{field: "../x"}), verified[0], verified[2])
+
+
+def test_containers_carry_the_engagement_label(verified, home, docker):
+    from knight import profile as prof_mod
+
+    cmd = run.container_argv(prof_mod.load("scout", "nmap"), ["nmap", "-n"], "knight-lab", "n", "r1", "lab-001")
+    assert "knight.engagement=lab-001" in cmd
+
+
+@needs_opa
+def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, docker, monkeypatch):
+    from knight import audit
+
+    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
+    real_ask = run.gate.ask
+    asks = []
+
+    def ask_then_halt(call, s):
+        decision = real_ask(call, s)
+        asks.append(call)
+        if "resolved_address" in call:
+            audit.halt("lab-001", "drill", "tester")
+        return decision
+
+    monkeypatch.setattr(run.gate, "ask", ask_then_halt)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert "before the tool started" in result.reasons[0]
+    assert all("-sL" in c for c in docker.calls)
+
+
+def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploit_profile, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)  # both pass the early check
+    signed = _approve(verified, SCAN)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: run.execute(dict(SCAN), verified[0], verified[2], approval_doc=dict(signed)), range(2)))
+    assert sorted(r.status for r in results) == ["done", "refused"]

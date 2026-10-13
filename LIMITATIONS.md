@@ -6,14 +6,14 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab `knight run` for the nmap scout profile against the lab and the asset parser run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab `knight run` for the nmap scout profile against the lab, the asset parser, the hash-chained audit log and the runtime halt run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 
 | Gap | Effect | Closed by |
 |-----|--------|-----------|
 | The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself. `knight` verifies the scope and approval signatures and refuses a spent approval before it asks the gate, but anything that calls OPA directly can set either flag | M1, the run loop as the only path from a call to a tool |
-| The kill switch is read from the scope document | The gate reads `halted` from the same data as the signed scope. The harness will supply halt state as a separate document it writes at runtime | M1 |
+| The halt stops containers, not packets already in flight on the network | `knight halt` writes a runtime halt file the gate honors at once, kills every running container labelled with the engagement (0.3 seconds in the live drill, the target is 5) and sweeps again a second later. Dropping egress at the firewall as well arrives with the egress rules | M1, egress rules |
 | The gate does not resolve hostnames | `knight run` resolves a hostname itself, from inside the network the tool will use, and asks the gate again with the address (`resolved_address`). The gate refuses an excluded or decoy address and, in `self_owned` mode, any address that is not loopback or private. A caller that asks OPA directly can leave the address out | M1 egress rules, which hold the tool to the approved address |
 | One operator signs approvals | Team mode's two-person approvals and an `internal` mode second approver cannot be expressed yet | Team mode ([team-mode.md](docs/team-mode.md)) |
 | Targets are hosts and networks only | Repositories, network segments named by label, artifacts and cloud accounts have no target type in the scope, so lanes that test them cannot be gated yet | M5 to M7 and Later, as each lane lands |

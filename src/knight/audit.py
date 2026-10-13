@@ -1,0 +1,187 @@
+"""The audit chain and the runtime halt.
+
+Audit chain. Every proposal outcome, approval spend, halt and resume is one
+line in `$KNIGHT_HOME/audit/<engagement>.jsonl`. Each entry carries the hash
+of the entry before it and its own hash over everything else in it, so an
+edited, deleted, reordered or inserted line breaks every hash after it.
+`verify` checks a chain without trusting the code that wrote it. Nothing yet
+anchors the newest hash outside this machine (LIMITATIONS.md).
+
+Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
+needs no signature, because the person stopping a test in a hurry may not
+hold the key. While it exists the harness hands the gate a halted scope, and
+`halt` also kills every running container labelled with the engagement.
+Resuming needs the operator's key.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from knight import approval
+
+GENESIS = "0" * 64
+SECOND_SWEEP_SECONDS = 1.0
+
+
+class AuditError(Exception):
+    """The chain is broken, or a halt or resume could not be carried out."""
+
+
+def _home() -> Path:
+    return approval.default_ledger().parent
+
+
+def _safe(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or name in (".", ".."):
+        raise AuditError(f"engagement id {name!r} cannot name a file")
+    return name
+
+
+def _private_dir(path: Path) -> Path:
+    for level in reversed([path, *path.parents]):
+        if not level.exists():
+            # Another writer may create it between the check and the mkdir.
+            level.mkdir(mode=0o700, exist_ok=True)
+    return path
+
+
+def chain_path(engagement: str) -> Path:
+    return _home() / "audit" / f"{_safe(engagement)}.jsonl"
+
+
+def _digest(entry: dict[str, Any]) -> str:
+    body = {k: v for k, v in entry.items() if k != "hash"}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def append(engagement: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Add one entry under an exclusive lock, so two writers cannot fork the chain."""
+    path = chain_path(engagement)
+    _private_dir(path.parent)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        fh.seek(0)
+        lines = [line for line in fh.read().splitlines() if line.strip()]
+        prev, seq = (GENESIS, 0)
+        if lines:
+            last = json.loads(lines[-1])
+            prev, seq = last["hash"], last["seq"] + 1
+        entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data}
+        entry["hash"] = _digest(entry)
+        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return entry
+
+
+def verify(path: Path) -> int:
+    """Return the number of entries if the chain is whole; raise at the first break."""
+    prev = GENESIS
+    count = 0
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+        if not line.strip():
+            raise AuditError(f"line {n + 1} is blank")
+        try:
+            entry = json.loads(line)
+        except ValueError as exc:
+            raise AuditError(f"line {n + 1} is not JSON") from exc
+        if entry.get("seq") != n:
+            raise AuditError(f"line {n + 1} has seq {entry.get('seq')}, expected {n}")
+        if entry.get("prev") != prev:
+            raise AuditError(f"entry {n} does not follow entry {n - 1}")
+        if entry.get("hash") != _digest(entry):
+            raise AuditError(f"entry {n} was changed after it was written")
+        prev = entry["hash"]
+        count += 1
+    return count
+
+
+def read(engagement: str) -> list[dict[str, Any]]:
+    path = chain_path(engagement)
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+# --- runtime halt ------------------------------------------------------------
+
+
+def halt_path(engagement: str) -> Path:
+    return _home() / "halt" / f"{_safe(engagement)}.json"
+
+
+def halted(engagement: str) -> bool:
+    return halt_path(engagement).exists()
+
+
+def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
+    """The scope the gate sees: halted if the signed value says so or a halt file exists."""
+    engagement = verified_scope.get("engagement")
+    if isinstance(engagement, str) and halted(engagement):
+        return {**verified_scope, "halted": True}
+    return verified_scope
+
+
+def stop_containers(engagement: str) -> list[str]:
+    """Kill every running container labelled with this engagement. Returns their ids."""
+    docker = shutil.which("docker")
+    if docker is None:
+        return []
+    found = subprocess.run(
+        [docker, "ps", "-q", "--filter", f"label=knight.engagement={engagement}"],
+        capture_output=True, text=True, timeout=10, check=False,
+    )
+    ids = found.stdout.split()
+    if ids:
+        subprocess.run([docker, "kill", *ids], capture_output=True, timeout=10, check=False)
+    return ids
+
+
+def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
+    """Write the halt file first, so no new call starts, then kill what is running."""
+    path = halt_path(engagement)
+    _private_dir(path.parent)
+    doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(doc), encoding="utf-8")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    killed = stop_containers(engagement)
+    # A call the gate allowed just before the halt file landed may start its
+    # container a moment later; a second sweep catches it.
+    time.sleep(SECOND_SWEEP_SECONDS)
+    killed += stop_containers(engagement)
+    append(engagement, "halt", {**doc, "containers_killed": killed})
+    return {**doc, "containers_killed": killed}
+
+
+def resume(engagement: str, operator: str, private_key: Path, public_key: Path) -> None:
+    """Lift a halt. The operator proves they hold the key by signing the resume."""
+    from knight.scope import _private_key, _public_key
+
+    if not halted(engagement):
+        raise AuditError(f"engagement {engagement!r} is not halted")
+    statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "time": _now()}, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise AuditError("the private key does not match the operator's public key") from exc
+    halt_path(engagement).unlink()
+    append(engagement, "resume", {"operator": operator, "statement": statement.decode(), "signature": signature.hex()})

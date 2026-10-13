@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval, doctor, gate, lab, parse, profile
+from knight import approval, audit, doctor, gate, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -49,7 +49,7 @@ class RunError(Exception):
 
 @dataclass
 class Result:
-    status: str  # "dry_run", "refused", "done" or "failed"
+    status: str  # "dry_run", "refused", "done", "failed" or "halted"
     call: dict[str, Any]
     reasons: list[str] = field(default_factory=list)
     argv: list[str] = field(default_factory=list)
@@ -67,7 +67,8 @@ def _private_dir(path: Path) -> Path:
     """Create each missing level owner-only; mkdir's mode covers only the last one otherwise."""
     for level in reversed([path, *path.parents]):
         if not level.exists():
-            level.mkdir(mode=0o700)
+            # Another writer may create it between the check and the mkdir.
+            level.mkdir(mode=0o700, exist_ok=True)
     return path
 
 
@@ -103,6 +104,24 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         **extra,
     }
     _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    audit.append(
+        result.call["engagement"],
+        "call",
+        {
+            "status": result.status,
+            "run_id": result.call["run_id"],
+            "lane": result.call["lane"],
+            "tool": result.call["tool"],
+            "target": result.call["target"],
+            "resolved_address": result.call.get("resolved_address"),
+            "args_sha256": result.call.get("args_sha256"),
+            "reasons": result.reasons,
+            "evidence_sha256": result.evidence_sha256,
+            "record": path.name,
+            "record_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "rootful_override": extra.get("rootful_override", False),
+        },
+    )
     return path
 
 
@@ -118,13 +137,14 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str) -> list[str]:
+def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str) -> list[str]:
     docker = shutil.which("docker")
     if docker is None:
         raise RunError("`docker` is not on PATH")
     cmd = [
         docker, "run", "--rm", "--name", name,
         "--label", f"knight.run={run_id}",
+        "--label", f"knight.engagement={engagement}",
         "--network", network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
@@ -148,12 +168,12 @@ def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedP
         raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
 
 
-def resolve(prof: profile.Profile, target: str, network: str, run_id: str) -> str:
+def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str) -> str:
     """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target."""
     if gate.is_ip_literal(target):
         return target
     name = f"knight-resolve-{secrets.token_hex(4)}"
-    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id), name, 60)
+    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement), name, 60)
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
         raise RunError(f"cannot resolve {target!r} on the {network} network")
@@ -173,6 +193,11 @@ def execute(
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise RunError(f"call is missing {', '.join(missing)}")
+    for key in ("engagement", "run_id"):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", call[key]) or call[key] in (".", ".."):
+            raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
+    # A halt file overrides the signed scope's initial value.
+    verified_scope = audit.apply_halt(verified_scope)
     inputs = call.get("inputs") or {}
     if not isinstance(inputs, dict):
         raise RunError("call inputs must be a mapping")
@@ -224,7 +249,7 @@ def execute(
                     return refuse([f"{prof.tool_class} class work needs a rootless runtime: {runtime.detail}"])
                 extra["rootful_override"] = True
         try:
-            address = resolve(prof, call["target"], network, call["run_id"])
+            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"])
         except RunError as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
@@ -232,20 +257,33 @@ def execute(
         if not decision.allow:
             return refuse(decision.reasons)
         if approval_doc is not None:
-            ledger.spend(approval_doc)
+            try:
+                # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
+                ledger.spend(approval_doc)
+            except approval.ApprovalError as exc:
+                return refuse([str(exc)])
+            audit.append(call["engagement"], "approval_spent", {"nonce": approval_doc["nonce"], "run_id": call["run_id"], "tool": call["tool"], "target": call["target"]})
     finally:
         ledger.close()
 
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
+    if audit.halted(call["engagement"]):
+        return refuse(["engagement halted by kill switch before the tool started"])
     name = f"knight-{secrets.token_hex(6)}"
     started = time.monotonic()
     try:
-        proc = _container(container_argv(prof, argv, network, name, call["run_id"]), name, int(prof.data.get("timeout_seconds", 1800)))
+        proc = _container(container_argv(prof, argv, network, name, call["run_id"], call["engagement"]), name, int(prof.data.get("timeout_seconds", 1800)))
     except RunError as exc:
         result = Result("failed", call, reasons=[str(exc)], argv=argv)
         result.record = write_record(result, extra)
         return result
     extra["seconds"] = round(time.monotonic() - started, 3)
+    if audit.halted(call["engagement"]):
+        result = Result("halted", call, reasons=["the engagement was halted while the tool ran; its container was killed"], argv=argv, exit_code=proc.returncode)
+        if proc.stdout:
+            result.evidence_sha256 = store_evidence(proc.stdout[:MAX_OUTPUT])
+        result.record = write_record(result, extra)
+        return result
     if len(proc.stdout) > MAX_OUTPUT:
         result = Result("failed", call, reasons=[f"output larger than {MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
         result.record = write_record(result, extra)

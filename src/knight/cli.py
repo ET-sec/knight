@@ -14,7 +14,9 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, approval, doctor, gate, lab, parse, profile, run, scope
+import getpass
+
+from knight import __version__, approval, audit, doctor, gate, lab, parse, profile, run, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -48,7 +50,7 @@ def _approve(args: argparse.Namespace) -> int:
 
 
 def _check(args: argparse.Namespace) -> int:
-    verified = scope.verify(Path(args.scope), Path(args.pub))
+    verified = audit.apply_halt(scope.verify(Path(args.scope), Path(args.pub)))
     call = approval.load_json(Path(args.call), "call")
     # An approval only reaches the gate through --approval, after its signature
     # checks out. Anything under `approval` in the call file is discarded.
@@ -98,7 +100,40 @@ def _run(args: argparse.Namespace) -> int:
     if result.assets is not None:
         print(f"assets: {len(result.assets)} port records (knight assets {result.call['run_id']})")
     print(f"record: {result.record}")
-    return {"done": 0, "refused": 2}.get(result.status, 1)
+    return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
+
+
+def _halt(args: argparse.Namespace) -> int:
+    doc = audit.halt(args.engagement, args.reason, getpass.getuser())
+    print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers")
+    return 0
+
+
+def _resume(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub))
+    print(f"resumed {args.engagement}")
+    return 0
+
+
+def _audit_verify(args: argparse.Namespace) -> int:
+    path = audit.chain_path(args.engagement)
+    if not path.exists():
+        raise audit.AuditError(f"no audit chain for {args.engagement!r}")
+    print(f"chain intact: {audit.verify(path)} entries")
+    return 0
+
+
+def _audit_show(args: argparse.Namespace) -> int:
+    for e in audit.read(args.engagement):
+        d = e["data"]
+        what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip() if e["kind"] == "call" else d.get("reason") or d.get("nonce") or d.get("operator", "")
+        print(f"{e['seq']:>4}  {e['time']}  {e['kind']:<15} {what}")
+        for reason in d.get("reasons") or []:
+            print(f"{'':>6}- {reason}")
+    return 0
 
 
 def _assets(args: argparse.Namespace) -> int:
@@ -209,6 +244,27 @@ def build_parser() -> argparse.ArgumentParser:
     assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
     assets_cmd.set_defaults(func=_assets)
 
+    halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
+    halt_cmd.add_argument("engagement")
+    halt_cmd.add_argument("--reason", required=True)
+    halt_cmd.set_defaults(func=_halt)
+
+    resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key")
+    resume_cmd.add_argument("engagement")
+    resume_cmd.add_argument("--scope", required=True)
+    resume_cmd.add_argument("--key", required=True, help="the operator's private key")
+    resume_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    resume_cmd.set_defaults(func=_resume)
+
+    audit_cmd = sub.add_parser("audit", help="read and check an engagement's audit chain")
+    audit_sub = audit_cmd.add_subparsers(dest="action", required=True)
+    av = audit_sub.add_parser("verify", help="check every hash in the chain")
+    av.add_argument("engagement")
+    av.set_defaults(func=_audit_verify)
+    ash = audit_sub.add_parser("show", help="list the chain's entries")
+    ash.add_argument("engagement")
+    ash.set_defaults(func=_audit_show)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.set_defaults(func=_doctor)
@@ -225,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError) as exc:
         print(f"refuse: {exc}", file=sys.stderr)
         return 2
 
