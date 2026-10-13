@@ -1,0 +1,6 @@
+# Changes to the gate, the catalog, CI and security docs need owner review.
+*                              @ET-sec
+/policy/                       @ET-sec
+/catalog/                      @ET-sec
+/.github/                      @ET-sec
+/docs/security-checklist.md    @ET-sec
