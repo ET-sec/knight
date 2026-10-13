@@ -45,7 +45,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Check | Status | How verified |
 |-------|--------|--------------|
 | The gate refuses a scope unless the harness marked its signature verified and the authorization mode carries its proof (letter hash, approver and ticket, or ownership statement) | auto | `policy` job |
-| The harness verifies the operator's signature over the scope file | planned | M1 |
+| The harness verifies the operator's signature over the scope file | auto | `tests/test_scope.py` and `tests/test_run.py`: `knight gate check` and `knight run` verify the scope before the gate sees it |
 | Self-owned mode is limited to loopback, the bundled lab and individually attested private ranges of at most a /24 (IPv4) or /120 (IPv6) | auto | `policy` job |
 | Each call names one host; a range or a prefixed address in a call is refused | auto | `policy` job |
 | Hostnames, IP addresses and CIDR ranges are matched in canonical form, including different spellings of the same IPv6 address | auto | `policy` job |

@@ -19,6 +19,9 @@ scope:
     owner_statement: "I own and operate every target in this lab."
   targets:
     - juice-shop.lab.test
+  # Targets only: Knight starts the lab cold, the way an outside attacker would.
+  knowledge:
+    level: black_box
   excluded: []
   flagged_decoys: []
   capture: []

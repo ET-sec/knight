@@ -1,6 +1,6 @@
 # How Knight decides
 
-Status: design. Of everything on this page, only the policy gate runs today. The formula, planner, verifier and reporter arrive in milestones M1 to M3 ([roadmap.md](roadmap.md)).
+Status: design. Of everything on this page, the policy gate, signed scopes and approvals, and `knight run` for one call run today. The formula, planner, verifier and reporter arrive in milestones M1 to M3 ([roadmap.md](roadmap.md)).
 
 Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP).
 

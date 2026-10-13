@@ -104,6 +104,26 @@ standing_approvals:
   - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test}
 ```
 
+### Knowledge level
+
+`knowledge` says how much the tester is given before testing starts. It is optional; when it is present the gate checks it.
+
+| Level | What Knight is given | How a run starts |
+|-------|----------------------|------------------|
+| `black_box` | The targets and nothing else, the view an outside attacker has | Scout builds the asset inventory from nothing. The gate refuses a black box scope that also lists `provided` material or test `accounts` |
+| `gray_box` | Some inside knowledge, listed under `provided`, usually test accounts | Scout still maps the targets; lanes that sign in use the listed accounts |
+| `white_box` | Full inside knowledge, listed under `provided`: accounts, source code, architecture documents, network maps, earlier reports | The provided material seeds the asset inventory and the plan, and source review and reverse engineering lanes can use it as their lanes land |
+
+`provided` takes `accounts`, `source_code`, `architecture_docs`, `network_map` and `prior_reports`. The level is recorded with every run, so a report states which kind of test it was.
+
+```yaml
+knowledge:
+  level: gray_box
+  provided: [accounts, architecture_docs]
+```
+
+The gate enforces the level's shape today. How the planner uses provided material arrives with the planner in M2, and the lanes that read source code or binaries arrive in M6 and M7.
+
 ## Where the halt flag lives
 
 Today the gate reads the kill switch from `data.scope.halted`, the same document the operator signs once at the start of the engagement.

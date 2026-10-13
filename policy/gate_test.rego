@@ -575,3 +575,38 @@ test_self_owned_lab_name_resolving_to_public_denied if {
 	not allowed_with(call, s)
 	"resolved address \"203.0.113.10\" of \"juice-shop.lab.test\" is not loopback or private, which a self_owned scope cannot reach" in reasons_with(call, s)
 }
+
+# --- knowledge level -------------------------------------------------------
+
+with_knowledge(k) := object.union(scope, {"knowledge": k})
+
+test_knowledge_is_optional if allowed(recon)
+
+test_each_knowledge_level_allowed if {
+	allowed_with(recon, with_knowledge({"level": "black_box"}))
+	allowed_with(recon, with_knowledge({"level": "gray_box", "provided": ["accounts"]}))
+	allowed_with(recon, with_knowledge({"level": "white_box", "provided": ["accounts", "source_code", "architecture_docs"]}))
+}
+
+test_unknown_knowledge_level_denied if {
+	s := with_knowledge({"level": "glass_box"})
+	not allowed_with(recon, s)
+	"scope knowledge must name a level of black_box, gray_box or white_box, and list only known provided material" in reasons_with(recon, s)
+}
+
+test_unknown_provided_material_denied if {
+	not allowed_with(recon, with_knowledge({"level": "white_box", "provided": ["root_password"]}))
+	not allowed_with(recon, with_knowledge({"level": "white_box", "provided": "source_code"}))
+}
+
+test_black_box_with_provided_material_denied if {
+	s := with_knowledge({"level": "black_box", "provided": ["source_code"]})
+	not allowed_with(recon, s)
+	"a black_box scope cannot also provide material or test accounts" in reasons_with(recon, s)
+}
+
+test_black_box_with_test_accounts_denied if {
+	s := object.union(with_knowledge({"level": "black_box"}), {"accounts": [{"id": "a1", "target": "juice-shop", "role": "user", "credential_ref": "vault:a1"}]})
+	not allowed_with(recon, s)
+	"a black_box scope cannot also provide material or test accounts" in reasons_with(recon, s)
+}

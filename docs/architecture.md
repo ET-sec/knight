@@ -402,7 +402,7 @@ There is no separate safety profile setting. What runs without asking is fixed b
    ```
 2. **Batch approval (planned, M2).** After Classify, the operator reviews one batch: the ranked jobs with their exact commands, and signs once. The gate does not implement this. The harness would expand the signed batch into per-call approvals, each bound to its argument hash and its own nonce, before the gate sees them, so the gate's rule does not change.
 3. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
-4. **Approval expiry is short by default** (eight hours, never past the engagement window) and can be shortened per scope.
+4. **Approval expiry is short by default** (10 minutes, 30 at most, never past the engagement window), matching section 17.
 
 Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator.
 

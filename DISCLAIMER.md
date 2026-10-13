@@ -29,4 +29,4 @@ Knight is not certified, accredited, endorsed or approved by any regulator or st
 
 ## The design has no override
 
-The policy gate refuses any call outside a scope marked signature-verified (the signature check itself is planned for M1; see [LIMITATIONS.md](LIMITATIONS.md)). There is no flag, environment variable or maintainer key that turns that off ([decision 0008](docs/decisions/0008-no-master-override.md)). Requests to add one will be closed.
+The policy gate refuses any call outside a scope marked signature-verified (`knight` checks the signature before the gate sees the scope; see [LIMITATIONS.md](LIMITATIONS.md) for what that does not cover). There is no flag, environment variable or maintainer key that turns that off ([decision 0008](docs/decisions/0008-no-master-override.md)). Requests to add one will be closed.

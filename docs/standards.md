@@ -1,6 +1,6 @@
 # Standards and regulated use
 
-Status: design. Only the policy gate runs.
+Status: design. The policy gate, scope and approval signing, `knight doctor`, the bundled lab and `knight run` for the nmap scout profile run today; the [roadmap](roadmap.md) is the record of what is built.
 
 ## What Knight is and is not
 

@@ -1,6 +1,6 @@
 # Knight documentation
 
-Status: design. Only the policy gate runs; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
+Status: design. The policy gate, scope and approval signing, `knight doctor`, the bundled lab and `knight run` for the nmap scout profile run today; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
 
 ## Read in this order
 

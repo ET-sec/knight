@@ -54,7 +54,7 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `model_policy`, `ai_endpoints` | Third-party checklist, section 4; data handling, section 5 | Planned |
 | `capture_consent` | Authorization letter, section 4 | Planned |
 
-The scope file never vouches for itself. The harness verifies the operator's signature over the file and sets `authorization.signature_verified`; the gate refuses any scope where that field is not `true`. The harness check is planned for milestone M1 ([../docs/roadmap.md](../docs/roadmap.md)).
+The scope file never vouches for itself. The harness verifies the operator's signature over the file and sets `authorization.signature_verified`; the gate refuses any scope where that field is not `true`. `knight scope verify`, `knight gate check` and `knight run` all make that check before the gate sees the scope.
 
 ## Open legal questions
 

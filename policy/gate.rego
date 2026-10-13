@@ -16,6 +16,7 @@ allow if {
 	well_formed
 	authorized
 	scope_lists_sound
+	knowledge_sound
 	not halted
 	engagement_matches
 	lane_may_use_tool
@@ -335,6 +336,39 @@ self_owned_address_ok(a) if {
 	net.cidr_contains(r, a)
 }
 
+# --- knowledge level ---------------------------------------------------------
+
+# How much the tester is given: black_box (targets only), gray_box or
+# white_box. The field is optional. When present it must be well formed, and
+# a black_box scope may not also hand Knight provided material or test
+# accounts, so a scope cannot claim one level and run another.
+knowledge_levels := {"black_box", "gray_box", "white_box"}
+
+knowledge_provided := {"accounts", "source_code", "architecture_docs", "network_map", "prior_reports"}
+
+knowledge_sound if not "knowledge" in object.keys(data.scope)
+
+knowledge_sound if {
+	k := data.scope.knowledge
+	k.level in knowledge_levels
+	provided := object.get(k, "provided", [])
+	is_array(provided)
+	every p in provided {
+		p in knowledge_provided
+	}
+	not black_box_with_material(k, provided)
+}
+
+black_box_with_material(k, provided) if {
+	k.level == "black_box"
+	count(provided) > 0
+}
+
+black_box_with_material(k, _) if {
+	k.level == "black_box"
+	count(object.get(data.scope, "accounts", [])) > 0
+}
+
 # --- state and time ----------------------------------------------------------
 
 # The kill switch trips on anything other than an explicit boolean false,
@@ -537,6 +571,16 @@ deny contains msg if {
 deny contains msg if {
 	not self_owned_address_ok(resolved_address)
 	msg := sprintf("resolved address %q of %q is not loopback or private, which a self_owned scope cannot reach", [resolved_address, input.target])
+}
+
+deny contains "scope knowledge must name a level of black_box, gray_box or white_box, and list only known provided material" if {
+	"knowledge" in object.keys(data.scope)
+	not knowledge_sound
+	not black_box_with_material(data.scope.knowledge, object.get(data.scope.knowledge, "provided", []))
+}
+
+deny contains "a black_box scope cannot also provide material or test accounts" if {
+	black_box_with_material(data.scope.knowledge, object.get(data.scope.knowledge, "provided", []))
 }
 
 deny contains "call is outside the engagement window" if not in_window

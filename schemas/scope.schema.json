@@ -98,6 +98,20 @@
             }
           }
         },
+        "knowledge": {
+          "description": "What the tester is given before testing starts. black_box: targets only. gray_box and white_box: what is provided is listed. The gate refuses a black_box scope that lists provided material or test accounts.",
+          "type": "object",
+          "required": ["level"],
+          "additionalProperties": false,
+          "properties": {
+            "level": { "type": "string", "enum": ["black_box", "gray_box", "white_box"] },
+            "provided": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["accounts", "source_code", "architecture_docs", "network_map", "prior_reports"] }
+            }
+          }
+        },
         "model_policy": {
           "description": "Planned. Where target data may be sent for model calls.",
           "type": "string",
