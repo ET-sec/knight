@@ -69,8 +69,30 @@ deny contains msg if {
 }
 
 deny contains "call is outside the engagement window" if {
+	valid_now
 	now := time.parse_rfc3339_ns(input.now)
 	not in_window(now)
+}
+
+# Fail closed: a call without a parseable timestamp is refused. The harness
+# stamps `now` itself; the model never supplies it.
+deny contains "call has no valid timestamp" if {
+	not valid_now
+}
+
+deny contains "call has no run id" if {
+	not has_run_id
+}
+
+has_run_id if {
+	is_string(input.run_id)
+	input.run_id != ""
+}
+
+# Shape check first, so a malformed string is a denial, not an evaluation error.
+valid_now if {
+	is_string(input.now)
+	regex.match(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`, input.now)
 }
 
 deny contains msg if {
@@ -84,8 +106,19 @@ in_window(now) if {
 	now <= time.parse_rfc3339_ns(data.scope.window.end)
 }
 
+# An approval covers exactly one command: run, lane, tool, target and the
+# hash of the resolved arguments. It cannot be reused for another tool,
+# module or target, and it expires.
 approved if {
-	input.approval.signed_by == data.scope.operator
-	input.approval.run_id == input.run_id
-	input.approval.target == input.target
+	a := input.approval
+	a.signed_by == data.scope.operator
+	a.run_id == input.run_id
+	a.lane == input.lane
+	a.tool == input.tool
+	a.target == input.target
+	a.args_sha256 == input.args_sha256
+	valid_now
+	is_string(a.expires)
+	regex.match(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$`, a.expires)
+	time.parse_rfc3339_ns(input.now) <= time.parse_rfc3339_ns(a.expires)
 }

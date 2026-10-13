@@ -59,7 +59,18 @@ exploit := {
 	"lane": "infra",
 	"tool": "metasploit",
 	"target": "juice-shop",
+	"args_sha256": "aaa",
 	"now": "2026-10-14T12:00:00Z",
+}
+
+signoff := {
+	"signed_by": "operator-1",
+	"run_id": "r1",
+	"lane": "infra",
+	"tool": "metasploit",
+	"target": "juice-shop",
+	"args_sha256": "aaa",
+	"expires": "2026-10-15T00:00:00Z",
 }
 
 test_exploit_without_signoff_denied if {
@@ -67,21 +78,48 @@ test_exploit_without_signoff_denied if {
 }
 
 test_exploit_with_signoff_allowed if {
-	signed := object.union(exploit, {"approval": {"signed_by": "operator-1", "run_id": "r1", "target": "juice-shop"}})
-	gate.allow with input as signed with data.scope as scope
+	gate.allow with input as object.union(exploit, {"approval": signoff}) with data.scope as scope
 }
 
 test_signoff_from_another_run_rejected if {
-	stale := object.union(exploit, {"approval": {"signed_by": "operator-1", "run_id": "r0", "target": "juice-shop"}})
+	stale := object.union(exploit, {"approval": object.union(signoff, {"run_id": "r0"})})
 	not gate.allow with input as stale with data.scope as scope
 }
 
 test_signoff_cannot_be_forged_by_agent if {
-	forged := object.union(exploit, {"approval": {"signed_by": "knight", "run_id": "r1", "target": "juice-shop"}})
+	forged := object.union(exploit, {"approval": object.union(signoff, {"signed_by": "knight"})})
 	not gate.allow with input as forged with data.scope as scope
 }
 
 test_every_denial_names_a_reason if {
 	reasons := gate.deny with input as object.union(recon, {"lane": "web", "tool": "metasploit", "target": "example.com"}) with data.scope as scope
 	count(reasons) == 3
+}
+
+test_signoff_for_other_arguments_rejected if {
+	other := object.union(exploit, {"args_sha256": "bbb", "approval": signoff})
+	not gate.allow with input as other with data.scope as scope
+}
+
+test_signoff_for_other_tool_rejected if {
+	# The QC finding: an approval written for one tool must not unlock another.
+	s := object.union(signoff, {"tool": "jwt_tool", "lane": "identity"})
+	not gate.allow with input as object.union(exploit, {"approval": s}) with data.scope as scope
+}
+
+test_expired_signoff_rejected if {
+	late := object.union(exploit, {"now": "2026-10-16T00:00:00Z", "approval": signoff})
+	not gate.allow with input as late with data.scope as scope
+}
+
+test_missing_timestamp_denied if {
+	not gate.allow with input as object.remove(recon, ["now"]) with data.scope as scope
+}
+
+test_garbage_timestamp_denied if {
+	not gate.allow with input as object.union(recon, {"now": "yesterday"}) with data.scope as scope
+}
+
+test_missing_run_id_denied if {
+	not gate.allow with input as object.remove(recon, ["run_id"]) with data.scope as scope
 }
