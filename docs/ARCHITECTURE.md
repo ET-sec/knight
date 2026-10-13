@@ -297,3 +297,60 @@ Inbound webhooks never carry authority. A chat message can say an approval is wa
 | gRPC | Server reflection left on, missing per-method authorization, plaintext | web: grpcurl |
 | Message brokers (Kafka, RabbitMQ, MQTT, Redis, NATS) | Unauthenticated access, readable or writable topics that privileged workers consume | infra: nmap, nuclei |
 | MCP (JSON-RPC) | Tool poisoning, token passthrough, missing authorization | mcp: mcp-scan, fuzz harness |
+
+## 20. Budgets and limiters
+
+Every limit lives in one `limits:` block in the scope file. Defaults ship in `knight.toml`; the scope file can only tighten them unless the operator passes `--allow-raise`.
+
+```yaml
+limits:
+  model_usd_max: 25.00        # hard stop for the run
+  model_usd_warn: 0.8         # notify at 80 percent
+  tokens_max: 4000000
+  wall_clock_max: 8h
+  steps_per_job_max: 50
+  no_progress_steps: 5        # end a job after 5 steps with no new evidence
+  requests_per_second_per_target: 10
+  bytes_out_per_target_max: 50MB
+  concurrent_lanes: 3
+  cpu_per_lane: 2
+  memory_per_lane: 2GiB
+```
+
+### Estimate before the run
+
+`knight plan --estimate` builds the plan without running anything and prints, per lane and in total: expected model calls, tokens and dollars at current provider prices, tool runtime, request count per target, and a low, likely and high range. The estimate is saved in `run.json` and compared with actual spend afterward, so estimates improve with each release.
+
+### Spend less without losing quality
+
+- Model routing by task: a small or local model parses, summarizes and fills schemas; the strong model plans and argues the decision gate. Configured per role in `knight.toml`.
+- Prompt caching for the static parts (tool catalog, scope, knowledge base excerpts).
+- Deterministic tools do the work they are good at; the model only decides what to run next.
+- Results cached by input hash inside a run, so a repeated scan reuses evidence.
+
+### What happens at a limit
+
+The harness stops the job, writes what was covered and what remains unknown, and the planner continues with other jobs that still have budget. Hitting the run-level dollar or time cap pauses the whole run with a resume command that shows the extra cost of continuing.
+
+## 21. Approvals without friction
+
+Knight stops for a human only when a decision carries real risk. Everything else runs.
+
+### Safety profiles
+
+| Profile | Runs without asking | Asks |
+|---------|--------------------|------|
+| `passive` | Recon, public sources, config audits | Nothing else is allowed |
+| `safe_active` (default) | Recon, scanning, non-destructive verification, read-only checks | Anything exploit class |
+| `exploit` | All of the above plus exploits pre-approved in the scope | Exploits not pre-approved, anything on the fragile list |
+
+### Fewer, better approvals
+
+1. **Standing approvals in the scope.** The rules of engagement can pre-approve technique classes per target, for example `pre_approved: [{target: juice-shop, tools: [sqlmap, metasploit], modules: [...]}]`. They are signed once with the scope and never asked again.
+2. **Approve the plan, not each step.** After Classify, the operator reviews one batch: the ranked jobs with their exact commands. One signature covers the batch. The signature binds each step's argument hash and a nonce, so it cannot be reused for a different command.
+3. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
+4. **Approval expiry is generous by default** (the engagement window) and can be shortened per scope.
+
+Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, repeated policy refusals (a likely injection), and any step outside the signed scope or plan.
+
+A run under `safe_active` with standing approvals for its main techniques asks the operator roughly once per phase, not once per step.
