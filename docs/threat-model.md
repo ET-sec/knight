@@ -202,7 +202,7 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 These remain after every designed control is built.
 
 1. **A user can modify their own copy.** Open source code cannot stop its owner from deleting the gate. The design makes the change visible in run records and keeps unmodified releases verifiable; it cannot prevent misuse by someone who forks it.
-2. **Paper authority.** The gate checks that proof of authorization exists. It cannot check that the signer controls each target, that third-party permissions exist, or that capture consents are valid.
+2. **Paper authority.** Planned mitigation, M2: domain proof of authorization, client co-signature and out-of-band confirmation (see [roadmap.md](roadmap.md)); they show control of the target, not legal authority, so this risk narrows but stays. The gate checks that proof of authorization exists. It cannot check that the signer controls each target, that third-party permissions exist, or that capture consents are valid.
 3. **The planner's choice among in-scope options.** Taint rules and the gate protect arguments and scope. A planted instruction can still steer which allowed job runs next, wasting budget or favoring a decoy. Budgets and decoy fixtures limit the damage.
 4. **Prompt injection is unsolved.** Published defenses fall to adaptive attacks ([threats/agent-attacks.md](threats/agent-attacks.md)). Knight's safety rests on controls outside the model, and the M2 exit test measures allowed calls outside the plan, which cannot prove zero risk.
 5. **Solo mode has no separation of duties.** One person holds the operator role and the signing key, and one host holds everything.
