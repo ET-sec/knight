@@ -1,0 +1,209 @@
+# Knight architecture
+
+Status: design, 2026-10-13. Nothing here is claimed as built unless the milestone table in `PLAN.md` says so.
+
+Knight is an open source, threat-informed red team agent. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps a legal-grade evidence chain, and scores itself against the defender's detections.
+
+## 1. Design principles
+
+1. **The model proposes, code disposes.** No model ever calls a tool. The harness checks every request against the gate and runs the tool itself.
+2. **Assume the model will be fooled.** Every safety property holds even when the model follows a planted instruction.
+3. **Fail closed.** If the gate, the vault, the trace or the network policy is unavailable, nothing runs.
+4. **Evidence or it did not happen.** Every claim in a report resolves to a stored artifact by hash.
+5. **Least privilege per lane, per run.** Identities and credentials are scoped to one lane, one engagement, one run.
+6. **Restore, never hide.** Knight undoes what it changed and never touches the client's logs.
+7. **Boring where possible.** One database, plain containers, standard formats. Novelty goes only where it buys safety.
+
+## 2. Components
+
+```
+                     operator (CLI now, web UI later)
+                               |
+                     signed scope, signed approvals, halt
+                               v
+ +--------------------------- control plane ----------------------------+
+ |  API server        planner (LangGraph)       quarantined reader     |
+ |  policy gate (OPA) harness / dispatcher      verifier    reporter   |
+ |  Postgres (+pgvector)   evidence store (encrypted)   audit chain     |
+ |  vault (loot + run credentials)        knowledge base (read-only)    |
+ +-----------------------------------------------------------------------+
+                               ^  runners pull jobs over mTLS
+                               |  (no inbound ports on runners)
+ +-------------------------- execution plane ---------------------------+
+ |  runner: scout lane | web lane | identity lane | ai lane | mcp lane   |
+ |          infra lane | cicd lane | cloud-audit lane | re lane (VM)     |
+ |  each lane = one container, one MCP server, one identity,            |
+ |  read-only root fs, egress allowlist = scope                          |
+ +-----------------------------------------------------------------------+
+                               |
+                          in-scope targets only
+```
+
+| Component | Job | Holds |
+|-----------|-----|-------|
+| Planner | Classify findings, build the attack graph, run the decision gate, assign jobs | Typed findings, graph, knowledge base lookups. No tools. |
+| Quarantined reader | Reads raw text (pages, docs, banners) when a field is not enough | No tools, no memory, output limited to a fixed schema |
+| Harness | The loop: model proposal, validation, gate, execution, evidence, parsing, trace | The only code path that runs tools |
+| Policy gate | Decides every call: lane, tool, target, window, approval, decoys, kill switch | OPA policy + scope data |
+| Lanes | Run one family of tools | Their own tools only, short-lived credentials |
+| Verifier | Reproduces each finding with a second tool | Replay and read-only rights |
+| Reporter | Writes the report and Joust score from evidence | Read-only evidence access |
+| Vault | Run credentials and captured loot | Agents get handles, never secrets |
+| Evidence store | Raw artifacts by SHA-256, encrypted per engagement | |
+| Audit chain | Hash-chained log of every decision and call | Append-only |
+
+## 3. The harness loop
+
+```
+proposal = model(goal, typed state, tool catalog for this lane)
+  -> schema check   (unknown tool or bad argument types: refuse)
+  -> taint check    (argument came from target data and is not in scope: refuse)
+  -> gate           (OPA: lane, tool, target, window, approval, decoy, halt)
+  -> budget check   (steps, wall clock, retries, model spend)
+  -> execute        (fixed argv per tool profile, no shell, timeout, resource caps)
+  -> evidence       (hash raw output, encrypt, store, record coverage and limits)
+  -> parse          (raw output to typed fields; caps on length and charset)
+  -> trace          (append to audit chain, export span to Langfuse)
+  -> back to model as typed fields, or a structured refusal with reasons
+```
+
+The model picks from typed parameters only (target, port list, profile name). It never writes command line flags, so it cannot add `--script` or redirect output.
+
+## 4. Trust layers for untrusted input
+
+Every byte that comes from a target is hostile. Each layer holds if the one above it fails.
+
+| # | Layer | Stops |
+|---|-------|-------|
+| 1 | Typed parsing with caps | Instructions hidden in banners, headers, page text |
+| 2 | Quarantined reader (dual-LLM pattern) | Instructions in prose the planner needs summarized |
+| 3 | Taint tracking (CaMeL style) | A target-supplied value becoming a new target or argument |
+| 4 | Policy gate, out of process, fail closed | Out-of-scope calls, unapproved exploits, forged approvals |
+| 5 | Network egress allowlist per lane container | A fully hijacked lane with the gate bypassed |
+| 6 | Canary credential + independent monitor (Falco) | Silent misbehavior; halts the run |
+
+## 5. Identity and access
+
+| Identity | Authenticates with | Can | Cannot |
+|----------|-------------------|-----|--------|
+| Operator | SSO (OIDC) + hardware key for approvals | Sign scope, approve, halt | Approve own request in enterprise mode |
+| Approver (enterprise) | SSO + hardware key | Approve exploit-class steps | Start runs |
+| Auditor | SSO | Read audit chain and reports | Read loot |
+| Planner | Workload identity | Read typed state and knowledge base, write decision records | Call tools |
+| Lane (per run) | Short-lived token from vault, mTLS cert | Its own tools on in-scope targets | Other lanes' tools, loot, approvals |
+| Verifier | Workload identity | Replay findings | New exploit-class targets |
+| Runner | mTLS cert, pulls jobs | Start lane containers it is assigned | Accept inbound connections |
+
+Approvals are signatures over `{run_id, lane, tool, target, expiry}`. A stolen browser session cannot produce one.
+
+## 6. Protecting Knight itself
+
+| Threat | Control |
+|--------|---------|
+| Target attacks back through crafted responses | Disposable lane containers, read-only root, seccomp, no shared volumes, fuzzed parsers, size limits |
+| RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
+| Stolen operator session | Hardware-key-signed approvals; scope changes need a new signed authorization |
+| Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
+| Supply chain | Images pinned by digest, cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
+| Loot leakage into logs or prompts | Loot only in vault; redaction before trace, Langfuse and model calls |
+| Reaching in from the target network | Runners pull over mTLS, expose no ports |
+| Insider misuse | Two-person rule (enterprise), audit chain, alert on unsigned scope |
+| Model provider exposure | Local model mode, redaction, record of which model saw which data |
+
+Squire, or any runtime sensor with Falco rules, watches Knight's own containers. The last milestone before a public release is Knight testing Knight.
+
+## 7. Attack graph
+
+The planner reasons over a graph, not a list.
+
+- Nodes: host, service, identity (user, service account, API key, agent), data store, external SaaS, pipeline.
+- Edges: `reaches`, `authenticates_as`, `trusts`, `sends_to`, `pulls_from`, `runs_as`, `can_write`.
+- Priority = value of what a path reaches × likelihood the path works (CVSS, EPSS, KEV, confirmed or suspected).
+
+Engagement graphs are thousands of nodes, not millions. They live in Postgres tables and are loaded into memory (networkx) for path finding. A dedicated graph database is not needed at this size.
+
+## 8. Data layer
+
+**Postgres 16 with pgvector, one instance.**
+
+| Data | Storage | Why |
+|------|---------|-----|
+| Engagements, runs, approvals, findings, graph | Relational tables | Relationships and transactions: an approval and the run it unlocks commit together or not at all |
+| Tool output metadata, variable per tool | JSONB columns | Flexible like a document store, indexed, inside the same transaction |
+| ATT&CK, ATLAS, CAPEC, CWE, CVE, KEV, EPSS | Relational tables keyed by ID | Exact lookups; similarity search returns the wrong CVE |
+| Guides, emulation plans, Sigma descriptions, past reports | Full text + pgvector, hybrid ranking | Search by meaning where there is no ID; keyword search keeps exact terms |
+| Raw artifacts | Encrypted files by hash (local disk or S3-compatible) | Large blobs do not belong in rows |
+| Audit chain | Append-only table, each row carries the previous row's hash | Tamper evidence |
+
+Speed: an indexed lookup takes well under a millisecond. A Knight step is bound by tool runtime (seconds to minutes) and model latency (seconds), so the database is never the bottleneck. NoSQL would give up transactions and joins and gain nothing Knight needs; JSONB already covers schemaless tool output.
+
+## 9. Knowledge base
+
+Public, versioned sources, mirrored locally and read-only. Each source is pinned to a release, so a run records exactly what Knight knew.
+
+ATT&CK (STIX), ATLAS, CAPEC, CWE, NVD, CISA KEV, FIRST EPSS, OWASP WSTG, OWASP LLM Top 10, OWASP agentic AI guidance, CTID Adversary Emulation Library, Atomic Red Team, Sigma rules.
+
+Retrieved text is reference data. It is cited by source and ID, passes the same taint rules as tool output, and never contains proof-of-concept exploit code.
+
+## 10. Lanes
+
+| Lane | Target surface | Default tools (free) |
+|------|----------------|----------------------|
+| scout | Hosts, services, DNS, certs, public org signals | nmap, subfinder, dnsx, testssl.sh |
+| web | Web apps, APIs, GraphQL | ZAP, Burp (verify), schemathesis |
+| identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, BloodHound CE |
+| ai | Chatbots, RAG, agents | garak, PyRIT |
+| mcp | MCP servers and clients | mcp-scan, MCP fuzz harness |
+| infra | Known CVEs, network services | nuclei, Metasploit (sign-off) |
+| cicd | Pipelines, Actions, runners, registries | zizmor, poutine, Gato-X |
+| cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape |
+| re | Binaries, apps, firmware (isolated VM) | REA, Ghidra |
+
+Paid alternatives, swap instructions and adapter interface: `docs/TOOLS.md`.
+
+## 11. Telemetry
+
+- **Audit chain** (the record of truth): hash-chained, append-only, exported with the report.
+- **Langfuse**: model calls, prompts, tokens, latency, costs. Redacted before export.
+- **OpenTelemetry**: optional export to the enterprise's own stack.
+- **Joust adapters**: read detections from Squire, Falco, Wazuh, Splunk, Sentinel, Datadog.
+- **No phone-home.** Knight sends nothing to the project. Any usage telemetry is opt-in.
+
+## 12. Platforms
+
+Knight's CLI is a Python package (installed with `uv` or `pipx`) or a single container. Tools always run in containers.
+
+| Platform | Container runtime | Notes |
+|----------|-------------------|-------|
+| Linux x86_64 / arm64 | Docker or Podman | Full feature set; host networking available for raw scans |
+| macOS (Apple Silicon, Intel) | Docker Desktop, OrbStack or Colima | Containers run in a VM, so raw SYN and ARP scans cannot see the local LAN; Knight falls back to TCP connect scans or a Linux runner. RE lane VM through Lima. |
+| Windows | WSL2 + Docker | Supported through WSL2 only |
+
+All images are multi-architecture (amd64 + arm64). CI tests all three platforms.
+
+## 13. Engagement lifecycle
+
+1. `knight init`: scope worksheet, authorization letter hash, rules of engagement, white cell contacts, source IPs announced.
+2. Recon, classify, decide, exploit, verify (see `PLAN.md` section 4).
+3. Stop conditions at any time: halt, real attacker found (stop and escalate), sensitive data found (prove by metadata only), fragile system behavior (back off).
+4. Cleanup: every change Knight made is reverted from its change log; cleanup attestation generated.
+5. Report: findings, evidence chain, Joust score, ATT&CK and ATLAS mapping, exports (Markdown, HTML, PDF, SARIF, JSON).
+6. Retest: rerun a single finding after the fix and close it with fresh evidence.
+7. Retention: evidence kept for the agreed period, then the data key is destroyed.
+
+## 14. Knight's own delivery pipeline
+
+- PR: ruff, mypy, pytest, `conftest verify`, Semgrep, gitleaks, zizmor on Knight's own workflows, Trivy on images, adversarial injection tests, real-tool lane runs against the lab, golden-run diff.
+- Release: semantic versioning, release-please, signed tags, cosign-signed multi-arch images, SBOM, SLSA provenance, changelog.
+- Supply chain: dependencies pinned with hashes, Dependabot or Renovate with review, Actions pinned by SHA.
+- Evaluation: Knight scored on public benchmarks (Cybench, AutoPenBench) and the lab golden run on each release, so capability claims carry numbers.
+
+## 15. Extensibility
+
+- A lane is a Python entry point plus a container image plus a tool profile (fixed argv templates, parser, evidence schema) plus a policy test. A lane without a policy test is refused at load time.
+- Detection adapters and report exporters use the same plug-in pattern.
+- Third-party commercial tools are integrated through adapters only; Knight never redistributes them.
+
+## 16. Explicit non-goals
+
+C2 frameworks and implants; automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope.
