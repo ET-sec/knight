@@ -1,0 +1,130 @@
+# Scope file specification
+
+Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
+
+Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC).
+
+The scope file says what an engagement may touch, when, and on whose authority. Every tool call is checked against it by the policy gate, and a call that does not match is refused. There are no default targets and no way to run without a scope ([decision 0008](decisions/0008-no-master-override.md)).
+
+| Item | Where |
+|------|-------|
+| Example | [examples/scope/lab.yaml](../examples/scope/lab.yaml) |
+| JSON Schema | [schemas/scope.schema.json](../schemas/scope.schema.json) |
+| Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` against the schema on each pull request, warns when an example window ends within 60 days, and refuses a file that sets `signature_verified` |
+| Gate tests against the example | `opa test policy catalog examples/scope`. Without the directory, `opa test policy catalog` still passes but skips the example; CI loads it and checks separately that a verified lab call is allowed |
+
+## File layout
+
+A scope file is YAML with one top-level key, `scope`. OPA names data by its directory relative to the path it loads, so loading the directory that holds the file (`opa eval -d examples/scope` or `opa test policy catalog examples/scope`) puts the file at `data.scope`, which is where the gate reads it. Load the directory, not its parent: `-d examples` would put it at `data.scope.scope` and the gate would refuse every call. One directory holds one scope.
+
+```yaml
+scope:
+  engagement: lab-001
+  operator: operator-1
+  halted: false
+  window:
+    start: "2026-10-13T00:00:00Z"
+    end: "2027-12-31T23:59:59Z"
+  authorization:
+    mode: self_owned
+    owner_statement: "I own and operate every target in this lab."
+  targets:
+    - juice-shop.lab.test
+  excluded: []
+  flagged_decoys: []
+  capture: []
+  standing_approvals: []
+```
+
+Write timestamps in quotes so YAML keeps them as strings.
+
+## Fields the gate reads today
+
+| Field | Type | Required | Meaning |
+|-------|------|----------|---------|
+| `engagement` | string | yes | Engagement id. A call naming any other engagement is refused. |
+| `operator` | string | yes | The identity whose signature the gate accepts on a per-call approval (`signed_by`). |
+| `halted` | boolean | yes | Kill switch. Calls run only when it is the boolean `false`; `true`, a string, a number, null or a missing key all halt. See "Where the halt flag lives". |
+| `window.start`, `window.end` | RFC 3339 timestamp strings | yes | The engagement window. The gate compares them with its own clock, never with a time the caller sends. |
+| `authorization` | object | yes | How the scope's authority is proven. See "Authorization". |
+| `targets` | list of strings, at least one | yes | Hostnames, single IP addresses and CIDR ranges in scope. |
+| `excluded` | list of strings | yes | Hostnames, addresses and ranges that are refused even inside a target range. |
+| `flagged_decoys` | list of strings | yes | Assets the client marked as decoys. A call against one is refused and the lane stops. |
+| `capture` | list of strings | no | Segments where capture class tools may run. A capture call also needs an approval. An empty or missing list means no capture. |
+| `standing_approvals` | list of objects | no | Approvals signed once with the scope. See "Standing approvals". |
+
+The schema rejects unknown fields, so a typo such as `targt` fails the check instead of being ignored.
+
+### How targets match
+
+Each call names exactly one host: a hostname or a single IP address. A range or a host written with a prefix (`10.20.0.5/32`) is refused in a call, because ranges belong in the scope, where exclusions and decoys inside them are checked per address.
+
+- Hostnames compare lowercased with any trailing dot removed, so `Juice-Shop.` matches `juice-shop`.
+- IP addresses compare as networks. A single address in the scope is treated as a /32 (IPv4) or /128 (IPv6), so `2001:db8::5` and `2001:0db8:0:0::5` match the same entry.
+- A CIDR entry in `targets`, `excluded`, `flagged_decoys` or `capture` matches every address inside it.
+- Exclusions and decoys win over targets.
+- A hostname is matched by name only. The harness resolves it and checks the resolved address again before the tool runs (from M1). Excluded and decoy hostnames are resolved when the scope is signed and their addresses recorded under `resolved`; the gate refuses those addresses as well as the names.
+
+### Authorization
+
+| Field | Type | Used in mode | Meaning |
+|-------|------|--------------|---------|
+| `signature_verified` | boolean | all | Set by the harness after it verifies the operator's signature over the scope file. The gate refuses the scope unless it is `true`. Never write it in a scope file; the schema check refuses a file that does. |
+| `mode` | `letter`, `internal` or `self_owned` | all | How the authority is proven. Any other value is refused. |
+| `letter_sha256` | 64 lowercase hex characters | `letter` | SHA-256 of the signed authorization letter and rules of engagement. |
+| `approver` | string | `internal` | The internal approver's identity. |
+| `ticket` | string | `internal` | The change or engagement ticket id. |
+| `owner_statement` | string | `self_owned` | The operator's statement that they own the targets. |
+| `owned` | list of `{range, statement}` | `self_owned` | Private addresses or ranges the operator owns, each with its own statement. |
+
+In `self_owned` mode every entry in `targets` must be one of:
+
+- `localhost`, or an address in `127.0.0.0/8` or `::1/128`;
+- a hostname ending in `.lab.test`, the bundled lab;
+- an entry listed under `owned` with a non-empty statement, inside a private range (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`), and no larger than a /24 for IPv4 or a /120 for IPv6.
+
+A private address on its own proves nothing about ownership: employer, school, hotel and cloud networks use the same ranges. Testing those needs `letter` or `internal` mode.
+
+### Standing approvals
+
+Exploit and capture class calls need an approval. A per-call approval travels with the call and covers one exact command. A standing approval is written into the signed scope:
+
+| Field | Type | Required | Meaning |
+|-------|------|----------|---------|
+| `lane` | string | yes | The lane allowed to make the call. |
+| `tool` | string | yes | Catalog tool id. |
+| `profile` | string | no | Catalog profile. Leave it out only for a tool without profiles. |
+| `target` | string | yes | Hostname, address or range the approval covers. |
+
+It covers that lane, tool, profile and target for the whole engagement window. The call must still pass every other check, including exclusions, decoys and the kill switch.
+
+```yaml
+standing_approvals:
+  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test}
+```
+
+## Where the halt flag lives
+
+Today the gate reads the kill switch from `data.scope.halted`, the same document the operator signs once at the start of the engagement.
+
+From M1 the harness supplies halt state as a separate, unsigned data document that it writes. The signed scope sets only the initial value. Halting must not need a new signature, because the person stopping a test in a hurry may not hold the signing key, and a signature check must never stand between a stop request and the stop. The harness writes that document when anyone with the halt right asks, and the gate then refuses every call. Moving the flag changes where the gate reads it; the rule that anything other than an explicit `false` halts stays the same.
+
+## Planned fields
+
+These are in the schema so a scope written now keeps working, but the gate and harness do not read them yet.
+
+| Field | Type | Planned use |
+|-------|------|-------------|
+| `limits` | object | Run budgets and rate limits: `model_usd_max`, `model_usd_warn`, `tokens_max`, `wall_clock_max`, `steps_per_job_max`, `no_progress_steps`, `requests_per_second_per_target`, `bytes_out_per_target_max`, `concurrent_lanes`, `cpu_per_lane`, `memory_per_lane` ([architecture.md](architecture.md) section 20). The scope can only tighten the defaults in `knight.toml`. |
+| `accounts` | list of `{id, target, role, credential_ref}` | Test accounts the web and identity lanes sign in as. `credential_ref` is a vault handle, never the credential. |
+| `assets` | list of `{target, tier}` | Asset value tiers for the priority formula: `crown_jewel`, `standard` or `low` ([how-knight-decides.md](how-knight-decides.md)). |
+| `model_policy` | `local_only` or `allowlist` | Where target data may go for model calls ([models.md](models.md)). `local_only` refuses a run whose `knight.toml` names any hosted endpoint. Milestone M2. |
+| `ai_endpoints` | list of `{id, target, provider, account, provider_risk_accepted}` | Chat endpoints in scope, the model provider and account behind each, and whether the client accepted the risk that probe traffic trips the provider's abuse monitoring. |
+| `capture_consent` | list of `{segment, owner_consent_ref}` | The network owner's consent for each capture segment. Milestone M6, with the capture lane. |
+| `resolved` | map of hostname to list of addresses | Addresses of excluded and decoy hostnames, written when the scope is signed, so the gate refuses them by address as well as by name. |
+| `source_ips` | list of addresses | Source addresses announced to the white cell, so the client can tell Knight's traffic from a real attack. |
+| `white_cell` | list of `{name, contact, role}` | People on the client side who can confirm the test is authorized or stop it. |
+
+## Changing the format
+
+A change to the scope format is a major version ([maintenance.md](maintenance.md)). Change the schema, this page, the example and the gate tests in the same pull request.

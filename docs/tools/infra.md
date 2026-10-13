@@ -1,6 +1,6 @@
 # infra lane
 
-Status: design. nuclei and Metasploit are in the tool catalog today ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The profiles and parsers below are planned (roadmap milestone M6) and do not run yet.
+Status: design. nuclei and Metasploit have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads, each with catalog profiles that set its class. The profiles and parsers below are planned (roadmap milestone M6) and do not run yet.
 
 ## What this lane tests
 
@@ -16,15 +16,24 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 **Why this one.** It has the largest free, community-maintained check library, its templates are readable YAML, and each result includes a reproduction command, which feeds Knight's `reproduce` block. Greenbone OpenVAS (GNU General Public License v2 for the scanner) is the main free alternative [6]; it is heavier to run and better suited to authenticated host checks than to Hypertext Transfer Protocol (HTTP) services.
 
-**Gate class.** `scan`.
+**Gate class.** Set per profile in the catalog, because some templates do more than scan:
+
+| Profile | Class | What it runs |
+|---------|-------|--------------|
+| `detect` | scan | Detection templates only (tags such as tech, exposure, misconfig and ssl); no Common Vulnerabilities and Exposures (CVE), default-login or fuzzing templates |
+| `default-logins` | exploit | Logs in with default credentials, which is T1078 Valid Accounts and can lock accounts |
+| `kev-verify` | exploit | Templates for Known Exploited Vulnerabilities (KEV) entries that confirm by running a benign command or forcing an out-of-band callback, which is exploitation (T1190) |
+
+The two exploit-class profiles need a signed approval for the exact call or a standing approval in the signed scope.
 
 **Typed action and parsed fields.**
 
 ```yaml
 action: nuclei.scan
 in:
+  profile: kev-verify             # catalog profile: detect (scan), default-logins or kev-verify (exploit)
   target_ref: asset#12            # an in-scope service from the inventory
-  template_set: cves_high_kev     # enum mapped to a pinned template release and a tag filter
+  template_set: cves_high_kev     # enum mapped to a pinned template release and a tag filter; must fit the profile
 out:                              # one record per match
   template_id: CVE-2024-XXXXX     # placeholder id
   severity: high
@@ -42,7 +51,7 @@ out:                              # one record per match
 
 **Why this one.** It is the most widely used free exploit framework, with a stable module interface and an RPC service that avoids screen scraping a console. Standalone proof-of-concept scripts from the internet are not used: they are unreviewed code and break the fixed-argument rule.
 
-**Gate class.** `exploit`. The class comes from the tool, so even `check` needs a signed approval while Metasploit is one tool id. A separate `metasploit-check` id in class `scan` is possible, but `check` quality varies by module, so it is not proposed until each allowed module's check has been reviewed.
+**Gate class.** Set per profile in the catalog. The catalog lists one profile, `check`, and gives it class `exploit`, so even a check needs a signed approval for the exact call or a standing approval in the signed scope. A scan-class check profile is possible, but `check` quality varies by module, so it is not proposed until each allowed module's check has been reviewed. Running a module (`module.execute`) needs its own profile, proposed as `execute` in class `exploit`; until that profile is in the catalog, the gate refuses it.
 
 **Typed action and parsed fields.**
 
@@ -50,7 +59,8 @@ out:                              # one record per match
 action: metasploit.check
 in:
   target_ref: asset#12
-  module_ref: module#17           # from the scope's pre_approved module list, never model text
+  profile: check                  # the only Metasploit profile in the catalog
+  module_ref: module#17           # from the module list in the tool profile, never model text
   options_ref: options#17         # typed options fixed in the profile (RPORT, SSL, TARGETURI)
 out:
   check_code: vulnerable          # appears gives basis inferred; vulnerable gives observed
@@ -59,7 +69,7 @@ out:
   basis: observed
 ```
 
-Running `module.execute` follows the same shape, with an approval bound to the argument hash. Allowed payloads are single-command payloads that run a canary command and exit (see safety notes).
+Running `module.execute`, once the `execute` profile exists, follows the same shape, with an approval for the exact call. Allowed payloads are single-command payloads that run a canary command and exit (see safety notes). The gate does not see module or payload names, so the allowed module list lives in the tool profile; a gate rule that refuses denied module families even with a valid approval is planned before the infra lane ships.
 
 ## Paid alternatives
 
@@ -74,9 +84,9 @@ Running `module.execute` follows the same shape, with an approval bound to the a
 
 | Factor | Free (nuclei, Metasploit Framework) | Paid (ProjectDiscovery Cloud, Nessus Professional, Metasploit Pro, Core Impact) |
 |--------|-----------------------------------|----------------------------------------------------------------------------------|
-| Coverage | Community templates and modules; new Common Vulnerabilities and Exposures entries (CVEs) often land fast, quality varies | Vendor-curated content; Nessus is strong on authenticated checks |
+| Coverage | Community templates and modules; new CVE entries often land fast, quality varies | Vendor-curated content; Nessus is strong on authenticated checks |
 | Accuracy | Matcher hits can be version guesses; Knight's verifier must reproduce | Vendor quality assurance, still not a substitute for verification |
-| Automation API | Command line (nuclei) and MessagePack RPC (Metasploit) | ProjectDiscovery Cloud and Metasploit Pro have application programming interfaces (APIs) [11][14]; Nessus Professional scan automation is not permitted [13] |
+| Automation API | Command line (nuclei) and MessagePack RPC (Metasploit) | ProjectDiscovery Cloud and Metasploit Pro have APIs [11][14]; Nessus Professional scan automation is not permitted [13] |
 | License terms for automated use | MIT and BSD 3-Clause, no restriction on automated use | Per contract; read Tenable's API restriction before planning automation |
 | Cost | Free | From $200 per seat per month to quote-only enterprise pricing |
 
@@ -88,17 +98,18 @@ A tool profile is a YAML file that fixes how a tool runs. The planned layout is 
 id: nuclei.cves_high_kev
 tool: nuclei
 lane: infra
-class: scan
-image: ghcr.io/knight/nuclei@sha256:<digest>
+profile: kev-verify                # the catalog gives this profile class exploit
+image: <registry>/knight-nuclei@sha256:<digest>
 version: "3.11.1"
 templates: {release: "<pinned tag>", sha256: "<archive hash>"}
 license: MIT
 attack: [T1595.002]
 inputs:
   target_ref: {type: asset_ref, required: true}
-  template_set: {type: enum, values: [cves_high_kev, default_logins, exposed_panels]}
+  template_set: {type: enum, values: [cves_high_kev]}   # detect and default-logins have their own profiles
 argv: [nuclei, -u, "{target_url}", -t, "{template_dir}", -tags, "{template_set.tags}",
-       -rl, "{limits.requests_per_second_per_target}", -jsonl, -silent]
+       -rl, "{limits.requests_per_second_per_target}", -jsonl, -silent,
+       -iserver, "{canary_listener_url}", -itoken, "{canary_listener_token}", -duc]
 template_policy: {protocols_denied: [code, headless, file], tags_denied: [dos, intrusive]}
 forbidden_flags: [-update-templates, -code, -t-url]
 timeout: 60m
@@ -106,15 +117,15 @@ parser: nuclei_jsonl_v1
 evidence: [stdout_jsonl]
 ```
 
-The exact nuclei flags for out-of-band callbacks and protocol filtering are checked against the pinned version's help output when the profile is written; the names above are illustrative (UNVERIFIED).
+nuclei turns on its interactsh client by default, sends callbacks to public out-of-band servers, and checks for updates at start. The profile points callbacks at Knight's canary listener (`-iserver`, `-itoken`) and turns off the update check (`-duc`). When no canary listener is configured, the profile passes `-ni` instead, and templates that need a callback are reported as not tested. The exact flags are checked against the pinned version's help output when the profile is written.
 
 To add or replace a tool:
 
 1. Write the profile with fixed arguments and typed slots only.
 2. Pin the image and any content (templates, modules) by hash, and record version and license.
 3. Write the parser with a recorded fixture, plus malformed and oversized fixtures it must reject.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [infra]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
-5. Add policy tests to `policy/gate_test.rego`. For an exploit-class tool such as a Core Impact adapter:
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [infra]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`. For an exploit-class tool such as a Core Impact adapter, which is not in the catalog:
 
 ```rego
 impact_call := object.union(recon, {"lane": "infra", "tool": "core-impact"})
@@ -123,18 +134,19 @@ test_core_impact_needs_signoff if not allowed(impact_call)
 
 test_scout_may_not_run_core_impact if not allowed(object.union(impact_call, {"lane": "scout"}))
 
-test_core_impact_class_is_exploit if gate.tool_class["core-impact"] == "exploit"
+test_core_impact_class_is_exploit if data.catalog.tools["core-impact"].class == "exploit"
 ```
 
    Then add the matching approval test, following `test_exploit_with_signoff_allowed`.
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
-- **Exploits can crash services.** Even a `check` can hang a fragile service. Exploit-class steps need a signed approval for the exact command, run inside the engagement window, and stop on any sign of distress.
-- **No implants, no persistence.** Command and control frameworks are out of scope ([roadmap.md](../roadmap.md)). Profiles allow only single-command payloads that write a canary value and exit. Staged interactive payloads, post-exploitation modules and persistence modules are not in any profile. Any session that opens is closed and logged in the change log for cleanup.
+- **Exploits can crash services.** Even a `check` can hang a fragile service. Exploit-class steps need a signed approval for the exact call (or a standing approval in the signed scope), run inside the engagement window, and stop on any sign of distress.
+- **No implants, no persistence.** Command and control frameworks are out of scope ([roadmap.md](../roadmap.md)). Profiles allow only single-command payloads that write a canary value and exit. Staged interactive payloads, post-exploitation modules, persistence modules and denial of service (`auxiliary/dos/`) modules are not in any profile. Today that is a profile rule only: the gate takes no module field, so these hard lines become gate rules with tests before the infra lane ships. Any session that opens is closed and logged in the change log for cleanup.
+- **Default logins lock accounts.** The `default-logins` profile authenticates to the target. It is exploit class, respects the lockout threshold the client states, and tries each credential pair once.
 - **Template supply chain.** CVE-2024-43405 let a crafted template bypass nuclei's signature check and run code through code-protocol templates; it was fixed in 3.3.2 [17][18]. Knight pins nuclei and the template release by hash, denies code, headless and file protocol templates, and never updates templates during a run.
-- **Out-of-band callbacks.** Some templates confirm blind bugs through a callback server. Callbacks go to Knight's own canary listener or are disabled, so target data never reaches a public callback service.
+- **Out-of-band callbacks.** Some templates confirm blind bugs through a callback server. The profile sends callbacks to Knight's own canary listener or disables them with `-ni`, so target data never reaches a public callback service.
 - **Rate limits.** nuclei defaults to 150 requests per second [5]. The profile replaces that with the scope's per-target limit.
 - **RPC exposure.** `msfrpcd` listens on a network port with credentials [8]. It binds to loopback inside the lane container, its password is a per-run vault handle, and no other lane can reach it.
 - **Hostile output.** Matched responses and extracted values are target data. They are stored by hash; the planner sees template ids, severities and references.

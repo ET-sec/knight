@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ET-sec/knight/schemas/scope.schema.json",
+  "title": "Knight engagement scope file",
+  "description": "The file format described in docs/scope.md. The top-level key is scope, so OPA loads the file at data.scope. Fields marked planned are accepted and validated but not yet read by the policy gate.",
+  "type": "object",
+  "required": ["scope"],
+  "additionalProperties": false,
+  "properties": {
+    "scope": { "$ref": "#/$defs/scope" }
+  },
+  "$defs": {
+    "nonempty": { "type": "string", "minLength": 1 },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "entry": {
+      "description": "A hostname, an IP address, or a CIDR range.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s]+$"
+    },
+    "entries": { "type": "array", "items": { "$ref": "#/$defs/entry" } },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "scope": {
+      "type": "object",
+      "required": [
+        "engagement",
+        "operator",
+        "halted",
+        "window",
+        "authorization",
+        "targets",
+        "excluded",
+        "flagged_decoys"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "engagement": { "$ref": "#/$defs/nonempty", "description": "Engagement id. Every call must name the same id." },
+        "operator": { "$ref": "#/$defs/nonempty", "description": "Operator identity whose signature the gate accepts on per-call approvals." },
+        "halted": { "type": "boolean", "description": "Initial kill switch state. Only an explicit false lets calls run." },
+        "window": {
+          "type": "object",
+          "required": ["start", "end"],
+          "additionalProperties": false,
+          "properties": {
+            "start": { "$ref": "#/$defs/timestamp" },
+            "end": { "$ref": "#/$defs/timestamp" }
+          }
+        },
+        "authorization": { "$ref": "#/$defs/authorization" },
+        "targets": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/entry" } },
+        "excluded": { "$ref": "#/$defs/entries" },
+        "flagged_decoys": { "$ref": "#/$defs/entries" },
+        "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
+        "standing_approvals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["lane", "tool", "target"],
+            "additionalProperties": false,
+            "properties": {
+              "lane": { "$ref": "#/$defs/nonempty" },
+              "tool": { "$ref": "#/$defs/nonempty" },
+              "profile": { "$ref": "#/$defs/nonempty" },
+              "target": { "$ref": "#/$defs/entry" }
+            }
+          }
+        },
+        "limits": { "$ref": "#/$defs/limits" },
+        "accounts": {
+          "description": "Planned. Test accounts the web and identity lanes sign in as.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "target", "role", "credential_ref"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/nonempty" },
+              "target": { "$ref": "#/$defs/entry" },
+              "role": { "$ref": "#/$defs/nonempty" },
+              "credential_ref": { "$ref": "#/$defs/nonempty", "description": "A vault handle, never the credential." }
+            }
+          }
+        },
+        "assets": {
+          "description": "Planned. Asset value tiers used by the priority formula.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target", "tier"],
+            "additionalProperties": false,
+            "properties": {
+              "target": { "$ref": "#/$defs/entry" },
+              "tier": { "type": "string", "enum": ["crown_jewel", "standard", "low"] }
+            }
+          }
+        },
+        "model_policy": {
+          "description": "Planned. Where target data may be sent for model calls.",
+          "type": "string",
+          "enum": ["local_only", "allowlist"]
+        },
+        "ai_endpoints": {
+          "description": "Planned. Chat endpoints in scope and the model provider behind each.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "target", "provider", "provider_risk_accepted"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "#/$defs/nonempty" },
+              "target": { "$ref": "#/$defs/entry" },
+              "provider": { "$ref": "#/$defs/nonempty" },
+              "account": { "$ref": "#/$defs/nonempty" },
+              "provider_risk_accepted": { "type": "boolean" }
+            }
+          }
+        },
+        "capture_consent": {
+          "description": "Planned. The network owner's consent for each capture segment.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["segment", "owner_consent_ref"],
+            "additionalProperties": false,
+            "properties": {
+              "segment": { "$ref": "#/$defs/entry" },
+              "owner_consent_ref": { "$ref": "#/$defs/nonempty" }
+            }
+          }
+        },
+        "resolved": {
+          "description": "Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/entries" }
+        },
+        "source_ips": {
+          "description": "Planned. Source addresses announced to the white cell for deconfliction.",
+          "$ref": "#/$defs/entries"
+        },
+        "white_cell": {
+          "description": "Planned. People who can confirm or stop the test on the client side.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "contact"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "$ref": "#/$defs/nonempty" },
+              "contact": { "$ref": "#/$defs/nonempty" },
+              "role": { "$ref": "#/$defs/nonempty" }
+            }
+          }
+        }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "signature_verified": {
+          "type": "boolean",
+          "description": "Set by the harness after it verifies the operator's signature over the scope. Leave it out of scope files."
+        },
+        "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
+        "letter_sha256": { "$ref": "#/$defs/sha256" },
+        "approver": { "$ref": "#/$defs/nonempty" },
+        "ticket": { "$ref": "#/$defs/nonempty" },
+        "owner_statement": { "$ref": "#/$defs/nonempty" },
+        "owned": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["range", "statement"],
+            "additionalProperties": false,
+            "properties": {
+              "range": { "$ref": "#/$defs/entry" },
+              "statement": { "$ref": "#/$defs/nonempty" }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "letter" } } },
+          "then": { "required": ["letter_sha256"] }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "internal" } } },
+          "then": { "required": ["approver", "ticket"] }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "self_owned" } } },
+          "then": { "required": ["owner_statement"] }
+        }
+      ]
+    },
+    "limits": {
+      "description": "Planned. Run budgets and rate limits; the scope can only tighten the defaults in knight.toml.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "model_usd_max": { "type": "number", "minimum": 0 },
+        "model_usd_warn": { "type": "number", "minimum": 0, "maximum": 1 },
+        "tokens_max": { "type": "integer", "minimum": 0 },
+        "wall_clock_max": { "type": "string", "pattern": "^[0-9]+[smhd]$" },
+        "steps_per_job_max": { "type": "integer", "minimum": 1 },
+        "no_progress_steps": { "type": "integer", "minimum": 1 },
+        "requests_per_second_per_target": { "type": "number", "minimum": 0 },
+        "bytes_out_per_target_max": { "type": "string", "pattern": "^[0-9]+(B|KB|MB|GB|KiB|MiB|GiB)$" },
+        "concurrent_lanes": { "type": "integer", "minimum": 1 },
+        "cpu_per_lane": { "type": "number", "minimum": 0 },
+        "memory_per_lane": { "type": "string", "pattern": "^[0-9]+(MiB|GiB)$" }
+      }
+    }
+  }
+}

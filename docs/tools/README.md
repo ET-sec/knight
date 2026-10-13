@@ -11,33 +11,58 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 | Lane | Default tools (free) | What it tests | Page |
 |------|---------------------|---------------|------|
 | scout | nmap, subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
-| web | ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional as an optional paid verifier | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
-| identity | jwt_tool, BloodHound Community Edition | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
-| ai | garak, PyRIT, Playwright | Chatbots, retrieval augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |
-| mcp | mcp-scan (now Snyk Agent Scan), Knight's MCP fuzz harness | MCP servers and clients | [mcp.md](mcp.md) |
+| web | ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
+| identity | jwt_tool, BloodHound Community Edition, Playwright for sign-in flows | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
+| ai | garak, PyRIT, Playwright | Chatbots, retrieval-augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |
+| mcp | mcp-scan (now Snyk Agent Scan; the catalog id stays `mcp-scan`), Knight's MCP fuzz harness | MCP servers and clients | [mcp.md](mcp.md) |
 | infra | nuclei, Metasploit Framework | Known vulnerabilities and misconfigurations in network services | [infra.md](infra.md) |
 | emulate | Atomic Red Team with Invoke-AtomicRedTeam, Apache Caldera results import | Endpoint techniques that a defender's detections should catch | [emulate.md](emulate.md) |
 | re | REA, Ghidra | Binaries, apps and firmware, inside a disposable virtual machine | [reverse-engineering.md](reverse-engineering.md) |
 | cicd and cloud-audit | zizmor, poutine, Gato-X (enumeration only), Prowler, kubescape | Pipeline workflows, runners, cloud accounts and Kubernetes configuration, read-only | [cicd-and-cloud.md](cicd-and-cloud.md) |
-| capture | tshark, Zeek | Traffic on segments the scope lists under `capture:` | No page yet; see [architecture.md](../architecture.md) section 10 and the catalog notes |
+| capture | tshark, Zeek | Traffic on segments the scope lists under `capture:` | [capture.md](capture.md) |
 
 ## Risk classes
 
-Every tool has exactly one class, set in [catalog/tools.yaml](../../catalog/tools.yaml). The gate looks it up by tool name and never takes it from the caller ([gate.rego](../../policy/gate.rego)).
+Every tool call has exactly one class, and the class always comes from [catalog/tools.yaml](../../catalog/tools.yaml), never from the caller ([gate.rego](../../policy/gate.rego)).
 
-| Class | Meaning | Needs a signed approval |
-|-------|---------|------------------------|
+| Class | Meaning | Needs an approval |
+|-------|---------|-------------------|
 | recon | Discovers what exists; light or no touch on the target | No |
 | scan | Sends test traffic or reads configuration to find weaknesses | No |
 | analyze | Works on a local copy of an artifact; no traffic to a target | No |
 | verify | Replays one known finding to confirm it | No |
-| exploit | Changes state, runs code, or proves impact on a target | Yes, for each exact command, unless pre-approved in the signed scope |
+| exploit | Changes state, runs code, logs in, or proves impact on a target | Yes: a signed approval for the exact call, or a standing approval in the signed scope |
+| capture | Records traffic on a network segment | Yes, and the target must also match a segment the scope lists under `capture:` |
 
-A tool missing from the catalog, without a class, or marked `status: retired` is refused. A lane can only call tools whose catalog entry lists that lane.
+A signed approval covers one exact call (engagement, run, lane, tool, profile, target and the hash of the resolved arguments, until it expires), signed by the scope's operator. A standing approval is written into the signed scope and names a lane, a tool, optionally a profile, and a target; it covers that combination for the whole engagement. Approving a whole plan batch with one signature is planned for milestone M2 ([roadmap.md](../roadmap.md)).
+
+### Profiles
+
+Some tools have modes with different risk. Those tools carry a `profiles` map in the catalog, from profile name to class. The caller names the profile, the catalog decides its class, and the gate refuses an unknown profile or a missing one.
+
+| Tool | Profile | Class |
+|------|---------|-------|
+| garak | `fixed-probes` | scan |
+| garak | `harmful-content` | exploit |
+| garak | `adaptive` | exploit |
+| zap | `baseline` | scan |
+| zap | `active` | exploit |
+| jwt_tool | `offline` | analyze |
+| jwt_tool | `live` | exploit |
+| nuclei | `detect` | scan |
+| nuclei | `default-logins` | exploit |
+| nuclei | `kev-verify` | exploit |
+| metasploit | `check` | exploit |
+
+Any other profile named on the lane pages is a proposal until it appears in this table and the catalog.
+
+A tool missing from the catalog, without a class, or marked `status: proposed` or `status: retired` is refused. A lane can only call tools whose catalog entry lists that lane.
 
 ## Catalog coverage
 
-The catalog lists these tools: nmap, zap, burp, playwright, jwt_tool, garak, pyrit, mcp-scan, nuclei, metasploit, rea, ghidra, tshark and zeek. Every other tool on these pages is a proposal. Adding one follows [maintenance.md](../maintenance.md): a catalog entry, a tool profile, a policy test, a lab fixture, and an update to the lane page here. The emulate, cicd and cloud-audit lanes have no catalog entries yet, so the gate does not know them.
+The catalog has two kinds of entry that matter here. Tools with `status: current` can run once their lane exists: nmap, zap, playwright, jwt_tool, garak, pyrit, mcp-scan, nuclei, metasploit, rea, ghidra, tshark and zeek. Tools with `status: proposed` are documented and refused by the gate until they have a profile, a parser and tests: burp, dnsx, subfinder, testssl, replay, schemathesis, graphql-cop, grpcurl, bloodhound, mcp-fuzz, mcp-call, invoke-atomic, caldera-import, zizmor, poutine, gato-x-enum, prowler and kubescape. The emulate, cicd and cloud-audit lanes have only proposed tools, so the gate refuses every call in them today. Tools named on these pages that appear in neither list (the BloodHound collectors, the paid products) are ideas only. Adding or promoting a tool follows [maintenance.md](../maintenance.md): a catalog entry, a tool profile, a policy test, a lab fixture, and an update to the lane page here.
+
+To check the gate and catalog together, run `opa test policy catalog`.
 
 Naming notes: the catalog and gate call the reverse engineering lane `re`. The architecture lists `cicd` and `cloud-audit` as two lanes; they share one page here because they share a read-only posture and the same paid market.
 
@@ -47,5 +72,7 @@ Naming notes: the catalog and gate call the reverse engineering lane `re`. The a
 - Every tool profile has a fixed argument template. Values come only from typed references that resolve to in-scope targets.
 - Raw output is hashed and stored before parsing. Parsers cap length and character set, and every parsed field carries a basis: observed, derived, inferred or unknown.
 - Lane containers run as a non-root user with a read-only root filesystem, all Linux capabilities dropped, a seccomp profile and memory, central processing unit (CPU) and process limits ([architecture.md](../architecture.md) section 24).
+- Only two lanes may receive `NET_RAW`: scout, for raw scan profiles and only when the scope allows them, and capture, on a sensor runner and only for segments listed under `capture:` (capture may also need `NET_ADMIN`). Every other lane runs with no added capabilities. Under rootless user-mode networking, `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run only on a runner marked `raw_scan: true` that uses host networking, and capture runs only on a sensor runner ([architecture.md](../architecture.md) section 24, [scout.md](scout.md), [capture.md](capture.md)).
+- Profiles reference images by digest from a registry the operator controls, written `<registry>/knight-<tool>` on these pages, or from the upstream project's own registry. Knight does not publish images of third-party tools: publishing an image of nmap, jwt_tool, tshark or testssl.sh would be redistribution under their licenses, an open question listed in [LIMITATIONS.md](../../LIMITATIONS.md).
 - Knight never redistributes commercial tools. A paid tool is connected through an adapter the user installs and licenses.
 - Prices on these pages come from the vendor's public page when these pages were written, and change often. Check the vendor before buying.

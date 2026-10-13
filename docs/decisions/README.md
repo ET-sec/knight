@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history.
+Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
 Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software development kit (SDK).
 
@@ -27,6 +27,7 @@ Status: proposed | accepted | superseded by NNNN, date
 ## Decision
 ## Alternatives considered
 ## Consequences
+## Notes (optional, dated corrections)
 ```
 
 Related documents: [architecture.md](../architecture.md), [roadmap.md](../roadmap.md), [models.md](../models.md).

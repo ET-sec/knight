@@ -30,3 +30,8 @@ Knight's runner starts one container per lane, and lanes handle hostile content 
 - Install documentation covers rootless setup on Linux, macOS (through the Podman machine or Docker Desktop VM) and WSL2 on a best-effort basis.
 - Some raw scan features behave differently under rootless networking; the scout lane documents the limits and `knight doctor` checks them.
 - The `--allow-rootful` escape hatch exists because some lab hosts cannot run rootless; it is visible in every run record that used it.
+
+## Notes
+
+- Note, 2026-10-13: the capture lane also needs raw network access, so the rule in the Decision section is replaced by: only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture), scout only when the scope allows raw scans and capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run on a runner marked `raw_scan: true` with host networking, and capture runs on a sensor runner attached to a mirror port or test access point (TAP). See [architecture.md section 24](../architecture.md#24-container-privileges).
+- Note, 2026-10-13: the Kubernetes and gVisor details are kept in [team-mode.md](../team-mode.md#kubernetes-and-stronger-isolation).

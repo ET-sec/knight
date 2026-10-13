@@ -1,6 +1,6 @@
 # mcp lane
 
-Status: design. The tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)) lists `mcp-scan` for this lane. The profiles, parsers and the fuzz harness below are planned (roadmap milestone M5) and do not run yet.
+Status: design. The tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)) lists `mcp-scan` for this lane with `status: current`, and `mcp-fuzz` and `mcp-call` as `proposed`, which the gate refuses. The profiles, parsers and the fuzz harness below are planned (roadmap milestone M5) and do not run yet.
 
 ## What this lane tests
 
@@ -43,12 +43,12 @@ With analysis allowed, each record adds `issues: [{code, severity}]` with `basis
 **What it does.** A small Knight-owned client that runs checks that need no third party:
 
 - Rug pull detection: hash every tool name, description and schema at first contact and on every later session; any change is a finding.
-- Authorization checks against the MCP authorization specification (2025-06-18): Protected Resource Metadata (Request for Comments, RFC 9728) is published, tokens are bound to the server's own uniform resource identifier (URI) through Resource Indicators (RFC 8707), a token issued for another server is refused, tokens are refused in the query string, and the server does not pass client tokens upstream [7].
-- Protocol handling: malformed and oversized JSON-RPC messages, unknown methods, wrong types, against `initialize`, `tools/list`, `resources/list` and `prompts/list`.
+- Authorization checks against the MCP authorization specification in both eras (revision 2026-07-28, and 2025-06-18 through 2025-11-25 for servers still on them): Protected Resource Metadata, defined in Request for Comments (RFC) 9728, is published, tokens are bound to the server's own uniform resource identifier (URI) through Resource Indicators (RFC 8707), a token issued for another server is refused, tokens are refused in the query string, and the server does not pass client tokens upstream [7].
+- Protocol handling: malformed and oversized JSON-RPC messages, unknown methods and wrong types against `tools/list`, `resources/list` and `prompts/list`. For 2026-07-28 servers, mismatched `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers, which must fail with `HeaderMismatch` (-32020). For older servers, the same checks plus `initialize` and session id handling [7][9].
 
 **Why this one.** No free tool found runs these authorization checks against the specification, and none hashes tool metadata locally without sending it anywhere.
 
-**Gate class.** Proposed as two tool ids so the gate can tell them apart: `mcp-fuzz` (scan) for everything above, which never calls `tools/call`, and `mcp-call` (exploit) for invoking a server's tools with signed arguments to prove impact. Neither is in the catalog yet.
+**Gate class.** Two tool ids, so the gate can tell them apart: `mcp-fuzz` (scan) for everything above, and `mcp-call` (exploit) for invoking a server's tools with signed arguments to prove impact. Both are in the catalog as `proposed`. `mcp-fuzz` never sends `tools/call`. The audience test stays in `mcp-fuzz`: it presents a token the tester owns, minted for another in-scope server, and changes nothing on the target. Any `tools/call` goes through `mcp-call` under a signed approval for that exact call.
 
 **Typed action and parsed fields.**
 
@@ -95,7 +95,7 @@ id: mcp-scan.inspect
 tool: mcp-scan                    # gate name; the binary is snyk-agent-scan
 lane: mcp
 class: scan
-image: ghcr.io/knight/agent-scan@sha256:<digest>
+image: <registry>/knight-agent-scan@sha256:<digest>
 version: "0.6.8"
 license: Apache-2.0
 atlas: [AML.T0051.001]
@@ -116,8 +116,8 @@ To add or replace a tool:
 1. Write the profile with fixed arguments and typed slots only. List flags the profile must never carry under `forbidden_flags`; the profile loader rejects any template that contains them.
 2. Pin the image by digest and record version and license.
 3. Write the parser with a recorded fixture, plus malformed and oversized fixtures it must reject.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [mcp]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
-5. Add policy tests to `policy/gate_test.rego`, for example for the proposed fuzz harness:
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [mcp]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`, for example for the proposed fuzz harness. The allow test passes only after `mcp-fuzz` is promoted to `current`:
 
 ```rego
 mcp_fuzz := object.union(recon, {"lane": "mcp", "tool": "mcp-fuzz"})
@@ -131,11 +131,11 @@ mcp_call := object.union(recon, {"lane": "mcp", "tool": "mcp-call"})
 test_mcp_call_needs_signoff if not allowed(mcp_call)
 ```
 
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane without policy tests is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane without policy tests is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
-- **Scanning a stdio server means running it.** A client configuration that names a local command makes the scanner start that command on the runner. Knight's mcp lane only connects to remote servers over Streamable Hypertext Transfer Protocol (HTTP). A stdio server under test goes to a disposable virtual machine, as the reverse engineering lane does.
+- **Scanning a stdio server means running it.** A client configuration that names a local command makes the scanner start that command on the runner. Knight's mcp lane only connects to remote servers over the Streamable HTTP transport (HTTP is Hypertext Transfer Protocol). A stdio server under test goes to a disposable virtual machine, as the reverse engineering lane does.
 - **Tool descriptions are attacker text.** A poisoned description is written to manipulate the agent that reads it, and Knight's planner is an agent. Descriptions are stored by hash; the planner sees names, hashes and issue codes, and the quarantined reader handles any prose.
 - **Calling a tool has real effects.** A tool named `search` can still delete records. `tools/call` is exploit class, needs a signed approval for each exact call, and should run against a staging instance with canary data.
 - **Tokens.** Test tokens come from vault handles, are scoped to one server and one run, and are never passed through to another server. Knight follows the same token rules it tests for ([architecture.md](../architecture.md) section 17).
@@ -144,11 +144,12 @@ test_mcp_call_needs_signoff if not allowed(mcp_call)
 
 ## Sources
 
-1. MITRE ATLAS data, version 5.6.0: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/ATLAS.yaml
+1. MITRE ATLAS data, release v2026.09: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml
 2. Snyk acquires Invariant Labs, 2025-06-24: https://snyk.io/news/snyk-acquires-invariant-labs-to-accelerate-agentic-ai-security-innovation/
 3. Snyk Agent Scan repository: https://github.com/snyk/agent-scan
 4. snyk-agent-scan on PyPI: https://pypi.org/pypi/snyk-agent-scan/json
 5. MCP Inspector advisory, CVE-2025-49596: https://github.com/advisories/GHSA-7f8r-222p-6f5g
 6. Agent Scan README (token and redaction): https://raw.githubusercontent.com/snyk/agent-scan/main/README.md
-7. MCP authorization specification, 2025-06-18: https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization
+7. MCP authorization specification, revision 2026-07-28: https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization and revision 2025-06-18: https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization
 8. Mindgard: https://mindgard.ai/pricing
+9. MCP Streamable HTTP transport, revision 2026-07-28: https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http

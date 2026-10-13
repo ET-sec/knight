@@ -1,12 +1,12 @@
 # re lane (reverse engineering)
 
-Status: design. REA and Ghidra are in the tool catalog for the `re` lane today ([catalog/tools.yaml](../../catalog/tools.yaml)). The profiles, parsers and disposable virtual machine are planned (roadmap milestone M7) and do not run yet.
+Status: design. REA and Ghidra have `status: current` in the tool catalog for the `re` lane ([catalog/tools.yaml](../../catalog/tools.yaml)). The profiles, parsers and disposable virtual machine are planned (roadmap milestone M7) and do not run yet.
 
 ## What this lane tests
 
 The re lane takes binaries, mobile apps, desktop apps and firmware images that are in scope and analyzes them statically: hardcoded credentials and keys, hidden endpoints, unsafe functions, weak cryptography, and differences between versions. It works on copies inside a disposable virtual machine (VM) and sends no traffic to any target. Findings feed other lanes as references, for example an application programming interface (API) endpoint found in an app becomes a candidate for the web lane once the operator adds it to scope.
 
-Reverse engineering has no ATT&CK tactic of its own. Its findings map to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactics TA0006 Credential Access (T1552.001 Unsecured Credentials: Credentials In Files, T1552.004 Private Keys) and TA0007 Discovery, and they support TA0001 Initial Access findings (T1190) by locating the vulnerable code behind them.
+Reverse engineering has no tactic of its own in MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK). Its findings map to ATT&CK tactics TA0006 Credential Access (T1552.001 Unsecured Credentials: Credentials In Files, T1552.004 Private Keys) and TA0007 Discovery, and they support TA0001 Initial Access findings (T1190) by locating the vulnerable code behind them.
 
 ## Default tools
 
@@ -14,7 +14,7 @@ Reverse engineering has no ATT&CK tactic of its own. Its findings map to MITRE A
 
 **What it does.** REA ("Reverse engineer anything with agents") is a local Model Context Protocol (MCP) server that exposes reverse engineering operations as tools, with Ghidra, Hopper, IDA Pro and JEB as backends. It is MIT licensed and published on npm as `rea-agents`; version 6.4.0 was the one checked [1]. Its tools include `open_binary`, `binary_overview`, `list_strings`, `procedure_pseudo_code` and many more, some of which run or observe code dynamically [1].
 
-**Why this one.** Knight's lanes are MCP servers, and REA already speaks MCP with typed tools and structured evidence in its results, so it fits the harness without a wrapper. It can switch backends, which makes the paid upgrade a configuration change. The project is maintained under a single GitHub account whose organization is UNVERIFIED, so Knight pins a reviewed version and keeps Ghidra headless as a fallback.
+**Why this one.** Knight's lanes are MCP servers, and REA already speaks MCP with typed tools and structured evidence in its results, so it fits the harness without a wrapper. It can switch backends, which makes the paid upgrade a configuration change. The project is maintained under a single GitHub account whose organization is UNVERIFIED, and its license was read from its npm package, so Knight pins a reviewed version and keeps Ghidra headless as a fallback.
 
 **Gate class.** `analyze`. The profile exposes only REA's static tools. Its dynamic tools (device control over Android Debug Bridge, process and browser capture, package install) are not in any profile.
 
@@ -95,7 +95,7 @@ id: rea.static
 tool: rea
 lane: re
 class: analyze
-image: ghcr.io/knight/rea@sha256:<digest>
+image: <registry>/knight-rea@sha256:<digest>
 version: "6.4.0"
 license: MIT
 backend: ghidra                   # ghidra (default), ida, jeb; paid backends need a user-supplied license handle
@@ -115,7 +115,7 @@ To add or replace a tool:
 1. Write the profile. For an MCP-based tool, list the allowed MCP tool names; every other tool the server offers is refused by the harness.
 2. Pin the image or VM template by hash, and record version and license. A paid backend is installed and licensed by the user inside the VM template.
 3. Write the parser with a recorded fixture, plus malformed and oversized fixtures.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [re]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [re]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
 5. Add policy tests to `policy/gate_test.rego`. Artifacts use an in-scope artifact id as the gate's `target`, so the fixture scope needs one:
 
 ```rego
@@ -127,10 +127,10 @@ test_re_may_run_ida if allowed_with(ida_call, re_scope)
 
 test_web_may_not_run_ida if not allowed_with(object.union(ida_call, {"lane": "web"}), re_scope)
 
-test_ida_class_is_analyze if gate.tool_class["ida"] == "analyze"
+test_ida_class_is_analyze if data.catalog.tools.ida.class == "analyze"
 ```
 
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 

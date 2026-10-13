@@ -1,5 +1,7 @@
 # Roadmap
 
+Acronyms: Open Policy Agent (OPA), Classless Inter-Domain Routing (CIDR), Secure Shell (SSH), Windows Remote Management (WinRM), software as a service (SaaS), virtual machine (VM), single sign-on (SSO), SPIFFE Runtime Environment (SPIRE), continuous integration and delivery (CI/CD), Secure Hash Algorithm (SHA), Python Package Index (PyPI).
+
 Knight is an open source red team agent for authorized testing. A planner turns a signed scope into jobs, narrow tool lanes run under a policy gate, a verifier reproduces every finding, a named human tester signs the report, and every decision is written down with its reasons.
 
 This file is the plan of record. [architecture.md](architecture.md) describes the full design, [how-knight-decides.md](how-knight-decides.md) explains every decision Knight makes, and [standards.md](standards.md) states what Knight supports and what it can never claim.
@@ -17,11 +19,11 @@ This file is the plan of record. [architecture.md](architecture.md) describes th
 
 These hold in every release because strangers will run this code.
 
-1. **Nothing runs without a scope.** No default targets. The scope records how its authority is proven: a signed letter, an internal approver, or a self-owned statement limited to private ranges (architecture.md section 25).
+1. **Nothing runs without a scope.** No default targets. The scope records how its authority is proven: a signed letter, an internal approver, or a self-owned statement limited to loopback, the bundled lab and small private ranges ([scope.md](scope.md)). The gate refuses a scope whose signature the harness has not verified.
 2. **Exploit-class tools are off by default** and need a signed approval for each exact command.
 3. **Knight is the tester's instrument.** A named human tester validates findings and signs every report.
 4. **No dependency on any one company's stack.** The core runs on Docker Compose and the model of the user's choice.
-5. **Hard lines are code with tests:** no command and control framework, no automated profiling of named people, no getting past decoys, no tampering with the defender's telemetry.
+5. **Hard lines are enforced in code wherever code can enforce them.** Decoys, exclusions, the kill switch and exploit approvals are gate rules with tests today. The catalog carries no command and control framework, no profiling tool for named people and no tool that touches the defender's telemetry, and any pull request that adds one is turned down ([decision 0008](decisions/0008-no-master-override.md)).
 6. **The README claims only what runs.** A capability is listed when its exit test passes.
 
 ## Milestones
@@ -30,21 +32,21 @@ Each milestone ends with an exit test that must pass before the next starts.
 
 | # | Milestone | Scope | Exit test |
 |---|-----------|-------|-----------|
-| M0 | Policy gate | Allow-list gate in OPA: lanes, tools, risk classes, scope with CIDR and hostname matching, exclusions, decoys, window on the gate's own clock, kill switch, approvals bound to one exact command | **Done.** 41 tests pass under `opa test`, run against the real tool catalog |
-| M1 | Harness, lab, scout | Authorization modes (`letter`, `internal`, `self_owned`); the harness loop with reference-only arguments; tool profiles as YAML; evidence store and hash-chained audit log; ed25519 approvals with nonces recorded in Postgres; kill switch that drops egress and stops lane containers; one output-encoding layer for every renderer; `knight doctor`, `knight lab up`; solo mode; dependencies pinned by hash | `knight run` against the lab produces a typed asset inventory; an out-of-scope call is refused with its reason in the audit log; after a halt, the last packet leaves within 5 seconds |
-| M2 | Classify and decide | Deterministic scoring (see how-knight-decides.md); the decision gate and decision records; attempt log; `model_policy` per engagement; `knight plan --estimate`; decoy and lure fixtures in the lab; adaptive injection tests | Ranked plan reproducible from the same inputs; a decision record per gated step; zero allowed calls outside the plan under the adaptive injection suite |
-| M3 | Web lane, verifier, report | ZAP and Playwright (Burp optional); verifier with a second tool; `reproduce` block per finding; human validation; tester-of-record signature; full and sanitized report tiers; "not tested and why" section | A ZAP finding confirmed by an independent replay; an unreproducible finding is dropped; a report that the linter passes (every claim resolves to evidence) |
-| M4 | Joust and public release | Detection adapters (Falco first); per-step verdicts; ATT&CK Navigator export; `knight demo` with a recorded run; METRICS.md; SAFETY.md and LIMITATIONS.md; `--dry-run`; governance files | Clean machine to a finished demo report in under 15 minutes; published metrics from the lab answer key; **repo goes public** |
+| M0 | Policy gate | Allowlist gate in OPA: authorization modes, lanes, tools, risk classes by tool profile, one host per call, CIDR and hostname matching with IP addresses compared as networks, exclusions, decoys, capture segments, window on the gate's own clock, kill switch, per-call approvals bound to one exact command, standing approvals from the signed scope | **Done.** Every gate rule and every refusal reason has a test; `opa test policy catalog` passes in CI against the real tool catalog |
+| M1 | Harness, lab, scout | Scope signature verification and the scope schema check in the harness; the PyPI package `knightsec` with the `knight` command; the harness loop with reference-only arguments; tool profiles as YAML; evidence store and hash-chained audit log; ed25519 approvals with nonces recorded in Postgres; kill switch that drops egress and stops lane containers, with halt state in a runtime document the harness writes beside the signed scope; egress enforcement as runner firewall rules first, with the forward proxy in M2; one output-encoding layer for every renderer; `knight doctor`, `knight lab up`; solo mode; dependencies pinned by hash | `knight run` against the lab produces a typed asset inventory; an out-of-scope call is refused with its reason in the audit log; after a halt, the last packet leaves within 5 seconds |
+| M2 | Classify and decide | Deterministic scoring (see how-knight-decides.md); the decision review and decision records; one signature over an approved plan batch, expanded by the harness into per-call approvals; attempt log; `model_policy` per engagement; `knight plan --estimate`; decoy and lure fixtures in the lab; adaptive injection tests | Ranked plan reproducible from the same inputs; a decision record per gated step; zero allowed calls outside the plan under the adaptive injection suite |
+| M3 | Web lane, verifier, report | ZAP and Playwright (Burp Suite Professional only as a bring-your-own manual tool, since its license forbids automated use); verifier with a second tool; `reproduce` block per finding; human validation; tester-of-record signature; full and sanitized report tiers; "not tested and why" section | A ZAP finding confirmed by an independent replay; an unreproducible finding is dropped; a report that the linter passes (every claim resolves to evidence) |
+| M4 | Joust and public release | Detection adapters (Falco first); per-step verdicts; ATT&CK Navigator export; `knight demo` with a recorded run; METRICS.md; `--dry-run`; private vulnerability reporting turned on | Clean machine to a finished demo report in under 15 minutes; published metrics from the lab answer key; an attack on Knight itself by an independent reviewer, with findings fixed or listed in LIMITATIONS.md; **repo goes public** |
 | M5 | AI and MCP lanes | garak and PyRIT; indirect injection through planted canary content; mcp-scan; a hostile MCP server in the lab; scout checks for exposed agent platforms | Each lab weakness found with evidence; no leak of canary content past the egress proxy |
-| M6 | Identity, infra, emulation | jwt_tool and OAuth flows; nuclei; Metasploit behind sign-off; Atomic Red Team pushed over SSH or WinRM with no persistent agent; read-only SaaS configuration audit; capture lane (tshark, Zeek) for segments the scope allows; first adversary profiles; assumed-breach start state | One adversary profile runs end to end against the lab with a Joust score |
+| M6 | Identity, infra, emulation | jwt_tool and OAuth flows; nuclei; Metasploit behind sign-off; Atomic Red Team pushed over SSH or WinRM with no persistent agent; read-only SaaS configuration audit in the cloud-audit lane (Prowler covers Microsoft 365 and GitHub); capture lane (tshark, Zeek) for segments the scope allows; first adversary profiles; assumed-breach start state | One adversary profile runs end to end against the lab with a Joust score |
 | M7 | Reverse engineering lane | REA and Ghidra inside a disposable VM, versions pinned and scanned | Analysis of a lab binary with evidence records and no network access from the VM |
-| Later | Team mode and more lanes | SSO, SPIRE, Vault, Envoy, two-person approvals; CI/CD and cloud-audit lanes; exporters (DefectDojo, SysReptor, Ghostwriter, BloodHound) | Full test suite passes in both solo and team mode |
+| Later | Team mode and more lanes | SSO, SPIRE, Vault, Envoy, two-person approvals ([team-mode.md](team-mode.md)); CI/CD lane and the rest of cloud-audit; exporters (DefectDojo, SysReptor, Ghostwriter, BloodHound) | Full test suite passes in both solo and team mode |
 
 ## Quality system
 
 Nothing is called done until its check passes.
 
-**Every pull request:** policy tests (a rule without a test fails the build), lint, type checks, unit tests, secret scanning, static analysis, image scanning with a verified scanner binary, and Actions pinned by commit SHA. Policy files have required reviewers, and a set of locked tests can never change in the same pull request as the rule they cover.
+**Every pull request today:** policy tests with a coverage floor, the repo checker (links, catalog, claims, writing rules), secret scanning, and a GitHub Actions workflow audit; Actions are pinned by commit SHA. All four are required checks on `main`. From M1 the code adds lint, type checks, unit tests, static analysis and image scanning with a verified scanner binary. From M4, policy files have required reviewers, and a set of locked tests can never change in the same pull request as the rule they cover.
 
 **Every milestone:** a golden run of the lab is committed. CI reruns it and fails if a finding appears or disappears without a code change. Every claim in a report must resolve to an evidence hash.
 
@@ -54,7 +56,7 @@ Nothing is called done until its check passes.
 
 ## Engagement kit
 
-Templates in `templates/`, written in plain English from public standards. Each one opens with a notice: template only, not legal advice, have counsel review before client use.
+Templates in [templates/](../templates/), written in plain English from public standards. Each one opens with a notice: template only, not legal advice, no lawyer has reviewed it, and governing law is left blank for the user to fill in. The open legal questions are listed in [LIMITATIONS.md](../LIMITATIONS.md).
 
 | Template | Purpose |
 |----------|---------|
@@ -66,14 +68,14 @@ Templates in `templates/`, written in plain English from public standards. Each 
 | Findings report | Full and sanitized formats, with profiles per regulation |
 | Cleanup attestation | Generated from Knight's own change log |
 
-Repository files: LICENSE (Apache 2.0), DISCLAIMER.md, SECURITY.md, CONTRIBUTING.md with a Developer Certificate of Origin sign-off, CODE_OF_CONDUCT.md, GOVERNANCE.md, and issue templates.
+Repository files: LICENSE (Apache 2.0) with NOTICE, DISCLAIMER.md, LIMITATIONS.md, SECURITY.md, CONTRIBUTING.md with a Developer Certificate of Origin sign-off, CODE_OF_CONDUCT.md, GOVERNANCE.md, and issue templates.
 
-## Open decisions
+## Decided
 
-- **Package name.** `knight` is already taken on PyPI by an unrelated project. Pick a distribution name before M4.
+- **Package name.** The PyPI distribution is `knightsec`, since `knight` is taken by an unrelated project. The project, repository and command stay `knight`.
 - **Public commit identity.** Commits use a GitHub no-reply address.
-- **Counsel review** of the authorization letter and rules of engagement before M4.
-- **Tool licenses for automated use.** Counsel to confirm whether the Nmap Public Source License covers Knight's adapter. Burp Suite Professional's license forbids CI/CD and automated third-party use, Nessus Professional's scan API cannot be driven from outside Tenable's platforms, and the SSL Labs API forbids commercial use; the docs present these as bring-your-own options only.
+- **Legal review.** No lawyer has reviewed Knight or its templates. The questions a lawyer would answer are listed as known limits in [LIMITATIONS.md](../LIMITATIONS.md), and every template says so.
+- **Tool licenses for automated use.** Burp Suite Professional's license forbids CI/CD and automated third-party use, so the catalog lists it as `proposed` and the gate refuses it. Nessus Professional's scan API cannot be driven from outside Tenable's platforms, and the SSL Labs API forbids commercial use; the docs present these as bring-your-own options only. Whether the Nmap Public Source License covers Knight's adapter is an open question in LIMITATIONS.md.
 
 ## Out of scope, on purpose
 

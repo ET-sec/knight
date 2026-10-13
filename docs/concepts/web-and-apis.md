@@ -54,7 +54,7 @@ HTTP/2 and HTTP/3 change how these messages are packed on the wire (binary frame
 
 "Safe" and "idempotent" describe what the specification promises, not what an application does. A GET that deletes data violates the promise, and is also a real bug a tester may find. Testers also check whether a server accepts methods it should not, for example a `DELETE` on an endpoint the interface only ever calls with `GET`.
 
-> **In Knight:** In `safe_active`, the default safety profile, Knight runs recon, scanning and non-destructive checks without asking. A request that changes state on the target is the kind of step that needs a standing approval in the scope or a signed approval (architecture.md section 21).
+> **In Knight:** Recon, scan, analyze and verify steps run without asking. A request that changes state on the target is exploit class and needs a signed approval for the exact call or a standing approval in the signed scope; ZAP's `active` profile is exploit class for this reason (architecture.md section 21).
 
 ## Status codes
 
@@ -93,7 +93,7 @@ Cookie attributes that matter for security:
 |-----------|--------|
 | `Secure` | Sent only over HTTPS (HTTP over Transport Layer Security) |
 | `HttpOnly` | Not readable from JavaScript, which limits what a cross-site scripting (XSS) bug can steal |
-| `SameSite=Strict` or `Lax` | Not sent, or sent only on top-level navigation, when the request comes from another site. This defends against cross-site request forgery (CSRF), where another site makes the victim's browser send a request with the victim's cookie |
+| `SameSite=Strict` or `Lax` | Not sent on cross-site requests (`Strict`), or sent only on top-level navigations with safe methods such as GET (`Lax`), so a cross-site POST carries no cookie under either. This defends against cross-site request forgery (CSRF), where another site makes the victim's browser send a request with the victim's cookie |
 | `Domain`, `Path` | Which hosts and paths receive the cookie. A broad `Domain` shares the cookie with every subdomain |
 | `Expires`, `Max-Age` | How long the cookie lives |
 

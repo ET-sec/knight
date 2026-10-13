@@ -1,28 +1,29 @@
 # identity lane
 
-Status: design. Only jwt_tool is in the tool catalog for this lane today ([catalog/tools.yaml](../../catalog/tools.yaml)). BloodHound Community Edition, its collectors and a browser profile for this lane are proposals. Profiles and parsers are planned (roadmap milestone M6) and do not run yet.
+Status: design. jwt_tool is the only identity tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), with an `offline` and a `live` profile. BloodHound Community Edition is listed as `proposed` (id `bloodhound`), so the gate refuses it; its collectors are proposals with no catalog entry. Playwright, which walks browser sign-in flows, lists this lane in the catalog. Profiles and parsers are planned (roadmap milestone M6) and do not run yet.
 
 ## What this lane tests
 
 The identity lane tests how a target proves who a user or service is and what that identity can reach: JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth 2.0 and OpenID Connect (OIDC) flows, Security Assertion Markup Language (SAML) single sign-on, identity providers such as Keycloak, and Active Directory (AD) and Microsoft Entra ID attack paths. Most real breaches chain an identity weakness with an over-privileged account, so this lane feeds the attack graph with `authenticates_as` and `trusts` edges.
 
-Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactics TA0006 Credential Access (T1606 Forge Web Credentials, T1110.002 Password Cracking for weak signing keys), TA0005 Defense Evasion and TA0008 Lateral Movement (T1550.001 Use Alternate Authentication Material: Application Access Token), TA0001 Initial Access (T1078 Valid Accounts) and TA0007 Discovery (T1087.002 Domain Account, T1069.002 Domain Groups, T1482 Domain Trust Discovery).
+Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactics TA0006 Credential Access (T1606 Forge Web Credentials, T1110.002 Password Cracking for weak signing keys), TA0005 Stealth and TA0008 Lateral Movement (T1550.001 Use Alternate Authentication Material: Application Access Token), TA0001 Initial Access (T1078 Valid Accounts) and TA0007 Discovery (T1087.002 Domain Account, T1069.002 Domain Groups, T1482 Domain Trust Discovery).
 
 ## Default tools
 
 ### jwt_tool
 
-**What it does.** Decodes, tampers with, cracks and attacks JWTs. Version 2.3.0, GNU General Public License v3 [1][2]. Attack options (`-X`) include `alg:none`, null signature, blank password, the "psychic" Elliptic Curve Digital Signature Algorithm (ECDSA) signature flaw, spoofed and injected JSON Web Key Sets (JWKS) and key confusion; scan modes (`-M`) include a playbook audit and claim fuzzing; `-C` cracks a signing key with a dictionary [3]. With `-t` and request headers or cookies, every mode can send the forged token to the application [3].
+**What it does.** Decodes, tampers with, cracks and attacks JWTs. Version 2.3.0, GNU General Public License v3 [1][2]. Attack options (`-X`) include `alg:none`, null signature, blank password, the "psychic" Elliptic Curve Digital Signature Algorithm (ECDSA) signature flaw, spoofed and injected JSON Web Key Sets (JWKS) and key confusion; scan modes (`-M`) include a playbook audit and claim fuzzing; `-C` cracks a signing key with a dictionary [3]. With `-t` and request headers or cookies, every mode can send the forged token to the application [3]. Knight's `offline` profile never passes `-t`, so nothing reaches the target.
 
 **Why this one.** It covers the known JWT attack classes in one maintained tool with a scriptable command line. The Burp JWT Editor extension does similar work but needs Burp.
 
-**Gate class.** `exploit`. A forged token sent to an application is an attempt to log in as someone else, so it needs a signed approval for the exact command. Offline work on a captured token (decode, crack against a dictionary) sends nothing to the target; a second tool id, `jwt_tool_offline` in class `analyze`, is proposed so that work can run without approval. It is not in the catalog yet.
+**Gate class.** Set per profile in the catalog. The `offline` profile (decode a captured token, crack its key against a dictionary) sends nothing to the target and is class `analyze`, so it runs without approval. The `live` profile sends a forged or modified token to the application, which is an attempt to act as someone else, so it is class `exploit` and needs a signed approval for the exact call or a standing approval in the signed scope.
 
 **Typed action and parsed fields.**
 
 ```yaml
 action: jwt_tool.attack
 in:
+  profile: live                   # catalog profile: offline (analyze) or live (exploit)
   token_ref: loot#9               # a token captured earlier, held in the vault
   target_ref: url#140             # an in-scope endpoint that accepts the token
   attack: alg_none                # enum: alg_none, null_sig, key_confusion, jwks_inject, psychic_sig
@@ -42,7 +43,7 @@ out:
 
 **Why this one.** It is the standard free tool for identity attack paths, defenders already know its output, and its graph model matches Knight's attack graph. PingCastle and Purple Knight score AD hygiene but do not compute paths.
 
-**Gate class.** Proposed: `bloodhound` for queries against the local BloodHound instance in class `analyze`, and each collector as its own tool id in class `recon`, because collection reads directory data from the target. SharpHound is software S0521 in ATT&CK, mapped to T1087, T1069 and T1482 among others [9]. A Linux runner would collect over the Lightweight Directory Access Protocol (LDAP) with a Python collector such as BloodHound.py; its CE support and license are UNVERIFIED here [10].
+**Gate class.** `analyze` for `bloodhound`, the queries against the local BloodHound instance; it is in the catalog as `proposed`. Each collector is proposed as its own tool id in class `recon`, because collection reads directory data from the target; the collectors have no catalog entry yet. BloodHound, including its SharpHound collector, is software S0521 in ATT&CK, mapped to T1087, T1069 and T1482 among others [9]. A Linux runner would collect over the Lightweight Directory Access Protocol (LDAP) with BloodHound.py, whose `bloodhound-ce` branch and `bloodhound-ce` Python package support CE under the MIT license [10].
 
 **Typed action and parsed fields.**
 
@@ -61,7 +62,7 @@ out:                              # one record per path
 
 ### Browser flows
 
-OAuth, OIDC and SAML flows are walked step by step with the same Playwright profile the web lane uses ([web.md](web.md)), checking redirect uniform resource identifier (URI) validation, `state` and nonce handling, Proof Key for Code Exchange (PKCE) enforcement and token audience. The catalog lists Playwright for the web and ai lanes only, so this needs `identity` added to its `lanes` in `catalog/tools.yaml`.
+OAuth, OIDC and SAML flows are walked step by step with the same Playwright profile the web lane uses ([web.md](web.md)), checking redirect uniform resource identifier (URI) validation, `state` and nonce handling, Proof Key for Code Exchange (PKCE) enforcement and token audience. The catalog lists Playwright for the web, ai and identity lanes, class `scan`.
 
 ## Paid alternatives
 
@@ -80,7 +81,7 @@ Free alternatives worth knowing: Purple Knight from Semperis is free and checks 
 | Coverage | Known JWT attack classes; AD, Entra and OpenGraph paths at one point in time | Continuous path tracking and risk metrics (Enterprise) |
 | Accuracy | Paths are computed from collected data and must be proven edge by edge | Same data model; Enterprise adds vendor-curated findings |
 | Automation API | jwt_tool command line; BloodHound CE REST API [6] | BloodHound Enterprise REST API [6]; Burp REST API with license limits |
-| License terms for automated use | GPL v3 (Knight runs jwt_tool as a separate program in its own container and does not link to it; have counsel confirm for your use) and Apache 2.0 | PingCastle needs a commercial license for paid services [15]; Burp Pro limits [13] |
+| License terms for automated use | GPL v3 (Knight runs jwt_tool as a separate program in its own container and does not link to it; the license question is a known limit in [LIMITATIONS.md](../../LIMITATIONS.md)) and Apache 2.0 | PingCastle needs a commercial license for paid services [15]; Burp Pro limits [13] |
 | Cost | Free | Quote only for most |
 
 ## Swapping a tool
@@ -91,8 +92,8 @@ A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool
 id: jwt_tool.alg_none
 tool: jwt_tool
 lane: identity
-class: exploit
-image: ghcr.io/knight/jwt-tool@sha256:<digest>
+profile: live                     # the catalog gives this profile class exploit
+image: <registry>/knight-jwt-tool@sha256:<digest>
 version: "2.3.0"
 license: GPL-3.0
 attack: [T1606, T1550.001]
@@ -116,8 +117,8 @@ To add or replace a tool:
 1. Write the profile with fixed arguments and typed slots only. Secrets come from vault handles. When a tool can only take a secret as an argument, mark it with `secrets_in_argv` so the harness redacts it from logs and hashes the handle instead.
 2. Pin the image by digest and record version and license.
 3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [identity]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
-5. Add policy tests to `policy/gate_test.rego`:
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [identity]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)). A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist.
+5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:
 
 ```rego
 bh_call := object.union(recon, {"lane": "identity", "tool": "bloodhound"})
@@ -126,10 +127,10 @@ test_identity_may_query_bloodhound if allowed(bh_call)
 
 test_web_may_not_query_bloodhound if not allowed(object.union(bh_call, {"lane": "web"}))
 
-test_bloodhound_class_is_analyze if gate.tool_class["bloodhound"] == "analyze"
+test_bloodhound_class_is_analyze if data.catalog.tools.bloodhound.class == "analyze"
 ```
 
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
@@ -151,7 +152,7 @@ test_bloodhound_class_is_analyze if gate.tool_class["bloodhound"] == "analyze"
 7. BloodHound CE quickstart: https://bloodhound.specterops.io/get-started/quickstart/community-edition-quickstart
 8. BloodHound OpenGraph: https://bloodhound.specterops.io/opengraph/overview
 9. MITRE ATT&CK, BloodHound (S0521): https://attack.mitre.org/software/S0521/
-10. BloodHound.py repository (UNVERIFIED for CE support and license): https://github.com/dirkjanm/BloodHound.py
+10. BloodHound.py repository (CE branch, `bloodhound-ce` package, MIT license): https://github.com/dirkjanm/BloodHound.py
 11. JWT Editor extension: https://github.com/PortSwigger/jwt-editor
 12. Burp Suite Professional: https://portswigger.net/burp/pro
 13. Burp Suite Professional license agreement: https://portswigger.net/burp/eula/pro

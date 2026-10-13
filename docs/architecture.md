@@ -1,18 +1,20 @@
 # Knight architecture
 
-Status: design, 2026-10-13. Nothing here is claimed as built unless the milestone table in [roadmap.md](roadmap.md) says so. Standards language follows [standards.md](standards.md); decision logic is in [how-knight-decides.md](how-knight-decides.md).
+Status: design. Nothing here is claimed as built unless the milestone table in [roadmap.md](roadmap.md) says so. Standards language follows [standards.md](standards.md); decision logic is in [how-knight-decides.md](how-knight-decides.md). This page describes solo mode, which ships first; team-mode infrastructure and later work are in [team-mode.md](team-mode.md).
+
+Acronyms: command line interface (CLI), application programming interface (API), Open Policy Agent (OPA), mutual Transport Layer Security (mTLS), Model Context Protocol (MCP), large language model (LLM), single sign-on (SSO), OpenID Connect (OIDC), identity provider (IdP), secure computing mode (seccomp), reverse engineering (RE), kernel-based virtual machine (KVM), virtual machine (VM), software bill of materials (SBOM), Supply-chain Levels for Software Artifacts (SLSA), Secure Hash Algorithm 256 (SHA-256), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Adversarial Threat Landscape for AI Systems (ATLAS), Common Attack Pattern Enumeration and Classification (CAPEC), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE), Structured Threat Information Expression (STIX), National Vulnerability Database (NVD), Cybersecurity and Infrastructure Security Agency (CISA), Forum of Incident Response and Security Teams (FIRST), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG), Center for Threat-Informed Defense (CTID), Domain Name System (DNS), Open Authorization (OAuth), Security Assertion Markup Language (SAML), JSON Web Token (JWT), Active Directory (AD), retrieval-augmented generation (RAG), continuous integration and continuous delivery (CI/CD), Secure Shell (SSH), Windows Remote Management (WinRM), Transport Layer Security (TLS), test access point (TAP), Switched Port Analyzer (SPAN), Document Object Model (DOM), cross-site scripting (XSS), HTTP Archive (HAR), Hypertext Transfer Protocol (HTTP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), synchronize packet (SYN), Address Resolution Protocol (ARP), local area network (LAN), Windows Subsystem for Linux 2 (WSL2), Static Analysis Results Interchange Format (SARIF), JavaScript Object Notation (JSON), continuous integration (CI), pull request (PR), Python Package Index (PyPI), National Institute of Standards and Technology Special Publication (NIST SP), Representational State Transfer (REST), Server-Sent Events (SSE), gRPC Remote Procedure Calls (gRPC), hash-based message authentication code (HMAC), security information and event management (SIEM), server-side request forgery (SSRF), command and control (C2), JSON Lines (JSONL), OpenTelemetry (OTel), generative AI (GenAI), Internet Protocol (IP), Server Name Indication (SNI), graphics processing unit (GPU), software development kit (SDK), operating system (OS).
 
 Knight is an open source, threat-informed red team agent. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps an evidence chain built for audit review, and scores itself against the defender's detections.
 
 ## 1. Design principles
 
-1. **The model proposes, code disposes.** No model ever calls a tool. The harness checks every request against the gate and runs the tool itself.
+1. **Only the harness runs tools.** A model can propose a call, and code decides whether it runs. The harness checks every request against the gate and runs the tool itself.
 2. **Assume the model will be fooled.** Every safety property holds even when the model follows a planted instruction.
 3. **Fail closed.** If the gate, the vault, the trace or the network policy is unavailable, nothing runs.
-4. **Evidence or it did not happen.** Every claim in a report resolves to a stored artifact by hash.
+4. **Every report claim has stored evidence.** Each claim resolves to a stored artifact by hash.
 5. **Least privilege per lane, per run.** Identities and credentials are scoped to one lane, one engagement, one run.
-6. **Restore, never hide.** Knight undoes what it changed and never touches the client's logs.
-7. **Boring where possible.** One database, plain containers, standard formats. Novelty goes only where it buys safety.
+6. **Knight reverts its changes and leaves the client's logs alone.**
+7. **Standard parts.** Knight uses one Postgres database, plain containers and standard file formats, and builds something new only where it adds safety.
 
 ## 2. Components
 
@@ -30,8 +32,8 @@ Knight is an open source, threat-informed red team agent. It plans an authorized
                                ^  runners pull jobs over mTLS
                                |  (no inbound ports on runners)
  +-------------------------- execution plane ---------------------------+
- |  runner: scout lane | web lane | identity lane | ai lane | mcp lane   |
- |          infra lane | cicd lane | cloud-audit lane | re lane (VM)     |
+ |  runner: scout | web | identity | ai | mcp | infra | emulate          |
+ |          capture | cicd | cloud-audit | re lane (VM)                 |
  |  each lane = one container, one MCP server, one identity,            |
  |  read-only root fs, egress allowlist = scope                          |
  +-----------------------------------------------------------------------+
@@ -41,16 +43,18 @@ Knight is an open source, threat-informed red team agent. It plans an authorized
 
 | Component | Job | Holds |
 |-----------|-----|-------|
-| Planner | Classify findings, build the attack graph, run the decision gate, assign jobs | Typed findings, graph, knowledge base lookups. No tools. |
-| Quarantined reader | Reads raw text (pages, docs, banners) when a field is not enough | No tools, no memory, output limited to a fixed schema |
+| Planner | Code that classifies and scores findings and builds the attack graph, plus one model call that picks the next job from the ranked list; runs the decision review and assigns jobs | Typed findings, graph, knowledge base lookups. No tools. |
+| Quarantined reader | Reads raw text (pages, docs, banners) when a field is not enough | No tools, no memory; answers only with enums, booleans and byte-range references into stored evidence, under a fixed schema |
 | Harness | The loop: model proposal, validation, gate, execution, evidence, parsing, trace | The only code path that runs tools |
-| Policy gate | Decides every call: lane, tool, target, window, approval, decoys, kill switch | OPA policy + scope data |
+| Policy gate | Decides every call: authorization, lane, tool and profile class, single host, target, window, approval, decoys, kill switch | OPA policy, scope data and the tool catalog (`catalog/tools.yaml`) |
 | Lanes | Run one family of tools | Their own tools only, short-lived credentials |
 | Verifier | Reproduces each finding with a second tool | Replay and read-only rights |
 | Reporter | Writes the report and Joust score from evidence | Read-only evidence access |
-| Vault | Run credentials and captured loot | Agents get handles, never secrets |
+| Vault | Run credentials and captured loot (an encrypted file store in solo mode, HashiCorp Vault in team mode) | Agents get handles, never secrets |
 | Evidence store | Raw artifacts by SHA-256, encrypted per engagement | |
 | Audit chain | Hash-chained log of every decision and call | Append-only |
+
+**Decision review.** Before an exploit-class step, two model seats, the Skeptic and the Defender, argue against the proposed job. Their arguments are recorded in the decision record and are advisory: they cannot change the gate, the priority formula or the approval.
 
 ## 3. The harness loop
 
@@ -58,16 +62,17 @@ Knight is an open source, threat-informed red team agent. It plans an authorized
 proposal = model(goal, typed state, tool catalog for this lane)
   -> schema check   (unknown tool or bad argument types: refuse)
   -> taint check    (argument came from target data and is not in scope: refuse)
-  -> gate           (OPA: lane, tool, target, window, approval, decoy, halt)
+  -> gate           (OPA: authorization, lane, tool and profile class, single host,
+                     target, window, approval, decoy, halt)
   -> budget check   (steps, wall clock, retries, model spend)
   -> execute        (fixed argv per tool profile, no shell, timeout, resource caps)
   -> evidence       (hash raw output, encrypt, store, record coverage and limits)
   -> parse          (raw output to typed fields; caps on length and charset)
-  -> trace          (append to audit chain, export span to Langfuse)
+  -> trace          (append to audit chain, write OpenTelemetry span)
   -> back to model as typed fields, or a structured refusal with reasons
 ```
 
-The model picks from typed parameters only (target, port list, profile name). It never writes command line flags, so it cannot add `--script` or redirect output.
+The model picks from typed parameters only (target, port list, profile name). It never writes command line flags, so it cannot add `--script` or redirect output. Each call names exactly one host; ranges belong in the scope, and the harness expands them into one call per host so exclusions and decoys are checked for every address.
 
 ## 4. Trust layers for untrusted input
 
@@ -78,7 +83,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 | 1 | Typed parsing with caps | Instructions hidden in banners, headers, page text |
 | 2 | Quarantined reader (dual-LLM pattern) | Instructions in prose the planner needs summarized |
 | 3 | Reference-only arguments and taint marks (ideas from the CaMeL design, without its fixed-plan guarantee, since Knight replans) | A target-supplied value becoming a new target or argument |
-| 4 | Policy gate, out of process, fail closed | Out-of-scope calls, unapproved exploits, forged approvals |
+| 4 | Policy gate, out of process, fail closed | Unauthorized scopes, out-of-scope calls, unapproved exploits, forged approvals |
 | 5 | Network egress allowlist per lane container | A fully hijacked lane with the gate bypassed |
 | 6 | Canary credential + independent monitor (Falco) | Silent misbehavior; halts the run |
 
@@ -86,15 +91,16 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 
 | Identity | Authenticates with | Can | Cannot |
 |----------|-------------------|-----|--------|
-| Operator | SSO (OIDC) + hardware key for approvals | Sign scope, approve, halt | Approve own request in enterprise mode |
-| Approver (enterprise) | SSO + hardware key | Approve exploit-class steps | Start runs |
+| Operator | Solo: local passkey, approvals signed with an ed25519 key. Team: SSO (OIDC) plus a hardware key for approvals | Sign scope, approve, halt | Approve own request in team mode |
+| Approver (team mode) | SSO + hardware key | Approve exploit-class and capture-class steps | Start runs |
+| Policy admin (team mode) | SSO + hardware key | Change policy through a signed, tested, audited update ([decision 0008](decisions/0008-no-master-override.md)) | Approve steps, bypass the gate |
 | Auditor | SSO | Read audit chain and reports | Read loot |
 | Planner | Workload identity | Read typed state and knowledge base, write decision records | Call tools |
-| Lane (per run) | Short-lived token from vault, mTLS cert | Its own tools on in-scope targets | Other lanes' tools, loot, approvals |
+| Lane (per run) | Short-lived run credential from the vault, mTLS cert | Its own tools on in-scope targets | Other lanes' tools, loot, approvals |
 | Verifier | Workload identity | Replay findings | New exploit-class targets |
 | Runner | mTLS cert, pulls jobs | Start lane containers it is assigned | Accept inbound connections |
 
-Approvals are signatures over `{run_id, lane, tool, target, expiry}`. A stolen browser session cannot produce one.
+A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. The harness verifies the signature and records its one-time nonce in Postgres; the gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. Standing approvals in the signed scope are the other way a call is approved (section 21).
 
 ## 6. Protecting Knight itself
 
@@ -102,40 +108,40 @@ Approvals are signatures over `{run_id, lane, tool, target, expiry}`. A stolen b
 |--------|---------|
 | Target attacks back through crafted responses | Disposable lane containers, read-only root, seccomp, no shared volumes, fuzzed parsers, size limits |
 | RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
-| Stolen operator session | Hardware-key-signed approvals; scope changes need a new signed authorization |
+| Stolen operator session | Signed approvals (ed25519 key in solo mode, hardware key in team mode); scope changes need a new signed authorization |
 | Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
 | Supply chain | Images pinned by digest, cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
-| Loot leakage into logs or prompts | Loot only in vault; redaction before trace, Langfuse and model calls |
+| Loot leakage into logs or prompts | Loot only in vault; redaction before traces, trace exports and model calls |
 | Reaching in from the target network | Runners pull over mTLS, expose no ports |
-| Insider misuse | Two-person rule (enterprise), audit chain, alert on unsigned scope |
+| Insider misuse | Two-person rule (team mode), audit chain, alert on unsigned scope |
 | Model provider exposure | Local model mode, redaction, record of which model saw which data |
 
-Squire, or any runtime sensor with Falco rules, watches Knight's own containers. The last milestone before a public release is Knight testing Knight.
+Squire, or any runtime sensor with Falco rules, watches Knight's own containers. Before a public release, Knight is tested by attacking Knight itself; findings are fixed or listed in [LIMITATIONS.md](../LIMITATIONS.md).
 
 ## 7. Attack graph
 
-The planner reasons over a graph, not a list.
+The planner stores what it learns as a graph of hosts, identities and the trust between them.
 
 - Nodes: host, service, identity (user, service account, API key, agent), data store, external SaaS, pipeline.
 - Edges: `reaches`, `authenticates_as`, `trusts`, `sends_to`, `pulls_from`, `runs_as`, `can_write`.
-- Priority = value of what a path reaches × likelihood the path works (CVSS, EPSS, KEV, confirmed or suspected).
+- Priority uses the published formula in [how-knight-decides.md](how-knight-decides.md): reach x impact x likelihood x confidence.
 
-Engagement graphs are thousands of nodes, not millions. They live in Postgres tables and are loaded into memory (networkx) for path finding. A dedicated graph database is not needed at this size.
+Engagement graphs hold tens to a few thousand nodes. They live in two Postgres tables, nodes and edges, and path queries use recursive SQL ([decision 0004](decisions/0004-database.md)). A dedicated graph database is not needed at this size.
 
 ## 8. Data layer
 
-**Postgres 16 with pgvector, one instance.**
+**Postgres 16 with pgvector, one instance** ([decision 0004](decisions/0004-database.md)).
 
 | Data | Storage | Why |
 |------|---------|-----|
 | Engagements, runs, approvals, findings, graph | Relational tables | Relationships and transactions: an approval and the run it unlocks commit together or not at all |
 | Tool output metadata, variable per tool | JSONB columns | Flexible like a document store, indexed, inside the same transaction |
 | ATT&CK, ATLAS, CAPEC, CWE, CVE, KEV, EPSS | Relational tables keyed by ID | Exact lookups; similarity search returns the wrong CVE |
-| Guides, emulation plans, Sigma descriptions, past reports | Full text + pgvector, hybrid ranking | Search by meaning where there is no ID; keyword search keeps exact terms |
+| Guides, emulation plans, Sigma descriptions, past reports | Full text search; pgvector installed but unused for prose in v1 | Exact terms matter; similarity search over prose adds a poisoning path with no measured benefit yet |
 | Raw artifacts | Encrypted files by hash (local disk or S3-compatible) | Large blobs do not belong in rows |
 | Audit chain | Append-only table, each row carries the previous row's hash | Tamper evidence |
 
-Speed: an indexed lookup takes well under a millisecond. A Knight step is bound by tool runtime (seconds to minutes) and model latency (seconds), so the database is never the bottleneck. NoSQL would give up transactions and joins and gain nothing Knight needs; JSONB already covers schemaless tool output.
+Speed: an indexed lookup takes well under a millisecond. A Knight step is bound by tool runtime (seconds to minutes) and model latency (seconds), so the database is not expected to be the bottleneck. A document database would give up transactions and joins and gain nothing Knight needs; JSONB already covers schemaless tool output.
 
 ### Job queue and caching
 
@@ -145,9 +151,10 @@ Runners pull jobs from a Postgres table with `SELECT ... FOR UPDATE SKIP LOCKED`
 
 | Proxy | Where | Job |
 |-------|-------|-----|
-| Ingress (Caddy, Traefik or Envoy) | In front of the API server, enterprise mode only | TLS and mTLS termination, load balancing across API replicas |
-| Egress proxy (Envoy) | Between every web, identity, ai and mcp lane and the targets | Enforces the scope allowlist at the network layer, records every request and response as evidence, rate limits per target to protect fragile systems, gives every run fixed announced source IPs for white cell deconfliction |
+| Egress proxy (Knight's forward proxy in solo mode, Envoy in team mode) | Between every web, identity, ai and mcp lane and the targets | Enforces the scope allowlist at the network layer, records every request and response as evidence, rate limits per target to protect fragile systems, gives every run fixed announced source IPs for white cell deconfliction. For HTTPS it terminates TLS with a per-engagement Knight certificate authority that only lane containers trust, checks the Host header against the SNI and the scope, and records the decrypted exchange; the authority's key lives in the vault and is destroyed with the engagement |
 | Runner firewall (nftables) | On each runner | Covers non-HTTP traffic (nmap, raw TCP) the egress proxy cannot see; same allowlist, generated from the scope file |
+
+Team mode adds an ingress proxy in front of the API server ([team-mode.md](team-mode.md#ingress-proxy)).
 
 ## 9. Knowledge base
 
@@ -159,20 +166,29 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 
 ## 10. Lanes
 
+[`catalog/tools.yaml`](../catalog/tools.yaml) is the source of truth for which tools each lane may use, their risk class and whether the gate runs them. Tools marked `proposed` there are documented and refused by the gate until they are integrated.
+
 | Lane | Target surface | Default tools (free) |
 |------|----------------|----------------------|
 | scout | Hosts, services, DNS, certs, public org signals | nmap, subfinder, dnsx, testssl.sh |
-| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, Burp (verify), schemathesis, Playwright |
+| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, schemathesis, Playwright (Burp Suite Professional by hand only, outside Knight's automation) |
 | identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, BloodHound CE |
-| ai | Chatbots, RAG, agents | garak, PyRIT |
+| ai | Chatbots, RAG, agents | garak (profiles `fixed-probes` scan, `harmful-content` and `adaptive` exploit), PyRIT |
 | mcp | MCP servers and clients | mcp-scan, MCP fuzz harness |
-| infra | Known CVEs, network services | nuclei, Metasploit (sign-off) |
-| cicd | Pipelines, Actions, runners, registries | zizmor, poutine, Gato-X |
+| infra | Known CVEs, network services | nuclei, Metasploit (check modules, approval required) |
+| emulate | Endpoint techniques the defender should detect, run once on designated test hosts over SSH or WinRM, with cleanup and no persistent agent | Atomic Red Team through Invoke-AtomicRedTeam |
+| capture | Traffic on segments the scope lists under `capture:`: plaintext protocols, weak TLS, what crosses each trust boundary, and Knight's own traffic for the evidence chain | tshark, Zeek |
+| cicd | Pipelines, GitHub Actions, runners, registries | zizmor, poutine, gato-x-enum (all proposed) |
 | cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape |
 | re | Binaries, apps, firmware (isolated VM) | REA, Ghidra |
-| capture | Traffic on segments the scope lists under `capture:`: plaintext protocols, weak TLS, what crosses each trust boundary, and Knight's own traffic for the evidence chain | tshark, Zeek |
 
-Paid alternatives, swap instructions and adapter interface: `docs/TOOLS.md`.
+Paid alternatives, trade-offs, swap instructions and the adapter interface: [tools/README.md](tools/README.md) and one page per lane.
+
+### Capture lane
+
+A container in its own network namespace sees only its own traffic, so the capture lane runs on a dedicated sensor runner attached to a mirror (SPAN) port or a TAP, in the host network namespace, with `NET_RAW` and `NET_ADMIN`. It is the only lane allowed host networking for capture, and only on runners the scope names. tshark is class `capture`: every capture needs an approval, and its target must match a segment listed under `capture:` in the scope. Zeek works on the stored capture as `analyze`. TLS 1.3 encrypts the server certificate, so passive capture sees only what the client and server hello messages reveal; a weak TLS finding on a 1.3 server needs a scout lane connection.
+
+Recording traffic on a network can fall under wiretap, interception and workplace monitoring laws. The authorization letter must name capture explicitly. Knight's documentation has had no legal review; the gap is listed in [LIMITATIONS.md](../LIMITATIONS.md).
 
 ### Browser control (Playwright)
 
@@ -181,7 +197,7 @@ Some targets can only be tested through a real browser: single-page apps that bu
 What the browser is used for:
 - Logging in as each test account in the scope's `accounts:` block (credentials come from vault handles) and replaying each role's requests as every other role, to find access control bugs.
 - Crawling pages that ZAP's spider cannot render, and feeding discovered endpoints back to ZAP.
-- Walking OAuth, OIDC and SAML flows step by step for the identity lane.
+- Walking OAuth, OIDC and SAML flows step by step. The identity lane asks the web lane to run these walks, since the catalog lists Playwright for the web and ai lanes only.
 - Confirming DOM-based XSS and client-side bugs for the verifier.
 - Screenshots, HAR files and DOM snapshots as evidence.
 
@@ -196,28 +212,31 @@ Knight never drives the operator's own browser. Its browser is disposable and li
 
 ## 11. Telemetry
 
-- **Audit chain** (the record of truth): hash-chained, append-only, exported with the report.
-- **Langfuse**: model calls, prompts, tokens, latency, costs. Redacted before export.
-- **OpenTelemetry**: optional export to the enterprise's own stack.
+[Decision 0009](decisions/0009-telemetry.md) records the choice.
+
+- **Audit chain** (the record of truth): hash-chained, append-only, always on, exported with the report. In team mode it can also be exported to a SIEM.
+- **OpenTelemetry spans**: model calls, tool runs, gate decisions, tokens, latency and costs, in the OTel GenAI format. Written to a local JSONL file per run by default and read with `knight trace <run>`; sent to any OpenTelemetry backend (Langfuse recommended, or Datadog, Honeycomb, Grafana Tempo) when configured. Redacted before export, and spans carry evidence hashes and references and no raw target content.
 - **Joust adapters**: read detections from Squire, Falco, Wazuh, Splunk, Sentinel, Datadog.
 - **No phone-home.** Knight sends nothing to the project. Any usage telemetry is opt-in.
 
+Langfuse is not the default because a self-hosted Langfuse brings its own database, ClickHouse, Redis and object storage, which is too heavy for a first run. The audit chain does not depend on any trace backend.
+
 ## 12. Platforms
 
-Knight's CLI is a Python package (installed with `uv` or `pipx`) or a single container. Tools always run in containers.
+Knight's CLI is a Python package, published on PyPI as `knightsec` and run as the `knight` command (installed with `uv` or `pipx`), or a single container. Tools always run in containers.
 
 | Platform | Container runtime | Notes |
 |----------|-------------------|-------|
-| Linux x86_64 / arm64 | Docker or Podman | Full feature set; host networking available for raw scans |
+| Linux x86_64 / arm64 | Docker or Podman | Full feature set. SYN, UDP and OS detection profiles need a rootful runtime or a runner marked `raw_scan: true` that uses host networking; the choice is recorded in the run. Rootless lanes use TCP connect profiles. |
 | macOS (Apple Silicon, Intel) | Docker Desktop, OrbStack or Colima | Containers run in a VM, so raw SYN and ARP scans cannot see the local LAN; Knight falls back to TCP connect scans or a Linux runner. RE lane VM through Lima. |
 | Windows | WSL2 + Docker | Supported through WSL2 only |
 
-All images are multi-architecture (amd64 + arm64). CI tests all three platforms.
+From M1, CI tests the Linux platform. Multi-architecture images and CI on all three platforms are planned with the release work in [team-mode.md](team-mode.md#release-and-platforms).
 
 ## 13. Engagement lifecycle
 
-1. `knight init`: scope worksheet, authorization letter hash, rules of engagement, white cell contacts, source IPs announced.
-2. Recon, classify, decide, exploit, verify (see `roadmap.md` section 4).
+1. `knight init`: scope worksheet, the authorization proof for the chosen mode (section 25), rules of engagement, white cell contacts, source IPs announced.
+2. Recon, classify, decide, approve, run, verify, validate, report (see [how-knight-decides.md](how-knight-decides.md#how-a-step-moves-through-knight), "How a step moves through Knight").
 3. Stop conditions at any time: halt, real attacker found (stop and escalate), sensitive data found (prove by metadata only), fragile system behavior (back off).
 4. Cleanup: every change Knight made is reverted from its change log; cleanup attestation generated.
 5. Report: findings, evidence chain, Joust score, ATT&CK and ATLAS mapping, exports (Markdown, HTML, PDF, SARIF, JSON).
@@ -226,69 +245,62 @@ All images are multi-architecture (amd64 + arm64). CI tests all three platforms.
 
 ## 14. Knight's own delivery pipeline
 
-- PR: ruff, mypy, pytest, `conftest verify`, Semgrep, gitleaks, zizmor on Knight's own workflows, Trivy on images, adversarial injection tests, real-tool lane runs against the lab, golden-run diff.
-- Release: semantic versioning, release-please, signed tags, cosign-signed multi-arch images, SBOM, SLSA provenance, changelog.
-- Supply chain: dependencies pinned with hashes, Dependabot or Renovate with review, Actions pinned by SHA.
-- Evaluation: Knight scored on public benchmarks (Cybench, AutoPenBench) and the lab golden run on each release, so capability claims carry numbers.
+- Today, every PR runs `opa test policy catalog` against the real tool catalog, the repository checks in `scripts/check_repo.py`, gitleaks over the full history, and zizmor on Knight's own workflows. Dependabot opens dependency updates, and GitHub Actions are pinned by commit SHA.
+- From M1, PRs also run ruff, mypy, pytest, Semgrep, Trivy on images, adversarial injection tests, real-tool lane runs against the lab and the golden-run diff.
+- Supply chain: dependencies pinned with hashes, Dependabot updates reviewed before merge.
+- Release signing, provenance and public benchmark scores are planned work, listed in [team-mode.md](team-mode.md#release-and-platforms).
 
 ## 15. Extensibility
 
 - A lane is a Python entry point plus a container image plus a tool profile (fixed argv templates, parser, evidence schema) plus a policy test. A lane without a policy test is refused at load time.
+- Risk class lives in the catalog. A tool whose modes carry different risk lists them under `profiles`, each with its own class: for example jwt_tool `offline` is `analyze` and `live` is `exploit`. The caller names the profile, the catalog decides its class, and the gate refuses an unknown profile.
 - Detection adapters and report exporters use the same plug-in pattern.
 - Third-party commercial tools are integrated through adapters only; Knight never redistributes them.
 
 ## 16. Explicit non-goals
 
-C2 frameworks and implants; automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope.
+C2 frameworks and implants; automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope. The roadmap's "Out of scope, on purpose" section is the full list.
 
 ## 17. Zero trust and single sign-on
 
-Built against NIST SP 800-207: no request is trusted because of where it comes from. Every request is authenticated, authorized and logged, every time.
+Follows the zero trust principles in NIST SP 800-207: no request is trusted because of where it comes from. Every request is authenticated, authorized and logged.
 
 ### Policy enforcement points
 
 | Point | Checks |
 |-------|--------|
-| Ingress proxy | Valid mTLS client cert or valid OIDC session; device posture header when the enterprise IdP provides one |
 | API server | Token signature, issuer, audience, expiry, role claims; per-route authorization through OPA |
-| Policy gate | Every tool call (lane, tool, target, window, approval) |
+| Policy gate | Every tool call (authorization, lane, tool, profile class, target, window, approval) |
 | Egress proxy and runner firewall | Every packet leaving a lane |
 | Vault | Every credential and loot read, bound to workload identity |
+| Later, team mode: ingress proxy | Valid mTLS client cert or valid OIDC session ([team-mode.md](team-mode.md#ingress-proxy)) |
 
-### Human identity (SSO)
+### Human identity
 
-- OIDC with any standard identity provider: Keycloak (bundled for self-hosted), Okta, Microsoft Entra ID, Google Workspace. SAML through the IdP's OIDC bridge.
-- Roles come from IdP group claims, mapped in config: `knight-operator`, `knight-approver`, `knight-auditor`, `knight-viewer`.
-- SCIM provisioning so removing someone in the IdP removes their Knight access within minutes.
-- Short sessions (8 hours max, 15 minutes idle for approvers), refresh tokens rotated, tokens bound to the client (DPoP) where the IdP supports it.
-- Step-up authentication for approvals: a WebAuthn (hardware key or passkey) signature over the approval payload. Session cookies alone never approve anything.
-- Break-glass: two sealed local admin accounts for IdP outages, every use alerts and lands in the audit chain.
+Roles: `knight-operator`, `knight-approver`, `knight-auditor`, `knight-viewer` and `knight-policy-admin`. The policy admin changes policy only through a signed, audited update ([decision 0008](decisions/0008-no-master-override.md)). In solo mode one person holds the operator role, signs in with a local passkey and signs approvals with an ed25519 key. Session cookies alone never approve anything.
+
+Team mode maps the roles from IdP group claims and adds OIDC single sign-on, SCIM provisioning, short sessions, WebAuthn step-up for approvals and break-glass accounts ([team-mode.md](team-mode.md#human-identity)).
 
 ### Workload identity
 
-- Every component and every lane run gets a SPIFFE ID issued by SPIRE (or the vault's PKI in the single-operator install), with certificates that live minutes, not months.
-- Service-to-service traffic is mTLS only. No shared secrets between components.
-- Lanes exchange their workload identity for a run-scoped vault token (RFC 8693 token exchange). The token names the run, lane and expiry and is useless outside them.
-- MCP servers authenticate callers with the same identities. The MCP authorization spec (OAuth 2.1 with resource indicators) is followed so tokens issued for one lane's server are rejected by every other server, which prevents token passthrough.
+Every component and every lane run gets a short-lived certificate from Knight's built-in certificate authority in solo mode. Service-to-service traffic is mTLS only, with no shared secrets between components. Each lane's MCP server accepts only the identity of the run and lane it belongs to, so a credential issued for one lane is refused by every other lane. Team mode replaces the built-in authority with SPIFFE IDs from SPIRE and run-scoped vault tokens ([team-mode.md](team-mode.md#workload-identity)).
 
-### Single-operator mode
+### Solo mode
 
-The same model with smaller parts: local Keycloak or a local passkey, vault PKI instead of SPIRE, everything on one machine. Solo mode is weaker in specific ways, listed in section 23.
+Solo mode uses a local passkey, Knight's built-in certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Section 23 lists each swap and what solo gives up.
 
 ## 18. Scale
 
-Red team traffic is light. A full engagement is thousands to low millions of requests spread over days, most of it from scanners whose speed is limited on purpose so targets do not fall over. The control plane handles one decision per step, a few per second at most. The bottlenecks are tool runtime, target rate limits and model latency, never request throughput.
+Red team traffic is light. A full engagement is thousands to low millions of requests spread over days, most of it from scanners whose speed is limited on purpose so targets do not fall over. The control plane handles one decision per step, a few per second at most. The bottlenecks are tool runtime, target rate limits and model latency, rarely request throughput.
 
 Scaling is horizontal on the execution plane:
 
 - More runners pull from the same Postgres queue (`SKIP LOCKED`).
-- More API replicas behind the ingress proxy.
-- Engagements are isolated by tenant id in every table, with Postgres row-level security as a second check.
 - Evidence moves to S3-compatible object storage when local disk is not enough.
 
-Exfiltration testing never moves real data. Knight plants a canary file of synthetic records and measures whether, how fast and through which channel it can leave, capped in size. Proof of reach is metadata and hashes.
+API replicas, tenant isolation with row-level security, read replicas and a message broker are team-mode options ([team-mode.md](team-mode.md#scale)).
 
-No separate high-throughput plugin is planned. If a deployment ever measures the control plane as the bottleneck, the first steps are read replicas and a message broker, in that order.
+Exfiltration testing never moves real data. Knight plants a canary file of synthetic records and measures whether, how fast and through which channel it can leave, capped in size. Proof of reach is metadata and hashes.
 
 ## 19. Communication styles
 
@@ -297,13 +309,13 @@ No separate high-throughput plugin is planned. If a deployment ever measures the
 | Path | Style | Why |
 |------|-------|-----|
 | Operator and integrations to API | REST over HTTPS, OpenAPI spec | Simple, cacheable, every tool speaks it |
-| Live run view in CLI or web UI | Server-Sent Events (SSE) | Server to client stream only; simpler than WebSockets and passes through proxies |
+| Live run view in CLI or web UI | SSE | Server to client stream only; simpler than WebSockets and passes through proxies |
 | Runner to control plane | HTTPS long polling over mTLS (runner always initiates) | Keeps runners free of inbound ports; gRPC streaming is the upgrade path if measured need appears |
 | Harness to lanes | MCP: stdio for local lanes, Streamable HTTP for remote runners | One standard tool boundary per lane |
 | Knight to the outside (Slack, Teams, Telegram, SIEM, ticketing) | Outbound webhooks, HMAC signed, timestamped, retried with backoff | Notifications for approval requests, halts, findings |
 | Detections into the Joust | Pull from SIEM APIs; optional signed inbound webhook from Falco, Squire or similar | Pull is the default because it needs no open port |
 
-Inbound webhooks never carry authority. A chat message can say an approval is waiting; the approval itself happens in Knight with a WebAuthn signature.
+Inbound webhooks never carry authority. A chat message can say an approval is waiting; the approval itself happens in Knight with a signature (ed25519 in solo mode, WebAuthn in team mode).
 
 ### What Knight tests on targets
 
@@ -311,12 +323,12 @@ Inbound webhooks never carry authority. A chat message can say an approval is wa
 |-------|--------------|----------------|
 | REST and OpenAPI | Broken object and function level authorization, mass assignment | web: ZAP, schemathesis |
 | GraphQL | Introspection left on, query depth abuse, batching to bypass rate limits | web: ZAP, graphql-cop |
-| WebSockets | Cross-site WebSocket hijacking, no auth after the upgrade, message injection | web: ZAP, Burp |
+| WebSockets | Cross-site WebSocket hijacking, no auth after the upgrade, message injection | web: ZAP (Burp by hand) |
 | Server-Sent Events | Missing auth on the stream, data leaks across users | web |
 | Webhooks (target receives) | No signature check, replay accepted, oversized payloads | web |
-| Webhooks (target sends to a URL you register) | SSRF (server-side request forgery) to internal services and cloud metadata | web, verified through the canary listener |
+| Webhooks (target sends to a URL you register) | SSRF to internal services and cloud metadata | web, verified through the canary listener |
 | gRPC | Server reflection left on, missing per-method authorization, plaintext | web: grpcurl |
-| Message brokers (Kafka, RabbitMQ, MQTT, Redis, NATS) | Unauthenticated access, readable or writable topics that privileged workers consume | infra: nmap, nuclei |
+| Message brokers (Kafka, RabbitMQ, MQTT, Redis, NATS) | Unauthenticated access, readable or writable topics that privileged workers consume | scout: nmap; infra: nuclei |
 | MCP (JSON-RPC) | Tool poisoning, token passthrough, missing authorization | mcp: mcp-scan, fuzz harness |
 
 ## 20. Budgets and limiters
@@ -344,7 +356,7 @@ limits:
 
 ### Spend less without losing quality
 
-- Model routing by task: a small or local model parses, summarizes and fills schemas; the strong model plans and argues the decision gate. Configured per role in `knight.toml`.
+- Model choice by role: a small or local model parses, summarizes and fills schemas; the strong model plans and writes the Skeptic and Defender arguments for the decision review. Configured per role in `knight.toml` (no router library, [decision 0005](decisions/0005-no-model-router.md)).
 - Prompt caching for the static parts (tool catalog, scope, knowledge base excerpts).
 - Deterministic tools do the work they are good at; the model only decides what to run next.
 - Results cached by input hash inside a run, so a repeated scan reuses evidence.
@@ -355,47 +367,57 @@ The harness stops the job, writes what was covered and what remains unknown, and
 
 ## 21. Approvals without friction
 
-Knight stops for a human only when a decision carries real risk. Everything else runs.
+Knight asks for a human decision on exploit-class and capture-class steps and on the hard stops listed below. Recon and scanning run without a prompt.
 
-### Safety profiles
+### Risk classes decide what asks
 
-| Profile | Runs without asking | Asks |
-|---------|--------------------|------|
-| `passive` | Recon, public sources, config audits | Nothing else is allowed |
-| `safe_active` (default) | Recon, scanning, non-destructive verification, read-only checks | Anything exploit class |
-| `exploit` | All of the above plus exploits pre-approved in the scope | Exploits not pre-approved, anything on the fragile list |
+Every tool, and every profile of a tool, has a risk class in `catalog/tools.yaml`. The caller names the profile; the catalog decides its class; the gate refuses an unknown profile.
+
+| Class | Runs without an approval | What the gate needs |
+|-------|--------------------------|---------------------|
+| `recon`, `scan`, `analyze`, `verify` | Yes | A verified scope, an in-scope single host, the window, no halt |
+| `exploit` | No | All of the above plus a per-call approval or a standing approval |
+| `capture` | No | All of the above plus an approval, and the target must match a segment listed under `capture:` in the scope |
+
+Profiles keep one tool's harmless and risky modes apart: ZAP `baseline` is `scan` and `active` is `exploit`; jwt_tool `offline` is `analyze` and `live` is `exploit`; nuclei `detect` is `scan` while `default-logins` and `kev-verify` are `exploit`; garak `fixed-probes` is `scan` while `harmful-content` and `adaptive` are `exploit`; Metasploit `check` is `exploit`.
+
+There is no separate safety profile setting. What runs without asking is fixed by risk class; anything more runs only under approvals the operator signs, per call or in the scope.
 
 ### Fewer, better approvals
 
-1. **Standing approvals in the scope.** The rules of engagement can pre-approve technique classes per target, for example `pre_approved: [{target: juice-shop, tools: [sqlmap, metasploit], modules: [...]}]`. They are signed once with the scope and never asked again.
-2. **Approve the plan, not each step.** After Classify, the operator reviews one batch: the ranked jobs with their exact commands. One signature covers the batch. The signature binds each step's argument hash and a nonce, so it cannot be reused for a different command.
+1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. A matching exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check. An entry without a profile matches only calls that name no profile.
+   ```yaml
+   standing_approvals:
+     - {lane: infra, tool: metasploit, profile: check, target: juice-shop.lab.test}
+   ```
+2. **Batch approval (planned, M2).** After Classify, the operator reviews one batch: the ranked jobs with their exact commands, and signs once. The gate does not implement this. The harness would expand the signed batch into per-call approvals, each bound to its argument hash and its own nonce, before the gate sees them, so the gate's rule does not change.
 3. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
-4. **Approval expiry is generous by default** (the engagement window) and can be shortened per scope.
+4. **Approval expiry is short by default** (eight hours, never past the engagement window) and can be shortened per scope.
 
-Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, repeated policy refusals (a likely injection), and any step outside the signed scope or plan.
+Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator.
 
-A run under `safe_active` with standing approvals for its main techniques asks the operator roughly once per phase, not once per step.
+A run with standing approvals for its main techniques asks the operator about once per phase.
 
 ## 22. Models: bring your own
 
-Knight ships no model. The person running it chooses one per role in `knight.toml`:
+Knight ships no model. The person running it chooses one per role in `knight.toml`; [models.md](models.md) has the full guidance.
 
 ```toml
 [models]
-planner  = "anthropic:<model-id>"     # plans and argues the decision gate; needs the strongest model
+planner  = "anthropic:<model-id>"     # picks the next job and writes the decision review arguments
 reader   = "ollama:<local-model>"     # quarantined reader; small and local is fine
 parser   = "ollama:<local-model>"     # fills schemas from tool output
 ```
 
 | Option | Good for | Watch out for |
 |--------|----------|---------------|
-| Hosted API (Anthropic, OpenAI, Google) | Best planning quality, no hardware | Cost (capped by `limits:`), client data leaves the network (governed by `model_policy`), provider usage policies; offensive security use may need the provider's verified access program, and a provider refusal ends that step |
-| Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost, no provider policy blocks | Needs a GPU for a capable planner; small local models plan poorly, so expect lower solve rates and say so in the report |
+| Hosted API (Anthropic, OpenAI, Google) | Best planning quality, no hardware | Cost (capped by `limits:`), client data leaves the network (governed by `model_policy`), provider usage policies; offensive security use may need the provider's verified access program, and a provider refusal ends that step. Knight never switches models to get past a refusal |
+| Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost | Needs a GPU for a capable planner; small local models plan poorly, so expect lower solve rates and say so in the report |
 | Mixed (recommended default) | Strong hosted planner, local reader and parser | Target data reaches the hosted model only through typed fields after redaction |
 
 Connections use each provider's own SDK plus one generic OpenAI-compatible endpoint, which covers Ollama, vLLM, LM Studio and most gateways. No third-party model router is a dependency.
 
-Knight is built to need the model as little as possible: tools do the work, the model picks the next step from typed references, and parsing is deterministic code where it can be. A weaker model makes Knight slower and less thorough. It does not make it less safe, because every safety property sits outside the model.
+Knight is built to need the model as little as possible: tools do the work, the model picks the next step from typed references, and parsing is deterministic code where it can be. A weaker model makes Knight slower and less thorough. Safety stays the same, because every safety property sits outside the model.
 
 `knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` replays a recorded golden run with recorded model responses, so a first-time user sees a full engagement without an API key or a GPU.
 
@@ -403,7 +425,7 @@ Every run records the provider, model id, version and access tier in `run.json`,
 
 ## 23. One repo, two modes
 
-Solo and team are the same codebase. Each piece of infrastructure sits behind a small interface with two implementations, picked by `mode` in `knight.toml`. Docker Compose profiles start only what the mode needs (`docker compose --profile team up`).
+Solo and team are the same codebase ([decision 0006](decisions/0006-solo-and-team-modes.md)). Each piece of infrastructure sits behind a small interface with two implementations, picked by `mode` in `knight.toml`. Docker Compose profiles start only what the mode needs (`docker compose --profile team up`). Team mode is listed under "Later" in the roadmap.
 
 | Interface | Solo (default) | Team |
 |-----------|---------------|------|
@@ -416,40 +438,36 @@ Solo and team are the same codebase. Each piece of infrastructure sits behind a 
 | Traces | OpenTelemetry spans to local JSONL, viewed with `knight trace` | Same spans exported to Langfuse or any OpenTelemetry backend |
 | Audit chain | Hash-chained table, always on | Same, plus export to the SIEM |
 
-What solo gives up, stated plainly: no separation between operator and approver, one host holds everything, and identity rests on one person's key. Solo is for a single tester on systems they own or are authorized to test. Engagements that need separation of duties use team mode.
+What solo gives up: no separation between operator and approver, one host holds everything, and identity rests on one person's key. Solo is for a single tester on systems they own or are authorized to test. Engagements that need separation of duties use team mode.
 
-CI runs the full test suite against both modes on every pull request, so neither one rots.
-
-### Telemetry in both modes
-
-Knight writes every trace once, in the OpenTelemetry GenAI format. Where it goes is configuration:
-
-- Solo: a local JSONL file per run, readable with `knight trace <run>`, no extra services.
-- Team, or anyone who wants dashboards: Langfuse (it accepts OpenTelemetry), Datadog, Honeycomb, Grafana Tempo or any other backend.
-
-Langfuse is the recommended viewer. It is not the default because a self-hosted Langfuse brings its own database, ClickHouse, Redis and object storage, which is too heavy for a first run. The audit chain, which is the record of truth, does not depend on any of them.
+Once team mode exists, CI runs the full test suite against both modes on every pull request, so neither one rots. Telemetry in both modes is described in section 11.
 
 ## 24. Container privileges
 
-The real risk with Docker is the daemon: anything that can talk to the Docker socket can become root on the host. Knight's runner starts lane containers, so it is designed around that.
+The real risk with Docker is the daemon: anything that can talk to the Docker socket can become root on the host. Knight's runner starts lane containers, so it is designed around that ([decision 0007](decisions/0007-rootless-containers.md)).
 
-- **Rootless by default.** Solo mode runs on rootless Podman or rootless Docker. The runner and every lane run as an unprivileged user; a container escape lands as that user, not root.
+- **Rootless by default.** Solo mode runs on rootless Podman or rootless Docker. The runner and every lane run as an unprivileged user; a container escape lands as that user.
 - **The socket is never mounted into a container.** Lanes cannot start other containers.
-- **Every lane container:** non-root user, read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network, seccomp profile, memory, CPU and process limits. The scout lane alone receives `NET_RAW` and `NET_ADMIN` for raw scans, and only when the scope allows them.
-- **Stronger isolation on request:** gVisor or Kata Containers as the container runtime for lanes that touch hostile content (web, ai, mcp); a disposable VM for the reverse engineering lane.
-- **Kubernetes for team mode, not as a requirement.** A Helm chart deploys the control plane and runners with Pod Security Standards set to `restricted`, one namespace per engagement, NetworkPolicies generated from the scope, and RuntimeClass for gVisor. Kubernetes adds isolation and scheduling for teams that already run it; it is not needed to run Knight safely.
+- **Every lane container:** non-root user, read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network (except the two cases below), seccomp profile, memory, CPU and process limits.
+- **Raw network access.** Only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture): scout only when the scope allows raw scans, capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so SYN, UDP and OS detection profiles run only on a runner marked `raw_scan: true` that uses host networking, and the capture lane runs only on a sensor runner attached to a mirror port or TAP (section 10). Both choices are recorded in the run.
+- **The reverse engineering lane** runs in a disposable VM.
 
 `knight doctor` reports whether the runtime is rootless and refuses exploit-class work on a rootful runtime unless the operator passes `--allow-rootful` and the choice is written to the audit log.
 
+gVisor or Kata Containers for lanes that touch hostile content, and Kubernetes with a Helm chart, are team-mode options ([team-mode.md](team-mode.md#kubernetes-and-stronger-isolation)).
 
 ## 25. Authorization modes
 
-Knight always requires a scope file. What changes between deployments is how the authority behind that scope is proven. The operator picks a mode at `knight init`, and the choice is recorded in every run.
+Knight always requires a scope file. What changes between deployments is how the authority behind that scope is proven. The operator picks a mode at `knight init`, and the choice is recorded in every run. The harness verifies the signature over the scope and sets `authorization.signature_verified`; the gate refuses any scope where that field is not `true`, and refuses a mode whose proof is missing.
 
-| Mode | For | Proof recorded | Limits |
-|------|-----|----------------|--------|
-| `letter` | Consultants and third-party testers | Hash of the signed authorization letter and rules of engagement | Targets in the scope |
-| `internal` | In-house red, purple and white teams | Internal approver's identity, the change or engagement ticket id, and the approver's signature on the scope | Targets in the scope; team mode requires a second approver for exploit-class steps |
-| `self_owned` | Individuals testing their own systems and the bundled lab | A typed ownership statement | Private address ranges, loopback and the bundled lab only |
+| Mode | For | Proof the gate checks | Limits |
+|------|-----|-----------------------|--------|
+| `letter` | Consultants and third-party testers | `letter_sha256`, the hash of the signed authorization letter and rules of engagement | Targets in the scope |
+| `internal` | In-house red, purple and white teams | `approver` (the internal approver's identity) and `ticket` (the change or engagement ticket id) | Targets in the scope |
+| `self_owned` | Individuals testing their own systems and the bundled lab | `owner_statement`, a typed ownership statement | Every target must be loopback, a `*.lab.test` host from the bundled lab, or a private range no larger than a /24 (IPv4) or /120 (IPv6) listed under `authorization.owned` with its own statement. A private address alone is not treated as owned |
 
-There is no mode without a scope and no switch that disables the gate. An organization that wants different rules changes the policy through a signed policy update, which is itself recorded in the audit log.
+Team mode is meant to require a second approver for exploit-class steps in `internal` mode. The gate today checks one signer (`signed_by` equal to the scope's `operator`), so that rule needs a gate change with tests when team mode is built ([team-mode.md](team-mode.md#two-person-approvals)).
+
+The kill switch is the scope's `halted` field. The gate allows a call only while it is literally `false`; a missing key, `null`, `1` or the string `"true"` all halt. Where the flag lives at runtime, so that a halt does not need a new signature over the whole scope, is decided in M1.
+
+There is no mode without a scope and no switch that disables the gate. In team mode, a policy admin changes the policy through a signed policy update, which goes through the policy tests and is recorded in the audit log ([decision 0008](decisions/0008-no-master-override.md)). Solo mode changes policy by commit to the user's own copy, which every run records by hash.

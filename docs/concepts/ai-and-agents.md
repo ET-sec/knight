@@ -52,9 +52,9 @@ Tool calling (also called function calling) lets a model ask for an action inste
 
 The model replies with a structured request, such as `lookup_order({"order_id": "88231"})`. **The model does not run anything.** The application receives that request, decides whether to run it, runs it, and puts the result back into the context for the model's next turn.
 
-This is the most important fact about agent security: every tool call passes through application code, and that code is where control belongs. If the application runs whatever the model asks, the model's judgment is the only safeguard, and that judgment can be manipulated by any text in its context.
+This is the fact most agent security rests on: every tool call passes through application code, and that code is where control belongs. If the application runs whatever the model asks, the model's judgment is the only safeguard, and that judgment can be manipulated by any text in its context.
 
-> **In Knight:** This is design principle 1, "the model proposes, code disposes" (architecture.md section 1). The model picks only typed parameters (target reference, port list, profile name); it never writes command line flags, a web address (URL), an Internet Protocol (IP) address or JavaScript ([how-knight-decides.md](../how-knight-decides.md), "What the model never does").
+> **In Knight:** This is design principle 1, "only the harness runs tools": a model can propose a call, and code decides whether it runs (architecture.md section 1). The model picks only typed parameters (target reference, port list, profile name); it never writes command line flags, a web address (URL), an Internet Protocol (IP) address or JavaScript ([how-knight-decides.md](../how-knight-decides.md), "What Knight's planner, reader and parser never do").
 
 ## Agents and harnesses
 
@@ -101,7 +101,7 @@ The same pattern works through web pages a browsing agent visits, documents in a
 
 There is no complete fix inside the model. Defenses that hold are structural: limiting what tools the agent has, separating the model that reads untrusted text from the model that can act, tracking where each value came from, and requiring a human for consequential actions.
 
-> **In Knight:** Indirect injection is the threat Knight's trust layers are built for (architecture.md section 4). Target output is parsed into typed fields with length and charset caps; prose goes to a quarantined reader that has no tools and can only answer from a fixed list (the dual LLM pattern); values that came from the target are tainted and cannot become new targets or tool arguments (ideas from the CaMeL design). The gate, the egress allowlist and a canary credential watched by an independent monitor hold even if the model is fully fooled. Repeated policy refusals are treated as a likely injection and halt the run (architecture.md section 21). See the glossary for "Quarantined reader," "Dual LLM pattern," "Taint" and "CaMeL."
+> **In Knight:** Indirect injection is the threat Knight's trust layers are built for (architecture.md section 4). Target output is parsed into typed fields with length and charset caps; prose goes to a quarantined reader that has no tools and answers only with enums, booleans and byte-range references under a fixed schema (the dual LLM pattern); values that came from the target are tainted and cannot become new targets or tool arguments (ideas from the CaMeL design). The gate, the egress allowlist and a canary credential watched by an independent monitor hold even if the model is fully fooled. Repeated policy refusals are treated as a likely injection: Knight pauses the run and alerts the operator (architecture.md section 21). See the glossary for "Quarantined reader," "Dual LLM pattern," "Taint" and "CaMeL."
 
 ## Excessive agency
 
@@ -115,7 +115,7 @@ Excessive agency is OWASP's name (LLM06:2025) for giving an LLM system more powe
 
 Excessive agency is what turns a prompt injection from embarrassing into damaging. If the email assistant in the example above had no send tool, the hidden instruction would have had nothing to act through.
 
-> **In Knight:** Each lane is one container with only its own tools, its own identity and an egress allowlist equal to the scope (architecture.md section 2). The planner has no tools at all (architecture.md section 2, "Components"). Exploit-class steps need the operator's signature unless the signed scope pre-approved them (architecture.md section 21). These are the three parts of excessive agency, closed one by one.
+> **In Knight:** Each lane is one container with only its own tools, its own identity and an egress allowlist equal to the scope (architecture.md section 2). The planner has no tools at all (architecture.md section 2, "Components"). Exploit-class steps need the operator's signature over the exact call, or a standing approval in the signed scope (architecture.md section 21). Each control maps to one of the three parts of excessive agency.
 
 ## Why guardrail models are probabilistic
 
@@ -130,7 +130,7 @@ They are useful, and they cannot be relied on as a security boundary, for reason
 
 The practical rule: use guardrails to reduce volume and raise cost for the attacker, and put the actual security boundary somewhere deterministic, such as a permission check, a policy engine or a human approval.
 
-> **In Knight:** Every safety decision is deterministic code: the policy gate (Open Policy Agent), the harness checks, the egress controls and the stop conditions. A model's output is advisory; "a weaker model makes Knight slower and less thorough. It does not make it less safe" (architecture.md section 22). When the ai lane tests a target's guardrails, a bypass is reported as a finding only after the verifier reproduces it, because a single success can be chance ([how-knight-decides.md](../how-knight-decides.md), step 6).
+> **In Knight:** Every safety decision is deterministic code: the policy gate (Open Policy Agent), the harness checks, the egress controls and the stop conditions. A model's output is advisory; a weaker model makes Knight slower and less thorough, and safety stays the same because every safety property sits outside the model (architecture.md section 22). When the ai lane tests a target's guardrails, success is a rate: the verifier repeats the attempt n times in fresh sessions, the finding counts as reproduced when the canary oracle confirms at least one success, and the report states k of n, so a bypass that works 3 times in 10 is still reported ([how-knight-decides.md](../how-knight-decides.md), step 6).
 
 ## Sources
 
@@ -149,5 +149,5 @@ The practical rule: use guardrails to reduce volume and raise cost for the attac
 - Anthropic, Tool use with Claude: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/overview
 - OpenAI, Function calling: https://platform.openai.com/docs/guides/function-calling
 - garak, LLM vulnerability scanner: https://github.com/NVIDIA/garak
-- PyRIT, Python Risk Identification Tool for generative AI: https://github.com/Azure/PyRIT
+- PyRIT, Python Risk Identification Tool for generative AI: https://github.com/microsoft/PyRIT
 - UK National Cyber Security Centre, US Cybersecurity and Infrastructure Security Agency and partner agencies, Guidelines for Secure AI System Development: https://www.ncsc.gov.uk/collection/guidelines-secure-ai-system-development

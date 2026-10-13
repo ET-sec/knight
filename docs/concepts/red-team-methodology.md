@@ -21,7 +21,7 @@ These terms are often used loosely. In practice they describe different goals.
 
 A Common Vulnerabilities and Exposures (CVE) identifier names one published vulnerability. A scan that reports one has not proved it can be exploited; a pentest or red team tries to.
 
-> **In Knight:** Knight supports all four modes. `passive` and `safe_active` profiles cover scanning and non-destructive testing; the `exploit` profile, with signed approvals, covers penetration testing; adversary profiles (roadmap milestone M6) cover red team emulation; and the Joust, which compares each Knight step with what the defender detected, is a purple team measurement ([glossary](../glossary.md), "Joust"; architecture.md section 21).
+> **In Knight:** Knight is designed to cover all four test types. Recon, scan, analyze and verify steps cover scanning and non-destructive testing and run without asking; exploit-class steps, each with a signed approval for the exact call or a standing approval in the signed scope, cover penetration testing; adversary profiles (roadmap milestone M6) cover red team emulation; and the Joust, which compares each Knight step with what the defender detected, is a purple team measurement ([glossary](../glossary.md), "Joust"; architecture.md section 21).
 
 ## Rules of engagement
 
@@ -70,7 +70,7 @@ It is a good mental model and a coarse one. Real intrusions loop, skip steps, an
 
 ### MITRE ATT&CK
 
-MITRE ATT&CK (Adversarial Tactics, Techniques and Common Knowledge) is a public catalog of what real attackers have been observed doing. It has three levels:
+MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge) is a public catalog of what real attackers have been observed doing. It has three levels:
 
 - **Tactics** are the attacker's goals at a step: the "why."
 - **Techniques** are how a goal is achieved, each with an id such as T1078 (Valid Accounts).
@@ -96,7 +96,7 @@ The Enterprise matrix has 15 tactics as of ATT&CK v19 (April 2026), which split 
 | TA0010 | Exfiltration | Steal data |
 | TA0040 | Impact | Disrupt, destroy or manipulate systems and data |
 
-ATT&CK gives attackers and defenders a shared vocabulary. A finding tagged T1078 tells a detection engineer exactly which detection guidance to look up. MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems) does the same for attacks on AI (artificial intelligence) systems, such as prompt injection.
+ATT&CK gives attackers and defenders a shared vocabulary. A finding tagged T1078 tells a detection engineer exactly which detection guidance to look up. MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems) does the same for attacks on artificial intelligence (AI) systems, such as prompt injection.
 
 > **In Knight:** Every step and finding carries ATT&CK or ATLAS technique ids, and reports export an ATT&CK Navigator layer (standards.md, "Methodology references"; roadmap milestone M4). ATT&CK and ATLAS are mirrored locally in the knowledge base, pinned to a release, so a run records exactly which version Knight used (architecture.md section 9). Some tactics are deliberately out of bounds: Knight builds no command and control framework or implants, and never tampers with the defender's telemetry, which rules out Defense Impairment against the client's monitoring (architecture.md section 16; roadmap, "Ground rules").
 
@@ -129,18 +129,18 @@ During a red team, most defenders do not know a test is running. That is the poi
 
 It works both ways. If the red team finds signs of a real attacker during the test (unknown malware, accounts it did not create, data already staged for theft), it stops and escalates to the white cell at once.
 
-> **In Knight:** The egress proxy gives every run fixed, announced source addresses for white cell deconfliction (architecture.md section 8). "Real attacker found" is a stop condition that stops the run and escalates (architecture.md section 13), and the audit chain gives the white cell a tamper-evident log of every call to match alerts against ([glossary](../glossary.md), "Audit chain").
+> **In Knight:** The egress proxy gives every run fixed, announced source addresses for white cell deconfliction (architecture.md section 8). "Real attacker found" is a stop condition that halts the run and escalates (architecture.md section 13), and the audit chain gives the white cell a tamper-evident log of every call to match alerts against ([glossary](../glossary.md), "Audit chain").
 
 ## Reporting
 
-The report is the product. Everything else in an engagement exists to produce it.
+The report is what the client keeps after the engagement, so every earlier step should produce something it can cite.
 
 A professional report usually contains:
 
 | Part | Contents |
 |------|---------|
 | Executive summary | Plain language for leadership: what was tested, the most important risks, overall posture |
-| Scope and methodology | What was and was not tested, when, from where, under which standard (for example National Institute of Standards and Technology (NIST) Special Publication 800-115, or PTES, the Penetration Testing Execution Standard) |
+| Scope and methodology | What was and was not tested, when, from where, under which standard (for example NIST Special Publication 800-115 from the National Institute of Standards and Technology, or the Penetration Testing Execution Standard, PTES) |
 | Attack narrative | For red teams, the story of how objectives were reached, step by step, with technique ids |
 | Findings | One per issue: title, severity, affected assets, description, evidence, steps to reproduce, impact, remediation, references |
 | Detection results | For red and purple teams, which steps the defenders caught, logged without alerting, or missed |

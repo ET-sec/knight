@@ -5,34 +5,58 @@ Terms used across Knight's docs, in plain English.
 | Term | Meaning |
 |------|---------|
 | Knight | The red team agent in this repo |
-| Squire | A separate defender project (SOC analyst agent) that Knight can be scored against; any detection tool can take its place |
+| Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
 | Joust | Comparing what Knight did with what the defender detected, step by step |
-| Lane | One group of related tools (web, identity, AI, and so on) running in its own container with its own identity |
+| Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
 | Harness | The code loop that takes a model's proposed action, checks it, runs the tool, and stores the result. The only code that runs tools |
-| Gate | The OPA policy that allows or refuses every tool call |
-| Decision gate | The Proposer, Skeptic, Defender and Judge review before risky steps |
-| Decision record | The file written for each decision gate: options, arguments, choice, reason |
+| Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and it is the only thing that allows or refuses a call |
+| Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the proposed job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
+| Decision record | The record written for each decision: options, scores, arguments, choice, reason |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
-| Scope file | YAML that lists targets, exclusions, time window, limits, and approvals. Knight does nothing outside it |
+| Scope file | Signed YAML that lists the authorization, targets, exclusions, decoys, time window, capture segments, limits and standing approvals. The gate refuses any tool call outside it. See [scope.md](scope.md) |
 | Taint | A mark on any value that came from the target. Tainted values cannot become new targets or tool arguments |
-| Quarantined reader | A model with no tools that reads untrusted text and can only answer from a fixed list of choices |
+| Quarantined reader | A model with no tools that reads untrusted text and answers only with enums, booleans and byte-range references, under a fixed schema |
 | Dual LLM pattern | Splitting work between a privileged model that never sees untrusted text and a quarantined one that does |
 | CaMeL | A 2025 Google DeepMind design ("Defeating Prompt Injections by Design"). A privileged model writes the whole plan as code before seeing any untrusted data; a quarantined model parses the data; an interpreter runs the plan and tracks where every value came from. Knight borrows the ideas but replans as it learns, so it is not CaMeL |
 | OPA | Open Policy Agent, a general policy engine. Policies are written in Rego |
 | MCP | Model Context Protocol, a standard way for models to discover and call tools |
-| mTLS | Mutual TLS: both sides of a connection prove their identity with certificates |
+| mTLS | Mutual Transport Layer Security (TLS): both sides of a connection prove their identity with certificates |
 | SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://knight/lane/web`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. Think single sign-on for machines |
 | Vault | HashiCorp's secrets manager |
 | Envoy | A network proxy; Knight uses it to control and record outbound traffic in team mode |
 | OIDC / SAML | Standard single sign-on protocols used by Okta, Entra ID, Google and Keycloak |
 | SCIM | A standard for creating and removing user accounts automatically from the identity provider |
 | WebAuthn | The standard behind passkeys and hardware security keys |
-| ed25519 | A modern digital signature algorithm |
+| ed25519 | The digital signature algorithm Knight uses for solo-mode approvals |
 | Nonce | A value used once, so a signed approval cannot be replayed |
 | OpenTelemetry | An open standard format for traces and metrics |
 | Langfuse | An open source dashboard for model calls, prompts and costs |
-| CVE / CVSS / EPSS / KEV | A published vulnerability id / its severity score / the chance it gets exploited in the next 30 days / CISA's list of vulnerabilities known to be exploited |
-| ATT&CK / ATLAS | MITRE's catalogs of attacker techniques, for IT systems and for AI systems |
+| CVE / CVSS / EPSS / KEV | Common Vulnerabilities and Exposures, a published vulnerability id / Common Vulnerability Scoring System, its severity score / Exploit Prediction Scoring System, the probability that exploitation of it is observed in the wild in the next 30 days / Known Exploited Vulnerabilities, the list kept by the Cybersecurity and Infrastructure Security Agency (CISA) |
+| ATT&CK / ATLAS | MITRE's catalogs of attacker techniques, for information technology (IT) systems and for artificial intelligence (AI) systems |
 | PTES | Penetration Testing Execution Standard |
 | SIEM | Security information and event management, the defender's central log and alert system |
-| REA | An open source reverse engineering toolkit used by Knight's RE lane |
+| REA | An open source reverse engineering toolkit used by Knight's `re` lane |
+| Engagement | One signed scope with its targets, window and authorization |
+| Run | One execution of an engagement's plan, with its own id, credentials and records |
+| Authorization mode | How a scope proves its authority: `letter` (a signed authorization letter), `internal` (an approver and a ticket) or `self_owned` (the tester owns the systems) |
+| Catalog | `catalog/tools.yaml`, the single list of tools with their lanes, risk class, profiles, status and license |
+| Risk class | `recon`, `scan`, `analyze`, `verify`, `exploit` or `capture`. Exploit and capture need an approval; capture also needs a segment listed in the scope |
+| Tool profile | A named mode of one tool (for example `zap` `baseline` or `active`). The catalog gives each profile its risk class, and a profile it does not list is refused. From M1, the profile YAML also fixes the argument template, parser and evidence schema |
+| Standing approval | An entry in the signed scope that approves one lane, tool, profile and target for the whole engagement |
+| Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
+| `model_policy` | The scope field that limits which model providers an engagement may use |
+| Tester of record | The named, qualified person who validates findings and signs the report |
+| Planner | The model role that ranks and proposes jobs by reference; it holds no tools |
+| Verifier | The component that reproduces each finding with a second tool against fixed criteria |
+| Attempt log | Every step tried, including failures and findings the verifier could not reproduce |
+| Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |
+| Basis | How a field is known: observed, derived, inferred or unknown |
+| Crown jewel | An asset the scope marks as most valuable; the priority formula measures reach to it |
+| Loot | Credentials, tokens and keys Knight captures; held in the vault, never shown to a model |
+| White cell | The client-side people who know about the test, hold the rules of engagement and can stop it |
+| Leg-up | Access the client gives the tester on purpose, recorded so the report shows what was given |
+| Adversary profile | A plan that emulates one named threat group (milestone M6) |
+| Golden run | A recorded lab run committed to the repo; CI fails if its findings change without a code change |
+| Canary | A synthetic record, string or credential planted to prove reach or detect misuse without real data |
+| Decoy | A target the scope flags as a trap; the gate refuses it and the lane stops |
+| SOC | Security operations center, the defender's monitoring team |

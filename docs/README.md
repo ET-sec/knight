@@ -1,0 +1,48 @@
+# Knight documentation
+
+Status: design. Only the policy gate runs; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
+
+## Read in this order
+
+| If you have | Read |
+|-------------|------|
+| 5 minutes | The [roadmap](roadmap.md) (who it is for, ground rules, milestones), then [how Knight decides](how-knight-decides.md) |
+| 30 minutes | The [diagrams](diagrams/README.md) 01 to 04, [architecture](architecture.md) sections 1 to 4, then the [decision records](decisions/README.md) |
+| A lane in mind | The [tool page](tools/README.md) for that lane, then the [threat pages](threats/README.md) for the attacks it tests |
+| A scope to write | The [scope file specification](scope.md) and the [example scope](../examples/scope/lab.yaml) |
+| A model to choose | [Choosing a model](models.md), before a first run |
+| A change to make | The [security checklist](security-checklist.md) and [maintenance](maintenance.md) |
+| A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
+
+## All documents
+
+| Document | Contents |
+|----------|----------|
+| [roadmap.md](roadmap.md) | Milestones, exit tests, quality system, engagement kit |
+| [how-knight-decides.md](how-knight-decides.md) | Which decisions are code, formula, model or person; the priority formula |
+| [architecture.md](architecture.md) | Components, trust layers, scope and authorization, approvals, lanes, data, telemetry |
+| [team-mode.md](team-mode.md) | The team-mode design: single sign-on, workload identity, Vault, Kubernetes |
+| [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
+| [decisions/](decisions/README.md) | Why each major choice was made and what lost |
+| [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
+| [standards.md](standards.md) | Standards Knight supports and claims it never makes |
+| [models.md](models.md) | Choosing a model per role; provider policies and refusals |
+| [tools/](tools/README.md) | One page per lane: tools, paid alternatives, risk class, swapping |
+| [threats/](threats/README.md) | Threats by industry, MCP compromise, attacks on AI agents |
+| [concepts/](concepts/README.md) | Primers on networking, web, identity, AI, MCP and red team methodology |
+| [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
+| [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
+| [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
+| [research/](research/) | The market, threat, regulatory and agent-security research behind the design (reports 01 to 05 and the synthesis) |
+
+## Repository files
+
+| File | Contents |
+|------|----------|
+| [LICENSE](../LICENSE) and [NOTICE](../NOTICE) | Apache License 2.0 and the copyright notice |
+| [DISCLAIMER.md](../DISCLAIMER.md) | Authorized use only, no warranty, not legal advice |
+| [LIMITATIONS.md](../LIMITATIONS.md) | What Knight does not do, known gaps, and open legal questions |
+| [SECURITY.md](../SECURITY.md) | How to report a vulnerability in Knight |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | How to contribute, with the Developer Certificate of Origin sign-off |
+| [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Expected behavior in the project |
+| [GOVERNANCE.md](../GOVERNANCE.md) | Who decides, and how |

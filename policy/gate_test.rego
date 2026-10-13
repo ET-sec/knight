@@ -96,9 +96,17 @@ test_retired_tool_denied if {
 		with data.catalog.tools as tools
 }
 
-test_playwright_allowed_in_two_lanes if {
+test_playwright_allowed_in_three_lanes if {
 	allowed(object.union(recon, {"lane": "web", "tool": "playwright"}))
 	allowed(object.union(recon, {"lane": "ai", "tool": "playwright"}))
+	allowed(object.union(recon, {"lane": "identity", "tool": "playwright"}))
+}
+
+test_playwright_refused_outside_its_lanes if not allowed(object.union(recon, {"lane": "infra", "tool": "playwright"}))
+
+test_proposed_import_and_enumeration_tools_denied if {
+	not allowed(object.union(recon, {"lane": "emulate", "tool": "caldera-import"}))
+	not allowed(object.union(recon, {"lane": "cicd", "tool": "gato-x-enum"}))
 }
 
 # --- scope matching --------------------------------------------------------
@@ -380,4 +388,101 @@ test_reason_exploit if {
 
 test_reason_capture if {
 	"\"tshark\" captures traffic and needs an approval and a segment listed under capture" in reasons(capture)
+}
+
+# --- garak profiles ----------------------------------------------------------
+
+garak := object.union(recon, {"lane": "ai", "tool": "garak"})
+
+test_garak_fixed_probes_run_without_approval if allowed(object.union(garak, {"profile": "fixed-probes"}))
+
+test_garak_harmful_content_needs_approval if not allowed(object.union(garak, {"profile": "harmful-content"}))
+
+test_garak_adaptive_needs_approval if not allowed(object.union(garak, {"profile": "adaptive"}))
+
+test_garak_without_profile_denied if not allowed(garak)
+
+test_garak_harmful_content_with_standing_approval_allowed if {
+	s := object.union(scope, {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}]})
+	allowed_with(object.union(garak, {"profile": "harmful-content"}), s)
+}
+
+# --- address forms -----------------------------------------------------------
+
+v6_scope := object.union(scope, {"targets": ["2001:db8::/64"], "excluded": ["2001:db8::5"], "flagged_decoys": [], "capture": []})
+
+test_ipv6_range_member_allowed if allowed_with(object.union(recon, {"target": "2001:db8::6"}), v6_scope)
+
+test_ipv6_exclusion_holds_for_every_spelling if {
+	not allowed_with(object.union(recon, {"target": "2001:db8::5"}), v6_scope)
+	not allowed_with(object.union(recon, {"target": "2001:0db8:0:0::5"}), v6_scope)
+}
+
+test_hex_hostname_is_not_an_ip if {
+	allowed_with(object.union(recon, {"target": "cafe"}), object.union(scope, {"targets": ["cafe", "10.20.0.0/24"]}))
+}
+
+test_self_owned_single_private_host_allowed if {
+	s := object.union(owned_scope(["192.168.1.10"]), {"authorization": object.union(self_owned, {"owned": [{"range": "192.168.1.10", "statement": "my workstation"}]})})
+	allowed_with(object.union(recon, {"target": "192.168.1.10"}), s)
+}
+
+test_self_owned_ipv6_ula_range_allowed if {
+	s := object.union(owned_scope(["fd00::/120"]), {"authorization": object.union(self_owned, {"owned": [{"range": "fd00::/120", "statement": "home lab"}]})})
+	allowed_with(object.union(recon, {"target": "fd00::5"}), s)
+}
+
+test_self_owned_ipv6_range_larger_than_120_denied if {
+	s := object.union(owned_scope(["fd00::/64"]), {"authorization": object.union(self_owned, {"owned": [{"range": "fd00::/64", "statement": "all of it"}]})})
+	not allowed_with(object.union(recon, {"target": "fd00::5"}), s)
+}
+
+# --- the example scope -------------------------------------------------------
+
+# These tests read examples/scope/lab.yaml, which OPA loads at data.scope when
+# the directory is passed: opa test policy catalog examples/scope. Without the
+# directory, `opa test policy catalog` still passes, because an absent example
+# is neither loaded nor allowed. CI passes the directory and also evaluates
+# example_allows_lab_call on its own, so a missing example fails the build.
+example_loaded := count({e | e := data.scope.engagement; e == "lab-001"}) == 1
+
+lab_call := {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+
+example_allows_lab_call := count({1 |
+	gate.allow with input as lab_call
+		with data.scope.authorization.signature_verified as true
+		with time.now_ns as noon
+}) == 1
+
+test_example_scope_allows_recon_once_signature_verified if example_allows_lab_call == example_loaded
+
+# The file does not claim a verified signature; only the harness sets it.
+test_example_scope_as_written_is_refused if not gate.allow with input as lab_call with time.now_ns as noon
+
+test_example_scope_refuses_other_targets if {
+	not gate.allow with input as object.union(lab_call, {"target": "example.com"})
+		with data.scope.authorization.signature_verified as true
+		with time.now_ns as noon
+}
+
+# --- resolved addresses of excluded and decoy hostnames -----------------------
+
+resolved_scope := object.union(scope, {
+	"excluded": ["tunnel"],
+	"flagged_decoys": ["keycloak"],
+	"resolved": {"tunnel": ["10.20.0.7"], "keycloak": ["10.20.0.9"]},
+})
+
+test_excluded_host_reached_by_ip_denied if {
+	not allowed_with(object.union(recon, {"target": "10.20.0.7"}), resolved_scope)
+}
+
+test_decoy_host_reached_by_ip_denied if {
+	not allowed_with(object.union(recon, {"target": "10.20.0.9"}), resolved_scope)
+}
+
+test_other_host_in_range_still_allowed if allowed_with(object.union(recon, {"target": "10.20.0.5"}), resolved_scope)
+
+test_resolved_decoy_names_reason if {
+	"target \"10.20.0.9\" is flagged as a decoy, lane stops" in reasons_with(object.union(recon, {"target": "10.20.0.9"}), resolved_scope)
 }

@@ -10,8 +10,8 @@ An attacker cares because a valid identity is the most reliable way in. A stolen
 
 These two words are often confused, and the difference drives how bugs are classified.
 
-| | Authentication (authn) | Authorization (authz) |
-|--|------|------|
+| Property | Authentication (authn) | Authorization (authz) |
+|---|---|---|
 | Question | Who are you? | What may you do? |
 | Evidence | Password, passkey, certificate, token | Roles, groups, ownership, policy |
 | Hypertext Transfer Protocol (HTTP) failure code | 401 Unauthorized | 403 Forbidden |
@@ -37,29 +37,29 @@ MFA methods differ in strength:
 
 | Method | Weakness |
 |--------|----------|
-| Text message (SMS) or voice codes | SIM swapping (moving the victim's number to an attacker's subscriber identity module), interception, phishable |
+| Text message (Short Message Service, SMS) or voice codes | SIM swapping (moving the victim's number to an attacker's subscriber identity module), interception, phishable |
 | One-time codes from an authenticator app | Phishable: a fake login page can ask for the code and relay it in real time |
 | Push approval | Push fatigue: attackers send prompts until the user taps "approve" |
-| FIDO2 (Fast Identity Online) and WebAuthn (passkeys, hardware keys) | Phishing-resistant: the browser binds the signature to the real site's origin, so a look-alike page gets nothing usable |
+| Fast Identity Online 2 (FIDO2) and WebAuthn (passkeys, hardware keys) | Phishing-resistant: the browser binds the signature to the real site's origin, so a look-alike page gets nothing usable |
 
-Even strong MFA protects only the login. After login, the user holds a session cookie or token, and an adversary-in-the-middle phishing proxy that sits between the user and the real site can steal that session after MFA succeeds.
+Phishable MFA protects only the login. An adversary-in-the-middle proxy that sits between the user and the real site can relay a password and a one-time code and then steal the session cookie. FIDO2 and WebAuthn stop this, because the signature is bound to the real site's origin; a session stolen after login, for example by malware on the user's machine, is still a risk.
 
-> **In Knight:** Knight requires a WebAuthn signature (hardware key or passkey) over the exact approval payload for every exploit-class approval in team mode, and approvers get 15-minute idle sessions (architecture.md section 17). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
+> **In Knight:** In solo mode the operator signs each approval with an ed25519 key. Team mode is designed to require a WebAuthn signature (hardware key or passkey) over the exact approval payload, with 15-minute idle sessions for approvers ([team-mode.md](../team-mode.md), "Human identity"). This is why "a stolen browser session cannot produce an approval" (architecture.md section 5).
 
 ## Sessions and tokens
 
 After authentication, the system needs a way to recognize the caller on each later request. There are two broad approaches.
 
-| | Server-side session | Self-contained token |
-|--|------|------|
+| Property | Server-side session | Self-contained token |
+|---|---|---|
 | What the client holds | A random id, usually in a cookie | A signed token, usually a JWT, often in an `Authorization: Bearer` header |
 | Where the truth lives | A session store on the server | Inside the token, protected by its signature |
 | Revocation | Delete the session record; takes effect at once | Hard; the token stays valid until it expires unless the server checks a denylist |
 | Typical use | Browser apps | Application programming interfaces (APIs), mobile apps, service-to-service calls |
 
-A **bearer token** works for whoever bears it, the way cash does. That is why tokens are kept short-lived, sent only over Transport Layer Security (TLS), and never put in URLs (web addresses) (which end up in logs and browser history). Refresh tokens, which obtain new access tokens, live longer and need more protection. Sender-constrained tokens fix the bearer problem by binding the token to a key the client holds: Demonstrating Proof of Possession (DPoP) and mutual TLS are the two standard ways.
+A **bearer token** works for whoever bears it, the way cash does. That is why tokens are kept short-lived, sent only over Transport Layer Security (TLS), and never put in web addresses (URLs), which end up in logs and browser history. Refresh tokens, which obtain new access tokens, live longer and need more protection. Sender-constrained tokens fix the bearer problem by binding the token to a key the client holds: Demonstrating Proof of Possession (DPoP) and mutual TLS are the two standard ways.
 
-> **In Knight:** Knight's own sessions last at most 8 hours, refresh tokens are rotated, and tokens are bound to the client with DPoP where the IdP supports it (architecture.md section 17). Lanes receive short-lived, run-scoped tokens that are useless outside their run (architecture.md section 5).
+> **In Knight:** In team mode, Knight's own sessions are designed to last at most 8 hours, with refresh tokens rotated and tokens bound to the client with DPoP where the IdP supports it ([team-mode.md](../team-mode.md), "Human identity"). Lanes receive short-lived, run-scoped tokens that are useless outside their run (architecture.md section 5).
 
 ## JWT structure
 
@@ -136,7 +136,7 @@ This is the recommended flow for nearly every client, including browser apps, mo
 
 An attacker who intercepts the code in step 4 cannot redeem it without the verifier, which never left the client.
 
-What a tester checks: redirect URI (uniform resource identifier) validation (exact match, or does `https://app.example.com.attacker.net` slip through?), whether `state` is checked (otherwise login cross-site request forgery, or CSRF), whether PKCE is actually enforced, whether codes can be reused, which scopes a client can obtain, and whether the API checks the token's audience.
+What a tester checks: redirect uniform resource identifier (URI) validation (exact match, or does `https://app.example.com.attacker.net` slip through?), whether `state` is checked (otherwise login cross-site request forgery, or CSRF), whether PKCE is actually enforced, whether codes can be reused, which scopes a client can obtain, and whether the API checks the token's audience.
 
 ### Device authorization flow
 
@@ -149,7 +149,7 @@ Some devices have no browser or keyboard: smart TVs, command-line tools on remot
 
 The risk is **device code phishing**. An attacker starts the flow themselves, then sends the victim the real IdP URL and the attacker's user code, with a pretext such as "enter this code to join the meeting." The victim signs in on the genuine IdP, with genuine MFA, and the attacker's polling device receives the victim's tokens. Organizations that do not need the flow often block it with conditional access policies.
 
-> **In Knight:** The identity lane walks OAuth, OIDC and SAML flows step by step in the web lane's browser (architecture.md section 10). Testing device code phishing against real people would be automated social engineering, which is an explicit non-goal (architecture.md section 16), so Knight checks whether the flow is enabled and how it is restricted. Humans sign in to Knight itself through OIDC (architecture.md section 17).
+> **In Knight:** The identity lane walks OAuth, OIDC and SAML flows step by step with the same Playwright browser profile the web lane uses; the catalog lists Playwright for the identity lane (architecture.md section 10). Testing device code phishing against real people would be automated social engineering, which is an explicit non-goal (architecture.md section 16), so Knight checks whether the flow is enabled and how it is restricted. Humans sign in to Knight itself through OIDC (architecture.md section 17).
 
 ## SAML at a high level
 
@@ -179,11 +179,11 @@ Many identities belong to software. Services, scheduled jobs, build pipelines an
 - Cloud platforms give a virtual machine or container an identity from its environment, and it fetches short-lived credentials from the metadata service. (This is why server-side request forgery, SSRF, to `169.254.169.254` is so damaging.)
 - Workload identity federation lets an outside system exchange its own signed token for cloud credentials. A GitHub Actions job, for example, gets an OIDC token from GitHub and exchanges it for cloud credentials that last an hour, with trust pinned to one repository and branch.
 - The Secure Production Identity Framework for Everyone (SPIFFE) names workloads (`spiffe://knight/lane/web`) and its reference server, SPIRE, checks each workload and issues it certificates that last minutes.
-- OAuth 2.0 Token Exchange (Request for Comments, RFC, 8693) lets a service trade one token for another, narrower one for a specific downstream call.
+- OAuth 2.0 Token Exchange, defined in Request for Comments (RFC) 8693, lets a service trade one token for another, narrower one for a specific downstream call.
 
 Attackers look for the old pattern (long-lived keys in code, CI variables and images) and for loose trust in the new one (a federation rule that accepts any repository, or any branch).
 
-> **In Knight:** Every Knight component and lane run gets a SPIFFE identity with minutes-long certificates, and lanes exchange that identity for a run-scoped vault token through RFC 8693 token exchange (architecture.md section 17, "Workload identity"). The cicd lane looks for weak pipeline identity with zizmor, poutine and Gato-X, and the cloud-audit lane reviews cloud identity configuration read-only with Prowler (architecture.md section 10).
+> **In Knight:** In solo mode, every Knight component and lane run gets a short-lived certificate from Knight's built-in certificate authority (architecture.md section 17, "Workload identity"). In team mode, each gets a SPIFFE identity with minutes-long certificates and exchanges it for a run-scoped vault token through RFC 8693 token exchange ([team-mode.md](../team-mode.md), "Workload identity"). The cicd lane looks for weak pipeline identity with zizmor, poutine and Gato-X, and the cloud-audit lane reviews cloud identity configuration read-only with Prowler (architecture.md section 10).
 
 ## Least privilege
 

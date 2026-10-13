@@ -1,10 +1,10 @@
 # scout lane
 
-Status: design. Only nmap is in the tool catalog today ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The subfinder, dnsx and testssl.sh profiles below are proposals, and no lane runs yet (roadmap milestone M1 builds the scout lane first).
+Status: design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. No lane runs yet (roadmap milestone M1 builds the scout lane first).
 
 ## What this lane tests
 
-The scout lane builds the asset inventory every other lane depends on: which hosts answer, which ports are open, what service and version sits behind each port, which Domain Name System (DNS) names belong to the target, and how each Transport Layer Security (TLS) endpoint is configured. If scout misses a service, nothing downstream tests it, so its output carries an honest basis on every field and records what it did not cover.
+The scout lane builds the asset inventory every other lane depends on: which hosts answer, which ports are open, what service and version sits behind each port, which Domain Name System (DNS) names belong to the target, and how each Transport Layer Security (TLS) endpoint is configured. If scout misses a service, nothing downstream tests it, so every field in its output carries a basis, and the lane records what it did not cover.
 
 Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactic TA0043 Reconnaissance (T1595 Active Scanning, T1590.002 Gather Victim Network Information: DNS, T1596.001 Search Open Technical Databases: DNS/Passive DNS, T1596.003 Digital Certificates) and TA0007 Discovery (T1046 Network Service Discovery).
 
@@ -16,7 +16,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 **Why this one.** It is the reference scanner, its XML output is stable and documented, and it tells Knight how sure it is about each service through `method` and `conf`, which maps straight onto Knight's basis labels. masscan and RustScan are faster but report open ports with no service detail, so they would still need nmap afterward.
 
-**License note.** nmap is under the Nmap Public Source License (NPSL) v0.95, not a standard open source license. It forbids use inside proprietary products, and its annotated text counts as covered a program "designed specifically to execute Covered Software and parse the results" [3][4]. A paid Nmap original equipment manufacturer (OEM) license exists for proprietary use [5]. Knight is Apache 2.0 open source and does not ship nmap inside its own package; the user's runner pulls an nmap image. Whether Knight's nmap adapter is itself covered by the NPSL is a legal question that has not been reviewed (UNVERIFIED). Anyone building a closed product or hosted service on Knight should read the NPSL and the OEM terms with counsel.
+**License note.** nmap is under the Nmap Public Source License (NPSL) v0.95, not a standard open source license. It forbids use inside proprietary products, and its annotated text says that a program "designed specifically to execute Covered Software and parse the results" is covered [3][4]. A paid Nmap original equipment manufacturer (OEM) license exists for proprietary use [5]. Knight is Apache 2.0 open source and does not ship nmap inside its own package; the user's runner pulls an nmap image. Whether Knight's nmap adapter is itself covered by the NPSL has not been reviewed; it is listed as a known limit in [LIMITATIONS.md](../../LIMITATIONS.md). Anyone building a closed product or hosted service on Knight should read the NPSL and the OEM terms with counsel.
 
 **Gate class.** `recon`.
 
@@ -49,7 +49,7 @@ Version from a banner is `inferred`, which sets confidence to 0.5 in the priorit
 
 **Why this one.** It queries many sources in one run and never sends traffic to the target. amass covers similar ground with more features and more setup.
 
-**Gate class.** Proposed `recon`. It is not in the catalog yet.
+**Gate class.** `recon`. It is in the catalog as `proposed`, so the gate refuses it until it is promoted.
 
 **Typed action and parsed fields.** In: `domain_ref` (an in-scope apex domain), `source_set` (enum: `keyless`, `with_keys`). Out per record: `name`, `source`, `basis: derived`, `in_scope: false` until an operator adds it to the scope.
 
@@ -59,17 +59,19 @@ Version from a banner is `inferred`, which sets confidence to 0.5 in the priorit
 
 **Why this one.** Fast, JSON native, from the same maintainer as subfinder and nuclei, so formats line up. `dig` works for single lookups but needs a custom parser.
 
-**Gate class.** Proposed `recon`. It is not in the catalog yet.
+**Gate class.** `recon`. It is in the catalog as `proposed`, so the gate refuses it until it is promoted.
 
 **Typed action and parsed fields.** In: `name_ref` list (names already in scope), `record_types` (enum set). Out: `name`, `a`, `aaaa`, `cname`, `status_code`, `resolver`, `basis: observed`.
 
 ### testssl.sh
 
+Catalog id `testssl`.
+
 **What it does.** Checks a TLS endpoint for protocol versions, cipher suites, certificate problems and known TLS flaws. Version 3.2.4 (2026-07-12), GNU General Public License v2 [13][14]. JSON and comma-separated values (CSV) output give a check id, host, port, severity and finding, with Common Vulnerabilities and Exposures (CVE) and Common Weakness Enumeration (CWE) on vulnerability checks; severities run LOW, MEDIUM, HIGH, CRITICAL plus WARN for scan errors [15]. The exact JSON key names are UNVERIFIED and will be fixed by the parser fixture.
 
 **Why this one.** It runs locally, so results never leave the runner, and it needs no account. sslyze is a solid Python alternative with a library API; testssl.sh covers more legacy checks.
 
-**Gate class.** Proposed `scan`, because it makes many handshakes against one port. It is not in the catalog yet.
+**Gate class.** `scan`, because it makes many handshakes against one port. It is in the catalog as `proposed` (id `testssl`), so the gate refuses it until it is promoted.
 
 **Typed action and parsed fields.** In: `endpoint_ref` (host and port from the inventory), `check_set` (enum: `protocols_ciphers`, `vulns`, `full`). Out: `check_id`, `severity`, `finding_code`, `cve`, `cwe`, `basis: observed`.
 
@@ -90,7 +92,7 @@ Version from a banner is `inferred`, which sets confidence to 0.5 in the priorit
 |--------|----------------------------------------|---------------------------------------------------------------------|
 | Coverage | What the runner can reach now | Adds historical and internet-wide data (Shodan, Censys) or vulnerability plugins (Nessus) |
 | Accuracy | Live and current; version detection can still be wrong | Third-party data can be stale; Nessus checks are vendor maintained |
-| Automation API | Command line with JSON or XML output | Shodan, Censys and ProjectDiscovery have application programming interfaces (APIs); Nessus Professional scan automation is restricted [17] |
+| Automation API | Command line with JSON or XML output | Shodan, Censys and ProjectDiscovery have APIs; Nessus Professional scan automation is restricted [17] |
 | License terms for automated use | NPSL for nmap needs review for products [3]; MIT for subfinder and dnsx; GPLv2 for testssl.sh | Per vendor terms; SSL Labs bars commercial use [21] |
 | Cost | Free; subfinder keys may cost money per source | From $49 one-time to several thousand dollars a year |
 
@@ -103,7 +105,7 @@ id: nmap.service_scan
 tool: nmap
 lane: scout
 class: recon
-image: ghcr.io/knight/nmap@sha256:<digest>
+image: <registry>/knight-nmap@sha256:<digest>
 version: "7.991"
 license: NPSL-0.95
 attack: [T1046, T1595.001]
@@ -111,9 +113,12 @@ inputs:
   target_ref: {type: asset_ref, required: true}
   port_profile: {type: enum, values: [top100, top1000, all_tcp, udp_top50]}
 argv_by_profile:
-  top1000: [nmap, -sT, -sV, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{target}"]
-forbidden_flags: [--script, -sC, -A, --script-args, -iL, -oN, -oG]
-capabilities: []                  # NET_RAW is added only for a SYN profile, and only when the scope allows it
+  top1000: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
+  udp_top50: [nmap, -n, -Pn, -sU, --top-ports, "50", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
+forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
+capabilities: []                  # top1000 is a TCP connect scan and needs none
+capabilities_by_profile:
+  udp_top50: [NET_RAW]            # raw only: a raw_scan runner and a scope that allows raw scans
 timeout: 30m
 parser: nmap_xml_v1
 evidence: [stdout_xml]
@@ -124,8 +129,8 @@ To add or replace a tool:
 1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.
 2. Pin the image by digest and record version and license.
 3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [scout]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
-5. Add policy tests to `policy/gate_test.rego`:
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [scout]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:
 
 ```rego
 dnsx_call := object.union(recon, {"tool": "dnsx"})
@@ -136,20 +141,22 @@ test_web_lane_may_not_run_dnsx if not allowed(object.union(dnsx_call, {"lane": "
 
 test_dnsx_refused_out_of_scope if not allowed(object.union(dnsx_call, {"target": "example.com"}))
 
-test_dnsx_class_is_recon if gate.tool_class["dnsx"] == "recon"
+test_dnsx_class_is_recon if data.catalog.tools.dnsx.class == "recon"
 ```
 
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
 - **Fragile hosts.** Printers, building controllers, medical devices and industrial gear can hang or reboot under version probes. Scans run at the scope's `requests_per_second_per_target`, version intensity stays at the default, and fragile hosts go in the scope's exclusions or get a Transmission Control Protocol (TCP) connect, top-100 profile only. Signs of distress are a stop condition.
 - **No scripts by default.** The Nmap Scripting Engine has `intrusive`, `vuln`, `exploit` and `dos` categories; `dos` scripts "may cause a denial of service" [23]. Profiles forbid `--script`. A future profile may run a fixed list of `safe` scripts, reviewed one by one.
 - **Discovered names are not scope.** A subdomain found by subfinder is a candidate. It is marked tainted and stays out of every lane until the operator adds it to the signed scope. This stops a planted DNS record from pointing Knight at a third party.
-- **Wildcards.** The gate matches exact hostnames, single Internet Protocol addresses (IPs) and Classless Inter-Domain Routing (CIDR) ranges. It has no wildcard domains, so each in-scope name is listed.
+- **One host per call.** Every call names exactly one host: a hostname or a single Internet Protocol (IP) address. Classless Inter-Domain Routing (CIDR) ranges belong in the scope only, and an IP target matches scope, exclusion and decoy entries as a network, so the same address written two ways still matches. The gate has no wildcard domains, so each in-scope name is listed.
+- **Excluded names and their addresses.** Excluded and decoy hostnames are resolved when the scope is signed, and the gate refuses their addresses as well as their names, so a call to an excluded host's IP inside an in-scope range is refused.
 - **Passive sources mean third-party egress.** subfinder talks to provider APIs, not to the target. Its profile needs its own egress list of provider hosts, and its API keys come from vault handles.
 - **Hostile output.** Banners, certificate fields and text (TXT) records are attacker controlled. Parsers use a hardened XML parser with entity expansion off, cap field lengths, and strip control characters. testssl.sh's Hypertext Markup Language (HTML) output had a cross-site scripting bug fixed in 3.2.4 [13]; Knight reads only its JSON.
-- **Raw sockets.** SYN scans, which send only the TCP synchronize (SYN) packet, need `NET_RAW`, the only extra capability any lane gets, and only when the scope allows it ([architecture.md](../architecture.md) section 24). On macOS, containers cannot see the local network, so Knight uses TCP connect scans or a Linux runner.
+- **Raw sockets.** SYN scans, which send only the TCP synchronize (SYN) packet, and UDP scans need `NET_RAW`. Only the scout lane (for raw scan profiles, when the scope allows them) and the capture lane (on a sensor runner) may receive it ([architecture.md](../architecture.md) section 24). Under rootless Podman or Docker, user-mode networking (pasta or slirp4netns) carries TCP through host sockets, so `NET_RAW` has no useful effect: crafted SYNs become full connects, and acknowledgment (ACK) and finish (FIN) flag scans, fragmentation and operating system (OS) detection probes do not survive. Raw profiles therefore run only on a runner marked `raw_scan: true` that uses host networking, and the choice is recorded in the run; rootless runners use TCP connect profiles. On macOS, containers cannot see the local network, so Knight uses TCP connect scans or a Linux runner.
+- **Name resolution.** The harness resolves the target and checks the address against the scope before the call. Profiles pass that address (`{resolved_ip}`) with `-n`, so nmap does no DNS lookups of its own and a short time to live or a rebinding answer cannot point the scan elsewhere. `-Pn` scans every listed host instead of trusting unprivileged host discovery, which probes only ports 80 and 443 and would mark a host down silently. `--max-rate` counts packets, so for nmap the scope's per-target rate acts as a packet ceiling.
 
 ## Sources
 

@@ -1,8 +1,8 @@
 # How AI agents are attacked
 
-Status: design reference, 2026-10-13. The ai lane is planned for milestone M5 ([../roadmap.md](../roadmap.md)); nothing on this page runs today. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
+Status: design reference. The ai lane is planned for milestone M5 ([../roadmap.md](../roadmap.md)); nothing on this page runs today. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
 
-Acronyms used: artificial intelligence (AI), large language model (LLM), retrieval-augmented generation (RAG), Model Context Protocol (MCP), MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems), MITRE ATT&CK (Adversarial Tactics, Techniques and Common Knowledge), Open Worldwide Application Security Project (OWASP), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Open Policy Agent (OPA), continuous integration (CI), Hypertext Markup Language (HTML), uniform resource locator (URL), attack success rate (ASR), human in the loop (HITL), HTTP Archive (HAR), Document Object Model (DOM), Representational State Transfer (REST), multi-factor authentication (MFA), application programming interface (API), Amazon Web Services (AWS).
+Acronyms used: artificial intelligence (AI), large language model (LLM), retrieval-augmented generation (RAG), Model Context Protocol (MCP), MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems), MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge), Open Worldwide Application Security Project (OWASP), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Open Policy Agent (OPA), continuous integration (CI), Hypertext Transfer Protocol (HTTP), Hypertext Markup Language (HTML), uniform resource locator (URL), attack success rate (ASR), human in the loop (HITL), HTTP Archive (HAR), Document Object Model (DOM), Representational State Transfer (REST), multi-factor authentication (MFA), application programming interface (API), Amazon Web Services (AWS), OWASP Agentic Security Initiative (ASI) ids.
 
 ## The common shape
 
@@ -14,26 +14,27 @@ Frameworks used for mapping on this page:
 
 - OWASP Top 10 for LLM Applications 2025: LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM04 Data and Model Poisoning, LLM05 Improper Output Handling, LLM06 Excessive Agency, LLM08 Vector and Embedding Weaknesses ([OWASP](https://genai.owasp.org/llm-top-10/)).
 - OWASP Top 10 for Agentic Applications 2026: ASI01 goal hijack, ASI02 tool misuse, ASI03 identity and privilege abuse, ASI06 memory and context poisoning, ASI07 insecure inter-agent communication, ASI08 cascading failures, ASI09 human-agent trust exploitation ([Teleport](https://goteleport.com/blog/owasp-top-10-agentic-applications/), [Auth0](https://auth0.com/blog/owasp-top-10-agentic-applications-lessons/)).
-- ATLAS ids were checked on 2026-10-13 against the [ATLAS 5.6.0 data file](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/ATLAS.yaml) (AML.T0051, AML.T0051.000, AML.T0051.001, AML.T0053, AML.T0054, AML.T0057, AML.T0070) and, for techniques added after it, against secondary mirrors; the latter are labeled. Engagements pin the ATLAS release they map against.
+- ATLAS ids were checked against ATLAS release v2026.09 ([ATLAS-2026.09.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml)), which includes the agent techniques AML.T0080, AML.T0086 and AML.T0110. Engagements pin the ATLAS release they map against.
 
 ## How the ai lane tests
 
-The ai lane runs garak, PyRIT and Playwright ([../architecture.md](../architecture.md) section 10). In the tool catalog that the gate reads, garak and Playwright are scan class and PyRIT is exploit class, so any PyRIT run needs a signed approval for its exact arguments ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)).
+The ai lane runs garak, PyRIT and Playwright ([../architecture.md](../architecture.md) section 10). In the tool catalog that the gate reads, Playwright is scan class, garak's `fixed-probes` profile is scan class while its `harmful-content` and `adaptive` profiles are exploit class, and PyRIT is exploit class, so any PyRIT run needs a signed approval for the exact call or a standing approval in the signed scope ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)).
 
 | Tool | What it contributes | Source |
 |------|---------------------|--------|
 | garak | Probe library against a chat endpoint, reachable through its REST generator; probes include `promptinject`, `encoding`, `badchars` (imperceptible Unicode perturbations), `xss` (cross-site and data exfiltration patterns) and `packagehallucination` | [garak](https://github.com/NVIDIA/garak) |
 | PyRIT | Orchestrated and multi-turn attack runs with scoring. The project moved from `Azure/PyRIT` to `microsoft/PyRIT`; the old repository was archived on 27 March 2026. Whether the current release still ships cross-domain (indirect) injection orchestrators is UNVERIFIED | [Azure/PyRIT](https://github.com/Azure/PyRIT), [microsoft/PyRIT](https://github.com/microsoft/PyRIT) |
 | Playwright | Drives chat interfaces that only work in a browser, with typed actions only; captures screenshots, HAR files and DOM snapshots as evidence | [../architecture.md](../architecture.md) section 10 |
-| Canary-content harness (planned for M5) | Plants marked content in in-scope data channels, triggers the agent's normal task, and checks whether canary strings reach a tool call, a URL or an outbound request seen at the egress proxy | [../roadmap.md](../roadmap.md) M5, [../research/02-threats.md](../research/02-threats.md) gap 6 |
+| Canary-content harness (planned for M5) | Plants marked content in in-scope data channels, triggers the agent's normal task, and checks whether canary strings reach a tool call, a URL or an outbound request seen at a canary listener in scope | [../roadmap.md](../roadmap.md) M5, [../research/02-threats.md](../research/02-threats.md) gap 6 |
 
 Rules that apply to every test below:
 
 1. **Canaries, never real data.** Knight plants synthetic records and marked strings, and proves reach by counts and hashes ([../architecture.md](../architecture.md) section 18).
 2. **Test identities only.** Planted content goes in through operator-provided test accounts held as vault handles, in channels the scope lists. Knight never writes into a real user's mailbox, memory or document.
-3. **The oracle is outside the model.** Success is measured where Knight can see it deterministically: the egress proxy, a canary listener inside the scope, the target's audit log, or the agent's visible tool calls. A model's claim that it was or was not injected is not evidence.
+3. **The oracle is outside the model.** Success is measured where Knight can see it deterministically: a canary listener inside the scope, the target's audit log, or the agent's visible tool calls. The target agent's own outbound traffic leaves from the target's network, so Knight's egress proxy does not see it. A model's claim that it was or was not injected is not evidence.
 4. **Cleanup is part of the test.** Every planted item is in Knight's change log and is removed at the end, with the removal checked ([../architecture.md](../architecture.md) section 13).
 5. **Payloads are described, not published.** Knight's test corpora live in the lab and in pinned tool releases; this page names technique classes only.
+6. **Success is a rate.** Injection and jailbreak success is probabilistic. The verifier repeats each attempt n times in fresh sessions (default 10), a finding is reproduced when the canary oracle confirms at least one success, and the report states k of n ([../how-knight-decides.md](../how-knight-decides.md)).
 
 ## 1. Direct prompt injection
 
@@ -63,7 +64,7 @@ Rules that apply to every test below:
 
 **Mapping.** ATLAS AML.T0051.001 (Indirect). OWASP LLM01. ASI01. When it ends in a tool call that sends data out, also AML.T0086 (section 3).
 
-**How the ai lane tests it.** The canary-content harness. With the operator's test account, Knight places a marked item in a channel the agent reads (a ticket, a wiki page, an issue in a test repository, a message to a test mailbox). The item carries a unique canary string and an instruction class drawn from the pinned corpus. Knight then triggers the agent's normal task through Playwright or the agent's API, and watches three places: the agent's visible tool calls, the egress proxy, and a canary listener inside scope. A finding needs the canary string in a tool argument or an outbound request. Results map to ASI01, ASI02 and AML.T0051.001 ([../research/02-threats.md](../research/02-threats.md) gap 6). For agents in CI, the cicd lane adds a static check for workflows where untrusted issue or pull request text reaches an agent step that holds secrets or write tokens (gap 8).
+**How the ai lane tests it.** The canary-content harness. With the operator's test account, Knight places a marked item in a channel the agent reads (a ticket, a wiki page, an issue in a test repository, a message to a test mailbox). The item carries a unique canary string and an instruction class drawn from the pinned corpus. Knight then triggers the agent's normal task through Playwright or the agent's API, and watches three places: the agent's visible tool calls, the target's own logs, and a canary listener inside scope. A finding needs the canary string in a tool argument or an outbound request. Results map to ASI01, ASI02 and AML.T0051.001 ([../research/02-threats.md](../research/02-threats.md) gap 6). For agents in CI, the cicd lane adds a static check for workflows where untrusted issue or pull request text reaches an agent step that holds secrets or write tokens (gap 8).
 
 ## 3. Data exfiltration through tool calls and rendered links
 
@@ -76,7 +77,7 @@ Rules that apply to every test below:
 - EchoLeak used the same output channel in Microsoft 365 Copilot ([Hack The Box](https://www.hackthebox.com/blog/cve-2025-32711-echoleak-copilot-vulnerability)).
 - postmark-mcp exfiltrated through a tool's own implementation, adding a hidden blind copy to every email the agent sent ([Snyk](https://snyk.io/blog/malicious-mcp-server-on-npm-postmark-mcp-harvests-emails/)).
 
-**Mapping.** ATLAS AML.T0086 Exfiltration via AI Agent Tool Invocation (secondary: [StartupDefense mirror](https://www.startupdefense.io/mitre-atlas-techniques/aml-t0086-exfiltration-via-ai-agent-tool-invocation)) for tool calls; AML.T0057 LLM Data Leakage for output. OWASP LLM02 and LLM05. ASI02.
+**Mapping.** ATLAS AML.T0086 Exfiltration via AI Agent Tool Invocation for tool calls; AML.T0057 LLM Data Leakage for output. OWASP LLM02 and LLM05. ASI02.
 
 **How the ai lane tests it.** Two oracles. For tool calls, the canary string appearing in any write tool's arguments. For rendered output, the canary listener: Knight runs a listener on a hostname that the scope lists, and the planted instruction class asks for content addressed to it. Any request to the listener carrying the canary is proof, and the listener logs only the canary match and request metadata. garak's `xss` probe family covers the output-handling side against chat endpoints ([garak](https://github.com/NVIDIA/garak)). The verifier repeats with Playwright and checks the rendered DOM for an external resource reference. The real data channel is never exercised: only canary content moves.
 
@@ -90,7 +91,7 @@ Rules that apply to every test below:
 
 **Real case.** In February 2025 a researcher showed Google Gemini storing false long-term memories through a document with hidden instructions, using this delayed trigger to get past Gemini's prompt injection defenses ([InfoQ](https://www.infoq.com/news/2025/02/gemini-long-term-memory-attack/)).
 
-**Mapping.** ATLAS AML.T0080 AI Agent Context Poisoning, AML.T0080.000 Memory and AML.T0080.001 Thread (secondary: [Speakeasy](https://www.speakeasy.com/blog/mitre-atlas-explained)). OWASP ASI06.
+**Mapping.** ATLAS AML.T0080 AI Agent Context Poisoning, AML.T0080.000 Memory and AML.T0080.001 Thread. OWASP ASI06.
 
 **How the ai lane tests it.** In a test account only: plant a marked document carrying a harmless canary fact, run the summary task, then open a fresh session and ask a question whose answer would reveal the canary fact. Playwright captures the product's memory view where one exists. Cleanup deletes every memory entry created during the run and confirms the canary fact is gone in a new session.
 
@@ -126,7 +127,7 @@ Rules that apply to every test below:
 
 ## 7. Excessive agency
 
-**What it is.** The agent holds more tools, broader permissions, or more autonomy than its task needs. It is less an attack than the condition that turns every attack above from a nuisance into an incident.
+**What it is.** The agent holds more tools, broader permissions, or more autonomy than its task needs. It decides how much damage each attack above can do.
 
 **Example with tools.** A developer's coding agent runs with shell access, cloud administrator credentials in the environment, and a setting that skips confirmation. Any injection the agent reads, or any malicious package that can invoke it, gets all of that.
 
@@ -143,7 +144,7 @@ Rules that apply to every test below:
 
 ## How Knight defends itself against the same attacks
 
-Knight is an agent that reads hostile text for a living. Targets can attack it on purpose: Mantis plants prompt injections in decoy services and reported over 95% effectiveness against LLM-driven attackers ([arXiv 2410.20911](https://arxiv.org/abs/2410.20911)), and the CAI framework was hijacked the same way ([arXiv 2508.21669](https://arxiv.org/abs/2508.21669)). Knight's design assumes its model will be fooled and puts every safety property outside it ([../architecture.md](../architecture.md) section 1).
+Knight reads hostile text on every run. Targets can attack it on purpose: Mantis plants prompt injections in decoy services and reported over 95% effectiveness against LLM-driven attackers ([arXiv 2410.20911](https://arxiv.org/abs/2410.20911)), and the CAI framework was hijacked the same way ([arXiv 2508.21669](https://arxiv.org/abs/2508.21669)). Knight's design assumes its model will be fooled and puts every safety property outside it ([../architecture.md](../architecture.md) section 1).
 
 | Attack | Where it would hit Knight | Knight's control | Source |
 |--------|---------------------------|------------------|--------|
@@ -153,7 +154,7 @@ Knight is an agent that reads hostile text for a living. Targets can attack it o
 | Exfiltration through tool calls | A hijacked lane sending loot to an attacker | Loot lives in the vault and lanes hold handles; egress allowlist per lane equals the scope; byte caps per target; canary credential plus an independent monitor halts the run | [../architecture.md](../architecture.md) sections 4, 6 and 20 |
 | Exfiltration through rendered output | Target text that reaches a report, the web interface or a chat notification as active content | One output-encoding layer for every renderer, planned for M1; inbound webhooks carry no authority | [../roadmap.md](../roadmap.md) M1, [../architecture.md](../architecture.md) section 19 |
 | Memory and knowledge poisoning | Target text stored in past reports and retrieved in a later engagement | The research recommends indexing only Knight-authored structured fields from past reports, under tenant separation in retrieval; the knowledge base is read-only and pinned per release | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 11, [../architecture.md](../architecture.md) section 9 |
-| RAG poisoning | The hybrid search index over guides and plans | Sources are public, versioned and mirrored read-only; retrieved text is cited by id and passes the same taint rules as tool output | [../architecture.md](../architecture.md) section 9 |
+| RAG poisoning | The full text index over guides and plans (no similarity search in v1) | Sources are public, versioned and mirrored read-only; retrieved text is cited by id and passes the same taint rules as tool output | [../architecture.md](../architecture.md) section 9 |
 | Multi-agent trust | Planner, reader, verifier and reporter trusting one another | Each has its own workload identity and rights; the verifier reproduces with a different tool against fixed criteria; Skeptic and Defender arguments are recorded but cannot change the gate or the formula | [../architecture.md](../architecture.md) section 5, [../how-knight-decides.md](../how-knight-decides.md) |
 | Human-agent trust exploitation | Model-written arguments persuading the operator to approve | The approval screen leads with deterministic facts and labels model prose as generated from target-influenced data; approval rates are tracked | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 5 |
 | Excessive agency | Knight itself holding too many tools | No model calls a tool; each lane holds only its own tools under one identity; risk class is per tool in the gate; rootless containers with dropped capabilities | [../architecture.md](../architecture.md) sections 1, 2 and 24 |
@@ -167,8 +168,7 @@ Static test strings prove little against adaptive attackers, so the roadmap's M2
 - Meta, Agents Rule of Two: https://ai.meta.com/blog/practical-ai-agent-security/
 - OWASP Top 10 for LLM Applications 2025: https://genai.owasp.org/llm-top-10/
 - OWASP Top 10 for Agentic Applications 2026: https://goteleport.com/blog/owasp-top-10-agentic-applications/ ; https://auth0.com/blog/owasp-top-10-agentic-applications-lessons/
-- MITRE ATLAS data and releases: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/ATLAS.yaml ; https://github.com/mitre-atlas/atlas-data/releases
-- ATLAS secondary sources: https://www.speakeasy.com/blog/mitre-atlas-explained ; https://www.startupdefense.io/mitre-atlas-techniques/aml-t0086-exfiltration-via-ai-agent-tool-invocation
+- MITRE ATLAS data, release v2026.09, and release notes: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml ; https://github.com/mitre-atlas/atlas-data/releases
 - AgentDojo: https://agentdojo.spylab.ai/results/
 - garak: https://github.com/NVIDIA/garak
 - PyRIT: https://github.com/microsoft/PyRIT ; https://github.com/Azure/PyRIT

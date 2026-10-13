@@ -6,7 +6,7 @@ Acronyms: Open Policy Agent (OPA), Cloud Native Computing Foundation (CNCF), cla
 
 ## Context
 
-Every tool call passes a gate that decides on lane, tool, target, engagement window, approval, decoys and the kill switch. The gate must fail closed, be reviewable by people who are not Knight's authors, and carry a test for every rule. Milestone M0 built it in OPA's Rego language with 38 tests passing under `conftest verify` and `opa test` ([roadmap.md](../roadmap.md)).
+Every tool call passes a gate that decides on lane, tool, target, engagement window, approval, decoys and the kill switch. The gate must fail closed, be reviewable by people who are not Knight's authors, and carry a test for every rule. Milestone M0 built it in OPA's Rego language, with tests run by `opa test policy catalog` ([roadmap.md](../roadmap.md)).
 
 ## Decision
 
@@ -26,3 +26,9 @@ OPA status on 2026-10-13: Apache 2.0, a graduated CNCF project, latest release v
 - OPA holds no running state, so budgets and spend caps stay in the harness, not the gate (synthesis, conflict 3).
 - Addresses are canonicalized in the harness before they reach the gate; Rego compares canonical forms with `net.cidr_contains`.
 - If Cedar's analysis tooling becomes useful (for example, proving that no rule allows an exploit-class tool without approval), the gate's inputs are plain JSON and a parallel Cedar policy can be tested against the same fixtures.
+
+## Notes
+
+- Note, 2026-10-13: CI pins OPA 1.15.2 (`.github/workflows/ci.yml`), so that is the version the gate is tested on, not the v1.21.2 release cited above.
+- Note, 2026-10-13: Knight's tests run with `opa test policy catalog` only; `conftest` is not used in the repository or in CI.
+- Note, 2026-10-13: the gate now canonicalizes targets itself (lowercase, trailing dot removed) and matches IP targets against scope entries as networks, so any spelling of an address matches. Each call must name exactly one host; ranges are scope-only. The gate also checks the authorization mode and the harness-verified scope signature, reads risk class per tool profile from `catalog/tools.yaml`, and accepts standing approvals from the signed scope ([architecture.md sections 21 and 25](../architecture.md)).

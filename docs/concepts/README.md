@@ -17,7 +17,7 @@ Read them in this order if the whole stack is new. Each page assumes the ones be
 | 3 | [identity-and-access.md](identity-and-access.md) | Authentication and authorization, multi-factor authentication (MFA), sessions and tokens, JSON Web Tokens (JWT), OAuth 2, OpenID Connect (OIDC), Security Assertion Markup Language (SAML), workload identity, least privilege | identity, plus Knight's own access model |
 | 4 | [ai-and-agents.md](ai-and-agents.md) | What a large language model is, context, tool calling, agents and harnesses, retrieval-augmented generation (RAG), prompt injection, excessive agency, guardrails | ai, plus Knight's own planner and harness |
 | 5 | [mcp.md](mcp.md) | Hosts, clients and servers, transports, tools, resources, prompts, sampling, elicitation, authorization | mcp, plus how the harness talks to lanes |
-| 6 | [red-team-methodology.md](red-team-methodology.md) | Test types, rules of engagement, kill chain and MITRE ATT&CK (Adversarial Tactics, Techniques and Common Knowledge), assumed breach, deconfliction, reporting | The whole engagement lifecycle |
+| 6 | [red-team-methodology.md](red-team-methodology.md) | Test types, rules of engagement, kill chain and MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge), assumed breach, deconfliction, reporting | The whole engagement lifecycle |
 
 If you already know one layer well, skip its page. The last page, on methodology, is worth reading even for experienced engineers, because it explains why Knight asks for a signed scope, a white cell contact and a named tester before it will run anything.
 

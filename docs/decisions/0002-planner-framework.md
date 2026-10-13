@@ -6,7 +6,7 @@ Acronyms: software development kit (SDK), Model Context Protocol (MCP), Open Pol
 
 ## Context
 
-The planner classifies typed findings, builds the attack graph, runs the decision gate and assigns jobs. It needs durable state, checkpoints so a run can pause for an asynchronous approval and resume hours later, and a clear record of which step produced which decision. It must not execute tools ([0001](0001-own-harness.md)).
+The planner component (code nodes plus one model call to pick the next job) classifies typed findings, builds the attack graph, runs the decision review and assigns jobs. It needs durable state, checkpoints so a run can pause for an asynchronous approval and resume hours later, and a clear record of which step produced which decision. It must not execute tools ([0001](0001-own-harness.md)).
 
 Candidates were checked on 2026-10-13 against GitHub and PyPI:
 

@@ -222,12 +222,23 @@ target_in_scope if {
 
 target_excluded if {
 	some e in data.scope.excluded
-	matches(e)
+	matches_entry_or_address(e)
 }
 
 target_is_decoy if {
 	some e in data.scope.flagged_decoys
-	matches(e)
+	matches_entry_or_address(e)
+}
+
+# Excluded and decoy hostnames are resolved when the scope is signed, and
+# their addresses are recorded under `resolved`. The gate refuses those
+# addresses too, so an excluded host cannot be reached by its IP through an
+# in-scope range.
+matches_entry_or_address(e) if matches(e)
+
+matches_entry_or_address(e) if {
+	some addr in object.get(object.get(data.scope, "resolved", {}), canonical(e), [])
+	matches(addr)
 }
 
 # --- state and time ----------------------------------------------------------

@@ -26,7 +26,7 @@ Some ranges are reserved for particular uses. The ones a tester meets most often
 
 | Range | Purpose | Why it matters |
 |-------|---------|----------------|
-| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Private IPv4 (Request for Comments, RFC, 1918). Not routed on the public internet | Internal networks use these. Seeing one in a public response is an information leak |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` | Private IPv4, defined in Request for Comments (RFC) 1918. Not routed on the public internet | Internal networks use these. Seeing one in a public response is an information leak |
 | `127.0.0.0/8`, `::1` | Loopback: the machine itself | A server tricked into calling `127.0.0.1` reaches services meant only for itself |
 | `169.254.0.0/16`, `fe80::/10` | Link-local, valid only on the local segment | Cloud providers serve instance metadata, sometimes including credentials, at `169.254.169.254` |
 | `100.64.0.0/10` | Carrier-grade NAT shared space (RFC 6598) | Seen behind mobile and some home internet service providers (ISPs) |
@@ -90,7 +90,7 @@ Common ports a tester sees. The second column names the transport protocol, Tran
 | 80, 443 | TCP (443 also UDP for HTTP/3) | Web (Hypertext Transfer Protocol, HTTP, and HTTPS, which is HTTP over TLS) |
 | 389, 636 | TCP | Directory (Lightweight Directory Access Protocol, LDAP, and LDAP over Transport Layer Security, TLS) |
 | 445 | TCP | Windows file sharing (Server Message Block, SMB) |
-| 3389 | TCP | Windows Remote Desktop (RDP) |
+| 3389 | TCP | Windows Remote Desktop Protocol (RDP) |
 | 5432, 3306 | TCP | PostgreSQL, MySQL |
 | 6379 | TCP | Redis |
 
@@ -102,8 +102,8 @@ A port number is only a convention. Anything can listen anywhere, which is why s
 
 The two main transport protocols make different promises.
 
-| | Transmission Control Protocol (TCP) | User Datagram Protocol (UDP) |
-|--|-----|-----|
+| Property | Transmission Control Protocol (TCP) | User Datagram Protocol (UDP) |
+|---|---|---|
 | Connection | Set up with a handshake before data flows | None; each datagram stands alone |
 | Delivery | Reliable and in order; lost data is resent | Best effort; datagrams can be lost or reordered |
 | Overhead | Higher | Lower |
@@ -139,7 +139,7 @@ A **connect scan** asks the operating system to open a normal connection with th
 
 A **SYN scan**, sometimes called a half-open scan, sends only the SYN, reads the reply, and never sends the final ACK. The normal socket interface cannot do this, because the kernel insists on managing the handshake itself. The scanner must build the packets by hand and read raw replies through a **raw socket**. Operating systems restrict raw sockets to privileged users because they can forge any packet. On Linux that means root or the `CAP_NET_RAW` capability.
 
-> **In Knight:** Lane containers drop all Linux capabilities. The scout lane alone may receive `NET_RAW` and `NET_ADMIN`, and only when the scope allows raw scans (architecture.md section 24). On macOS, containers run inside a virtual machine, so raw SYN and Address Resolution Protocol (ARP) scans cannot see the local network; Knight falls back to connect scans or a Linux runner (architecture.md section 12).
+> **In Knight:** Lane containers drop all Linux capabilities. Only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture): scout only when the scope allows raw scans, capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run only on a runner that uses host networking (architecture.md section 24). On macOS, containers run inside a virtual machine, so raw SYN and Address Resolution Protocol (ARP) scans cannot see the local network; Knight falls back to connect scans or a Linux runner (architecture.md section 12).
 
 ## DNS
 
@@ -185,7 +185,7 @@ Network protocols are described in layers. Each layer uses the one below it and 
 
 | OSI layer | TCP/IP layer | Examples | Knight lanes and controls that act here |
 |-----------|-------------|----------|------------------------------------------|
-| 7 Application | Application | HTTP, DNS, SSH, LDAP, OAuth, MCP | web, identity, ai, mcp, cicd, cloud-audit; the egress proxy (Envoy) |
+| 7 Application | Application | HTTP, DNS, SSH, LDAP, OAuth, MCP | web, identity, ai, mcp, cicd, cloud-audit; the egress proxy (Envoy in team mode, Knight's forward proxy in solo mode) |
 | 6 Presentation | Application | TLS encryption, character encoding, serialization | scout (testssl.sh); mutual TLS between Knight's own parts |
 | 5 Session | Application | Session setup and teardown | Folded into the application in practice |
 | 4 Transport | Transport | TCP, UDP, ports | scout (nmap), infra (nuclei); the runner firewall |
@@ -195,7 +195,7 @@ Network protocols are described in layers. Each layer uses the one below it and 
 
 The model is a simplification. TLS, for example, sits between TCP and HTTP and does not fit neatly in one row. Its value is in asking the right question: "at which layer does this control act, and what can pass beneath it?" An HTTP proxy cannot see raw TCP, and a packet firewall cannot read a URL.
 
-> **In Knight:** Knight puts a control at more than one layer on purpose. The policy gate decides at the application level, the egress proxy enforces HTTP traffic, and the runner firewall enforces packets. Each layer is meant to hold if the one above it fails (architecture.md section 4).
+> **In Knight:** Knight puts a control at more than one layer on purpose. The policy gate decides at the application level, the egress proxy enforces rules on HTTP traffic, and the runner firewall enforces rules on packets. Each layer is meant to hold if the one above it fails (architecture.md section 4).
 
 ## TLS basics
 
@@ -204,15 +204,16 @@ Transport Layer Security (TLS) encrypts a connection and lets the client check i
 A simplified TLS 1.3 handshake:
 
 1. The client sends a hello: supported versions and cipher suites, a key share, and the **Server Name Indication (SNI)**, the hostname it wants. SNI lets one address host many sites. In most connections today it is sent unencrypted.
-2. The server replies with its key share and its **certificate**: a document that binds a public key to one or more names, signed by a certificate authority (CA).
+2. The server replies with its key share. Both sides now derive handshake keys, and everything after this point is encrypted, including the server's **certificate**: a document that binds a public key to one or more names, signed by a certificate authority (CA).
 3. The client checks that the certificate chain leads to a CA it trusts, that the certificate is in date, and that its names include the hostname it asked for.
-4. Both sides derive the same session keys and encrypt everything after that.
+4. Both sides derive the application keys and the connection carries data.
 
 What a tester learns from TLS:
 
 - **Names.** A certificate's Subject Alternative Name (SAN) list often reveals other hostnames on the same system.
 - **Configuration weaknesses.** Old protocol versions, weak ciphers, expired or self-signed certificates, and missing HTTP Strict Transport Security (HSTS).
 - **Application protocol.** Application-Layer Protocol Negotiation (ALPN) shows whether a server speaks HTTP/2 or HTTP/1.1.
+- **What a passive observer misses.** A passive observer sees certificates only in TLS 1.2 and older. For TLS 1.3 a tester must connect to the server to read its certificate.
 
 **Mutual TLS (mTLS)** adds a client certificate, so the server also checks who the client is. It is common between services inside a system.
 

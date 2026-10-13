@@ -1,19 +1,24 @@
 # Single source of truth for every tool Knight can run.
 #
-# The policy gate reads lanes, risk class and status from this file, the docs
-# tables are checked against it, and a scheduled job opens an issue for any
-# tool whose review date has passed. To swap a tool, change it here, add its
-# profile and policy test, and the rest follows. See docs/maintenance.md.
+# The policy gate reads lanes, risk class and status from this file, and
+# scripts/check_repo.py checks the fields, the lane names in docs/tools/README.md
+# and the review dates against it. A weekly CI run fails for any tool whose
+# review date has passed. To swap a tool, change it here, add its profile and
+# policy test, and the rest follows. See docs/maintenance.md.
 #
 # status: current     in use and reviewed
 #         deprecated  still allowed, replacement planned; docs show a warning
-#         proposed    documented, not yet integrated; the gate refuses it
+#         proposed    documented, not yet integrated; the gate refuses it.
+#                     Every new tool enters here and moves to current once its
+#                     tool profile, policy test and lab fixture exist.
 #         retired     the gate refuses it
 # class:  recon | scan | analyze | verify | exploit | capture
 #         exploit and capture need an approval; capture also needs a segment
 #         listed under `capture` in the scope.
 # profiles: optional map of profile name to class. When present, the call's
-#         class comes from the requested profile and an unknown profile is refused.
+#         class comes from the requested profile, and a call with no profile or
+#         an unknown profile is refused. Profile names here match the tool
+#         profiles (argument templates) the harness runs from M1.
 catalog:
   review_every_days: 180
   tools:
@@ -36,12 +41,13 @@ catalog:
         active: exploit
       last_reviewed: 2026-10-13
     playwright:
-      lanes: [web, ai]
+      lanes: [web, ai, identity]
       class: scan
       status: current
       license: Apache-2.0
       upstream: https://playwright.dev
       last_reviewed: 2026-10-13
+      notes: the identity lane uses it to walk OAuth, OpenID Connect and SAML sign-in flows in a browser
     burp:
       lanes: [web]
       class: verify
@@ -49,7 +55,7 @@ catalog:
       license: Commercial (optional, bring your own)
       upstream: https://portswigger.net/burp
       last_reviewed: 2026-10-13
-      notes: the Professional license forbids CI/CD and automated third-party services; Burp Suite DAST is the licensed automation product
+      notes: never driven by the harness; the operator uses Burp Professional by hand and Knight imports the saved project or exported items as evidence. The Professional license bars automated and pipeline use; automated use needs Burp Suite DAST under its own license
     jwt_tool:
       lanes: [identity]
       class: exploit
@@ -66,7 +72,12 @@ catalog:
       status: current
       license: Apache-2.0
       upstream: https://github.com/NVIDIA/garak
+      profiles:
+        fixed-probes: scan
+        harmful-content: exploit
+        adaptive: exploit
       last_reviewed: 2026-10-13
+      notes: fixed-probes sends fixed probe sets that request no harmful content. Probe sets that request harmful content can trip the target's model provider abuse monitoring, and the adaptive probes (atkgen, tap, suffix) write their own prompts, so both need a signed approval
     pyrit:
       lanes: [ai]
       class: exploit
@@ -81,7 +92,7 @@ catalog:
       license: Apache-2.0
       upstream: https://github.com/snyk/agent-scan
       last_reviewed: 2026-10-13
-      notes: now Snyk Agent Scan; analysis sends tool names and descriptions to Snyk's API and needs a token, so only the local inspect mode runs by default
+      notes: now Snyk Agent Scan; analysis sends tool names and descriptions to Snyk's API and needs a token, so only the local inspect mode runs by default. Snyk's service terms for the analysis API were not reviewed
     nuclei:
       lanes: [infra]
       class: scan
@@ -102,6 +113,7 @@ catalog:
       profiles:
         check: exploit
       last_reviewed: 2026-10-13
+      notes: the framework is BSD-3-Clause; bundled third-party modules and libraries carry their own licenses, and Metasploit is a Rapid7 trademark
     rea:
       lanes: [re]
       class: analyze
@@ -109,6 +121,7 @@ catalog:
       license: MIT
       upstream: https://github.com/morluto/rea
       last_reviewed: 2026-10-13
+      notes: single maintainer, organization unverified; pinned to a reviewed version; Ghidra headless is the fallback
     ghidra:
       lanes: [re]
       class: analyze
@@ -120,7 +133,7 @@ catalog:
       lanes: [capture]
       class: capture
       status: current
-      license: GPL-2.0
+      license: GPL-2.0-or-later
       upstream: https://www.wireshark.org
       last_reviewed: 2026-10-13
       notes: captures only on interfaces and segments the scope lists under capture; payloads hashed and stored as evidence, personal data redacted in reports
@@ -209,6 +222,14 @@ catalog:
       license: MIT
       upstream: https://github.com/redcanaryco/invoke-atomicredteam
       last_reviewed: 2026-10-13
+    caldera-import:
+      lanes: [emulate]
+      class: analyze
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/apache/caldera
+      last_reviewed: 2026-10-13
+      notes: imports the results of a Caldera operation the client ran; Knight sends nothing to a target
     zizmor:
       lanes: [cicd]
       class: analyze
@@ -223,6 +244,14 @@ catalog:
       license: Apache-2.0
       upstream: https://github.com/boostsecurityio/poutine
       last_reviewed: 2026-10-13
+    gato-x-enum:
+      lanes: [cicd]
+      class: recon
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/AdnaneKhan/gato-x
+      last_reviewed: 2026-10-13
+      notes: enumerate mode only, on organizations and repositories listed in scope; the search mode queries all of public GitHub and is never used
     prowler:
       lanes: [cloud-audit]
       class: scan

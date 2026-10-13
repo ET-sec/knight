@@ -14,9 +14,9 @@ Knight is open source under Apache 2.0. Anything compiled into it, or any secret
 
 Knight ships no universal override. There is no built-in key, passkey, environment variable or hidden flag that disables the gate or the scope check.
 
-Instead, Knight offers four narrow paths:
+There are four legitimate paths:
 
-1. **Self-attested scope for systems the operator owns.** `knight init --self-owned` creates a scope in which the operator attests ownership instead of attaching a third party's authorization letter. It is limited to private address ranges (RFC 1918 IPv4, RFC 4193 unique local IPv6, loopback) and the bundled lab. Public addresses and public hostnames are refused. The attestation, the operator's identity and the ranges are recorded in the audit log and printed on every report from that run.
+1. **Self-attested scope for systems the operator owns.** `knight init --self-owned` creates a scope in which the operator attests ownership instead of attaching a third party's authorization letter. It allows loopback, the bundled lab network, and private ranges the operator lists one at a time, each no larger than a /24 (IPv4) or /120 (IPv6), each with its own ownership statement. A private address is not proof of ownership: employer, school, landlord, hotel and cloud networks use the same ranges, and testing them needs `letter` or `internal` mode. Public addresses, public hostnames and any hostname outside the bundled lab are refused. The attestation, the operator's identity and the ranges are recorded in the audit log and printed on every report from that run.
 2. **Per-install generated keys.** Each install generates its own approval and signing keys on first run. Nothing about one install's keys helps against another's.
 3. **Signed policy changes in team mode.** A user with the admin role can change policy, but only through a signed change (WebAuthn in team mode) that is recorded in the audit chain, goes through the policy tests, and is shown on the next report.
 4. **Forking.** Apache 2.0 lets anyone fork Knight and change the gate. A fork is a different tool under its own name and its own responsibility; Knight's run records and reports state the version and commit they came from, so a forked run cannot pass as a Knight run.
@@ -35,3 +35,9 @@ Instead, Knight offers four narrow paths:
 - The self-owned path must be tested hard: address canonicalization, IPv4-mapped IPv6, DNS names that resolve to public addresses, and rebinding. Those tests are locked and cannot change in the same pull request as the rule they cover.
 - Contributions that add any form of global override are declined, and CONTRIBUTING.md says so.
 - Forks are allowed and expected. The license grants that right; Knight's records make it clear which code produced a run.
+
+## Notes
+
+- Note, 2026-10-13: the admin role in path 3 is named `knight-policy-admin` ([architecture.md section 17](../architecture.md#17-zero-trust-and-single-sign-on)). In solo mode, policy changes by commit to the user's own copy, which every run records by hash.
+- Note, 2026-10-13: the gate enforces path 1. A `self_owned` scope is refused unless every target is loopback, a `*.lab.test` host or a private range listed under `authorization.owned` with its own statement.
+- Note, 2026-10-13: whether a typed ownership statement gives the operator, contributors or maintainers any legal protection has not had legal review. It is listed as a known limit in [LIMITATIONS.md](../../LIMITATIONS.md).

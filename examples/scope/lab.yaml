@@ -1,13 +1,19 @@
-# Engagement scope for the local lab. Knight reads nothing outside this list.
-# The harness verifies the operator's signature over this file and sets
-# authorization.signature_verified; an unsigned scope is refused by the gate.
+# Example scope for the local lab. The policy gate reads this as data.scope.
+# The gate refuses any tool call whose target is not listed under targets.
+# Field reference: docs/scope.md. Schema: schemas/scope.schema.json.
+#
+# authorization.signature_verified is left out on purpose. The harness sets it
+# after it checks the operator's signature over this file, so a scope file can
+# never vouch for itself. As written, the gate refuses every call against this
+# scope; the policy tests supply the flag to show what a verified scope allows.
 scope:
   engagement: lab-001
   operator: operator-1
+  # Initial value of the kill switch. Only an explicit false lets calls run.
   halted: false
   window:
     start: "2026-10-13T00:00:00Z"
-    end: "2026-12-31T23:59:59Z"
+    end: "2027-12-31T23:59:59Z" # lab window; extend it when it lapses
   authorization:
     mode: self_owned
     owner_statement: "I own and operate every target in this lab."

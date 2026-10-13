@@ -2,92 +2,118 @@
 
 Run this before every release and after any change to the gate, the harness, a lane, or a deployment file. Each item names how it is verified. An item with no automated check is reviewed by hand and signed off in the release notes.
 
-Status key: **auto** is enforced in CI, **test** has a named test, **manual** is reviewed by a person each release.
+Acronyms used in this file: Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), software bill of materials (SBOM).
+
+Status key:
+
+- **auto**: a test or CI check that exists today runs on every pull request. The "How verified" column names it.
+- **manual**: a person reviews it each release.
+- **planned**: no check exists yet. The column names the milestone that adds it, or says none is set.
+
+CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows/ci.yml): `policy` (gate tests with a 100 percent coverage floor), `repo-checks` ([scripts/check_repo.py](../scripts/check_repo.py)), `secrets` (gitleaks over the full history) and `workflow-audit` (zizmor).
 
 ## 1. Authentication and transport
 
-| Check | How verified |
-|-------|--------------|
-| Every service-to-service connection uses mutual TLS; no plaintext listener on any port | manual, plus a port scan of the running stack in CI from M1 |
-| Runners initiate every connection to the control plane and expose no inbound ports | test (runner container has no published ports) |
-| Certificates are short-lived (minutes to hours) and issued per workload | manual |
-| Operator sign-in uses a passkey or SSO; no shared accounts | manual |
-| API tokens are scoped, expire, and are never written to logs | test (log redaction fixture) |
-| MCP servers reject tokens issued for another server (audience check) | test from M5 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| Every service-to-service connection uses mutual TLS; no plaintext listener on any port | planned | M1: port scan of the running stack in CI, then manual review each release |
+| Runners initiate every connection to the control plane and expose no inbound ports | planned | M1: test that the runner container has no published ports |
+| Certificates are short-lived (minutes to hours) and issued per workload | manual | Release review |
+| Operator sign-in uses a passkey or SSO; no shared accounts | manual | Release review |
+| API tokens are scoped, expire, and are never written to logs | planned | M1: log redaction fixture |
+| MCP servers reject tokens issued for another server (audience check) | planned | M5 |
 
 ## 2. Authorization and least privilege
 
-| Check | How verified |
-|-------|--------------|
-| The gate is an allow list: missing, malformed or unknown input is refused | auto (`opa test policy catalog`) |
-| Each lane can call only the tools listed for it in `catalog/tools.yaml` | auto |
-| Tool risk class comes from the catalog, never from the caller | auto |
-| Exploit-class calls need a verified signature bound to engagement, run, lane, tool, target and argument hash | auto |
-| Approval nonces are recorded in Postgres in the same transaction as the job claim, so an approval cannot be reused | test from M1 |
-| No component can approve its own request; in team mode the requester cannot be the approver | test from team mode |
-| Agents hold handles to secrets and loot, never the values | test from M1 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| The gate is an allowlist: missing, malformed or unknown input is refused | auto | `policy` job: `opa test policy catalog examples/scope` |
+| Every line of the gate is covered by a test | auto | `policy` job: `--coverage --threshold 100` |
+| Each lane can call only the tools listed for it in `catalog/tools.yaml` | auto | `policy` job |
+| Tools marked `proposed` or `retired` are refused | auto | `policy` job |
+| Risk class comes from the catalog, by tool profile where the tool has profiles, never from the caller; a missing or unknown profile is refused | auto | `policy` job |
+| Exploit and capture class calls need an approval bound to engagement, run, lane, tool, profile, target and argument hash, signed by the scope's operator and unexpired | auto | `policy` job tests the binding |
+| The approval's signature is checked before the gate sees it | planned | M1: the harness verifies the ed25519 signature and sets `signature_verified`; the gate only reads the flag |
+| A standing approval in the scope covers only its exact lane, tool, profile and target | auto | `policy` job |
+| Approval nonces are recorded in Postgres in the same transaction as the job claim, so an approval cannot be reused | planned | M1 |
+| No component can approve its own request; in team mode the requester cannot be the approver | planned | Team mode (Later) |
+| Agents hold handles to secrets and loot, never the values | planned | M1 |
 
 ## 3. Scope and safety
 
-| Check | How verified |
-|-------|--------------|
-| Nothing runs without a signed scope; self-owned mode is limited to private ranges and the bundled lab | test from M1 |
-| Hostnames, IPs and CIDR ranges are matched in canonical form | auto |
-| Exclusions and decoys win over targets | auto |
-| The gate uses its own clock; the engagement window cannot be reopened by the caller | auto |
-| Kill switch halts on any value other than an explicit false | auto |
-| Halt drops egress and stops lane containers within 5 seconds, with the database or API down | test from M1 |
-| Rate limits apply per target across all lanes and runners | test from M2 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| The gate refuses a scope unless the harness marked its signature verified and the authorization mode carries its proof (letter hash, approver and ticket, or ownership statement) | auto | `policy` job |
+| The harness verifies the operator's signature over the scope file | planned | M1 |
+| Self-owned mode is limited to loopback, the bundled lab and individually attested private ranges of at most a /24 (IPv4) or /120 (IPv6) | auto | `policy` job |
+| Each call names one host; a range or a prefixed address in a call is refused | auto | `policy` job |
+| Hostnames, IP addresses and CIDR ranges are matched in canonical form, including different spellings of the same IPv6 address | auto | `policy` job |
+| Exclusions and decoys win over targets | auto | `policy` job |
+| Excluded and decoy hostnames are also refused by their resolved addresses | planned | No milestone set; needs the `resolved` field in [scope.md](scope.md) |
+| Capture class tools run only on segments listed under `capture` and only with an approval | auto | `policy` job |
+| Each capture segment has a recorded owner consent reference | planned | M6, with the capture lane |
+| Captured payloads are encrypted at rest, personal data is redacted from reports, and raw captures are destroyed at the end of retention | planned | M6 |
+| The gate uses its own clock; the engagement window cannot be reopened by the caller | auto | `policy` job |
+| Kill switch halts on any value other than an explicit false | auto | `policy` job |
+| The harness supplies halt state as its own unsigned data document, separate from the signed scope | planned | M1 ([scope.md](scope.md)) |
+| Halt drops egress and stops lane containers within 5 seconds, with the database or API down | planned | M1 exit test |
+| Rate limits apply per target across all lanes and runners | planned | M2 |
+| The example scope matches the scope schema, does not claim a verified signature, and its window does not lapse unnoticed | auto | `repo-checks` job: schema check, warning 60 days before the window ends |
 
 ## 4. Untrusted input
 
-| Check | How verified |
-|-------|--------------|
-| Raw tool output never reaches a model; only typed, capped fields do | test from M1 |
-| The model passes references, never literal targets, URLs or command lines | test from M1 |
-| The quarantined reader can only answer from fixed choices | test from M2 |
-| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | test from M2 (adaptive suite) |
-| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | test from M1 |
-| MCP clients in Knight have sampling, elicitation and roots disabled | test from M5 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| Raw tool output never reaches a model; only typed, capped fields do | planned | M1 |
+| The model passes references, never literal targets, URLs or command lines | planned | M1 |
+| The quarantined reader can only answer from fixed choices | planned | M2 |
+| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | planned | M2 (adaptive suite) |
+| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | planned | M1 |
+| MCP clients in Knight have sampling, elicitation and roots disabled | planned | M5 |
 
 ## 5. Containers and hosts
 
-| Check | How verified |
-|-------|--------------|
-| Runtime is rootless; `knight doctor` refuses exploit work on a rootful runtime without an explicit, logged override | test from M1 |
-| The container socket is never mounted into any container | auto (compose and Helm lint from M1) |
-| Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | auto (compose and Helm lint from M1) |
-| Only the scout lane may receive `NET_RAW`, and only when the scope allows raw scans | auto |
-| The reverse engineering lane runs in a disposable VM with no network | test from M7 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| Runtime is rootless; `knight doctor` refuses exploit work on a rootful runtime without an explicit, logged override | planned | M1 |
+| The container socket is never mounted into any container | planned | M1: compose and Helm lint in CI |
+| Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | planned | M1: compose and Helm lint in CI |
+| Only the scout lane (raw scan profiles, when the scope allows them) and the capture lane (on a sensor runner, for listed segments) may receive `NET_RAW` | planned | M1: compose and Helm lint in CI |
+| The reverse engineering lane runs in a disposable VM with no network | planned | M7 |
 
 ## 6. Records and telemetry
 
-| Check | How verified |
-|-------|--------------|
-| Every gate decision, allowed or refused, is appended to the hash-chained audit log | test from M1 |
-| Altering or deleting an audit entry is detected by chain verification | test from M1 |
-| Evidence is stored under its SHA-256 hash and encrypted per engagement | test from M1 |
-| Traces are exported in OpenTelemetry format and can be forwarded to the organization's SIEM | test from M1 |
-| Secrets, loot and personal data are redacted before traces, logs and model calls | test from M1 |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| Every gate decision, allowed or refused, is appended to the hash-chained audit log | planned | M1 |
+| Altering or deleting an audit entry is detected by chain verification | planned | M1 |
+| Evidence is stored under its SHA-256 hash and encrypted per engagement | planned | M1 |
+| Traces are exported in OpenTelemetry format and can be forwarded to the organization's SIEM | planned | M1 |
+| Secrets, loot and personal data are redacted before traces, logs and model calls | planned | M1 |
 
 ## 7. Supply chain
 
-| Check | How verified |
-|-------|--------------|
-| GitHub Actions are pinned by commit SHA | auto |
-| Python and Node dependencies are pinned by version and hash | auto from M1 |
-| Container images are pinned by digest and their signatures verified | auto from M1 |
-| Scanners used in CI are verified before use and run without secrets | auto from M1 |
-| Releases are signed, with an SBOM and build provenance | auto at M4 |
-| Every tool in the catalog has been reviewed within its review period | auto (weekly scheduled check) |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| GitHub Actions are pinned by commit SHA | auto | `repo-checks` job (every `uses:` must end in a 40 character SHA) and `workflow-audit` job |
+| Workflows run with read-only permissions and no persisted credentials | auto | `workflow-audit` job (zizmor) |
+| Python tools used by CI are pinned by version and hash | auto | `pip install --require-hashes` in `repo-checks` and `workflow-audit` |
+| Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit` |
+| Node dependencies and the Knight package's own dependencies are pinned by version and hash | planned | M1 |
+| Container images are pinned by digest and their signatures verified | planned | M1 |
+| Releases are signed, with an SBOM and build provenance | planned | M4 |
+| Every tool in the catalog has been reviewed within its review period | auto | Weekly scheduled `repo-checks` run with `--strict-freshness` |
 
 ## 8. Repository
 
-| Check | How verified |
-|-------|--------------|
-| No secrets in the tree or history | auto (secret scanning) |
-| No personal data in docs, examples or tests | manual |
-| No compliance claims (see standards.md) | auto |
-| Every relative link resolves | auto |
-| Diagrams re-rendered after their source changed | auto |
-| Changes to `policy/` require a second reviewer | manual (CODEOWNERS at M4) |
+| Check | Status | How verified |
+|-------|--------|--------------|
+| No secrets in the tree or history | auto | `secrets` job |
+| No personal data in docs, examples or tests | manual | Release review |
+| No compliance claims (see [standards.md](standards.md)), in docs or in diagram text | auto | `repo-checks` job |
+| Every relative link resolves (links inside fenced code blocks are skipped) | auto | `repo-checks` job |
+| Lane names in the [tools index](tools/README.md) match the catalog | auto | `repo-checks` job |
+| A test count written in the README or roadmap matches the tests | auto | `repo-checks` job |
+| Lane view sources match the output of `scripts/make_lane_views.py` | auto | `repo-checks` job |
+| Diagrams re-rendered after their source changed | auto, warning only for now | `repo-checks` job compares source hashes with `docs/diagrams/.rendered.json`; until that file is recorded at the next render, the check only warns |
+| Changes to `policy/` get owner review | manual | CODEOWNERS covers `policy/`; the branch ruleset requires the four CI checks but not owner review |

@@ -1,8 +1,8 @@
 # cicd and cloud-audit lanes
 
-Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Neither lane has tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)) yet, and the roadmap places them after the first public release ("Later"). Nothing here runs.
+Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Both lanes have only `proposed` tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): zizmor, poutine and Gato-X (`gato-x-enum`) for cicd, Prowler and kubescape for cloud-audit. The gate refuses them. The roadmap places these lanes after the first public release ("Later"). Nothing here runs.
 
-## What this lane tests
+## What these lanes test
 
 The cicd lane reads continuous integration and continuous delivery (CI/CD) definitions, mainly GitHub Actions workflows, plus GitLab CI and others, for flaws that let an outsider run code in a pipeline or steal its secrets: template injection, dangerous triggers such as `pull_request_target`, unpinned actions, over-broad token permissions and exposed self-hosted runners. The cloud-audit lane reads cloud account and Kubernetes configuration with read-only credentials and reports misconfigurations such as public storage, over-privileged identities and pods that can escape to the node.
 
@@ -16,7 +16,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 **Why this one.** It is fast, precise, runs fully offline, and is already in Knight's own pull request checks ([architecture.md](../architecture.md) section 14), so the team knows its output.
 
-**Gate class.** Proposed `analyze`. It reads a local copy of the repository.
+**Gate class.** `analyze`, listed in the catalog as `proposed`. It reads a local copy of the repository.
 
 **Typed action and parsed fields.**
 
@@ -40,7 +40,7 @@ out:                              # one record per finding
 
 **Why this one.** It covers CI systems zizmor does not, and its Rego rules use the same policy language as Knight's gate.
 
-**Gate class.** Proposed `analyze`.
+**Gate class.** `analyze`, listed in the catalog as `proposed`.
 
 **Typed action and parsed fields.** In: `repo_ref`, `format: json`. Out per finding: `rule_id`, `path`, `line`, `ci_system`, `basis: observed`.
 
@@ -50,7 +50,7 @@ out:                              # one record per finding
 
 **Why this one.** It is the only free tool found that maps self-hosted runner exposure across an organization, which static file scanners cannot see.
 
-**Gate class.** Proposed `recon`, tool id `gato-x-enum`, with only `search` and `enumerate` in the profile. The attack modes are not offered. Runner-on-runner installs a persistent controller on a runner, which is command and control and outside Knight's hard lines ([roadmap.md](../roadmap.md)).
+**Gate class.** `recon`, tool id `gato-x-enum`, listed in the catalog as `proposed`. The profile offers only `enumerate`, run against organizations listed in the scope. `search` is left out because it queries all of public GitHub, which reaches repositories outside any scope. The attack modes are not offered. Runner-on-runner installs a persistent controller on a runner, which is command and control and outside Knight's hard lines ([roadmap.md](../roadmap.md)).
 
 **Typed action and parsed fields.** In: `org_ref`, `token_ref` (read-only, vault handle). Out per repository: `repo`, `self_hosted_runners` (count), `runner_labels`, `risky_workflows` (list of paths and rule names), `basis: derived`.
 
@@ -60,7 +60,7 @@ out:                              # one record per finding
 
 **Why this one.** It covers the most providers of any free tool, uses read-only roles, and writes OCSF, which maps straight onto typed fields. ScoutSuite is the older free alternative and is less actively maintained (UNVERIFIED).
 
-**Gate class.** Proposed `scan`. It reads the target's control plane but changes nothing.
+**Gate class.** `scan`, listed in the catalog as `proposed`. It reads the target's control plane but changes nothing.
 
 **Typed action and parsed fields.**
 
@@ -86,7 +86,7 @@ out:                              # one record per failed check
 
 **Why this one.** It runs several frameworks in one tool, scans both live clusters and files, and has neutral governance through the CNCF. kube-bench covers the CIS Benchmark only.
 
-**Gate class.** Proposed `scan`.
+**Gate class.** `scan`, listed in the catalog as `proposed`.
 
 **Typed action and parsed fields.** In: `cluster_ref` (in-scope cluster, read-only kubeconfig handle), `framework` (enum: `nsa`, `mitre`, `cis`). Out per failed control: `control_id`, `severity`, `resource_ref`, `namespace`, `basis: observed`.
 
@@ -98,7 +98,7 @@ out:                              # one record per failed check
 | zizmor, poutine | Legit Security, Cycode | Software supply chain posture across source control, pipelines and registries | Quote only [15][16] | When many organizations and CI systems need one inventory and policy |
 | Prowler | Prowler Cloud | Hosted Prowler with dashboards and history | Public: $99 per cloud account per month, 20 percent off annual; 15-day trial [17] | When you want continuous posture tracking without running it yourself |
 | Prowler, kubescape | Wiz, Orca | Agentless cloud security platforms with attack path analysis across cloud, workload and identity | Quote only [18][19] | When the organization needs continuous, organization-wide coverage and prioritization |
-| kubescape | ARMO platform | Hosted kubescape with runtime context | Quote only, priced on virtual central processing units (CPUs) and other resources [20] | When cluster findings need runtime data to prioritize |
+| kubescape | ARMO platform | Hosted kubescape with runtime context | Quote only, priced on virtual central processing units (vCPUs) and other resources [20] | When cluster findings need runtime data to prioritize |
 
 Gato-X has no paid alternative listed; the commercial platforms above cover runner inventory as part of their posture checks (UNVERIFIED per vendor).
 
@@ -108,7 +108,7 @@ Gato-X has no paid alternative listed; the commercial platforms above cover runn
 |--------|---------------------------------------------------------------|----------------------------------------------------------------------|
 | Coverage | Point-in-time, per repository, account or cluster | Continuous, organization wide, with history |
 | Accuracy | Rule based and precise on what they check; attack paths across services are left to Knight's graph | Platforms correlate findings into paths (vendor claim) |
-| Automation API | Command line with JSON, SARIF or OCSF output | Vendor application programming interfaces (APIs) |
+| Automation API | Command line with JSON, SARIF or OCSF output | Vendor APIs |
 | License terms for automated use | MIT and Apache 2.0, no limits | Per contract |
 | Cost | Free | $16 per developer or $99 per account a month for the public ones; quote for the rest |
 
@@ -121,7 +121,7 @@ id: prowler.aws_cis_l1
 tool: prowler
 lane: cloud-audit
 class: scan
-image: ghcr.io/knight/prowler@sha256:<digest>
+image: <registry>/knight-prowler@sha256:<digest>
 version: "5.44.0"
 license: Apache-2.0
 attack: [T1580, T1078.004]
@@ -143,8 +143,8 @@ To add or replace a tool:
 1. Write the profile with fixed arguments and typed slots only. Credentials are read-only roles or tokens from vault handles, and the profile names the permissions it expects.
 2. Pin the image by digest and record version and license.
 3. Write the parser with a recorded fixture, plus malformed and oversized fixtures.
-4. Add catalog entries in `catalog/tools.yaml`: `zizmor`, `poutine` and `gato-x-enum` with `lanes: [cicd]`, and `prowler` and `kubescape` with `lanes: [cloud-audit]`, each with `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate learns lanes from the catalog, so both lanes exist once these entries do.
-5. Add policy tests to `policy/gate_test.rego`. Repositories and accounts are gate targets, so the fixture scope lists them:
+4. Promote `zizmor`, `poutine`, `gato-x-enum`, `prowler` and `kubescape` in `catalog/tools.yaml` from `proposed` to `current` once each has a profile, parser, policy test and lab fixture. The gate already knows both lanes, because it learns lanes from every catalog entry; it refuses their tools by status.
+5. Add policy tests to `policy/gate_test.rego`. Repositories and accounts are gate targets, so the fixture scope lists them. The allow test passes only after Prowler is promoted to `current`:
 
 ```rego
 cloud_scope := object.union(scope, {"targets": array.concat(scope.targets, ["aws-123456789012"])})
@@ -157,11 +157,11 @@ test_cicd_may_not_run_prowler if not allowed_with(object.union(prowler_call, {"l
 
 test_prowler_refused_for_unlisted_account if not allowed(prowler_call)
 
-test_gato_x_attack_mode_has_no_class if not gate.tool_class["gato-x"]
+test_gato_x_attack_mode_has_no_entry if not data.catalog.tools["gato-x"]
 ```
 
    The last test checks that the attack-capable tool id never gets a catalog entry, so the gate refuses it.
-6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 

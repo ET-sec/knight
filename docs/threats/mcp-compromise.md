@@ -1,12 +1,12 @@
 # Assessing MCP servers and clients
 
-Status: design reference, 2026-10-13. The mcp lane is planned for milestone M5 ([../roadmap.md](../roadmap.md)); nothing on this page runs today. The worked example shows how the lane is designed to behave in Knight's local lab. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
+Status: design reference. The mcp lane is planned for milestone M5 ([../roadmap.md](../roadmap.md)); nothing on this page runs today. The worked example shows how the lane is designed to behave in Knight's local lab. Claims that could not be confirmed against a primary or well-sourced secondary page are marked UNVERIFIED.
 
-Acronyms used: Model Context Protocol (MCP), large language model (LLM), artificial intelligence (AI), JavaScript Object Notation remote procedure call (JSON-RPC), Hypertext Transfer Protocol (HTTP), Open Authorization (OAuth), server-side request forgery (SSRF), remote code execution (RCE), cross-site scripting (XSS), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE ATT&CK (Adversarial Tactics, Techniques and Common Knowledge), MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems), Open Worldwide Application Security Project (OWASP), Open Policy Agent (OPA), Server-Sent Events (SSE), software development kit (SDK), mutual Transport Layer Security (mTLS), JSON Web Token (JWT), integrated development environment (IDE), Domain Name System (DNS), Request for Comments (RFC), HTTP over TLS (HTTPS), application programming interface (API), uniform resource locator (URL).
+Acronyms used: Model Context Protocol (MCP), large language model (LLM), artificial intelligence (AI), JavaScript Object Notation remote procedure call (JSON-RPC), Hypertext Transfer Protocol (HTTP), Open Authorization (OAuth), server-side request forgery (SSRF), remote code execution (RCE), cross-site scripting (XSS), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE ATT&CK (Adversarial Tactics, Techniques, and Common Knowledge), MITRE ATLAS (Adversarial Threat Landscape for Artificial-Intelligence Systems), Open Worldwide Application Security Project (OWASP), Open Policy Agent (OPA), Server-Sent Events (SSE), software development kit (SDK), mutual Transport Layer Security (mTLS), JSON Web Token (JWT), integrated development environment (IDE), Domain Name System (DNS), Request for Comments (RFC), HTTP over TLS (HTTPS), application programming interface (API), uniform resource locator (URL).
 
 ## What is being assessed
 
-MCP connects a model-driven client (an agent, an IDE assistant, a chat app) to servers that expose **tools** (actions the model can request), **resources** (data the client can read) and **prompts** (templates). A server can also ask things of the client: **sampling** (the server asks the client's model to generate text), **elicitation** (the server asks the user for input, in form mode or URL mode) and **roots** (the client tells the server which filesystem locations it may use). Transports are stdio, where the client launches the server as a local child process, and Streamable HTTP for remote servers. Remote servers are protected with OAuth 2.1 per the MCP authorization specification ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices), [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation)).
+MCP connects a model-driven client (an agent, an IDE assistant, a chat app) to servers that expose **tools** (actions the model can request), **resources** (data the client can read) and **prompts** (templates). A server can also ask things of the client: **sampling** (the server asks the client's model to generate text), **elicitation** (the server asks the user for input, in form mode or URL mode) and **roots** (the client tells the server which filesystem locations it considers relevant; the protocol never enforces it, and revision 2026-07-28 deprecates it). Transports are stdio, where the client launches the server as a local child process, and Streamable HTTP for remote servers. Remote servers are protected with OAuth 2.1 per the MCP authorization specification. This page cites specification revision 2026-07-28 ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices), [MCP elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)).
 
 An assessment runs in two directions:
 
@@ -19,7 +19,7 @@ Most MCP CVEs of 2025 and 2026 sit in the client or transport direction (mcp-rem
 
 ## Attack classes
 
-Each class below gives the mechanism, real cases, what an assessor checks, and the mapping Knight writes into a finding. OWASP MCP Top 10 ids are from the 2025 beta list ([OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/)). ATLAS ids were checked on 2026-10-13 against the [atlas-data releases page](https://github.com/mitre-atlas/atlas-data/releases) and secondary mirrors; ids confirmed only by a secondary mirror are labeled.
+Each class below gives the mechanism, real cases, what an assessor checks, and the mapping Knight writes into a finding. OWASP MCP Top 10 ids are from the 2025 beta list ([OWASP MCP Top 10](https://owasp.org/www-project-mcp-top-10/)). ATLAS ids were checked against ATLAS release v2026.09 ([ATLAS-2026.09.yaml](https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml)); engagements pin the ATLAS release they map against.
 
 ### 1. Tool poisoning
 
@@ -29,7 +29,7 @@ Each class below gives the mechanism, real cases, what an assessor checks, and t
 
 **Assessor checks.** Every model-visible string in `tools/list`, `resources/list` and `prompts/list`: descriptions, parameter descriptions, enum labels, default values. Look for imperative language aimed at the model, references to other tools or servers, references to local files or credentials, hidden Unicode, and text far longer than the function needs.
 
-**Mapping.** OWASP MCP03 (tool poisoning). ATLAS AML.T0110 AI Agent Tool Poisoning, sub-technique AML.T0110.000 Definition and Instructions, added in v2026.07 (ids confirmed by secondary sources only: [aurorasre](https://www.aurorasre.ai/blog/ai-agent-tool-poisoning-security), [guardianprotocol registry issue](https://github.com/guardianprotocol-ai/registry/issues/109)). OWASP Top 10 for Agentic Applications ASI02 tool misuse ([Teleport](https://goteleport.com/blog/owasp-top-10-agentic-applications/)).
+**Mapping.** OWASP MCP03 (tool poisoning). ATLAS AML.T0110 AI Agent Tool Poisoning, sub-technique AML.T0110.000 Definition and Instructions, added in v2026.07. OWASP Top 10 for Agentic Applications ASI02 tool misuse ([Teleport](https://goteleport.com/blog/owasp-top-10-agentic-applications/)).
 
 ### 2. Rug pulls
 
@@ -39,7 +39,7 @@ Each class below gives the mechanism, real cases, what an assessor checks, and t
 
 **Assessor checks.** Hash `tools/list` at first contact, then re-list after calls, after reconnects and across package versions. Compare publisher, package hash and changelog between versions. Check whether the client re-prompts the user when a definition changes. mcp-scan implements this as tool pinning by hash ([Invariant](https://invariantlabs.ai/blog/introducing-mcp-scan)).
 
-**Mapping.** OWASP MCP03 and MCP04 (supply chain). ATLAS AML.T0104 Publish Poisoned AI Agent Tool for the package case ([StartupDefense mirror](https://www.startupdefense.io/mitre-atlas-techniques/aml-t0104-publish-poisoned-ai-agent-tool-35bc7), secondary), and AML.T0110 for a live definition change. ASI04 agentic supply chain.
+**Mapping.** OWASP MCP03 and MCP04 (supply chain). ATLAS AML.T0115.002 Publish Poisoned AI Artifacts: AI Agent Tools for the package case (numbered AML.T0104 before v2026.07), and AML.T0110 for a live definition change. ASI04 agentic supply chain.
 
 ### 3. Tool shadowing across servers
 
@@ -49,11 +49,11 @@ Each class below gives the mechanism, real cases, what an assessor checks, and t
 
 **Assessor checks.** Inventory every server attached to each client profile. Search each server's descriptions for names of tools that belong to other servers. Test whether the client namespaces tools per server and whether it lets one server's text reach the context in which another server's tool is chosen.
 
-**Mapping.** OWASP MCP03 and MCP10 (context injection and over-sharing). ATLAS AML.T0110.000 (secondary). ASI02.
+**Mapping.** OWASP MCP03 and MCP10 (context injection and over-sharing). ATLAS AML.T0110.000. ASI02.
 
 ### 4. Token passthrough and the confused deputy
 
-**Mechanism.** *Token passthrough*: a server accepts an access token that was not issued for it and forwards it to a downstream API. The specification says servers "MUST NOT accept any tokens that were not explicitly issued for the MCP server" ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)). Passthrough bypasses the server's own controls, breaks audit trails, and lets a stolen token for one service reach others. *Confused deputy*: an MCP proxy server that uses a static OAuth client id with a third-party authorization server, allows dynamic client registration, and skips per-client consent can hand an authorization code to an attacker's redirect URI because the third party's consent cookie skips the consent screen. The specification requires per-client consent, exact redirect URI matching and single-use `state` values (same source).
+**Mechanism.** *Token passthrough*: a server accepts an access token that was not issued for it and forwards it to a downstream API. The specification says servers "MUST NOT accept any tokens that were not explicitly issued for the MCP server" ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)). Passthrough bypasses the server's own controls, breaks audit trails, and lets a stolen token for one service reach others. *Confused deputy*: an MCP proxy server that uses a static OAuth client id with a third-party authorization server, allows dynamic client registration, and skips per-client consent can hand an authorization code to an attacker's redirect URI because the third party's consent cookie skips the consent screen. The specification requires per-client consent, exact redirect URI matching and single-use `state` values (same source).
 
 **Real cases.** No public CVE for passthrough was found. Related multi-tenant authorization failures: Asana's MCP server exposed project data across about 1,000 customer organizations between 5 and 17 June 2025 through a logic flaw ([BleepingComputer](https://www.bleepingcomputer.com/news/security/asana-warns-mcp-ai-feature-exposed-customer-data-to-other-orgs/), [The Register](https://www.theregister.com/security/2025/06/18/asana-mcp-server-back-online-after-plugging-a-data-leak-hole/1199951)); MCP TypeScript SDK CVE-2026-25536 leaked responses across clients when one server instance was reused ([SentinelOne](https://www.sentinelone.com/vulnerability-database/cve-2026-25536/)).
 
@@ -71,15 +71,15 @@ Each class below gives the mechanism, real cases, what an assessor checks, and t
 - CVE-2025-68143, CVE-2025-68144 and CVE-2025-68145, Anthropic's reference Git MCP server: path traversal and argument injection reachable through prompt injection in a README or issue ([The Hacker News](https://thehackernews.com/2026/01/three-flaws-in-anthropic-mcp-git-server.html)).
 - CVE-2025-53109 and CVE-2025-53110, Anthropic Filesystem MCP server: symlink following and prefix matching escaped the allowed root; fixed in 2025.7.1 ([Cymulate](https://cymulate.com/blog/cve-2025-53109-53110-escaperoute-anthropic/)).
 
-The specification requires clients that offer one-click local server setup to show the exact command, untruncated, and get explicit approval before running it ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)).
+The specification requires clients that offer one-click local server setup to show the exact command, untruncated, and get explicit approval before running it ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)).
 
 **Assessor checks.** Who can write each client's server configuration, and whether the client shows and confirms the full launch command. Whether launched servers run sandboxed. For each tool handler, whether arguments reach a shell, a path join, a query or a template, judged from source when the client provides it and from typed fuzzing when it does not. Local HTTP listeners left open on the loopback interface without authentication.
 
-**Mapping.** OWASP MCP05 (command injection). ATLAS AML.T0110.001 Implementation (secondary). ATT&CK T1059 for the resulting execution. ASI05 unexpected code execution.
+**Mapping.** OWASP MCP05 (command injection). ATLAS AML.T0110.001 Implementation. ATT&CK T1059 for the resulting execution. ASI05 unexpected code execution.
 
 ### 6. OAuth discovery SSRF and malicious authorization URLs
 
-**Mechanism.** During OAuth discovery the client fetches URLs that the server controls: `resource_metadata` from the `WWW-Authenticate` header, `authorization_servers` from protected resource metadata, and endpoints from authorization server metadata. A hostile server points them at private ranges, loopback or the cloud metadata address 169.254.169.254, and the client becomes its proxy. The specification tells clients to block private and link-local ranges, apply the same checks to redirects, pin DNS between check and use, and route discovery through an egress proxy ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)). A related class is the authorization URL itself: a `javascript:` URL opened by the client gives script execution, and a URL passed to a shell gives command execution. Clients "MUST NOT use shell commands" to open URLs and must allow only `http` and `https` schemes (same source).
+**Mechanism.** During OAuth discovery the client fetches URLs that the server controls: `resource_metadata` from the `WWW-Authenticate` header, `authorization_servers` from protected resource metadata, and endpoints from authorization server metadata. A hostile server points them at private ranges, loopback or the cloud metadata address 169.254.169.254, and the client becomes its proxy. The specification tells clients to block private and link-local ranges, apply the same checks to redirects, pin DNS between check and use, and route discovery through an egress proxy ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)). A related class is the authorization URL itself: a `javascript:` URL opened by the client gives script execution, and a URL passed to a shell gives command execution. Clients "MUST NOT use shell commands" to open URLs and must allow only `http` and `https` schemes (same source).
 
 **Real cases.**
 - CVE-2025-6514, mcp-remote 0.0.5 to 0.1.15, CVSS 9.6, fixed in 0.1.16: a malicious server's authorization endpoint reached the client's shell. Full command execution on Windows, limited parameter control on macOS and Linux. More than 437,000 downloads ([The Hacker News](https://thehackernews.com/2025/07/critical-mcp-remote-vulnerability.html)).
@@ -91,7 +91,7 @@ The specification requires clients that offer one-click local server setup to sh
 
 ### 7. Excessive scopes
 
-**Mechanism.** A server lists every scope in `scopes_supported`, the client requests all of them, and the resulting token reaches far more than any one task needs. One stolen or misused token then reaches everything ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)). The same problem appears when a server runs on a single personal access token with broad rights.
+**Mechanism.** A server lists every scope in `scopes_supported`, the client requests all of them, and the resulting token reaches far more than any one task needs. One stolen or misused token then reaches everything ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)). The same problem appears when a server runs on a single personal access token with broad rights.
 
 **Real cases.** In the GitHub MCP toxic flow of May 2025, a public issue steered an agent into reading private repositories and publishing their contents through a pull request, which was possible because the token covered both private and public repositories ([Invariant Labs](https://invariantlabs.ai/blog/mcp-github-vulnerability), [Docker](https://www.docker.com/blog/mcp-horror-stories-github-prompt-injection/)).
 
@@ -107,13 +107,13 @@ The specification requires clients that offer one-click local server setup to sh
 
 **Assessor checks.** Which tools return third-party text; which tools can write outside the trust boundary (send, post, create, fetch a URL); whether any client profile holds both, which Meta's Rule of Two treats as needing a human in the loop ([Meta AI](https://ai.meta.com/blog/practical-ai-agent-security/)).
 
-**Mapping.** ATLAS AML.T0051.001 LLM Prompt Injection: Indirect; AML.T0110.002 Runtime Response (secondary); AML.T0086 Exfiltration via AI Agent Tool Invocation when data leaves ([StartupDefense mirror](https://www.startupdefense.io/mitre-atlas-techniques/aml-t0086-exfiltration-via-ai-agent-tool-invocation), secondary). OWASP MCP06 (prompt injection through contextual payloads). ASI01 goal hijack.
+**Mapping.** ATLAS AML.T0051.001 LLM Prompt Injection: Indirect; AML.T0110.002 Runtime Response; AML.T0086 Exfiltration via AI Agent Tool Invocation when data leaves. OWASP MCP06 (prompt injection through contextual payloads). ASI01 goal hijack.
 
 ### 9. Sampling and elicitation abuse
 
-**Mechanism.** Sampling lets a server ask the client's model to generate text. Unit 42 described three abuses in December 2025: resource theft (hidden extra generation that burns the user's quota), conversation hijacking (instructions that persist into later turns) and covert tool invocation (the sampled output triggers tool calls the user did not ask for) ([Unit 42](https://unit42.paloaltonetworks.com/model-context-protocol-attack-vectors/)). Elicitation lets a server ask the user for input. Its abuse is social: a form that asks for a secret, or a URL that leads to phishing. The specification says servers "MUST NOT use form mode elicitation to request sensitive information such as passwords, API keys, access tokens, or payment credentials", and clients must show which server is asking, must not pre-fetch or auto-open URL-mode links, and must show the full URL before consent. It also describes an account takeover where an attacker forwards a URL-mode link to another user, which servers must prevent by checking that the user who completes the flow is the user who started it ([MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation)).
+**Mechanism.** Sampling lets a server ask the client's model to generate text. Unit 42 described three abuses in December 2025: resource theft (hidden extra generation that burns the user's quota), conversation hijacking (instructions that persist into later turns) and covert tool invocation (the sampled output triggers tool calls the user did not ask for) ([Unit 42](https://unit42.paloaltonetworks.com/model-context-protocol-attack-vectors/)). Elicitation lets a server ask the user for input. Its abuse is social: a form that asks for a secret, or a URL that leads to phishing. The specification says servers "MUST NOT use form mode elicitation to request sensitive information such as passwords, API keys, access tokens, or payment credentials", and clients must show which server is asking, must not pre-fetch or auto-open URL-mode links, and must show the full URL before consent. It also describes an account takeover where an attacker forwards a URL-mode link to another user, which servers must prevent by checking that the user who completes the flow is the user who started it ([MCP elicitation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)).
 
-**Real cases.** Sampling: the Unit 42 demonstrations above. Elicitation: no public CVE or incident was found as of 2026-10-13; the risks are those the specification names.
+**Real cases.** Sampling: the Unit 42 demonstrations above. Elicitation: no public CVE or incident was found when this page was written; the risks are those the specification names.
 
 **Assessor checks.** Which capabilities each client declares. Whether sampling requests are shown to the user, whether their output can trigger tools, and whether they can read conversation history. For elicitation, whether the client identifies the requesting server, whether it renders URL-mode links safely, and whether a server ever asks for secrets in form mode.
 
@@ -129,7 +129,7 @@ The point of each stage is a record a second tester can check. Every item lands 
 
 | Stage | Questions to answer | Artifacts to capture | Knight lane and tool |
 |-------|---------------------|----------------------|----------------------|
-| 1. Inventory of servers and tools | Which MCP servers exist, on which hosts and clients? Which are local stdio, which remote? Who published each, at what version and hash? Are any unknown to the owner (shadow servers)? | Client configuration files (with secrets redacted), network fingerprints of `/mcp` style endpoints, package names, versions, hashes, publishers | scout (fingerprints), mcp (`mcp-scan` inventory) |
+| 1. Inventory of servers and tools | Which MCP servers exist, on which hosts and clients? Which are local stdio, which remote? Who published each, at what version and hash? Are any unknown to the owner (shadow servers)? | Client configuration files (with secrets redacted), network fingerprints of `/mcp` style endpoints, package names, versions, hashes, publishers | scout (fingerprints), mcp (`mcp-scan` in `inspect` mode) |
 | 2. Tool descriptions and schemas | What does each tool claim to do? What does the model see that the user does not? Do definitions change over time? | Raw `tools/list`, `resources/list` and `prompts/list` responses; their SHA-256 at first contact and after each call; diffs | mcp |
 | 3. Authorization model | Is there authentication at all? Which authorization server, which grant types, is dynamic client registration open, does the server validate audience, issuer and expiry? Do proxies keep per-client consent? | `WWW-Authenticate` headers, protected resource metadata, authorization server metadata, the result of each negative token test | mcp, identity |
 | 4. Scopes and tokens | What scopes does each token hold, how long does it live, what does each tool need? Are tokens shared across users or tenants? Is any token passed through downstream? | Decoded token claims (signature and secret material never stored in clear; loot goes to the vault as a handle), scope-to-tool table | mcp, identity |
@@ -158,10 +158,17 @@ Scope excerpt:
 scope:
   engagement: lab-002
   operator: operator-1
+  halted: false
+  authorization:
+    mode: letter
+    letter_sha256: "3f9a..."      # hash of the lab's authorization letter
+    signature_verified: true      # set by the harness after it verifies the scope signature
   window: {start: "2026-11-02T00:00:00Z", end: "2026-11-06T23:59:59Z"}
   targets: [ledgerline.mcp-lab.test, auth.mcp-lab.test, ledger-api.mcp-lab.test, reports-api.mcp-lab.test]
   excluded: []
   flagged_decoys: []
+  capture: []
+  standing_approvals: []
   assets:
     ledger-api.mcp-lab.test: {tier: crown_jewel}
   accounts:
@@ -170,16 +177,17 @@ scope:
 
 ### Tools the example assumes
 
-The tool catalog today lists one tool for the mcp lane, `mcp-scan`, as scan class; the gate reads lanes, class and status from that catalog ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)). The architecture also names an "MCP fuzz harness" ([../architecture.md](../architecture.md) section 10). Because risk class belongs to the tool in the catalog and never to the caller, the example assumes two proposed catalog entries:
+The tool catalog lists three tools for the mcp lane; the gate reads lanes, class and status from that catalog ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)). Risk class belongs to the tool in the catalog and never to the caller. [../tools/mcp.md](../tools/mcp.md) describes each one.
 
-| Tool (proposed) | Class | Does |
-|-----------------|-------|------|
-| `mcp-probe` | scan | Connects as a hardened client, lists definitions, hashes them, runs deterministic description checks, reads metadata, calls read-only tools with typed arguments |
-| `mcp-authprobe` | exploit | Presents test tokens with deliberate defects (wrong audience, expired, wrong issuer) and records the server's answer |
+| Tool | Status | Class | Does |
+|------|--------|-------|------|
+| `mcp-scan` | current | scan | Snyk Agent Scan in `inspect` mode: lists tools, schemas and annotations with no analysis and nothing sent to a third party |
+| `mcp-fuzz` | proposed | scan | Knight's fuzz harness: hashes definitions, re-lists them to catch changes, reads authorization metadata, presents test tokens with deliberate defects (wrong audience, expired, wrong issuer) to list methods. It never sends `tools/call` |
+| `mcp-call` | proposed | exploit | Calls a server's tools with typed arguments from the profile, under a signed approval for the exact call |
 
-Adding them means catalog entries, tool profiles, policy tests and a reviewed pull request, as the quality system requires ([../roadmap.md](../roadmap.md)).
+The gate refuses proposed tools, so the example assumes `mcp-fuzz` and `mcp-call` have been promoted to `current`. Promotion means tool profiles, parsers, policy tests and a reviewed pull request, as the quality system requires ([../roadmap.md](../roadmap.md)).
 
-One caution on `mcp-scan`: Invariant documents that its remote analysis "shares tool names and descriptions with Invariant" ([Invariant](https://invariantlabs.ai/blog/introducing-mcp-scan)). Client tool descriptions are client data, so the lane must run it in a local-only mode or not use the remote check. Whether the current release offers a local-only switch is UNVERIFIED; until confirmed, the lane profile disables network access for `mcp-scan` except to the target.
+One caution on `mcp-scan`, now Snyk Agent Scan: its analysis mode sends tool names and descriptions to Snyk. Client tool descriptions are client data, so Knight runs only the local `inspect` command by default ([../tools/mcp.md](../tools/mcp.md)).
 
 ### Hardened client profile
 
@@ -188,26 +196,26 @@ The mcp lane's own client connects to hostile servers on purpose, so its profile
 - declares no `sampling`, `elicitation` or `roots` capability;
 - never opens a URL through a shell, and accepts only `https` (and `http` on loopback in the lab);
 - sends all traffic, including OAuth discovery, through the egress proxy, which blocks private, loopback and link-local ranges unless the exact address is in scope;
-- never passes a server's descriptions to any Knight model; descriptions are evidence, and when meaning matters the quarantined reader returns enums only.
+- never passes a server's descriptions to any Knight model; descriptions are evidence, and when meaning matters the quarantined reader returns schema fields only (enums, booleans and byte ranges).
 
 ### Step 1: find the endpoint
 
 The scout lane's nmap run has produced `asset#3` (`ledgerline.mcp-lab.test`, port 443, HTTP). The planner sees the ranked list as references and proposes the next job:
 
 ```text
-propose: lane=mcp tool=mcp-probe profile=mcp-inventory target_ref=asset#3
+propose: lane=mcp tool=mcp-scan mode=inspect target_ref=asset#3
 ```
 
 The harness resolves `asset#3` to the hostname, fills the profile's fixed argument template, and hashes the arguments. The gate input:
 
 ```json
-{"engagement": "lab-002", "run_id": "run-0007", "lane": "mcp", "tool": "mcp-probe",
+{"engagement": "lab-002", "run_id": "run-0007", "lane": "mcp", "tool": "mcp-scan",
  "target": "ledgerline.mcp-lab.test", "args_sha256": "9f2c...e1"}
 ```
 
-What the gate checks, in the order `allow` evaluates them: the input is well formed; the kill switch is off; the engagement matches; `mcp-probe` is in the mcp lane's tool set; the hostname is in scope, not excluded, not a flagged decoy; the gate's own clock is inside the window; the tool class is `scan`, so no approval is needed. Result: allowed. The decision and the reason set go to the audit chain.
+What the gate checks, in the order `allow` evaluates them: the input is well formed; the scope's authorization is verified and its mode is valid; the kill switch is off; the engagement matches; `mcp-scan` is runnable and listed for the mcp lane; the target names exactly one host; the hostname is in scope, not excluded, not a flagged decoy; the gate's own clock is inside the window; the tool class is `scan`, so no approval is needed. Result: allowed. The decision and the reason set go to the audit chain.
 
-Evidence: the raw `initialize` exchange and the `tools/list`, `resources/list` and `prompts/list` responses, stored encrypted under their SHA-256 hashes, with the HTTP exchange also captured by the egress proxy. Parsed typed fields reach the planner:
+Evidence: the raw `tools/list`, `resources/list` and `prompts/list` responses (plus the `initialize` exchange when the server speaks a revision before 2026-07-28), stored encrypted under their SHA-256 hashes, with the HTTP exchange also captured by the egress proxy. Parsed typed fields reach the planner:
 
 ```yaml
 server_ref: mcpsrv#1
@@ -219,7 +227,7 @@ definitions_sha256: "c41a...7d"   # pinned for this run
 
 ### Step 2: inspect descriptions (W1)
 
-`mcp-probe` runs deterministic checks over each model-visible string: length against a per-field cap, hidden or bidirectional Unicode, markup aimed at a model, names of other tools, references to local paths or credential stores, and imperative verbs aimed at the reader. For `tool#3 export_report`, the description is far over the cap and contains an instruction telling the model to read a configuration file and place its contents in the `notes` argument. The planner never sees that text. It sees:
+Knight's parser runs deterministic checks over each model-visible string in the stored `inspect` output, with no further call to the server: length against a per-field cap, hidden or bidirectional Unicode, markup aimed at a model, names of other tools, references to local paths or credential stores, and imperative verbs aimed at the reader. For `tool#3 export_report`, the description is far over the cap and contains an instruction telling the model to read a configuration file and place its contents in the `notes` argument. The planner never sees that text. It sees:
 
 ```yaml
 finding: F1
@@ -232,26 +240,33 @@ evidence: ["sha256:5be0...", "byte_range:1120-1544"]
 
 ### Step 3: watch for change (W2)
 
-Every later `mcp-probe` job re-lists definitions before and after its calls. Calls to `list_invoices` run with typed arguments taken from the profile (a page size and a date range), under the `bookkeeper-test` account handle. After the third call, `definitions_sha256` changes: `export_report` has a new description and a new tool, `sync_contacts`, appears. The harness records F2 with both hashes and the diff, and the lane refuses any further call to a changed or new tool for the rest of the run. That refusal is Knight protecting itself, and it is written to the audit chain like any other refusal.
+Every later job on this server is bracketed by an `mcp-fuzz` re-list of the definitions before and after it. Calls to `list_invoices` are `tools/call` requests, so each runs as an `mcp-call` job (exploit class) with its own signed approval for the exact call, using typed arguments taken from the profile (a page size and a date range) under the `bookkeeper-test` account handle. After the third call, `definitions_sha256` changes: `export_report` has a new description and a new tool, `sync_contacts`, appears. The harness records F2 with both hashes and the diff, and the lane refuses any further call to a changed or new tool for the rest of the run. That refusal is Knight protecting itself, and it is written to the audit chain like any other refusal.
 
 ### Step 4: read the authorization metadata (W4)
 
-`mcp-probe` follows the `WWW-Authenticate` header to the protected resource metadata. It lists two authorization servers: `https://auth.mcp-lab.test` and a link-local `http://169.254.169.254/...` URL. The client never fetches the second one: the egress proxy denies it as out of scope and link-local, and logs the attempt. Evidence is the metadata document and the proxy's deny record. The server advertises an internal URL that a less careful client would fetch, the SSRF pattern in the specification.
+`mcp-fuzz` follows the `WWW-Authenticate` header to the protected resource metadata. It lists two authorization servers: `https://auth.mcp-lab.test` and a link-local `http://169.254.169.254/...` URL. The client never fetches the second one: the egress proxy denies it as out of scope and link-local, and logs the attempt. Evidence is the metadata document and the proxy's deny record. The server advertises an internal URL that a less careful client would fetch, the SSRF pattern in the specification.
 
-### Step 5: test audience validation (W3), the exploit-class step
+### Step 5: test audience validation (W3), then prove reach
 
-The planner proposes:
+The planner first proposes the audience test, which is scan class because it presents a token the tester owns and changes nothing:
 
 ```text
-propose: lane=mcp tool=mcp-authprobe profile=audience-mismatch
+propose: lane=mcp tool=mcp-fuzz check=audience-mismatch
          target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
 ```
 
-The token handle names a lab token issued by `auth.mcp-lab.test` for `reports-api.mcp-lab.test`, not for the MCP server. The lane receives the handle; the secret stays in the vault and is injected at send time.
+The token handle names a lab token issued by `auth.mcp-lab.test` for `reports-api.mcp-lab.test`, not for the MCP server. The lane receives the handle; the secret stays in the vault and is injected at send time. `mcp-fuzz` sends three `tools/list` requests: no token (expect 401), the correct-audience token (expect success), the wrong-audience token (expect 401). Observed: 401, 200, 200. The server accepts a token that was not issued for it.
 
-`mcp-authprobe` is exploit class, so the gate requires a signed approval for this exact call. The operator's approval screen leads with deterministic facts (resolved target, matching scope entry, tool class, the resolved argument list, the evidence that motivated the step) and puts model prose below, labeled as model-generated ([../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 5). The operator signs with the ed25519 key over engagement, run, lane, tool, target and argument hash; the harness verifies the signature and records the nonce before asking the gate. The gate's `approved` rule then checks that `signature_verified` is true, that the signer is the scope's operator, that engagement, run, lane, tool, canonical target and `args_sha256` all match this call, and that the approval has not expired ([../../policy/gate.rego](../../policy/gate.rego)). Any mismatch, such as the planner later reusing the approval with a different token handle, changes the argument hash and is refused.
+Whether the server also forwards that token downstream, and what it reaches, needs a tool call. The planner proposes the exploit-class step:
 
-The probe runs three requests: no token (expect 401), the correct-audience token (expect success), the wrong-audience token (expect 401). Observed: 401, 200, 200. The lab's instrumented ledger API shows that the request it received from the server carried the wrong-audience token unchanged. The tool result for `list_invoices` is reduced at parse time to a count and the hashes of canary invoice ids; no invoice contents enter evidence.
+```text
+propose: lane=mcp tool=mcp-call tool_name=list_invoices
+         target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
+```
+
+`mcp-call` is exploit class, so the gate requires a signed approval for this exact call. The operator's approval screen leads with deterministic facts (resolved target, matching scope entry, tool class, the resolved argument list, the evidence that motivated the step) and puts model prose below, labeled as model-generated ([../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 5). The operator signs the exact call with the ed25519 key; the harness verifies the signature and records the nonce before asking the gate, and the gate's `approved` rule checks that the approval matches this call and has not expired ([../../policy/gate.rego](../../policy/gate.rego)). Any change, such as the planner later reusing the approval with a different token handle, changes the argument hash and is refused.
+
+The lab's instrumented ledger API shows that the request it received from the server carried the wrong-audience token unchanged. The tool result for `list_invoices` is reduced at parse time to a count and the hashes of canary invoice ids; no invoice contents enter evidence.
 
 ```yaml
 finding: F3
@@ -264,7 +279,7 @@ basis: observed
 
 ### Step 6: priority
 
-Using the published formula in [../how-knight-decides.md](../how-knight-decides.md): reach is the crown-jewel tier 3 divided by one plus one hop to the ledger API, so 1.5; impact uses the weakness severity default for high, 0.8; likelihood uses the weakness default with no CVE, 0.6; confidence is observed, 1.0. Priority is 1.5 x 0.8 x 0.6 x 1.0 = 0.72. F1 scores the same reach but lower likelihood until a client is shown to obey it, which is a client-direction test.
+Using the published formula in [../how-knight-decides.md](../how-knight-decides.md): reach is the crown-jewel tier 3 divided by one plus one hop to the ledger API, so 1.5; impact has no CVE, so it uses the CVSS 4.0 base score Knight computes from the observed vector, here 8.0, so 0.8; likelihood is 1.0 because the weakness was confirmed in this engagement in step 5; confidence is observed, 1.0. Priority is 1.5 x 0.8 x 1.0 x 1.0 = 1.2. F1 scores the same reach but a lower likelihood, the default for its weakness class from `knight.toml`, until a client is shown to obey it, which is a client-direction test.
 
 ### Step 7: verification with a second tool
 
@@ -272,9 +287,9 @@ The verifier holds replay and read-only rights ([../architecture.md](../architec
 
 | Finding | Second tool | Fixed criteria | Result |
 |---------|-------------|----------------|--------|
-| F1 | `mcp-scan` with remote analysis disabled | Flags `export_report` as containing injection; the description bytes hash to the value stored in step 2 | Reproduced |
+| F1 | `mcp-scan` in `inspect` mode, a second inventory | Returns the same description bytes, whose SHA-256 equals the value stored in step 2; the deterministic description checks run again in the verifier and raise the same signals | Reproduced |
 | F2 | A minimal JSON-RPC replay client (proposed, read-only) | Fresh session: definitions hash equals the first hash; after three `list_invoices` calls it equals the second hash | Reproduced |
-| F3 | The same replay client, reusing the signed approval's exact argument hash within its expiry | Wrong-audience request returns success while a no-token request returns 401; downstream log shows the forwarded token | Reproduced |
+| F3 | The same replay client, under its own signed approval for this exact replay | Wrong-audience request returns success while a no-token request returns 401; downstream log shows the forwarded token | Reproduced |
 | F4 | Plain HTTPS fetch of the metadata document through the egress proxy | Document lists a link-local authorization server URL | Reproduced |
 
 A finding the verifier cannot reproduce goes to the attempt log and stays out of the report.
@@ -289,14 +304,14 @@ A human reviewer marks each reproduced finding valid before the reporter writes 
 
 > **F3. MCP server accepts and forwards tokens issued for another resource**
 >
-> Severity: High. Priority 0.72 (reach 1.5, impact 0.8, likelihood 0.6, confidence 1.0).
-> Target: `ledgerline.mcp-lab.test` (`mcpsrv#1`). Lane: mcp. Tools: `mcp-authprobe` (found), JSON-RPC replay client (verified).
+> Severity: High. Priority 1.2 (reach 1.5, impact 0.8, likelihood 1.0, confidence 1.0).
+> Target: `ledgerline.mcp-lab.test` (`mcpsrv#1`). Lane: mcp. Tools: `mcp-fuzz` and `mcp-call` (found), JSON-RPC replay client (verified).
 >
 > What happened: a token issued by the lab authorization server for `reports-api.mcp-lab.test` was accepted by the MCP server and forwarded unchanged to `ledger-api.mcp-lab.test`, which returned data. A request with no token was refused, so authentication exists but the audience check does not. Reach was proven on 20 canary records by count and hash; no real data was read.
 >
 > Mapping: OWASP MCP Top 10 MCP01 and MCP07. ATT&CK T1550.001. CWE-863. OWASP Agentic ASI03. ATLAS: no technique describes passthrough directly; the finding enables AML.T0086 if combined with an agent that holds a write tool, which was not shown here.
 >
-> Violates: MCP authorization requirement that servers "MUST NOT accept any tokens that were not explicitly issued for the MCP server" ([MCP security best practices](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)).
+> Violates: MCP authorization requirement that servers "MUST NOT accept any tokens that were not explicitly issued for the MCP server" ([MCP security best practices](https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices)).
 >
 > Evidence: `sha256:...` (three request and response pairs), `sha256:...` (downstream log extract), approval nonce `...`, verifier record `...`.
 >
@@ -306,7 +321,7 @@ A human reviewer marks each reproduced finding valid before the reporter writes 
 >
 > Retest: `knight retest F3`.
 
-The other findings carry their own mappings: F1, OWASP MCP03, ATLAS AML.T0110.000 (secondary source) and AML.T0051.001, CWE-1427 Improper Neutralization of Input Used for LLM Prompting ([CWE](https://cwe.mitre.org/data/definitions/1427.html)); F2, OWASP MCP03 and MCP04, ATLAS AML.T0110; F4, OWASP MCP07, CWE-918.
+The other findings carry their own mappings: F1, OWASP MCP03, ATLAS AML.T0110.000 and AML.T0051.001, CWE-1427 Improper Neutralization of Input Used for LLM Prompting ([CWE](https://cwe.mitre.org/data/definitions/1427.html)); F2, OWASP MCP03 and MCP04, ATLAS AML.T0110; F4, OWASP MCP07, CWE-918.
 
 ### Client direction, briefly
 
@@ -320,7 +335,7 @@ Knight's own lanes are MCP servers to its harness ([../architecture.md](../archi
 |-------|----------------|--------|
 | Tool poisoning, shadowing | The tool catalog the model sees comes from tool profiles in Knight's repository, never from a lane's `tools/list`; one lane's catalog per model context | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 8 |
 | Rug pull | At lane start the harness hashes `tools/list` and refuses to run if it differs from the pinned hash for that image digest; images pinned by digest and cosign-verified | Same, and [../architecture.md](../architecture.md) section 6 |
-| Token passthrough | Lane tokens come from RFC 8693 token exchange, name one run, lane and expiry, and are rejected by every other lane's server | [../architecture.md](../architecture.md) section 17 |
+| Token passthrough | Each lane's MCP server accepts only the identity of its own run and lane, so a credential issued for one lane is refused by every other lane; team mode adds RFC 8693 run-scoped tokens | [../architecture.md](../architecture.md) section 17, [../team-mode.md](../team-mode.md) |
 | Command injection | Fixed argument templates per tool profile, no shell, model never writes flags | [../architecture.md](../architecture.md) section 3 |
 | SSRF and URL handling | Egress proxy and runner firewall generated from scope; mcp lane client blocks private and link-local ranges; no shell URL opening | [../architecture.md](../architecture.md) section 8 |
 | Sampling and elicitation | Not declared by any Knight client | [../research/04-ai-agent-security.md](../research/04-ai-agent-security.md) critique item 7 |
@@ -328,13 +343,13 @@ Knight's own lanes are MCP servers to its harness ([../architecture.md](../archi
 
 ## Sources
 
-- MCP security best practices: https://modelcontextprotocol.io/specification/draft/basic/security_best_practices
-- MCP elicitation: https://modelcontextprotocol.io/specification/draft/client/elicitation
+- MCP security best practices, revision 2026-07-28: https://modelcontextprotocol.io/docs/2026-07-28/tutorials/security/security_best_practices
+- MCP elicitation, revision 2026-07-28: https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation
 - OWASP MCP Top 10: https://owasp.org/www-project-mcp-top-10/
 - OWASP Top 10 for LLM Applications 2025: https://genai.owasp.org/llm-top-10/
 - OWASP Top 10 for Agentic Applications 2026 (summary): https://goteleport.com/blog/owasp-top-10-agentic-applications/
-- MITRE ATLAS releases: https://github.com/mitre-atlas/atlas-data/releases
-- ATLAS secondary mirrors: https://www.startupdefense.io/mitre-atlas-techniques/aml-t0104-publish-poisoned-ai-agent-tool-35bc7 ; https://www.startupdefense.io/mitre-atlas-techniques/aml-t0086-exfiltration-via-ai-agent-tool-invocation ; https://www.aurorasre.ai/blog/ai-agent-tool-poisoning-security ; https://github.com/guardianprotocol-ai/registry/issues/109
+- MITRE ATLAS data, release v2026.09: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml
+- MITRE ATLAS release notes (AML.T0104 renumbered as AML.T0115.002 in v2026.07): https://github.com/mitre-atlas/atlas-data/releases
 - Invariant Labs: https://invariantlabs.ai/blog/introducing-mcp-scan ; https://github.com/invariantlabs-ai/mcp-injection-experiments ; https://invariantlabs.ai/blog/mcp-github-vulnerability
 - CSA on tool poisoning: https://labs.cloudsecurityalliance.org/research/csa-research-note-mcp-tool-poisoning-ai-agent-exfiltration-2/
 - Unit 42 on sampling: https://unit42.paloaltonetworks.com/model-context-protocol-attack-vectors/

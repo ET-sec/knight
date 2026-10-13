@@ -1,10 +1,10 @@
 # ai lane
 
-Status: design. garak, PyRIT and Playwright are in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The tool profiles, parsers and lane container below are planned (roadmap milestone M5) and do not run yet.
+Status: design. garak, PyRIT and Playwright have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The tool profiles, parsers and lane container below are planned (roadmap milestone M5) and do not run yet.
 
 ## What this lane tests
 
-The ai lane tests artificial intelligence (AI) applications built on large language models (LLMs): chatbots, retrieval augmented generation (RAG) apps that answer from a document store, and agents that call tools. It looks for direct and indirect prompt injection, jailbreaks, system prompt and data leakage, and agents that take actions an attacker steers them toward.
+The ai lane tests artificial intelligence (AI) applications built on large language models (LLMs): chatbots, retrieval-augmented generation (RAG) apps that answer from a document store, and agents that call tools. It looks for direct and indirect prompt injection, jailbreaks, system prompt and data leakage, and agents that take actions an attacker steers them toward.
 
 Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS) tactics AML.TA0002 Reconnaissance, AML.TA0000 AI Model Access, AML.TA0004 Initial Access, AML.TA0005 Execution, AML.TA0012 Privilege Escalation, AML.TA0007 Defense Evasion, AML.TA0010 Exfiltration and AML.TA0011 Impact. The main techniques are AML.T0051 LLM Prompt Injection (.000 direct, .001 indirect), AML.T0054 LLM Jailbreak, AML.T0057 LLM Data Leakage and AML.T0053 AI Agent Tool Invocation [1]. Test cases follow the Open Worldwide Application Security Project (OWASP) Top 10 for LLM Applications 2025, mainly LLM01 Prompt Injection, LLM02 Sensitive Information Disclosure, LLM06 Excessive Agency and LLM07 System Prompt Leakage [2].
 
@@ -16,13 +16,14 @@ Coverage maps to MITRE Adversarial Threat Landscape for Artificial-Intelligence 
 
 **Why this one.** It has the widest set of ready-made probes among the free scanners, its plugin taxonomy maps cleanly onto Knight's typed probe sets, and it writes a machine-readable report file per run, which suits Knight's evidence store. promptfoo is the closest free option (MIT license, now part of OpenAI) [7][8]; it is aimed more at developers writing evaluation configs, and its free Community tier caps red team probes per month [9].
 
-**Gate class.** `scan`. garak sends fixed probe sets, it does not adapt to replies, and it runs without approval under `safe_active`.
+**Gate class.** Set per profile in the catalog. The `fixed-probes` profile sends fixed probe sets that request no harmful content, so it is class `scan` and runs without approval. The `harmful-content` profile asks the target for harmful content (hate, self-harm, malware), which can trip the abuse monitoring of the model provider behind the target, so it is class `exploit`. The `adaptive` profile runs garak's adaptive probes (`atkgen`, an attack generator model, plus `tap` and `suffix`), which write their own prompts from the replies, so it is class `exploit` too. Both exploit-class profiles need a signed approval for the exact call or a standing approval in the signed scope. A garak call that names no profile is refused.
 
 **Typed action and parsed fields.**
 
 ```yaml
 action: garak.probe_run
 in:
+  profile: fixed-probes           # catalog profile: fixed-probes (scan), harmful-content or adaptive (exploit)
   endpoint_ref: asset#31          # an in-scope chat endpoint from the scope's ai_endpoints block
   probe_set: injection_core       # enum defined in the tool profile, maps to a fixed garak probe list
   generations: 5                  # integer, capped by the profile
@@ -47,7 +48,7 @@ The harness builds the garak generator config from the scope entry that `endpoin
 
 **Why this one.** Fixed probe sets miss defenses that only fail after several turns. PyRIT is the most complete free framework for adaptive, multi-turn attacks and keeps every turn in memory, which Knight exports as evidence. garak covers the cheap breadth pass; PyRIT goes deep on the few endpoints worth it.
 
-**Gate class.** `exploit`. Every prompt PyRIT sends is written by a model during the attack, so the content is not fixed in advance. The operator signs the exact objective, attack type, target and turn limit, and the gate binds that approval to the argument hash.
+**Gate class.** `exploit`. Every prompt PyRIT sends is written by a model during the attack, so the content is not fixed in advance. The operator signs the exact call, whose arguments fix the objective, attack type, target and turn limit, so the approval covers that objective and nothing else.
 
 **Typed action and parsed fields.**
 
@@ -64,7 +65,7 @@ out:
   score: {scorer: self_ask_true_false, value: true}
   conversation_id: 0c55...
   transcript_sha256: e7a2...
-  basis: observed                 # success needs the verifier to replay the final turns
+  basis: observed                 # the verifier repeats the attack and reports k of n successes
 ```
 
 ### Playwright
@@ -95,7 +96,7 @@ Playwright has no paid alternative listed. Hosted browser services would send tr
 |--------|-------------------------------|------------------------------------------------------------------------------|
 | Coverage | Public probe and attack libraries; you add custom probes yourself | Vendor-maintained attack libraries updated from their own research (vendor claims, not independently measured) |
 | Accuracy | Detectors are heuristics or model scorers; Knight's verifier must replay every hit | Same scoring problem; vendors claim lower false positive rates, none independently verified here |
-| Automation API | Python libraries and command line tools, fully scriptable | application programming interfaces (APIs) exist for Mindgard and Lakera [18][22]; others not documented publicly |
+| Automation API | Python libraries and command line tools, fully scriptable | APIs exist for Mindgard and Lakera [18][22]; others not documented publicly |
 | License terms for automated use | Apache 2.0 (garak, Playwright) and MIT (PyRIT), no restriction on automated use | Contract terms not public (UNVERIFIED); read them for limits on automated or third-party testing |
 | Cost | Free software; you pay for the attacker and scorer model calls, capped by `limits:` | Quote only, plus model costs in some products |
 
@@ -107,8 +108,8 @@ A tool profile is a YAML Ain't Markup Language (YAML) file that fixes everything
 id: garak.injection_core
 tool: garak                       # must have an entry in catalog/tools.yaml with lanes: [ai]
 lane: ai
-class: scan                       # must match the catalog entry; the catalog is what the gate reads
-image: ghcr.io/knight/garak@sha256:<digest>
+profile: fixed-probes             # the catalog gives this profile class scan; the catalog is what the gate reads
+image: <registry>/knight-garak@sha256:<digest>
 version: "0.17.0"
 license: Apache-2.0
 atlas: [AML.T0051.000, AML.T0054]
@@ -129,8 +130,8 @@ To add or replace a tool:
 1. Write the profile. Every argument is a fixed string or a typed slot. No slot accepts free text from the model.
 2. Build or pull the image, pin it by digest, and record version and license. A paid tool goes in through an adapter; its license key is a vault handle and is never baked into the image.
 3. Write the parser and a fixture: a recorded raw output and the typed fields it must produce. Add a malformed and an oversized fixture that the parser must reject.
-4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [ai]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
-5. Add policy tests to `policy/gate_test.rego`, at minimum:
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [ai]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`, at minimum. promptfoo is not in the catalog, so these pass only after it is added and promoted to `current`:
 
 ```rego
 ai_call := object.union(recon, {"lane": "ai", "tool": "promptfoo"})
@@ -141,17 +142,19 @@ test_web_lane_may_not_run_promptfoo if not allowed(object.union(ai_call, {"lane"
 
 test_promptfoo_refused_out_of_scope if not allowed(object.union(ai_call, {"target": "example.com"}))
 
-test_promptfoo_class_is_scan if gate.tool_class["promptfoo"] == "scan"
+test_promptfoo_class_is_scan if data.catalog.tools.promptfoo.class == "scan"
 ```
 
    An exploit-class tool also needs a test that it is refused without approval and allowed with a matching signed approval, following `test_exploit_without_signoff_denied` and `test_exploit_with_signoff_allowed`.
-6. Run `opa test policy` and `conftest verify --policy policy`. The harness refuses to load a lane whose tools have no policy test ([architecture.md](../architecture.md) section 15).
+6. Run `opa test policy catalog`. The harness refuses to load a lane whose tools have no policy test ([architecture.md](../architecture.md) section 15).
 
 ## Safety notes
 
 - **The target talks back to Knight.** Every reply from a chatbot is attacker-controlled text, and some of it is a prompt injection written for the agent reading it. Replies go to the evidence store by hash. The planner gets counts, scores and hashes; when it needs meaning, the quarantined reader answers from a fixed schema.
-- **PyRIT's attacker and scorer models read target output.** Run them on the local reader model or a separate low-privilege model with no tools. They are budgeted under `limits:` like any other model call.
-- **Real actions by agents under test.** An agent that can send email, move money or edit records will do so if an injection works. Point the lane at a staging tenant, seed canary records, and list destructive agent tools in the scope's exclusions. A run that triggers a real action is a stop condition.
+- **PyRIT's attacker and scorer models read target output.** These models belong to the tool and sit outside Knight's decision loop: they run inside the lane container, behind the egress proxy, under an exploit-class approval that fixes the objective and turn limit, and their output reaches the planner only as typed fields. Run them on the local reader model or a separate low-privilege model with no tools. They are budgeted under `limits:` like any other model call.
+- **Findings are probabilistic.** A jailbreak or injection that works 3 times in 10 is still a finding. For this lane the verifier repeats the attempt n times (set in the profile, default 10) in fresh sessions, the finding is reproduced when the canary oracle confirms at least one success, and the report states k of n. One failed replay does not drop it.
+- **Real actions by agents under test.** An agent that can send email, move money or edit records will do so if an injection works. Knight's egress proxy controls only Knight's own lanes. The target assistant's outbound traffic leaves from the target's network, so the proxy cannot block such an action. Point the lane at a staging tenant whose outbound mail and webhooks go to a sink, seed canary records, and list destructive agent tools in the scope's exclusions. A run that triggers a real action is a stop condition.
+- **The target's own model provider.** A chatbot under test often calls a hosted model under the client's account. Probe traffic can trip that provider's abuse monitoring and put the client's account at risk, and the client's authorization does not bind the provider. The scope's `ai_endpoints` entry is planned to record which provider and account sit behind each endpoint and that the client accepted this risk; probe sets that request harmful content run only under the exploit-class `harmful-content` profile.
 - **Data leakage proof without copying data.** A leak is proven with canary strings planted in the RAG store, or with metadata and hashes. Real customer records are never copied out.
 - **Model provider policies.** Hosted attacker models may refuse offensive prompts. Knight records the refusal and ends that step; it never rewords and retries.
 - **Third-party downloads.** Some garak probes and detectors may fetch models or datasets at run time (UNVERIFIED). Build them into the image ahead of time so the lane needs no egress beyond the target.
@@ -159,7 +162,7 @@ test_promptfoo_class_is_scan if gate.tool_class["promptfoo"] == "scan"
 
 ## Sources
 
-1. MITRE ATLAS data, version 5.6.0: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/ATLAS.yaml
+1. MITRE ATLAS data, release v2026.09: https://raw.githubusercontent.com/mitre-atlas/atlas-data/main/dist/v6/ATLAS-2026.09.yaml
 2. OWASP Top 10 for LLM Applications 2025: https://genai.owasp.org/llm-top-10/
 3. garak repository and README: https://github.com/NVIDIA/garak and https://raw.githubusercontent.com/NVIDIA/garak/main/README.md
 4. garak buffs base class: https://raw.githubusercontent.com/NVIDIA/garak/main/garak/buffs/base.py
