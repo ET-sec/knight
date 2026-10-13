@@ -60,7 +60,7 @@ jobs:
           echo "${SHA256}  gitleaks.tgz" | sha256sum -c -
           tar -xzf gitleaks.tgz gitleaks
       - name: Scan full history for secrets
-        run: ./gitleaks git . --redact --no-banner
+        run: ./gitleaks git . --redact --no-banner --config .gitleaks.toml
 
   workflow-audit:
     runs-on: ubuntu-latest

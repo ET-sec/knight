@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Refuses a commit whose author, committer or co-author is not on the approved
+# list in .githooks/authors.allow (gitignored) or KNIGHT_AUTHORS_OK.
+set -euo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+ok="${KNIGHT_AUTHORS_OK:-}"
+[ -f "$ROOT/.githooks/authors.allow" ] && ok="$ok $(grep -vE '^\s*(#|$)' "$ROOT/.githooks/authors.allow" | tr '\n' ' ')"
+[ -z "${ok// /}" ] && exit 0   # contributors without a list are checked in CI by the reviewer
+check() { case " $ok " in *" $1 "*) ;; *) echo "commit-msg: BLOCKED, identity '$1' is not approved"; exit 1;; esac; }
+check "$(git var GIT_AUTHOR_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
+check "$(git var GIT_COMMITTER_IDENT | sed -E 's/.*<(.*)>.*/\1/')"
+{ grep -iE '^co-authored-by:' "$1" || true; } | sed -E 's/.*<(.*)>.*/\1/' | while read -r e; do check "$e"; done

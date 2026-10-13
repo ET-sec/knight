@@ -1,1 +1,3 @@
 node_modules/
+.gitleaks.local.toml
+.githooks/authors.allow
