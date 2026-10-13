@@ -162,7 +162,7 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 | Lane | Target surface | Default tools (free) |
 |------|----------------|----------------------|
 | scout | Hosts, services, DNS, certs, public org signals | nmap, subfinder, dnsx, testssl.sh |
-| web | Web apps, APIs, GraphQL | ZAP, Burp (verify), schemathesis |
+| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, Burp (verify), schemathesis, Playwright |
 | identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, BloodHound CE |
 | ai | Chatbots, RAG, agents | garak, PyRIT |
 | mcp | MCP servers and clients | mcp-scan, MCP fuzz harness |
@@ -172,6 +172,26 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 | re | Binaries, apps, firmware (isolated VM) | REA, Ghidra |
 
 Paid alternatives, swap instructions and adapter interface: `docs/TOOLS.md`.
+
+### Browser control (Playwright)
+
+Some targets can only be tested through a real browser: single-page apps that build pages in JavaScript, login flows with redirects and multi-factor prompts, chat interfaces, and bugs that only fire in the DOM. The web lane runs Playwright with headless Chromium for these. The ai lane uses the same profile to drive chatbot interfaces.
+
+What the browser is used for:
+- Logging in as each test account in the scope's `accounts:` block (credentials come from vault handles) and replaying each role's requests as every other role, to find access control bugs.
+- Crawling pages that ZAP's spider cannot render, and feeding discovered endpoints back to ZAP.
+- Walking OAuth, OIDC and SAML flows step by step for the identity lane.
+- Confirming DOM-based XSS and client-side bugs for the verifier.
+- Screenshots, HAR files and DOM snapshots as evidence.
+
+How it is contained:
+- Typed actions only: `open(url_ref)`, `login(account_ref)`, `click(selector_ref)`, `fill(field_ref, value_ref)`, `capture()`. The model never writes JavaScript for the browser to run.
+- Every URL must resolve to an in-scope target; all browser traffic goes through the egress proxy.
+- A fresh browser context per job: no saved profile, no extensions, no password manager, downloads and file uploads off unless the scope allows them.
+- Page content is target data. It reaches the planner only through parsers and the quarantined reader, never as raw text.
+- The browser runs inside the lane container with the same seccomp profile, memory cap and timeout as any other tool.
+
+Knight never drives the operator's own browser. Its browser is disposable and lives only inside the lane.
 
 ## 11. Telemetry
 
