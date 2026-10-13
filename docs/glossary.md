@@ -1,6 +1,6 @@
 # Glossary
 
-Terms used across Knight's docs, in plain English.
+Terms used across Knight's docs, in plain English. Acronyms in this table: virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC).
 
 | Term | Meaning |
 |------|---------|
@@ -9,7 +9,7 @@ Terms used across Knight's docs, in plain English.
 | Joust | Comparing what Knight did with what the defender detected, step by step |
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
 | Harness | The code loop that takes a model's proposed action, checks it, runs the tool, and stores the result. The only code that runs tools |
-| Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and it is the only thing that allows or refuses a call |
+| Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
 | Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the proposed job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
 | Decision record | The record written for each decision: options, scores, arguments, choice, reason |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
@@ -21,7 +21,7 @@ Terms used across Knight's docs, in plain English.
 | OPA | Open Policy Agent, a general policy engine. Policies are written in Rego |
 | MCP | Model Context Protocol, a standard way for models to discover and call tools |
 | mTLS | Mutual Transport Layer Security (TLS): both sides of a connection prove their identity with certificates |
-| SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://knight/lane/web`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. Think single sign-on for machines |
+| SPIFFE / SPIRE | SPIFFE is a standard for naming software identities (for example `spiffe://knight/lane/web`). SPIRE is the server that checks a workload is what it claims and issues it short-lived certificates. |
 | Vault | HashiCorp's secrets manager |
 | Envoy | A network proxy; Knight uses it to control and record outbound traffic in team mode |
 | OIDC / SAML | Standard single sign-on protocols used by Okta, Entra ID, Google and Keycloak |
@@ -46,7 +46,7 @@ Terms used across Knight's docs, in plain English.
 | Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
 | `model_policy` | The scope field that limits which model providers an engagement may use |
 | Tester of record | The named, qualified person who validates findings and signs the report |
-| Planner | The model role that ranks and proposes jobs by reference; it holds no tools |
+| Planner | Code that classifies and scores findings and builds the attack graph, plus one model call that picks the next job from the ranked list by reference; it holds no tools |
 | Verifier | The component that reproduces each finding with a second tool against fixed criteria |
 | Attempt log | Every step tried, including failures and findings the verifier could not reproduce |
 | Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |

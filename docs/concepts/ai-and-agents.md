@@ -6,7 +6,7 @@ Organizations now put large language models (LLMs) in front of customers and ins
 
 An attacker cares for two reasons. First, the model's input is a new attack surface where the attack is written in plain words, and the model cannot reliably tell instructions from data. Second, once a model can call tools, a manipulated model can do things: send email, query databases, change records, call other services. The question for an artificial intelligence (AI) system is rarely "can I make the model say something odd" and usually "what can I make this system do, and with whose permissions."
 
-This page matters twice for Knight. Knight tests AI systems through its ai lane, and Knight is itself an AI agent that reads hostile data from its targets, so the same attacks apply to it.
+This page applies to Knight in two ways. Knight tests AI systems through its ai lane, and Knight is itself an AI agent that reads hostile data from its targets, so the same attacks apply to it.
 
 ## What an LLM is, in operational terms
 
@@ -65,7 +65,7 @@ goal -> model proposes a tool call -> harness checks it -> harness runs the tool
      -> result goes back into the context -> model proposes the next step -> ...
 ```
 
-The harness, not the model, decides what the agent can actually do. Two agents with the same model can have very different risk depending on what their harnesses allow. When testing an agent, the questions are about the harness: which tools are exposed, with what permissions, with what validation, and which actions require a human.
+The harness decides what the agent can do. Two agents with the same model can have very different risk depending on what their harnesses allow. When testing an agent, the questions are about the harness: which tools are exposed, with what permissions, with what validation, and which actions require a human.
 
 > **In Knight:** Knight's harness is the only code path that runs tools. Each proposal goes through a schema check, a taint check, the policy gate and a budget check before execution, and the result returns to the model as typed fields (architecture.md section 3; glossary, "Harness").
 

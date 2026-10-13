@@ -40,7 +40,7 @@ The gate checks the window on its own clock. A call one second after `window.end
 | Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | `[list]` | `targets` |
 | For each target, who owns or controls it? | `[list]` | Checked against the third-party checklist |
 
-Each tool call names one host. The harness expands ranges into one call per host so exclusions and decoys are checked for every address.
+Each tool call names one host. The harness will expand ranges (M1) into one call per host so exclusions and decoys are checked for every address.
 
 ## 5. Exclusions
 

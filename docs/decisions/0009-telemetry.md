@@ -17,7 +17,7 @@ Research recommended keeping the first run free of extra services and treating a
 
 1. Knight emits OTel spans using the GenAI semantic conventions, now maintained in their own repository ([semantic-conventions-genai](https://github.com/open-telemetry/semantic-conventions-genai)). Knight pins the convention version it emits and records it in each run.
 2. **Default (solo):** spans go to a local JSONL file per run, read with `knight trace <run>`. No extra services.
-3. **Optional:** any OTel exporter. Langfuse is the recommended viewer; Datadog, Honeycomb, Grafana Tempo and others work through the same exporter. This is configuration, not code.
+3. **Optional:** any OTel exporter. Langfuse is the recommended viewer; Datadog, Honeycomb, Grafana Tempo and others work through the same exporter. Choosing a backend is a configuration setting.
 4. **The audit chain is separate.** It is a hash-chained, append-only table in Postgres ([0004](0004-database.md)), always on, never sampled, and independent of any trace backend. In team mode it can also be exported to a SIEM. A standalone `knight verify-chain` script checks it without trusting Knight.
 5. Span attributes carry evidence hashes and references, not raw target content or secrets, so a trace backend never becomes a second copy of client data.
 

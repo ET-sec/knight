@@ -121,7 +121,7 @@ The specification requires clients that offer one-click local server setup to sh
 
 ### Also in scope: exposed and unauthenticated endpoints
 
-MCP endpoints and agent platforms are found by scanning, not by prompting: nginx-ui shipped an MCP endpoint with no authentication, CVE-2026-33032 ([AuthZed timeline](https://authzed.com/blog/timeline-mcp-breaches)), and the n8n workflow platform had an unauthenticated RCE through a webhook, CVE-2026-21858 ([Rapid7](https://www.rapid7.com/blog/post/etr-ni8mare-n8scape-flaws-multiple-critical-vulnerabilities-affecting-n8n/)). These belong to the scout lane's fingerprints and the infra lane's templates (OWASP MCP09 shadow MCP servers).
+MCP endpoints and agent platforms are found by network scanning: nginx-ui shipped an MCP endpoint with no authentication, CVE-2026-33032 ([AuthZed timeline](https://authzed.com/blog/timeline-mcp-breaches)), and the n8n workflow platform had an unauthenticated RCE through a webhook, CVE-2026-21858 ([Rapid7](https://www.rapid7.com/blog/post/etr-ni8mare-n8scape-flaws-multiple-critical-vulnerabilities-affecting-n8n/)). These belong to the scout lane's fingerprints and the infra lane's templates (OWASP MCP09 shadow MCP servers).
 
 ## What the assessor captures at each stage
 

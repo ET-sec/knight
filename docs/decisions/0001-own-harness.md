@@ -8,7 +8,7 @@ Acronyms: large language model (LLM), Open Policy Agent (OPA), Model Context Pro
 
 Every safety property Knight claims depends on one rule: only the harness runs tools. A model can propose a call, and code decides whether it runs. The harness checks each proposal against a schema, the taint and reference rules, the OPA gate and the budget, then runs the tool itself with a fixed argument vector, stores the evidence and writes the audit chain ([architecture.md section 3](../architecture.md#3-the-harness-loop)).
 
-Research for Knight found that no model-level defense against prompt injection survives an adaptive attacker, and that the designs that hold up do so because they move control out of the model ([research 04](../research/04-ai-agent-security.md)). Whoever owns the loop that turns a model's output into a tool call owns Knight's safety.
+Research for Knight found that no model-level defense against prompt injection survives an adaptive attacker, and that the designs that hold up do so because they move control out of the model ([research 04](../research/04-ai-agent-security.md)). Knight's safety depends on the code that turns a model's output into a tool call.
 
 Three ways to get that loop were on the table.
 

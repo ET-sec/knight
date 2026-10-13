@@ -15,6 +15,7 @@ default allow := false
 allow if {
 	well_formed
 	authorized
+	scope_lists_sound
 	not halted
 	engagement_matches
 	lane_may_use_tool
@@ -56,6 +57,7 @@ call_class := tools[input.tool].profiles[input.profile] if {
 call_class := tools[input.tool].class if {
 	tool_runnable
 	not tools[input.tool].profiles
+	object.get(input, "profile", "") == ""
 }
 
 free_classes := {"recon", "scan", "analyze", "verify"}
@@ -100,7 +102,10 @@ missing contains f if {
 
 # The harness verifies the signature over the scope file and sets
 # `signature_verified`; the gate refuses any scope it has not verified.
-auth := data.scope.authorization
+auth := a if {
+	a := data.scope.authorization
+	is_object(a)
+} else := {}
 
 authorized if {
 	auth.signature_verified == true
@@ -126,7 +131,7 @@ authorized if {
 
 nonempty(v) if {
 	is_string(v)
-	v != ""
+	trim_space(v) != ""
 }
 
 # Self-owned scopes are limited to loopback, the bundled lab, and private
@@ -237,8 +242,42 @@ target_is_decoy if {
 matches_entry_or_address(e) if matches(e)
 
 matches_entry_or_address(e) if {
-	some addr in object.get(object.get(data.scope, "resolved", {}), canonical(e), [])
+	some name, addrs in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
+	some addr in addrs
 	matches(addr)
+}
+
+# Exclusions, decoys and resolved addresses can only take calls away, so a
+# missing list or an entry the gate cannot parse refuses the whole scope
+# instead of silently widening it.
+valid_entry(e) if {
+	c := canonical(e)
+	hostname(c)
+	not regex.match(`^[0-9.]+$`, c)
+}
+
+valid_entry(e) if {
+	c := canonical(e)
+	is_ip(split(c, "/")[0])
+	net.cidr_is_valid(net_of(c))
+}
+
+scope_lists_sound if {
+	is_array(data.scope.excluded)
+	is_array(data.scope.flagged_decoys)
+	every e in array.concat(data.scope.excluded, data.scope.flagged_decoys) {
+		valid_entry(e)
+	}
+	resolved := object.get(data.scope, "resolved", {})
+	is_object(resolved)
+	every _, addrs in resolved {
+		is_array(addrs)
+		every a in addrs {
+			valid_entry(a)
+			is_ip(split(canonical(a), "/")[0])
+		}
+	}
 }
 
 # --- state and time ----------------------------------------------------------
@@ -275,6 +314,7 @@ approved if {
 	a.tool == input.tool
 	object.get(a, "profile", "") == object.get(input, "profile", "")
 	canonical(a.target) == target
+	nonempty(a.args_sha256)
 	a.args_sha256 == input.args_sha256
 	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
 }
@@ -296,7 +336,42 @@ deny contains msg if {
 	msg := sprintf("missing or empty field %q", [f])
 }
 
-deny contains "scope is not authorized: unsigned, unknown mode, missing proof, or a self-owned target outside the allowed ranges" if not authorized
+# Authorization reasons name the one condition that failed.
+modes := {"letter", "internal", "self_owned"}
+
+deny contains "scope signature has not been verified" if not object.get(auth, "signature_verified", false) == true
+
+deny contains msg if {
+	not object.get(auth, "mode", "") in modes
+	msg := sprintf("authorization mode %q is not letter, internal or self_owned", [object.get(auth, "mode", "missing")])
+}
+
+deny contains "letter mode needs letter_sha256" if {
+	auth.mode == "letter"
+	not nonempty(object.get(auth, "letter_sha256", ""))
+}
+
+deny contains "internal mode needs an approver and a ticket" if {
+	auth.mode == "internal"
+	not internal_proof
+}
+
+internal_proof if {
+	nonempty(object.get(auth, "approver", ""))
+	nonempty(object.get(auth, "ticket", ""))
+}
+
+deny contains "self_owned mode needs an owner_statement" if {
+	auth.mode == "self_owned"
+	not nonempty(object.get(auth, "owner_statement", ""))
+}
+
+deny contains msg if {
+	auth.mode == "self_owned"
+	some t in data.scope.targets
+	not self_owned_target(t)
+	msg := sprintf("scope target %q is outside the self_owned limits (loopback, .lab.test, or an owned private range of /24 or smaller with its own statement)", [t])
+}
 
 deny contains "engagement halted by kill switch" if halted
 
@@ -321,8 +396,46 @@ deny contains msg if {
 
 deny contains msg if {
 	present("tool")
-	not call_class
-	msg := sprintf("tool %q is unknown, not runnable, or has no class for profile %q", [input.tool, object.get(input, "profile", "")])
+	not tools[input.tool]
+	msg := sprintf("tool %q is not in the catalog", [input.tool])
+}
+
+deny contains msg if {
+	present("tool")
+	tools[input.tool]
+	not tool_runnable
+	msg := sprintf("tool %q has status %q, which the gate refuses", [input.tool, object.get(tools[input.tool], "status", "missing")])
+}
+
+deny contains msg if {
+	tool_runnable
+	tools[input.tool].profiles
+	not present("profile")
+	msg := sprintf("tool %q needs a profile", [input.tool])
+}
+
+deny contains msg if {
+	tool_runnable
+	tools[input.tool].profiles
+	present("profile")
+	not tools[input.tool].profiles[input.profile]
+	msg := sprintf("tool %q has no profile %q", [input.tool, input.profile])
+}
+
+deny contains "scope excluded, flagged_decoys or resolved is missing or holds an entry the gate cannot parse" if not scope_lists_sound
+
+deny contains msg if {
+	tool_runnable
+	not tools[input.tool].profiles
+	object.get(input, "profile", "") != ""
+	msg := sprintf("tool %q has no profiles, so profile %v is refused", [input.tool, input.profile])
+}
+
+deny contains msg if {
+	tool_runnable
+	not tools[input.tool].profiles
+	not tools[input.tool].class
+	msg := sprintf("tool %q has no risk class in the catalog", [input.tool])
 }
 
 deny contains msg if {

@@ -8,48 +8,52 @@ Knight is an open source red team agent for authorized security testing, in the 
 
 | Component | State |
 |-----------|-------|
-| Policy gate ([policy/gate.rego](policy/gate.rego)) reading the tool catalog ([catalog/tools.yaml](catalog/tools.yaml)) | Built and tested in CI |
-| Harness, lab, scout lane | Next milestone (M1) |
+| Policy gate ([policy/gate.rego](policy/gate.rego)) reading the tool catalog ([catalog/tools.yaml](catalog/tools.yaml)) | Built and tested in continuous integration (CI) |
+| Harness, lab, scout lane | Next milestone, M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
 See the gate refuse a call (needs [Open Policy Agent](https://www.openpolicyagent.org/docs/latest/#running-opa)):
 
 ```sh
-opa test policy catalog
-echo '{"engagement":"lab-001","run_id":"r1","lane":"web","tool":"metasploit","target":"example.com"}' > call.json
-opa eval -f pretty -d policy -d catalog -d examples/scope/lab.yaml -i call.json 'data.knight.gate.deny'
+opa test policy catalog examples/scope
+echo '{"engagement":"lab-001","run_id":"r1","lane":"web","tool":"metasploit","target":"example.com"}' > /tmp/call.json
+opa eval -f pretty -d policy -d catalog -d examples/scope -i /tmp/call.json 'data.knight.gate.deny'
 ```
 
-The gate answers with every reason: the scope has not been signature checked, the web lane may not use Metasploit, Metasploit has no class without a profile, and example.com is not in scope.
+The gate answers with four reasons: the scope signature has not been verified (the example never claims a verified signature, because only the harness may set that flag), the web lane may not use Metasploit, Metasploit needs a profile, and example.com is not in scope.
+
+To see it allow a call, mark the scope verified the way the harness will, and send an in-scope recon call:
+
+```sh
+echo '{"scope":{"authorization":{"signature_verified":true}}}' > /tmp/verified.json
+echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test"}' > /tmp/ok.json
+opa eval -f pretty -d policy -d catalog -d examples/scope -d /tmp/verified.json -i /tmp/ok.json 'data.knight.gate.allow'
+```
+
+It prints `true`.
 
 ## Why the design is built this way
 
-- **The model proposes, code disposes.** No model calls a tool. Code checks every proposal against the gate and runs the tool itself.
-- **Assume the model will be fooled.** Every safety property holds when the model follows a planted instruction, because none of them live in the model.
-- **A person signs what matters.** Exploit steps, findings and the report need a named human.
+- **Code decides what runs.** No model will call a tool. Code checks every proposal against the gate and runs the tool itself.
+- **Safety does not depend on the model.** Every safety property is designed to hold when the model follows a planted instruction, because none of them live in the model.
+- **Exploit steps, findings and the report need a named human.**
 
 Read [how Knight decides](docs/how-knight-decides.md) for which choices are code, formula, model or person.
 
 ## Install
 
-Knight has no release yet. From milestone M1 it installs from the Python Package Index under the distribution name `knightsec`, because `knight` is taken there by an unrelated project. The command you run is `knight`.
-
-```sh
-pip install knightsec   # from M1
-knight lab up
-knight run --scope examples/scope/lab.yaml
-```
+Nothing installs yet. The gate runs with Open Policy Agent alone, as shown above. The harness and the `knight` command arrive in milestone M1 as the Python package `knightsec`, because `knight` is taken on the Python Package Index.
 
 ## Documents
 
-Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md).
+Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md).
 
 ## Responsible use
 
-Knight is for authorized security testing only. Use it only against systems you own or have written permission to test from someone with the authority to grant it, and only within that permission's scope and time window. Unauthorized testing is illegal in most countries. You are responsible for following the law where you and your targets are, your contract, the terms of any cloud, SaaS or model provider involved, and the licenses of the tools Knight runs.
+Knight is for authorized security testing only. Use it only against systems you own or have written permission to test from someone with the authority to grant it, and only within that permission's scope and time window. Unauthorized testing is illegal in most countries. You are responsible for following the law where you and your targets are, your contract, the terms of any cloud, software as a service (SaaS) or model provider involved, and the licenses of the tools Knight runs.
 
-The gate refuses any call without a matching, signature-checked scope, and the design has no override ([decision 0008](docs/decisions/0008-no-master-override.md)). Read [DISCLAIMER.md](DISCLAIMER.md) and [LIMITATIONS.md](LIMITATIONS.md) before use. Knight is not legal advice, and its templates are not a substitute for counsel.
+The gate refuses any call unless the scope is marked signature-verified. The harness will set that mark from M1; until then nothing checks the signature ([LIMITATIONS.md](LIMITATIONS.md)). The design has no override ([decision 0008](docs/decisions/0008-no-master-override.md)). Read [DISCLAIMER.md](DISCLAIMER.md) and [LIMITATIONS.md](LIMITATIONS.md) before use. Knight is not legal advice, and its templates are not a substitute for counsel.
 
 Report vulnerabilities in Knight itself privately, as described in [SECURITY.md](SECURITY.md).
 

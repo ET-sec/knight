@@ -6,7 +6,7 @@ Acronyms used in this file: Open Policy Agent (OPA), continuous integration (CI)
 
 Status key:
 
-- **auto**: a test or CI check that exists today runs on every pull request. The "How verified" column names it.
+- **auto**: a test or CI check that exists today runs on every pull request, or on the weekly schedule where the row says so. The "How verified" column names it.
 - **manual**: a person reviews it each release.
 - **planned**: no check exists yet. The column names the milestone that adds it, or says none is set.
 
@@ -49,7 +49,9 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Each call names one host; a range or a prefixed address in a call is refused | auto | `policy` job |
 | Hostnames, IP addresses and CIDR ranges are matched in canonical form, including different spellings of the same IPv6 address | auto | `policy` job |
 | Exclusions and decoys win over targets | auto | `policy` job |
-| Excluded and decoy hostnames are also refused by their resolved addresses | planned | No milestone set; needs the `resolved` field in [scope.md](scope.md) |
+| Excluded and decoy hostnames are also refused by their resolved addresses | auto | policy job |
+| A missing or unparseable exclusion, decoy or resolved list refuses the scope | auto | policy job |
+| A per-call approval must carry an argument hash, and a profile on a tool without profiles is refused | auto | policy job |
 | Capture class tools run only on segments listed under `capture` and only with an approval | auto | `policy` job |
 | Each capture segment has a recorded owner consent reference | planned | M6, with the capture lane |
 | Captured payloads are encrypted at rest, personal data is redacted from reports, and raw captures are destroyed at the end of retention | planned | M6 |
@@ -101,7 +103,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit` |
 | Node dependencies and the Knight package's own dependencies are pinned by version and hash | planned | M1 |
 | Container images are pinned by digest and their signatures verified | planned | M1 |
-| Releases are signed, with an SBOM and build provenance | planned | M4 |
+| Releases are signed, with an SBOM and build provenance | planned | No milestone set ([team-mode.md](team-mode.md)) |
 | Every tool in the catalog has been reviewed within its review period | auto | Weekly scheduled `repo-checks` run with `--strict-freshness` |
 
 ## 8. Repository

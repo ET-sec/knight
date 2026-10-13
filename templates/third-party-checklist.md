@@ -56,7 +56,7 @@ Many SaaS vendors forbid customer testing or allow it only under a written proce
 
 Two kinds of model provider can be involved.
 
-**Knight's own models.** Knight sends typed fields, never raw target text, to the planner model the operator configures. If that model is hosted, the provider sees derived client data.
+**Knight's own models.** Knight is designed to send typed fields, never raw target text, to the planner model the operator configures. If that model is hosted, the provider sees derived client data.
 
 | Item | Answer |
 |------|--------|

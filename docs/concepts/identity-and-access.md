@@ -162,7 +162,7 @@ Security Assertion Markup Language (SAML) 2.0 is an older single sign-on standar
 
 SAML bugs usually come from XML processing: **signature wrapping** (the SP checks the signature on one element but reads the user identity from another, unsigned one), accepting unsigned assertions, missing audience or expiry checks, XML external entity (XXE) parsing, and comments or whitespace that make different parsers read different user names.
 
-> **In Knight:** The identity lane covers SAML flows. Knight itself accepts SAML only through the IdP's OIDC bridge, so its own code never parses SAML XML (architecture.md section 17).
+> **In Knight:** The identity lane covers SAML flows. In team mode, Knight itself accepts SAML only through the IdP's OIDC bridge, so its own code never parses SAML XML ([team-mode.md](../team-mode.md)).
 
 ## Directory services, briefly
 

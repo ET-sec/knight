@@ -30,7 +30,7 @@ Solo mode states what it gives up: no separation between operator and approver, 
 
 **A single minimal mode.** Why not: consultants and internal red teams need separation of duties, central identity and a two-person rule; regulated engagements expect them.
 
-**A third, enterprise mode** (high availability, multi-tenant isolation, SIEM-native deployment, commercial support hooks). Why not: there is no enterprise user yet to design against, and every mode doubles the test matrix for each interface. Team mode already covers the controls that matter for a regulated engagement; the parts an enterprise might add (replicated API servers, row-level tenant isolation, break-glass accounts) are listed under 'Later' in the roadmap and can be added as team-mode options behind the same interfaces when a real user asks.
+**A third, enterprise mode** (high availability, multi-tenant isolation, SIEM-native deployment, commercial support hooks). Why not: there is no enterprise user yet to design against, and every mode doubles the test matrix for each interface. Team mode already covers the controls that matter for a regulated engagement; the parts an enterprise might add (replicated API servers, row-level tenant isolation, break-glass accounts) are described in [team-mode.md](../team-mode.md) and can be added as team-mode options behind the same interfaces when a real user asks.
 
 ## Consequences
 

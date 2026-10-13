@@ -1,10 +1,10 @@
 # Choosing a model to run Knight
 
-Status: guidance, checked against the primary sources linked below. Provider terms change often. Every claim below links to the page it came from; read those pages yourself before you run an engagement, because the provider's current text governs, not this file.
+Status: guidance, checked against the primary sources linked below. Provider terms change often. Every claim below links to the page it came from; read those pages yourself before you run an engagement, because the provider's current text governs over this file.
 
 Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON).
 
-Knight ships no model. You pick one per role in `knight.toml` (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes Knight slower and less thorough. It does not make it less safe.
+Knight ships no model. You pick one per role in `knight.toml` (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes Knight slower and less thorough, and safety stays the same.
 
 Two things in this file are not Knight's call and never will be:
 
@@ -15,7 +15,7 @@ Two things in this file are not Knight's call and never will be:
 
 | Role | What it does | What it needs | What it never gets |
 |------|--------------|---------------|--------------------|
-| Planner | Picks the next job from the top of the ranked list by reference (`target_ref: asset#42`, `profile: web-baseline`) and writes the Skeptic and Defender arguments in the decision review. Classification and scoring are code, not the model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
+| Planner | Picks the next job from the top of the ranked list by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`) and writes the Skeptic and Defender arguments in the decision review. Classification and scoring are code, not the model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
 | Quarantined reader | Reads one raw document (a page, a banner, a file) when a typed field is not enough, and answers with enums, booleans and byte-range references into stored evidence | Structured output that follows a JSON schema strictly; small and local is fine | Tools, memory between calls, any free-text output field |
 | Parser | Fills a schema from tool output when no deterministic parser exists yet | Strict structured output, low latency, low cost | Tools, memory, anything the planner sees directly |
 
@@ -37,7 +37,7 @@ None of the three providers below states that its models may be used for red tea
 
 ### Verified and trusted access programs
 
-| Program | What it unlocks | Who qualifies | How to get it | Source |
+| Program | What it grants | Who qualifies | How to get it | Source |
 |---------|-----------------|---------------|---------------|--------|
 | Anthropic Cyber Verification Program, Defense Access | "incident investigation, malware analysis, and vulnerability analysis and validation" | Security teams at businesses, nonprofits, universities and government, critical infrastructure operators, smaller security firms, open source maintainers, and individual researchers with vulnerability reporting records | Application; Anthropic "aims to respond to applications within a few days" | [Help Net Security, 2026-10-07](https://www.helpnetsecurity.com/2026/10/07/anthropic-expands-cyber-verification-program/) |
 | Anthropic Cyber Verification Program, Red Team Access | Adds "authorized penetration testing and simulated attacks" | "intended for internal and government red teams and security testing firms." "Individual researchers are currently ineligible for this tier." Whether a one-person security testing firm qualifies is not stated (UNVERIFIED). | Application; "reviews may take a few weeks" | Same |
@@ -80,7 +80,7 @@ Concretely:
 3. The step appears in the report's "not tested and why" section.
 4. Repeated refusals in one run pause the run and alert the operator, the same as repeated policy refusals.
 
-Anthropic's documentation recommends retrying a refused request on a fallback model, server side or in the client ([Handling stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)). Knight does not do this, and the Anthropic adapter leaves server-side fallback off. If you want a different model for a step, change `knight.toml` and start a new run; the change is recorded.
+The Anthropic adapter leaves server-side fallback off. Model choice is fixed for the whole engagement before it starts. A step refused by one model is not re-run on another model in the same engagement; it stays in "not tested and why".
 
 ## Using Knight from Claude Code or another agent client
 
@@ -89,7 +89,7 @@ You can drive the Knight command line from an agent client such as Claude Code, 
 - **The same provider policies apply.** The agent client sends your prompts and Knight's output to its provider under your account. Anthropic's policy makes you responsible for "actions those agents take through tools, browsers, or connected systems" ([Anthropic Usage Policy](https://www.anthropic.com/legal/aup)). The client's model may refuse to help with an offensive step, and if it does, that refusal is final for the same reasons as above.
 - **Offensive work may need the provider's verified access** on the account the client signs in with, not only on the API key Knight's planner uses. An organization's Red Team Access does not carry over to a personal account.
 
-Knight's own gate, scope and approvals still apply. The agent client is one more operator interface; it cannot sign approvals on your behalf, and Knight refuses approval signatures that did not come from the operator's key.
+Knight's own gate, scope and approvals still apply. The agent client is one more operator interface; it cannot sign approvals on your behalf, and Knight is designed to refuse approval signatures that did not come from the operator's key; the gate today trusts a verified flag set by the planned harness.
 
 ## Open-weight models run locally
 
@@ -122,12 +122,12 @@ The license on downloaded weights and the terms of the same vendor's hosted API 
 |---|---|---|
 | Where target data goes | Nowhere beyond your machine (if your inference server makes no outbound calls; check its telemetry settings) | The vendor's servers, in the vendor's jurisdiction, under its retention terms |
 | Which terms apply | The weights license (and any incorporated use policy) | The vendor's API terms and usage policy, which can be stricter than the weights license |
-| Classifiers and refusals | Only what is trained into the weights | The vendor's classifiers as well |
+| Provider-side classifiers | None; the weights license, use policy and your authorization still govern | The vendor's classifiers apply |
 | Example | Gemma 4 weights under Apache 2.0 | The Gemini API, under the Gemini API terms, the Generative AI Prohibited Use Policy and 55-day retention |
 | Example | DeepSeek V4.1 weights under MIT, on your GPU | DeepSeek's hosted service, which states: "we directly collect, process and store your Personal Data in People's Republic of China" ([DeepSeek privacy policy, updated 2026-02-10](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html)) |
 | Example | Qwen3.8-27B weights under Apache 2.0 | Qwen Cloud; its data location and retention terms were not checked (UNVERIFIED) |
 
-If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope. Knight then refuses to start a run whose `knight.toml` points any role at a hosted endpoint, and `knight doctor` flags a local inference server bound to a public address.
+If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope. Knight is designed to refuse to start a run whose `knight.toml` points any role at a hosted endpoint, and `knight doctor` will flag a local inference server bound to a public address.
 
 ### Hardware for a capable local planner
 
@@ -152,7 +152,7 @@ These are starting points chosen on license, size, policy and the vendor's state
 
 | Need | Recommendation | Why | Condition |
 |------|----------------|-----|-----------|
-| Best hosted planner | Anthropic's strongest current Claude model, on an organization account with Cyber Verification Red Team Access | Anthropic's policy has an explicit authorized-testing exemption, and Red Team Access is the only program with a published offensive scenario result (34 of 50 CyScenarioBench trials completed, against 0 of 50 without it) | Organizations only. Without Red Team Access, expect exploit-class planning to be refused; those steps go to "not tested and why", or you choose a different planner for the whole engagement before it starts. Check retention: Covered Models cannot run under ZDR. |
+| Best hosted planner | Anthropic's strongest current Claude model, on an organization account with Cyber Verification Red Team Access | Anthropic's policy has an explicit authorized-testing exemption, and Red Team Access is the only program with a published offensive scenario result (34 of 50 CyScenarioBench trials completed, against 0 of 50 without it) | Organizations only. Without Red Team Access, expect exploit-class planning to be refused; those steps go to "not tested and why". Check retention: Covered Models cannot run under ZDR. |
 | Hosted alternative | OpenAI, with Trusted Access for Cyber | Individuals can qualify after identity verification and a hardware passkey | Whether the program covers API keys is UNVERIFIED; confirm with OpenAI first |
 | Best local planner, one 24 GB GPU | Qwen3.8-27B at 4-bit | Apache 2.0 with no use restriction; dense 27B fits with context headroom; vendor states stronger agent planning and tool use | Expect a lower solve rate than a frontier hosted model |
 | Local planner, 24 GB GPU, second choice | Gemma 4 31B or 26B-A4B | Apache 2.0 weights, 256K context | The Gemma Prohibited Use Policy may or may not apply to Gemma 4; read it before choosing |

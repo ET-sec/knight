@@ -4,7 +4,7 @@ Knight follows the [Contributor Covenant, version 2.1](https://www.contributor-c
 
 ## Expected behavior
 
-- Be respectful and assume good intent. Disagree with ideas, not people.
+- Be respectful and assume good intent. Criticize the work, and leave the person out of it.
 - Give and accept direct technical feedback.
 - Credit other people's work, including the reporters of security issues.
 - Help newcomers find the docs before telling them to read the docs.

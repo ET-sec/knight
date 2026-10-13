@@ -2,9 +2,9 @@
 
 Status: design. Nothing here is claimed as built unless the milestone table in [roadmap.md](roadmap.md) says so. Standards language follows [standards.md](standards.md); decision logic is in [how-knight-decides.md](how-knight-decides.md). This page describes solo mode, which ships first; team-mode infrastructure and later work are in [team-mode.md](team-mode.md).
 
-Acronyms: command line interface (CLI), application programming interface (API), Open Policy Agent (OPA), mutual Transport Layer Security (mTLS), Model Context Protocol (MCP), large language model (LLM), single sign-on (SSO), OpenID Connect (OIDC), identity provider (IdP), secure computing mode (seccomp), reverse engineering (RE), kernel-based virtual machine (KVM), virtual machine (VM), software bill of materials (SBOM), Supply-chain Levels for Software Artifacts (SLSA), Secure Hash Algorithm 256 (SHA-256), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Adversarial Threat Landscape for AI Systems (ATLAS), Common Attack Pattern Enumeration and Classification (CAPEC), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE), Structured Threat Information Expression (STIX), National Vulnerability Database (NVD), Cybersecurity and Infrastructure Security Agency (CISA), Forum of Incident Response and Security Teams (FIRST), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG), Center for Threat-Informed Defense (CTID), Domain Name System (DNS), Open Authorization (OAuth), Security Assertion Markup Language (SAML), JSON Web Token (JWT), Active Directory (AD), retrieval-augmented generation (RAG), continuous integration and continuous delivery (CI/CD), Secure Shell (SSH), Windows Remote Management (WinRM), Transport Layer Security (TLS), test access point (TAP), Switched Port Analyzer (SPAN), Document Object Model (DOM), cross-site scripting (XSS), HTTP Archive (HAR), Hypertext Transfer Protocol (HTTP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), synchronize packet (SYN), Address Resolution Protocol (ARP), local area network (LAN), Windows Subsystem for Linux 2 (WSL2), Static Analysis Results Interchange Format (SARIF), JavaScript Object Notation (JSON), continuous integration (CI), pull request (PR), Python Package Index (PyPI), National Institute of Standards and Technology Special Publication (NIST SP), Representational State Transfer (REST), Server-Sent Events (SSE), gRPC Remote Procedure Calls (gRPC), hash-based message authentication code (HMAC), security information and event management (SIEM), server-side request forgery (SSRF), command and control (C2), JSON Lines (JSONL), OpenTelemetry (OTel), generative AI (GenAI), Internet Protocol (IP), Server Name Indication (SNI), graphics processing unit (GPU), software development kit (SDK), operating system (OS).
+Acronyms: command line interface (CLI), application programming interface (API), Open Policy Agent (OPA), mutual Transport Layer Security (mTLS), Model Context Protocol (MCP), large language model (LLM), single sign-on (SSO), OpenID Connect (OIDC), identity provider (IdP), secure computing mode (seccomp), reverse engineering (RE), kernel-based virtual machine (KVM), virtual machine (VM), software bill of materials (SBOM), Supply-chain Levels for Software Artifacts (SLSA), Secure Hash Algorithm 256 (SHA-256), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Adversarial Threat Landscape for AI Systems (ATLAS), Common Attack Pattern Enumeration and Classification (CAPEC), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE), Structured Threat Information Expression (STIX), National Vulnerability Database (NVD), Cybersecurity and Infrastructure Security Agency (CISA), Forum of Incident Response and Security Teams (FIRST), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG), Center for Threat-Informed Defense (CTID), Domain Name System (DNS), Open Authorization (OAuth), Security Assertion Markup Language (SAML), JSON Web Token (JWT), Active Directory (AD), retrieval-augmented generation (RAG), continuous integration and continuous delivery (CI/CD), Secure Shell (SSH), Windows Remote Management (WinRM), Transport Layer Security (TLS), test access point (TAP), Switched Port Analyzer (SPAN), Document Object Model (DOM), cross-site scripting (XSS), HTTP Archive (HAR), Hypertext Transfer Protocol (HTTP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), synchronize packet (SYN), Address Resolution Protocol (ARP), local area network (LAN), Windows Subsystem for Linux 2 (WSL2), Static Analysis Results Interchange Format (SARIF), JavaScript Object Notation (JSON), continuous integration (CI), pull request (PR), Python Package Index (PyPI), National Institute of Standards and Technology Special Publication (NIST SP), Representational State Transfer (REST), Server-Sent Events (SSE), gRPC Remote Procedure Calls (gRPC), hash-based message authentication code (HMAC), security information and event management (SIEM), server-side request forgery (SSRF), command and control (C2), JSON Lines (JSONL), OpenTelemetry (OTel), generative AI (GenAI), Internet Protocol (IP), Server Name Indication (SNI), graphics processing unit (GPU), software development kit (SDK), operating system (OS), identifier (ID), Hypertext Transfer Protocol Secure (HTTPS), uniform resource locator (URL), Hypertext Markup Language (HTML), Portable Document Format (PDF), user interface (UI), Message Queuing Telemetry Transport (MQTT), NATS messaging system (NATS), central processing unit (CPU).
 
-Knight is an open source, threat-informed red team agent. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps an evidence chain built for audit review, and scores itself against the defender's detections.
+Knight is an open source red team agent that plans from threat intelligence. It plans an authorized engagement, runs narrow tool lanes under a policy gate, verifies every finding, keeps an evidence chain built for audit review, and scores itself against the defender's detections.
 
 ## 1. Design principles
 
@@ -134,7 +134,7 @@ Engagement graphs hold tens to a few thousand nodes. They live in two Postgres t
 
 | Data | Storage | Why |
 |------|---------|-----|
-| Engagements, runs, approvals, findings, graph | Relational tables | Relationships and transactions: an approval and the run it unlocks commit together or not at all |
+| Engagements, runs, approvals, findings, graph | Relational tables | Relationships and transactions: an approval and the run it authorizes commit together or not at all |
 | Tool output metadata, variable per tool | JSONB columns | Flexible like a document store, indexed, inside the same transaction |
 | ATT&CK, ATLAS, CAPEC, CWE, CVE, KEV, EPSS | Relational tables keyed by ID | Exact lookups; similarity search returns the wrong CVE |
 | Guides, emulation plans, Sigma descriptions, past reports | Full text search; pgvector installed but unused for prose in v1 | Exact terms matter; similarity search over prose adds a poisoning path with no measured benefit yet |
@@ -170,16 +170,16 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 
 | Lane | Target surface | Default tools (free) |
 |------|----------------|----------------------|
-| scout | Hosts, services, DNS, certs, public org signals | nmap, subfinder, dnsx, testssl.sh |
-| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, schemathesis, Playwright (Burp Suite Professional by hand only, outside Knight's automation) |
-| identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, BloodHound CE |
+| scout | Hosts, services, DNS, certs, public org signals | nmap; subfinder, dnsx, testssl.sh (proposed) |
+| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, Playwright; schemathesis (proposed) (Burp Suite Professional by hand only, outside Knight's automation) |
+| identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, Playwright; BloodHound CE (proposed) |
 | ai | Chatbots, RAG, agents | garak (profiles `fixed-probes` scan, `harmful-content` and `adaptive` exploit), PyRIT |
-| mcp | MCP servers and clients | mcp-scan, MCP fuzz harness |
+| mcp | MCP servers and clients | mcp-scan; MCP fuzz harness (proposed) |
 | infra | Known CVEs, network services | nuclei, Metasploit (check modules, approval required) |
 | emulate | Endpoint techniques the defender should detect, run once on designated test hosts over SSH or WinRM, with cleanup and no persistent agent | Atomic Red Team through Invoke-AtomicRedTeam |
 | capture | Traffic on segments the scope lists under `capture:`: plaintext protocols, weak TLS, what crosses each trust boundary, and Knight's own traffic for the evidence chain | tshark, Zeek |
 | cicd | Pipelines, GitHub Actions, runners, registries | zizmor, poutine, gato-x-enum (all proposed) |
-| cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape |
+| cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape (all proposed) |
 | re | Binaries, apps, firmware (isolated VM) | REA, Ghidra |
 
 Paid alternatives, trade-offs, swap instructions and the adapter interface: [tools/README.md](tools/README.md) and one page per lane.
@@ -197,7 +197,7 @@ Some targets can only be tested through a real browser: single-page apps that bu
 What the browser is used for:
 - Logging in as each test account in the scope's `accounts:` block (credentials come from vault handles) and replaying each role's requests as every other role, to find access control bugs.
 - Crawling pages that ZAP's spider cannot render, and feeding discovered endpoints back to ZAP.
-- Walking OAuth, OIDC and SAML flows step by step. The identity lane asks the web lane to run these walks, since the catalog lists Playwright for the web and ai lanes only.
+- Walking OAuth, OIDC and SAML flows step by step. The identity lane runs these walks with the same Playwright profile, since the catalog lists Playwright for the web, ai and identity lanes.
 - Confirming DOM-based XSS and client-side bugs for the verifier.
 - Screenshots, HAR files and DOM snapshots as evidence.
 
@@ -223,11 +223,11 @@ Langfuse is not the default because a self-hosted Langfuse brings its own databa
 
 ## 12. Platforms
 
-Knight's CLI is a Python package, published on PyPI as `knightsec` and run as the `knight` command (installed with `uv` or `pipx`), or a single container. Tools always run in containers.
+Knight's CLI is a Python package, to be published on PyPI as `knightsec` from M1 and run as the `knight` command (installed with `uv` or `pipx`), or a single container. Tools always run in containers.
 
 | Platform | Container runtime | Notes |
 |----------|-------------------|-------|
-| Linux x86_64 / arm64 | Docker or Podman | Full feature set. SYN, UDP and OS detection profiles need a rootful runtime or a runner marked `raw_scan: true` that uses host networking; the choice is recorded in the run. Rootless lanes use TCP connect profiles. |
+| Linux x86_64 / arm64 | Docker or Podman | Full feature set. SYN, UDP and OS detection profiles need a runner marked `raw_scan: true` that uses host networking; the choice is recorded in the run. Rootless lanes use TCP connect profiles. |
 | macOS (Apple Silicon, Intel) | Docker Desktop, OrbStack or Colima | Containers run in a VM, so raw SYN and ARP scans cannot see the local LAN; Knight falls back to TCP connect scans or a Linux runner. RE lane VM through Lima. |
 | Windows | WSL2 + Docker | Supported through WSL2 only |
 
@@ -333,7 +333,7 @@ Inbound webhooks never carry authority. A chat message can say an approval is wa
 
 ## 20. Budgets and limiters
 
-Every limit lives in one `limits:` block in the scope file. Defaults ship in `knight.toml`; the scope file can only tighten them unless the operator passes `--allow-raise`.
+Every limit lives in one `limits:` block in the scope file. Defaults ship in `knight.toml`; the scope file can only tighten them.
 
 ```yaml
 limits:
@@ -354,7 +354,7 @@ limits:
 
 `knight plan --estimate` builds the plan without running anything and prints, per lane and in total: expected model calls, tokens and dollars at current provider prices, tool runtime, request count per target, and a low, likely and high range. The estimate is saved in `run.json` and compared with actual spend afterward, so estimates improve with each release.
 
-### Spend less without losing quality
+### Reducing cost
 
 - Model choice by role: a small or local model parses, summarizes and fills schemas; the strong model plans and writes the Skeptic and Defender arguments for the decision review. Configured per role in `knight.toml` (no router library, [decision 0005](decisions/0005-no-model-router.md)).
 - Prompt caching for the static parts (tool catalog, scope, knowledge base excerpts).
@@ -365,7 +365,7 @@ limits:
 
 The harness stops the job, writes what was covered and what remains unknown, and the planner continues with other jobs that still have budget. Hitting the run-level dollar or time cap pauses the whole run with a resume command that shows the extra cost of continuing.
 
-## 21. Approvals without friction
+## 21. Approvals
 
 Knight asks for a human decision on exploit-class and capture-class steps and on the hard stops listed below. Recon and scanning run without a prompt.
 
@@ -383,7 +383,7 @@ Profiles keep one tool's harmless and risky modes apart: ZAP `baseline` is `scan
 
 There is no separate safety profile setting. What runs without asking is fixed by risk class; anything more runs only under approvals the operator signs, per call or in the scope.
 
-### Fewer, better approvals
+### Reducing approval prompts
 
 1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. A matching exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check. An entry without a profile matches only calls that name no profile.
    ```yaml
@@ -468,6 +468,6 @@ Knight always requires a scope file. What changes between deployments is how the
 
 Team mode is meant to require a second approver for exploit-class steps in `internal` mode. The gate today checks one signer (`signed_by` equal to the scope's `operator`), so that rule needs a gate change with tests when team mode is built ([team-mode.md](team-mode.md#two-person-approvals)).
 
-The kill switch is the scope's `halted` field. The gate allows a call only while it is literally `false`; a missing key, `null`, `1` or the string `"true"` all halt. Where the flag lives at runtime, so that a halt does not need a new signature over the whole scope, is decided in M1.
+The kill switch is the scope's `halted` field. The gate allows a call only while it is literally `false`; a missing key, `null`, `1` or the string `"true"` all halt. From M1 the harness supplies halt state as a separate, unsigned document it writes, so a halt never needs a new signature ([scope.md](scope.md)).
 
 There is no mode without a scope and no switch that disables the gate. In team mode, a policy admin changes the policy through a signed policy update, which goes through the policy tests and is recorded in the audit log ([decision 0008](decisions/0008-no-master-override.md)). Solo mode changes policy by commit to the user's own copy, which every run records by hash.

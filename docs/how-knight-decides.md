@@ -1,12 +1,14 @@
 # How Knight decides
 
-Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA).
+Status: design. Of everything on this page, only the policy gate runs today. The formula, planner, verifier and reporter arrive in milestones M1 to M3 ([roadmap.md](roadmap.md)).
+
+Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP).
 
 Every choice Knight makes falls into one of three kinds: rules in code, scores from a formula, and judgment from a model or a person. This page lists which is which, so a reviewer can tell exactly where a model has influence and where it has none.
 
 ## The short version
 
-- **Code decides what is allowed.** The policy gate, the harness and the stop conditions are deterministic. The same input always gives the same answer, and no model can change it.
+- **Code decides what is allowed.** The policy gate, the harness and the stop conditions are deterministic by design. The same input always gives the same answer, and no model can change it.
 - **A formula decides priority.** Findings are ranked by a published scoring formula whose weights live in config and are printed in every decision record.
 - **A model chooses among options code has already allowed and ranked.** It picks the next job from the top of the ranked list, writes the Skeptic and Defender arguments, and writes summaries. Every model choice is recorded with its inputs.
 - **A person decides anything with real consequence:** exploit steps, scope, which findings are valid, and the final report.
@@ -70,4 +72,4 @@ Some lane tools run their own model against the target, such as PyRIT's attacker
 
 ## Reproducing a run
 
-The gate, the formula, the parsers and the verifier give the same results for the same inputs. Model outputs are not deterministic, so every model call is recorded with its exact inputs and output. Replaying a run substitutes the recorded outputs, which makes the whole run reproducible. `knight demo` works this way.
+The gate, the formula, the parsers and the verifier give the same results for the same inputs. Model outputs are not deterministic, so every model call is recorded with its exact inputs and output. Replaying a run substitutes the recorded outputs, which makes the whole run reproducible. `knight demo` (milestone M4) will work this way.

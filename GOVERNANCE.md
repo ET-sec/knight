@@ -10,12 +10,12 @@ Knight has one maintainer today, listed in the [README](README.md) and in [.gith
 - **Design decisions** that change how Knight works are written as architecture decision records in [docs/decisions/](docs/decisions/README.md). A decision changes only through a new record that supersedes the old one, so the history stays readable.
 - **The plan of record** is [docs/roadmap.md](docs/roadmap.md). A milestone is done when its exit test passes.
 
-## Lines that do not move
+## Rules closed to change
 
 Some rules are not open to a vote, because removing them would make Knight unsafe for strangers to run:
 
 - No override of the policy gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
-- The out-of-scope list in the roadmap: command and control, implants, automated social engineering, profiling of named people, tampering with the defender's telemetry, denial of service.
+- The out-of-scope list in [LIMITATIONS.md](LIMITATIONS.md), "What Knight will not do".
 - No claim that Knight makes anyone compliant or certified.
 
 ## Becoming a maintainer

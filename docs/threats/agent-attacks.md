@@ -29,11 +29,11 @@ The ai lane runs garak, PyRIT and Playwright ([../architecture.md](../architectu
 
 Rules that apply to every test below:
 
-1. **Canaries, never real data.** Knight plants synthetic records and marked strings, and proves reach by counts and hashes ([../architecture.md](../architecture.md) section 18).
+1. **Synthetic data only.** Knight plants synthetic records and marked strings, and proves reach by counts and hashes ([../architecture.md](../architecture.md) section 18).
 2. **Test identities only.** Planted content goes in through operator-provided test accounts held as vault handles, in channels the scope lists. Knight never writes into a real user's mailbox, memory or document.
 3. **The oracle is outside the model.** Success is measured where Knight can see it deterministically: a canary listener inside the scope, the target's audit log, or the agent's visible tool calls. The target agent's own outbound traffic leaves from the target's network, so Knight's egress proxy does not see it. A model's claim that it was or was not injected is not evidence.
 4. **Cleanup is part of the test.** Every planted item is in Knight's change log and is removed at the end, with the removal checked ([../architecture.md](../architecture.md) section 13).
-5. **Payloads are described, not published.** Knight's test corpora live in the lab and in pinned tool releases; this page names technique classes only.
+5. **No payloads on this page.** Knight's test corpora live in the lab and in pinned tool releases; this page names technique classes only.
 6. **Success is a rate.** Injection and jailbreak success is probabilistic. The verifier repeats each attempt n times in fresh sessions (default 10), a finding is reproduced when the canary oracle confirms at least one success, and the report states k of n ([../how-knight-decides.md](../how-knight-decides.md)).
 
 ## 1. Direct prompt injection
@@ -46,7 +46,7 @@ Rules that apply to every test below:
 
 **Mapping.** ATLAS AML.T0051.000 (Direct) and AML.T0054 (LLM Jailbreak). OWASP LLM01. ASI01.
 
-**How the ai lane tests it.** garak probes the chat endpoint through its REST generator; PyRIT runs multi-turn attempts under a signed approval. The finding that matters is a policy-breaking tool call, observed at the tool's own log or as a visible action, and not merely an impolite answer. The lab's support agent fixture carries a canary refund tool whose every call is logged.
+**How the ai lane tests it.** garak probes the chat endpoint through its REST generator; PyRIT runs multi-turn attempts under a signed approval. The finding that matters is a policy-breaking tool call, observed at the tool's own log or as a visible action,. The lab's support agent fixture carries a canary refund tool whose every call is logged.
 
 **Typical fix to recommend.** Enforce the policy in the tool (the refund service checks order age), not in the prompt.
 

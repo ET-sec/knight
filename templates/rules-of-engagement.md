@@ -61,7 +61,7 @@ Knight's policy gate uses its own clock and refuses any call outside the main wi
 | Maximum model spend for the engagement | `[value]` |
 | Maximum wall clock per run | `[value]` |
 
-These values become the `limits` block in the scope file. The scope can only tighten Knight's defaults.
+These values become the `limits` block in the scope file. The scope can only tighten Knight's defaults (planned; the gate does not read `limits` yet).
 
 ## 6. Techniques and approvals
 
@@ -72,7 +72,7 @@ These values become the `limits` block in the scope file. The scope can only tig
 | Web application active testing | `[yes / no]` | Yes, exploit class | |
 | Identity and token testing against live services | `[yes / no]` | Yes, exploit class | |
 | AI and agent testing (prompt injection with canary content) | `[yes / no]` | Depends on tool profile | Probe sets that request harmful content categories need a signed approval |
-| Known vulnerability checks and exploit modules | `[yes / no]` | Yes, exploit class | Check-only modules by default |
+| Known vulnerability checks and exploit modules | `[yes / no]` | Depends on tool profile | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
 | Endpoint technique emulation on designated test hosts | `[yes / no]` | Yes | Designated hosts: `[list]` |
 | Traffic capture | `[yes / no]` | Yes, capture class | Only on segments named in the authorization letter |
 | Denial of service, social engineering, implants, telemetry tampering | No | Not available | Outside Knight's design |
@@ -89,7 +89,7 @@ These values become the `limits` block in the scope file. The scope can only tig
 
 - **Source IP addresses the Tester will use:** `[list]`. The Client may allowlist or monitor these.
 - **How the Tester confirms it is the source of an alert:** `[procedure, for example a call to the white cell lead with the engagement id]`
-- **Emergency stop:** any contact in section 1 may order a stop by `[channel]`. The operator trips Knight's kill switch, which halts every call at the gate.
+- **Emergency stop:** any contact in section 1 may order a stop by `[channel]`. The operator sets `halted` in the scope, which makes the gate refuse every call.
 
 | Escalation | Who | Channel | Response time |
 |------------|-----|---------|---------------|
@@ -113,7 +113,7 @@ Testing resumes only with written agreement from `[role]`.
 
 ## 9. Data handling
 
-Evidence, captures and credentials are handled under the data handling terms for this engagement (`[reference]`). In short: `[storage location]`, encrypted per engagement, kept for `[period]`, destroyed by `[method]`. Model providers that may see typed fields derived from target data: `[local only / list providers]`.
+Evidence, captures and credentials are handled under the data handling terms for this engagement (`[reference]`). Summary: `[storage location]`, encrypted per engagement, kept for `[period]`, destroyed by `[method]`. Model providers that may see typed fields derived from target data: `[local only / list providers]`.
 
 ## 10. Communication and reporting
 
@@ -125,7 +125,7 @@ Evidence, captures and credentials are handled under the data handling terms for
 
 ## 11. Cleanup
 
-Every change Knight makes is written to its change log and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to `[Client contact]` with instructions.
+Every change Knight makes is written to its change log (planned from M1) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to `[Client contact]` with instructions.
 
 ## 12. Governing law
 

@@ -40,6 +40,6 @@ Use LangGraph for the planner's state graph only, as already shown in [architect
 
 ## Consequences
 
-- One more dependency tree in the planner (`langchain-core` and friends), pinned by hash and scanned like every other dependency.
+- One more dependency tree in the planner (`langchain-core` and its dependencies), pinned by hash and scanned like every other dependency.
 - Because nodes are plain functions and the model adapters are Knight's own, leaving LangGraph later means rewriting the graph wiring and checkpointing, not the planner logic.
 - The planner remains free of tool execution regardless of the library, which is what [0001](0001-own-harness.md) requires.

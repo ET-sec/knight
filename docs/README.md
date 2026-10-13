@@ -6,7 +6,7 @@ Status: design. Only the policy gate runs; the milestone table in the [roadmap](
 
 | If you have | Read |
 |-------------|------|
-| 5 minutes | The [roadmap](roadmap.md) (who it is for, ground rules, milestones), then [how Knight decides](how-knight-decides.md) |
+| 5 minutes | [How Knight decides](how-knight-decides.md), then the policy gate rows of the [threat model](threat-model.md), where each row names the test that proves it |
 | 30 minutes | The [diagrams](diagrams/README.md) 01 to 04, [architecture](architecture.md) sections 1 to 4, then the [decision records](decisions/README.md) |
 | A lane in mind | The [tool page](tools/README.md) for that lane, then the [threat pages](threats/README.md) for the attacks it tests |
 | A scope to write | The [scope file specification](scope.md) and the [example scope](../examples/scope/lab.yaml) |
@@ -22,6 +22,7 @@ Status: design. Only the policy gate runs; the milestone table in the [roadmap](
 | [how-knight-decides.md](how-knight-decides.md) | Which decisions are code, formula, model or person; the priority formula |
 | [architecture.md](architecture.md) | Components, trust layers, scope and authorization, approvals, lanes, data, telemetry |
 | [team-mode.md](team-mode.md) | The team-mode design: single sign-on, workload identity, Vault, Kubernetes |
+| [threat-model.md](threat-model.md) | STRIDE by component, misuse cases and residual risks; each control labeled built and tested, or designed with its milestone |
 | [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
@@ -29,7 +30,7 @@ Status: design. Only the policy gate runs; the milestone table in the [roadmap](
 | [models.md](models.md) | Choosing a model per role; provider policies and refusals |
 | [tools/](tools/README.md) | One page per lane: tools, paid alternatives, risk class, swapping |
 | [threats/](threats/README.md) | Threats by industry, MCP compromise, attacks on AI agents |
-| [concepts/](concepts/README.md) | Primers on networking, web, identity, AI, MCP and red team methodology |
+| [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
 | [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |

@@ -31,5 +31,5 @@ Postgres in both modes: one container in solo mode, managed or replicated in tea
 
 - Solo mode needs a container runtime even for the smallest run. `knight doctor` checks for it.
 - Schema migrations are versioned and run in CI against both modes.
-- Backups, encryption at rest and retention are one problem, not several.
+- Backups, encryption at rest and retention are handled once, for one database.
 - If retrieval over prose is added later, it uses pgvector in the same database, indexes only Knight-authored fields, and is separated per tenant.

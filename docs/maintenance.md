@@ -1,6 +1,6 @@
 # Keeping Knight current
 
-Tools age, standards change, and a security project with stale guidance loses trust quickly. This page explains where every changeable fact lives, how it is checked, and how to swap a tool without breaking least privilege or the audit trail.
+Tool versions and standards change. This page explains where every changeable fact lives, how it is checked, and how to swap a tool without breaking least privilege or the audit trail.
 
 Acronyms used in this file: Open Policy Agent (OPA), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256).
 
@@ -58,7 +58,7 @@ If the answers hold, update `last_reviewed`. If not, mark it `deprecated` with a
 5. Update the lane page in `docs/tools/`. The repo checker warns if a catalog tool is missing from the docs, and fails if a lane in the tools index is not in the catalog.
 6. To retire the old tool, set `status: retired`. The gate refuses it from that commit on, and older runs remain reproducible because each run records the tool versions it used.
 
-A new tool inherits least privilege from its lane, every call goes through the gate, and every result lands in the audit log and the trace export. A tool that cannot run inside those rules does not belong in Knight.
+A new tool inherits least privilege from its lane, every call goes through the gate, and every result lands in the audit log and the trace export. Knight does not accept a tool that needs to bypass the gate or its lane.
 
 ## Versioning
 

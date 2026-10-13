@@ -1,6 +1,6 @@
 # cicd and cloud-audit lanes
 
-Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Both lanes have only `proposed` tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): zizmor, poutine and Gato-X (`gato-x-enum`) for cicd, Prowler and kubescape for cloud-audit. The gate refuses them. The roadmap places these lanes after the first public release ("Later"). Nothing here runs.
+Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Both lanes have only `proposed` tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): zizmor, poutine and Gato-X (`gato-x-enum`) for cicd, Prowler and kubescape for cloud-audit. The gate refuses them. The roadmap places the read-only SaaS configuration audit in the cloud-audit lane in M6 (Prowler covers Microsoft 365 and GitHub); the cicd lane and the rest of cloud-audit come later ("Later"). Nothing here runs.
 
 ## What these lanes test
 

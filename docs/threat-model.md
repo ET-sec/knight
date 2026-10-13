@@ -2,7 +2,7 @@
 
 Status: design. Only the policy gate is built and tested ([../policy/gate.rego](../policy/gate.rego), tests in [../policy/gate_test.rego](../policy/gate_test.rego)). Every other control on this page is designed and labeled with the milestone that builds it, from [roadmap.md](roadmap.md). Known gaps are collected in [../LIMITATIONS.md](../LIMITATIONS.md).
 
-Acronyms: STRIDE (spoofing, tampering, repudiation, information disclosure, denial of service, elevation of privilege), Open Policy Agent (OPA), Model Context Protocol (MCP), large language model (LLM), Secure Hash Algorithm 256 (SHA-256), mutual Transport Layer Security (mTLS), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Domain Name System (DNS), continuous integration (CI), software bill of materials (SBOM), Supply-chain Levels for Software Artifacts (SLSA), single sign-on (SSO), application programming interface (API), security information and event management (SIEM), endpoint detection and response (EDR), operating system (OS), Open Worldwide Application Security Project (OWASP).
+Acronyms: STRIDE (spoofing, tampering, repudiation, information disclosure, denial of service, elevation of privilege), Open Policy Agent (OPA), Model Context Protocol (MCP), large language model (LLM), Secure Hash Algorithm 256 (SHA-256), mutual Transport Layer Security (mTLS), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Domain Name System (DNS), continuous integration (CI), software bill of materials (SBOM), Supply-chain Levels for Software Artifacts (SLSA), single sign-on (SSO), application programming interface (API), security information and event management (SIEM), endpoint detection and response (EDR), operating system (OS), Open Worldwide Application Security Project (OWASP), artificial intelligence (AI), uniform resource locator (URL), Common Vulnerabilities and Exposures (CVE), central processing unit (CPU), Server Name Indication (SNI), Hypertext Transfer Protocol (HTTP).
 
 This page treats Knight two ways: as an asset someone attacks, and as a tool that could cause harm if it is misused or fooled. It complements [threats/agent-attacks.md](threats/agent-attacks.md), which covers attacks on AI agents in general and maps them to Knight's controls, and the release checklist in [security-checklist.md](security-checklist.md).
 
@@ -20,8 +20,8 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 | Asset | Why it matters | Where it lives |
 |-------|----------------|----------------|
 | Scope file and its signature | Decides which hosts may be touched, when, and under whose authority. A forged or altered scope turns Knight against systems nobody authorized | Scope file read by the gate as `data.scope`; signature verified by the harness (M1) |
-| Approvals | A per-call approval unlocks one exploit or capture class command; a standing approval in the scope unlocks a lane, tool, profile and target for the engagement | Signed approval objects; nonces in Postgres (M1) |
-| Kill switch | The way to stop everything at once | The scope's `halted` field; where it lives at runtime is decided in M1 |
+| Approvals | A per-call approval authorizes one exploit or capture class command; a standing approval in the scope authorizes a lane, tool, profile and target for the engagement | Signed approval objects; nonces in Postgres (M1) |
+| Kill switch | The way to stop everything at once | Today the scope's `halted` field; from M1 a separate unsigned halt document the harness writes ([scope.md](scope.md)) |
 | Loot vault | Credentials, tokens and keys found on targets | Encrypted file store in solo mode, HashiCorp Vault in team mode (M1, later) |
 | Evidence store and audit chain | The proof behind every report claim and the record of every decision | Evidence by SHA-256 hash, encrypted per engagement; hash-chained audit table (M1) |
 | Model credentials | API keys for hosted model providers, and the data sent under them | Operator's configuration and secrets store |
@@ -124,9 +124,9 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Hijacked lane sends a request with a forged Host header or SNI to reach an out-of-scope host | Proxy checks Host against SNI and the scope | Designed, M1 (forward proxy in solo mode) | None yet |
+| Spoofing | Hijacked lane sends a request with a forged Host header or SNI to reach an out-of-scope host | Proxy checks Host against SNI and the scope | Designed, M2 (forward proxy); M1 covers the runner firewall | None yet |
 | Tampering | In-scope hostname resolves to an out-of-scope address (DNS rebinding) | Allowlist enforced at the network layer on resolved addresses; rules generated from the scope | Designed, M1. Behavior for hostnames that change address mid-run is a gap | None yet |
-| Repudiation | Traffic leaves without a record | Every request and response recorded as evidence | Designed, M1 | None yet |
+| Repudiation | Traffic leaves without a record | Every request and response recorded as evidence | Designed, M2 (forward proxy); M1 covers the runner firewall | None yet |
 | Information disclosure | Loot or canary content leaves through a lane | Allowlist equals scope; byte caps per target; canary credential plus an independent monitor halts the run | Designed, M1 (allowlist), M5 (canary exit test) | Planned: M5 exit test, no canary content past the proxy |
 | Denial of service | Knight overwhelms a fragile target | Rate limits per target across all lanes and runners | Designed, M2 | Planned |
 | Elevation of privilege | Lane bypasses the proxy for non-HTTP traffic | nftables on each runner with the same allowlist; halt drops egress | Designed, M1 | Planned: M1 exit test, last packet within 5 seconds of a halt |
@@ -164,7 +164,7 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | Tampering | Compromised Python or Node dependency | Pinned by version and hash; Dependabot updates reviewed | Designed, M1 | None yet |
 | Tampering | Compromised tool image | Images pinned by digest, signatures verified, scanned | Designed, M1 | None yet |
 | Information disclosure | Secret committed to the repository | gitleaks over the full history on every pull request | Built and tested | CI workflow |
-| Repudiation | Users cannot tell a real release from a forged one | Signed releases with SBOM and SLSA provenance | Designed, M4 | None yet |
+| Repudiation | Users cannot tell a real release from a forged one | Signed releases with SBOM and SLSA provenance | Planned, no milestone set ([team-mode.md](team-mode.md)) | None yet |
 | Elevation of privilege | Catalog gains a tool that crosses a hard line | Reviewer refuses command and control frameworks, profiling of named people and telemetry tampering tools; `scripts/check_repo.py` checks catalog fields | Partly built (field checks); review is manual | `scripts/check_repo.py` |
 
 ## 5. Misuse cases

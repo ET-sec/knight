@@ -8,7 +8,7 @@ Acronyms: Request for Comments (RFC), Internet Protocol (IP), Web Authentication
 
 Knight refuses a call that has no signed scope, falls outside the scope, needs an approval it does not have, or arrives after the kill switch. Users will ask for a way past those refusals: a test on their own home lab with no paperwork, a demo in front of a class, a lab whose scope file was lost. One proposed answer is a master override: a key, passkey or flag that tells Knight to skip the gate.
 
-Knight is open source under Apache 2.0. Anything compiled into it, or any secret that unlocks it, is published to everyone who reads the repository.
+Knight is open source under Apache 2.0. Anything compiled into it, or any secret that disables its checks, is published to everyone who reads the repository.
 
 ## Decision
 
@@ -32,7 +32,7 @@ There are four legitimate paths:
 ## Consequences
 
 - Some legitimate users will be slowed down: a tester whose client's scope is outside private ranges must write a real scope with an authorization reference. That is the intended cost.
-- The self-owned path must be tested hard: address canonicalization, IPv4-mapped IPv6, DNS names that resolve to public addresses, and rebinding. Those tests are locked and cannot change in the same pull request as the rule they cover.
+- The self-owned path must be tested hard: address canonicalization, IPv4-mapped IPv6, DNS names that resolve to public addresses, and rebinding. Those tests will be locked from M4 and cannot change in the same pull request as the rule they cover.
 - Contributions that add any form of global override are declined, and CONTRIBUTING.md says so.
 - Forks are allowed and expected. The license grants that right; Knight's records make it clear which code produced a run.
 

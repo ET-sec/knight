@@ -1,5 +1,7 @@
 # Limitations
 
+Acronyms: Internet Protocol (IP), Domain Name System (DNS), artificial intelligence (AI), original equipment manufacturer (OEM), GNU General Public License (GPL), continuous integration and delivery (CI/CD), application programming interface (API), Model Context Protocol (MCP), Secure Sockets Layer (SSL), European Union (EU), General Data Protection Regulation (GDPR).
+
 This page lists what Knight does not do, the known gaps in what it does, and the legal questions nobody has answered for it. Read it before you rely on Knight for anything. Each item is removed only when a test or a written answer closes it.
 
 ## What exists today
@@ -14,7 +16,7 @@ Only the policy gate and its tests run. The harness, lanes, verifier, reports, l
 | The kill switch is read from the scope document | The gate reads `halted` from the same data as the signed scope. The harness will supply halt state as a separate document it writes at runtime | M1 |
 | Hostnames are not resolved by the gate | The gate matches hostnames by name and IP addresses as networks. The harness must resolve a hostname and ask the gate again with the address before any packet leaves | M1, harness re-check with tests |
 | One operator signs approvals | Team mode's two-person approvals and an `internal` mode second approver cannot be expressed yet | Team mode ([team-mode.md](docs/team-mode.md)) |
-| Targets are hosts and networks only | Repositories, network segments named by label, artifacts and cloud accounts have no target type in the scope, so lanes that test them cannot be gated yet | M5 to M7, as each lane lands |
+| Targets are hosts and networks only | Repositories, network segments named by label, artifacts and cloud accounts have no target type in the scope, so lanes that test them cannot be gated yet | M5 to M7 and Later, as each lane lands |
 | Plan batch approvals | One signature over an approved plan is designed and not built; today each exploit or capture call needs its own approval or a standing approval in the scope | M2 |
 | Address changes after signing | The gate refuses the recorded addresses of excluded and decoy hostnames. A host that changes address after the scope is signed, including through DNS rebinding, is only caught once the egress layer re-checks resolved addresses | M1, egress rules from resolved addresses; address change handling not yet designed |
 | The audit chain has no outside anchor | A hash chain shows edits and deletions inside the log, but nothing yet anchors its head outside the machine that writes it | Not yet scheduled |

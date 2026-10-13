@@ -1,5 +1,7 @@
 # Standards and regulated use
 
+Status: design. Only the policy gate runs.
+
 ## What Knight is and is not
 
 Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG), application programming interface (API), large language model (LLM), Common Weakness Enumeration (CWE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Cybersecurity and Infrastructure Security Agency (CISA), Known Exploited Vulnerabilities (KEV), Payment Card Industry Data Security Standard (PCI DSS), Digital Operational Resilience Act (DORA), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Health Insurance Portability and Accountability Act (HIPAA), Federal Risk and Authorization Management Program (FedRAMP), Cybersecurity Maturity Model Certification (CMMC).
@@ -23,7 +25,7 @@ The testing regimes reviewed here (PCI DSS requirement 11.4, DORA threat-led pen
 
 ## Regulated industries
 
-| Sector | Regime | What it asks of testing | What Knight records for it | What a person must do |
+| Sector | Regime | What it asks of testing | What Knight is designed to record | What a person must do |
 |--------|--------|------------------------|----------------------------|-----------------------|
 | Any organization that stores, processes or transmits payment card data | PCI DSS v4 requirement 11.4 | Penetration testing to a defined methodology, including segmentation testing, by a qualified and independent tester | Methodology, scope, every test performed, segmentation checks, retained results | Be the qualified, independent tester; sign the report |
 | Financial services (EU) | DORA threat-led penetration testing, TIBER-EU | Threat-intelligence-led red teaming with a control team, leg-ups recorded, and red and blue team reports | Adversary profiles, attempt log including failures, leg-up records, per-step detection verdicts | Run the engagement under the regulator's framework with testers who meet the regulator's requirements for threat-led testing |
@@ -33,6 +35,6 @@ The testing regimes reviewed here (PCI DSS requirement 11.4, DORA threat-led pen
 
 ## How to talk about Knight
 
-Accurate: "built to support PCI DSS 11.4 testing," "records what DORA red team reports ask for," "maps findings to NIST SP 800-53 CA-8."
+Accurate, in the future tense until the features are built: "designed to produce the records PCI DSS 11.4 testers are asked for," "designed to record what DORA red team reports ask for," "designed to map findings to NIST SP 800-53 CA-8."
 
 Not accurate, and not to be used anywhere: "PCI compliant," "FedRAMP approved," "HIPAA certified," "DORA ready," or any wording that suggests a regulator has reviewed Knight. If an organization or assessor ever formally evaluates Knight, that evaluation can be cited by name, with its date and scope.

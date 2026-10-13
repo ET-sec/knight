@@ -1,6 +1,6 @@
 # Roadmap
 
-Acronyms: Open Policy Agent (OPA), Classless Inter-Domain Routing (CIDR), Secure Shell (SSH), Windows Remote Management (WinRM), software as a service (SaaS), virtual machine (VM), single sign-on (SSO), SPIFFE Runtime Environment (SPIRE), continuous integration and delivery (CI/CD), Secure Hash Algorithm (SHA), Python Package Index (PyPI).
+Acronyms: Open Policy Agent (OPA), Classless Inter-Domain Routing (CIDR), Secure Shell (SSH), Windows Remote Management (WinRM), software as a service (SaaS), virtual machine (VM), single sign-on (SSO), SPIFFE Runtime Environment (SPIRE), continuous integration and delivery (CI/CD), Secure Hash Algorithm (SHA), Python Package Index (PyPI), Internet Protocol (IP), YAML Ain't Markup Language (YAML), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), artificial intelligence (AI), Model Context Protocol (MCP), application programming interface (API), Secure Sockets Layer (SSL).
 
 Knight is an open source red team agent for authorized testing. A planner turns a signed scope into jobs, narrow tool lanes run under a policy gate, a verifier reproduces every finding, a named human tester signs the report, and every decision is written down with its reasons.
 
@@ -21,7 +21,7 @@ These hold in every release because strangers will run this code.
 
 1. **Nothing runs without a scope.** No default targets. The scope records how its authority is proven: a signed letter, an internal approver, or a self-owned statement limited to loopback, the bundled lab and small private ranges ([scope.md](scope.md)). The gate refuses a scope whose signature the harness has not verified.
 2. **Exploit-class tools are off by default** and need a signed approval for each exact command.
-3. **Knight is the tester's instrument.** A named human tester validates findings and signs every report.
+3. **A named tester owns the results.** A named human tester validates findings and signs every report.
 4. **No dependency on any one company's stack.** The core runs on Docker Compose and the model of the user's choice.
 5. **Hard lines are enforced in code wherever code can enforce them.** Decoys, exclusions, the kill switch and exploit approvals are gate rules with tests today. The catalog carries no command and control framework, no profiling tool for named people and no tool that touches the defender's telemetry, and any pull request that adds one is turned down ([decision 0008](decisions/0008-no-master-override.md)).
 6. **The README claims only what runs.** A capability is listed when its exit test passes.
@@ -44,8 +44,6 @@ Each milestone ends with an exit test that must pass before the next starts.
 
 ## Quality system
 
-Nothing is called done until its check passes.
-
 **Every pull request today:** policy tests with a coverage floor, the repo checker (links, catalog, claims, writing rules), secret scanning, and a GitHub Actions workflow audit; Actions are pinned by commit SHA. All four are required checks on `main`. From M1 the code adds lint, type checks, unit tests, static analysis and image scanning with a verified scanner binary. From M4, policy files have required reviewers, and a set of locked tests can never change in the same pull request as the rule they cover.
 
 **Every milestone:** a golden run of the lab is committed. CI reruns it and fails if a finding appears or disappears without a code change. Every claim in a report must resolve to an evidence hash.
@@ -65,8 +63,8 @@ Templates in [templates/](../templates/), written in plain English from public s
 | Scope worksheet | The interview that `knight init` turns into a scope file |
 | Third-party checklist | Hosting, SaaS and cloud provider testing rules |
 | Data handling | Retention by report type, legal hold, destruction |
-| Findings report | Full and sanitized formats, with profiles per regulation |
-| Cleanup attestation | Generated from Knight's own change log |
+| Findings report | Full and sanitized formats |
+| Cleanup attestation | Hand-filled today; generated from Knight's change log from M1 |
 
 Repository files: LICENSE (Apache 2.0) with NOTICE, DISCLAIMER.md, LIMITATIONS.md, SECURITY.md, CONTRIBUTING.md with a Developer Certificate of Origin sign-off, CODE_OF_CONDUCT.md, GOVERNANCE.md, and issue templates.
 

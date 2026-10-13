@@ -52,8 +52,9 @@ Write timestamps in quotes so YAML keeps them as strings.
 | `flagged_decoys` | list of strings | yes | Assets the client marked as decoys. A call against one is refused and the lane stops. |
 | `capture` | list of strings | no | Segments where capture class tools may run. A capture call also needs an approval. An empty or missing list means no capture. |
 | `standing_approvals` | list of objects | no | Approvals signed once with the scope. See "Standing approvals". |
+| `resolved` | map of hostname to list of addresses | no | Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names. |
 
-The schema rejects unknown fields, so a typo such as `targt` fails the check instead of being ignored.
+The gate refuses every call when `excluded` or `flagged_decoys` is missing or not a list, or when any entry in them or in `resolved` is not a hostname, IP address or valid range, since these lists can only take calls away. The schema rejects unknown fields, so a typo such as `targt` fails the check instead of being ignored.
 
 ### How targets match
 
@@ -121,7 +122,6 @@ These are in the schema so a scope written now keeps working, but the gate and h
 | `model_policy` | `local_only` or `allowlist` | Where target data may go for model calls ([models.md](models.md)). `local_only` refuses a run whose `knight.toml` names any hosted endpoint. Milestone M2. |
 | `ai_endpoints` | list of `{id, target, provider, account, provider_risk_accepted}` | Chat endpoints in scope, the model provider and account behind each, and whether the client accepted the risk that probe traffic trips the provider's abuse monitoring. |
 | `capture_consent` | list of `{segment, owner_consent_ref}` | The network owner's consent for each capture segment. Milestone M6, with the capture lane. |
-| `resolved` | map of hostname to list of addresses | Addresses of excluded and decoy hostnames, written when the scope is signed, so the gate refuses them by address as well as by name. |
 | `source_ips` | list of addresses | Source addresses announced to the white cell, so the client can tell Knight's traffic from a real attack. |
 | `white_cell` | list of `{name, contact, role}` | People on the client side who can confirm the test is authorized or stop it. |
 

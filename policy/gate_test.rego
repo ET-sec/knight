@@ -42,7 +42,7 @@ reasons(i) := r if r := gate.deny with input as i with data.scope as scope with 
 
 reasons_with(i, s) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as noon
 
-with_auth(a) := object.union(scope, {"authorization": a})
+with_auth(a) := object.union(object.remove(scope, ["authorization"]), {"authorization": a})
 
 # --- baseline --------------------------------------------------------------
 
@@ -226,7 +226,7 @@ test_several_failures_report_every_reason if {
 	r := reasons(object.union(recon, {"lane": "web", "tool": "metasploit", "target": "example.com"}))
 	r == {
 		"lane \"web\" may not use \"metasploit\"",
-		"tool \"metasploit\" is unknown, not runnable, or has no class for profile \"\"",
+		"tool \"metasploit\" needs a profile",
 		"target \"example.com\" is not in scope",
 	}
 }
@@ -354,7 +354,30 @@ test_capture_outside_listed_segment_denied if {
 
 test_reason_unauthorized if {
 	r := reasons_with(recon, object.remove(scope, ["authorization"]))
-	"scope is not authorized: unsigned, unknown mode, missing proof, or a self-owned target outside the allowed ranges" in r
+	"scope signature has not been verified" in r
+	"authorization mode \"missing\" is not letter, internal or self_owned" in r
+}
+
+test_reason_unknown_mode if {
+	"authorization mode \"verbal\" is not letter, internal or self_owned" in reasons_with(recon, with_auth(object.union(scope.authorization, {"mode": "verbal"})))
+}
+
+test_reason_letter_hash if {
+	"letter mode needs letter_sha256" in reasons_with(recon, with_auth({"signature_verified": true, "mode": "letter"}))
+}
+
+test_reason_internal_proof if {
+	"internal mode needs an approver and a ticket" in reasons_with(recon, with_auth(object.remove(internal_auth, ["ticket"])))
+}
+
+test_reason_owner_statement if {
+	s := object.union(with_auth(object.remove(self_owned, ["owner_statement"])), {"targets": ["localhost"], "excluded": [], "flagged_decoys": []})
+	"self_owned mode needs an owner_statement" in reasons_with(object.union(recon, {"target": "localhost"}), s)
+}
+
+test_reason_self_owned_target if {
+	s := owned_scope(["juice-shop.lab.test", "example.com"])
+	"scope target \"example.com\" is outside the self_owned limits (loopback, .lab.test, or an owned private range of /24 or smaller with its own statement)" in reasons_with(object.union(recon, {"target": "juice-shop.lab.test"}), s)
 }
 
 test_reason_halted if "engagement halted by kill switch" in reasons_with(recon, object.union(scope, {"halted": true}))
@@ -366,7 +389,22 @@ test_reason_unknown_lane if "unknown lane \"planner\"" in reasons(object.union(r
 test_reason_lane_tool if "lane \"web\" may not use \"nmap\"" in reasons(object.union(recon, {"lane": "web"}))
 
 test_reason_no_class if {
-	"tool \"zap\" is unknown, not runnable, or has no class for profile \"turbo\"" in reasons(object.union(zap, {"profile": "turbo"}))
+	"tool \"zap\" has no profile \"turbo\"" in reasons(object.union(zap, {"profile": "turbo"}))
+}
+
+test_reason_profile_required if "tool \"zap\" needs a profile" in reasons(zap)
+
+test_reason_not_in_catalog if "tool \"newtool\" is not in the catalog" in reasons(object.union(recon, {"tool": "newtool"}))
+
+test_reason_status if "tool \"subfinder\" has status \"proposed\", which the gate refuses" in reasons(object.union(recon, {"tool": "subfinder"}))
+
+test_reason_missing_class if {
+	tools := object.union(data.catalog.tools, {"newtool": {"lanes": ["scout"], "status": "current"}})
+	r := gate.deny with input as object.union(recon, {"tool": "newtool"})
+		with data.scope as scope
+		with time.now_ns as noon
+		with data.catalog.tools as tools
+	"tool \"newtool\" has no risk class in the catalog" in r
 }
 
 test_reason_single_host if "target \"10.20.0.0/24\" is not a single host" in reasons(object.union(recon, {"target": "10.20.0.0/24"}))
@@ -486,3 +524,5 @@ test_other_host_in_range_still_allowed if allowed_with(object.union(recon, {"tar
 test_resolved_decoy_names_reason if {
 	"target \"10.20.0.9\" is flagged as a decoy, lane stops" in reasons_with(object.union(recon, {"target": "10.20.0.9"}), resolved_scope)
 }
+
+test_internal_mode_with_proof_has_no_reasons if count(reasons_with(recon, with_auth(internal_auth))) == 0

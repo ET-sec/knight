@@ -162,7 +162,7 @@ The server answers `101 Switching Protocols`, and from then on both sides send m
 
 Why it matters: the browser sends cookies with the upgrade request, and the same-origin policy (below) does not stop another site from opening a WebSocket. If the server does not check the `Origin` header, a malicious page can open a connection with the victim's cookies and read the replies. This is **cross-site WebSocket hijacking**. Testers also check whether authorization is enforced on each message, not only at the upgrade.
 
-> **In Knight:** The web lane tests WebSockets with ZAP and Burp for cross-site hijacking, missing authorization after the upgrade, and message injection (architecture.md section 19). Knight's own live run view uses Server-Sent Events instead, a simpler one-way stream (architecture.md section 19, "How Knight's own parts talk").
+> **In Knight:** The web lane is designed to test WebSockets with ZAP (an operator may use Burp Suite Professional by hand and import the results) for cross-site hijacking, missing authorization after the upgrade, and message injection (architecture.md section 19). Knight's own live run view uses Server-Sent Events instead, a simpler one-way stream (architecture.md section 19, "How Knight's own parts talk").
 
 ## Webhooks
 
@@ -173,7 +173,7 @@ Two directions, two sets of risks:
 - **When the target receives webhooks**, anyone who learns the URL can send fake events. A receiver should check a signature, usually a hash-based message authentication code (HMAC) over the body with a shared secret, plus a timestamp to refuse replays.
 - **When the target sends webhooks to a URL the user chooses**, the target's server will make a request to wherever it is told. Point it at `http://169.254.169.254/` or an internal hostname and it may become a server-side request forgery (SSRF), described below.
 
-> **In Knight:** The web lane tests both directions; SSRF through a webhook is confirmed through Knight's canary listener (architecture.md section 19). Knight's own outbound webhooks to chat and ticketing tools are HMAC signed and timestamped, and inbound webhooks never carry authority: an approval happens only through a WebAuthn signature (architecture.md section 19).
+> **In Knight:** The web lane tests both directions; SSRF through a webhook is confirmed through Knight's canary listener (architecture.md section 19). Knight's own outbound webhooks to chat and ticketing tools are HMAC signed and timestamped, and inbound webhooks never carry authority: an approval happens only through a signature in Knight (ed25519 in solo mode, WebAuthn in team mode) (architecture.md section 19).
 
 ## Same-origin policy
 

@@ -4,7 +4,7 @@
 
 The other pages in this primer explain the technology Knight tests. This one explains the professional practice around the testing: what kind of test is being run, who authorized it, what is allowed, how the defenders are kept informed, how attacker behavior is described, and what the client receives at the end.
 
-This layer matters because offensive testing without it is indistinguishable from an attack. The same scan is a service when it is authorized, scoped and reported, and a crime when it is not. The methodology is also what makes results useful: a finding the client cannot reproduce, map to a known technique or act on is of little value.
+This layer matters because offensive testing without it is indistinguishable from an attack. An unauthorized scan is a crime. The methodology is also what makes results useful: a finding the client cannot reproduce, map to a known technique or act on is of little value.
 
 ## Pentest, red team, purple team and vulnerability scan
 
