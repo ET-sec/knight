@@ -285,6 +285,16 @@ Team mode maps the roles from IdP group claims and adds OIDC single sign-on, SCI
 
 Every component and every lane run gets a short-lived certificate from Knight's built-in certificate authority in solo mode. Service-to-service traffic is mTLS only, with no shared secrets between components. Each lane's MCP server accepts only the identity of the run and lane it belongs to, so a credential issued for one lane is refused by every other lane. Team mode replaces the built-in authority with SPIFFE IDs from SPIRE and run-scoped vault tokens ([team-mode.md](team-mode.md#workload-identity)).
 
+**Lifetimes and renewal.** Nothing a lane holds outlives a short window, so a stolen credential is worth minutes, not a working day.
+
+| Item | Lifetime | Renewed |
+|------|----------|---------|
+| Run credential and lane certificate | 15 minutes | Every 10 minutes, by the harness, while the run is live |
+| Per-call approval | 10 minutes by default, 30 at most | Never. It is single use; a new step needs a new signature |
+| Standing approval | The engagement window | Only by signing a new scope |
+
+The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the lane has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials.
+
 ### Solo mode
 
 Solo mode uses a local passkey, Knight's built-in certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Section 23 lists each swap and what solo gives up.

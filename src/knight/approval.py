@@ -35,7 +35,11 @@ from knight.scope import _private_key, _public_key
 # Fields copied from the call and checked against it again on verify.
 BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256")
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256")
-TTL_MAX_MINUTES = 24 * 60
+# An approval only has to bridge the operator's signature and the job claim,
+# so it lives minutes. Verify enforces the cap too, so a longer expiry signed
+# by some other tool with the operator's key is still refused.
+TTL_DEFAULT_MINUTES = 10
+TTL_MAX_MINUTES = 30
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -74,7 +78,7 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
     return doc
 
 
-def sign(call: dict[str, Any], operator: str, private_key_path: Path, ttl_minutes: int = 15) -> dict[str, Any]:
+def sign(call: dict[str, Any], operator: str, private_key_path: Path, ttl_minutes: int = TTL_DEFAULT_MINUTES) -> dict[str, Any]:
     """Return a signed approval for exactly this call."""
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
@@ -115,6 +119,8 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
         raise ApprovalError("approval expiry is not a UTC timestamp") from exc
     if _now() > expires:
         raise ApprovalError(f"approval expired at {approval['expires']}")
+    if expires > _now() + timedelta(minutes=TTL_MAX_MINUTES):
+        raise ApprovalError(f"approval expires at {approval['expires']}, more than {TTL_MAX_MINUTES} minutes away")
     verified = unverified(approval)
     verified["signature_verified"] = True
     return verified

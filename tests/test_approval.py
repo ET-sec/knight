@@ -96,7 +96,7 @@ def test_missing_or_garbled_signature_is_refused(signed, keys, value):
 
 
 def test_expired_approval_is_refused(signed, keys, monkeypatch):
-    later = approval._now() + timedelta(minutes=16)
+    later = approval._now() + timedelta(minutes=approval.TTL_DEFAULT_MINUTES + 1)
     monkeypatch.setattr(approval, "_now", lambda: later)
     with pytest.raises(approval.ApprovalError, match="expired"):
         approval.verify(signed, CALL, "operator-1", keys[1])
@@ -112,6 +112,17 @@ def test_unparseable_expiry_is_refused(keys):
     ).decode()
     with pytest.raises(approval.ApprovalError, match="not a UTC timestamp"):
         approval.verify(bad, CALL, "operator-1", keys[1])
+
+
+def test_expiry_past_the_cap_is_refused_even_when_signed(keys):
+    long = approval.sign(dict(CALL), "operator-1", keys[0])
+    long["expires"] = (approval._now() + timedelta(hours=24)).strftime(approval.STAMP)
+    long.pop("signature")
+    long["signature"] = approval.base64.b64encode(
+        approval._private_key(keys[0]).sign(approval.canonical_bytes(long))
+    ).decode()
+    with pytest.raises(approval.ApprovalError, match="more than 30 minutes away"):
+        approval.verify(long, CALL, "operator-1", keys[1])
 
 
 def test_unsigned_nonce_missing_is_refused(keys):

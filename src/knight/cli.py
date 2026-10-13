@@ -98,7 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--scope", required=True, help="the scope whose operator signs")
     approve.add_argument("--key", required=True, help="the operator's private key")
     approve.add_argument("--call", required=True, help="JSON file with the call to approve")
-    approve.add_argument("--ttl", type=int, default=15, help="minutes until the approval expires (default 15, at most 1440)")
+    approve.add_argument(
+        "--ttl",
+        type=int,
+        default=approval.TTL_DEFAULT_MINUTES,
+        help=f"minutes until the approval expires (default {approval.TTL_DEFAULT_MINUTES}, at most {approval.TTL_MAX_MINUTES})",
+    )
     approve.add_argument("--out", required=True, help="path for the signed approval")
     approve.set_defaults(func=_approve)
 

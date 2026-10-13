@@ -64,7 +64,7 @@ knight approve --scope /tmp/lab.yaml --key /tmp/operator.key --call /tmp/exploit
 knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/exploit.json --approval /tmp/approval.json
 ```
 
-The approval expires after 15 minutes unless `--ttl` says otherwise (at most 24 hours). Change any field in the call or the approval and the check refuses. Each approval carries a nonce that the run loop spends when it starts the tool, so an approval works once; `gate check` refuses a spent one but does not spend it.
+The approval expires after 10 minutes unless `--ttl` says otherwise, and never later than 30 minutes; the check refuses a longer expiry even when the signature is valid. Change any field in the call or the approval and the check refuses. Each approval carries a nonce that the run loop spends when it starts the tool, so an approval works once; `gate check` refuses a spent one but does not spend it.
 
 ## Documents
 
