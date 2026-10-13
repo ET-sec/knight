@@ -8,13 +8,13 @@ Design and policy stage. The policy gate is built and tested; the harness, lanes
 
 | Component | State |
 |-----------|-------|
-| Policy gate (`policy/gate.rego`) | Built. 38 tests pass |
+| Policy gate (`policy/gate.rego`) reading `catalog/tools.yaml` | Built. 41 tests pass |
 | Harness, lab, scout lane | Next milestone |
 
 ## Run the policy tests
 
 ```sh
-opa test policy          # or: conftest verify --policy policy
+opa test policy catalog
 ```
 
 ## Documents

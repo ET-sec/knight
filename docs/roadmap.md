@@ -17,7 +17,7 @@ This file is the plan of record. [architecture.md](architecture.md) describes th
 
 These hold in every release because strangers will run this code.
 
-1. **Nothing runs without a signed scope.** No default targets. The scope file links to a signed authorization by hash.
+1. **Nothing runs without a scope.** No default targets. The scope records how its authority is proven: a signed letter, an internal approver, or a self-owned statement limited to private ranges (architecture.md section 25).
 2. **Exploit-class tools are off by default** and need a signed approval for each exact command.
 3. **Knight is the tester's instrument.** A named human tester validates findings and signs every report.
 4. **No dependency on any one company's stack.** The core runs on Docker Compose and the model of the user's choice.
@@ -30,7 +30,7 @@ Each milestone ends with an exit test that must pass before the next starts.
 
 | # | Milestone | Scope | Exit test |
 |---|-----------|-------|-----------|
-| M0 | Policy gate | Allow-list gate in OPA: lanes, tools, risk classes, scope with CIDR and hostname matching, exclusions, decoys, window on the gate's own clock, kill switch, approvals bound to one exact command | **Done.** 38 tests pass under `conftest verify` and `opa test` |
+| M0 | Policy gate | Allow-list gate in OPA: lanes, tools, risk classes, scope with CIDR and hostname matching, exclusions, decoys, window on the gate's own clock, kill switch, approvals bound to one exact command | **Done.** 41 tests pass under `opa test`, run against the real tool catalog |
 | M1 | Harness, lab, scout | Authorization modes (`letter`, `internal`, `self_owned`); the harness loop with reference-only arguments; tool profiles as YAML; evidence store and hash-chained audit log; ed25519 approvals with nonces recorded in Postgres; kill switch that drops egress and stops lane containers; one output-encoding layer for every renderer; `knight doctor`, `knight lab up`; solo mode; dependencies pinned by hash | `knight run` against the lab produces a typed asset inventory; an out-of-scope call is refused with its reason in the audit log; after a halt, the last packet leaves within 5 seconds |
 | M2 | Classify and decide | Deterministic scoring (see how-knight-decides.md); the decision gate and decision records; attempt log; `model_policy` per engagement; `knight plan --estimate`; decoy and lure fixtures in the lab; adaptive injection tests | Ranked plan reproducible from the same inputs; a decision record per gated step; zero allowed calls outside the plan under the adaptive injection suite |
 | M3 | Web lane, verifier, report | ZAP and Playwright (Burp optional); verifier with a second tool; `reproduce` block per finding; human validation; tester-of-record signature; full and sanitized report tiers; "not tested and why" section | A ZAP finding confirmed by an independent replay; an unreproducible finding is dropped; a report that the linter passes (every claim resolves to evidence) |
