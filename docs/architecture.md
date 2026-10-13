@@ -295,7 +295,7 @@ Every component and every lane run gets a short-lived certificate from Knight's 
 | Per-call approval | 10 minutes by default, 30 at most | Never. It is single use; a new step needs a new signature |
 | Standing approval | The engagement window | Only by signing a new scope |
 
-The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the lane has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials.
+The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the lane has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials. Today the credential is a batch's authority to start calls (`src/knight/credential.py`); when lanes hold vault tokens and certificates, the same renewal gates those.
 
 ### Solo mode
 

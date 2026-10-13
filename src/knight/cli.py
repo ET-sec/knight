@@ -100,6 +100,8 @@ def _run(args: argparse.Namespace) -> int:
             per_target=args.per_target,
             ledger_path=Path(args.ledger) if args.ledger else None,
             allow_rootful=args.allow_rootful,
+            # Each renewal re-reads and re-verifies the scope file from disk.
+            recheck=lambda: scope.verify(Path(args.scope), Path(args.pub)),
         )
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {r.call.get('tool', '?')} {r.call.get('target', '?')}  {'; '.join(r.reasons)}")

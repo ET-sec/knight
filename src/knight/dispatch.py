@@ -17,9 +17,10 @@ import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
-from knight import run
+from knight import credential, run
 
 MAX_WORKERS = 32
 
@@ -36,6 +37,7 @@ def execute_many(
     per_target: int = 1,
     ledger_path: Path | None = None,
     allow_rootful: bool = False,
+    recheck: Callable[[], dict[str, Any]] | None = None,
 ) -> list[run.Result]:
     """Run every call; results come back in the order the calls were given."""
     if not 1 <= workers <= MAX_WORKERS:
@@ -44,12 +46,20 @@ def execute_many(
         raise run.RunError("per_target must be at least 1 and no more than workers")
     limits: dict[str, threading.Semaphore] = defaultdict(lambda: threading.Semaphore(per_target))
     guard = threading.Lock()
+    engagement = str(verified_scope.get("engagement", ""))
+    run_ids = {str(c.get("run_id")) for c in calls}
+    cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope)) if calls and engagement else None
 
     def one(call: dict[str, Any]) -> run.Result:
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
         with slot:
+            if cred is not None:
+                try:
+                    cred.check()
+                except credential.CredentialError as exc:
+                    return run.Result("refused", dict(call), reasons=[str(exc)])
             try:
                 return run.execute(
                     call,
@@ -62,5 +72,8 @@ def execute_many(
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    if cred is None:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(one, calls))
+    with credential.Renewer(cred), ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(one, calls))

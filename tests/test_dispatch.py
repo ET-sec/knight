@@ -150,5 +150,6 @@ def test_real_batch_against_the_lab(signed, tmp_path, monkeypatch):
     results = dispatch.execute_many(calls, verified, signed[1], workers=4, per_target=3)
     assert [r.status for r in results] == ["done", "done", "done", "refused"]
     assert all(r.assets and r.assets[0]["port"] == 3000 for r in results[:3])
-    assert audit.verify(audit.chain_path("lab-001")) == 4
+    assert audit.verify(audit.chain_path("lab-001")) == 5
+    assert audit.read("lab-001")[0]["kind"] == "credential_issue"
     print(f"batch of 4 took {time.monotonic() - started:.1f}s")
