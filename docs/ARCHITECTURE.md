@@ -219,3 +219,52 @@ All images are multi-architecture (amd64 + arm64). CI tests all three platforms.
 ## 16. Explicit non-goals
 
 C2 frameworks and implants; automated social engineering or profiling of named people; tampering with the defender's telemetry or logs; attacks on cloud provider infrastructure; denial of service; any target without a signed scope.
+
+## 17. Zero trust and single sign-on
+
+Built against NIST SP 800-207: no request is trusted because of where it comes from. Every request is authenticated, authorized and logged, every time.
+
+### Policy enforcement points
+
+| Point | Checks |
+|-------|--------|
+| Ingress proxy | Valid mTLS client cert or valid OIDC session; device posture header when the enterprise IdP provides one |
+| API server | Token signature, issuer, audience, expiry, role claims; per-route authorization through OPA |
+| Policy gate | Every tool call (lane, tool, target, window, approval) |
+| Egress proxy and runner firewall | Every packet leaving a lane |
+| Vault | Every credential and loot read, bound to workload identity |
+
+### Human identity (SSO)
+
+- OIDC with any standard identity provider: Keycloak (bundled for self-hosted), Okta, Microsoft Entra ID, Google Workspace. SAML through the IdP's OIDC bridge.
+- Roles come from IdP group claims, mapped in config: `knight-operator`, `knight-approver`, `knight-auditor`, `knight-viewer`.
+- SCIM provisioning so removing someone in the IdP removes their Knight access within minutes.
+- Short sessions (8 hours max, 15 minutes idle for approvers), refresh tokens rotated, tokens bound to the client (DPoP) where the IdP supports it.
+- Step-up authentication for approvals: a WebAuthn (hardware key or passkey) signature over the approval payload. Session cookies alone never approve anything.
+- Break-glass: two sealed local admin accounts for IdP outages, every use alerts and lands in the audit chain.
+
+### Workload identity
+
+- Every component and every lane run gets a SPIFFE ID issued by SPIRE (or the vault's PKI in the single-operator install), with certificates that live minutes, not months.
+- Service-to-service traffic is mTLS only. No shared secrets between components.
+- Lanes exchange their workload identity for a run-scoped vault token (RFC 8693 token exchange). The token names the run, lane and expiry and is useless outside them.
+- MCP servers authenticate callers with the same identities. The MCP authorization spec (OAuth 2.1 with resource indicators) is followed so tokens issued for one lane's server are rejected by every other server, which prevents token passthrough.
+
+### Single-operator mode
+
+The same model with smaller parts: local Keycloak or a local passkey, vault PKI instead of SPIRE, everything on one machine. Security properties are identical; only the number of moving parts changes.
+
+## 18. Scale
+
+Red team traffic is light. A full engagement is thousands to low millions of requests spread over days, most of it from scanners whose speed is limited on purpose so targets do not fall over. The control plane handles one decision per step, a few per second at most. The bottlenecks are tool runtime, target rate limits and model latency, never request throughput.
+
+Scaling is horizontal on the execution plane:
+
+- More runners pull from the same Postgres queue (`SKIP LOCKED`).
+- More API replicas behind the ingress proxy.
+- Engagements are isolated by tenant id in every table, with Postgres row-level security as a second check.
+- Evidence moves to S3-compatible object storage when local disk is not enough.
+
+Exfiltration testing never moves real data. Knight plants a canary file of synthetic records and measures whether, how fast and through which channel it can leave, capped in size. Proof of reach is metadata and hashes.
+
+No separate high-throughput plugin is planned. If a deployment ever measures the control plane as the bottleneck, the first steps are read replicas and a message broker, in that order.
