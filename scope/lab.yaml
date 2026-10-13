@@ -1,0 +1,12 @@
+# Engagement scope for the local lab. Knight reads nothing outside this list.
+scope:
+  engagement: lab-001
+  operator: operator-1
+  halted: false
+  window:
+    start: "2026-10-13T00:00:00Z"
+    end: "2026-12-31T23:59:59Z"
+  targets:
+    - juice-shop
+  excluded: []
+  flagged_decoys: []
