@@ -1,0 +1,40 @@
+<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css">
+<style>
+.track{display:grid;grid-template-columns:repeat(4,1fr);gap:22px;margin-top:36px}
+.st{background:var(--node);border:1.5px solid var(--stroke);border-radius:6px;padding:18px 18px 20px;display:flex;flex-direction:column;gap:10px;min-height:250px}
+.st .k{font-family:'JetBrains Mono',monospace;font-size:14px;color:var(--sub)}
+.st h3{font-size:22px;font-weight:600}
+.st p{font-size:15.5px;color:var(--sub);line-height:1.42}
+.tags{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
+.formula{margin-top:34px;background:var(--node);border:1.5px solid var(--stroke);border-radius:6px;padding:22px 26px;display:grid;grid-template-columns:420px 1fr;gap:30px;align-items:center}
+.formula .eq{font-family:'JetBrains Mono',monospace;font-size:24px;color:var(--green);line-height:1.5}
+.formula table{border-collapse:collapse;width:100%;font-size:15.5px}
+.formula td{padding:6px 10px;border-bottom:1px solid var(--stroke);color:var(--sub)}
+.formula td:first-child{font-family:'JetBrains Mono',monospace;color:var(--text);width:130px}
+</style></head><body>
+<h1>Who decides, at every step</h1>
+<p class="lede">Code decides what is allowed. A published formula decides priority. A model chooses among options code has already allowed and ranked. A person decides anything with real consequence.</p>
+<div class="legend">
+<span><span class="tag t-code">CODE</span></span><span><span class="tag t-formula">FORMULA</span></span><span><span class="tag t-model">MODEL</span></span><span><span class="tag t-person">PERSON</span></span>
+</div>
+<div class="track">
+  <div class="st"><span class="k">0</span><h3>Scope</h3><p>Targets, exclusions, window, limits and standing approvals, linked to a signed authorization by hash.</p><div class="tags"><span class="tag t-person">PERSON</span><span class="tag t-code">CODE</span></div></div>
+  <div class="st"><span class="k">1</span><h3>Recon</h3><p>Scout lane runs. Code parses output into typed fields, each with its basis: observed, derived, inferred, unknown.</p><div class="tags"><span class="tag t-code">CODE</span></div></div>
+  <div class="st"><span class="k">2</span><h3>Classify</h3><p>Local lookups of CVE, CVSS, EPSS, KEV and CWE. Priority computed and printed with every factor.</p><div class="tags"><span class="tag t-formula">FORMULA</span></div></div>
+  <div class="st"><span class="k">3</span><h3>Decide</h3><p>Planner picks from the top of the ranked list. Skeptic and Defender seats argue. Their arguments are recorded and advisory.</p><div class="tags"><span class="tag t-model">MODEL</span><span class="tag t-code">CODE</span></div></div>
+  <div class="st"><span class="k">4</span><h3>Approve</h3><p>Recon, scans and verification run on their own. Exploit steps need a signature over the exact command.</p><div class="tags"><span class="tag t-person">PERSON</span></div></div>
+  <div class="st"><span class="k">5</span><h3>Run</h3><p>Harness fills the tool profile, asks the gate, runs with no shell, stores raw output under its hash.</p><div class="tags"><span class="tag t-code">CODE</span></div></div>
+  <div class="st"><span class="k">6</span><h3>Verify and validate</h3><p>Verifier reproduces with a second tool against fixed criteria. A reviewer marks each reproduced finding valid.</p><div class="tags"><span class="tag t-code">CODE</span><span class="tag t-person">PERSON</span></div></div>
+  <div class="st"><span class="k">7</span><h3>Report</h3><p>Written from stored evidence only, with attempts that failed and areas not tested. The tester of record signs the hash.</p><div class="tags"><span class="tag t-code">CODE</span><span class="tag t-person">PERSON</span></div></div>
+</div>
+<div class="formula">
+  <div class="eq">priority =<br>reach x impact<br>x likelihood x confidence</div>
+  <table>
+    <tr><td>reach</td><td>asset tier from the scope, divided by one plus hops to the nearest crown jewel</td></tr>
+    <tr><td>impact</td><td>CVSS base score over 10, or the weakness class severity</td></tr>
+    <tr><td>likelihood</td><td>1.0 if known exploited (KEV), otherwise EPSS with a 0.05 floor</td></tr>
+    <tr><td>confidence</td><td>observed 1.0, derived 0.8, inferred 0.5, unknown 0.3</td></tr>
+  </table>
+</div>
+<div class="foot"><span>Knight / decisions</span><span>docs/how-knight-decides.md</span></div>
+</body></html>

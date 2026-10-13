@@ -1,0 +1,8 @@
+{
+  "name": "knight-docs-tooling",
+  "private": true,
+  "description": "Renders the diagrams in docs/diagrams",
+  "type": "module",
+  "scripts": { "diagrams": "node scripts/render-diagrams.mjs" },
+  "devDependencies": { "playwright": "1.58.2" }
+}
