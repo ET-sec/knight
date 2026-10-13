@@ -170,6 +170,7 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 | cicd | Pipelines, Actions, runners, registries | zizmor, poutine, Gato-X |
 | cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape |
 | re | Binaries, apps, firmware (isolated VM) | REA, Ghidra |
+| capture | Traffic on segments the scope lists under `capture:`: plaintext protocols, weak TLS, what crosses each trust boundary, and Knight's own traffic for the evidence chain | tshark, Zeek |
 
 Paid alternatives, swap instructions and adapter interface: `docs/TOOLS.md`.
 
@@ -439,3 +440,16 @@ The real risk with Docker is the daemon: anything that can talk to the Docker so
 - **Kubernetes for team mode, not as a requirement.** A Helm chart deploys the control plane and runners with Pod Security Standards set to `restricted`, one namespace per engagement, NetworkPolicies generated from the scope, and RuntimeClass for gVisor. Kubernetes adds isolation and scheduling for teams that already run it; it is not needed to run Knight safely.
 
 `knight doctor` reports whether the runtime is rootless and refuses exploit-class work on a rootful runtime unless the operator passes `--allow-rootful` and the choice is written to the audit log.
+
+
+## 25. Authorization modes
+
+Knight always requires a scope file. What changes between deployments is how the authority behind that scope is proven. The operator picks a mode at `knight init`, and the choice is recorded in every run.
+
+| Mode | For | Proof recorded | Limits |
+|------|-----|----------------|--------|
+| `letter` | Consultants and third-party testers | Hash of the signed authorization letter and rules of engagement | Targets in the scope |
+| `internal` | In-house red, purple and white teams | Internal approver's identity, the change or engagement ticket id, and the approver's signature on the scope | Targets in the scope; team mode requires a second approver for exploit-class steps |
+| `self_owned` | Individuals testing their own systems and the bundled lab | A typed ownership statement | Private address ranges, loopback and the bundled lab only |
+
+There is no mode without a scope and no switch that disables the gate. An organization that wants different rules changes the policy through a signed policy update, which is itself recorded in the audit log.

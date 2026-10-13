@@ -97,3 +97,19 @@ catalog:
       license: Apache-2.0
       upstream: https://github.com/NationalSecurityAgency/ghidra
       last_reviewed: 2026-10-13
+    tshark:
+      lanes: [capture]
+      class: analyze
+      status: current
+      license: GPL-2.0
+      upstream: https://www.wireshark.org
+      last_reviewed: 2026-10-13
+      notes: captures only on interfaces and segments the scope lists under capture; payloads hashed and stored as evidence, personal data redacted in reports
+    zeek:
+      lanes: [capture]
+      class: analyze
+      status: current
+      license: BSD-3-Clause
+      upstream: https://zeek.org
+      last_reviewed: 2026-10-13
+      notes: turns captures into connection, DNS, HTTP and TLS logs Knight parses as typed fields
