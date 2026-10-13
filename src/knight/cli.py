@@ -16,7 +16,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, doctor, gate, lab, parse, profile, run, scope
+from knight import __version__, approval, audit, dispatch, doctor, gate, lab, parse, profile, run, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -74,8 +74,44 @@ def _check(args: argparse.Namespace) -> int:
     return 2
 
 
+def _load_calls(path: Path) -> list[dict]:
+    """A JSON array of calls, or JSON Lines with one call per line."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        doc = json.loads(text)
+        calls = doc if isinstance(doc, list) else [doc]
+    except ValueError:
+        calls = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if not calls or not all(isinstance(c, dict) for c in calls):
+        raise run.RunError(f"{path} holds no calls")
+    return calls
+
+
 def _run(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
+    if args.calls and (args.call or args.dry_run or args.approval):
+        raise run.RunError("--calls runs a batch; --call, --approval and --dry-run are for one call")
+    if args.calls:
+        results = dispatch.execute_many(
+            _load_calls(Path(args.calls)),
+            verified,
+            Path(args.pub),
+            workers=args.workers,
+            per_target=args.per_target,
+            ledger_path=Path(args.ledger) if args.ledger else None,
+            allow_rootful=args.allow_rootful,
+        )
+        for n, r in enumerate(results):
+            print(f"{n:>3}  {r.status:<8} {r.call.get('tool', '?')} {r.call.get('target', '?')}  {'; '.join(r.reasons)}")
+        counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
+        print(", ".join(f"{v} {k}" for k, v in counts.items()))
+        if counts["halted"]:
+            return 3
+        if counts["failed"]:
+            return 1
+        return 2 if counts["refused"] else 0
+    if not args.call:
+        raise run.RunError("give --call for one call or --calls for many")
     call = approval.load_json(Path(args.call), "call")
     signed = approval.load_json(Path(args.approval), "approval") if args.approval else None
     result = run.execute(
@@ -232,7 +268,10 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd = sub.add_parser("run", help="check one call, run its tool in a container and keep the output")
     run_cmd.add_argument("--scope", required=True)
     run_cmd.add_argument("--pub", required=True, help="the operator's public key")
-    run_cmd.add_argument("--call", required=True, help="JSON file with one call: engagement, run_id, lane, tool, target, inputs")
+    run_cmd.add_argument("--call", help="JSON file with one call: engagement, run_id, lane, tool, target, inputs")
+    run_cmd.add_argument("--calls", help="JSON array or JSON Lines file with many calls, run in parallel; a call may carry its signed approval under `approval`")
+    run_cmd.add_argument("--workers", type=int, default=4, help=f"calls running at once with --calls (default 4, at most {dispatch.MAX_WORKERS})")
+    run_cmd.add_argument("--per-target", type=int, default=1, help="calls running at once against one target (default 1)")
     run_cmd.add_argument("--approval", help="signed approval for this call, from `knight approve`")
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")

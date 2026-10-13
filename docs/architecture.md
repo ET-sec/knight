@@ -147,6 +147,8 @@ Speed: an indexed lookup takes well under a millisecond. A Knight step is bound 
 
 Runners pull jobs from a Postgres table with `SELECT ... FOR UPDATE SKIP LOCKED`, which gives each job to exactly one runner and survives restarts. No Redis. Rate limits live in the egress proxy, and model and knowledge base caching is in-process. Redis or a message broker is added only if a deployment runs enough runners that Postgres polling shows up in measurements.
 
+In solo mode today the same shape runs inside one process: `knight run --calls` puts the calls on a queue, a pool of workers takes them, and a limit per target keeps several workers from scanning one host at once. Each call still takes the full run loop, so concurrency adds throughput and never a path around the gate. Load balancing in Knight means spreading tool runs across workers and runners while holding every target to its rate; a network load balancer belongs only in front of the team mode control plane.
+
 ### Proxies
 
 | Proxy | Where | Job |
