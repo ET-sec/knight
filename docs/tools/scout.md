@@ -1,6 +1,6 @@
 # scout lane
 
-Status: design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. No lane runs yet (roadmap milestone M1 builds the scout lane first).
+Status: design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), and `knight assets <run_id>` for the inventory. Lab targets only until the egress rules land (roadmap M1).
 
 ## What this lane tests
 

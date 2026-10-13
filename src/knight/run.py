@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval, doctor, gate, lab, profile
+from knight import approval, doctor, gate, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -56,6 +56,7 @@ class Result:
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
+    assets: list[dict[str, Any]] | None = None
 
 
 def knight_home() -> Path:
@@ -98,6 +99,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         "argv": result.argv,
         "evidence_sha256": result.evidence_sha256,
         "exit_code": result.exit_code,
+        "assets": result.assets,
         **extra,
     }
     _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -254,5 +256,26 @@ def execute(
         extra["stderr_sha256"] = store_evidence(proc.stderr)
     if proc.returncode != 0:
         result.reasons = [f"tool exited with {proc.returncode}"]
+    elif prof.data.get("parser"):
+        try:
+            assets = parse.parse(prof.data["parser"], proc.stdout)
+        except parse.ParseError as exc:
+            result.status = "failed"
+            result.reasons = [f"parser refused the output: {exc}"]
+        else:
+            # The planner refers to hosts by the in-scope name, the gate approved the address.
+            result.assets = [{"target": call["target"], **a} for a in assets]
     result.record = write_record(result, extra)
     return result
+
+
+def assets(run_id: str) -> list[dict[str, Any]]:
+    """The asset inventory for a run: every parsed record from its finished calls, latest first wins."""
+    run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
+    if not run_dir.is_dir():
+        raise RunError(f"no records for run {run_id!r}")
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for path in sorted(run_dir.glob("*-done.json")):
+        for asset in json.loads(path.read_text()).get("assets") or []:
+            merged[(asset["address"], asset["protocol"], asset["port"])] = asset
+    return [merged[k] for k in sorted(merged, key=lambda k: (k[0], k[1], k[2]))]

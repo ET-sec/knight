@@ -31,7 +31,11 @@ REAL_WHICH = shutil.which
 
 def only_docker(name):
     return "/usr/bin/docker" if name == "docker" else REAL_WHICH(name)
-NMAP_XML = b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'
+NMAP_XML = (
+    b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports>'
+    b'<port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port>'
+    b"</ports></host></nmaprun>"
+)
 
 
 @pytest.fixture
@@ -174,6 +178,31 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     record = json.loads(result.record.read_text())
     assert record["call"]["resolved_address"] == "172.18.0.2"
     assert record["image"].startswith("instrumentisto/nmap")
+    assert record["assets"][0]["target"] == "juice-shop.lab.test"
+    assert run.assets("r1")[0]["port"] == 3000
+
+
+@needs_opa
+def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
+    docker.stdout = b'<!DOCTYPE n [<!ENTITY a "x">]><nmaprun/>'
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert "parser refused" in result.reasons[0]
+    assert result.assets is None
+
+
+def test_assets_for_an_unknown_run(home):
+    with pytest.raises(run.RunError, match="no records"):
+        run.assets("nope")
+
+
+@needs_opa
+def test_cli_assets(verified, home, docker, capsys):
+    run.execute(dict(SCAN), verified[0], verified[2])
+    assert cli.main(["assets", "r1"]) == 0
+    assert "3000/tcp" in capsys.readouterr().out
+    assert cli.main(["assets", "r1", "--json"]) == 0
+    assert '"port": 3000' in capsys.readouterr().out
 
 
 @needs_opa
@@ -365,3 +394,4 @@ def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
     assert result.status == "done", result.reasons
     xml = (home / "evidence" / result.evidence_sha256).read_text()
     assert 'portid="3000"' in xml and 'state="open"' in xml
+    assert any(a["port"] == 3000 and a["state"] == "open" for a in result.assets)

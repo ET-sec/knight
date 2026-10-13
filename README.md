@@ -14,7 +14,8 @@ Knight is an open source red team agent for authorized security testing, in the 
 | The bundled lab: Juice Shop at `juice-shop.lab.test` on an internal Docker network with no internet route (`knight lab up`, `down`, `status`) | Built; unit tests in CI, and a live test that starts the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
 | `knight doctor`: Python, OPA and the gate's own tests, Docker, rootless or rootful runtime, lab health, and owner-only permissions on Knight's state and your signing key (`--key`) | Built and tested in CI; part of milestone M1 |
 | `knight run`: one call through profile, approval, gate by name, rootless check, resolution inside the tool's network, gate by address, nonce spend, then the tool in a hardened container (no shell, no capabilities, read-only root, non-root user, limits); output stored under its SHA-256 with a run record, refusals recorded too. Tool profiles in [profiles/](profiles/), nmap first. Lab targets only until the egress rules land | Built and tested in CI; a live test scans the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
-| Scout parser and asset list, audit chain, runtime halt, egress rules | Rest of M1 in the [roadmap](docs/roadmap.md) |
+| Scout parser and asset inventory: nmap XML becomes typed port records with a basis per field (observed, derived, inferred), banners stripped of control characters and capped, entity definitions refused; `knight assets <run_id>` shows the inventory | Built and tested in CI with the real lab scan as a fixture and hostile fixtures; part of milestone M1 |
+| Audit chain, runtime halt, run credentials, egress rules | Rest of M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -80,7 +81,13 @@ echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target
 knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/scan.json
 ```
 
-It prints `done`, the evidence hash and the run record path under `~/.knight` (or `$KNIGHT_HOME`).
+It prints `done`, the evidence hash, the number of port records and the run record path under `~/.knight` (or `$KNIGHT_HOME`). `knight assets r1` then prints the inventory:
+
+```text
+juice-shop.lab.test (172.18.0.2)     3000/tcp   open      ppp  [service inferred]
+```
+
+The service is marked inferred because nmap only matched the port number; the record also flags that nmap kept a fingerprint it could not match, which tells the planner to look closer.
 
 To start the lab (needs Docker):
 

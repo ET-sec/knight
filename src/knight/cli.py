@@ -14,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, approval, doctor, gate, lab, profile, run, scope
+from knight import __version__, approval, doctor, gate, lab, parse, profile, run, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -95,8 +95,25 @@ def _run(args: argparse.Namespace) -> int:
         print(f"  - {reason}")
     if result.evidence_sha256:
         print(f"evidence: {result.evidence_sha256}")
+    if result.assets is not None:
+        print(f"assets: {len(result.assets)} port records (knight assets {result.call['run_id']})")
     print(f"record: {result.record}")
     return {"done": 0, "refused": 2}.get(result.status, 1)
+
+
+def _assets(args: argparse.Namespace) -> int:
+    rows = run.assets(args.run_id)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no assets recorded")
+        return 1
+    for a in rows:
+        name = f"{a['target']} ({a['address']})"
+        service = " ".join(x for x in (a["service"], a["product"], a["version"]) if x)
+        print(f"{name:<36} {a['port']}/{a['protocol']:<5} {a['state'] or '':<9} {service}  [service {a['basis']['service']}]")
+    return 0
 
 
 def _lab_up(args: argparse.Namespace) -> int:
@@ -187,6 +204,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and the command, run nothing")
     run_cmd.set_defaults(func=_run)
 
+    assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
+    assets_cmd.add_argument("run_id")
+    assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
+    assets_cmd.set_defaults(func=_assets)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.set_defaults(func=_doctor)
@@ -203,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError) as exc:
         print(f"refuse: {exc}", file=sys.stderr)
         return 2
 
