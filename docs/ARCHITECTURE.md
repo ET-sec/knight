@@ -374,3 +374,28 @@ Knight stops for a human only when a decision carries real risk. Everything else
 Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, repeated policy refusals (a likely injection), and any step outside the signed scope or plan.
 
 A run under `safe_active` with standing approvals for its main techniques asks the operator roughly once per phase, not once per step.
+
+## 22. Models: bring your own
+
+Knight ships no model. The person running it chooses one per role in `knight.toml`:
+
+```toml
+[models]
+planner  = "anthropic:<model-id>"     # plans and argues the decision gate; needs the strongest model
+reader   = "ollama:<local-model>"     # quarantined reader; small and local is fine
+parser   = "ollama:<local-model>"     # fills schemas from tool output
+```
+
+| Option | Good for | Watch out for |
+|--------|----------|---------------|
+| Hosted API (Anthropic, OpenAI, Google) | Best planning quality, no hardware | Cost (capped by `limits:`), client data leaves the network (governed by `model_policy`), provider usage policies; offensive security use may need the provider's verified access program, and a provider refusal ends that step |
+| Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost, no provider policy blocks | Needs a GPU for a capable planner; small local models plan poorly, so expect lower solve rates and say so in the report |
+| Mixed (recommended default) | Strong hosted planner, local reader and parser | Target data reaches the hosted model only through typed fields after redaction |
+
+Connections use each provider's own SDK plus one generic OpenAI-compatible endpoint, which covers Ollama, vLLM, LM Studio and most gateways. No third-party model router is a dependency.
+
+Knight is built to need the model as little as possible: tools do the work, the model picks the next step from typed references, and parsing is deterministic code where it can be. A weaker model makes Knight slower and less thorough. It does not make it less safe, because every safety property sits outside the model.
+
+`knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` replays a recorded golden run with recorded model responses, so a first-time user sees a full engagement without an API key or a GPU.
+
+Every run records the provider, model id, version and access tier in `run.json`, and METRICS.md publishes results per model so users can pick with evidence.
