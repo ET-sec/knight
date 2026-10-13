@@ -399,3 +399,31 @@ Knight is built to need the model as little as possible: tools do the work, the 
 `knight doctor` checks the configured models: reachable, supports tool calls or structured output, context length, and a test prompt under the active `model_policy`. `knight demo` replays a recorded golden run with recorded model responses, so a first-time user sees a full engagement without an API key or a GPU.
 
 Every run records the provider, model id, version and access tier in `run.json`, and METRICS.md publishes results per model so users can pick with evidence.
+
+## 23. One repo, two modes
+
+Solo and team are the same codebase. Each piece of infrastructure sits behind a small interface with two implementations, picked by `mode` in `knight.toml`. Docker Compose profiles start only what the mode needs (`docker compose --profile team up`).
+
+| Interface | Solo (default) | Team |
+|-----------|---------------|------|
+| Database | Postgres in one container | Postgres, managed or replicated |
+| Secrets and loot | Encrypted file store (age), key in the OS keychain | HashiCorp Vault |
+| Human identity | Local passkey (WebAuthn) | OIDC single sign-on, SCIM, group roles |
+| Workload identity | Knight's built-in certificate authority issuing short-lived certs | SPIFFE IDs from SPIRE |
+| Approvals | ed25519 key held by the operator | WebAuthn signatures, two-person rule |
+| Egress control | nftables rules plus Knight's built-in forward proxy | Envoy egress proxy |
+| Traces | OpenTelemetry spans to local JSONL, viewed with `knight trace` | Same spans exported to Langfuse or any OpenTelemetry backend |
+| Audit chain | Hash-chained table, always on | Same, plus export to the SIEM |
+
+What solo gives up, stated plainly: no separation between operator and approver, one host holds everything, and identity rests on one person's key. Solo is for a single tester on systems they own or are authorized to test. Engagements that need separation of duties use team mode.
+
+CI runs the full test suite against both modes on every pull request, so neither one rots.
+
+### Telemetry in both modes
+
+Knight writes every trace once, in the OpenTelemetry GenAI format. Where it goes is configuration:
+
+- Solo: a local JSONL file per run, readable with `knight trace <run>`, no extra services.
+- Team, or anyone who wants dashboards: Langfuse (it accepts OpenTelemetry), Datadog, Honeycomb, Grafana Tempo or any other backend.
+
+Langfuse is the recommended viewer. It is not the default because a self-hosted Langfuse brings its own database, ClickHouse, Redis and object storage, which is too heavy for a first run. The audit chain, which is the record of truth, does not depend on any of them.
