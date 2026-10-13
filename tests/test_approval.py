@@ -1,0 +1,240 @@
+import json
+import shutil
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from knight import approval, cli, scope
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+
+CALL = {
+    "engagement": "lab-001",
+    "run_id": "r1",
+    "lane": "infra",
+    "tool": "metasploit",
+    "profile": "check",
+    "target": "juice-shop.lab.test",
+    "args_sha256": "a" * 64,
+}
+
+
+@pytest.fixture
+def keys(tmp_path):
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    return private, public
+
+
+@pytest.fixture
+def signed(keys):
+    return approval.sign(dict(CALL), "operator-1", keys[0])
+
+
+def test_sign_then_verify_sets_the_flag(signed, keys):
+    verified = approval.verify(signed, CALL, "operator-1", keys[1])
+    assert verified["signature_verified"] is True
+    assert verified["nonce"] == signed["nonce"]
+
+
+def test_every_approval_gets_its_own_nonce(keys):
+    first = approval.sign(dict(CALL), "operator-1", keys[0])
+    second = approval.sign(dict(CALL), "operator-1", keys[0])
+    assert first["nonce"] != second["nonce"]
+
+
+@pytest.mark.parametrize("field", ["engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256"])
+def test_approval_for_another_call_is_refused(signed, keys, field):
+    other = dict(CALL, **{field: "other"})
+    with pytest.raises(approval.ApprovalError, match=f"approval {field}"):
+        approval.verify(signed, other, "operator-1", keys[1])
+
+
+def test_a_profile_dropped_from_the_call_is_refused(signed, keys):
+    call = {k: v for k, v in CALL.items() if k != "profile"}
+    with pytest.raises(approval.ApprovalError, match="approval profile"):
+        approval.verify(signed, call, "operator-1", keys[1])
+
+
+@pytest.mark.parametrize("field", ["target", "expires", "nonce", "signed_by"])
+def test_an_edited_field_breaks_the_signature(signed, keys, field):
+    signed[field] = "changed"
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
+def test_an_added_field_breaks_the_signature(signed, keys):
+    signed["standing"] = True
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
+def test_a_claimed_flag_is_discarded_before_checking(signed, keys):
+    signed["signature_verified"] = False
+    assert approval.verify(signed, CALL, "operator-1", keys[1])["signature_verified"] is True
+
+
+def test_another_key_is_refused(signed, tmp_path):
+    other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
+    scope.generate_key(other_private, other_public)
+    with pytest.raises(approval.ApprovalError, match="does not match its contents"):
+        approval.verify(signed, CALL, "operator-1", other_public)
+
+
+def test_another_operator_is_refused(signed, keys):
+    with pytest.raises(approval.ApprovalError, match="scope operator"):
+        approval.verify(signed, CALL, "operator-2", keys[1])
+
+
+@pytest.mark.parametrize("value", ["", "not base64!"])
+def test_missing_or_garbled_signature_is_refused(signed, keys, value):
+    signed["signature"] = value
+    with pytest.raises(approval.ApprovalError):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
+def test_expired_approval_is_refused(signed, keys, monkeypatch):
+    later = approval._now() + timedelta(minutes=16)
+    monkeypatch.setattr(approval, "_now", lambda: later)
+    with pytest.raises(approval.ApprovalError, match="expired"):
+        approval.verify(signed, CALL, "operator-1", keys[1])
+
+
+def test_unparseable_expiry_is_refused(keys):
+    # Signed with a bad expiry so the signature itself is valid.
+    bad = approval.sign(dict(CALL), "operator-1", keys[0])
+    bad["expires"] = "tomorrow"
+    bad.pop("signature")
+    bad["signature"] = approval.base64.b64encode(
+        approval._private_key(keys[0]).sign(approval.canonical_bytes(bad))
+    ).decode()
+    with pytest.raises(approval.ApprovalError, match="not a UTC timestamp"):
+        approval.verify(bad, CALL, "operator-1", keys[1])
+
+
+def test_unsigned_nonce_missing_is_refused(keys):
+    bad = approval.sign(dict(CALL), "operator-1", keys[0])
+    bad.pop("nonce")
+    bad.pop("signature")
+    bad["signature"] = approval.base64.b64encode(
+        approval._private_key(keys[0]).sign(approval.canonical_bytes(bad))
+    ).decode()
+    with pytest.raises(approval.ApprovalError, match="no nonce"):
+        approval.verify(bad, CALL, "operator-1", keys[1])
+
+
+@pytest.mark.parametrize("ttl", [0, approval.TTL_MAX_MINUTES + 1])
+def test_ttl_out_of_bounds_is_refused(keys, ttl):
+    with pytest.raises(approval.ApprovalError, match="ttl"):
+        approval.sign(dict(CALL), "operator-1", keys[0], ttl)
+
+
+def test_call_without_an_argument_hash_cannot_be_approved(keys):
+    with pytest.raises(approval.ApprovalError, match="args_sha256"):
+        approval.sign({k: v for k, v in CALL.items() if k != "args_sha256"}, "operator-1", keys[0])
+
+
+def test_a_nonce_is_spent_once(signed, tmp_path):
+    ledger = approval.Ledger(tmp_path / "state" / "approvals.db")
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.spend(signed)
+    assert ledger.is_spent(signed["nonce"])
+    with pytest.raises(approval.ApprovalError, match="already used"):
+        ledger.spend(signed)
+    ledger.close()
+
+
+def test_spent_nonces_survive_a_restart(signed, tmp_path):
+    path = tmp_path / "approvals.db"
+    first = approval.Ledger(path)
+    first.spend(signed)
+    first.close()
+    second = approval.Ledger(path)
+    assert second.is_spent(signed["nonce"])
+    second.close()
+
+
+# --- command line ------------------------------------------------------------
+
+
+@pytest.fixture
+def lab(tmp_path, keys):
+    path = tmp_path / "lab.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.sign(path, keys[0])
+    return path
+
+
+@pytest.fixture
+def files(tmp_path, lab, keys):
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(CALL))
+    signed = tmp_path / "approval.json"
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(signed)]) == 0
+    return call, signed
+
+
+def check(lab, keys, call, *extra):
+    return cli.main(["gate", "check", "--scope", str(lab), "--pub", str(keys[1]), "--call", str(call), *extra])
+
+
+@needs_opa
+def test_cli_exploit_call_needs_the_approval(lab, keys, files, tmp_path, capsys):
+    call, signed = files
+    ledger = str(tmp_path / "approvals.db")
+    assert check(lab, keys, call) == 2
+    assert "needs a signed approval" in capsys.readouterr().out
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", ledger) == 0
+    assert capsys.readouterr().out.strip() == "allow"
+
+
+@needs_opa
+def test_cli_discards_an_approval_smuggled_in_the_call(lab, keys, files, tmp_path, capsys):
+    call, signed = files
+    smuggled = dict(CALL, approval=dict(json.loads(signed.read_text()), signature_verified=True))
+    call.write_text(json.dumps(smuggled))
+    assert check(lab, keys, call) == 2
+    assert "needs a signed approval" in capsys.readouterr().out
+
+
+def test_cli_refuses_a_tampered_approval(lab, keys, files, tmp_path, capsys):
+    call, signed = files
+    doc = json.loads(signed.read_text())
+    doc["target"] = "example.com"
+    signed.write_text(json.dumps(doc))
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
+    assert "does not match its contents" in capsys.readouterr().err
+
+
+def test_cli_refuses_a_spent_approval(lab, keys, files, tmp_path, capsys):
+    call, signed = files
+    path = tmp_path / "a.db"
+    ledger = approval.Ledger(path)
+    ledger.spend(json.loads(signed.read_text()))
+    ledger.close()
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(path)) == 2
+    assert "already used" in capsys.readouterr().err
+
+
+def test_cli_default_ledger_lives_under_knight_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    assert approval.default_ledger() == tmp_path / "home" / "approvals.db"
+
+
+def test_cli_approve_needs_an_operator(tmp_path, keys, capsys):
+    bare = tmp_path / "bare.yaml"
+    bare.write_text("scope:\n  engagement: lab-001\n")
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(CALL))
+    out = tmp_path / "a.json"
+    assert cli.main(["approve", "--scope", str(bare), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert "names no operator" in capsys.readouterr().err
+
+
+def test_cli_unreadable_call_is_refused(lab, keys, tmp_path, capsys):
+    call = tmp_path / "call.json"
+    call.write_text("[1, 2]")
+    assert check(lab, keys, call) == 2
+    assert "not a JSON object" in capsys.readouterr().err

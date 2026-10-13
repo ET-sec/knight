@@ -10,6 +10,7 @@ Knight is an open source red team agent for authorized security testing, in the 
 |-----------|-------|
 | Policy gate ([policy/gate.rego](policy/gate.rego)) reading the tool catalog ([catalog/tools.yaml](catalog/tools.yaml)) | Built and tested in continuous integration (CI) |
 | Scope signing and verification, and a gate check against a verified scope (`knight scope`, `knight gate check`) | Built and tested in CI; the first part of milestone M1 |
+| Per-call approvals: the operator signs one exact exploit or capture call with an expiry and a one-time nonce, and `knight gate check` verifies it before the gate sees it (`knight approve`) | Built and tested in CI; part of milestone M1 |
 | Harness loop, lab, scout lane | Rest of M1 in the [roadmap](docs/roadmap.md) |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
@@ -56,6 +57,15 @@ knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/ok.j
 
 The last command prints `allow` (`/tmp/ok.json` is the call from the gate demo above). Change any value in `/tmp/lab.yaml` and it refuses, because the signature no longer matches. `knight` sets `signature_verified` only after the signature checks out, and ignores any value written in the file. It runs no tools yet.
 
+An exploit class call also needs an approval for that exact call. With `/tmp/exploit.json` holding a Metasploit `check` call from the `infra` lane against `juice-shop.lab.test`, with its `args_sha256`:
+
+```sh
+knight approve --scope /tmp/lab.yaml --key /tmp/operator.key --call /tmp/exploit.json --out /tmp/approval.json
+knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/exploit.json --approval /tmp/approval.json
+```
+
+The approval expires after 15 minutes unless `--ttl` says otherwise (at most 24 hours). Change any field in the call or the approval and the check refuses. Each approval carries a nonce that the run loop spends when it starts the tool, so an approval works once; `gate check` refuses a spent one but does not spend it.
+
 ## Documents
 
 Start with the [documentation index](docs/README.md). The short path: [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [how Knight decides](docs/how-knight-decides.md), [architecture](docs/architecture.md), [decision records](docs/decisions/README.md), [scope file](docs/scope.md).
@@ -64,7 +74,7 @@ Start with the [documentation index](docs/README.md). The short path: [roadmap](
 
 Knight is for authorized security testing only. Use it only against systems you own or have written permission to test from someone with the authority to grant it, and only within that permission's scope and time window. Unauthorized testing is illegal in most countries. You are responsible for following the law where you and your targets are, your contract, the terms of any cloud, software as a service (SaaS) or model provider involved, and the licenses of the tools Knight runs.
 
-The gate refuses any call unless the scope is marked signature-verified. The harness will set that mark from M1; until then nothing checks the signature ([LIMITATIONS.md](LIMITATIONS.md)). The design has no override ([decision 0008](docs/decisions/0008-no-master-override.md)). Read [DISCLAIMER.md](DISCLAIMER.md) and [LIMITATIONS.md](LIMITATIONS.md) before use. Knight is not legal advice, and its templates are not a substitute for counsel.
+The gate refuses any call unless the scope is marked signature-verified, and any exploit or capture call unless its approval is too. `knight` sets those marks only after it checks the signatures; anything that calls the gate directly bypasses that check ([LIMITATIONS.md](LIMITATIONS.md)). The design has no override ([decision 0008](docs/decisions/0008-no-master-override.md)). Read [DISCLAIMER.md](DISCLAIMER.md) and [LIMITATIONS.md](LIMITATIONS.md) before use. Knight is not legal advice, and its templates are not a substitute for counsel.
 
 Report vulnerabilities in Knight itself privately, as described in [SECURITY.md](SECURITY.md).
 

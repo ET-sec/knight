@@ -34,9 +34,9 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Risk class comes from the catalog, by tool profile where the tool has profiles, never from the caller; a missing or unknown profile is refused | auto | `policy` job |
 | Exploit and capture class calls need an approval bound to engagement, run, lane, tool, profile, target and argument hash, signed by the scope's operator and unexpired | auto | `policy` job tests the binding |
 | The scope's signature is checked before the gate sees it, and a flag written in the file is ignored | auto | policy job, command tests (`tests/test_scope.py`) |
-| The approval's signature is checked before the gate sees it | planned | M1: the harness verifies the ed25519 signature and sets `signature_verified`; the gate only reads the flag |
+| The approval's signature is checked before the gate sees it | auto | `tests/test_approval.py` in the CI command tests: `knight gate check` verifies the ed25519 signature, the operator, every bound field and the expiry, then sets `signature_verified`; the gate only reads the flag |
 | A standing approval in the scope covers only its exact lane, tool, profile and target | auto | `policy` job |
-| Approval nonces are recorded in Postgres in the same transaction as the job claim, so an approval cannot be reused | planned | M1 |
+| Approval nonces are spent when the job is claimed, so an approval cannot be reused | planned | M1, with the run loop. The ledger that refuses a second spend is built and tested (`test_a_nonce_is_spent_once`) |
 | No component can approve its own request; in team mode the requester cannot be the approver | planned | Team mode (Later) |
 | Agents hold handles to secrets and loot, never the values | planned | M1 |
 

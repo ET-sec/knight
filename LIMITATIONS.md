@@ -6,13 +6,13 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-Only the policy gate and its tests run. The harness, lanes, verifier, reports, lab and command line are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing and per-call approval signing run, with their tests. The harness, lanes, verifier, reports, lab and command line are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 
 | Gap | Effect | Closed by |
 |-----|--------|-----------|
-| The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself. `knight` verifies the scope signature before it asks the gate, but approval signatures are not verified yet, and anything that calls OPA directly can set either flag | M1, approval signature checks in the harness |
+| The gate trusts the `signature_verified` flags it is given | The gate cannot check a signature itself. `knight` verifies the scope and approval signatures and refuses a spent approval before it asks the gate, but anything that calls OPA directly can set either flag | M1, the run loop as the only path from a call to a tool |
 | The kill switch is read from the scope document | The gate reads `halted` from the same data as the signed scope. The harness will supply halt state as a separate document it writes at runtime | M1 |
 | Hostnames are not resolved by the gate | The gate matches hostnames by name and IP addresses as networks. The harness must resolve a hostname and ask the gate again with the address before any packet leaves | M1, harness re-check with tests |
 | One operator signs approvals | Team mode's two-person approvals and an `internal` mode second approver cannot be expressed yet | Team mode ([team-mode.md](docs/team-mode.md)) |

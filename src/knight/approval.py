@@ -1,0 +1,147 @@
+"""Signing and verifying per-call approvals.
+
+An exploit or capture class call needs the operator's approval for that exact
+call. `knight approve` signs the call's engagement, run, lane, tool, profile,
+target and argument hash, with an expiry, the operator's name and a one-time
+nonce. The signature covers a canonical JSON encoding of every field except
+the signature itself, so a field added after signing breaks it.
+
+As with the scope, the policy gate never checks the signature. It refuses an
+approval whose `signature_verified` is not true, and only `verify` here sets
+that flag, after the signature checks out and every bound field matches the
+call. Any value for the flag written in the file is discarded first.
+
+The nonce makes an approval single use. `Ledger` records spent nonces in a
+local SQLite file; the run loop spends a nonce after the gate allows the call
+and before the tool starts, so a second use of the same approval is refused.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import os
+import secrets
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+
+from knight.scope import _private_key, _public_key
+
+# Fields copied from the call and checked against it again on verify.
+BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256")
+REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256")
+TTL_MAX_MINUTES = 24 * 60
+STAMP = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class ApprovalError(Exception):
+    """The approval is missing, malformed, forged, spent or for another call."""
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def default_ledger() -> Path:
+    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight")) / "approvals.db"
+
+
+def unverified(approval: dict[str, Any]) -> dict[str, Any]:
+    clean = copy.deepcopy(approval)
+    clean.pop("signature_verified", None)
+    return clean
+
+
+def canonical_bytes(approval: dict[str, Any]) -> bytes:
+    """The exact bytes a signature covers: every field but the signature and the flag."""
+    body = unverified(approval)
+    body.pop("signature", None)
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def load_json(path: Path, what: str) -> dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ApprovalError(f"cannot read {what} {path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ApprovalError(f"{path} is not a JSON object")
+    return doc
+
+
+def sign(call: dict[str, Any], operator: str, private_key_path: Path, ttl_minutes: int = 15) -> dict[str, Any]:
+    """Return a signed approval for exactly this call."""
+    missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
+    if missing:
+        raise ApprovalError(f"call is missing {', '.join(missing)}")
+    if not 1 <= ttl_minutes <= TTL_MAX_MINUTES:
+        raise ApprovalError(f"ttl must be 1 to {TTL_MAX_MINUTES} minutes")
+    approval = {f: call[f] for f in BOUND if f in call}
+    approval["signed_by"] = operator
+    approval["expires"] = (_now() + timedelta(minutes=ttl_minutes)).strftime(STAMP)
+    approval["nonce"] = secrets.token_urlsafe(16)
+    signature = _private_key(private_key_path).sign(canonical_bytes(approval))
+    approval["signature"] = base64.b64encode(signature).decode("ascii")
+    return approval
+
+
+def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public_key_path: Path) -> dict[str, Any]:
+    """Return the approval with `signature_verified: true` if, and only if, it is valid for this call."""
+    try:
+        signature = base64.b64decode(str(approval.get("signature", "")), validate=True)
+    except ValueError as exc:
+        raise ApprovalError("approval signature is not valid base64") from exc
+    if not signature:
+        raise ApprovalError("approval has no signature")
+    try:
+        _public_key(public_key_path).verify(signature, canonical_bytes(approval))
+    except InvalidSignature as exc:
+        raise ApprovalError("approval signature does not match its contents") from exc
+    if not approval.get("nonce"):
+        raise ApprovalError("approval has no nonce")
+    if approval.get("signed_by") != operator:
+        raise ApprovalError(f"approval is signed by {approval.get('signed_by')!r}, the scope operator is {operator!r}")
+    for field in BOUND:
+        if approval.get(field) != call.get(field):
+            raise ApprovalError(f"approval {field} {approval.get(field)!r} does not match the call's {call.get(field)!r}")
+    try:
+        expires = datetime.strptime(str(approval.get("expires")), STAMP).replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise ApprovalError("approval expiry is not a UTC timestamp") from exc
+    if _now() > expires:
+        raise ApprovalError(f"approval expired at {approval['expires']}")
+    verified = unverified(approval)
+    verified["signature_verified"] = True
+    return verified
+
+
+class Ledger:
+    """Spent approval nonces. A nonce is spent once; the database enforces it."""
+
+    def __init__(self, path: Path) -> None:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._db = sqlite3.connect(path, isolation_level=None)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS spent ("
+            "nonce TEXT PRIMARY KEY, engagement TEXT NOT NULL, run_id TEXT NOT NULL, spent_at TEXT NOT NULL)"
+        )
+
+    def is_spent(self, nonce: str) -> bool:
+        return self._db.execute("SELECT 1 FROM spent WHERE nonce = ?", (nonce,)).fetchone() is not None
+
+    def spend(self, approval: dict[str, Any]) -> None:
+        try:
+            self._db.execute(
+                "INSERT INTO spent VALUES (?, ?, ?, ?)",
+                (approval["nonce"], approval["engagement"], approval["run_id"], _now().strftime(STAMP)),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ApprovalError(f"approval nonce {approval['nonce']} was already used") from exc
+
+    def close(self) -> None:
+        self._db.close()

@@ -100,7 +100,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 | Verifier | Workload identity | Replay findings | New exploit-class targets |
 | Runner | mTLS cert, pulls jobs | Start lane containers it is assigned | Accept inbound connections |
 
-A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. The harness verifies the signature and records its one-time nonce in Postgres; the gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. Standing approvals in the signed scope are the other way a call is approved (section 21).
+A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. `knight approve` writes it with a random one-time nonce. The harness verifies the signature, checks every field against the call and refuses a nonce already spent; it spends the nonce when the gate allows the call, before the tool starts. Solo mode keeps spent nonces in a local SQLite file (`$KNIGHT_HOME/approvals.db`), and team mode moves them to Postgres. The gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. Standing approvals in the signed scope are the other way a call is approved (section 21).
 
 ## 6. Protecting Knight itself
 

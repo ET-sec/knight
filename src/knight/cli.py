@@ -1,8 +1,9 @@
 """The `knight` command.
 
 Today it covers what M1 needs first: making a signing key, signing and
-verifying a scope, and asking the gate about one call against a verified
-scope. Nothing here runs a tool.
+verifying a scope, signing an approval for one exact call, and asking the
+gate about one call against a verified scope and approval. Nothing here runs
+a tool.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import json
 import sys
 from pathlib import Path
 
-from knight import __version__, gate, scope
+from knight import __version__, approval, gate, scope
 
 
 def _keygen(args: argparse.Namespace) -> int:
@@ -33,9 +34,33 @@ def _verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _approve(args: argparse.Namespace) -> int:
+    operator = scope.load(Path(args.scope)).get("operator")
+    if not isinstance(operator, str) or not operator:
+        raise scope.ScopeError(f"{args.scope} names no operator")
+    call = approval.load_json(Path(args.call), "call")
+    signed = approval.sign(call, operator, Path(args.key), args.ttl)
+    out = Path(args.out)
+    out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+    print(f"approved {call['tool']} on {call['target']} for run {call['run_id']} until {signed['expires']}; wrote {out}")
+    return 0
+
+
 def _check(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
-    call = json.loads(Path(args.call).read_text(encoding="utf-8"))
+    call = approval.load_json(Path(args.call), "call")
+    # An approval only reaches the gate through --approval, after its signature
+    # checks out. Anything under `approval` in the call file is discarded.
+    call.pop("approval", None)
+    if args.approval:
+        signed = approval.load_json(Path(args.approval), "approval")
+        call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub))
+        ledger = approval.Ledger(Path(args.ledger) if args.ledger else approval.default_ledger())
+        try:
+            if ledger.is_spent(signed["nonce"]):
+                raise approval.ApprovalError(f"approval nonce {signed['nonce']} was already used")
+        finally:
+            ledger.close()
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -69,12 +94,22 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--pub", required=True, help="the operator's public key")
     verify.set_defaults(func=_verify)
 
+    approve = sub.add_parser("approve", help="sign an approval for one exact call")
+    approve.add_argument("--scope", required=True, help="the scope whose operator signs")
+    approve.add_argument("--key", required=True, help="the operator's private key")
+    approve.add_argument("--call", required=True, help="JSON file with the call to approve")
+    approve.add_argument("--ttl", type=int, default=15, help="minutes until the approval expires (default 15, at most 1440)")
+    approve.add_argument("--out", required=True, help="path for the signed approval")
+    approve.set_defaults(func=_approve)
+
     gate_cmd = sub.add_parser("gate", help="ask the policy gate about one call")
     gate_sub = gate_cmd.add_subparsers(dest="action", required=True)
     check = gate_sub.add_parser("check", help="verify the scope, then ask the gate")
     check.add_argument("--scope", required=True)
     check.add_argument("--pub", required=True, help="the operator's public key")
     check.add_argument("--call", required=True, help="JSON file with one proposed call")
+    check.add_argument("--approval", help="signed approval for this call, from `knight approve`")
+    check.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     check.set_defaults(func=_check)
     return parser
 
@@ -83,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except scope.ScopeError as exc:
+    except (scope.ScopeError, approval.ApprovalError) as exc:
         print(f"refuse: {exc}", file=sys.stderr)
         return 2
 
