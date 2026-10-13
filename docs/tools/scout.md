@@ -1,0 +1,178 @@
+# scout lane
+
+Status: design. Only nmap is in the tool catalog today ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. The subfinder, dnsx and testssl.sh profiles below are proposals, and no lane runs yet (roadmap milestone M1 builds the scout lane first).
+
+## What this lane tests
+
+The scout lane builds the asset inventory every other lane depends on: which hosts answer, which ports are open, what service and version sits behind each port, which Domain Name System (DNS) names belong to the target, and how each Transport Layer Security (TLS) endpoint is configured. If scout misses a service, nothing downstream tests it, so its output carries an honest basis on every field and records what it did not cover.
+
+Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactic TA0043 Reconnaissance (T1595 Active Scanning, T1590.002 Gather Victim Network Information: DNS, T1596.001 Search Open Technical Databases: DNS/Passive DNS, T1596.003 Digital Certificates) and TA0007 Discovery (T1046 Network Service Discovery).
+
+## Default tools
+
+### nmap
+
+**What it does.** Port scanning and service and version detection. Version 7.991 was released on 2026-08-06 [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
+
+**Why this one.** It is the reference scanner, its XML output is stable and documented, and it tells Knight how sure it is about each service through `method` and `conf`, which maps straight onto Knight's basis labels. masscan and RustScan are faster but report open ports with no service detail, so they would still need nmap afterward.
+
+**License note.** nmap is under the Nmap Public Source License (NPSL) v0.95, not a standard open source license. It forbids use inside proprietary products, and its annotated text counts as covered a program "designed specifically to execute Covered Software and parse the results" [3][4]. A paid Nmap original equipment manufacturer (OEM) license exists for proprietary use [5]. Knight is Apache 2.0 open source and does not ship nmap inside its own package; the user's runner pulls an nmap image. Whether Knight's nmap adapter is itself covered by the NPSL is a legal question that has not been reviewed (UNVERIFIED). Anyone building a closed product or hosted service on Knight should read the NPSL and the OEM terms with counsel.
+
+**Gate class.** `recon`.
+
+**Typed action and parsed fields.**
+
+```yaml
+action: nmap.service_scan
+in:
+  target_ref: asset#12            # resolves to an in-scope IP or hostname
+  port_profile: top1000           # enum: top100, top1000, all_tcp, udp_top50
+out:                              # one record per port
+  host: asset#12
+  address: 10.20.0.5
+  port: 443
+  protocol: tcp
+  state: open                     # basis: observed
+  service: https
+  service_method: probed          # probed gives basis derived; table gives basis inferred
+  product: nginx
+  version: "1.25.3"               # basis: inferred, read from a banner
+  conf: 10
+  basis: {state: observed, service: derived, version: inferred}
+```
+
+Version from a banner is `inferred`, which sets confidence to 0.5 in the priority formula ([how-knight-decides.md](../how-knight-decides.md)).
+
+### subfinder
+
+**What it does.** Passive subdomain discovery from public sources such as certificate logs and passive DNS. Version 2.17.0 (2026-10-08), MIT license [6][7]. JavaScript Object Notation (JSON) Lines output (`-oJ`) carries `host`, `source` and `input` [8]. Many sources need application programming interface (API) keys, held in a provider config file, including Censys, SecurityTrails, Shodan and VirusTotal [9].
+
+**Why this one.** It queries many sources in one run and never sends traffic to the target. amass covers similar ground with more features and more setup.
+
+**Gate class.** Proposed `recon`. It is not in the catalog yet.
+
+**Typed action and parsed fields.** In: `domain_ref` (an in-scope apex domain), `source_set` (enum: `keyless`, `with_keys`). Out per record: `name`, `source`, `basis: derived`, `in_scope: false` until an operator adds it to the scope.
+
+### dnsx
+
+**What it does.** Bulk DNS resolution with record types and response codes. Version 1.3.1 (2026-08-31), MIT license [10][11]. JSON output carries `host`, `a`, `aaaa`, `cname`, `ns`, `txt`, `mx`, `status_code` and more [12].
+
+**Why this one.** Fast, JSON native, from the same maintainer as subfinder and nuclei, so formats line up. `dig` works for single lookups but needs a custom parser.
+
+**Gate class.** Proposed `recon`. It is not in the catalog yet.
+
+**Typed action and parsed fields.** In: `name_ref` list (names already in scope), `record_types` (enum set). Out: `name`, `a`, `aaaa`, `cname`, `status_code`, `resolver`, `basis: observed`.
+
+### testssl.sh
+
+**What it does.** Checks a TLS endpoint for protocol versions, cipher suites, certificate problems and known TLS flaws. Version 3.2.4 (2026-07-12), GNU General Public License v2 [13][14]. JSON and comma-separated values (CSV) output give a check id, host, port, severity and finding, with Common Vulnerabilities and Exposures (CVE) and Common Weakness Enumeration (CWE) on vulnerability checks; severities run LOW, MEDIUM, HIGH, CRITICAL plus WARN for scan errors [15]. The exact JSON key names are UNVERIFIED and will be fixed by the parser fixture.
+
+**Why this one.** It runs locally, so results never leave the runner, and it needs no account. sslyze is a solid Python alternative with a library API; testssl.sh covers more legacy checks.
+
+**Gate class.** Proposed `scan`, because it makes many handshakes against one port. It is not in the catalog yet.
+
+**Typed action and parsed fields.** In: `endpoint_ref` (host and port from the inventory), `check_set` (enum: `protocols_ciphers`, `vulns`, `full`). Out: `check_id`, `severity`, `finding_code`, `cve`, `cwe`, `basis: observed`.
+
+## Paid alternatives
+
+| Replaces | Product | What it adds | Pricing model | When the upgrade is worth it |
+|----------|---------|-------------|---------------|-----------------------------|
+| nmap | Nessus Professional | Plugin-based vulnerability checks on top of discovery | $4,790 for one year on the Tenable store, tax included [16] | Not for Knight automation: Tenable's docs say the Nessus scanning API may not be used to configure or launch scans outside its enterprise platforms [17] |
+| nmap | Nmap OEM license | Rights to embed nmap in a proprietary product, support and indemnification | Public: from $59,980 perpetual or $9,980 per quarter for small companies [5] | When you build a closed product or hosted service on top of Knight |
+| nmap, subfinder | Shodan | Internet-wide scan data without touching the target; API at one request per second | Public: $49 one-time membership, $69 a month Freelancer, $359 a month Small Business [18] | When you need external exposure history or must stay fully passive |
+| subfinder | Censys | Certificate and host search data with an enrichment API | Free tier and credit packs; paid tiers quote only [19] | When subfinder keyless sources miss names you know exist |
+| subfinder | ProjectDiscovery Cloud | Hosted discovery and scanning from subfinder's maintainer | Public: $200, $400 or $800 per seat per month, pay as you go [20] | When a team wants continuous attack surface monitoring outside engagements |
+| testssl.sh | Qualys Secure Sockets Layer (SSL) Labs API | Hosted TLS grading | Free, but its terms forbid commercial use, allow only sites whose owner gave permission, and forbid offering it to others [21][22] | Rarely. A consultancy running Knight for clients cannot rely on it without permission from Qualys |
+
+## Trade-offs
+
+| Factor | Free (nmap, subfinder, dnsx, testssl.sh) | Paid (Nessus Professional, Shodan, Censys, ProjectDiscovery Cloud) |
+|--------|----------------------------------------|---------------------------------------------------------------------|
+| Coverage | What the runner can reach now | Adds historical and internet-wide data (Shodan, Censys) or vulnerability plugins (Nessus) |
+| Accuracy | Live and current; version detection can still be wrong | Third-party data can be stale; Nessus checks are vendor maintained |
+| Automation API | Command line with JSON or XML output | Shodan, Censys and ProjectDiscovery have application programming interfaces (APIs); Nessus Professional scan automation is restricted [17] |
+| License terms for automated use | NPSL for nmap needs review for products [3]; MIT for subfinder and dnsx; GPLv2 for testssl.sh | Per vendor terms; SSL Labs bars commercial use [21] |
+| Cost | Free; subfinder keys may cost money per source | From $49 one-time to several thousand dollars a year |
+
+## Swapping a tool
+
+A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool runs. The planned layout is `profiles/<lane>/<tool>.yaml`.
+
+```yaml
+id: nmap.service_scan
+tool: nmap
+lane: scout
+class: recon
+image: ghcr.io/knight/nmap@sha256:<digest>
+version: "7.991"
+license: NPSL-0.95
+attack: [T1046, T1595.001]
+inputs:
+  target_ref: {type: asset_ref, required: true}
+  port_profile: {type: enum, values: [top100, top1000, all_tcp, udp_top50]}
+argv_by_profile:
+  top1000: [nmap, -sT, -sV, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{target}"]
+forbidden_flags: [--script, -sC, -A, --script-args, -iL, -oN, -oG]
+capabilities: []                  # NET_RAW is added only for a SYN profile, and only when the scope allows it
+timeout: 30m
+parser: nmap_xml_v1
+evidence: [stdout_xml]
+```
+
+To add or replace a tool:
+
+1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.
+2. Pin the image by digest and record version and license.
+3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize.
+4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [scout]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`:
+
+```rego
+dnsx_call := object.union(recon, {"tool": "dnsx"})
+
+test_scout_may_run_dnsx if allowed(dnsx_call)
+
+test_web_lane_may_not_run_dnsx if not allowed(object.union(dnsx_call, {"lane": "web"}))
+
+test_dnsx_refused_out_of_scope if not allowed(object.union(dnsx_call, {"target": "example.com"}))
+
+test_dnsx_class_is_recon if gate.tool_class["dnsx"] == "recon"
+```
+
+6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+
+## Safety notes
+
+- **Fragile hosts.** Printers, building controllers, medical devices and industrial gear can hang or reboot under version probes. Scans run at the scope's `requests_per_second_per_target`, version intensity stays at the default, and fragile hosts go in the scope's exclusions or get a Transmission Control Protocol (TCP) connect, top-100 profile only. Signs of distress are a stop condition.
+- **No scripts by default.** The Nmap Scripting Engine has `intrusive`, `vuln`, `exploit` and `dos` categories; `dos` scripts "may cause a denial of service" [23]. Profiles forbid `--script`. A future profile may run a fixed list of `safe` scripts, reviewed one by one.
+- **Discovered names are not scope.** A subdomain found by subfinder is a candidate. It is marked tainted and stays out of every lane until the operator adds it to the signed scope. This stops a planted DNS record from pointing Knight at a third party.
+- **Wildcards.** The gate matches exact hostnames, single Internet Protocol addresses (IPs) and Classless Inter-Domain Routing (CIDR) ranges. It has no wildcard domains, so each in-scope name is listed.
+- **Passive sources mean third-party egress.** subfinder talks to provider APIs, not to the target. Its profile needs its own egress list of provider hosts, and its API keys come from vault handles.
+- **Hostile output.** Banners, certificate fields and text (TXT) records are attacker controlled. Parsers use a hardened XML parser with entity expansion off, cap field lengths, and strip control characters. testssl.sh's Hypertext Markup Language (HTML) output had a cross-site scripting bug fixed in 3.2.4 [13]; Knight reads only its JSON.
+- **Raw sockets.** SYN scans, which send only the TCP synchronize (SYN) packet, need `NET_RAW`, the only extra capability any lane gets, and only when the scope allows it ([architecture.md](../architecture.md) section 24). On macOS, containers cannot see the local network, so Knight uses TCP connect scans or a Linux runner.
+
+## Sources
+
+1. Nmap changelog: https://nmap.org/changelog.html
+2. Nmap XML output: https://nmap.org/book/output-formats-xml-output.html
+3. Nmap Public Source License: https://nmap.org/npsl/
+4. NPSL annotated: https://nmap.org/npsl/npsl-annotated.html
+5. Nmap OEM: https://nmap.org/oem/
+6. subfinder latest release: https://api.github.com/repos/projectdiscovery/subfinder/releases/latest
+7. subfinder repository metadata: https://api.github.com/repos/projectdiscovery/subfinder
+8. subfinder README: https://raw.githubusercontent.com/projectdiscovery/subfinder/dev/README.md
+9. subfinder install and provider keys: https://docs.projectdiscovery.io/opensource/subfinder/install
+10. dnsx latest release: https://api.github.com/repos/projectdiscovery/dnsx/releases/latest
+11. dnsx repository metadata: https://api.github.com/repos/projectdiscovery/dnsx
+12. dnsx README: https://raw.githubusercontent.com/projectdiscovery/dnsx/dev/README.md
+13. testssl.sh releases: https://api.github.com/repos/testssl/testssl.sh/releases?per_page=3
+14. testssl.sh repository: https://github.com/testssl/testssl.sh
+15. testssl.sh manual: https://raw.githubusercontent.com/testssl/testssl.sh/3.2/doc/testssl.1.md
+16. Tenable store: https://www.tenable.com/buy
+17. Tenable Nessus API key documentation: https://docs.tenable.com/nessus/Content/GenerateAnAPIKey.htm
+18. Shodan plans: https://account.shodan.io/billing
+19. Censys pricing: https://censys.com/pricing/
+20. ProjectDiscovery pricing: https://projectdiscovery.io/pricing
+21. Qualys SSL Labs terms of use: https://www.ssllabs.com/downloads/Qualys_SSL_Labs_Terms_of_Use.pdf
+22. SSL Labs API v4 documentation: https://github.com/ssllabs/ssllabs-scan/blob/master/ssllabs-api-docs-v4.md
+23. Nmap Scripting Engine usage and categories: https://nmap.org/book/nse-usage.html

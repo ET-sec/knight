@@ -32,9 +32,13 @@ tools := data.catalog.tools
 
 known_lanes := {l | some t in tools; some l in t.lanes}
 
+# Only current and deprecated tools can run. Proposed and retired tools are
+# documented in the catalog and refused here.
+runnable := {"current", "deprecated"}
+
 tool_class[name] := t.class if {
 	some name, t in tools
-	t.status != "retired"
+	t.status in runnable
 }
 
 required_fields := ["engagement", "run_id", "lane", "tool", "target"]
@@ -69,7 +73,7 @@ engagement_matches if input.engagement == data.scope.engagement
 
 lane_may_use_tool if {
 	input.lane in tools[input.tool].lanes
-	tools[input.tool].status != "retired"
+	tools[input.tool].status in runnable
 }
 
 # Hostnames compare lowercased with any trailing dot removed. Scope entries

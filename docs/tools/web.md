@@ -1,0 +1,195 @@
+# web lane
+
+Status: design. ZAP, Burp and Playwright are in the tool catalog today ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. schemathesis, graphql-cop, grpcurl and a built-in replay tool are proposals. Profiles and parsers are planned (roadmap milestone M3) and do not run yet.
+
+## What this lane tests
+
+The web lane tests web applications and the application programming interfaces (APIs) behind them: Representational State Transfer (REST) APIs with OpenAPI specs, GraphQL, gRPC, single-page apps that build pages in the browser, and logged-in flows. Access control is the main target: Knight logs in as each test account in the scope and replays each role's requests as every other role to find broken object and function level authorization. Test cases follow the Open Worldwide Application Security Project (OWASP) Web Security Testing Guide and API Security Top 10.
+
+Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK) tactics TA0043 Reconnaissance (T1595.002 Vulnerability Scanning, T1595.003 Wordlist Scanning), TA0001 Initial Access (T1190 Exploit Public-Facing Application), TA0006 Credential Access (T1539 Steal Web Session Cookie) and TA0009 Collection (T1213 Data from Information Repositories, for data exposed across roles).
+
+## Default tools
+
+### ZAP
+
+**What it does.** Spidering, passive scanning and active scanning of web apps and APIs. Version 2.17.0 is the current stable release, under the Apache 2.0 license; since September 2024 it is branded "ZAP by Checkmarx", with Checkmarx employing the project leaders and the project staying open source [1][2][3]. It has a REST API that needs a key for actions, and an Automation Framework driven by one YAML Ain't Markup Language (YAML) file [4][5]. Packaged Docker scans include baseline (spider plus passive checks, no attacks), full (spider plus active scan) and API (active scan from an OpenAPI or GraphQL definition) [5]. Each alert in the JavaScript Object Notation (JSON) report has `pluginid`, `alert`, `riskcode`, `confidence`, `uri`, `method`, `param`, `attack`, `evidence`, `cweid` and `wascid` [6].
+
+**Why this one.** It is the only free scanner with an active scan engine, an API and a stable report format, and it is maintained by paid core developers. Burp Suite Community Edition has no scanner [7]. Nikto and wapiti are narrower.
+
+**Gate class.** `scan`. ZAP's own docs warn that active scanning "is an attack on those targets" [8], so the default profile is baseline, and the full and API profiles run only under `safe_active` against targets the scope marks as safe for active scanning.
+
+**Typed action and parsed fields.**
+
+```yaml
+action: zap.scan
+in:
+  target_ref: asset#20
+  scan_profile: api               # enum: baseline, api, full
+  spec_ref: artifact#4            # OpenAPI file supplied in the scope, stored by hash
+  account_ref: account#2          # optional, a vault handle for a test login
+out:                              # one record per alert instance
+  plugin_id: 40018
+  alert: SQL Injection
+  risk: high                      # from riskcode
+  confidence: medium
+  uri_ref: url#301
+  method: POST
+  param: id
+  cwe: 89
+  wasc: 19
+  evidence_sha256: 0b9c...
+  basis: derived                  # scanner verdict; the verifier must reproduce
+```
+
+### Playwright
+
+**What it does.** Drives headless Chromium for pages and flows that need a real browser: single-page apps, logins with redirects and multi-factor prompts, and bugs in the Document Object Model (DOM). Version 1.64.0, Apache 2.0 license [9][10]. It records Hypertext Transfer Protocol (HTTP) Archive (HAR) files and execution traces [11][12].
+
+**Why this one.** It is free, supports every major browser engine, records the evidence formats Knight needs, and is driven from Python. Selenium also works but has no built-in tracing or HAR capture.
+
+**Gate class.** `scan`.
+
+**Typed action and parsed fields.** Only typed actions exist: `open(url_ref)`, `login(account_ref)`, `click(selector_ref)`, `fill(field_ref, value_ref)`, `capture()` ([architecture.md](../architecture.md) section 10).
+
+```yaml
+action: playwright.role_replay
+in:
+  request_ref: request#77         # a request captured while logged in as account#1
+  as_account_ref: account#3       # replay it as a lower-privilege role
+out:
+  original_status: 200
+  replay_status: 200
+  body_similarity: 0.98           # derived; a high value suggests broken access control
+  har_sha256: 7d41...
+  screenshot_sha256: c2e0...
+  basis: observed
+```
+
+### Burp Suite Professional (optional, paid)
+
+Burp Suite Professional is commercial software. It is listed in the catalog as `burp` with class `verify`, for operators who already own a license and want Burp's Repeater and Collaborator for confirming findings. It is never a default and Knight never ships it. Pricing and license limits are under "Paid alternatives".
+
+### Free verification: replay (proposed)
+
+**What it does.** A small Knight-owned client that resends a stored request byte for byte and compares the response with fixed criteria per finding type. It gives the verifier a second tool that is not the scanner that made the finding.
+
+**Gate class.** Proposed `verify`, tool id `replay`. It is not in the catalog yet.
+
+**Typed action and parsed fields.** In: `finding_ref`, `request_ref`. Out: `status`, `matched_criteria` (list), `response_sha256`, `result` (`reproduced` or `not_reproduced`), `basis: observed`.
+
+### schemathesis
+
+**What it does.** Generates test requests from an OpenAPI or GraphQL schema and reports server errors and schema violations, each saved with a curl command to reproduce it. Version 4.31.0, MIT license [13][14][15].
+
+**Why this one.** Property-based input generation finds crashes and validation gaps that a scanner's fixed payloads miss. RESTler is the main free alternative and needs more setup.
+
+**Gate class.** Proposed `scan`. It is not in the catalog yet.
+
+**Typed action and parsed fields.** In: `target_ref`, `spec_ref`, `methods` (enum: `safe_only`, `all`). Out per failure: `operation` (method and path template), `check` (for example `not_a_server_error`), `status`, `reproduce_sha256`, `basis: observed`.
+
+### graphql-cop and grpcurl
+
+graphql-cop runs 12 checks for common GraphQL misconfigurations, such as introspection left on and batching, and prints curl reproductions; MIT license [16]. Proposed class `scan`. grpcurl lists and calls gRPC services through server reflection; MIT license [17]. Proposed class `recon`, limited to `list` and `describe` so it cannot call methods. Neither is in the catalog yet.
+
+## Paid alternatives
+
+| Replaces | Product | What it adds | Pricing model | When the upgrade is worth it |
+|----------|---------|-------------|---------------|-----------------------------|
+| ZAP, replay | Burp Suite Professional | Scanner, Intruder at full speed, Collaborator for out-of-band bugs, a large extension library | $499 shown on the product page; the billing term is UNVERIFIED [18] | For a human operator's own manual verification. Its license bars use "in connection with any continuous integration and/or continuous development pipelines" and "as part of any automated service offering to third parties" (clauses 2.3(e)(iii) and 2.3(j)) [19]. Read these before connecting it to Knight |
+| ZAP | Burp Suite DAST (dynamic application security testing, formerly Enterprise Edition) | PortSwigger's product for scheduled and automated scanning | Quote only [20] | When you want Burp's scanner in automation under a license that allows it |
+| ZAP | Invicti (Acunetix is now "Invicti Web + API") | Commercial scanner with proof-based confirmation and a REST API | Quote only, except "Agentic Pentest" listed at $500 maximum per pentest [21][22] | When a team needs vendor support and scanning across many apps |
+| ZAP, schemathesis | StackHawk | Developer-focused API scanning in pipelines | Public: Wingman $10 per user per month with 50 scans per user; Scale is custom [23] | When developers run API tests on every pull request |
+| Playwright with ZAP | Caido | Lighter intercepting proxy with workflows | Basic is free; paid tier prices are not shown publicly (UNVERIFIED) [24] | For manual testers who want a modern proxy alongside Knight |
+
+## Trade-offs
+
+| Factor | Free (ZAP, Playwright, schemathesis, graphql-cop, grpcurl, replay) | Paid (Burp Pro, Burp Suite DAST, Invicti, StackHawk) |
+|--------|-------------------------------------------------------------------|------------------------------------------------------|
+| Coverage | Strong on common injection and misconfiguration; access control comes from Knight's role replay, not the scanners | Burp Pro and Invicti have deeper scan engines and out-of-band detection |
+| Accuracy | ZAP confidence varies by rule; every finding goes through the verifier | Invicti markets proof-based confirmation (vendor claim); Knight still verifies |
+| Automation API | ZAP REST API and Automation Framework; others are command line or Python | Burp has a REST API in Pro and Community [25]; DAST and Invicti have APIs |
+| License terms for automated use | Apache 2.0 and MIT, no limits | Burp Pro bars pipeline and automated third-party service use [19]; check each vendor's contract |
+| Cost | Free | From $10 per user per month to quote-only enterprise pricing |
+
+## Swapping a tool
+
+A tool profile is a YAML file that fixes how a tool runs. The planned layout is `profiles/<lane>/<tool>.yaml`.
+
+```yaml
+id: zap.api
+tool: zap
+lane: web
+class: scan
+image: ghcr.io/knight/zap@sha256:<digest>
+version: "2.17.0"
+license: Apache-2.0
+attack: [T1595.002, T1190]
+inputs:
+  target_ref: {type: asset_ref, required: true}
+  spec_ref: {type: artifact_ref, kind: openapi, required: true}
+  account_ref: {type: account_ref, required: false}
+automation_plan: zap-api.yaml.j2  # Automation Framework plan filled from typed references
+argv: [zap.sh, -cmd, -autorun, "{plan_path}"]
+proxy: egress                     # all traffic through the lane's egress proxy
+timeout: 2h
+parser: zap_json_v1
+evidence: [report_json, har]
+```
+
+To add or replace a tool:
+
+1. Write the profile with fixed arguments and typed slots only. Plans and config files are templates filled from references, never from model text.
+2. Pin the image by digest and record version and license. A paid tool is installed and licensed by the user; Knight connects through an adapter, and the license key is a vault handle.
+3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example an alert whose evidence field holds a script tag or an instruction to the agent).
+4. Add or change the tool\'s entry in `catalog/tools.yaml`: `lanes: [web]`, `class`, `status`, `license`, `upstream` and `last_reviewed`. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+5. Add policy tests to `policy/gate_test.rego`:
+
+```rego
+replay_call := object.union(recon, {"lane": "web", "tool": "replay"})
+
+test_web_may_run_replay if allowed(replay_call)
+
+test_infra_may_not_run_replay if not allowed(object.union(replay_call, {"lane": "infra"}))
+
+test_replay_class_is_verify if gate.tool_class["replay"] == "verify"
+```
+
+6. Run `opa test policy` and `conftest verify --policy policy`. A lane whose tools have no policy test is refused at load ([architecture.md](../architecture.md) section 15).
+
+## Safety notes
+
+- **Active scans change data.** Active scan rules and schemathesis with all methods send POST, PUT and DELETE requests with generated data. Run them against staging, or limit production to the baseline profile and `safe_only` methods. Every change Knight makes goes in the change log for cleanup.
+- **Rate and fragility.** All browser and scanner traffic goes through the egress proxy, which enforces the per-target request rate and records every request and response as evidence.
+- **Pages attack the agent.** Page text, comments and API responses can hold instructions aimed at Knight. Raw content is stored by hash; the planner sees alert ids, status codes and references, and the quarantined reader handles prose.
+- **Pages attack the browser.** A hostile page can try to exploit Chromium. Each job gets a fresh browser context with no saved profile, extensions or password manager; downloads and uploads are off unless the scope allows them; the lane can run under gVisor or Kata Containers ([architecture.md](../architecture.md) section 24).
+- **Off-scope links.** A link or redirect to another domain is tainted target data. The browser and scanner follow it only if the destination is in scope; the egress proxy blocks the rest.
+- **Test accounts only.** Logins use accounts listed in the scope's `accounts:` block, with credentials as vault handles. Knight never uses real user accounts.
+- **Scanner APIs.** ZAP's API and Burp's REST API must bind to loopback inside the lane container with a per-run key. PortSwigger warns against exposing Burp's API beyond loopback on untrusted networks [25].
+
+## Sources
+
+1. ZAP download page: https://www.zaproxy.org/download/
+2. ZAP license: https://raw.githubusercontent.com/zaproxy/zaproxy/main/LICENSE
+3. ZAP joins forces with Checkmarx, 2024-09-24: https://www.zaproxy.org/blog/2024-09-24-zap-has-joined-forces-with-checkmarx/
+4. ZAP API: https://www.zaproxy.org/docs/api/
+5. ZAP Docker packaged scans and Automation Framework: https://www.zaproxy.org/docs/docker/about/
+6. ZAP traditional JSON report: https://www.zaproxy.org/docs/desktop/addons/report-generation/report-traditional-json/
+7. Burp Suite Community Edition: https://portswigger.net/burp/communitydownload
+8. ZAP active scan: https://www.zaproxy.org/docs/desktop/start/features/ascan/
+9. Playwright releases: https://github.com/microsoft/playwright/releases
+10. Playwright license: https://raw.githubusercontent.com/microsoft/playwright/main/LICENSE
+11. Playwright HAR recording: https://playwright.dev/docs/mock#recording-a-har-file
+12. Playwright trace viewer: https://playwright.dev/docs/trace-viewer
+13. schemathesis releases: https://github.com/schemathesis/schemathesis/releases
+14. schemathesis repository: https://github.com/schemathesis/schemathesis
+15. schemathesis site: https://schemathesis.io/
+16. graphql-cop: https://github.com/dolevf/graphql-cop
+17. grpcurl: https://github.com/fullstorydev/grpcurl
+18. Burp Suite Professional: https://portswigger.net/burp/pro
+19. Burp Suite Professional license agreement: https://portswigger.net/burp/eula/pro
+20. Burp Suite DAST pricing: https://portswigger.net/burp/dast/pricing
+21. Invicti pricing: https://www.invicti.com/pricing/
+22. Acunetix: https://www.acunetix.com/
+23. StackHawk pricing: https://www.stackhawk.com/pricing/
+24. Caido pricing: https://caido.io/pricing
+25. Burp REST API settings: https://portswigger.net/burp/documentation/desktop/settings/suite/rest-api

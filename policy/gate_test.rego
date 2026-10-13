@@ -205,3 +205,5 @@ test_every_denial_names_a_reason if {
 	r := reasons(object.union(recon, {"lane": "web", "tool": "metasploit", "target": "example.com"}))
 	count(r) == 3
 }
+
+test_proposed_tool_denied if not allowed(object.union(recon, {"tool": "subfinder"}))

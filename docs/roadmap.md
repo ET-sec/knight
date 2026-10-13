@@ -73,6 +73,7 @@ Repository files: LICENSE (Apache 2.0), DISCLAIMER.md, SECURITY.md, CONTRIBUTING
 - **Package name.** `knight` is already taken on PyPI by an unrelated project. Pick a distribution name before M4.
 - **Public commit identity.** Commits use a GitHub no-reply address.
 - **Counsel review** of the authorization letter and rules of engagement before M4.
+- **Tool licenses for automated use.** Counsel to confirm whether the Nmap Public Source License covers Knight's adapter. Burp Suite Professional's license forbids CI/CD and automated third-party use, Nessus Professional's scan API cannot be driven from outside Tenable's platforms, and the SSL Labs API forbids commercial use; the docs present these as bring-your-own options only.
 
 ## Out of scope, on purpose
 

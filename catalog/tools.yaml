@@ -7,6 +7,7 @@
 #
 # status: current     in use and reviewed
 #         deprecated  still allowed, replacement planned; docs show a warning
+#         proposed    documented, not yet integrated; the gate refuses it
 #         retired     the gate refuses it
 # class:  recon | scan | analyze | verify | exploit (exploit needs a signed approval)
 catalog:
@@ -19,6 +20,7 @@ catalog:
       license: Nmap Public Source License
       upstream: https://nmap.org
       last_reviewed: 2026-10-13
+      notes: counsel to confirm whether the NPSL covers Knight's adapter before release; an OEM license exists
     zap:
       lanes: [web]
       class: scan
@@ -40,6 +42,7 @@ catalog:
       license: Commercial (optional, bring your own)
       upstream: https://portswigger.net/burp
       last_reviewed: 2026-10-13
+      notes: the Professional license forbids CI/CD and automated third-party services; Burp Suite DAST is the licensed automation product
     jwt_tool:
       lanes: [identity]
       class: exploit
@@ -66,9 +69,9 @@ catalog:
       class: scan
       status: current
       license: Apache-2.0
-      upstream: https://github.com/invariantlabs-ai/mcp-scan
+      upstream: https://github.com/snyk/agent-scan
       last_reviewed: 2026-10-13
-      notes: run local-only; remote analysis sends tool names and descriptions to a third party
+      notes: now Snyk Agent Scan; analysis sends tool names and descriptions to Snyk's API and needs a token, so only the local inspect mode runs by default
     nuclei:
       lanes: [infra]
       class: scan
@@ -87,7 +90,7 @@ catalog:
       lanes: [re]
       class: analyze
       status: current
-      license: see upstream
+      license: MIT
       upstream: https://github.com/morluto/rea
       last_reviewed: 2026-10-13
     ghidra:
@@ -113,3 +116,108 @@ catalog:
       upstream: https://zeek.org
       last_reviewed: 2026-10-13
       notes: turns captures into connection, DNS, HTTP and TLS logs Knight parses as typed fields
+    dnsx:
+      lanes: [scout]
+      class: recon
+      status: proposed
+      license: MIT
+      upstream: https://github.com/projectdiscovery/dnsx
+      last_reviewed: 2026-10-13
+    subfinder:
+      lanes: [scout]
+      class: recon
+      status: proposed
+      license: MIT
+      upstream: https://github.com/projectdiscovery/subfinder
+      last_reviewed: 2026-10-13
+    testssl:
+      lanes: [scout]
+      class: scan
+      status: proposed
+      license: GPL-2.0
+      upstream: https://github.com/testssl/testssl.sh
+      last_reviewed: 2026-10-13
+    replay:
+      lanes: [web]
+      class: verify
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      last_reviewed: 2026-10-13
+    schemathesis:
+      lanes: [web]
+      class: scan
+      status: proposed
+      license: MIT
+      upstream: https://github.com/schemathesis/schemathesis
+      last_reviewed: 2026-10-13
+    graphql-cop:
+      lanes: [web]
+      class: scan
+      status: proposed
+      license: MIT
+      upstream: https://github.com/dolevf/graphql-cop
+      last_reviewed: 2026-10-13
+    grpcurl:
+      lanes: [web]
+      class: recon
+      status: proposed
+      license: MIT
+      upstream: https://github.com/fullstorydev/grpcurl
+      last_reviewed: 2026-10-13
+    bloodhound:
+      lanes: [identity]
+      class: analyze
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/SpecterOps/BloodHound
+      last_reviewed: 2026-10-13
+    mcp-fuzz:
+      lanes: [mcp]
+      class: scan
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      last_reviewed: 2026-10-13
+    mcp-call:
+      lanes: [mcp]
+      class: exploit
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/ET-sec/knight
+      last_reviewed: 2026-10-13
+    invoke-atomic:
+      lanes: [emulate]
+      class: exploit
+      status: proposed
+      license: MIT
+      upstream: https://github.com/redcanaryco/invoke-atomicredteam
+      last_reviewed: 2026-10-13
+    zizmor:
+      lanes: [cicd]
+      class: analyze
+      status: proposed
+      license: MIT
+      upstream: https://github.com/zizmorcore/zizmor
+      last_reviewed: 2026-10-13
+    poutine:
+      lanes: [cicd]
+      class: analyze
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/boostsecurityio/poutine
+      last_reviewed: 2026-10-13
+    prowler:
+      lanes: [cloud-audit]
+      class: scan
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/prowler-cloud/prowler
+      last_reviewed: 2026-10-13
+    kubescape:
+      lanes: [cloud-audit]
+      class: scan
+      status: proposed
+      license: Apache-2.0
+      upstream: https://github.com/kubescape/kubescape
+      last_reviewed: 2026-10-13
