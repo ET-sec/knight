@@ -2,8 +2,6 @@
 
 Status: accepted, 2026-10-13
 
-Acronyms: Secure Hash Algorithm 256 (SHA-256).
-
 ## Context
 
 Until this record, the design had code decide what is allowed, a published formula rank the options, and one model call pick the next job from the top of the ranked list ([how-knight-decides.md](../how-knight-decides.md), [0002](0002-planner-framework.md)). That model choice was the only step in planning that was not deterministic. Every model call was recorded so a run could be replayed, but the choice itself could still differ between runs, providers and model versions, and a planted instruction could still steer which allowed job ran next ([threat model residual risk 3](../threat-model.md#6-residual-risks)).

@@ -49,7 +49,7 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 | B2 | Lane to harness | Typed fields and evidence hashes | Typed schema; no raw text reaches a model |
 | B3 | Harness to advisor model | Typed fields and references such as `asset#42` | The model never sees raw target text and never writes a command line, URL or IP address |
 | B4 | Harness to quarantined reader | Raw text the planner needs summarized | The reader has no tools and no memory, and answers only with enums, booleans and byte-range references under a fixed schema |
-| B5 | Selected job to policy gate | A proposed call: engagement, run, lane, tool, profile, one target, argument hash, approval | The gate is an allow list, out of process, and fails closed |
+| B5 | Selected job to policy gate | The selected call: engagement, run, lane, tool, profile, one target, argument hash, approval | The gate is an allow list, out of process, and fails closed |
 | B6 | Lane container to network | Packets to targets | Egress allowlist generated from the scope; rate limits per target |
 | B7 | Knight to model provider | Redacted typed fields | Governed by `model_policy` per engagement |
 | B8 | Operator to Knight | Signed scope, signed approvals, halt | Signatures checked by the harness; session cookies and chat messages carry no authority |

@@ -187,6 +187,41 @@ def test_spellings_the_gate_treats_as_one_target_make_one_node(home, tmp_path, m
     assert graph.canonical_target("0:0::1") == graph.canonical_target("::1") == "::1"
 
 
+def test_ipv4_mapped_spellings_make_one_node_like_the_gate(home):
+    record(nmap(port(80), address="127.0.0.1"), target="127.0.0.1")
+    record(nmap(port(80), address="::ffff:127.0.0.1"), target="::ffff:7f00:1", run_id="r2")
+    g = graph.build("lab-001")
+    assert [n["id"] for n in g["nodes"]] == ["vantage", "host:127.0.0.1", "service:127.0.0.1@127.0.0.1:80/tcp"]
+    assert graph.canonical_target("a.lab.test.") == "a.lab.test"
+    assert graph.canonical_target("a.lab.test..") == "a.lab.test."  # the gate trims one dot, so does the graph
+
+
+def test_a_non_ascii_target_is_refused(home):
+    record(nmap(port(80)), target="ju\u0130ce-shop.lab.test")
+    with pytest.raises(graph.GraphError, match="not ASCII"):
+        graph.build("lab-001")
+
+
+def test_an_ipv6_zone_never_reaches_an_id(home):
+    body = body_from(record(nmap(port(80))))
+    body["assets"][0]["address"] = "fe80::1%eth0"
+    plant(body)
+    with pytest.raises(graph.GraphError, match="IPv6 zone"):
+        graph.build("lab-001")
+
+
+def test_hosts_and_sources_sort_whatever_the_chain_order(home, tmp_path, monkeypatch):
+    record(nmap(port(80), address="10.20.0.2"), target="b.lab.test")
+    record(nmap(port(80), address="10.20.0.1"), target="a.lab.test")
+    first = graph.build("lab-001")
+    assert [n["id"] for n in first["nodes"] if n["kind"] == "host"] == ["host:a.lab.test", "host:b.lab.test"]
+    assert first["sources"] == sorted(first["sources"]) and len(first["sources"]) == 2
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
+    record(nmap(port(80), address="10.20.0.1"), target="a.lab.test")
+    record(nmap(port(80), address="10.20.0.2"), target="b.lab.test")
+    assert graph.build("lab-001")["facts_sha256"] == first["facts_sha256"]
+
+
 def test_refused_failed_and_assetless_calls_add_nothing(home):
     record(b"", status="refused")
     record(b"", status="failed")
@@ -316,7 +351,13 @@ def test_only_done_call_entries_count(home):
     [
         (lambda b: [b], "no call with a target"),
         (lambda b: dict(b, call="x"), "no call with a target"),
+        (lambda b: dict(b, call=dict(b["call"], target=7)), "no call with a target"),
         (lambda b: dict(b, assets={"a": 1}), "not a list"),
+        (lambda b: dict(b, assets={}), "not a list"),
+        (lambda b: dict(b, assets=""), "not a list"),
+        (lambda b: dict(b, assets=[dict(b["assets"][0], target=None)]), "asset for another target"),
+        (lambda b: dict(b, assets=[dict(b["assets"][0], port=-1)]), "valid port and protocol"),
+        (lambda b: dict(b, assets=[dict(b["assets"][0], address=3232235777)]), "not an IP address"),
         (lambda b: dict(b, assets=["x"]), "not a mapping"),
         (lambda b: dict(b, assets=[dict(b["assets"][0], port="80")]), "valid port and protocol"),
         (lambda b: dict(b, assets=[dict(b["assets"][0], port=True)]), "valid port and protocol"),
@@ -329,6 +370,23 @@ def test_only_done_call_entries_count(home):
 def test_a_malformed_record_is_refused_and_never_crashes(home, mutate, message):
     plant(mutate(body_from(record(nmap(port(80))))))
     with pytest.raises(graph.GraphError, match=message):
+        graph.build("lab-001")
+
+
+def test_a_deeply_nested_record_is_refused(home):
+    body = body_from(record(nmap(port(80))))
+    path = run.knight_home() / "runs" / "r1" / "deep.json"
+    raw = json.dumps(body)[:-1].encode() + b', "x": ' + b"[" * 100000 + b"]" * 100000 + b"}"
+    path.write_bytes(raw)
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "deep.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
+    with pytest.raises(graph.GraphError, match="not a JSON document"):
+        graph.build("lab-001")
+
+
+def test_a_chain_that_is_not_text_is_refused(home):
+    audit.chain_path("lab-001").parent.mkdir(parents=True)
+    audit.chain_path("lab-001").write_bytes(b"\xff\xfe")
+    with pytest.raises(graph.GraphError, match="cannot be read"):
         graph.build("lab-001")
 
 

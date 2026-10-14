@@ -10,19 +10,20 @@ therefore cannot add, change or hide a fact. Someone who can also rewrite or
 truncate the chain can, until the chain head is anchored outside the machine
 (docs/threat-model.md 4.7, Gap).
 
-Node IDs are made only from the scope's target name in the gate's canonical
-form, a canonical IP address, the port number and a protocol from a fixed
-set, never from free text a target supplied, so no target can shape an ID.
-The advisor sees `asset#N` references that map to these IDs. Product, version
-and other tool-reported strings are attributes: already cleaned and capped by
-the parser, never parsed again here.
+Node IDs are made only from the call's target as the gate approved it, in the
+gate's canonical form (ASCII only), a canonical IP address (no IPv6 zone), the
+port number and a protocol from a fixed set, never from free text a target
+supplied, so no target can shape an ID. The advisor sees `asset#N` references
+that map to these IDs. Product, version and other tool-reported strings are
+attributes: already cleaned and capped by the parser, never parsed again here.
 
 Facts merge in chain order, so a later observation of the same service on the
 same address replaces the earlier one, and every host, service and edge keeps
 the evidence hash of every observation behind it. Two hashes come out:
-`sha256` covers the facts and their evidence hashes, and is what the selector
-records as its input; `facts_sha256` leaves the evidence hashes out, so the
-same facts give the same hash even when two scans differ only in timestamps.
+`sha256` covers the facts and their evidence hashes, and is what the
+selector will record as one of its inputs; `facts_sha256` leaves the evidence
+hashes out, so the same facts give the same hash even when two scans differ
+only in timestamps.
 Neither covers record files, run IDs or $KNIGHT_HOME, so both are the same
 on any machine (docs/how-knight-decides.md, "The selector").
 """
@@ -49,20 +50,36 @@ class GraphError(Exception):
     """The graph cannot be built from records the audit chain vouches for."""
 
 
-def canonical_target(target: str) -> str:
-    """The gate's spelling of a target: lower case, no trailing dot, IP addresses compressed."""
-    name = run.gate_canonical(target)
+def _ip(value: str) -> str | None:
+    """A canonical IP address, IPv4-mapped IPv6 unmapped the way the gate's range check does; None if not an IP."""
     try:
-        return ipaddress.ip_address(name).compressed
+        ip = ipaddress.ip_address(value)
     except ValueError:
-        return name
+        return None
+    if getattr(ip, "scope_id", None):
+        raise GraphError(f"address {value!r} carries an IPv6 zone, which is free text; refused")
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).compressed
+
+
+def canonical_target(target: str) -> str:
+    """The gate's spelling of a target: lower case, one trailing dot removed, IP addresses canonical.
+
+    Names must be ASCII. Python and the gate lower-case some non-ASCII letters
+    differently, so a non-ASCII name could make two nodes for one host.
+    """
+    if not target.isascii():
+        raise GraphError(f"target {target!r} is not ASCII; refused")
+    name = target.lower()
+    name = name[:-1] if name.endswith(".") else name
+    return _ip(name) or name
 
 
 def _address(value: Any, name: str) -> str:
-    try:
-        return ipaddress.ip_address(value).compressed
-    except ValueError as exc:
-        raise GraphError(f"record {name} holds an address that is not an IP address") from exc
+    ip = _ip(value) if isinstance(value, str) else None
+    if ip is None:
+        raise GraphError(f"record {name} holds an address that is not an IP address")
+    return ip
 
 
 def _record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
@@ -141,11 +158,13 @@ def build(engagement: str) -> dict[str, Any]:
             continue
         body = _record(engagement, data)
         assets = body.get("assets")
-        if not assets:
-            continue
         name = data["record"]
+        if assets is None:
+            continue
         if not isinstance(assets, list):
             raise GraphError(f"record {name} holds assets that are not a list")
+        if not assets:
+            continue
         evidence = _evidence(body.get("evidence_sha256"), name)
         sources.append(data["record_sha256"])
         target = canonical_target(body["call"]["target"])
