@@ -122,13 +122,20 @@ Squire, or any runtime sensor with Falco rules, watches Knight's own containers.
 
 ## 7. Attack graph
 
-The planner stores what it learns as a graph of hosts, identities and the trust between them.
+The planner stores what it learns as a graph of hosts, identities and the trust between them. The graph is built only from parsed tool output; no model text becomes a node, an edge or an attribute ([decision 0010](decisions/0010-deterministic-selector.md)).
 
-- Nodes: host, service, identity (user, service account, API key, agent), data store, external SaaS, pipeline.
-- Edges: `reaches`, `authenticates_as`, `trusts`, `sends_to`, `pulls_from`, `runs_as`, `can_write`.
+- Nodes: host, service, identity (user, service account, API key, agent), data store, external SaaS, pipeline, plus one `vantage` node for the position Knight tests from.
+- Edges: `exposes` (a host offers a service), `reaches`, `authenticates_as`, `trusts`, `sends_to`, `pulls_from`, `runs_as`, `can_write`.
 - Priority uses the published formula in [how-knight-decides.md](how-knight-decides.md): reach x impact x likelihood x confidence.
 
-Engagement graphs hold tens to a few thousand nodes. They live in two Postgres tables, nodes and edges, and path queries use recursive SQL ([decision 0004](decisions/0004-database.md)). A dedicated graph database is not needed at this size.
+**Built today (solo mode):** `knight graph <engagement>` builds the graph from the scout lane's parsed nmap records ([src/knight/graph.py](../src/knight/graph.py)). It makes host and service nodes, an `exposes` edge from each host to each of its services, and a `reaches` edge from `vantage` to each open service.
+
+- **The audit chain is the index.** The builder verifies the chain, then reads only the run records that finished calls in the chain name, and refuses to build if a record's SHA-256 no longer matches the chain or the record names another engagement. Editing or planting a file under `$KNIGHT_HOME` cannot add, change or hide a fact.
+- **Ids carry no target text.** A node id is built from the scope's target name and numbers only (`service:juice-shop.lab.test:3000/tcp`), so it is safe to show the advisor as a reference. Product and version strings stay attributes, already cleaned and capped by the parser.
+- **Every fact cites evidence.** Each node and edge lists the evidence hash of every observation behind it. When the same service is observed again, the later observation in chain order replaces its state, and a port seen closed loses its `reaches` edge.
+- **The same output gives the same hash.** The graph's SHA-256 covers its nodes and edges, not record files or timestamps, so the same tool output gives the same hash on any machine. The selector records it as one of its inputs.
+
+Engagement graphs hold tens to a few thousand nodes. In solo mode today the graph is rebuilt from the records on each call, which is fast at this size. With the Postgres layer it moves to two Postgres tables, nodes and edges, and path queries use recursive SQL ([decision 0004](decisions/0004-database.md)). A dedicated graph database is not needed at this size.
 
 ## 8. Data layer
 

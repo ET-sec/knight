@@ -136,7 +136,8 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
 | Spoofing | Fabricated evidence inserted to support a false finding | Evidence stored under its own hash; verifier reproduces with a second tool; a person validates | Designed, M1 (store), M3 (verifier) | Planned: M3 exit test, unreproducible finding dropped |
-| Tampering | Audit entry altered or deleted | Each row carries the previous row's hash; chain verification | Designed, M1 | Planned |
+| Tampering | Audit entry altered or deleted | Each row carries the previous row's hash; chain verification | Built and tested | `test_an_edited_entry_breaks_the_chain`, `test_a_deleted_entry_breaks_the_chain` |
+| Tampering | A run record edited or planted on disk to add, change or hide a fact in the attack graph | `knight graph` reads only records the verified chain names and refuses any whose SHA-256 differs | Built and tested | `test_a_changed_record_stops_the_build`, `test_a_record_the_chain_does_not_name_is_never_read` |
 | Tampering | Whole chain rewritten by someone with database access | Independent anchoring (signed chain head, trusted timestamps) | Gap | None yet |
 | Repudiation | Operator denies approving a step | Signed approval and nonce in the chain | Designed, M1 | Planned |
 | Information disclosure | Evidence theft from disk or backups | Per-engagement data key, envelope encryption, access logged, key destroyed at end of retention | Designed, M1 | Planned |

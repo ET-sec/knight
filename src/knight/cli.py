@@ -16,7 +16,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, dispatch, doctor, gate, lab, parse, profile, run, scope
+from knight import __version__, approval, audit, dispatch, doctor, gate, graph, lab, parse, profile, run, scope
 from knight.output import terminal as t
 
 
@@ -190,6 +190,26 @@ def _assets(args: argparse.Namespace) -> int:
     return 0
 
 
+def _graph(args: argparse.Namespace) -> int:
+    g = graph.build(args.engagement)
+    if args.json:
+        print(json.dumps(g, indent=2, sort_keys=True))
+        return 0
+    if len(g["nodes"]) == 0:
+        print("no facts recorded")
+        return 1
+    print(f"graph {t(g['engagement'])}  sha256 {g['sha256']}  from {len(g['sources'])} records")
+    for n in g["nodes"]:
+        if n["kind"] == "service":
+            what = " ".join(t(x) for x in (n["service"], n["product"], n["version"]) if x)
+            print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [service {t(n['basis']['service'])}]")
+        elif n["kind"] == "host":
+            print(f"  {t(n['id']):<48} {', '.join(t(a) for a in n['addresses'])}")
+    for e in g["edges"]:
+        print(f"  {t(e['from'])} -{e['kind']}-> {t(e['to'])}")
+    return 0
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     lab.up()
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
@@ -286,6 +306,11 @@ def build_parser() -> argparse.ArgumentParser:
     assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
     assets_cmd.set_defaults(func=_assets)
 
+    graph_cmd = sub.add_parser("graph", help="show the attack graph built from an engagement's chain-verified records")
+    graph_cmd.add_argument("engagement")
+    graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
+    graph_cmd.set_defaults(func=_graph)
+
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
     halt_cmd.add_argument("engagement")
     halt_cmd.add_argument("--reason", required=True)
@@ -323,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 
