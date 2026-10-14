@@ -15,7 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+# Reaching a USB security key or Windows Hello for a passkey (decision 0013). Verification never needs it.
+passkey = ["fido2>=2.2.0"]
+dev = ["pytest>=8", "fido2>=2.2.0"]
 
 [project.scripts]
 knight = "knight.cli:main"
