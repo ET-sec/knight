@@ -95,7 +95,7 @@ def execute_many(
                     return run.Result("refused", dict(call), reasons=[str(exc)])
             try:
                 return run.execute(
-                    {k: v for k, v in call.items() if k != "rank"},
+                    call,
                     verified_scope,
                     public_key,
                     approval_doc=approval_doc if isinstance(approval_doc, dict) else None,
@@ -122,7 +122,7 @@ def execute_many(
         except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
             killed, kill_error = [], f"{type(exc).__name__}: {exc}"
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
+        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
 
     failure: list[str] = []
 

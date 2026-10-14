@@ -170,7 +170,6 @@ class Recorder:
     def __call__(self, c, *args, **kwargs):
         with self.lock:
             self.started.append(c["run_id"])
-        assert "rank" not in c  # the harness never sees the planner's rank
         time.sleep(self.seconds)
         if c["target"] in self.decoys:
             return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'], stop_lane=True)

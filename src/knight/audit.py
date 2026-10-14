@@ -24,6 +24,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -69,15 +70,30 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def append(engagement: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
-    """Add one entry under an exclusive lock, so two writers cannot fork the chain."""
+def append(
+    engagement: str,
+    kind: str,
+    data: dict[str, Any],
+    check: Callable[[list[dict[str, Any]]], str | None] | None = None,
+) -> dict[str, Any]:
+    """Add one entry under an exclusive lock, so two writers cannot fork the chain.
+
+    `check`, when given, reads the verified chain under the same lock and
+    returns why the entry must not be written, or None. Nothing can land
+    between that check and the write, which is what makes a claim atomic.
+    """
     path = chain_path(engagement)
     _private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         fh.seek(0)
-        lines = [line for line in fh.read().splitlines() if line.strip()]
+        text = fh.read()
+        if check is not None:
+            refused = check(verified_entries(text))
+            if refused:
+                raise AuditError(refused)
+        lines = [line for line in text.splitlines() if line.strip()]
         prev, seq = (GENESIS, 0)
         if lines:
             last = json.loads(lines[-1])
@@ -117,6 +133,17 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
         prev = entry["hash"]
         entries.append(entry)
     return entries
+
+
+def read_text(engagement: str) -> str | None:
+    """The chain's text, read under a shared lock so a write in progress is never seen half done. None if there is no chain."""
+    try:
+        fd = os.open(chain_path(engagement), os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fcntl.flock(fh, fcntl.LOCK_SH)
+        return fh.read()
 
 
 def read(engagement: str) -> list[dict[str, Any]]:

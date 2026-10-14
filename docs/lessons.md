@@ -43,6 +43,10 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 ### Selector
 
+**S13. A plan file was the only record of a decision (2026-10-14, decision records).** A plan lived only as a file under `$KNIGHT_HOME/plans`, so deleting it left no trace of why a job ran, and nothing tied a call to the plan it came from. Plans are now recorded in the audit chain, and a planned call runs only after a claim the chain accepts. Two choices in the design are worth knowing. First, the claim and its checks happen inside one write lock, because a check made before taking the lock lets two runs both pass it and both run the job, the TOCTOU pattern from P6. Second, recording a plan does not make older plans stale, because it changes no fact; without that rule, every plan would be stale the moment it was recorded. Principles P3 and P6. Tests: `test_two_runs_racing_for_one_planned_job_claim_it_once`, `test_planning_twice_is_fine_because_a_plan_record_changes_nothing`.
+
+**S14. A local name hid a module (2026-10-14, decision records).** The run loop kept the gate's answer in a variable named `decision`, and importing the new `decision` module made every call fail with an unbound name before the gate was asked. Tests caught it at once, because every run path is tested. The gate's answer is now `verdict`. Lesson: a failure that stops everything is the kind of bug to prefer, and P8 is why it surfaced in seconds.
+
 **S11. One copy of the rules is the authority (2026-10-14).** After S8 the planner still kept its own copy of the gate's rules. A test tied the copies together, but only on the cases someone thought to write. `knight plan` now asks the real gate about every candidate before it writes a plan, and stops with the gate's reasons on any refusal. The copy stays, because the ranking must be reproducible with no gate and no clock. Principle P5. Tests: `test_a_gate_that_refuses_a_candidate_stops_planning`, `test_the_preflight_asks_with_the_candidate_exactly`.
 
 **S10. A stale plan now fails the check (2026-10-14, owner).** The first stale check printed a note and returned success. The owner's rule: something flagged gets evaluated, never caught and continued, because a stale plan can re-run work that already failed or was refused. `--check` now exits 3 on a stale plan and lists every audit chain entry written since, so the reason is on screen. Test: `test_a_stale_plan_reproduces_and_says_it_is_stale`.
@@ -114,6 +118,7 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why do priorities print as text like `0.333334`?** Entry S2. Exact decimals at six places, so a ranking is the same on every machine and recomputes by hand.
 - **Why does a plan file name carry two hashes?** Entry S4. The first is the decision, the second the recorded inputs behind it.
 - **Why does `knight plan --check` look at the audit chain?** Entry S6. A plan can agree with itself and still rest on forged facts. Entry S7 is why it also says when a plan is stale.
+- **Why does a planned call write a `plan_claim` entry before it runs?** Entry S13. The claim is the one atomic step that says this job, from this plan, runs once, in this run.
 - **Why does `plan.py` copy regular expressions from `gate.rego`?** Entry S8. The planner must propose exactly what the gate allows, and a test runs both on the same cases.
 - **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
 
@@ -122,4 +127,4 @@ Build steps since the attack graph get this review before they merge (earlier st
 - The audit chain is not signed or anchored outside the machine, so someone who can rewrite it can still plant facts (threat model 4.7, Gap).
 - Diagrams are re-rendered at release, not per change.
 - Planner weights are not signed, so a plan proves which weights it used; nothing shows they were the defaults.
-- Plans are not entries in the audit chain yet, so a deleted plan leaves no trace; decision records are next.
+- Calls a batch never started (their lane stopped first) are reported by `knight run` and are not chain entries.

@@ -158,13 +158,12 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     count, so a plan can be checked against the chain as it stood when the
     plan was made. `chain_head` names the last entry counted.
     """
-    path = audit.chain_path(engagement)
     try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError as exc:
-        raise GraphError(f"no audit chain for {engagement!r}") from exc
+        text = audit.read_text(engagement)
     except (OSError, UnicodeDecodeError) as exc:
         raise GraphError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
+    if text is None:
+        raise GraphError(f"no audit chain for {engagement!r}")
     try:
         entries = audit.verified_entries(text)
     except audit.AuditError as exc:

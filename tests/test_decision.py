@@ -1,0 +1,366 @@
+import json
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import audit, cli, decision, gate, plan, run, scope
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+REAL_RUN = subprocess.run
+REAL_WHICH = shutil.which
+NMAP_XML = (
+    b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports>'
+    b'<port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port>'
+    b"</ports></host></nmaprun>"
+)
+pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(run.guard, "drop_all", lambda engagement: [])
+    return tmp_path / "home"
+
+
+@pytest.fixture
+def keys(tmp_path):
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    return private, public
+
+
+def signed(tmp_path, keys, **changes) -> Path:
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"].update(changes)
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    """Answers the resolve list scan and the tool run without Docker."""
+    seen = []
+
+    def fake(cmd, **kwargs):
+        if cmd[0] != "/usr/bin/docker":
+            return REAL_RUN(cmd, **kwargs)  # the gate's own opa call
+        seen.append(cmd)
+        if "-sL" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
+        return subprocess.CompletedProcess(cmd, 0, NMAP_XML, b"")
+
+    monkeypatch.setattr(run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": name)
+    monkeypatch.setattr(run.guard, "stop", lambda name: None)
+    monkeypatch.setattr(run, "network_for", lambda target: "knight-lab")
+    return seen
+
+
+def planned(tmp_path, keys, capsys, run_id="r9", **changes):
+    """Plan through the command line; return the scope path, the plan document and its calls."""
+    path = signed(tmp_path, keys, **changes)
+    out = tmp_path / f"calls-{run_id}.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", run_id, "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    return path, doc, json.loads(out.read_text())
+
+
+def kinds() -> list[str]:
+    return [e["kind"] for e in audit.read("lab-001")]
+
+
+# --- recording plans ----------------------------------------------------------------
+
+
+def test_knight_plan_records_its_decision_in_the_audit_chain(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"])
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    out = capsys.readouterr().out
+    assert "decision record: audit chain entry 0" in out
+    (entry,) = audit.read("lab-001")
+    data = entry["data"]
+    assert entry["kind"] == "plan" and data["chain_head"] is None and data["selected"] == "scout/nmap/top100/a.lab.test"
+    assert [(c["rank"], c["target"]) for c in data["candidates"]] == [(1, "a.lab.test"), (2, "b.lab.test")]
+    assert data["candidates"][0]["factors"]["tier"] and data["policy_sha256"] == plan.policy_sha256()
+    assert data["scope_sha256"] == decision.scope_sha256(scope.verify(path, keys[1]))
+    assert Path(out.split("\nrecord: ")[1].split()[0]).name == data["file"]
+
+
+def test_a_plan_is_not_recorded_when_the_chain_moved_while_planning(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    audit.append("lab-001", "note", {})
+    with pytest.raises(decision.DecisionError, match="moved while planning"):
+        decision.record_plan(doc, "x.json")
+    assert kinds() == ["note"]
+
+
+def test_planning_twice_is_fine_because_a_plan_record_changes_nothing(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    for _ in range(2):
+        assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    assert kinds() == ["plan", "plan"]
+    plans = sorted((home / "plans" / "lab-001").iterdir())
+    capsys.readouterr()
+    for p in plans:
+        assert cli.main(["plan", "--check", str(p), "--pub", str(keys[1])]) == 0
+    assert "stale" not in capsys.readouterr().out
+
+
+def test_a_plan_head_that_is_not_in_the_chain_is_refused(home):
+    audit.append("lab-001", "note", {})
+    entries = audit.read("lab-001")
+    with pytest.raises(decision.DecisionError, match="not in this audit chain"):
+        decision._moved(entries, {"seq": 0, "hash": "0" * 64})
+    with pytest.raises(decision.DecisionError, match="not in this audit chain"):
+        decision._moved(entries, {"seq": 5, "hash": entries[0]["hash"]})
+    with pytest.raises(decision.DecisionError, match="sequence number"):
+        decision._moved(entries, {"seq": "0"})
+    assert decision._moved(entries, {"seq": 0, "hash": entries[0]["hash"]}) == []
+
+
+# --- claiming planned calls -----------------------------------------------------------
+
+
+def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path, keys, capsys, docker):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in entries] == ["plan", "plan_claim", "call"]
+    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "rank": 1, "key": "scout/nmap", "target": calls[0]["target"], "run_id": "r9"}
+    assert entries[2]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1}
+    record = json.loads((home / "runs" / "r9" / entries[2]["data"]["record"]).read_text())
+    assert record["plan"] == {"sha256": doc["sha256"], "rank": 1}
+    assert "plan_sha256" not in record["call"] and "rank" not in record["call"]
+
+
+def test_the_gate_never_sees_the_plan_reference(home, tmp_path, keys, capsys, docker, monkeypatch):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc: seen.append(dict(call)) or real(call, sc))
+    run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert seen and all("plan_sha256" not in c and "rank" not in c for c in seen)
+
+
+def test_a_planned_job_runs_once(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    assert run.execute(calls[0], verified, keys[1]).status == "done"
+    again = run.execute(calls[0], verified, keys[1])
+    assert again.status == "refused" and "already claimed at entry 1 by run r9" in again.reasons[0]
+    assert kinds() == ["plan", "plan_claim", "call", "call"]
+
+
+def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    won, lost = [], []
+    barrier = threading.Barrier(8)
+
+    def go():
+        barrier.wait()
+        try:
+            won.append(decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, verified))
+        except decision.DecisionError as exc:
+            lost.append(str(exc))
+
+    threads = [threading.Thread(target=go) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(won) == 1 and len(lost) == 7
+    assert audit.verify(audit.chain_path("lab-001")) == 2
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"target": "other.lab.test"}, "differs from plan"),
+        ({"inputs": {"port_profile": "top1000"}}, "in inputs"),
+        ({"rank": 7}, "no candidate at rank 7"),
+        ({"plan_sha256": "a" * 64}, "is not recorded in the audit chain"),
+    ],
+)
+def test_a_call_that_does_not_match_its_recorded_plan_is_refused(home, tmp_path, keys, capsys, docker, change, reason):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    result = run.execute({**calls[0], **change}, scope.verify(path, keys[1]), keys[1])
+    assert result.status == "refused" and reason in result.reasons[0]
+    assert docker == []
+    # The refusal is an attempt, and the attempt log shows it with the plan it named.
+    assert audit.read("lab-001")[-1]["data"]["status"] == "refused"
+
+
+def test_a_plan_made_under_another_scope_is_refused(home, tmp_path, keys, capsys, docker):
+    _, _, calls = planned(tmp_path, keys, capsys)
+    other = signed(tmp_path, keys, targets=["juice-shop.lab.test", "extra.lab.test"])
+    result = run.execute(calls[0], scope.verify(other, keys[1]), keys[1])
+    assert result.status == "refused" and "made from another scope" in result.reasons[0]
+
+
+def test_work_from_another_run_makes_the_plan_stale(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    off_plan = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")} | {"run_id": "r2"}
+    assert run.execute(off_plan, verified, keys[1]).status == "done"
+    result = run.execute(calls[0], verified, keys[1])
+    assert result.status == "refused" and "is stale: entry 1 (call) landed after it was made" in result.reasons[0]
+
+
+def test_work_from_the_same_run_does_not_make_its_plan_stale(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test"])
+    verified = scope.verify(path, keys[1])
+    assert [run.execute(c, verified, keys[1]).status for c in calls] == ["done", "done"]
+
+
+def test_a_halt_and_resume_make_the_plan_stale(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    audit.halt("lab-001", "drill", "tester")
+    audit.resume("lab-001", "operator", keys[0], keys[1])
+    result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert result.status == "refused" and "(halt) landed after it was made" in result.reasons[0]
+
+
+def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    (first,) = sorted((home / "plans" / "lab-001").iterdir())
+    assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
+    out = capsys.readouterr().out
+    assert "stale: the audit chain has 2 entries newer than this plan" in out
+    assert "entry 0: plan" in out and "entry 1: plan_claim" in out and "entry 2: call done scout nmap" in out
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"plan_sha256": "ABC"}, "64 lower-case hex digits"),
+        ({"plan_sha256": "a" * 64, "rank": None}, "needs its rank"),
+        ({"plan_sha256": "a" * 64, "rank": 0}, "needs its rank"),
+        ({"plan_sha256": "a" * 64, "rank": True}, "needs its rank"),
+    ],
+)
+def test_a_malformed_plan_reference_is_refused_before_anything_runs(home, change, reason):
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", **change}
+    with pytest.raises(run.RunError, match=reason):
+        run.execute(call, {}, Path("x"))
+
+
+def test_an_off_plan_call_is_recorded_as_such(home, tmp_path, keys, docker):
+    path = signed(tmp_path, keys)
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "rank": 3}
+    assert run.execute(call, scope.verify(path, keys[1]), keys[1]).status == "done"
+    (entry,) = audit.read("lab-001")
+    assert entry["kind"] == "call" and entry["data"]["plan"] is None
+
+
+def test_a_plan_entry_with_a_broken_head_refuses_claims(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    audit.append("lab-001", "plan", {"sha256": "b" * 64, "scope_sha256": decision.scope_sha256(scope.verify(path, keys[1])), "chain_head": {"seq": 9, "hash": "x"}, "candidates": [{"rank": 1, "lane": "scout", "tool": "nmap", "target": "t.lab.test", "inputs": {}}]})
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "t.lab.test"}
+    with pytest.raises(decision.DecisionError, match="not in this audit chain"):
+        decision.claim(call, {"sha256": "b" * 64, "rank": 1}, scope.verify(path, keys[1]))
+
+
+# --- the views -------------------------------------------------------------------------
+
+
+def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_path, keys, capsys, docker):
+    path, doc, calls = planned(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test"], excluded=["c.lab.test"])
+    run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert f"plan {doc['sha256']}" in out and "built from chain entry none" in out
+    assert "scout/nmap/top100/a.lab.test  done in run r9 (entry 2)" in out
+    assert "scout/nmap/top100/b.lab.test  not run" in out
+    assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0
+    (rec,) = json.loads(capsys.readouterr().out)
+    assert rec["outcomes"] == {"1": "done in run r9 (entry 2)", "2": "not run"}
+
+
+def test_a_claim_without_its_call_shows_as_claimed(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    assert "claimed by run r9 (entry 1)" in capsys.readouterr().out
+
+
+def test_audit_attempts_lists_every_call_with_its_plan(home, tmp_path, keys, capsys, docker):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    run.execute(calls[0], verified, keys[1])
+    run.execute(calls[0], verified, keys[1])
+    run.execute({k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")} | {"target": "keycloak.lab.test"}, verified, keys[1])
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].endswith(f"plan {doc['sha256'][:12]} rank 1") and " done " in lines[0]
+    assert " refused " in lines[1] and "already claimed" in lines[2]
+    assert lines[3].endswith("off-plan") and "not in scope" in lines[4]
+    assert cli.main(["audit", "attempts", "lab-001", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 3
+
+
+def test_the_views_refuse_a_missing_or_broken_chain_and_say_when_empty(home, capsys):
+    assert cli.main(["audit", "decisions", "lab-001"]) == 2
+    assert "no audit chain" in capsys.readouterr().err
+    audit.append("lab-001", "note", {})
+    assert cli.main(["audit", "decisions", "lab-001"]) == 1
+    assert cli.main(["audit", "attempts", "lab-001"]) == 1
+    assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 1
+    assert cli.main(["audit", "attempts", "lab-001", "--json"]) == 1
+    out = capsys.readouterr().out
+    assert "no decision records" in out and "no attempts recorded" in out
+    path = audit.chain_path("lab-001")
+    path.write_text(path.read_text().replace('"note"', '"edit"'))
+    assert cli.main(["audit", "attempts", "lab-001"]) == 2
+    assert "changed after it was written" in capsys.readouterr().err
+
+
+def test_audit_show_names_plans_and_claims(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+    assert cli.main(["audit", "show", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert f"{doc['sha256']} selected {doc['selected']}" in out and f"{doc['sha256'][:12]} rank 1 run r9" in out
+
+
+def test_a_refusing_check_leaves_the_chain_untouched(home):
+    audit.append("lab-001", "note", {})
+    with pytest.raises(audit.AuditError, match="no"):
+        audit.append("lab-001", "x", {}, check=lambda entries: "no" if len(entries) == 1 else None)
+    assert kinds() == ["note"]
+
+
+def test_a_plan_whose_head_is_not_in_the_chain_is_not_recorded(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    audit.append("lab-001", "note", {})
+    doc["recorded"]["chain_head"] = {"seq": 0, "hash": "f" * 64}
+    with pytest.raises(decision.DecisionError, match="not in this audit chain"):
+        decision.record_plan(doc, "x.json")
+
+
+def test_check_says_so_when_the_chain_cannot_be_read_a_second_time(home, tmp_path, keys, monkeypatch):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    audit.append("lab-001", "note", {})
+    real, reads = audit.read_text, []
+
+    def second_read_fails(engagement):
+        reads.append(engagement)
+        if len(reads) > 1:
+            raise OSError("disk gone")
+        return real(engagement)
+
+    monkeypatch.setattr(audit, "read_text", second_read_fails)
+    assert plan.against_chain(doc)["problems"] == ["the audit chain cannot vouch for the plan's inputs: disk gone"]

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
+from knight import __version__, approval, audit, decision, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
 from knight.output import terminal as t
 
 
@@ -169,8 +169,71 @@ def _audit_verify(args: argparse.Namespace) -> int:
 def _audit_show(args: argparse.Namespace) -> int:
     for e in audit.read(args.engagement):
         d = e["data"]
-        what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip() if e["kind"] == "call" else d.get("reason") or d.get("nonce") or d.get("operator", "")
+        if e["kind"] == "call":
+            what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip()
+        elif e["kind"] == decision.PLAN:
+            what = f"{d.get('sha256')} selected {d.get('selected')}"
+        elif e["kind"] == decision.CLAIM:
+            what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
+        else:
+            what = d.get("reason") or d.get("nonce") or d.get("operator", "")
         print(f"{e['seq']:>4}  {e['time']}  {t(e['kind']):<15} {t(what)}")
+        for reason in d.get("reasons") or []:
+            print(f"{'':>6}- {t(reason)}")
+    return 0
+
+
+def _verified_chain(engagement: str) -> list[dict]:
+    text = audit.read_text(engagement)
+    if text is None:
+        raise audit.AuditError(f"no audit chain for {engagement!r}")
+    return audit.verified_entries(text)
+
+
+def _plan_ref(d: dict) -> str:
+    ref = d.get("plan")
+    return f"plan {t(str(ref.get('sha256'))[:12])} rank {ref.get('rank')}" if isinstance(ref, dict) else "off-plan"
+
+
+def _audit_decisions(args: argparse.Namespace) -> int:
+    entries = _verified_chain(args.engagement)
+    plans = [e for e in entries if e["kind"] == decision.PLAN]
+    outcome: dict[tuple, str] = {}
+    for e in entries:
+        d = e["data"]
+        if e["kind"] == decision.CLAIM:
+            outcome[(d.get("plan_sha256"), d.get("rank"))] = f"claimed by run {t(d.get('run_id'))} (entry {e['seq']})"
+        elif e["kind"] == "call" and isinstance(d.get("plan"), dict):
+            outcome[(d["plan"].get("sha256"), d["plan"].get("rank"))] = f"{t(d.get('status'))} in run {t(d.get('run_id'))} (entry {e['seq']})"
+    if args.json:
+        print(json.dumps([{**e, "outcomes": {str(c["rank"]): outcome.get((e["data"]["sha256"], c["rank"]), "not run") for c in e["data"]["candidates"]}} for e in plans], indent=2, sort_keys=True))
+        return 0 if plans else 1
+    if not plans:
+        print("no decision records: no plan has been recorded for this engagement")
+        return 1
+    for e in plans:
+        d = e["data"]
+        head = d["chain_head"]["seq"] if isinstance(d.get("chain_head"), dict) else "none"
+        print(f"entry {e['seq']}  {e['time']}  plan {t(d['sha256'])}")
+        print(f"  rules {t(d['rules'])}  advisor {t(d['advisor'])}  built from chain entry {head}  policy {t(str(d.get('policy_sha256'))[:12])}  selected {t(d['selected'])}")
+        for c in d["candidates"]:
+            print(f"  {c['rank']:>3}  {t(c['priority'])}  {t(c['key'])}  {outcome.get((d['sha256'], c['rank']), 'not run')}")
+        for s in d.get("skipped") or []:
+            print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
+    return 0
+
+
+def _audit_attempts(args: argparse.Namespace) -> int:
+    calls = [e for e in _verified_chain(args.engagement) if e["kind"] == "call"]
+    if args.json:
+        print(json.dumps(calls, indent=2, sort_keys=True))
+        return 0 if calls else 1
+    if not calls:
+        print("no attempts recorded")
+        return 1
+    for e in calls:
+        d = e["data"]
+        print(f"{e['seq']:>4}  {e['time']}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
     return 0
@@ -253,6 +316,10 @@ def _plan(args: argparse.Namespace) -> int:
             raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
     doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
     path = plan.write(doc)
+    try:
+        entry = decision.record_plan(doc, path.name)
+    except decision.DecisionError as exc:
+        raise plan.PlanError(str(exc)) from exc
     if args.calls_out:
         try:
             with Path(args.calls_out).open("x", encoding="utf-8") as fh:
@@ -271,6 +338,7 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         if not doc["candidates"]:
             print("  no candidate jobs: every rule in this version is satisfied")
+        print(f"decision record: audit chain entry {entry['seq']}")
         print(f"record: {path}")
         if args.calls_out:
             print(f"calls: {args.calls_out} ({len(doc['candidates'])}, ranked; run them with knight run --calls)")
@@ -409,6 +477,14 @@ def build_parser() -> argparse.ArgumentParser:
     ash = audit_sub.add_parser("show", help="list the chain's entries")
     ash.add_argument("engagement")
     ash.set_defaults(func=_audit_show)
+    adec = audit_sub.add_parser("decisions", help="list the recorded plans, every candidate and what became of it")
+    adec.add_argument("engagement")
+    adec.add_argument("--json", action="store_true", help="print the plan entries with each candidate's outcome")
+    adec.set_defaults(func=_audit_decisions)
+    att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan")
+    att.add_argument("engagement")
+    att.add_argument("--json", action="store_true", help="print the call entries")
+    att.set_defaults(func=_audit_attempts)
 
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
@@ -426,7 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

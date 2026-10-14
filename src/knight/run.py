@@ -40,7 +40,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, doctor, gate, guard, lab, parse, profile
+from knight import approval, audit, decision, doctor, gate, guard, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -127,6 +127,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "record": path.name,
             "record_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "rootful_override": extra.get("rootful_override", False),
+            "plan": extra.get("plan"),
         },
     )
     return path
@@ -215,6 +216,14 @@ def execute(
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None."""
     call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address")}
+    try:
+        # The plan reference is the harness's business; the gate never sees it.
+        ref = decision.plan_ref(call)
+    except decision.DecisionError as exc:
+        raise RunError(str(exc)) from exc
+    call.pop("plan_sha256", None)
+    call.pop("rank", None)
+    signed_scope = verified_scope
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise RunError(f"call is missing {', '.join(missing)}")
@@ -242,7 +251,7 @@ def execute(
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest
-    extra: dict[str, Any] = {"image": prof.image, "profile_id": prof.data.get("id")}
+    extra: dict[str, Any] = {"image": prof.image, "profile_id": prof.data.get("id"), "plan": ref}
     if dry_run:
         return Result("dry_run", call, argv=template)
 
@@ -251,6 +260,12 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
+    if ref is not None:
+        try:
+            # Under the chain's write lock: one run, once, from a current plan.
+            decision.claim(call, ref, signed_scope)
+        except decision.DecisionError as exc:
+            return refuse([str(exc)])
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     try:
         if approval_doc is not None:
@@ -260,9 +275,9 @@ def execute(
                 return refuse([str(exc)])
             if ledger.is_spent(approval_doc["nonce"]):
                 return refuse([f"approval nonce {approval_doc['nonce']} was already used"])
-        decision = gate.ask(call, verified_scope)
-        if not decision.allow:
-            return refuse(decision.reasons, decision.stop_lane)
+        verdict = gate.ask(call, verified_scope)
+        if not verdict.allow:
+            return refuse(verdict.reasons, verdict.stop_lane)
         try:
             network = network_for(call["target"])
         except RunError as exc:
@@ -278,9 +293,9 @@ def execute(
         except RunError as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
-        decision = gate.ask(call, verified_scope)
-        if not decision.allow:
-            return refuse(decision.reasons, decision.stop_lane)
+        verdict = gate.ask(call, verified_scope)
+        if not verdict.allow:
+            return refuse(verdict.reasons, verdict.stop_lane)
         if approval_doc is not None:
             try:
                 # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
