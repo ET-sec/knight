@@ -302,6 +302,14 @@ test_host_with_prefix_denied if not allowed(object.union(recon, {"target": "10.2
 
 test_garbage_target_denied if not allowed(object.union(recon, {"target": "juice shop; rm -rf /"}))
 
+# The dotted capital I lower-cases to i, so without the ASCII rule this would match juice-shop in scope.
+test_look_alike_non_ascii_target_denied if not allowed(object.union(recon, {"target": "ju\u0130ce-shop"}))
+
+test_non_ascii_scope_target_denied if {
+	s := object.union(scope, {"targets": ["ju\u0130ce-shop"]})
+	not allowed_with(recon, s)
+}
+
 # --- profiles --------------------------------------------------------------
 
 zap := object.union(recon, {"lane": "web", "tool": "zap"})
@@ -408,6 +416,14 @@ test_reason_missing_class if {
 }
 
 test_reason_single_host if "target \"10.20.0.0/24\" is not a single host" in reasons(object.union(recon, {"target": "10.20.0.0/24"}))
+
+test_reason_non_ascii if "target \"ju\u0130ce-shop\" is not ASCII; write an internationalized name in its xn-- form" in reasons(object.union(recon, {"target": "ju\u0130ce-shop"}))
+
+test_reason_non_ascii_scope_target if {
+	s := object.union(scope, {"targets": ["ju\u0130ce-shop"]})
+	r := gate.deny with input as recon with data.scope as s with time.now_ns as noon
+	"scope target \"ju\u0130ce-shop\" is not ASCII; write an internationalized name in its xn-- form" in r
+}
 
 test_reason_out_of_scope if "target \"example.com\" is not in scope" in reasons(object.union(recon, {"target": "example.com"}))
 

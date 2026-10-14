@@ -2,7 +2,7 @@
 
 Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
 
-Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC).
+Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII).
 
 The scope file says what an engagement may touch, when, and on whose authority. Every tool call is checked against it by the policy gate, and a call that does not match is refused. There are no default targets and no way to run without a scope ([decision 0008](decisions/0008-no-master-override.md)).
 
@@ -47,7 +47,7 @@ Write timestamps in quotes so YAML keeps them as strings.
 | `halted` | boolean | yes | Kill switch. Calls run only when it is the boolean `false`; `true`, a string, a number, null or a missing key all halt. See "Where the halt flag lives". |
 | `window.start`, `window.end` | RFC 3339 timestamp strings | yes | The engagement window. The gate compares them with its own clock, never with a time the caller sends. |
 | `authorization` | object | yes | How the scope's authority is proven. See "Authorization". |
-| `targets` | list of strings, at least one | yes | Hostnames, single IP addresses and CIDR ranges in scope. |
+| `targets` | list of strings, at least one | yes | Hostnames, single IP addresses and CIDR ranges in scope. ASCII only: write an internationalized name in its `xn--` form. The gate refuses a non-ASCII entry or call target, because lower-casing maps some non-ASCII letters to ASCII ones, so a look-alike name could match an in-scope name while DNS resolves a different host. |
 | `excluded` | list of strings | yes | Hostnames, addresses and ranges that are refused even inside a target range. |
 | `flagged_decoys` | list of strings | yes | Assets the client marked as decoys. A call against one is refused and the lane stops. |
 | `capture` | list of strings | no | Segments where capture class tools may run. A capture call also needs an approval. An empty or missing list means no capture. |

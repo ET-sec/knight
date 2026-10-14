@@ -197,11 +197,22 @@ is_ip(t) if is_ipv6(t)
 
 hostname(t) if regex.match(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`, t)
 
+# Targets are ASCII. lower() maps some non-ASCII letters to ASCII ones (the
+# dotted capital I becomes i), so without this rule a look-alike name such as
+# ju\u0130ce-shop.lab.test would match juice-shop.lab.test in scope while DNS
+# resolves its internationalized form, a different host. An internationalized
+# name is written in its xn-- form.
+ascii(t) if regex.match(`^[\x00-\x7F]*$`, t)
+
 # Every call names exactly one host. Ranges belong in the scope, never in a
 # call, so a call cannot sweep past an exclusion or a decoy inside a range.
-single_host if is_ip(target)
+single_host if {
+	ascii(input.target)
+	is_ip(target)
+}
 
 single_host if {
+	ascii(input.target)
 	not contains(target, "/")
 	hostname(target)
 }
@@ -215,9 +226,13 @@ net_of(e) := concat("", [e, "/32"]) if is_ipv4(e)
 
 net_of(e) := concat("", [e, "/128"]) if is_ipv6(e)
 
-matches(entry) if canonical(entry) == target
+matches(entry) if {
+	ascii(entry)
+	canonical(entry) == target
+}
 
 matches(entry) if {
+	ascii(entry)
 	is_ip(target)
 	net.cidr_contains(net_of(canonical(entry)), target)
 }
@@ -529,8 +544,21 @@ deny contains msg if {
 
 deny contains msg if {
 	present("target")
+	ascii(input.target)
 	not single_host
 	msg := sprintf("target %q is not a single host", [input.target])
+}
+
+deny contains msg if {
+	present("target")
+	not ascii(input.target)
+	msg := sprintf("target %q is not ASCII; write an internationalized name in its xn-- form", [input.target])
+}
+
+deny contains msg if {
+	some e in data.scope.targets
+	not ascii(e)
+	msg := sprintf("scope target %q is not ASCII; write an internationalized name in its xn-- form", [e])
 }
 
 deny contains msg if {
