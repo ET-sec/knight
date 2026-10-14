@@ -1,4 +1,5 @@
-"""Build hook: bundle the gate, catalog, profiles, guard, lab and schema into the package.
+"""Build hook: bundle the gate, catalog, profiles, guard, crawler, lab, schemas,
+example scopes and config into the package.
 
 These files live at the top of the repository so they are easy to read and
 review. An installed knight needs them too, so the build copies them into

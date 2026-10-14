@@ -1,6 +1,6 @@
 # Scope file specification
 
-Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
+Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Fields the harness and planner read" are read by `knight run` and `knight plan`. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
 
 Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII).
 
@@ -10,7 +10,7 @@ The scope file says what an engagement may touch, when, and on whose authority. 
 |------|-------|
 | Example | [examples/scope/lab.yaml](../examples/scope/lab.yaml) |
 | JSON Schema | [schemas/scope.schema.json](../schemas/scope.schema.json) |
-| Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` against the schema on each pull request, warns when an example window ends within 60 days, and refuses a file that sets `signature_verified` |
+| Schema check | `python scripts/check_repo.py` validates every file in `examples/scope/` against the schema on each pull request, warns when an example window ends within 60<!--fact:window_warn_days--> days, and refuses a file that sets `signature_verified` |
 | Gate tests against the example | `opa test policy catalog examples/scope`. Without the directory, `opa test policy catalog` still passes but skips the example; CI loads it and checks separately that a verified lab call is allowed |
 
 ## File layout
@@ -65,7 +65,7 @@ Each call names exactly one host: a hostname or a single IP address. A range or 
 - IP addresses compare as networks. A single address in the scope is treated as a /32 (IPv4) or /128 (IPv6), so `2001:db8::5` and `2001:0db8:0:0::5` match the same entry.
 - A CIDR entry in `targets`, `excluded`, `flagged_decoys` or `capture` matches every address inside it.
 - Exclusions and decoys win over targets.
-- A hostname is matched by name only. The harness resolves it and checks the resolved address again before the tool runs (from M1). Excluded and decoy hostnames are resolved when the scope is signed and their addresses recorded under `resolved`; the gate refuses those addresses as well as the names.
+- A hostname is matched by name only. The harness resolves it and checks the resolved address again before the tool runs. Excluded and decoy hostnames are resolved when the scope is signed and their addresses recorded under `resolved`; the gate refuses those addresses as well as the names.
 
 ### Authorization
 
@@ -142,7 +142,7 @@ autonomy:
 
 Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. Naming all five makes the run fully autonomous. Listing `off_plan` also lets hand-written exploit calls run unsigned. That is the operator's call to sign.
 
-No level treats an unanswered request as a yes. A request nobody signs never runs, and a signed approval still expires (10 minutes by default, 30 at most). Every allowed call records what let it through (`signed` for its own approval, `batch` for a plan batch, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` shows it. Use that to list everything that ran without its own signature.
+No level treats an unanswered request as a yes. A request nobody signs never runs, and a signed approval still expires (10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most). Every allowed call records what let it through (`signed` for its own approval, `batch` for a plan batch, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` shows it. Use that to list everything that ran without its own signature.
 
 ### Knowledge level
 
@@ -162,13 +162,18 @@ knowledge:
   provided: [accounts, architecture_docs]
 ```
 
-The gate enforces the level's shape today. How the planner uses provided material arrives with the planner in M2, and the lanes that read source code or binaries arrive in M6 and M7.
+The gate enforces the level's shape today. The planner (`knight plan`) does not use provided material yet, and the lanes that read source code or binaries arrive in M6 and M7.
 
 ## Where the halt flag lives
 
-Today the gate reads the kill switch from `data.scope.halted`, the same document the operator signs once at the start of the engagement.
+The gate reads the kill switch from `data.scope.halted`. The signed scope sets only the initial value: the harness keeps halt state in a separate, unsigned file it writes, `$KNIGHT_HOME/halt/<engagement>.json`, and lays it over the verified scope before it asks the gate (`audit.apply_halt` in `src/knight/audit.py`). Halting must not need a new signature, because the person stopping a test in a hurry may not hold the signing key, and a signature check must never stand between a stop request and the stop. The harness writes that document when anyone with the halt right asks, and the gate then refuses every call. Moving the flag changes where the gate reads it; the rule that anything other than an explicit `false` halts stays the same.
 
-From M1 the harness supplies halt state as a separate, unsigned data document that it writes. The signed scope sets only the initial value. Halting must not need a new signature, because the person stopping a test in a hurry may not hold the signing key, and a signature check must never stand between a stop request and the stop. The harness writes that document when anyone with the halt right asks, and the gate then refuses every call. Moving the flag changes where the gate reads it; the rule that anything other than an explicit `false` halts stays the same.
+## Fields the harness and planner read
+
+| Field | Type | Read by | Use |
+|-------|------|---------|-----|
+| `limits.requests_per_second_per_target` | whole number | `knight run` (`src/knight/run.py`) | The rate passed to tool profiles that take one. Any whole number from 1 to 10000<!--fact:rate_max-->; without it the default is 50<!--fact:default_rate--> (`DEFAULT_RATE` in `src/knight/profile.py`). The crawler caps itself at 10<!--fact:crawler_rate_cap--> requests a second whatever the scope says. |
+| `assets` | list of `{target, tier}` | `knight plan` (`src/knight/plan.py`) | Asset value tiers for the priority formula: `crown_jewel`, `standard` or `low` ([how-knight-decides.md](how-knight-decides.md)). A target with no entry counts as `standard`; when two entries name it, the highest tier wins. |
 
 ## Planned fields
 
@@ -176,9 +181,8 @@ These are in the schema so a scope written now keeps working, but the gate and h
 
 | Field | Type | Planned use |
 |-------|------|-------------|
-| `limits` | object | Run budgets and rate limits: `model_usd_max`, `model_usd_warn`, `tokens_max`, `wall_clock_max`, `steps_per_job_max`, `no_progress_steps`, `requests_per_second_per_target`, `bytes_out_per_target_max`, `concurrent_lanes`, `cpu_per_lane`, `memory_per_lane` ([architecture.md](architecture.md) section 20). The scope can only tighten the defaults in `knight.toml`. |
+| `limits`, other than `requests_per_second_per_target` | object | Run budgets and limits: `model_usd_max`, `model_usd_warn`, `tokens_max`, `wall_clock_max`, `steps_per_job_max`, `no_progress_steps`, `bytes_out_per_target_max`, `concurrent_lanes`, `cpu_per_lane`, `memory_per_lane` ([architecture.md](architecture.md) section 20). |
 | `accounts` | list of `{id, target, role, credential_ref}` | Test accounts the web and identity lanes sign in as. `credential_ref` is a vault handle, never the credential. |
-| `assets` | list of `{target, tier}` | Asset value tiers for the priority formula: `crown_jewel`, `standard` or `low` ([how-knight-decides.md](how-knight-decides.md)). |
 | `model_policy` | `local_only` or `allowlist` | Where target data may go for model calls ([models.md](models.md)). `local_only` refuses a run whose `knight.toml` names any hosted endpoint. Milestone M2. |
 | `ai_endpoints` | list of `{id, target, provider, account, provider_risk_accepted}` | Chat endpoints in scope, the model provider and account behind each, and whether the client accepted the risk that probe traffic trips the provider's abuse monitoring. |
 | `capture_consent` | list of `{segment, owner_consent_ref}` | The network owner's consent for each capture segment. Milestone M6, with the capture lane. |

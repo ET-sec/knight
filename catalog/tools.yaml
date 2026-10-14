@@ -6,11 +6,13 @@
 # review date has passed. To swap a tool, change it here, add its profile and
 # policy test, and the rest follows. See docs/maintenance.md.
 #
-# status: current     in use and reviewed
+# status: current     reviewed, and the gate may allow it. knight run also
+#                     needs a profile file under profiles/; today only nmap
+#                     and the Scrapling fetch crawl have one, and the other
+#                     current tools wait for theirs.
 #         deprecated  still allowed, replacement planned; docs show a warning
 #         proposed    documented, not yet integrated; the gate refuses it.
-#                     Every new tool enters here and moves to current once its
-#                     tool profile, policy test and lab fixture exist.
+#                     Every new tool enters here.
 #         retired     the gate refuses it
 # class:  recon | scan | analyze | verify | exploit | capture
 #         exploit and capture need an approval; capture also needs a segment
@@ -18,7 +20,7 @@
 # profiles: optional map of profile name to class. When present, the call's
 #         class comes from the requested profile, and a call with no profile or
 #         an unknown profile is refused. Profile names here match the tool
-#         profiles (argument templates) the harness runs from M1.
+#         profiles (argument templates) the harness runs.
 # origin: third_party (someone else's tool; upstream names its repository) or
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code

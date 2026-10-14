@@ -12,6 +12,6 @@ gitleaks git --staged --redact --no-banner --config "$CONFIG" "$ROOT" >/dev/null
   gitleaks git --staged --redact --no-banner --config "$CONFIG" "$ROOT" 2>&1 | grep -E "RuleID|File|Line" || true
   exit 1; }
 python3 "$ROOT/scripts/check_repo.py" >/dev/null || { python3 "$ROOT/scripts/check_repo.py" | grep -E "^error"; exit 1; }
-if git diff --cached --name-only | grep -qE '^(policy|catalog)/'; then
-  opa test "$ROOT/policy" "$ROOT/catalog" >/dev/null || { echo "pre-commit: policy tests fail"; exit 1; }
+if git diff --cached --name-only | grep -qE '^(policy|catalog|examples/scope)/'; then
+  opa test "$ROOT/policy" "$ROOT/catalog" "$ROOT/examples/scope" >/dev/null || { echo "pre-commit: policy tests fail"; exit 1; }
 fi

@@ -12,10 +12,10 @@ Knight's runner starts one container per lane, and lanes handle hostile content 
 
 - **Rootless by default.** Solo mode runs on rootless Podman or rootless Docker ([Podman rootless tutorial](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md), [Docker rootless mode](https://docs.docker.com/engine/security/rootless/)). The runner and every lane run as an unprivileged user, so a container escape lands as that user.
 - **The container socket is never mounted into a container.** Lanes cannot start other containers.
-- **Every lane container** runs as a non-root user with a read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network, a seccomp profile, and memory, CPU and process limits. The scout lane alone receives `NET_RAW` and `NET_ADMIN`, and only when the scope allows raw scans.
+- **Every lane container** runs as a non-root user with a read-only root filesystem, all Linux capabilities dropped, no privileged mode, no host network, a seccomp profile, and memory, CPU and process limits. ~~The scout lane alone receives `NET_RAW` and `NET_ADMIN`, and only when the scope allows raw scans.~~ (Replaced 2026-10-13; the first note below holds the rule now.)
 - **Stronger isolation on request:** gVisor or Kata Containers for lanes that touch hostile content (web, ai, mcp); a disposable VM for the reverse engineering lane.
 - **Kubernetes only in team mode,** through a Helm chart with Pod Security Standards at `restricted` ([Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)), one namespace per engagement, NetworkPolicies generated from the scope, and a RuntimeClass for gVisor.
-- `knight doctor` reports whether the runtime is rootless. Exploit-class work on a rootful runtime is refused unless the operator passes `--allow-rootful`, and that choice is written to the audit log.
+- `knight doctor` reports whether the runtime is rootless. `knight run` refuses exploit and capture class work on a rootful runtime unless the operator passes `--allow-rootful`, and that choice is written to the run record and the audit chain as `rootful_override` (see the third note below).
 
 ## Alternatives considered
 
@@ -36,3 +36,4 @@ Knight's runner starts one container per lane, and lanes handle hostile content 
 - Note, 2026-10-13: the capture lane also needs raw network access, so the rule in the Decision section is replaced by: only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture), scout only when the scope allows raw scans and capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run on a runner marked `raw_scan: true` with host networking, and capture runs on a sensor runner attached to a mirror port or test access point (TAP). See [architecture.md section 24](../architecture.md#24-container-privileges).
 - Note, 2026-10-13: the Kubernetes and gVisor details are kept in [team-mode.md](../team-mode.md#kubernetes-and-stronger-isolation).
 - Note, 2026-10-14: [decision 0011](0011-editions-one-package-three-modes.md) moves the Helm chart from team mode to enterprise mode. Team mode runs on Docker Compose, and the container rules above apply in every mode.
+- Note, 2026-10-14: the rootful refusal is in the run loop (`src/knight/run.py`) and covers capture class work as well as exploit class work; `knight doctor` only reports the runtime.

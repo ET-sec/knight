@@ -1,0 +1,223 @@
+# Every fact the docs repeat, and the one place its value lives.
+#
+# A copy in the docs carries a marker right after the value:
+#   Approvals expire after 10<!--fact:approval_ttl_default--> minutes.
+# scripts/facts.py --check fails on any marked copy that disagrees with the
+# source, on any unmarked copy an `untagged` pattern finds (group 1 is the
+# value), and on any `copies` entry in code or config that disagrees.
+# scripts/facts.py --write rewrites every marked copy and the index in
+# docs/maintenance.md. See docs/maintenance.md, "Facts".
+#
+# source kinds: python (file, name) | yaml (file, path) | toml (file, path) |
+#               regex (file, regex with one group) | count (what)
+# format: number (default) | word (a count written as a word) | version
+facts:
+  # Approvals and run credentials
+  approval_ttl_default:
+    source: {python: src/knight/approval.py, name: TTL_DEFAULT_MINUTES}
+    untagged:
+      - '(\d+) minutes by default'
+      - 'expires after (\d+) minutes'
+      - '\((\d+) minutes, \d+ at most'
+  approval_ttl_max:
+    source: {python: src/knight/approval.py, name: TTL_MAX_MINUTES}
+    untagged:
+      - '\b(\d+) at most\b'
+      - 'never later than (\d+) minutes'
+  credential_lifetime_minutes:
+    source: {python: src/knight/credential.py, name: LIFETIME}
+    untagged:
+      - 'credentials(?: that live| for batches:)? (\d+) minutes'
+      - 'lane certificate \| (\d+) minutes'
+  credential_renew_minutes:
+    source: {python: src/knight/credential.py, name: RENEW_EVERY}
+    untagged:
+      - 'credentials[^.|]{0,60}renewed every (\d+)'
+      - '\| Every (\d+) minutes, by the harness'
+
+  # Run loop limits
+  harness_output_cap_mb:
+    source: {python: src/knight/run.py, name: MAX_OUTPUT, divide_by: 1048576}
+    untagged:
+      - 'standard output passes (\d+) MB'
+  harness_stderr_cap_mb:
+    source: {python: src/knight/run.py, name: MAX_STDERR, divide_by: 1048576}
+    untagged:
+      - 'standard error passes (\d+) MB'
+  parser_input_cap_mb:
+    source: {python: src/knight/parse.py, name: MAX_INPUT, divide_by: 1048576}
+    untagged:
+      - 'refuses input over (\d+) MB'
+  field_cap:
+    source: {python: src/knight/parse.py, name: MAX_FIELD}
+    copies:
+      - {python: crawler/crawl.py, name: MAX_FIELD}
+    untagged:
+      - 'capped at (\d+) characters'
+  list_cap:
+    source: {python: src/knight/parse.py, name: MAX_ITEMS}
+    copies:
+      - {python: crawler/crawl.py, name: MAX_LIST}
+    untagged:
+      - 'list (?:is longer than|over) (\d+) items'
+  page_cap:
+    source: {python: src/knight/parse.py, name: MAX_PAGES}
+    copies:
+      - {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.max}
+      - {file: crawler/crawl.py, regex: '1 <= a\.max_pages <= (\d+)'}
+    untagged:
+      - 'more than (\d+) pages'
+      - '\| int, \d+ to (\d+) \|'
+  max_pages_default:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.default}
+    untagged:
+      - '\| int, \d+ to \d+ \| (\d+) \|'
+  max_pages_min:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: inputs.max_pages.min}
+    untagged:
+      - '\| int, (\d+) to \d+ \|'
+  default_rate:
+    source: {python: src/knight/profile.py, name: DEFAULT_RATE}
+    copies:
+      - {file: schemas/scope.schema.json, regex: 'to \d+, default (\d+) when unset'}
+    untagged:
+      - 'without it the default is (\d+)'
+      - '\b(\d+) when the scope sets none'
+      - 'no limit the harness passes (\d+)'
+  rate_max:
+    source: {file: src/knight/run.py, regex: 'not 1 <= rate <= (\d+)'}
+    copies:
+      - {file: crawler/crawl.py, regex: 'a\.rate <= (\d+)'}
+      - {yaml: schemas/scope.schema.json, path: $defs.limits.properties.requests_per_second_per_target.maximum}
+      - {file: schemas/scope.schema.json, regex: 'a whole number from 1 to (\d+), default'}
+    untagged:
+      - 'whole number from 1 to (?!65535\b)(\d+)'
+  workers_max:
+    source: {python: src/knight/dispatch.py, name: MAX_WORKERS}
+    untagged:
+      - '`--workers`, at most (\d+)'
+  rank_max:
+    source: {python: src/knight/decision.py, name: MAX_RANK}
+    copies:
+      - {python: src/knight/dispatch.py, name: MAX_RANK}
+  tier_max:
+    source: {python: src/knight/plan.py, name: TIER_MAX}
+    untagged:
+      - 'tiers are capped at (\d+)'
+  halt_seconds:
+    source: {file: tests/test_m1_exit.py, regex: 'started < (\d+), "containers still running'}
+    copies:
+      - {file: tests/test_audit.py, regex: 'started < (\d+)$'}
+    untagged:
+      - '(?:under|within) (\d+) seconds'
+  second_sweep_seconds:
+    source: {python: src/knight/audit.py, name: SECOND_SWEEP_SECONDS}
+
+  # Crawler
+  crawler_output_cap_mb:
+    source: {python: crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}
+    untagged:
+      - 'stops at (\d+) MB'
+      - 'output capped at (\d+) MB'
+      - 'capped at (\d+) MB in all'
+      - 'crawler.s (\d+) MB stop'
+  crawler_links_per_page:
+    source: {python: crawler/crawl.py, name: MAX_LINKS}
+    untagged:
+      - '(\d+) links (?:a|from one) page'
+  crawler_rate_cap:
+    source: {file: crawler/crawl.py, regex: 'a\.rate = min\(a\.rate, (\d+)\.0\)'}
+    untagged:
+      - 'at most (\d+) requests a second'
+      - 'capped at (\d+) requests a second'
+      - 'caps any rate at (\d+)'
+      - 'caps itself at (\d+)'
+  crawler_memory_mb:
+    source: {file: profiles/web/scrapling.fetch.yaml, regex: '^memory: (\d+)m$'}
+    untagged:
+      - 'sets (\d+) MB of memory'
+  crawler_pids:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: pids}
+    untagged:
+      - 'MB of memory, (\d+) processes'
+  crawler_timeout_minutes:
+    source: {yaml: profiles/web/scrapling.fetch.yaml, path: timeout_seconds, divide_by: 60}
+    untagged:
+      - 'processes and a (\d+) minute timeout'
+  scrapling_version:
+    format: version
+    source: {file: crawler/requirements.in, regex: '^scrapling\[fetchers\]==(\S+)$'}
+    copies:
+      - {file: docs/maintenance.md, regex: 'scrapling\[fetchers\]==([0-9.]+)`'}
+    untagged:
+      - 'BSD 3-Clause license, version (\d[\d.]*\d)'
+
+  # Images and versions
+  nmap_version:
+    format: version
+    source: {yaml: profiles/scout/nmap.yaml, path: version}
+    copies:
+      - {file: profiles/scout/nmap.yaml, regex: 'instrumentisto/nmap:(\d+\.\d+)-'}
+      - {file: docs/tools/scout.md, regex: 'instrumentisto/nmap:(\d+\.\d+)-r'}
+      - {file: docs/tools/scout.md, regex: '^version: "(\S+)"$'}
+    untagged:
+      - 'runs nmap (\d+\.\d+)'
+  juice_shop_version:
+    format: version
+    source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}
+  opa_version:
+    format: version
+    source: {file: .github/workflows/ci.yml, regex: '^\s+version: (\d+\.\d+\.\d+)$'}
+  gitleaks_version:
+    format: version
+    source: {file: .github/workflows/ci.yml, regex: '^\s+VERSION: (\S+)$'}
+  python_min:
+    format: version
+    source: {file: pyproject.toml, regex: 'requires-python = ">=(\S+)"'}
+    untagged:
+      - 'Python (\d+\.\d+) or later'
+  package_version:
+    format: version
+    source: {toml: pyproject.toml, path: project.version}
+    copies:
+      - {python: src/knight/__init__.py, name: __version__}
+
+  # Repository checks
+  review_every_days:
+    source: {yaml: catalog/tools.yaml, path: catalog.review_every_days}
+    untagged:
+      - 'at least every (\d+) days'
+  window_warn_days:
+    source: {python: scripts/check_repo.py, name: WINDOW_WARN_DAYS}
+    untagged:
+      - '(\d+) days before (?:it|the window) ends'
+      - 'window ends within (\d+) days'
+  policy_tests:
+    source: {count: policy_tests}
+    untagged:
+      - '\b(\d+) policy tests'
+  required_checks:
+    # Every job in ci.yml is a required check in the protect-main ruleset.
+    format: word
+    source: {count: ci_jobs}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten) (?:required |CI )*(?:checks|CI jobs)\b'
+      - '\b(two|three|four|five|six|seven|eight|nine|ten) green continuous integration'
+      - '\bAll (two|three|four|five|six|seven|eight|nine|ten) are required checks'
+
+  # Catalog and profiles
+  catalog_tools:
+    source: {count: catalog_tools}
+  catalog_current:
+    source: {count: "catalog_status:current"}
+  catalog_proposed:
+    source: {count: "catalog_status:proposed"}
+  catalog_lanes:
+    source: {count: catalog_lanes}
+  catalog_in_house:
+    source: {count: "catalog_origin:in_house"}
+  tool_profiles:
+    format: word
+    source: {count: profiles}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d+) tools run today'

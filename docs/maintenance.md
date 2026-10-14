@@ -2,7 +2,7 @@
 
 Tool versions and standards change. This page explains where every changeable fact lives, how it is checked, and how to swap a tool without breaking least privilege or the audit trail.
 
-Acronyms used in this file: Open Policy Agent (OPA), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
+Acronyms used in this file: Open Policy Agent (OPA), HyperText Markup Language (HTML), YAML Ain't Markup Language (YAML), Tom's Obvious Minimal Language (TOML), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
 
 ## Where facts live
 
@@ -14,14 +14,72 @@ Anything that changes over time is stored once, as data, and everything else rea
 | How each tool runs: image or build folder, binary, typed inputs, argument templates, parser | `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles | The harness (`src/knight/profile.py`) |
 | Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`), each with a Dockerfile that pins its base by digest. Only `crawler/` has a lock file with hashes; `guard/` installs iptables from Alpine's package index with no version pins | `src/knight/images.py`, which tags each image by a hash over every file in its folder and stores the full hash in the image label `knight.src` |
 | Scope file format | [scope.md](scope.md) and `schemas/scope.schema.json` | The repo checker, which validates every example scope against the schema |
-| What an engagement may touch | `examples/scope/lab.yaml` for the lab, and each user's own scope | The policy tests (`opa test policy catalog examples/scope` loads the example at `data.scope`); the harness at runtime from M1 |
+| What an engagement may touch | `examples/scope/lab.yaml` for the lab, and each user's own scope | The policy tests (`opa test policy catalog examples/scope` loads the example at `data.scope`); the harness at runtime |
 | Policy rules | `policy/gate.rego` | The harness, through OPA |
-| Model choices per role | `knight.toml` (from M1) | The harness |
+| Model choices per role | `knight.toml` (planned: no model table exists yet) | The harness, once models are configured |
 | Knowledge base source versions (ATT&CK, KEV, EPSS, NVD) | `catalog/sources.yaml` (from M2) | The knowledge base loader |
 | Lane views | `scripts/make_lane_views.py` | Writes `docs/diagrams/src/1*-lane-*.html`; the repo checker fails if those files differ from its output |
 | Diagrams | `docs/diagrams/src/*.html` and `style.css` | `npm run diagrams` renders PNG and PDF; `python scripts/check_repo.py --record-renders` then records the SHA-256 of each source in `docs/diagrams/.rendered.json` |
 
 The rule: if a value appears in two places, one of them is generated from or checked against the other.
+
+## Facts in the docs
+
+Numbers and versions the docs repeat (approval lifetimes, output caps, required checks, pinned versions, catalog counts) are registered in `facts.yaml` at the top of the repository. Each entry names the one place its value lives: a constant in code, a key in a YAML or TOML file, a pattern in a file, or a count taken from the repository. Every copy in the docs carries an invisible marker right after the value, written as an HTML comment that holds `fact:` followed by the fact's name (see the top of `facts.yaml` for an example).
+
+- `python scripts/facts.py --check` fails when a marked copy disagrees with its source, when a marker names no fact, names the wrong fact, is malformed, or sits where it would show (a fenced block, inline code, an HTML tag), when a copy in code or config listed under `copies` disagrees, and when a fact's `untagged` pattern finds a copy with no marker. The repo checker runs it on every pull request and in the pre-commit hook.
+- `python scripts/facts.py --write` rewrites every marked copy and the index below from the sources. Change the code, run it once, and every doc follows.
+- `python scripts/facts.py --tag` adds a marker after every unmarked copy the patterns find and changes no value; a copy it marks that disagrees then shows up in `--check`. It refuses a spot where two facts' patterns match. Read the diff before committing it.
+- `python scripts/facts.py --ruleset` compares the jobs in `ci.yml` with the required checks of the `protect-main` ruleset on GitHub. The `required_checks` fact counts the jobs, so run it after adding or removing a job; it needs `gh` because the ruleset lives outside the repository.
+
+To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narrow enough to find only real copies, and run `--tag`. Dated history (`docs/research/`, `docs/decisions/` and `docs/lessons.md`) is not scanned: it keeps the values that were true at the time and carries no markers.
+
+<!-- facts:index:start -->
+| Fact | Value | Lives in |
+|---|---|---|
+| `approval_ttl_default` | 10 | `src/knight/approval.py` `TTL_DEFAULT_MINUTES` |
+| `approval_ttl_max` | 30 | `src/knight/approval.py` `TTL_MAX_MINUTES` |
+| `credential_lifetime_minutes` | 15 | `src/knight/credential.py` `LIFETIME` |
+| `credential_renew_minutes` | 10 | `src/knight/credential.py` `RENEW_EVERY` |
+| `harness_output_cap_mb` | 64 | `src/knight/run.py` `MAX_OUTPUT` |
+| `harness_stderr_cap_mb` | 1 | `src/knight/run.py` `MAX_STDERR` |
+| `parser_input_cap_mb` | 16 | `src/knight/parse.py` `MAX_INPUT` |
+| `field_cap` | 256 | `src/knight/parse.py` `MAX_FIELD` |
+| `list_cap` | 64 | `src/knight/parse.py` `MAX_ITEMS` |
+| `page_cap` | 500 | `src/knight/parse.py` `MAX_PAGES` |
+| `max_pages_default` | 50 | `profiles/web/scrapling.fetch.yaml` `inputs.max_pages.default` |
+| `max_pages_min` | 5 | `profiles/web/scrapling.fetch.yaml` `inputs.max_pages.min` |
+| `default_rate` | 50 | `src/knight/profile.py` `DEFAULT_RATE` |
+| `rate_max` | 10000 | `src/knight/run.py` |
+| `workers_max` | 32 | `src/knight/dispatch.py` `MAX_WORKERS` |
+| `rank_max` | 1000000 | `src/knight/decision.py` `MAX_RANK` |
+| `tier_max` | 1000 | `src/knight/plan.py` `TIER_MAX` |
+| `halt_seconds` | 5 | `tests/test_m1_exit.py` |
+| `second_sweep_seconds` | 1 | `src/knight/audit.py` `SECOND_SWEEP_SECONDS` |
+| `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
+| `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
+| `crawler_rate_cap` | 10 | `crawler/crawl.py` |
+| `crawler_memory_mb` | 512 | `profiles/web/scrapling.fetch.yaml` |
+| `crawler_pids` | 128 | `profiles/web/scrapling.fetch.yaml` `pids` |
+| `crawler_timeout_minutes` | 15 | `profiles/web/scrapling.fetch.yaml` `timeout_seconds` |
+| `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
+| `nmap_version` | 7.98 | `profiles/scout/nmap.yaml` `version` |
+| `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
+| `opa_version` | 1.15.2 | `.github/workflows/ci.yml` |
+| `gitleaks_version` | 8.30.1 | `.github/workflows/ci.yml` |
+| `python_min` | 3.11 | `pyproject.toml` |
+| `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
+| `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
+| `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
+| `policy_tests` | 193 | count of policy_tests |
+| `required_checks` | five | count of ci_jobs |
+| `catalog_tools` | 32 | count of catalog_tools |
+| `catalog_current` | 14 | count of catalog_status:current |
+| `catalog_proposed` | 18 | count of catalog_status:proposed |
+| `catalog_lanes` | 11 | count of catalog_lanes |
+| `catalog_in_house` | 3 | count of catalog_origin:in_house |
+| `tool_profiles` | two | count of profiles |
+<!-- facts:index:end -->
 
 ## What runs automatically
 
@@ -31,18 +89,21 @@ Every job below is in `.github/workflows/ci.yml`.
 |------|-------|-----|
 | Every pull request | Policy tests against the real catalog and the example scope | `policy` |
 | Every pull request | Every line of the gate covered by a test (`--coverage --threshold 100`) | `policy` |
+| Every pull request | Python unit tests (`python -m pytest -q`) | `policy` |
+| Every pull request | Live tests against the bundled lab, including the M1 exit test (`KNIGHT_LAB_TESTS=1`) | `lab` |
 | Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA | `repo-checks` (`scripts/check_repo.py`) |
 | Every pull request | Secrets in the full git history | `secrets` (gitleaks) |
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
 | Weekly | Tools past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
-| Weekly | Updates to GitHub Actions, Python and Node dependencies proposed as pull requests | Dependabot (`.github/dependabot.yml`) |
+| Weekly | Update pull requests for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt`, the Node packages in `package.json`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
+| By hand | `requirements-dev.txt`, `crawler/requirements.txt`, the base image digests in `crawler/Dockerfile` and `guard/Dockerfile`, and the nmap image digest in `profiles/scout/nmap.yaml`: nothing proposes updates for these, so the tool review is when they move | Maintainer |
 | Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 
-The diagram render check warns instead of failing until `docs/diagrams/.rendered.json` is first recorded. The example scope's window warns 60 days before it ends.
+The diagram render check warns instead of failing until `docs/diagrams/.rendered.json` is first recorded. The example scope's window warns 60<!--fact:window_warn_days--> days before it ends.
 
 ## Reviewing a tool
 
-Every tool is reviewed at least every 180 days (`review_every_days` in the catalog). A review answers four questions and records the answer in the pull request:
+Every tool is reviewed at least every 180<!--fact:review_every_days--> days (`review_every_days` in the catalog). A review answers four questions and records the answer in the pull request:
 
 1. Is it maintained? Last release date, open security advisories, maintainer activity.
 2. Is it still what practitioners use? Recent conference talks, vendor-neutral surveys, community activity.
@@ -53,7 +114,7 @@ If the answers hold, update `last_reviewed`. If not, mark it `deprecated` with a
 
 ## Swapping or adding a tool
 
-1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses, and moves to `current` once steps 2 to 4 are done.
+1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses. `current` means the gate may allow the tool; `knight run` also needs a profile file (step 2), and today profile files exist only for nmap and the Scrapling fetch crawl, so the other current tools wait for theirs.
 2. Add a tool profile: the fixed argument templates, the parser that turns output into typed fields, and the evidence schema. The model never writes arguments, so the profile defines everything the tool can be asked to do. A tool with catalog `profiles` has one profile file per catalog profile, and each file names the catalog profile it serves. "Attaching a tool" below walks through every file with a worked example.
 3. Add policy tests that prove the tool runs only in its lanes and that every exploit or capture class profile needs an approval. The coverage floor fails the build if a new gate rule has no test.
 4. Add a lab fixture that the tool must find, so the golden run covers it.
@@ -121,7 +182,7 @@ Files you will touch:
 
 4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path with one leading slash and no backslash, keeps a `location`, form action or script only when it stays on the origin (no scheme, no host), refuses a missing summary or one whose page count is not an integer or disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows.
 
-5. **Gate test.** Add tests to `policy/gate_test.rego` for the allowed call, a call with no profile, a profile the catalog does not list, and the tool in a lane it does not serve. Scrapling's four are `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet` and `test_scrapling_stays_in_the_web_lane`. Run `opa test policy catalog`.
+5. **Gate test.** Add tests to `policy/gate_test.rego` for the allowed call, a call with no profile, a profile the catalog does not list, and the tool in a lane it does not serve. Scrapling's four are `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet` and `test_scrapling_stays_in_the_web_lane`. Run `opa test policy catalog examples/scope`.
 
 6. **Unit and live lab tests.** Unit tests cover the typed inputs, unsafe profiles, the image tag, the parser on a clean fixture and on hostile ones, and a call through the run loop with Docker faked. A live test runs the real tool against the lab with `KNIGHT_LAB_TESTS=1`. Scrapling's are in `tests/test_tools.py`; its live test crawls Juice Shop and must find the exposed `/ftp` folder.
    - **Add the test file to the CI `lab` job** in `.github/workflows/ci.yml`, so the live test runs in CI.

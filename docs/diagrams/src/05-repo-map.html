@@ -30,9 +30,12 @@ pre .d{color:var(--sub)}
     decisions/       <span class="d">why each choice</span>
     diagrams/        <span class="d">these pages</span>
     research/        <span class="d">evidence behind it</span>
-  scripts/           <span class="d">diagram rendering</span>
-  <span class="d">src/knight/      from M1</span>
-  <span class="d">lab/             from M1</span></pre>
+  scripts/           <span class="d">repo checks, diagram rendering</span>
+  src/knight/        <span class="d">the harness and the knight command</span>
+  catalog/           <span class="d">every tool and its risk class</span>
+  profiles/          <span class="d">how each tool runs</span>
+  crawler/ guard/    <span class="d">images Knight builds</span>
+  lab/               <span class="d">the bundled Juice Shop lab</span></pre>
 <div class="flow">
   <div class="box"><h3>A scope file feeds the gate</h3><p class="mono">examples/scope/*.yaml &rarr; data.scope in policy/gate.rego</p><p>Targets, exclusions, decoys, window and limits become the data the gate checks every call against.</p></div>
   <div class="box"><h3>The gate is proven by its tests</h3><p class="mono">policy/gate_test.rego &rarr; opa test policy</p><p>A rule without a test fails the build. Locked tests cannot change in the same pull request as their rule.</p></div>

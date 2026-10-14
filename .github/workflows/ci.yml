@@ -42,7 +42,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
-      - name: Command tests (scope signing, verification, gate check)
+      - name: Python unit tests
         env:
           PYTHONPATH: src
         run: python -m pytest -q

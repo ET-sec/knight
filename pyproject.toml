@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "knightsec"
 version = "0.0.1"
-description = "Knight, an open source red team agent for authorized security testing. Design stage: scope signing and the policy gate run today."
+description = "Open source red team agent for authorized security testing, with scope signing, a policy gate, signed approvals, a run loop for nmap and a web crawler, and a hash-chained audit log."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

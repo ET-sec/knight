@@ -10,17 +10,17 @@ Status key:
 - **manual**: a person reviews it each release.
 - **planned**: no check exists yet. The column names the milestone that adds it, or says none is set.
 
-CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows/ci.yml): `policy` (gate tests with a 100 percent coverage floor), `repo-checks` ([scripts/check_repo.py](../scripts/check_repo.py)), `secrets` (gitleaks over the full history) and `workflow-audit` (zizmor).
+CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows/ci.yml): `policy` (gate tests with a 100 percent coverage floor, then the Python unit tests), `lab` (live tests against the bundled lab under `KNIGHT_LAB_TESTS=1`, including the M1 exit test), `repo-checks` ([scripts/check_repo.py](../scripts/check_repo.py)), `secrets` (gitleaks over the full history) and `workflow-audit` (zizmor). All five<!--fact:required_checks--> are required checks on `main`.
 
 ## 1. Authentication and transport
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| Every service-to-service connection uses mutual TLS; no plaintext listener on any port | planned | M1: port scan of the running stack in CI, then manual review each release |
-| Runners initiate every connection to the control plane and expose no inbound ports | planned | M1: test that the runner container has no published ports |
+| Every service-to-service connection uses mutual TLS; no plaintext listener on any port | planned | No milestone set: port scan of the running stack in CI, then manual review each release |
+| Runners initiate every connection to the control plane and expose no inbound ports | planned | No milestone set: test that the runner container has no published ports |
 | Certificates are short-lived (minutes to hours) and issued per workload | manual | Release review |
 | Operator sign-in uses a passkey or SSO; no shared accounts | manual | Release review |
-| API tokens are scoped, expire, and are never written to logs | planned | M1: log redaction fixture |
+| API tokens are scoped, expire, and are never written to logs | planned | No milestone set: log redaction fixture |
 | MCP servers reject tokens issued for another server (audience check) | planned | M5 |
 
 ## 2. Authorization and least privilege
@@ -40,7 +40,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | A batch approval is signed only over a recorded, current plan and approves only its listed ranks, once each | auto | command tests (`tests/test_batch.py`) |
 | Approval nonces are spent when the job is claimed, so an approval cannot be reused | auto | `test_an_approval_works_once` and `test_a_refused_call_does_not_spend_the_nonce`: `knight run` spends the nonce after the gate allows the call and before the tool starts |
 | No component can approve its own request; in team mode the requester cannot be the approver | planned | Team mode (Later) |
-| Agents hold handles to secrets and loot, never the values | planned | M1 |
+| Agents hold handles to secrets and loot, never the values | planned | No milestone set |
 
 ## 3. Scope and safety
 
@@ -60,30 +60,30 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Captured payloads are encrypted at rest, personal data is redacted from reports, and raw captures are destroyed at the end of retention | planned | M6 |
 | The gate uses its own clock; the engagement window cannot be reopened by the caller | auto | `policy` job |
 | Kill switch halts on any value other than an explicit false | auto | `policy` job |
-| The harness supplies halt state as its own unsigned data document, separate from the signed scope | planned | M1 ([scope.md](scope.md)) |
-| Halt drops egress and stops lane containers within 5 seconds, with the database or API down | auto (live) | `test_real_halt_stops_a_running_scan_within_five_seconds` and `test_real_guard_allows_only_the_approved_address` under `KNIGHT_LAB_TESTS=1`: guards drop all traffic, then containers die (0.3 seconds in the drill); the halt is a local file and needs no database or API |
+| The harness supplies halt state as its own unsigned data document, separate from the signed scope | auto | `test_a_halt_file_refuses_new_calls` and `test_halt_overrides_the_signed_scope`: `knight halt` writes `$KNIGHT_HOME/halt/<engagement>.json` and `audit.apply_halt` lays it over the signed scope ([scope.md](scope.md)) |
+| Halt drops egress and stops lane containers within 5<!--fact:halt_seconds--> seconds, with the database or API down | auto (live) | `test_real_halt_stops_a_running_scan_within_five_seconds` and `test_real_guard_allows_only_the_approved_address` under `KNIGHT_LAB_TESTS=1`: the halt file is written first, then guards drop all traffic, then containers die, in under 5<!--fact:halt_seconds--> seconds (the test asserts it); the halt is a local file and needs no database or API |
 | Rate limits apply per target across all lanes and runners | planned | M2 |
-| The example scope matches the scope schema, does not claim a verified signature, and its window does not lapse unnoticed | auto | `repo-checks` job: schema check, warning 60 days before the window ends |
+| The example scope matches the scope schema, does not claim a verified signature, and its window does not lapse unnoticed | auto | `repo-checks` job: schema check, warning 60<!--fact:window_warn_days--> days before the window ends |
 
 ## 4. Untrusted input
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| Raw tool output never reaches a model; only typed, capped fields do | planned | M1 |
-| The model passes references, never literal targets, URLs or command lines | planned | M1 |
+| Raw tool output never reaches a model; only typed, capped fields do | planned | No milestone set; Knight calls no model today |
+| The model passes references, never literal targets, URLs or command lines | planned | No milestone set; Knight calls no model today |
 | The quarantined reader can only answer from fixed choices | planned | M2 |
 | Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | planned | M2 (adaptive suite) |
-| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | planned | M1 |
+| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | auto (terminal) | `tests/test_output.py`: the terminal is the only renderer today and prints through `src/knight/output.py`; the other renderers arrive with the report work |
 | MCP clients in Knight have sampling, elicitation and roots disabled | planned | M5 |
 
 ## 5. Containers and hosts
 
 | Check | Status | How verified |
 |-------|--------|--------------|
-| Runtime is rootless; `knight doctor` refuses exploit work on a rootful runtime without an explicit, logged override | planned | M1: `knight doctor` reports rootless or rootful today (`test_rootless_detection`); the refusal and the logged override land with the run loop |
-| The container socket is never mounted into any container | planned | M1: compose and Helm lint in CI |
-| Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | planned | M1: compose and Helm lint in CI |
-| Only the scout lane (raw scan profiles, when the scope allows them) and the capture lane (on a sensor runner, for listed segments) may receive `NET_RAW` | planned | M1: compose and Helm lint in CI |
+| Runtime is rootless; `knight run` refuses exploit and capture work on a rootful runtime without an explicit, logged override | auto | `test_rootful_runtime_refuses_exploit_work` (exploit class; capture takes the same code path with no test of its own): the refusal is in `src/knight/run.py`, `--allow-rootful` overrides it and the run record and audit chain carry `rootful_override`; `knight doctor` only reports rootless or rootful (`test_rootless_detection`) |
+| The container socket is never mounted into any container | planned | No milestone set: compose and Helm lint in CI |
+| Lane containers: non-root user, read-only root filesystem, all capabilities dropped, seccomp, resource limits | auto | `test_an_in_scope_scan_runs_hardened_and_keeps_its_output`: `src/knight/run.py` starts every tool with `--cap-drop ALL`, `no-new-privileges`, `--read-only`, user 65534 and memory, process and central processing unit (CPU) limits, all asserted by the test, under Docker's default seccomp profile; the compose and Helm lint has no milestone set |
+| Only the scout lane (raw scan profiles, when the scope allows them) and the capture lane (on a sensor runner, for listed segments) may receive `NET_RAW` | planned | No milestone set: compose and Helm lint in CI. Today no profile asks for a capability |
 | The reverse engineering lane runs in a disposable VM with no network | planned | M7 |
 
 ## 6. Records and telemetry
@@ -91,10 +91,10 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Check | Status | How verified |
 |-------|--------|--------------|
 | Every gate decision, allowed or refused, is appended to the hash-chained audit log | auto | `tests/test_audit.py` and `test_every_outcome_lands_in_the_audit_chain`: every `knight run` outcome, approval spend, halt and resume, every plan and every plan claim is chained (`tests/test_decision.py`); `knight audit verify` catches an edited, deleted, reordered or rehashed entry |
-| Altering or deleting an audit entry is detected by chain verification | planned | M1 |
-| Evidence is stored under its SHA-256 hash and encrypted per engagement | planned | M1 |
-| Traces are exported in OpenTelemetry format and can be forwarded to the organization's SIEM | planned | M1 |
-| Secrets, loot and personal data are redacted before traces, logs and model calls | planned | M1 |
+| Altering or deleting an audit entry is detected by chain verification | auto | `test_an_edited_entry_breaks_the_chain`, `test_reordered_entries_break_the_chain` and the other chain tests in `tests/test_audit.py`; `knight audit verify` runs the check |
+| Evidence is stored under its SHA-256 hash and encrypted per engagement | planned (encryption) | Storage under the SHA-256 hash is built (`test_an_in_scope_scan_runs_hardened_and_keeps_its_output`); per-engagement encryption has no milestone set |
+| Traces are exported in OpenTelemetry format and can be forwarded to the organization's SIEM | planned | No milestone set |
+| Secrets, loot and personal data are redacted before traces, logs and model calls | planned | No milestone set |
 
 ## 7. Supply chain
 
@@ -104,8 +104,8 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Workflows run with read-only permissions and no persisted credentials | auto | `workflow-audit` job (zizmor) |
 | Python tools used by CI are pinned by version and hash | auto | `pip install --require-hashes` in `repo-checks` and `workflow-audit` |
 | Scanners used in CI are verified before use and run without secrets | auto | gitleaks by SHA-256 checksum in `secrets`, zizmor by pip hash in `workflow-audit` |
-| Node dependencies and the Knight package's own dependencies are pinned by version and hash | planned | M1 |
-| Container images are pinned by digest and their signatures verified | planned | M1 |
+| Node dependencies and the Knight package's own dependencies are pinned by version and hash | auto (Python) | CI installs `requirements-dev.txt`, which pins the package's dependencies by version and hash, with `--require-hashes`; `package-lock.json` records a hash per Node package, which no CI job checks yet |
+| Container images are pinned by digest and their signatures verified | auto (digest) | `test_unsafe_profiles_are_refused`: `src/knight/profile.py` refuses a profile image without a `sha256` digest, and build folders pin their base by digest; signature verification has no milestone set |
 | Releases are signed, with an SBOM and build provenance | planned | No milestone set ([team-mode.md](team-mode.md)) |
 | Every tool in the catalog has been reviewed within its review period | auto | Weekly scheduled `repo-checks` run with `--strict-freshness` |
 
@@ -121,4 +121,4 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | A test count written in the README or roadmap matches the tests | auto | `repo-checks` job |
 | Lane view sources match the output of `scripts/make_lane_views.py` | auto | `repo-checks` job |
 | Diagrams re-rendered after their source changed | auto, warning only for now | `repo-checks` job compares source hashes with `docs/diagrams/.rendered.json`; until that file is recorded at the next render, the check only warns |
-| Changes to `policy/` get owner review | manual | CODEOWNERS covers `policy/`; the branch ruleset requires the four CI checks but not owner review |
+| Changes to `policy/` get owner review | manual | CODEOWNERS covers `policy/`; the branch ruleset requires the five<!--fact:required_checks--> CI checks but not owner review |

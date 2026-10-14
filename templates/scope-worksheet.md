@@ -4,7 +4,7 @@
 
 Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
 
-This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned for milestone M1) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
+This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned, no milestone set) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
 
 **Governing law for the engagement documents:** `[governing law: ________]`
 
@@ -40,7 +40,7 @@ The gate checks the window on its own clock. A call one second after `window.end
 | Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | `[list]` | `targets` |
 | For each target, who owns or controls it? | `[list]` | Checked against the third-party checklist |
 
-Each tool call names one host. The harness will expand ranges (M1) into one call per host so exclusions and decoys are checked for every address.
+Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
 
 ## 5. Exclusions
 

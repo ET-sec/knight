@@ -61,7 +61,7 @@ Knight's policy gate uses its own clock and refuses any call outside the main wi
 | Maximum model spend for the engagement | `[value]` |
 | Maximum wall clock per run | `[value]` |
 
-These values become the `limits` block in the scope file. The scope can only tighten Knight's defaults (planned; the gate does not read `limits` yet).
+These values become the `limits` block in the scope file. Knight reads `requests_per_second_per_target` today: a whole number from 1 to 10000<!--fact:rate_max-->, 50<!--fact:default_rate--> when the scope sets none, and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The other limits are planned and nothing reads them yet.
 
 ## 6. Techniques and approvals
 
@@ -129,7 +129,7 @@ Evidence, captures and credentials are handled under the data handling terms for
 
 ## 11. Cleanup
 
-Every change Knight makes is written to its change log (planned from M1) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to `[Client contact]` with instructions.
+Every change Knight makes is written to its change log (planned) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to `[Client contact]` with instructions.
 
 ## 12. Governing law
 

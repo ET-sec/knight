@@ -1,0 +1,232 @@
+"""scripts/facts.py: marked copies, unmarked copies, code copies and the index."""
+from __future__ import annotations
+
+import importlib.util
+import textwrap
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("facts", REPO / "scripts/facts.py")
+facts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(facts)
+
+REGISTRY = """
+facts:
+  ttl:
+    source: {python: src/a.py, name: TTL}
+    untagged: ['expires after (\\d+) minutes']
+  cap_mb:
+    source: {python: src/a.py, name: CAP, divide_by: 1048576}
+    copies:
+      - {python: src/b.py, name: CAP_MB}
+  life:
+    source: {python: src/a.py, name: LIFE}
+  jobs:
+    format: word
+    source: {count: ci_jobs}
+    untagged: ['\\b(\\w+) required checks']
+  ver:
+    format: version
+    source: {toml: pyproject.toml, path: project.version}
+  pages:
+    source: {yaml: p.yaml, path: inputs.max_pages.max}
+  rate:
+    source: {file: src/a.py, regex: 'rate <= (\\d+)'}
+"""
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/a.py").write_text(
+        "from datetime import timedelta\nTTL = 10\nCAP = 64 * 1024 * 1024\n"
+        "LIFE = timedelta(minutes=15)\nok = rate <= 10000\n"
+    )
+    (tmp_path / "src/b.py").write_text("CAP_MB = 64\n")
+    (tmp_path / ".github/workflows").mkdir(parents=True)
+    (tmp_path / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n  b: {}\n  c: {}\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.0.1"\n')
+    (tmp_path / "p.yaml").write_text("inputs:\n  max_pages: {max: 500}\n")
+    (tmp_path / "facts.yaml").write_text(REGISTRY)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/maintenance.md").write_text(
+        f"# M\n\n{facts.INDEX_START}\n{facts.INDEX_END}\n"
+    )
+    monkeypatch.setattr(facts, "ROOT", tmp_path)
+    monkeypatch.setattr(facts, "REGISTRY", tmp_path / "facts.yaml")
+    monkeypatch.setattr(facts, "INDEX_FILE", tmp_path / "docs/maintenance.md")
+    facts.run(fix=True)  # fill the index
+    return tmp_path
+
+
+def write(repo: Path, text: str) -> Path:
+    p = repo / "README.md"
+    p.write_text(textwrap.dedent(text))
+    return p
+
+
+def test_sources_of_every_kind_resolve(repo):
+    errors = []
+    got = {n: f["value"] for n, f in facts.load(errors).items()}
+    assert errors == []
+    assert got == {"ttl": 10, "cap_mb": 64, "life": 15, "jobs": 3, "ver": "0.0.1", "pages": 500, "rate": 10000}
+
+
+def test_a_marked_copy_that_agrees_passes(repo):
+    write(repo, "Expires after 10<!--fact:ttl--> minutes, 64<!--fact:cap_mb--> MB, "
+                "Three<!--fact:jobs--> required checks, v0.0.1<!--fact:ver-->, 1,000<!--fact:pages-->x.\n")
+    errors = facts.run()
+    assert [e for e in errors if "pages" not in e] == []
+    assert any("says 1,000 for pages" in e for e in errors)
+
+
+def test_a_marked_copy_that_disagrees_fails_and_names_the_source(repo):
+    write(repo, "It expires after 12<!--fact:ttl--> minutes.\n")
+    errors = facts.run()
+    assert errors == ["README.md:1: says 12 for ttl, `src/a.py` `TTL` holds 10"]
+
+
+def test_write_rewrites_every_marked_copy_keeping_case_and_commas(repo):
+    p = write(repo, "Expires after 12<!--fact:ttl--> minutes. Four<!--fact:jobs--> required checks; "
+                    "four<!--fact:jobs--> jobs; 2,000<!--fact:pages--> pages; 0.0.0<!--fact:ver-->.\n")
+    assert facts.run(fix=True) == []
+    assert p.read_text() == ("Expires after 10<!--fact:ttl--> minutes. Three<!--fact:jobs--> required checks; "
+                             "three<!--fact:jobs--> jobs; 500<!--fact:pages--> pages; 0.0.1<!--fact:ver-->.\n")
+    assert facts.run() == []
+
+
+def test_an_unmarked_copy_fails_and_tag_marks_it_without_changing_the_value(repo):
+    p = write(repo, "It expires after 12 minutes and needs three required checks.\n")
+    errors = facts.run()
+    assert len(errors) == 2 and all("unmarked copy" in e for e in errors)
+    assert facts.run(tag=True) == ["README.md:1: says 12 for ttl, `src/a.py` `TTL` holds 10"]
+    assert p.read_text() == ("It expires after 12<!--fact:ttl--> minutes and needs "
+                             "three<!--fact:jobs--> required checks.\n")
+    assert facts.run(fix=True) == []
+    assert "after 10<!--fact:ttl--> minutes" in p.read_text()
+
+
+def test_fenced_code_is_left_alone(repo):
+    write(repo, "```\nexpires after 12 minutes\n```\n")
+    assert facts.run() == []
+
+
+def test_inline_code_takes_no_marker_and_is_not_scanned(repo):
+    write(repo, "Run `x --ttl 10<!--fact:ttl-->` and `expires after 12 minutes`.\n")
+    assert facts.run() == ["README.md:1: marker ttl sits inside inline code or an HTML tag, where it shows"]
+
+
+def test_markers_where_they_would_show_are_refused(repo):
+    write(repo, "```\nx 10<!--fact:ttl--> y\n```\n~~~\nexpires after 12 minutes\n~~~\n<a title=\"10<!--fact:ttl-->\">x</a>\n")
+    assert facts.run() == ["README.md:2: marker ttl sits inside a fenced code block, where it shows",
+                           "README.md:7: marker ttl sits inside inline code or an HTML tag, where it shows"]
+
+
+def test_a_marker_naming_the_wrong_fact_fails(repo):
+    write(repo, "It expires after 10<!--fact:pages--> minutes.\n")
+    errors = facts.run()
+    assert "README.md:1: marked pages, but this is a copy of ttl ('expires after 10 minutes')" in errors
+
+
+def test_a_malformed_marker_fails(repo):
+    write(repo, "x 10<!-- fact:ttl --> and 10<!--fact:Ttl-->\n")
+    errors = facts.run()
+    assert sum("malformed marker" in e for e in errors) == 2
+
+
+def test_tag_refuses_a_spot_two_facts_claim(repo):
+    reg = (repo / "facts.yaml").read_text().replace(
+        "    source: {python: src/a.py, name: LIFE}\n",
+        "    source: {python: src/a.py, name: LIFE}\n    untagged: ['expires after (\\d+) minutes']\n")
+    (repo / "facts.yaml").write_text(reg)
+    p = write(repo, "It expires after 10 minutes.\n")
+    errors = facts.run(tag=True)
+    assert errors[0] == "README.md:1: patterns of life, ttl all match here; narrow them"
+    assert p.read_text() == "It expires after 10 minutes.\n"
+
+
+def test_value_regexes_take_only_the_value(repo):
+    """A value that is not cleanly the number or version is refused, never half rewritten."""
+    text = "Sizes 16,32,999<!--fact:pages--> and 0.0.0.<!--fact:ver--> end.\n"
+    p = write(repo, text)
+    assert facts.run(fix=True) == ["README.md:1: marker pages has no number right before it",
+                                   "README.md:1: marker ver has no version right before it"]
+    assert p.read_text() == text
+    p = write(repo, "Pages 1,000<!--fact:pages-->, python v0.0.2<!--fact:ver-->.\n")
+    assert facts.run(fix=True) == []
+    assert p.read_text() == "Pages 500<!--fact:pages-->, python v0.0.1<!--fact:ver-->.\n"
+
+
+def test_a_marker_naming_no_fact_or_with_no_value_fails(repo):
+    write(repo, "x 3<!--fact:nope--> and minutes<!--fact:ttl-->\n")
+    errors = facts.run()
+    assert "README.md:1: marker names no fact: nope" in errors
+    assert "README.md:1: marker ttl has no number right before it" in errors
+
+
+def test_a_code_copy_that_disagrees_fails(repo):
+    (repo / "src/b.py").write_text("CAP_MB = 32\n")
+    assert facts.run() == ["cap_mb: `src/b.py` `CAP_MB` holds 32, `src/a.py` `CAP` holds 64"]
+
+
+def test_the_index_must_be_current(repo):
+    (repo / "src/a.py").write_text((repo / "src/a.py").read_text().replace("TTL = 10", "TTL = 20"))
+    assert facts.run() == ["docs/maintenance.md: the facts index is out of date; run python scripts/facts.py --write"]
+    facts.run(fix=True)
+    assert "| `ttl` | 20 | `src/a.py` `TTL` |" in (repo / "docs/maintenance.md").read_text()
+
+
+def test_a_regex_source_with_two_values_is_refused(repo):
+    (repo / "src/a.py").write_text((repo / "src/a.py").read_text() + "also = rate <= 5\n")
+    assert facts.run() == ["src/a.py: pattern 'rate <= (\\\\d+)' finds different values ['10000', '5']"]
+
+
+def test_a_word_fact_past_twenty_is_written_in_digits(repo):
+    (repo / ".github/workflows/ci.yml").write_text("jobs:\n" + "".join(f"  j{i}: {{}}\n" for i in range(21)))
+    p = write(repo, "Needs three<!--fact:jobs--> checks.\n")
+    facts.run(fix=True)
+    assert p.read_text() == "Needs 21<!--fact:jobs--> checks.\n"
+    assert facts.run() == []
+
+
+def test_timedelta_units_and_a_reassigned_constant(repo):
+    a = repo / "src/a.py"
+    for expr, minutes in (("timedelta(hours=1)", 60), ("timedelta(seconds=90)", 1.5), ("timedelta(minutes=2) + timedelta(hours=1)", 62)):
+        a.write_text(a.read_text().split("LIFE =")[0] + f"LIFE = {expr}\nok = rate <= 10000\n")
+        assert facts.load([])["life"]["value"] == minutes
+    a.write_text(a.read_text() + "TTL = 11\n")
+    assert facts.run() == ["src/a.py: TTL is assigned more than once"]
+
+
+def test_missing_index_markers_fail(repo):
+    (repo / "docs/maintenance.md").write_text("# M\n")
+    assert facts.run() == ["docs/maintenance.md: the facts index markers are missing"]
+
+
+def test_the_ruleset_compares_check_names(repo, monkeypatch):
+    (repo / ".github/workflows/ci.yml").write_text("jobs:\n  a: {}\n  b: {name: Bee}\n")
+    rules = '[{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "a"}, {"context": "c"}]}}]'
+    monkeypatch.setattr(facts.subprocess, "run", lambda *a, **k: type("R", (), {"returncode": 0, "stdout": rules, "stderr": ""})())
+    assert facts.check_ruleset() == ["ci.yml job Bee is not a required check on main", "required check c is not a ci.yml job"]
+
+
+def test_check_repo_runs_the_facts_check():
+    spec2 = importlib.util.spec_from_file_location("check_repo", REPO / "scripts/check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(check_repo)
+    errors = []
+    check_repo.facts.run = lambda: ["sentinel"]
+    check_repo.check_facts(errors)
+    assert errors == ["sentinel"]
+
+
+def test_a_constant_facts_cannot_read_is_refused(repo):
+    (repo / "src/a.py").write_text((repo / "src/a.py").read_text().replace("TTL = 10", "TTL = compute()"))
+    assert facts.run() == ["src/a.py: TTL is not a constant facts.py can read"]
+
+
+def test_the_real_registry_holds(monkeypatch):
+    """The repository itself: every fact resolves and every copy agrees."""
+    assert facts.run() == []

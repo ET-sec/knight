@@ -421,9 +421,10 @@ in_window if {
 # --- approvals ---------------------------------------------------------------
 
 # A per-call approval covers exactly one command: engagement, run, lane,
-# tool, profile, target and the hash of the resolved arguments, until it
-# expires. The harness verifies the operator's ed25519 signature and spends
-# the nonce before the tool starts. An approval from a signed plan batch
+# tool, profile, target and the argument hash (the argv with every slot
+# filled except the resolved address, so it is known before resolution),
+# until it expires. The harness verifies the operator's ed25519 signature
+# and spends the nonce before the tool starts. An approval from a signed plan batch
 # reaches the gate in this same form: the harness expands the batch into one
 # approval per call, each with its own nonce.
 signed if {

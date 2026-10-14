@@ -41,9 +41,9 @@
   <div class="row"><div class="n g">9</div><div class="c"><h3>Record</h3></div><div class="c"><p>Entry appended to the hash-chained audit log; trace span written</p></div><div class="fail ok">back to step 1 with typed fields</div></div>
 </div>
 <div class="side">
-  <div class="box" style="border-color:var(--bone)"><h3 class="b">Where a person comes in</h3><p>Exploit-class steps need the operator's signature over the exact command: run, lane, tool, target and argument hash, with a one-time nonce. One signature can cover chosen steps of a current plan. The signed scope sets the autonomy level; privilege escalation, credential use, persistence and data change still ask unless the scope allows them by name.</p></div>
+  <div class="box" style="border-color:var(--bone)"><h3 class="b">Where a person comes in</h3><p>Exploit-class steps need the operator's signature over the exact command: engagement, run, lane, tool, profile, target and argument hash, with a one-time nonce. One signature can cover chosen steps of a current plan. The signed scope sets the autonomy level; privilege escalation, credential use, persistence, data change and off-plan work still ask unless the scope allows them by name.</p></div>
   <div class="box"><h3>What the model never touches</h3><p>Command lines, URLs, IP addresses, JavaScript, raw tool output, approvals, the scope, the limits.</p></div>
-  <div class="box" style="border-color:var(--red)"><h3 class="r">Halt</h3><p>Drops egress, stops lane containers, then sets the gate flag. Works with the database or API down. Last packet out within 5 seconds.</p></div>
+  <div class="box" style="border-color:var(--red)"><h3 class="r">Halt</h3><p>Writes the halt file first, so the gate refuses every new call, then every egress guard drops all traffic, then lane containers are killed, with a second sweep a second later. Works with the database or API down. Traffic stops within 5<!--fact:halt_seconds--> seconds.</p></div>
   <div class="box"><h3>Why the order matters</h3><p>Cheap checks run first and every one fails closed. A weaker or manipulated model makes Knight slower. It does not make it less safe.</p></div>
 </div>
 </div>

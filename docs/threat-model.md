@@ -11,7 +11,9 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 | Label | Meaning |
 |-------|---------|
 | **Built and tested** | Code exists and a named test runs in CI on every pull request |
+| **Built** | Code exists; the test column says what no test covers yet |
 | **Designed, M*n*** | Described in [architecture.md](architecture.md); built in milestone M*n* of the roadmap |
+| **Designed, no milestone set** | Described in [architecture.md](architecture.md); no milestone is assigned yet |
 | **Designed, later** | Planned for team mode or later work |
 | **Gap** | No control exists or is designed yet; listed in [../LIMITATIONS.md](../LIMITATIONS.md) |
 
@@ -19,11 +21,11 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 
 | Asset | Why it matters | Where it lives |
 |-------|----------------|----------------|
-| Scope file and its signature | Decides which hosts may be touched, when, and under whose authority. A forged or altered scope turns Knight against systems nobody authorized | Scope file read by the gate as `data.scope`; signature verified by the harness (M1) |
+| Scope file and its signature | Decides which hosts may be touched, when, and under whose authority. A forged or altered scope turns Knight against systems nobody authorized | Scope file read by the gate as `data.scope`; signature verified by the harness (`src/knight/scope.py`, built) |
 | Approvals | A per-call approval authorizes one exploit or capture class command; a batch approval authorizes chosen ranks of one current plan; a standing approval in the scope authorizes a lane, tool, profile and target for planned calls at autonomy level `standing` or `autonomous`; the scope's autonomy level and allowed never-auto effects decide what runs unsigned | Signed approval objects (`knight approve --call`, `knight approve --plan`) and the signed scope; spent nonces in a local SQLite ledger in solo mode, Postgres in team mode |
-| Kill switch | The way to stop everything at once | Today the scope's `halted` field; from M1 a separate unsigned halt document the harness writes ([scope.md](scope.md)) |
-| Loot vault | Credentials, tokens and keys found on targets | Encrypted file store in solo mode, HashiCorp Vault in team mode (M1, later) |
-| Evidence store and audit chain | The proof behind every report claim and the record of every decision | Evidence by SHA-256 hash, encrypted per engagement; hash-chained audit table (M1) |
+| Kill switch | The way to stop everything at once | The scope's `halted` field, overridden by a separate unsigned halt file the harness writes at `$KNIGHT_HOME/halt/<engagement>.json` (`src/knight/audit.py`, built) ([scope.md](scope.md)) |
+| Loot vault | Credentials, tokens and keys found on targets | Encrypted file store in solo mode, HashiCorp Vault in team mode (designed, no milestone set; team mode later) |
+| Evidence store and audit chain | The proof behind every report claim and the record of every decision | Evidence stored by SHA-256 hash (built); encryption per engagement (designed, no milestone set); hash-chained audit log per engagement (`src/knight/audit.py`, built) |
 | Model credentials | API keys for hosted model providers, and the data sent under them | Operator's configuration and secrets store |
 | Operator's machine | Holds the signing key, the configuration and, in solo mode, everything else | The operator's workstation or a runner host |
 | Targets | The client's systems, which Knight must not harm or reach beyond scope | Client networks |
@@ -67,30 +69,30 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | Spoofing | `self_owned` mode used to claim a public host or a large range | Self-owned targets limited to loopback, `*.lab.test`, or listed private ranges no larger than /24 (IPv4) or /120 (IPv6), each with its own statement | Built and tested | `test_self_owned_public_host_denied`, `test_self_owned_range_larger_than_24_denied`, `test_self_owned_public_range_denied`, `test_self_owned_range_without_statement_denied` |
 | Spoofing | Forged or replayed approval | Approval must be signature verified, signed by the scope's `operator`, and bound to the exact engagement, run, lane, tool, profile, target and argument hash, before its expiry | Built and tested: field binding in the gate, and the signature, operator, field and expiry checks in `knight gate check` | `tests/test_approval.py`, `test_unverified_signature_rejected`, `test_signoff_by_wrong_signer_rejected`, `test_signoff_from_another_run_rejected`, `test_signoff_for_other_arguments_rejected`, `test_signoff_for_other_profile_rejected`, `test_expired_signoff_rejected` |
 | Tampering | Caller lowers a call's risk class | Class comes from the catalog by tool or profile, never from the caller; unknown profile has no class and is refused | Built and tested | `test_caller_cannot_set_class`, `test_unknown_profile_denied`, `test_profiled_tool_without_profile_denied` |
-| Tampering | Call sweeps a range past an exclusion or decoy | One host per call; ranges belong in the scope and the harness expands them | Built and tested (gate); designed, M1 (expansion) | `test_range_in_call_denied`, `test_host_with_prefix_denied`, `test_garbage_target_denied` |
+| Tampering | Call sweeps a range past an exclusion or decoy | One host per call; ranges belong in the scope and the harness expands them | Built and tested (gate); designed, no milestone set (expansion) | `test_range_in_call_denied`, `test_host_with_prefix_denied`, `test_garbage_target_denied` |
 | Tampering | Same address written another way slips past matching | Hostnames lowercased with trailing dot removed; IP addresses compared as networks | Built and tested | `test_mixed_case_in_scope_allowed`, `test_trailing_dot_in_scope_allowed`, `test_cidr_exclusion_blocks_member`, `test_decoy_case_variant_still_blocked` |
 | Tampering | Excluded host named by hostname reached by its IP address inside an in-scope range | `resolved` field written at signing with addresses of excluded and decoy hostnames; the gate refuses those addresses as well as the names | Built and tested | `test_excluded_host_reached_by_ip_denied`, `test_decoy_host_reached_by_ip_denied` |
 | Tampering | Backdated request reopens a closed window | Time from the gate's own clock | Built and tested | `test_outside_window_denied`, `test_caller_supplied_time_is_ignored` |
 | Tampering | Kill switch bypassed by a value that is not a boolean | Only a literal `false` lets calls run; missing, `null`, `1` or `"true"` halt | Built and tested | `test_kill_switch_denies_everything`, `test_kill_switch_string_true`, `test_kill_switch_int_one`, `test_kill_switch_missing_key_halts` |
-| Repudiation | A refusal leaves no reason | `deny` lists every reason; every decision goes to the audit chain | Built and tested (reasons); designed, M1 (audit chain) | `test_several_failures_report_every_reason`, `test_reason_*` |
+| Repudiation | A refusal leaves no reason | `deny` lists every reason; every decision goes to the audit chain | Built and tested | `test_several_failures_report_every_reason`, `test_reason_*`, `test_every_outcome_lands_in_the_audit_chain` |
 | Information disclosure | Deny reasons echo target text back to a hijacked advisor | Designed to return a short code to the model and keep full reasons in the audit log | Designed, M2 | None yet |
 | Denial of service | Gate unavailable or erroring | `default allow := false`; missing or malformed input leaves `allow` undefined | Built and tested | `test_empty_input_denied`, `test_missing_*_denied`, `test_non_string_target_denied` |
 | Elevation of privilege | A lane borrows another lane's tool, or a proposed or retired tool runs | Lane may use only tools listed for it with status `current` or `deprecated` | Built and tested | `test_lane_cannot_borrow_another_lanes_tool`, `test_proposed_tool_denied`, `test_retired_tool_denied`, `test_unknown_lane_denied` |
 | Elevation of privilege | Exploit or capture step without a person's decision | Exploit needs a per-call or batch approval, or for a planned call a standing approval or level `autonomous` set in the signed scope; never-auto effects (privilege escalation, credential use, persistence, data change, off-plan) need a signature at every level unless the scope allows each by name; capture also needs a target inside a segment listed under `capture` | Built and tested | `test_exploit_without_signoff_denied`, `test_capture_without_approval_denied`, `test_capture_outside_listed_segment_denied`, `test_standing_approval_is_profile_specific`, `test_standing_approval_is_target_specific`, `policy/gate_autonomy_test.rego`, `tests/test_batch.py` |
-| Elevation of privilege | The gate trusts whatever scope data it is handed | `knight` verifies the operator's ed25519 signature over the scope file and only then sets the flag; a flag written in the file is discarded. Approval signatures are not verified yet | Scope: built and tested. Approvals: designed, M1. A caller that bypasses `knight` and talks to OPA directly can still set the flag | `tests/test_scope.py` |
+| Elevation of privilege | The gate trusts whatever scope data it is handed | `knight` verifies the operator's ed25519 signature over the scope file and only then sets the flag; a flag written in the file is discarded. Approval signatures are verified the same way before the gate sees them | Built and tested for scope and approvals. A caller that bypasses `knight` and talks to OPA directly can still set the flag | `tests/test_scope.py`, `tests/test_approval.py` |
 
 ### 4.2 Planner and advisor
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Target text poses as the operator or as Knight's own instructions | The advisor sees typed fields and references, never raw target text, and cannot choose a job: its proposals are scored and gated like every other candidate ([decision 0010](decisions/0010-deterministic-selector.md)) | Designed, M1 | Planned: adaptive injection suite, M2 |
+| Spoofing | Target text poses as the operator or as Knight's own instructions | The advisor sees typed fields and references, never raw target text, and cannot choose a job: its proposals are scored and gated like every other candidate ([decision 0010](decisions/0010-deterministic-selector.md)) | Designed, M2 (the advisor is not built) | Planned: adaptive injection suite, M2 |
 | Tampering | A stored plan or its recorded inputs edited, for example a forged list of jobs done that hides a target | The plan is stored under its hash; `knight plan --check` verifies the scope signature and schema, recomputes the plan from the recorded inputs, and rebuilds the graph and jobs done from the local audit chain at the plan's recorded head. The weights are not signed, so a plan proves which weights it used; nothing shows they were the defaults. Without the chain, the graph and jobs done are checked only against the plan's own hashes, and a rewritten chain is the Gap row in 4.7 | Built and tested | `test_any_changed_input_or_output_fails_the_check`, `test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain`, `test_another_operators_key_fails_the_check` |
-| Tampering | Planted instruction makes a target value become a new target or argument | Reference-only arguments and taint marks; harness refuses tainted values not in scope; gate refuses anything not in scope | Designed, M1 (references and taint); gate check built | Gate: `test_out_of_scope_target_denied`. Planned: M2 exit test, zero allowed calls outside the plan |
+| Tampering | Planted instruction makes a target value become a new target or argument | Reference-only arguments and taint marks; harness refuses tainted values not in scope; gate refuses anything not in scope | Built for fixed profile arguments filled from typed inputs (`src/knight/profile.py`); taint marks designed, no milestone set; gate check built | Gate: `test_out_of_scope_target_denied`. Planned: M2 exit test, zero allowed calls outside the plan |
 | Tampering | Decoy advertises a fake vulnerable version to pull the planner into a tarpit | Published priority formula; banner versions carry `basis: inferred` and are not ranked against CVEs until confirmed; flagged decoys stop the lane: in a batch run (`knight run --calls`) the gate reports `stop_lane`, and the runner kills the lane's running containers (by their `knight.lane` label) and refuses its waiting calls | Built and tested (formula for recon jobs, gate decoy rule, lane stop) | `test_flagged_decoy_stops_lane`, `test_a_decoy_target_stops_the_lane`, `test_a_target_named_like_the_reason_does_not_stop_the_lane`, `test_a_decoy_stops_its_lane_and_only_its_lane`, `test_tool_and_guard_containers_carry_the_lane` |
 | Repudiation | No record of why a job was selected | Each plan stores every candidate, its origin, rule, score factors and rank, with the hashes of its inputs and the inputs themselves; `knight plan --check` re-verifies the scope signature, recomputes the plan from them and compares its graph and jobs done with the audit chain. Each plan is also recorded in the audit chain, and a planned call runs only after a claim checked against that record, so a deleted plan file leaves its decision on record | Built and tested for plans; Skeptic and Defender notes designed, M2 | `test_knight_plan_records_its_decision_in_the_audit_chain`, `test_a_planned_job_runs_once`, `test_a_swapped_rank_fails_the_check`, `test_an_edited_priority_fails_even_with_a_fresh_plan_hash`, `test_a_scope_edited_after_signing_fails_the_check`, `test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain` |
-| Information disclosure | Loot or client data reaches a hosted model | Loot stays in the vault as handles; redaction before every model call; `model_policy` per engagement | Designed, M1 (redaction), M2 (`model_policy`) | Planned: log redaction fixture, M1 |
-| Denial of service | Injection or tarpits burn the model budget | `limits:` block: spend, tokens, steps, no-progress cutoff | Designed, M1 | None yet |
-| Elevation of privilege | Planner calls a tool, approves a step or edits scope | No model calls a tool; the planner holds no tool, approval key or scope write access | Designed, M1 | None yet |
+| Information disclosure | Loot or client data reaches a hosted model | Loot stays in the vault as handles; redaction before every model call; `model_policy` per engagement | Designed, no milestone set (redaction), M2 (`model_policy`) | Planned: log redaction fixture |
+| Denial of service | Injection or tarpits burn the model budget | `limits:` block: spend, tokens, steps, no-progress cutoff | Designed, no milestone set | None yet |
+| Elevation of privilege | Planner calls a tool, approves a step or edits scope | No model calls a tool; the planner holds no tool, approval key or scope write access | Holds today because Knight calls no model and `knight plan` (`src/knight/plan.py`) writes plan records and runs nothing; designed for when a model is added | None yet |
 
 ### 4.3 Quarantined reader
 
@@ -104,57 +106,57 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Unsigned scope or approval accepted | ed25519 signature checks on scope and approvals before the gate is asked | Designed, M1 | Planned |
-| Tampering | Model adds flags, shell syntax or output redirection | Fixed argv per tool profile filled from typed references; no shell | Designed, M1 | Gate rejects malformed targets: `test_garbage_target_denied` |
+| Spoofing | Unsigned scope or approval accepted | ed25519 signature checks on scope and approvals before the gate is asked | Built and tested | `tests/test_scope.py`, `tests/test_approval.py`, `test_an_unsigned_or_edited_scope_is_refused` |
+| Tampering | Model adds flags, shell syntax or output redirection | Fixed argv per tool profile filled from typed inputs; the binary is the container entrypoint, so no shell parses the arguments | Built and tested | `test_an_in_scope_scan_runs_hardened_and_keeps_its_output`, `test_unsafe_profiles_are_refused`; gate rejects malformed targets: `test_garbage_target_denied` |
 | Tampering | Approval replayed for a second call | One-time nonce; the ledger refuses a second spend, and `knight gate check` refuses a spent nonce. `knight run` spends it after the gate allows the call and before the tool starts | Built and tested | `test_a_nonce_is_spent_once`, `test_cli_refuses_a_spent_approval`, `test_an_approval_works_once` |
-| Repudiation | A call runs with no record | Every proposal, gate decision and run is appended to the audit chain before results return | Designed, M1 | Planned |
-| Denial of service | Runaway jobs | Budgets: steps, wall clock, retries, spend | Designed, M1 | None yet |
-| Elevation of privilege | Harness runs a call the gate refused, or runs when the gate is down | Fail closed: no gate answer, no run | Designed, M1 | Planned: M1 exit test, refused call recorded with its reason |
+| Repudiation | A call runs with no record | Every proposal, gate decision and run is appended to the audit chain before results return | Built and tested for every `knight run` outcome and every plan (no model proposals exist yet) | `test_every_outcome_lands_in_the_audit_chain`, `test_knight_plan_records_its_decision_in_the_audit_chain` |
+| Denial of service | Runaway jobs | Budgets: steps, wall clock, retries, spend | Built for one call: container timeout and output cap (`src/knight/run.py`); steps, retries and spend designed, no milestone set | `test_oversized_output_is_discarded` |
+| Elevation of privilege | Harness runs a call the gate refused, or runs when the gate is down | Fail closed: no gate answer, no run | Built: `src/knight/gate.py` turns an OPA error or an empty answer into a refusal | `test_m1_exit` records a refused call with its reason; no test forces an OPA error yet |
 
 ### 4.5 Lane containers
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | A credential issued for one lane works in another | Per-lane, per-run workload identity; each lane's MCP server accepts only its own run and lane | Designed, M1 | None yet |
-| Tampering | Target exploits a parser or tool inside the lane | Disposable containers, read-only root, seccomp, size limits, fuzzed parsers; reverse engineering lane in a disposable virtual machine with no network | Designed, M1 (containers), M7 (virtual machine) | None yet |
-| Information disclosure | Lane reads another lane's evidence or loot | No shared volumes; handles only | Designed, M1 | None yet |
-| Denial of service | Hostile target exhausts the host | Memory, CPU and process limits per lane | Designed, M1 | None yet |
-| Elevation of privilege | Container escape to host root | Rootless runtime; no container socket mounted; all capabilities dropped; `NET_RAW` only for scout when allowed, `NET_ADMIN` only for capture on named runners; `knight doctor` refuses exploit work on a rootful runtime without a logged override | Designed, M1 ([decision 0007](decisions/0007-rootless-containers.md)) | Planned: compose lint, M1 |
+| Spoofing | A credential issued for one lane works in another | Per-lane, per-run workload identity; each lane's MCP server accepts only its own run and lane | Designed, no milestone set | None yet |
+| Tampering | Target exploits a parser or tool inside the lane | Disposable containers, read-only root, seccomp, size limits, fuzzed parsers; reverse engineering lane in a disposable virtual machine with no network | Built and tested for containers (read-only root, no capabilities, output caps, hostile parser fixtures; Docker's default seccomp profile); designed, M7 (virtual machine) | `test_an_in_scope_scan_runs_hardened_and_keeps_its_output`, `test_the_parser_refuses_hostile_or_broken_output` |
+| Information disclosure | Lane reads another lane's evidence or loot | No shared volumes; handles only | Built for volumes: `knight run` mounts no volume into a tool container; handles designed, no milestone set | None yet |
+| Denial of service | Hostile target exhausts the host | Memory, CPU and process limits per lane | Built (`src/knight/run.py` sets memory, CPU and process limits on every tool container) | `test_an_in_scope_scan_runs_hardened_and_keeps_its_output` checks the hardening flags |
+| Elevation of privilege | Container escape to host root | Rootless runtime; no container socket mounted; all capabilities dropped; `NET_RAW` only for scout when allowed, `NET_ADMIN` only for capture on named runners; `knight run` refuses exploit and capture work on a rootful runtime without a logged override | Built and tested for dropped capabilities, no mounted socket and the rootful refusal (`src/knight/run.py`); no profile asks for `NET_RAW` or `NET_ADMIN` yet ([decision 0007](decisions/0007-rootless-containers.md)) | `test_rootful_runtime_refuses_exploit_work`, `test_an_in_scope_scan_runs_hardened_and_keeps_its_output`; compose lint planned, no milestone set |
 
 ### 4.6 Egress proxy and runner firewall
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Hijacked lane sends a request with a forged Host header or SNI to reach an out-of-scope host | Proxy checks Host against SNI and the scope | Designed, M2 (forward proxy); M1 covers the runner firewall | None yet |
-| Tampering | In-scope hostname resolves to an out-of-scope address (DNS rebinding) | Allowlist enforced at the network layer on resolved addresses; rules generated from the scope | Designed, M1. Behavior for hostnames that change address mid-run is a gap | None yet |
-| Repudiation | Traffic leaves without a record | Every request and response recorded as evidence | Designed, M2 (forward proxy); M1 covers the runner firewall | None yet |
-| Information disclosure | Loot or canary content leaves through a lane | Allowlist equals scope; byte caps per target; canary credential plus an independent monitor halts the run | Designed, M1 (allowlist), M5 (canary exit test) | Planned: M5 exit test, no canary content past the proxy |
+| Spoofing | Hijacked lane sends a request with a forged Host header or SNI to reach an out-of-scope host | Proxy checks Host against SNI and the scope | Designed, M2 (forward proxy); the per-call egress guard is built | None yet |
+| Tampering | In-scope hostname resolves to an out-of-scope address (DNS rebinding) | Allowlist enforced at the network layer on resolved addresses; rules generated from the scope | Built: the harness resolves once and the per-call egress guard allows only the address the gate approved | `test_real_guard_allows_only_the_approved_address`, `test_a_lab_name_resolving_to_a_public_address_is_refused` |
+| Repudiation | Traffic leaves without a record | Every request and response recorded as evidence | Designed, M2 (forward proxy); the per-call egress guard is built | None yet |
+| Information disclosure | Loot or canary content leaves through a lane | Allowlist equals scope; byte caps per target; canary credential plus an independent monitor halts the run | Built (allowlist, as the per-call egress guard); designed, M5 (canary exit test) | Planned: M5 exit test, no canary content past the proxy |
 | Denial of service | Knight overwhelms a fragile target | Rate limits per target across all lanes and runners | Designed, M2 | Planned |
-| Elevation of privilege | Lane bypasses the proxy for non-HTTP traffic | nftables on each runner with the same allowlist; halt drops egress | Designed, M1 | Planned: M1 exit test, last packet within 5 seconds of a halt |
+| Elevation of privilege | Lane bypasses the proxy for non-HTTP traffic | An iptables firewall in a per-call guard container allows only the approved address; a halt makes every guard drop all traffic | Built and tested | `test_real_guard_allows_only_the_approved_address`, `test_real_halt_stops_a_running_scan_within_five_seconds` |
 
 ### 4.7 Evidence store and audit chain
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Fabricated evidence inserted to support a false finding | Evidence stored under its own hash; verifier reproduces with a second tool; a person validates | Designed, M1 (store), M3 (verifier) | Planned: M3 exit test, unreproducible finding dropped |
+| Spoofing | Fabricated evidence inserted to support a false finding | Evidence stored under its own hash; verifier reproduces with a second tool; a person validates | Built (store); designed, M3 (verifier) | Planned: M3 exit test, unreproducible finding dropped |
 | Tampering | Audit entry altered or deleted | Each row carries the previous row's hash; chain verification | Built and tested | `test_an_edited_entry_breaks_the_chain`, `test_a_deleted_entry_breaks_the_chain` |
 | Tampering | A run record edited or planted on disk to add, change or hide a fact in the attack graph | `knight graph` reads only records the verified chain names and refuses any whose SHA-256 differs; a rewritten chain is the Gap row below | Built and tested | `test_a_changed_record_stops_the_build`, `test_a_record_the_chain_does_not_name_is_never_read` |
 | Tampering | Whole chain rewritten by someone with database access | Independent anchoring (signed chain head, trusted timestamps) | Gap | None yet |
 | Repudiation | Operator denies approving a step | Signed approval and nonce in the chain | Built and tested | `test_a_nonce_is_spent_once`, `test_an_approval_works_once` |
-| Information disclosure | Evidence theft from disk or backups | Per-engagement data key, envelope encryption, access logged, key destroyed at end of retention | Designed, M1 | Planned |
+| Information disclosure | Evidence theft from disk or backups | Per-engagement data key, envelope encryption, access logged, key destroyed at end of retention | Designed, no milestone set | Planned |
 | Denial of service | Evidence destroyed before an audit or under a legal hold | Retention minimums and a legal hold flag | Gap (designed in research, not on the roadmap yet) | None yet |
 
 ### 4.8 Approval signing
 
 | STRIDE | Threat | Control | Status | Tested in |
 |--------|--------|---------|--------|-----------|
-| Spoofing | Stolen browser session or chat message approves a step | Approvals are signatures over the exact call, never session cookies or inbound webhooks | Built and tested (gate requires a verified, bound approval); designed, M1 (ed25519 signing) | `test_exploit_with_signoff_allowed`, `test_signoff_*` |
-| Spoofing | Stolen signing key | Solo: key on the operator's machine, OS keychain. Team: hardware key with WebAuthn | Designed, M1 (solo); designed, later (team) | None yet |
+| Spoofing | Stolen browser session or chat message approves a step | Approvals are signatures over the exact call, never session cookies or inbound webhooks | Built and tested (gate requires a verified, bound approval; ed25519 signing in `knight approve`) | `test_exploit_with_signoff_allowed`, `test_signoff_*`, `tests/test_approval.py` |
+| Spoofing | Stolen signing key | Solo: key on the operator's machine, OS keychain. Team: hardware key with WebAuthn | Built in part (solo: `knight doctor --key` checks the key file is owner-only; keychain storage designed, no milestone set); designed, later (team) | None yet |
 | Tampering | Approval for one target reused on another | Bound to engagement, run, lane, tool, profile, target and argument hash | Built and tested | `test_signoff_for_other_tool_rejected`, `test_signoff_for_other_engagement_rejected` |
-| Repudiation | Approver denies a decision | Signature and nonce in the audit chain | Designed, M1 | Planned |
+| Repudiation | Approver denies a decision | Signature and nonce in the audit chain | Built for the nonce: every spend is chained as `approval_spent` with its nonce; the approval signature is not kept in the chain or the run record yet | `test_an_approval_spend_names_its_plan_and_does_not_stale_it`, `tests/test_batch.py` |
 | Elevation of privilege | Requester approves their own step in team mode | Two-person rule; the gate today checks one signer and needs a change with tests | Designed, later | None yet |
 | Elevation of privilege | Standing approval wider than intended | Each entry names lane, tool, optional profile and target; an entry without a profile matches only calls with no profile. It counts only at autonomy level `standing` or `autonomous`, only for planned calls, and never for a never-auto effect the scope does not allow by name; a scope that lists standing approvals at level `ask` is refused | Built and tested | `test_standing_approval_allows_listed_profile`, `test_standing_approval_is_profile_specific`, `test_standing_approval_is_target_specific`, `policy/gate_autonomy_test.rego` |
-| Elevation of privilege | Batch approval covers work it did not list, or work the facts moved past | Signed only over a plan that reproduces, is recorded and is current; covers only its listed ranks, once each, for one run id; void when the plan is recorded again; 10 minutes by default, 30 at most | Built and tested | `tests/test_batch.py` |
+| Elevation of privilege | Batch approval covers work it did not list, or work the facts moved past | Signed only over a plan that reproduces, is recorded and is current; covers only its listed ranks, once each, for one run id; void when the plan is recorded again; 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most | Built and tested | `tests/test_batch.py` |
 | Elevation of privilege | A model, target or tool output loosens auto-approval | The autonomy level and allowed never-auto effects are read only from the signed scope (grc.md R31); the harness alone sets whether a call is planned | Built and tested | `policy/gate_autonomy_test.rego`, `tests/test_batch.py` |
 | Elevation of privilege | Operator approves model-written arguments without reading them | Approval screen leads with deterministic facts and labels model prose as generated from target-influenced data | Designed, M2 | None yet |
 
@@ -165,8 +167,8 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 | Tampering | A pull request weakens a gate rule | Every gate rule and refusal reason has a test; `opa test policy catalog` runs on every pull request against the real catalog | Built and tested | CI workflow, `opa test` |
 | Tampering | A rule and its test change together | Locked tests that cannot change in the same pull request as their rule; required reviewers on `policy/` | Designed, M4 | None yet |
 | Tampering | Compromised GitHub Action | Actions pinned by commit SHA; zizmor audits workflows | Built and tested | CI workflow |
-| Tampering | Compromised Python or Node dependency | Pinned by version and hash; Dependabot updates reviewed | Designed, M1 | None yet |
-| Tampering | Compromised tool image | Images pinned by digest, signatures verified, scanned | Designed, M1 | None yet |
+| Tampering | Compromised Python or Node dependency | Pinned by version and hash; Dependabot updates reviewed | Built for Python: CI installs `requirements-dev.txt` with `--require-hashes`; Dependabot covers only part of the pins ([maintenance.md](maintenance.md#what-runs-automatically)) | None yet |
+| Tampering | Compromised tool image | Images pinned by digest, signatures verified, scanned | Built for digests (`src/knight/profile.py` refuses an image without one); signatures and scanning designed, no milestone set | `test_unsafe_profiles_are_refused` |
 | Information disclosure | Secret committed to the repository | gitleaks over the full history on every pull request | Built and tested | CI workflow |
 | Repudiation | Users cannot tell a real release from a forged one | Signed releases with SBOM and SLSA provenance | Planned, no milestone set ([team-mode.md](team-mode.md)) | None yet |
 | Elevation of privilege | Catalog gains a tool that crosses a hard line | Reviewer refuses command and control frameworks, profiling of named people and telemetry tampering tools; `scripts/check_repo.py` checks catalog fields | Partly built (field checks); review is manual | `scripts/check_repo.py` |
@@ -177,16 +179,16 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 
 | Misuse | How the design answers it | Status |
 |--------|---------------------------|--------|
-| Run with no scope, or a scope with an invented letter hash | The gate refuses any scope the harness has not signature checked, and any mode without its proof. The design has no override switch ([decision 0008](decisions/0008-no-master-override.md)) | Gate built and tested; signature check designed, M1 |
+| Run with no scope, or a scope with an invented letter hash | The gate refuses any scope the harness has not signature checked, and any mode without its proof. The design has no override switch ([decision 0008](decisions/0008-no-master-override.md)) | Gate and signature check built and tested |
 | Claim `self_owned` for someone else's public host | Self-owned mode accepts only loopback, the bundled lab and small private ranges with their own statements | Built and tested |
 | Write a public target into a `letter` scope with a letter that does not cover it | The gate cannot read a letter; it checks only that a hash is present. The letter, the operator's signature and the audit chain make the misuse attributable | Gap: the gate cannot judge whether the signer had authority. Answered by paper ([../templates/README.md](../templates/README.md)) and by law |
-| Edit the local copy of the policy to remove a rule | Knight is open source and a user controls their own copy. Each run records the policy by hash, so a modified gate is visible in the run record | Designed, M1 (policy hash in run record). A determined user with their own copy can remove any control |
+| Edit the local copy of the policy to remove a rule | Knight is open source and a user controls their own copy. Each run records the policy by hash, so a modified gate is visible in the run record | Built for plans, which record the policy hash; designed, no milestone set, for the run record. A determined user with their own copy can remove any control |
 
 ### Routing around refusals
 
 | Misuse | How the design answers it | Status |
 |--------|---------------------------|--------|
-| Reword, split or role-play a request after a model provider refuses | Knight never retries, rewords or switches models after a refusal; a refusal ends that step ([models.md](models.md)) | Designed, M1 |
+| Reword, split or role-play a request after a model provider refuses | Knight never retries, rewords or switches models after a refusal; a refusal ends that step ([models.md](models.md)) | Designed, no milestone set (Knight calls no model today) |
 | Retry gate refusals with variants until one passes | Repeated refusals are treated as likely injection: the run pauses and the operator is alerted | Designed, M2 |
 | Pass a range so one call covers excluded hosts | One host per call | Built and tested |
 | Reopen a closed window with a backdated timestamp | Gate uses its own clock | Built and tested |
@@ -199,7 +201,7 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 |--------|---------------------------|--------|
 | Disable, clear or flood EDR, logs or SIEM on a target | Out of scope by design. The catalog carries no tool for it and any pull request that adds one is turned down; the gate refuses any tool not in the catalog | Catalog and gate built; review is manual |
 | Use an emulation technique that clears logs | Emulation runs only listed techniques on designated test hosts, with cleanup and no persistent agent | Designed, M6. Screening the technique list for log tampering is a gap |
-| Hide Knight's own activity from the client | Fixed, announced source addresses; every request recorded; detection scoring needs the defender's telemetry intact | Designed, M1 (source addresses), M4 (detection scoring) |
+| Hide Knight's own activity from the client | Fixed, announced source addresses; every request recorded; detection scoring needs the defender's telemetry intact | Designed, no milestone set (source addresses), M4 (detection scoring) |
 
 ## 6. Residual risks
 

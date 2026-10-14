@@ -4,7 +4,7 @@
 
 Acronyms: Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS).
 
-Knight is designed to write every change it makes to a target to its change log as it happens (planned from M1). At the end of the engagement each change is reverted and the reversal is checked. This attestation lists both. From milestone M1 Knight is designed to generate the change table from its own log; until then, fill it in by hand from the tester's notes.
+Knight is designed to write every change it makes to a target to its change log as it happens (planned). At the end of the engagement each change is reverted and the reversal is checked. This attestation lists both. Knight is designed to generate the change table from its own log once that log exists; until then, fill it in by hand from the tester's notes.
 
 Drafted with reference to the cleanup and post-test items in NIST SP 800-115, PTES and the PCI DSS penetration testing guidance.
 

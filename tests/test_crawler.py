@@ -358,7 +358,7 @@ def test_output_stops_at_the_byte_cap_and_the_summary_counts_what_was_written(cr
     assert records[-1]["kind"] == "summary" and records[-1]["pages"] == len(pages)
 
 
-def test_the_session_takes_no_compressed_bodies(crawl, capsys):
+def test_the_session_sets_no_accept_encoding_so_compression_stays_on(crawl, capsys):
     crawl({})
     # Compression stays on: asking for identity broke Juice Shop's directory listing.
     assert "Accept-Encoding" not in World.sessions["default"].kw["headers"]

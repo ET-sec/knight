@@ -12,7 +12,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 ### nmap
 
-**What it does.** Port scanning and service and version detection. Version 7.991 was released on 2026-08-06 [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
+**What it does.** Port scanning and service and version detection. Knight runs nmap 7.98<!--fact:nmap_version-->, the version pinned by digest in [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml) (`instrumentisto/nmap:7.98-r2`). Version 7.991, released on 2026-08-06, is newer upstream and is not pinned yet [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
 
 **Why this one.** It is the reference scanner, its XML output is stable and documented, and it tells Knight how sure it is about each service through `method` and `conf`, which maps straight onto Knight's basis labels. masscan and RustScan are faster but report open ports with no service detail, so they would still need nmap afterward.
 
@@ -106,7 +106,7 @@ tool: nmap
 lane: scout
 class: recon
 image: <registry>/knight-nmap@sha256:<digest>
-version: "7.991"
+version: "7.98"
 license: NPSL-0.95
 attack: [T1046, T1595.001]
 inputs:
@@ -129,7 +129,7 @@ To add or replace a tool:
 1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.
 2. Pin the image by digest and record version and license.
 3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize.
-4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [scout]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed` and is promoted to `current` once its profile, parser, policy test and lab fixture exist. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
+4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [scout]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed`. `current` means the gate may allow it; `knight run` also needs its profile file, and today only nmap and the Scrapling fetch crawl have one, so the other current tools wait for theirs. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
 5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:
 
 ```rego

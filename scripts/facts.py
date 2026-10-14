@@ -1,0 +1,425 @@
+"""Keep every repeated fact in the docs equal to the one place it lives.
+
+facts.yaml names each fact and where its value really lives: a constant in
+code, a key in a YAML or TOML file, a pattern in a file, or a count taken from
+the repository. A copy of the value in the docs carries an invisible marker
+right after it:
+
+    Approvals expire after 10<!--fact:approval_ttl_default--> minutes.
+
+python scripts/facts.py --check   fail on a marked copy that disagrees with its
+                                  source, a marker naming no fact, a code copy
+                                  that disagrees, or an unmarked copy that a
+                                  fact's `untagged` pattern finds
+python scripts/facts.py --write   rewrite every marked copy and the index in
+                                  docs/maintenance.md from the sources
+python scripts/facts.py --tag     add a marker after every unmarked copy the
+                                  `untagged` patterns find; it changes no value
+python scripts/facts.py --list    print each fact, its value and its source
+python scripts/facts.py --ruleset compare the ci.yml jobs with the required
+                                  checks of the protect-main ruleset on GitHub
+                                  (needs gh; the ruleset lives outside the repo)
+
+scripts/check_repo.py runs the check on every pull request and commit.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+REGISTRY = ROOT / "facts.yaml"
+INDEX_FILE = ROOT / "docs/maintenance.md"
+INDEX_START = "<!-- facts:index:start -->"
+INDEX_END = "<!-- facts:index:end -->"
+MARKER = re.compile(r"<!--fact:([a-z0-9_]+)-->")
+# Anything that looks like a marker. One not written exactly as MARKER is refused.
+LOOSE = re.compile(r"<!--\s*fact\s*:.*?-->", re.IGNORECASE | re.DOTALL)
+FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
+# Prose that may carry markers: every Markdown file and diagram source git
+# knows about. Dated history keeps the values that were true at the time: the
+# research reports, the lessons log and the decision records.
+SKIP_PARTS = {"research", "decisions", "node_modules"}
+SKIP_FILES = {"docs/lessons.md"}
+
+WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+         "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+         "nineteen", "twenty"]
+# The text right before a marker that holds the value, by format.
+VALUE_BEFORE = {
+    "number": re.compile(r"(?<![\d,.])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)$"),
+    "word": re.compile(r"(?<![A-Za-z0-9])([A-Za-z]+|\d+)$"),
+    "version": re.compile(r"(?<![0-9.+-])(\d(?:[0-9A-Za-z.+-]*[0-9A-Za-z])?)$"),
+}
+
+
+class FactError(Exception):
+    pass
+
+
+def prose_files() -> list[Path]:
+    """Markdown files and diagram sources that git tracks or does not ignore."""
+    try:
+        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                             cwd=ROOT, capture_output=True, text=True, timeout=60, check=True).stdout
+        names = [n for n in out.split("\0") if n]
+    except (OSError, subprocess.SubprocessError):
+        names = [rel(p) for p in ROOT.rglob("*")]
+    files = []
+    for n in sorted(set(names)):
+        if SKIP_PARTS & set(Path(n).parts) or n in SKIP_FILES or not (ROOT / n).is_file():
+            continue
+        if n.endswith(".md") or (n.startswith("docs/diagrams/src/") and n.endswith(".html")):
+            files.append(ROOT / n)
+    return files
+
+
+def rel(p: Path) -> str:
+    return str(p.relative_to(ROOT))
+
+
+# ---------------------------------------------------------------- sources
+
+def _literal(node: ast.AST, file: str, name: str):
+    """Evaluate the small set of expressions constants are written in."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str)):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Mult, ast.Add, ast.Sub)):
+        a, b = _literal(node.left, file, name), _literal(node.right, file, name)
+        return a * b if isinstance(node.op, ast.Mult) else a + b if isinstance(node.op, ast.Add) else a - b
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        if node.func.id == "Decimal" and len(node.args) == 1:
+            return _literal(node.args[0], file, name)
+        if node.func.id == "timedelta" and not node.args and len(node.keywords) == 1:
+            kw = node.keywords[0]
+            per = {"seconds": 1 / 60, "minutes": 1, "hours": 60}
+            if kw.arg in per:
+                return _literal(kw.value, file, name) * per[kw.arg]  # minutes
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return [_literal(e, file, name) for e in node.elts]
+    raise FactError(f"{file}: {name} is not a constant facts.py can read")
+
+
+def python_constant(file: str, name: str):
+    tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
+    found = []
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        found += [node.value for t in targets if isinstance(t, ast.Name) and t.id == name and node.value is not None]
+    if not found:
+        raise FactError(f"{file}: no module-level constant {name}")
+    if len(found) > 1:
+        raise FactError(f"{file}: {name} is assigned more than once")
+    return _literal(found[0], file, name)
+
+
+def walk(data, path: str, file: str):
+    for part in path.split("."):
+        if isinstance(data, list) and part.isdigit() and int(part) < len(data):
+            data = data[int(part)]
+        elif isinstance(data, dict) and part in data:
+            data = data[part]
+        else:
+            raise FactError(f"{file}: no key {path}")
+    return data
+
+
+def count(what: str):
+    if what == "policy_tests":
+        return sum(len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
+                   for p in (ROOT / "policy").glob("*_test.rego"))
+    if what == "ci_jobs":
+        return len(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"])
+    if what == "profiles":
+        return len(list((ROOT / "profiles").glob("*/*.yaml")))
+    catalog = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]
+    tools = catalog["tools"]
+    if what == "catalog_tools":
+        return len(tools)
+    if what == "catalog_lanes":
+        return len({lane for t in tools.values() for lane in t["lanes"]})
+    if what.startswith("catalog_status:"):
+        return sum(1 for t in tools.values() if t["status"] == what.split(":", 1)[1])
+    if what.startswith("catalog_origin:"):
+        return sum(1 for t in tools.values() if t.get("origin") == what.split(":", 1)[1])
+    raise FactError(f"unknown count {what}")
+
+
+def read_source(src: dict):
+    if "python" in src:
+        value = python_constant(src["python"], src["name"])
+    elif "yaml" in src:
+        value = walk(yaml.safe_load((ROOT / src["yaml"]).read_text(encoding="utf-8")), src["path"], src["yaml"])
+    elif "toml" in src:
+        value = walk(tomllib.loads((ROOT / src["toml"]).read_text(encoding="utf-8")), src["path"], src["toml"])
+    elif "regex" in src:
+        text = (ROOT / src["file"]).read_text(encoding="utf-8")
+        found = re.findall(src["regex"], text, re.MULTILINE)
+        if not found:
+            raise FactError(f"{src['file']}: pattern {src['regex']!r} matches nothing")
+        if len(set(found)) > 1:
+            raise FactError(f"{src['file']}: pattern {src['regex']!r} finds different values {sorted(set(found))}")
+        value = int(found[0]) if found[0].isdigit() else found[0]
+    elif "count" in src:
+        value = count(src["count"])
+    else:
+        raise FactError(f"source {src} names no kind")
+    scale = src.get("divide_by")
+    if scale:
+        value = value / scale
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return value
+
+
+def describe(src: dict) -> str:
+    if "python" in src:
+        return f"`{src['python']}` `{src['name']}`"
+    if "yaml" in src or "toml" in src:
+        return f"`{src.get('yaml') or src.get('toml')}` `{src['path']}`"
+    if "regex" in src:
+        return f"`{src['file']}`"
+    return f"count of {src['count']}"
+
+
+# ---------------------------------------------------------------- facts
+
+def load(errors: list[str]) -> dict[str, dict]:
+    """Every fact whose source reads cleanly; a fact that does not is an error."""
+    facts = {}
+    for name, f in yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"].items():
+        if not re.fullmatch(r"[a-z0-9_]+", name):
+            errors.append(f"facts.yaml: bad fact name {name!r}")
+            continue
+        f.setdefault("format", "number")
+        if f["format"] not in VALUE_BEFORE:
+            errors.append(f"facts.yaml: {name}: unknown format {f['format']}")
+            continue
+        try:
+            f["value"] = read_source(f["source"])
+        except FactError as e:
+            errors.append(str(e))
+            continue
+        facts[name] = f
+    return facts
+
+
+def render(fact: dict, current: str | None = None) -> str:
+    v = fact["value"]
+    if fact["format"] == "word" and isinstance(v, int) and 0 <= v < len(WORDS) and not (current or "a")[:1].isdigit():
+        return WORDS[v].capitalize() if current and current[:1].isupper() else WORDS[v]
+    if fact["format"] == "number" and isinstance(v, int) and current and "," in current:
+        return f"{v:,}"
+    return str(v)  # past twenty a word fact is written in digits
+
+
+def same(fact: dict, written: str) -> bool:
+    if fact["format"] == "word":
+        return written.lower() == render(fact, written).lower()
+    if fact["format"] == "number":
+        return written.replace(",", "") == str(fact["value"])
+    return written == str(fact["value"])
+
+
+def prose_mask(text: str) -> list[bool]:
+    """True for every character outside fenced code blocks (``` or ~~~)."""
+    mask: list[bool] = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        m = FENCE.match(line)
+        if m and (fence is None or m.group(1) == fence):
+            fence = None if fence else m.group(1)
+            mask += [False] * len(line)
+            continue
+        mask += [fence is None] * len(line)
+    return mask
+
+
+def in_inline_code(text: str, i: int) -> bool:
+    return text.count("`", text.rfind("\n", 0, i) + 1, i) % 2 == 1
+
+
+def in_html_tag(text: str, i: int) -> bool:
+    return text.rfind("<", 0, i) > text.rfind(">", 0, i)
+
+
+def strip_markers(text: str) -> tuple[str, list[int]]:
+    """The text without markers, and for each kept character its index in text."""
+    kept, where, last = [], [], 0
+    for m in MARKER.finditer(text):
+        kept.append(text[last:m.start()])
+        where += range(last, m.start())
+        last = m.end()
+    kept.append(text[last:])
+    where += range(last, len(text))
+    return "".join(kept), where
+
+
+def scan(facts: dict, path: Path, errors: list[str], fix: bool, tag: bool) -> str:
+    text = path.read_text(encoding="utf-8")
+    where = rel(path)
+    line_of = lambda i: text.count("\n", 0, i) + 1  # noqa: E731
+    mask = prose_mask(text)
+    edits: list[tuple[int, int, str]] = []
+    for m in LOOSE.finditer(text):
+        if not MARKER.fullmatch(m.group(0)):
+            errors.append(f"{where}:{line_of(m.start())}: malformed marker {m.group(0)!r}; write <!--fact:name-->")
+    for m in MARKER.finditer(text):
+        name, at = m.group(1), f"{where}:{line_of(m.start())}"
+        if name not in facts:
+            errors.append(f"{at}: marker names no fact: {name}")
+            continue
+        if not mask[m.start()]:
+            errors.append(f"{at}: marker {name} sits inside a fenced code block, where it shows")
+            continue
+        if in_inline_code(text, m.start()) or in_html_tag(text, m.start()):
+            errors.append(f"{at}: marker {name} sits inside inline code or an HTML tag, where it shows")
+            continue
+        fact = facts[name]
+        before = VALUE_BEFORE[fact["format"]].search(text, 0, m.start())
+        if not before:
+            errors.append(f"{at}: marker {name} has no {fact['format']} right before it")
+            continue
+        written = before.group(1)
+        if not same(fact, written):
+            if fix and not tag:
+                edits.append((before.start(), before.end(), render(fact, written)))
+            else:
+                errors.append(f"{at}: says {written} for {name}, {describe(fact['source'])} holds {render(fact, written)}")
+    # Unmarked copies: patterns run on the text with markers taken out, so a
+    # marker can neither hide a copy nor stop a pattern from matching.
+    plain, index = strip_markers(text)
+    found: dict[int, set[str]] = {}
+    for name, fact in facts.items():
+        for pattern in fact.get("untagged", []):
+            for m in re.finditer(pattern, plain, re.IGNORECASE | re.MULTILINE):
+                if m.start(1) < 0 or m.end(1) == m.start(1):
+                    continue
+                vend = index[m.end(1) - 1] + 1
+                if not mask[vend - 1] or in_inline_code(text, vend):
+                    continue
+                found.setdefault(vend, set()).add(name)
+                after = MARKER.match(text, vend)
+                if after and after.group(1) != name:
+                    errors.append(f"{where}:{line_of(vend)}: marked {after.group(1)}, but this is a copy of {name} ('{m.group(0)}')")
+                elif not after and not tag:
+                    errors.append(f"{where}:{line_of(vend)}: unmarked copy of {name} ('{m.group(0)}'); "
+                                  f"add <!--fact:{name}--> after the value")
+    if tag:
+        for vend, names in found.items():
+            if MARKER.match(text, vend):
+                continue
+            if len(names) > 1:
+                errors.append(f"{where}:{line_of(vend)}: patterns of {', '.join(sorted(names))} all match here; narrow them")
+                continue
+            edits.append((vend, vend, f"<!--fact:{names.pop()}-->"))
+    if not edits:
+        return text
+    out, last = [], 0
+    for s, e, new in sorted(set(edits)):
+        out += [text[last:s], new]
+        last = e
+    out.append(text[last:])
+    return "".join(out)
+
+
+def check_copies(facts: dict, errors: list[str]) -> None:
+    """Code and config that must hold the same value as the source."""
+    for name, fact in facts.items():
+        for src in fact.get("copies", []):
+            try:
+                v = read_source(src)
+            except FactError as e:
+                errors.append(f"{name}: {e}")
+                continue
+            if str(v) != str(fact["value"]):
+                errors.append(f"{name}: {describe(src)} holds {v}, {describe(fact['source'])} holds {fact['value']}")
+
+
+def index_table(facts: dict) -> str:
+    rows = ["| Fact | Value | Lives in |", "|---|---|---|"]
+    rows += [f"| `{name}` | {render(fact)} | {describe(fact['source'])} |" for name, fact in facts.items()]
+    return "\n".join(rows)
+
+
+def check_index(facts: dict, errors: list[str], fix: bool) -> None:
+    text = INDEX_FILE.read_text(encoding="utf-8")
+    if INDEX_START not in text or INDEX_END not in text:
+        errors.append(f"{rel(INDEX_FILE)}: the facts index markers are missing")
+        return
+    head, rest = text.split(INDEX_START, 1)
+    body, tail = rest.split(INDEX_END, 1)
+    want = "\n" + index_table(facts) + "\n"
+    if body != want:
+        if fix:
+            INDEX_FILE.write_text(head + INDEX_START + want + INDEX_END + tail, encoding="utf-8")
+        else:
+            errors.append(f"{rel(INDEX_FILE)}: the facts index is out of date; run python scripts/facts.py --write")
+
+
+def run(fix: bool = False, tag: bool = False) -> list[str]:
+    """--check (default), --write (fix) or --tag. --tag only adds markers; a
+    marked copy that then disagrees is reported for a person to look at."""
+    errors: list[str] = []
+    facts = load(errors)
+    for path in prose_files():
+        new = scan(facts, path, errors, fix, tag)
+        if new != path.read_text(encoding="utf-8"):
+            path.write_text(new, encoding="utf-8")
+    if tag:  # report what the new markers point at, with the spots tag refused
+        return [e for e in errors if "all match here" in e] + run()
+    check_copies(facts, errors)
+    if not errors or len(facts) == len(yaml.safe_load(REGISTRY.read_text(encoding="utf-8"))["facts"]):
+        check_index(facts, errors, fix)  # an index without the facts that failed to load would be wrong
+    return errors
+
+
+def ci_check_names(ci: dict) -> set[str]:
+    """The name GitHub gives each job's check: its `name:`, else its id."""
+    return {job.get("name", jid) if isinstance(job, dict) else jid for jid, job in ci["jobs"].items()}
+
+
+def check_ruleset() -> list[str]:
+    """The required_checks fact assumes every ci.yml job is required on main."""
+    jobs = ci_check_names(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")))
+    out = subprocess.run(["gh", "api", "repos/{owner}/{repo}/rules/branches/main"],
+                         capture_output=True, text=True, timeout=60, cwd=ROOT)
+    if out.returncode:
+        return [f"gh api failed: {out.stderr.strip()}"]
+    required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"
+                for c in r["parameters"]["required_status_checks"]}
+    errors = [f"ci.yml job {j} is not a required check on main" for j in sorted(jobs - required)]
+    errors += [f"required check {c} is not a ci.yml job" for c in sorted(required - jobs)]
+    return errors
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    mode = ap.add_mutually_exclusive_group(required=True)
+    for flag in ("--check", "--write", "--tag", "--list", "--ruleset"):
+        mode.add_argument(flag, action="store_true")
+    args = ap.parse_args()
+    if args.list:
+        errors: list[str] = []
+        for name, fact in load(errors).items():
+            print(f"{name} = {render(fact)}  ({describe(fact['source'])})")
+    elif args.ruleset:
+        errors = check_ruleset()
+    else:
+        errors = run(fix=args.write, tag=args.tag)
+    for e in errors:
+        print("error:", e)
+    print(f"facts: {len(errors)} errors")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

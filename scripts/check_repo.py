@@ -24,6 +24,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from knight.schema import validate  # noqa: E402  the checker and the harness share one validator
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import facts  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = [p for p in ROOT.rglob("*.md") if "node_modules" not in p.parts]
 DIAGRAMS = ROOT / "docs/diagrams"
@@ -51,7 +54,6 @@ CLAIMS = re.compile(
     re.IGNORECASE,
 )
 LINK = re.compile(r"\]\(([^)#\s]+)(#[^)]*)?\)")
-TEST_COUNT = re.compile(r"\b(\d+) (?:policy )?tests\b")
 USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 # Files allowed to quote banned phrases, because they define or police them.
 EXEMPT = {"docs/standards.md"}
@@ -104,20 +106,9 @@ def check_links(errors: list[str]) -> None:
                     errors.append(f"{rel(path)}:{n}: broken link '{target}'")
 
 
-def check_test_counts(errors: list[str]) -> None:
-    """A test count written in the README or roadmap must match the tests."""
-    actual = sum(
-        len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
-        for p in (ROOT / "policy").glob("*_test.rego")
-    )
-    for name in ("README.md", "docs/roadmap.md"):
-        path = ROOT / name
-        if not path.exists():
-            continue
-        for n, line in prose_lines(path):
-            for m in TEST_COUNT.finditer(line):
-                if int(m.group(1)) != actual:
-                    errors.append(f"{name}:{n}: says {m.group(1)} tests, policy/ has {actual}")
+def check_facts(errors: list[str]) -> None:
+    """Every marked copy of a fact equals its source (scripts/facts.py, facts.yaml)."""
+    errors.extend(facts.run())
 
 
 # off_plan is the gate's to add, never the catalog's.
@@ -336,7 +327,7 @@ def main() -> int:
     warnings: list[str] = []
     check_writing(errors)
     check_links(errors)
-    check_test_counts(errors)
+    check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)

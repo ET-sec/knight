@@ -102,7 +102,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 | Verifier | Workload identity | Replay findings | New exploit-class targets |
 | Runner | mTLS cert, pulls jobs | Start lane containers it is assigned | Accept inbound connections |
 
-A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. `knight approve` writes it with a random one-time nonce. The harness verifies the signature, checks every field against the call and refuses a nonce already spent; it spends the nonce when the gate allows the call, before the tool starts. Solo mode keeps spent nonces in a local SQLite file (`$KNIGHT_HOME/approvals.db`), and team mode moves them to Postgres. The gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. A batch approval over a recorded plan, standing approvals in the signed scope and the scope's autonomy level are the other ways a call is approved (section 21).
+A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, signed_by, expires, nonce}`, where `nonce` is a random one-time value `knight approve` writes in. The harness verifies the signature, checks every field against the call and refuses a nonce already spent; it spends the nonce when the gate allows the call, before the tool starts. Solo mode keeps spent nonces in a local SQLite file (`$KNIGHT_HOME/approvals.db`), and team mode moves them to Postgres. The gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. A batch approval over a recorded plan, standing approvals in the signed scope and the scope's autonomy level are the other ways a call is approved (section 21).
 
 ## 6. Protecting Knight itself
 
@@ -184,12 +184,12 @@ Retrieved text is reference data. It is cited by source and ID, passes the same 
 | Lane | Target surface | Default tools (free) |
 |------|----------------|----------------------|
 | scout | Hosts, services, DNS, certs, public org signals | nmap; subfinder, dnsx, testssl.sh (proposed) |
-| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, Playwright; schemathesis (proposed) (Burp Suite Professional by hand only, outside Knight's automation) |
+| web | Web apps, APIs, GraphQL, single-page apps, logged-in flows | ZAP, Playwright, Scrapling; schemathesis (proposed) (Burp Suite Professional by hand only, outside Knight's automation) |
 | identity | OAuth, OIDC, SAML, JWT, Keycloak, AD | jwt_tool, Playwright; BloodHound CE (proposed) |
-| ai | Chatbots, RAG, agents | garak (profiles `fixed-probes` scan, `harmful-content` and `adaptive` exploit), PyRIT |
-| mcp | MCP servers and clients | mcp-scan; MCP fuzz harness (proposed) |
+| ai | Chatbots, RAG, agents | garak (profiles `fixed-probes` scan, `harmful-content` and `adaptive` exploit), PyRIT, Playwright |
+| mcp | MCP servers and clients | mcp-scan; MCP fuzz harness, mcp-call (proposed) |
 | infra | Known CVEs, network services | nuclei, Metasploit (check modules, approval required) |
-| emulate | Endpoint techniques the defender should detect, run once on designated test hosts over SSH or WinRM, with cleanup and no persistent agent | Atomic Red Team through Invoke-AtomicRedTeam |
+| emulate | Endpoint techniques the defender should detect, run once on designated test hosts over SSH or WinRM, with cleanup and no persistent agent | Atomic Red Team through Invoke-AtomicRedTeam (proposed) |
 | capture | Traffic on segments the scope lists under `capture:`: plaintext protocols, weak TLS, what crosses each trust boundary, and Knight's own traffic for the evidence chain | tshark, Zeek |
 | cicd | Pipelines, GitHub Actions, runners, registries | zizmor, poutine, gato-x-enum (all proposed) |
 | cloud-audit | Cloud and Kubernetes config, read-only | Prowler, kubescape (all proposed) |
@@ -236,7 +236,7 @@ Langfuse is not the default because a self-hosted Langfuse brings its own databa
 
 ## 12. Platforms
 
-Knight's CLI is a Python package, to be published on PyPI as `knightsec` from M1 and run as the `knight` command (installed with `uv` or `pipx`), or a single container. Tools always run in containers.
+Knight's CLI is a Python package, built as the wheel `knightsec` and run as the `knight` command (installed with `uv` or `pipx`), or as a single container. It goes to PyPI with the public release, not before. Tools always run in containers.
 
 | Platform | Container runtime | Notes |
 |----------|-------------------|-------|
@@ -244,7 +244,7 @@ Knight's CLI is a Python package, to be published on PyPI as `knightsec` from M1
 | macOS (Apple Silicon, Intel) | Docker Desktop, OrbStack or Colima | Containers run in a VM, so raw SYN and ARP scans cannot see the local LAN; Knight falls back to TCP connect scans or a Linux runner. RE lane VM through Lima. |
 | Windows | WSL2 + Docker | Supported through WSL2 only |
 
-From M1, CI tests the Linux platform. Multi-architecture images and CI on all three platforms are planned with the release work in [team-mode.md](team-mode.md#release-and-platforms).
+CI tests the Linux platform today. Multi-architecture images and CI on all three platforms are planned with the release work in [team-mode.md](team-mode.md#release-and-platforms).
 
 ## 13. Engagement lifecycle
 
@@ -258,16 +258,16 @@ From M1, CI tests the Linux platform. Multi-architecture images and CI on all th
 
 ## 14. Knight's own delivery pipeline
 
-- Today, every PR runs `opa test policy catalog` against the real tool catalog, the repository checks in `scripts/check_repo.py`, gitleaks over the full history, and zizmor on Knight's own workflows. Dependabot opens dependency updates, and GitHub Actions are pinned by commit SHA.
-- From M1, PRs also run ruff, mypy, pytest, Semgrep, Trivy on images, adversarial injection tests, real-tool lane runs against the lab and the golden-run diff.
-- Supply chain: dependencies pinned with hashes, Dependabot updates reviewed before merge.
+- Today, every PR runs `opa test policy catalog examples/scope` against the real tool catalog with 100% coverage of the gate, the Python unit tests with pytest, the live lab suite (real nmap scans and crawls against the bundled lab, and the M1 exit test), the repository checks in `scripts/check_repo.py`, gitleaks over the full history, and zizmor on Knight's own workflows. GitHub Actions are pinned by commit SHA.
+- Planned and not running yet: ruff, mypy, Semgrep, Trivy on images, adversarial injection tests and the golden-run diff.
+- Supply chain: dependencies pinned with hashes. Dependabot proposes updates for the Actions, the Python packages in `scripts/requirements.txt`, the Node packages and the lab image, and each is reviewed before merge; `requirements-dev.txt`, the crawler lock file and the crawler, guard and nmap image digests are updated by hand ([maintenance.md](maintenance.md#what-runs-automatically)).
 - Release signing, provenance and public benchmark scores are planned work, listed in [team-mode.md](team-mode.md#release-and-platforms).
 
 ## 15. Extensibility
 
 - A lane is a Python entry point plus a container image plus a tool profile (fixed argv templates, parser, evidence schema) plus a policy test. A lane without a policy test is refused at load time.
 - A tool profile is one YAML file per catalog profile, `profiles/<lane>/<tool>.<profile>.yaml` (or `<tool>.yaml` for a tool with no catalog profiles). It names the catalog profile it serves, and the harness refuses a call whose profile differs from the file, so the command that runs is the one the gate classed. It declares typed inputs (`enum`, `port`, or `int` with bounds), names the enum input that picks the argument template (`mode_input`), and fills templates only through whole-argument slots: `{resolved_ip}`, `{target}`, the scope's rate and `{inputs.<name>}`. Its own resolve step is optional; without one the harness resolves names with the scout lane's nmap list scan.
-- A profile names exactly one image source: `image`, pinned by digest, or `build`, a folder in this repository that Knight builds and tags `knight-<folder>:<first 16 hexadecimal characters of the folder hash>`, where the hash covers every file in the folder (`src/knight/images.py`). The full hash goes in the image label `knight.src`, and Knight checks that label before it reuses a local image, so a short-tag collision or a stale build is rebuilt. Anyone with Docker access on the machine could still plant an image with a matching label; Docker access is root there, which the threat model already treats as a compromised host. A build folder that is itself a symbolic link, or that holds a symbolic link, `__pycache__` or `.dockerignore`, is refused. The crawler folder pins its base image by digest and its packages by hash. The egress guard uses the same tagging; its folder pins the base by digest and installs iptables from Alpine without version pins. `knight tools build` builds the guard and every build folder of a current tool. A call builds or finds its image and the guard's after the gate allows the call by name and before any claim or approval spend, so a refused call never builds anything; halt and lane stop are checked again after the guard is up, just before the tool starts. Tool output is read through a bounded reader that kills a tool once its standard output passes the run cap or its standard error passes 1 MB.
+- A profile names exactly one image source: `image`, pinned by digest, or `build`, a folder in this repository that Knight builds and tags `knight-<folder>:<first 16 hexadecimal characters of the folder hash>`, where the hash covers every file in the folder (`src/knight/images.py`). The full hash goes in the image label `knight.src`, and Knight checks that label before it reuses a local image, so a short-tag collision or a stale build is rebuilt. Anyone with Docker access on the machine could still plant an image with a matching label; Docker access is root there, which the threat model already treats as a compromised host. A build folder that is itself a symbolic link, or that holds a symbolic link, `__pycache__` or `.dockerignore`, is refused. The crawler folder pins its base image by digest and its packages by hash. The egress guard uses the same tagging; its folder pins the base by digest and installs iptables from Alpine without version pins. `knight tools build` builds the guard and every build folder of a current tool. A call builds or finds its image and the guard's after the gate allows the call by name and before any claim or approval spend, so a refused call never builds anything; halt and lane stop are checked again after the guard is up, just before the tool starts. Tool output is read through a bounded reader that kills a tool once its standard output passes the run cap or its standard error passes 1<!--fact:harness_stderr_cap_mb--> MB.
 - Every catalog tool records its `origin` (`third_party` or `in_house`), its `upstream`, and an optional `wrapper` folder of Knight's own code around a third-party tool, and `knight tools list` shows them. [maintenance.md](maintenance.md#attaching-a-tool) walks through attaching a tool.
 - Risk class lives in the catalog. A tool whose modes carry different risk lists them under `profiles`, each with its own class: for example jwt_tool `offline` is `analyze` and `live` is `exploit`. The caller names the profile, the catalog decides its class, and the gate refuses an unknown profile.
 - Detection adapters and report exporters use the same plug-in pattern.
@@ -305,12 +305,12 @@ Every component and every lane run gets a short-lived certificate from Knight's 
 
 | Item | Lifetime | Renewed |
 |------|----------|---------|
-| Run credential and lane certificate | 15 minutes | Every 10 minutes, by the harness, while the run is live |
-| Per-call approval | 10 minutes by default, 30 at most | Never. It is single use; a new step needs a new signature |
+| Run credential and lane certificate | 15<!--fact:credential_lifetime_minutes--> minutes | Every 10<!--fact:credential_renew_minutes--> minutes, by the harness, while the run is live |
+| Per-call approval | 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most | Never. It is single use; a new step needs a new signature |
 | Standing approval | The engagement window, at autonomy level `standing` or `autonomous`, for planned calls only | Only by signing a new scope |
-| Batch approval (`knight approve --plan`) | 10 minutes by default, 30 at most | Never. Each rank is spent once, and the batch is void when `knight plan` records the plan again |
+| Batch approval (`knight approve --plan`) | 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most | Never. Each rank is spent once, and the batch is void when `knight plan` records the plan again |
 
-The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the lane has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials. Today the credential is a batch's authority to start calls (`src/knight/credential.py`); when lanes hold vault tokens and certificates, the same renewal gates those.
+The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the run has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials. Today the credential is a batch's authority to start calls (`src/knight/credential.py`); when lanes hold vault tokens and certificates, the same renewal gates those.
 
 ### Solo mode
 
@@ -360,7 +360,7 @@ Inbound webhooks never carry authority. A chat message can say an approval is wa
 
 ## 20. Budgets and limiters
 
-Every limit lives in one `limits:` block in the scope file. Defaults ship in `knight.toml`; the scope file can only tighten them.
+Every limit lives in one `limits:` block in the scope file. Today the harness reads one of them, `requests_per_second_per_target`: the scope may set any whole number from 1 to 10000<!--fact:rate_max-->, the default is 50<!--fact:default_rate--> when the scope sets none (`DEFAULT_RATE` in `src/knight/profile.py`), and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The other limits below are planned and nothing reads them yet.
 
 ```yaml
 limits:
@@ -421,10 +421,10 @@ What runs without asking is fixed by risk class and by the scope's `autonomy` le
 2. **Batch approval (built, M2).** `knight approve --scope S --key K --pub P --plan PLAN --run-id R [--ranks 1,3] [--ttl N] --out FILE` signs once over the chosen ranks of a plan: the plan hash, the plan record, the run, and each rank's lane, tool, profile, target and argument hash.
    - Before signing, it checks that the plan reproduces, is recorded in the audit chain, comes from this scope and is not stale (see the [glossary](glossary.md)).
    - `knight run --batch FILE` turns the batch into one approval per call (batch nonce plus rank), so the gate's rule does not change and each rank runs once.
-   - A batch stops working when it expires (10 minutes by default, 30 at most), when `knight plan` records the plan again (even with the same hash), when the run id differs, or when its rank has already run.
+   - A batch stops working when it expires (10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most), when `knight plan` records the plan again (even with the same hash), when the run id differs, or when its rank has already run.
 3. **Autonomy level in the scope (built, M2).** `ask`, `standing` or `autonomous`, with never-auto effects that keep asking unless the scope allows each by name ([scope.md](scope.md#autonomy-and-never-auto-effects)).
 4. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
-5. **Approval expiry is short by default** (10 minutes, 30 at most, never past the engagement window), matching section 17.
+5. **Approval expiry is short by default** (10<!--fact:approval_ttl_default--> minutes, 30<!--fact:approval_ttl_max--> at most), matching section 17. The expiry itself is not checked against the engagement window, but the gate's own window check refuses any call outside the window whatever the approval says.
 
 Today the only planner rule set, `scout-1`, plans only nmap recon, which runs without approval anyway. Batch approval, standing approvals and the `autonomous` level cover only planned calls, so they cover exploit work once a rule set plans it. Until then every exploit and capture call is hand-written, carries `off_plan`, and needs `knight approve --call`.
 
@@ -434,7 +434,7 @@ Once a rule set plans exploit work, a run with standing approvals for its main t
 
 ## 22. Models: bring your own
 
-Knight ships no model. The person running it chooses one per role in `knight.toml`; [models.md](models.md) has the full guidance.
+Knight ships no model. The design has the person running it choose one per role in `knight.toml`; that `[models]` table is planned and the shipped `knight.toml` holds only planner weights today. [models.md](models.md) has the full guidance.
 
 ```toml
 [models]
@@ -486,7 +486,7 @@ The real risk with Docker is the daemon: anything that can talk to the Docker so
 - **Raw network access.** Only the scout and capture lanes may receive `NET_RAW` (and `NET_ADMIN` for capture): scout only when the scope allows raw scans, capture only on segments listed under `capture:`. Under rootless user-mode networking `NET_RAW` has no effect on traffic leaving the host, so SYN, UDP and OS detection profiles run only on a runner marked `raw_scan: true` that uses host networking, and the capture lane runs only on a sensor runner attached to a mirror port or TAP (section 10). Both choices are recorded in the run.
 - **The reverse engineering lane** runs in a disposable VM.
 
-`knight doctor` reports whether the runtime is rootless and refuses exploit-class work on a rootful runtime unless the operator passes `--allow-rootful` and the choice is written to the audit log.
+`knight doctor` reports whether the runtime is rootless. The refusal lives in the run loop (`src/knight/run.py`): `knight run` refuses exploit and capture class work on a rootful runtime unless the operator passes `--allow-rootful`, and the override is written to the run record and the audit chain as `rootful_override`.
 
 gVisor or Kata Containers for lanes that touch hostile content, and Kubernetes with a Helm chart, are team-mode options ([team-mode.md](team-mode.md#kubernetes-and-stronger-isolation)).
 
@@ -502,6 +502,6 @@ Knight always requires a scope file. What changes between deployments is how the
 
 Team mode is meant to require a second approver for exploit-class steps in `internal` mode. The gate today checks one signer (`signed_by` equal to the scope's `operator`), so that rule needs a gate change with tests when team mode is built ([team-mode.md](team-mode.md#two-person-approvals)).
 
-The kill switch is the scope's `halted` field. The gate allows a call only while it is literally `false`; a missing key, `null`, `1` or the string `"true"` all halt. From M1 the harness supplies halt state as a separate, unsigned document it writes, so a halt never needs a new signature ([scope.md](scope.md)).
+The kill switch is the scope's `halted` field. The gate allows a call only while it is literally `false`; a missing key, `null`, `1` or the string `"true"` all halt. The harness also keeps halt state in a separate, unsigned file it writes (`$KNIGHT_HOME/halt/<engagement>.json`, `src/knight/audit.py`), which overrides the signed value, so a halt never needs a new signature ([scope.md](scope.md)).
 
 There is no mode without a scope and no switch that disables the gate. In team mode, a policy admin changes the policy through a signed policy update, which goes through the policy tests and is recorded in the audit log ([decision 0008](decisions/0008-no-master-override.md)). Solo mode changes policy by commit to the user's own copy, which every run records by hash.
