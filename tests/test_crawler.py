@@ -1,0 +1,370 @@
+"""crawler/crawl.py run against a fake Scrapling: the same-origin rule, the request budget, caps, seeds, headers and
+output shape.
+
+The crawler folder is an image build folder, and images.source_sha256 refuses one that holds __pycache__, so the
+module is loaded with bytecode writing off and a test checks no __pycache__ was left behind."""
+
+import asyncio
+import importlib.util
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+from knight import parse
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Sel(list):
+    def get(self):
+        return self[0] if self else None
+
+    def getall(self):
+        return list(self)
+
+
+class Node:
+    def __init__(self, attrib, children=()):
+        self.attrib = attrib
+        self.children = list(children)
+
+    def css(self, sel):
+        return Sel(self.children)
+
+
+class Response:
+    def __init__(self, url, spec):
+        self.url = url
+        self.status = spec.get("status", 200)
+        self.headers = spec.get("headers", {"Content-Type": "text/html"})
+        self.body = spec.get("body", b"")
+        self.spec = spec
+
+    def css(self, sel):
+        s = self.spec
+        if sel == "title::text":
+            return Sel([s["title"]] if "title" in s else [])
+        if sel == "form":
+            return Sel(Node(f, [Node({"name": n}) for n in f.get("inputs", [])]) for f in s.get("forms", []))
+        if sel == "script::attr(src)":
+            return Sel(s.get("scripts", []))
+        if sel == "a::attr(href), link::attr(href)":
+            return Sel(s.get("links", []))
+        if sel == "loc::text":
+            return Sel(s.get("locs", []))
+        raise AssertionError(sel)
+
+
+class Request:
+    def __init__(self, url, callback=None):
+        self.url = url
+        self.callback = callback
+
+
+class World:
+    site: dict = {}
+    fetched: list = []
+    sessions: dict = {}
+    spider = None
+
+
+class Spider:
+    def start(self):
+        World.spider = self
+
+        class Manager:
+            def add(self, name, session):
+                World.sessions[name] = session
+
+        self.configure_sessions(Manager())
+        queue = [Request(u) for u in self.start_urls]
+
+        async def drive():
+            while queue and len(World.fetched) < 200:
+                req = queue.pop(0)
+                World.fetched.append(req.url)
+                spec = World.site.get(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
+                async for r in self.parse(Response(req.url, spec)):
+                    queue.append(r)
+
+        asyncio.run(drive())
+
+
+class FetcherSession:
+    def __init__(self, **kw):
+        self.kw = kw
+
+
+def load_crawler(name="crawl_under_test"):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "crawler" / "crawl.py")
+    mod = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+@pytest.fixture
+def crawler():
+    return load_crawler()
+
+
+@pytest.fixture
+def crawl(monkeypatch, crawler):
+    scr = types.ModuleType("scrapling")
+    fet = types.ModuleType("scrapling.fetchers")
+    spi = types.ModuleType("scrapling.spiders")
+    fet.FetcherSession = FetcherSession
+    spi.Request, spi.Response, spi.Spider = Request, Response, Spider
+    for name, mod in (("scrapling", scr), ("scrapling.fetchers", fet), ("scrapling.spiders", spi)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    mod = crawler
+    World.site, World.fetched, World.sessions, World.spider = {}, [], {}, None
+
+    def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test"):
+        World.site = site
+        monkeypatch.setattr(sys, "argv", ["crawl", "--address", address, "--host", host, "--port", str(port), "--scheme", scheme, "--max-pages", str(max_pages), "--rate", str(rate)])
+        return mod.main()
+
+    go.mod = mod
+    return go
+
+
+def out_records(capsys):
+    return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+
+O = "http://10.0.0.5:3000"
+
+
+def test_only_links_on_the_one_origin_are_followed(crawl, capsys):
+    links = [
+        "/a", O + "/b?x=1#frag", "https://10.0.0.5:3000/c", O.replace("3000", "3001") + "/d",
+        "http://10.0.0.6:3000/e", "//evil.example/f", "http://10.0.0.5:3000@evil.example/h",
+        "http:///i", "mailto:x@y.test", "http://10.0.0.5/j", "javascript:alert(1)", "#top",
+    ]
+    assert crawl({O + "/": {"title": "Home", "links": links}}) == 0
+    fetched = set(World.fetched)
+    assert O + "/a" in fetched and O + "/b?x=1" in fetched
+    for u in fetched:
+        assert u.startswith(O + "/"), u
+    pages = [r for r in out_records(capsys) if r["kind"] == "page"]
+    assert {"/a", "/b?x=1"} <= {p["path"] for p in pages}
+    assert not any("evil" in p["path"] or p["path"].startswith("//") for p in pages)
+
+
+def test_seeds_and_the_default_port_for_each_scheme(crawl, capsys):
+    crawl({"http://10.0.0.5:80/": {"links": ["http://10.0.0.5/k", "https://10.0.0.5/l"]}}, port=80)
+    assert World.fetched[:4] == ["http://10.0.0.5:80/robots.txt", "http://10.0.0.5:80/sitemap.xml", "http://10.0.0.5:80/.well-known/security.txt", "http://10.0.0.5:80/"]
+    assert "http://10.0.0.5/k" in World.fetched and not any("/l" in u for u in World.fetched)
+    World.fetched.clear()
+    crawl({"https://10.0.0.5:443/": {"links": ["https://10.0.0.5/m", "http://10.0.0.5:443/n"]}}, port=443, scheme="https")
+    assert "https://10.0.0.5/m" in World.fetched and not any(u.endswith("/n") for u in World.fetched)
+
+
+def test_ipv6_origin(crawl, capsys):
+    crawl({"http://[fd00::5]:8080/": {"links": ["http://[fd00::5]:8080/x", "http://[fd00::6]:8080/y", "/z"]}}, address="fd00::5", port=8080)
+    assert World.fetched[0] == "http://[fd00::5]:8080/robots.txt"
+    assert "http://[fd00::5]:8080/x" in World.fetched and "http://[fd00::5]:8080/z" in World.fetched
+    assert not any("fd00::6" in u for u in World.fetched)
+
+
+def test_a_bare_origin_link_is_the_root_and_each_path_is_recorded_once(crawl, capsys):
+    crawl({O + "/": {"links": [O, O + "/", "/a", "/a", "/a#x"]}, O + "/a": {"links": ["/", "/a"]}})
+    pages = [r["path"] for r in out_records(capsys) if r["kind"] == "page"]
+    assert pages.count("/") == 1 and pages.count("/a") == 1 and "" not in pages
+
+
+def test_a_link_repeated_on_one_page_is_fetched_once(crawl, capsys):
+    crawl({O + "/": {"links": ["/a", "/a", "/a#x"]}})
+    assert World.fetched.count(O + "/a") == 1
+
+
+def test_the_page_cap_and_the_summary_agree_and_parse(crawl, capsys):
+    site = {O + "/": {"links": [f"/p{i}" for i in range(30)]}}
+    crawl(site, max_pages=3)
+    recs = out_records(capsys)
+    pages = [r for r in recs if r["kind"] == "page"]
+    assert len(pages) == 3 and recs[-1] == {"kind": "summary", "pages": 3, "origin_port": 3000, "scheme": "http"}
+    data = ("\n".join(json.dumps(r) for r in recs) + "\n").encode()
+    assert len(parse.parse("scrapling_crawl_v1", data)) == 3
+
+
+def test_robots_sitemap_and_location_are_followed_on_origin_only(crawl, capsys):
+    site = {
+        O + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"User-agent: *\nDisallow: /admin\nAllow: /pub\nSitemap: http://evil.example/s.xml\nCrawl-delay: /nope\n"},
+        O + "/sitemap.xml": {"headers": {"Content-Type": "application/xml"}, "locs": [O + "/from-sitemap", "http://evil.example/x"]},
+        O + "/": {"status": 302, "headers": {"Content-Type": "text/html", "Location": "/landing"}},
+        O + "/pub": {"status": 302, "headers": {"Content-Type": "text/plain", "Location": "http://evil.example/"}},
+    }
+    crawl(site)
+    f = set(World.fetched)
+    assert {O + "/admin", O + "/pub", O + "/from-sitemap", O + "/landing"} <= f
+    assert not any("evil" in u or "nope" in u for u in f)
+
+
+def test_session_headers_and_pacing(crawl, capsys):
+    crawl({}, port=3000, rate=50)
+    kw = World.sessions["default"].kw
+    assert kw["headers"]["Host"] == "app.test:3000" and kw["headers"]["User-Agent"].startswith("knight-crawler")
+    assert kw["impersonate"] is None and kw["stealthy_headers"] is False and kw["follow_redirects"] is False
+    s = World.spider
+    assert s.download_delay == pytest.approx(0.1) and s.concurrent_requests == 1 and s.autothrottle_max_delay == 5.0
+    crawl({}, port=443, scheme="https", rate=1)
+    assert World.sessions["default"].kw["headers"]["Host"] == "app.test"
+    assert World.spider.download_delay == 1.0
+
+
+def test_only_slow_down_answers_count_as_blocking(crawl, capsys):
+    crawl({})
+    s = World.spider
+    blocked = {code: asyncio.run(s.is_blocked(Response("x", {"status": code}))) for code in (200, 401, 403, 404, 429, 503)}
+    assert blocked == {200: False, 401: False, 403: False, 404: False, 429: True, 503: True}
+
+
+@pytest.mark.parametrize("change", [{"port": 0}, {"port": 65536}, {"max_pages": 0}, {"max_pages": 501}, {"rate": 0}, {"rate": 10001}])
+def test_out_of_range_arguments_are_refused(crawl, capsys, change):
+    assert crawl({}, **change) == 2
+    assert World.fetched == []
+
+
+def test_a_malformed_port_in_one_link_does_not_drop_the_others(crawl, capsys):
+    crawl({O + "/": {"links": ["http://10.0.0.5:abc/", "http://10.0.0.5:99999/", "/after"]}})
+    assert O + "/after" in World.fetched
+
+
+def test_a_response_url_without_a_host_is_ignored(crawl, capsys):
+    crawl({})
+    async def collect():
+        return [r async for r in World.spider.parse(Response("http:///x", {"links": ["/y"]}))]
+    assert asyncio.run(collect()) == []
+
+
+def test_a_fetched_page_is_not_requested_again(crawl, capsys):
+    crawl({O + "/": {"links": ["/a"]}, O + "/a": {"links": ["/", O + "/"]}})
+    assert World.fetched.count(O + "/") == 1
+
+
+def test_the_seeds_and_every_queued_link_count_against_max_pages(crawl, capsys):
+    crawl({O + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=1)
+    # The discovery files go first, so a one-page budget reads robots.txt.
+    assert World.fetched == [O + "/robots.txt"]
+    World.fetched.clear()
+    crawl({O + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=6)
+    assert len(World.fetched) == 6 and World.fetched[4:] == [O + "/p0", O + "/p1"]
+
+
+def test_robots_sitemap_lines_are_followed_and_a_missing_robots_is_not_read(crawl, capsys):
+    crawl({O + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Sitemap: /sm2.xml\n"}})
+    assert O + "/sm2.xml" in World.fetched
+    World.fetched.clear()
+    crawl({O + "/robots.txt": {"status": 404, "headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /secret\n"}})
+    assert O + "/secret" not in World.fetched
+
+
+def test_the_parser_refuses_a_protocol_relative_path():
+    data = (json.dumps({"kind": "page", "path": "//evil.example/x", "status": 200}) + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n").encode()
+    with pytest.raises(parse.ParseError):
+        parse.parse("scrapling_crawl_v1", data)
+
+
+# --- origin_path, without Scrapling ----------------------------------------------------------
+
+
+def test_the_crawler_loads_without_scrapling_and_leaves_no_bytecode(monkeypatch):
+    monkeypatch.setitem(sys.modules, "scrapling", None)  # any import of it would fail
+    mod = load_crawler("crawl_without_scrapling")
+    assert mod.origin_path(O + "/x", "http", "10.0.0.5", 3000) == "/x"
+    assert not (ROOT / "crawler" / "__pycache__").exists()
+
+
+@pytest.mark.parametrize(
+    "url, path",
+    [
+        (O + "/a?b=1", "/a?b=1"),
+        (O, "/"),
+        (O + "/a#frag", "/a"),
+        ("HTTP://10.0.0.5:3000/a", "/a"),
+        ("http://user@10.0.0.5:3000/a", None),
+        ("http://user:pw@10.0.0.5:3000/a", None),
+        ("http://:pw@10.0.0.5:3000/a", None),
+        ("http://10.0.0.5:abc/a", None),
+        ("http://10.0.0.5:99999/a", None),
+        ("http://10.0.0.5:3000//evil.example/a", None),
+        ("http://10.0.0.5:3000/a\\b", None),
+        ("http://10.0.0.5:3000\\@evil.example/", None),
+        ("https://10.0.0.5:3000/a", None),
+        ("http://10.0.0.6:3000/a", None),
+        ("http://10.0.0.5:3001/a", None),
+        ("http:///a", None),
+        ("http://[fd00::5/", None),
+    ],
+)
+def test_origin_path_keeps_only_this_origin(crawler, url, path):
+    assert crawler.origin_path(url, "http", "10.0.0.5", 3000) == path
+
+
+def test_origin_path_default_ports():
+    mod = load_crawler()
+    assert mod.origin_path("http://10.0.0.5/a", "http", "10.0.0.5", 80) == "/a"
+    assert mod.origin_path("https://10.0.0.5/a", "https", "10.0.0.5", 443) == "/a"
+    assert mod.origin_path("https://10.0.0.5/a", "https", "10.0.0.5", 80) is None
+
+
+def test_cap_strips_control_format_and_separator_characters_before_cutting(crawler):
+    odd = "\x00\x1b\x7f\x85​‏  ‮⁦﻿؜"
+    assert crawler.cap("a" + odd + "b") == "ab"
+    assert crawler.cap(odd * 100 + "x" * 300) == "x" * crawler.MAX_FIELD
+    assert crawler.cap(None) == "" and crawler.cap(5) == "5"
+
+
+# --- the crawl, with the fake Scrapling ---------------------------------------------------------
+
+
+def test_credentials_in_a_link_are_never_followed(crawl, capsys):
+    crawl({O + "/": {"links": ["http://admin:pw@10.0.0.5:3000/x", "http://admin@10.0.0.5:3000/y", "/z"]}})
+    assert O + "/z" in World.fetched
+    assert not any("@" in u for u in World.fetched)
+    assert not any(u.endswith(("/x", "/y")) for u in World.fetched)
+
+
+def test_double_slash_and_backslash_paths_are_never_followed(crawl, capsys):
+    crawl({O + "/": {"links": ["//evil.example/a", O + "//evil.example/b", "/c\\d", "\\\\evil.example\\e", "/ok"]}})
+    assert O + "/ok" in World.fetched
+    assert not any("evil" in u or "\\" in u or u.startswith(O + "//") for u in World.fetched)
+
+
+def test_links_read_from_one_page_are_capped(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_LINKS", 5)
+    crawl({O + "/": {"links": [f"/p{i}" for i in range(20)]}})
+    assert [u for u in World.fetched if "/p" in u] == [O + f"/p{i}" for i in range(5)]
+
+
+def test_output_stops_at_the_byte_cap_and_the_summary_counts_what_was_written(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", 600)
+    crawl({O + "/": {"title": "t" * 200, "links": [f"/p{i}" for i in range(30)]}, **{O + f"/p{i}": {"title": "t" * 200} for i in range(30)}})
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    records = [json.loads(l) for l in lines]
+    pages = [r for r in records if r["kind"] == "page"]
+    assert 0 < len(pages) < 30
+    assert sum(len(l) + 1 for l in lines[:-1]) <= 600
+    assert records[-1]["kind"] == "summary" and records[-1]["pages"] == len(pages)
+
+
+def test_the_session_takes_no_compressed_bodies(crawl, capsys):
+    crawl({})
+    # Compression stays on: asking for identity broke Juice Shop's directory listing.
+    assert "Accept-Encoding" not in World.sessions["default"].kw["headers"]
+
+
+def test_control_and_format_characters_in_page_fields_are_stripped(crawl, capsys):
+    crawl({O + "/": {"title": "Ho me\x1b[2J‮", "headers": {"Content-Type": "text/html", "Server": "ng​inx"}}})
+    first = next(r for r in out_records(capsys) if r["kind"] == "page" and r["path"] == "/")
+    assert first["title"] == "Home[2J" and first["server"] == "nginx"

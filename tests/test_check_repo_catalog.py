@@ -1,0 +1,105 @@
+"""scripts/check_repo.py catalog rules, on a copied catalog: origin and upstream, wrapper folders, one profile file per
+catalog profile, and a profile file's class and build folder agreeing with the catalog."""
+
+import importlib.util
+import shutil
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def check(tmp_path, monkeypatch):
+    for d in ("catalog", "profiles", "docs/tools"):
+        shutil.copytree(REPO / d, tmp_path / d)
+    (tmp_path / "crawler").mkdir()
+    spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    path = tmp_path / "catalog" / "tools.yaml"
+
+    def run(edit=None):
+        doc = yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())
+        if edit:
+            edit(doc["catalog"]["tools"])
+        path.write_text(yaml.safe_dump(doc))
+        errors, warnings = [], []
+        mod.check_catalog(errors, warnings, False)
+        return errors
+
+    run.root = tmp_path
+    return run
+
+
+def test_the_real_catalog_passes(check):
+    assert check() == []
+
+
+def test_origin_is_required(check):
+    assert any("scrapling missing ['origin']" in e for e in check(lambda t: t["scrapling"].pop("origin")))
+
+
+def test_origin_must_be_known(check):
+    assert any("origin must be third_party or in_house" in e for e in check(lambda t: t["scrapling"].update(origin="vendor")))
+
+
+def test_origin_must_agree_with_upstream(check):
+    assert any("does not agree" in e for e in check(lambda t: t["scrapling"].update(origin="in_house", wrapper=None)))
+    assert any("does not agree" in e for e in check(lambda t: t["mcp-fuzz"].update(origin="third_party")))
+
+
+def test_a_wrapper_is_an_existing_folder_around_a_third_party_tool(check):
+    assert any("wrapper" in e for e in check(lambda t: t["scrapling"].update(wrapper="nope/")))
+    (check.root / "w").mkdir()
+    assert any("wrapper" in e for e in check(lambda t: t["mcp-fuzz"].update(wrapper="w/")))
+
+
+def test_each_current_profile_needs_its_file_once_the_tool_has_any(check):
+    def two(t):
+        t["scrapling"]["profiles"] = {"fetch": "recon", "stealth": "recon"}
+
+    assert any("scrapling profile stealth has no file profiles/web/scrapling.stealth.yaml" in e for e in check(two))
+
+    def deprecated(t):
+        two(t)
+        t["scrapling"]["status"] = "deprecated"
+
+    assert check(deprecated) == []
+    (check.root / "profiles" / "web" / "scrapling.fetch.yaml").unlink()
+    # A tool with no profile file yet is listed as "no profile yet", not an error.
+    assert check(two) == []
+
+
+def test_in_house_means_exactly_knights_own_repository(check):
+    # A lookalike upstream is third_party, so calling it in_house is an error and calling it third_party is not.
+    lookalike = "https://github.com/ET-sec/knightsec"
+    assert any("does not agree" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream=lookalike)))
+    assert not any("mcp-fuzz" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream=lookalike, origin="third_party")))
+    assert any("does not agree" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream="https://github.com/ET-sec/knight/tree/main")))
+    assert not any("mcp-fuzz" in e for e in check(lambda t: t["mcp-fuzz"].update(upstream="https://github.com/ET-sec/knight/")))
+
+
+def test_a_profile_file_whose_class_differs_from_the_catalog_is_an_error(check):
+    errors = check(lambda t: t["scrapling"]["profiles"].update(fetch="exploit"))
+    assert "catalog: profiles/web/scrapling.fetch.yaml has class recon, the catalog says exploit" in errors
+    path = check.root / "profiles" / "web" / "scrapling.fetch.yaml"
+    data = yaml.safe_load(path.read_text())
+    path.write_text(yaml.safe_dump(dict(data, **{"class": "verify"})))
+    assert "catalog: profiles/web/scrapling.fetch.yaml has class verify, the catalog says recon" in check()
+
+
+def test_a_profile_without_a_catalog_profile_is_held_to_the_tool_class(check):
+    errors = check(lambda t: t["nmap"].update({"class": "exploit"}))
+    assert any(e.startswith("catalog: profiles/scout/nmap.yaml has class") and e.endswith("the catalog says exploit") for e in errors)
+
+
+def test_a_profile_must_build_its_tool_wrapper_folder(check):
+    (check.root / "guard").mkdir()
+    errors = check(lambda t: t["scrapling"].update(wrapper="guard/"))
+    assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
+    errors = check(lambda t: t["scrapling"].pop("wrapper"))
+    assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors

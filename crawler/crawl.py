@@ -30,7 +30,9 @@ MAX_LIST = 64
 MAX_LINKS = 256  # links read from one page
 MAX_OUTPUT = 8 * 1024 * 1024  # bytes this crawler writes in all; it stops at the cap
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u061c]")
-SEEDS = ("/", "/robots.txt", "/sitemap.xml", "/.well-known/security.txt")
+# The discovery files first: with one request at a time, the links they list are queued before the
+# home page's links can fill the request budget.
+SEEDS = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/")
 
 
 def cap(value: object) -> str:
@@ -125,8 +127,9 @@ def main() -> int:
                 FetcherSession(
                     impersonate=None,
                     stealthy_headers=False,
-                    # identity: no compressed bodies, so a small response cannot inflate past the memory limit.
-                    headers={"Host": host, "User-Agent": "knight-crawler (authorized security test)", "Accept-Encoding": "identity"},
+                    # Compressed bodies stay allowed: asking for identity broke real servers (Juice Shop's /ftp
+                    # listing). A body that inflates past the container's memory limit ends this crawl, never Knight.
+                    headers={"Host": host, "User-Agent": "knight-crawler (authorized security test)"},
                     verify=False,
                     follow_redirects=False,
                     timeout=20,

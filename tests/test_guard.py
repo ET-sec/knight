@@ -131,3 +131,38 @@ def test_real_guard_allows_only_the_approved_address():
         assert "3000/tcp open" not in _scan(name, address, "3000")  # dropped on halt
     finally:
         guard.stop(name)
+
+
+def test_the_dns_drop_comes_before_the_loopback_accept():
+    # Docker's embedded resolver listens on 127.0.0.11, a loopback address, so an accept for lo placed first would
+    # let a tool's DNS through, and Docker would forward it out past the firewall.
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "guard" / "guard.sh").read_text()
+    drop = text.index("iptables -A OUTPUT -d 127.0.0.11 -j DROP")
+    assert drop < text.index("$t -A OUTPUT -o lo -j ACCEPT")
+    assert drop > text.index("$t -F\n")  # after the flush, or the flush would remove it
+
+
+def _lookup(network, name="example.com"):
+    return subprocess.run(
+        ["docker", "run", "--rm", "--network", network, "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
+         "--entrypoint", "nslookup", guard.image_tag(), name],
+        capture_output=True, text=True, timeout=90, check=False,
+    )
+
+
+@live
+def test_real_guard_on_the_egress_network_blocks_dns():
+    guard.ensure_image()
+    guard.ensure_egress_network()
+    control = _lookup(guard.EGRESS_NETWORK)
+    if control.returncode != 0:
+        pytest.skip(f"Docker cannot resolve external names here even without a guard: {control.stdout.strip()[-200:]}")
+    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, "knight-test-dns-guard", "g", "lab-001")
+    try:
+        blocked = _lookup(f"container:{name}")
+        assert blocked.returncode != 0, blocked.stdout
+        assert "Address" not in blocked.stdout.split("example.com", 1)[-1]
+    finally:
+        guard.stop(name)

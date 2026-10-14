@@ -1,0 +1,369 @@
+"""Edges of attaching a tool: profile bounds, image builds and labels, tools build, the pages view, the crawl parser's
+refusals, and the call order in run.py (the image is ready before any approval is spent or the gate is asked)."""
+
+import json
+import pathlib
+import subprocess
+
+import pytest
+import yaml
+
+from knight import approval, audit, cli, doctor, images, parse, profile, run, tools
+from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
+from test_tools import CRAWL, jsonl, needs_opa, page
+
+
+def scrapling_data():
+    return dict(profile.load("web", "scrapling", catalog_profile="fetch").data)
+
+
+def write_profile(tmp_path, data):
+    folder = tmp_path / "profiles" / "web"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "scrapling.fetch.yaml").write_text(yaml.safe_dump(data))
+
+
+# --- profile.py ---------------------------------------------------------------------
+
+
+def test_port_and_int_bounds_are_inclusive():
+    prof = profile.load("web", "scrapling", catalog_profile="fetch")
+    argv = prof.argv({"port": 65535, "max_pages": 500}, {"resolved_ip": "192.168.50.4", "target": "t", "limits.requests_per_second_per_target": "1"})
+    assert "65535" in argv and "500" in argv
+    with pytest.raises(profile.ProfileError, match="from 1 to 65535"):
+        prof.argv({"port": 65536}, {})
+
+
+def test_lane_and_profile_names_cannot_hold_dots():
+    with pytest.raises(profile.ProfileError, match="bad lane"):
+        profile.load("..", "nmap")
+    with pytest.raises(profile.ProfileError, match="bad lane"):
+        profile.load("scout", "nmap", catalog_profile="..")
+
+
+@pytest.mark.parametrize(
+    "mutate, message",
+    [
+        (lambda d: d.pop("build"), "exactly one of image"),
+        (lambda d: d.update(build=5), "must name one folder"),
+        (lambda d: d["inputs"].update({"Bad.Name": {"type": "int", "min": 1, "max": 2}}), "every input needs a type"),
+        (lambda d: d.update(inputs=[{"type": "port"}]), "every input needs a type"),
+        (lambda d: d["inputs"].update({"n": {"type": "int", "min": "1", "max": 5}}), "needs whole-number min and max"),
+        (lambda d: d["inputs"].update({"n": {"type": "int", "min": True, "max": 5}}), "needs whole-number min and max"),
+        (lambda d: d["argv_by_profile"].pop("https"), "values match argv_by_profile"),
+        (lambda d: d.update(resolve_argv=["other", "-sL", "{target}"]), "must start with scrapling"),
+    ],
+)
+def test_more_unsafe_profiles_are_refused(tmp_path, mutate, message):
+    data = scrapling_data()
+    data["inputs"] = dict(data["inputs"])
+    data["argv_by_profile"] = dict(data["argv_by_profile"])
+    mutate(data)
+    write_profile(tmp_path, data)
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("web", "scrapling", tmp_path, catalog_profile="fetch")
+
+
+# --- images.py ----------------------------------------------------------------------
+
+
+def box(tmp_path, name="box", files=None):
+    d = tmp_path / name
+    d.mkdir()
+    (d / "Dockerfile").write_text("FROM scratch\n")
+    for k, v in (files or {}).items():
+        (d / k).parent.mkdir(parents=True, exist_ok=True)
+        (d / k).write_text(v)
+    return d
+
+
+def test_the_tag_follows_names_and_boundaries_not_listing_order(tmp_path, monkeypatch):
+    d = box(tmp_path, files={"a": "bc", "sub/x.py": "1"})
+    first = images.tag("box", tmp_path)
+    (d / "a").rename(d / "a2")
+    assert images.tag("box", tmp_path) != first
+    box(tmp_path, "one", {"a": "bc"})
+    box(tmp_path, "two", {"ab": "c"})
+    assert images.tag("one", tmp_path).split(":")[1] != images.tag("two", tmp_path).split(":")[1]
+    real = pathlib.Path.rglob
+    monkeypatch.setattr(pathlib.Path, "rglob", lambda self, pat: list(reversed(list(real(self, pat)))))
+    (d / "a2").rename(d / "a")
+    assert images.tag("box", tmp_path) == first
+    assert images.tag("box", tmp_path) == "knight-box:" + images.source_sha256("box", tmp_path)[:16]
+
+
+def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeypatch):
+    d = box(tmp_path)
+    seen = []
+
+    def fake(cmd, **kw):
+        seen.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 1 if cmd[1] == "image" else 0, "", "")
+
+    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    tag = images.ensure("box", tmp_path)
+    full = images.source_sha256("box", tmp_path)
+    assert seen[0][0][:3] == ["/usr/bin/docker", "image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
+    cmd, kw = seen[1]
+    assert cmd == ["/usr/bin/docker", "build", "-q", "--label", f"knight.src={full}", "-t", tag, str(d)]
+    assert kw["timeout"] == 1800
+
+
+def test_a_failed_build_reports_the_end_of_stderr(tmp_path, monkeypatch):
+    box(tmp_path)
+    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "x" * 1000 + "END"))
+    with pytest.raises(images.ImageError, match="cannot build box: x{297}END; run docker build"):
+        images.ensure("box", tmp_path)
+
+
+# --- tools.py and cli.py ------------------------------------------------------------------
+
+
+def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
+    built = []
+    rows = [
+        {"status": "current", "builds": ["crawler"]},
+        {"status": "current", "builds": ["crawler"]},
+        {"status": "deprecated", "builds": ["old"]},
+        {"status": "planned", "builds": ["next"]},
+    ]
+    monkeypatch.setattr(tools, "rows", lambda root=None: rows)
+    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or "t")
+    assert tools.build() == [("crawler", "t"), ("guard", "t")] and built == ["crawler", "guard"]
+    monkeypatch.setattr(tools, "rows", lambda root=None: [])
+    assert tools.build() == [("guard", "t")]
+
+
+def test_runnable_looks_in_every_lane(monkeypatch):
+    asked = []
+
+    def load(lane, name, root=None, catalog_profile=None):
+        asked.append((lane, catalog_profile))
+        raise profile.ProfileError("x")
+
+    monkeypatch.setattr(tools.profile, "load", load)
+    tools.runnable("x", {"lanes": ["a", "b"], "profiles": {"p": "recon"}})
+    assert asked == [("a", "p"), ("b", "p")]
+
+
+def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
+    cli.main(["tools", "list"])
+    lines = capsys.readouterr().out.splitlines()
+    nmap = next(i for i, l in enumerate(lines) if l.startswith("nmap "))
+    assert "wrapped by" not in lines[nmap]
+    burp = next(i for i, l in enumerate(lines) if l.startswith("burp "))
+    assert lines[burp + 1].strip() == "runs as: nothing yet (no profile file)"
+
+
+def test_tools_build_failure_is_a_refusal(monkeypatch, capsys):
+    def broken(f, root=None):
+        raise images.ImageError("cannot build crawler: boom")
+
+    monkeypatch.setattr(tools.images, "ensure", broken)
+    assert cli.main(["tools", "build"]) == 2
+    assert "refuse: cannot build crawler: boom" in capsys.readouterr().err
+
+
+def write_done(home, run_id, name, pages):
+    d = home / "runs" / run_id
+    d.mkdir(parents=True, exist_ok=True)
+    (d / name).write_text(json.dumps({"pages": pages}))
+
+
+def pg(target, path, **kw):
+    return {"target": target, "path": path, "status": 200, "content_type": None, "title": None, "forms": [], **kw}
+
+
+def test_pages_merge_by_target_and_path_latest_wins_done_only(home, capsys):
+    write_done(home, "r", "1-scrapling-done.json", [pg("b", "/z"), pg("a", "/x", status=500)])
+    write_done(home, "r", "2-scrapling-done.json", [pg("a", "/x", status=200), pg("b", "/x")])
+    write_done(home, "r", "3-scrapling-refused.json", [pg("c", "/q")])
+    rows = run.pages("r")
+    assert [(p["target"], p["path"]) for p in rows] == [("a", "/x"), ("b", "/x"), ("b", "/z")]
+    assert rows[0]["status"] == 200
+    assert cli.main(["pages", "r"]) == 0
+    out = capsys.readouterr().out
+    assert "forms" not in out
+
+
+def test_pages_output_is_escaped(home, capsys):
+    write_done(home, "e", "1-x-done.json", [pg("a\x1b[2J", "/\x1b[31m")])
+    cli.main(["pages", "e"])
+    assert "\x1b" not in capsys.readouterr().out
+
+
+# --- parse.py -----------------------------------------------------------------------
+
+
+def one(**changes):
+    return parse.parse("scrapling_crawl_v1", jsonl(page(**changes)))[0]
+
+
+def test_status_bounds_and_path_bytes():
+    assert one(status=100)["status"] == 100 and one(status=599)["status"] == 599
+    with pytest.raises(parse.ParseError, match="not an HTTP status"):
+        one(status=600)
+    with pytest.raises(parse.ParseError, match="not an absolute printable path"):
+        one(path="/a\x7f")
+
+
+def test_form_methods():
+    assert one(forms=[{}])["forms"][0]["method"] == "get"
+    assert one(forms=[{"method": "delete"}])["forms"][0]["method"] == "delete"
+
+
+def test_lists_of_exactly_the_cap_and_pages_at_the_cap_are_kept(monkeypatch):
+    assert len(one(scripts=["/a.js"] * 64)["scripts"]) == 64
+    monkeypatch.setattr(parse, "MAX_PAGES", 2)
+    assert len(parse.parse("scrapling_crawl_v1", jsonl(page(), page(path="/a")))) == 2
+
+
+def test_server_and_location_are_cleaned_and_typed():
+    r = one(server="nginx\x1b[2J", location="/x\x1b")
+    assert r["server"] == "nginx[2J" and r["location"] == "/x"
+    with pytest.raises(parse.ParseError, match="server is not text"):
+        one(server=5)
+
+
+def test_deep_nesting_is_a_parse_error():
+    with pytest.raises(parse.ParseError, match="not JSON"):
+        parse.parse("scrapling_crawl_v1", b"[" * 100000 + b"\n")
+
+
+def test_output_of_exactly_the_input_cap_is_read():
+    data = jsonl(page())
+    data = data + b"\n" * (parse.MAX_INPUT - len(data))
+    assert len(parse.parse("scrapling_crawl_v1", data)) == 1
+
+
+# --- run.py -------------------------------------------------------------------------
+
+
+@needs_opa
+def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified, home, docker, monkeypatch):
+    calls = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: calls.append(folder) or f"knight-{folder}:{len(calls)}")
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert calls == ["crawler"] and "knight-crawler:1" in docker.calls[-1]
+
+    def broken(folder, root=None):
+        raise images.ImageError("no")
+
+    monkeypatch.setattr(run.images, "ensure", broken)
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert json.loads(result.record.read_text())["image"] == "build:crawler"
+
+
+# --- parse.py: format characters, paths and links that leave the origin ---------------------
+
+
+@pytest.mark.parametrize("char", [" ", " ", "​", "‏", "﻿", "؜", "‮", "⁦"])
+def test_format_and_separator_characters_are_stripped(char):
+    assert parse.clean(f"a{char}b") == "ab"
+    assert one(title=f"Ho{char}me")["title"] == "Home"
+
+
+@pytest.mark.parametrize("path", ["//x", "//evil.example/a", "/a\\b", "\\\\host\\x", "/a\x7f"])
+def test_a_path_with_two_leading_slashes_a_backslash_or_del_is_refused(path):
+    with pytest.raises(parse.ParseError, match="not an absolute printable path"):
+        one(path=path)
+
+
+def test_a_path_with_one_leading_slash_and_a_query_is_kept():
+    assert one(path="/a/b?x=1&y=%2F")["path"] == "/a/b?x=1&y=%2F"
+
+
+OFF_ORIGIN = ["http://evil.example/x", "https://10.0.0.5:3000/x", "//evil.example/x", "/a\\b", "javascript:alert(1)", "data:text/html,x", "JavaScript:x", "mailto:a@b.test"]
+ON_ORIGIN = ["/abs/path?x=1", "rel/path", "../up", "?q=1", "x.js"]
+
+
+@pytest.mark.parametrize("value", OFF_ORIGIN)
+def test_a_link_off_the_origin_is_dropped_from_location_forms_and_scripts(value):
+    r = one(location=value, forms=[{"action": value, "method": "post"}], scripts=[value, "/kept.js"])
+    assert r["location"] is None
+    assert r["forms"][0]["action"] is None and r["forms"][0]["method"] == "post"
+    assert r["scripts"] == ["/kept.js"]
+
+
+@pytest.mark.parametrize("value", ON_ORIGIN)
+def test_a_relative_or_absolute_path_link_is_kept(value):
+    r = one(location=value, forms=[{"action": value}], scripts=[value])
+    assert r["location"] == value and r["forms"][0]["action"] == value and r["scripts"] == [value]
+
+
+@pytest.mark.parametrize("pages", [True, 1.0, "1", None])
+def test_the_summary_page_count_must_be_an_int(pages):
+    data = (json.dumps(page()) + "\n" + json.dumps({"kind": "summary", "pages": pages}) + "\n").encode()
+    with pytest.raises(parse.ParseError, match="summary's page count"):
+        parse.parse("scrapling_crawl_v1", data)
+
+
+# --- run.py: the image is ready before any approval or gate ------------------------------------
+
+
+@pytest.fixture
+def allow_all(monkeypatch):
+    asked = []
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(True, []))
+    monkeypatch.setattr(audit, "stop_containers", lambda e, lane=None: [])
+    return asked
+
+
+def test_a_failing_build_refuses_before_the_approval_or_the_gate_and_spends_no_nonce(verified, home, docker, exploit_profile, allow_all, monkeypatch):
+    signed = _approve(verified, SCAN)
+    verified_approvals = []
+    real_verify = approval.verify
+    monkeypatch.setattr(approval, "verify", lambda *a, **k: verified_approvals.append(1) or real_verify(*a, **k))
+
+    def broken(self):
+        raise images.ImageError("cannot build crawler: no network")
+
+    real_image = profile.Profile.image
+    monkeypatch.setattr(profile.Profile, "image", property(broken))
+    result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused" and result.reasons == ["cannot build crawler: no network"]
+    assert verified_approvals == [] and allow_all == [] and docker.calls == [] and docker.guards == []
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    # The same approval still works once the image builds. (Never monkeypatch.undo() here: it would drop the
+    # fake Docker and the temporary KNIGHT_HOME too, and the call would run for real.)
+    monkeypatch.setattr(profile.Profile, "image", real_image)
+    assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
+
+
+def test_the_image_is_built_before_the_gate_is_asked(verified, home, docker, allow_all, monkeypatch):
+    order = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: order.append("build") or "knight-crawler:x")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: order.append("gate") or run.gate.Decision(True, []))
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert order[0] == "build" and order.count("build") == 1 and "gate" in order
+
+
+def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
+    def build_then_halt(folder, root=None):
+        audit.halt("lab-001", "drill", "tester")
+        return "knight-crawler:x"
+
+    monkeypatch.setattr(run.images, "ensure", build_then_halt)
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons == ["engagement halted by kill switch before the tool started"]
+    assert docker.guards == [] and all("-sL" in c for c in docker.calls)
+
+
+def test_a_lane_stop_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: stopped.append("lane web stopped: drill") or "knight-crawler:x")
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2], lane_stopped=lambda: stopped[0] if stopped else None)
+    assert result.status == "refused" and result.reasons == ["lane web stopped: drill"]
+    assert docker.guards == [] and all("-sL" in c for c in docker.calls)
