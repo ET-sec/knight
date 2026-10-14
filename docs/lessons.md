@@ -1,0 +1,93 @@
+# Build lessons
+
+Status: living record, newest entries first within each section. Started 2026-10-14 and back-filled from the commits of 2026-10-13.
+
+Acronyms: Open Policy Agent (OPA), American Standard Code for Information Interchange (ASCII), Domain Name System (DNS), Internationalized Domain Names in Applications (IDNA), Internet Protocol (IP), Internet Protocol version 4 and 6 (IPv4, IPv6), identifier (ID), pull request (PR), time of check to time of use (TOCTOU), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), architecture decision record (ADR), Request for Comments (RFC).
+
+This page explains why Knight looks the way it does. Each entry is a problem found while building it, what it could have caused, how it was fixed, and the principle it taught. The principles come first, because most of the odd-looking details in the code trace back to one of them.
+
+## How problems are found
+
+Build steps since the attack graph get this review before they merge (earlier steps had a five-reviewer pass):
+
+1. A test fails, in the unit tests or against the practice lab. An attack is tried on purpose, such as a forged record or a look-alike name. A sentence on a page is held against the code. And in mutation testing a guard is broken on purpose, to see whether a test notices.
+2. Every finding is fixed, then a second, smaller round (two reviewers) reviews the fixes. Fixes introduce their own bugs often enough that this round is not optional (see entry G4).
+3. A security problem outside the step's scope gets a pull request of its own with its own tests, so a gate change is never buried inside a feature.
+
+## Principles
+
+| # | Principle | Why | Where it shows |
+|---|-----------|-----|----------------|
+| P1 | **Fail closed.** If something cannot be checked, nothing runs or nothing is built. | A safety tool that silently continues on bad input is worse than one that stops, because nobody notices. | The gate's default `allow := false`; `knight graph` raising instead of skipping a bad record |
+| P2 | **Code decides; a model only advises.** | Model output is not reproducible, and planted text in a target can steer a model. A formula and a fixed tie-break give the same plan every time and can be recomputed by hand. | [ADR 0010](decisions/0010-deterministic-selector.md), [how-knight-decides.md](how-knight-decides.md) |
+| P3 | **Trust only what the audit chain vouches for.** | Files on disk can be edited. A record counts only if the chain names it and its hash still matches. | `graph.py` reads and verifies the chain first, then reads only the records the chain names |
+| P4 | **IDs are built from trusted inputs only.** | Anything a target writes (banners, product names) can carry instructions or collide with other names. IDs use the gate-approved target, a parsed IP address, a port number and a protocol from a fixed list. | `service:juice-shop.lab.test@172.18.0.2:3000/tcp` |
+| P5 | **Canonicalize the way the gate does, in one place.** | If two parts of the system disagree on whether two spellings are the same host, one of them can be fooled. | `canonical_target` in `graph.py`, `canonical` in `gate.rego` |
+| P6 | **Check what you use, from one read.** | Reading a file twice (once to check, once to use) leaves a gap where it can change in between, the TOCTOU pattern. | `audit.verified_entries` verifies the same text the graph builds from |
+| P7 | **Allow and deny must agree.** | The gate computes `allow` as a list of required conditions and `deny` as a separate list of reasons. If one condition is in `deny` but not in `allow`, a call can be allowed while a refusal reason is still printed. | `scope_targets_ascii` sits in both |
+| P8 | **Every guard has a test that fails without it.** | A guard nobody tests can be deleted in a refactor and nothing turns red. Mutation testing finds these. | `tests/test_graph.py`, the gate's 100% coverage floor |
+| P9 | **Docs claim only what is built and tested.** | An overclaim in a security document is a false statement to whoever reads it. | "Built and tested" stands only beside a named test |
+| P10 | **Authority is short-lived.** | A stolen approval or credential should expire before it is useful. | Approvals live 10 minutes (30 at most); run credentials 15 minutes, renewed every 10 after checks |
+
+## Issue log
+
+### Gate
+
+**G4. A fix that failed open (2026-10-13, caught before merge).** The first version of the ASCII fix (G3) made scope entries match only when they were ASCII. That was right for targets, but an `excluded` or `flagged_decoys` entry written with a non-ASCII letter then matched nothing, so the exclusion silently stopped working and the call was allowed. The fix: a non-ASCII entry in any of those lists fails `valid_entry`, which refuses the whole scope. Principle P1. Lesson: when a fix makes a match stricter, check every list that uses the match. Stricter matching on an allow list is safe, and on a deny list it is fail-open. Tests: `test_non_ascii_exclusion_refuses_the_scope`, `test_non_ascii_decoy_refuses_the_scope`.
+
+**G3. A look-alike name passed the gate (2026-10-13).** The gate lower-cases targets with OPA's `lower()`. Some non-ASCII letters lower-case to plain ASCII: the Turkish dotted capital I (U+0130) becomes `i`, and the Kelvin sign (U+212A) becomes `k`. So a call to `juİce-shop` matched the in-scope name `juice-shop`, while DNS would look up the name's internationalized (IDNA) form, a different host. The fix: targets in calls, scopes and signed approvals must be ASCII; an internationalized name is written in its `xn--` form. Principle P5. Tests: `test_look_alike_non_ascii_target_denied`, `test_signoff_for_non_ascii_look_alike_rejected`.
+
+**G2. Allowed with a refusal reason (2026-10-13).** With `targets: ["juice-shop", "juİce-shop"]`, the ASCII entry matched, so `allow` was true, while `deny` still listed the non-ASCII entry. The fix: `scope_targets_ascii` is now a condition of `allow` as well as a reason in `deny`. Principle P7. Test: `test_mixed_scope_with_a_non_ascii_target_denied`.
+
+**G1. An out-of-scope call refused by DNS, not by the gate (2026-10-13).** Found while testing for real in M1: an out-of-scope name failed DNS resolution before the gate saw it, so the refusal did not say it was out of scope. A refusal with the wrong reason misleads the operator and hides which control worked. The run loop now asks the gate by name before any lookup, and the M1 exit test checks that the reason "is not in scope" lands in the audit chain (`tests/test_m1_exit.py`).
+
+### Attack graph
+
+**A9. A hash that changed with the clock (2026-10-13).** The graph's hash covered evidence hashes, and nmap writes a timestamp into its output. Two scans with identical findings therefore gave different hashes. Both behaviours are useful, so the graph has two: `sha256` (facts plus evidence, what the selector will record) and `facts_sha256` (facts only, the same across scan times). The lab fixture's `facts_sha256` is pinned in a test, so any change to the graph's shape is deliberate.
+
+**A8. Guards nobody tested (2026-10-13).** Mutation testing broke 30 guards in the first round and 21 of those changes went unnoticed by the tests; a second round broke 49 guards in the hardened code and 9 went unnoticed. Examples: removing the check that an asset's target matches the call, removing the run ID cross-check, keeping evidence in arrival order instead of sorted. Each now has a test. Principle P8.
+
+**A7. Malformed records crashed (2026-10-13).** A record whose body was a list, an asset without an address, or deeply nested JSON raised a Python traceback with exit code 1, the same code as "no facts". A script could not tell broken from empty. Every bad shape now raises a clear refusal with exit code 2. Principle P1.
+
+**A6. A path out of the runs folder (2026-10-13).** The run ID from a chain entry was cleaned with a character substitution that kept `.` and `..`, so a forged entry with run ID `..` read a file outside `runs/`. The graph now applies the same rule as `knight run`: letters, digits, dot, dash and underscore, and never `.` or `..`.
+
+**A5. The chain was read twice (2026-10-13).** The graph verified the chain, then read it again to build. Anything appended between the two reads was used unchecked. `audit.verified_entries` now checks and returns one read. Principle P6.
+
+**A4. Evidence was cited but not checked (2026-10-13).** The graph checked that an evidence hash looked like a hash, not that the file existed or still matched. It now re-hashes every evidence file it cites, and checks that each chain entry's target and evidence hash agree with its record.
+
+**A3. One address could hide another (2026-10-13).** Services were keyed by name and port. If `api.lab.test` resolved to one address with port 443 open and later to another with 443 closed, the graph kept one service, closed, and the open port disappeared. The address is now part of the service ID, which is why IDs look like `service:<target>@<address>:<port>/<protocol>`.
+
+**A2. One machine, two nodes (2026-10-13, two rounds).** The gate treats `juice-shop.lab.test` and `JUICE-SHOP.lab.test.` as the same target, but the graph did not, so one machine became two nodes and the hash changed. More spellings turned up later: `::ffff:127.0.0.1` (an IPv4 address written as IPv6) and IPv6 zone suffixes such as `fe80::1%eth0`, which also let free text into an ID. The graph now uses the gate's canonical form, unmaps IPv4-mapped addresses, refuses zones, and refuses non-ASCII names. Principles P4 and P5.
+
+**A1. A claim stronger than the code (2026-10-13).** The first draft said editing any file under `$KNIGHT_HOME` could not change the graph. The audit chain lives in that same folder and is not signed, so someone who can write there can append a matching entry. The docs now say that editing or planting a run record alone cannot change a fact, and name the open gap: anchoring the chain head outside the machine. Principle P9.
+
+### Run loop, approvals and state (M1)
+
+**R5. Approvals lived too long (2026-10-13).** Approvals defaulted to 15 minutes with a 24 hour cap, far longer than the gap between signing and the job claim. They now default to 10 minutes, 30 at most; signing refuses a longer lifetime and verify refuses a longer expiry even with a valid signature. Test: `test_expiry_past_the_cap_is_refused_even_when_signed`. Principle P10.
+
+**R4. Two runs could spend one approval (2026-10-13).** Two runs starting at once could both use the same one-time approval. Now exactly one runs and the other is refused and recorded. Test: `test_two_runs_racing_on_one_approval_run_once`.
+
+**R3. Concurrent writers lost audit entries (2026-10-13).** Two writers creating the same state folder at once could fail, and an entry was lost. Folder creation now tolerates another writer, and the chain is appended under an exclusive lock. Test: `test_concurrent_writers_never_fork_the_chain`.
+
+**R2. State readable by other users (2026-10-13).** The runs folder was created readable by other local users. Every state folder is now created owner-only, the approval ledger file is created owner-only, and `knight doctor` checks the state folder and the ledger.
+
+**R1. An unquoted date crashed signing (2026-10-13).** YAML reads an unquoted timestamp as a date object, which canonical JSON cannot encode, so signing crashed. Signing now refuses it and says to quote the value. Lesson: hand-written YAML can change a value's type without warning, so check types before signing or hashing. Test: `test_an_unquoted_window_time_is_refused`.
+
+### Repository
+
+**S1. A public IP address in a test (2026-10-13, M1, caught before commit).** The pre-commit secret scan flagged a public IP address in a test. Tests now use private and documentation ranges (RFC 1918, RFC 5737) and lab names only, and the `public-ipv4` rule in `.gitleaks.toml` enforces it.
+
+## Why things look the way they do
+
+- **Why do service IDs carry an `@address`?** Entry A3. Without it, one address could hide another.
+- **Why are there two graph hashes?** Entry A9. One proves the exact inputs, the other compares facts across scans.
+- **Why must targets be ASCII?** Entries G3 and A2. Lower-casing turns some non-ASCII letters into ASCII ones, which lets a look-alike match an in-scope name.
+- **Why does the gate have both `allow` and `deny`?** `allow` is a short list of conditions that must all hold, which is easy to audit. `deny` lists every reason a call failed, for the operator. Entry G2 is why they must agree.
+- **Why is the model only an advisor?** Principle P2 and ADR 0010.
+- **Why will the advisor see `asset#N` and not the IDs?** In the design (ADR 0010), the harness maps references to IDs, so the model never receives a hostname a target supplied. The advisor is not built yet.
+- **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
+
+## Open items
+
+- The audit chain is not signed or anchored outside the machine, so someone who can rewrite it can still plant facts (threat model 4.7, Gap).
+- Diagrams are re-rendered at release, not per change.

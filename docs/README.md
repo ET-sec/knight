@@ -12,6 +12,7 @@ Status: design. The policy gate, scope and approval signing, `knight doctor`, th
 | A scope to write | The [scope file specification](scope.md) and the [example scope](../examples/scope/lab.yaml) |
 | A model to choose | [Choosing a model](models.md), before a first run |
 | A change to make | The [security checklist](security-checklist.md) and [maintenance](maintenance.md) |
+| Wondering why something is built the way it is | [Build lessons](lessons.md): every problem found so far, its fix and the principle behind it |
 | A governance or audit review | The [GRC overview](grc.md), then [LIMITATIONS.md](../LIMITATIONS.md) |
 | A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
 
@@ -35,6 +36,7 @@ Status: design. The policy gate, scope and approval signing, `knight doctor`, th
 | [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
 | [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
+| [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
 | [research/](research/) | The market, threat, regulatory and agent-security research behind the design (reports 01 to 05 and the synthesis) |
 
