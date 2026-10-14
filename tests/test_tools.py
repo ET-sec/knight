@@ -128,8 +128,11 @@ def test_a_folder_without_a_dockerfile_or_with_a_link_is_refused(tmp_path):
         images.tag("box", tmp_path)
     (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
     (tmp_path / "box" / "link").symlink_to("/etc/passwd")
-    with pytest.raises(images.ImageError, match="symbolic link"):
+    with pytest.raises(images.ImageError, match="holds a symbolic link"):
         images.tag("box", tmp_path)
+    (tmp_path / "alias").symlink_to(tmp_path / "box")
+    with pytest.raises(images.ImageError, match="alias is a symbolic link"):
+        images.tag("alias", tmp_path)
 
 
 def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
@@ -137,10 +140,14 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
     (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
     calls = []
     answers = {"inspect": 1, "build": 0}
+    full = images.source_sha256("box", tmp_path)
 
     def fake(cmd, **kw):
         calls.append(cmd[1])
-        return subprocess.CompletedProcess(cmd, answers[cmd[1] if cmd[1] != "image" else "inspect"], "", "boom")
+        if cmd[1] == "build":
+            assert cmd[cmd.index("--label") + 1] == f"knight.src={full}"
+        # A present image answers with its knight.src label.
+        return subprocess.CompletedProcess(cmd, answers[cmd[1] if cmd[1] != "image" else "inspect"], full if cmd[1] == "image" else "", "boom")
 
     monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
@@ -193,8 +200,9 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
     monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
-    assert built == ["crawler"]
+    assert built == ["crawler", "guard"]
     assert "crawler: knight-crawler:x" in capsys.readouterr().out
+    monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert cli.main(["tools", "build"]) == 0
     assert "no tool builds" in capsys.readouterr().out
@@ -219,6 +227,7 @@ def test_the_parser_keeps_typed_fields_only():
     [
         (jsonl(page(path="http://evil.example/")), "not an absolute printable path"),
         (jsonl(page(path="/a b")), "not an absolute printable path"),
+        (jsonl(page(path="//evil.example/x")), "not an absolute printable path"),
         (jsonl(page(path="/" + "a" * 300)), "not an absolute printable path"),
         (jsonl(page(status=99)), "not an HTTP status"),
         (jsonl(page(status="200")), "not an HTTP status"),
@@ -320,5 +329,45 @@ def test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder(verified, home):
     assert paths["/"]["title"] == "OWASP Juice Shop"
     assert paths["/ftp"]["status"] == 200
     assert "/robots.txt" in paths
+    assert paths["/ftp/incident-support.kdbx"]["status"] == 200
     # Every page is on the one origin the gate approved.
     assert all(p["target"] == "juice-shop.lab.test" and p["path"].startswith("/") for p in result.pages)
+
+
+def test_the_crawler_image_has_no_shell_and_no_pip():
+    text = (ROOT / "crawler" / "Dockerfile").read_text()
+    for gone in ("/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash", "site-packages/pip ", "/usr/local/bin/pip*"):
+        assert gone in text
+
+
+@live
+def test_the_built_crawler_image_has_no_shell_and_no_pip():
+    tag = images.ensure("crawler")
+    probe = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/python", tag, "-c",
+         "import importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash') if os.path.exists(p)], importlib.util.find_spec('pip'))"],
+        capture_output=True, text=True, check=True,
+    )
+    assert probe.stdout.strip() == "[] None"
+
+
+def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, monkeypatch):
+    (tmp_path / "box").mkdir()
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    calls = []
+    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(cmd[1]) or subprocess.CompletedProcess(cmd, 0, "someone-else\n" if cmd[1] == "image" else "", ""))
+    images.ensure("box", tmp_path)
+    assert calls == ["image", "build"]
+
+
+def test_cached_bytecode_or_a_dockerignore_in_a_build_folder_is_refused(tmp_path):
+    (tmp_path / "box" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "box" / "__pycache__" / "x.pyc").write_bytes(b"x")
+    with pytest.raises(images.ImageError, match="holds __pycache__"):
+        images.tag("box", tmp_path)
+    shutil.rmtree(tmp_path / "box" / "__pycache__")
+    (tmp_path / "box" / ".dockerignore").write_text("*\n")
+    with pytest.raises(images.ImageError, match="holds .dockerignore"):
+        images.tag("box", tmp_path)

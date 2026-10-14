@@ -20,7 +20,8 @@ from typing import Any
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
-CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f‪-‮⁦-⁩]")
+# Control, format, zero-width, separator and direction characters: none belongs in a field a person reads.
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
 
 
 class ParseError(Exception):
@@ -93,7 +94,8 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
 
 MAX_PAGES = 500
 MAX_ITEMS = 64
-PATH = re.compile(r"^/[\x21-\x7e]*$")
+# One leading slash: "//host/x" would name another host.
+PATH = re.compile(r"^/(?!/)[\x21-\x5b\x5d-\x7e]*$")  # no backslash either: some servers read it as a slash
 
 
 def _text(value: Any, name: str, line: int) -> str | None:
@@ -102,6 +104,13 @@ def _text(value: Any, name: str, line: int) -> str | None:
     if not isinstance(value, str):
         raise ParseError(f"crawl line {line}: {name} is not text")
     return clean(value)
+
+
+def _local(value: str | None) -> str | None:
+    """A link the page holds, kept only when it stays on this origin: no scheme, no host, no backslash."""
+    if value is None or "://" in value or value.startswith("//") or "\\" in value or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
+        return None
+    return value
 
 
 def _list(value: Any, name: str, line: int) -> list[Any]:
@@ -115,7 +124,10 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
 
     The output repeats what the target sent, so every field is taken by name,
     typed, cleaned and capped, and anything else is refused. A page path must
-    be an absolute path in printable ASCII, so it can never name another host.
+    be an absolute path in printable ASCII with one leading slash and no
+    backslash, so it can never name another host, and a link the page holds
+    (a form action, a redirect, a script) is kept only when it stays on the
+    origin.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"crawl output is larger than {MAX_INPUT} bytes")
@@ -149,7 +161,7 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
                 raise ParseError(f"crawl line {n}: a form is not a mapping")
             method = _text(f.get("method"), "method", n) or "get"
             forms.append({
-                "action": _text(f.get("action"), "action", n),
+                "action": _local(_text(f.get("action"), "action", n)),
                 "method": method if method in ("get", "post", "put", "patch", "delete") else "other",
                 "inputs": [x for x in (_text(i, "input", n) for i in _list(f.get("inputs", []), "inputs", n)) if x],
             })
@@ -158,15 +170,15 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
             "status": status,
             "content_type": _text(doc.get("content_type"), "content_type", n),
             "server": _text(doc.get("server"), "server", n),
-            "location": _text(doc.get("location"), "location", n),
+            "location": _local(_text(doc.get("location"), "location", n)),
             "title": _text(doc.get("title"), "title", n),
             "forms": forms,
-            "scripts": [x for x in (_text(i, "script", n) for i in _list(doc.get("scripts", []), "scripts", n)) if x],
+            "scripts": [x for x in (_local(_text(i, "script", n)) for i in _list(doc.get("scripts", []), "scripts", n)) if x],
             "basis": {"status": "observed", "content_type": "observed", "title": "observed", "forms": "observed"},
         })
         if len(records) > MAX_PAGES:
             raise ParseError(f"crawl output holds more than {MAX_PAGES} pages")
-    if summary is None or summary.get("pages") != len(records):
+    if summary is None or type(summary.get("pages")) is not int or summary["pages"] != len(records):
         raise ParseError("crawl output has no summary, or the summary's page count does not match its pages")
     return records
 

@@ -31,21 +31,30 @@ def _folder(name: str, root: Path | None = None) -> Path:
     if not FOLDER.fullmatch(name):
         raise ImageError(f"build folder {name!r} must be one folder name")
     path = (root or repo_root()) / name
+    if path.is_symlink():
+        raise ImageError(f"build folder {name} is a symbolic link; make it a real folder in the repository")
     if not (path / "Dockerfile").is_file():
         raise ImageError(f"build folder {name} has no Dockerfile; add one, or fix `build` in the profile")
     return path
 
 
-def tag(name: str, root: Path | None = None) -> str:
-    """`knight-<folder>:<first 16 hex of the folder hash>`. Symbolic links are refused, so the hash covers what Docker reads."""
+def source_sha256(name: str, root: Path | None = None) -> str:
+    """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused."""
     path = _folder(name, root)
     digest = hashlib.sha256()
-    for f in sorted(p for p in path.rglob("*") if "__pycache__" not in p.parts):
+    for f in sorted(path.rglob("*")):
+        if "__pycache__" in f.parts or f.name == ".dockerignore":
+            raise ImageError(f"build folder {name} holds {f.relative_to(path)}; Docker would read files the hash leaves out, so delete it")
         if f.is_symlink():
             raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}; replace it with a real file so the hash covers what Docker reads")
         if f.is_file():
             digest.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes() + b"\0")
-    return f"knight-{name}:{digest.hexdigest()[:16]}"
+    return digest.hexdigest()
+
+
+def tag(name: str, root: Path | None = None) -> str:
+    """`knight-<folder>:<first 16 hex of the folder hash>`; the full hash goes in the image's `knight.src` label."""
+    return f"knight-{name}:{source_sha256(name, root)[:16]}"
 
 
 def ensure(name: str, root: Path | None = None) -> str:
@@ -53,11 +62,14 @@ def ensure(name: str, root: Path | None = None) -> str:
     docker = shutil.which("docker")
     if docker is None:
         raise ImageError("`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor")
-    wanted = tag(name, root)
-    have = subprocess.run([docker, "image", "inspect", wanted], capture_output=True, check=False)
-    if have.returncode != 0:
+    full = source_sha256(name, root)
+    wanted = f"knight-{name}:{full[:16]}"
+    # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or a
+    # hand-tagged image is rebuilt, never run.
+    have = subprocess.run([docker, "image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted], capture_output=True, text=True, check=False)
+    if have.returncode != 0 or have.stdout.strip() != full:
         try:
-            built = subprocess.run([docker, "build", "-q", "-t", wanted, str(_folder(name, root))], capture_output=True, text=True, timeout=BUILD_SECONDS, check=False)
+            built = subprocess.run([docker, "build", "-q", "--label", f"knight.src={full}", "-t", wanted, str(_folder(name, root))], capture_output=True, text=True, timeout=BUILD_SECONDS, check=False)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
         if built.returncode != 0:

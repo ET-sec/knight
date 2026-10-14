@@ -20,19 +20,40 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import re
 import sys
 from urllib.parse import urljoin, urlsplit
 
-from scrapling.fetchers import FetcherSession
-from scrapling.spiders import Request, Response, Spider
 
 MAX_FIELD = 256
 MAX_LIST = 64
+MAX_LINKS = 256  # links read from one page
+MAX_OUTPUT = 8 * 1024 * 1024  # bytes this crawler writes in all; it stops at the cap
+UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u061c]")
 SEEDS = ("/", "/robots.txt", "/sitemap.xml", "/.well-known/security.txt")
 
 
 def cap(value: object) -> str:
-    return str(value or "")[:MAX_FIELD]
+    """Control, format and separator characters out first, so JSON escaping cannot grow a field."""
+    return UNSAFE.sub("", str(value or ""))[:MAX_FIELD]
+
+
+def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
+    """The path and query of a URL on this one origin, or None for any other place or a URL that does not parse."""
+    try:
+        parts = urlsplit(url)
+        url_port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    if parts.scheme != scheme or parts.hostname is None or parts.username is not None or parts.password is not None:
+        # Credentials in a link would let the page choose the crawler's Authorization header.
+        return None
+    if parts.hostname.strip("[]") != address or url_port != port:
+        return None
+    path = parts.path or "/"
+    if path.startswith("//") or "\\" in path:
+        return None
+    return path + (f"?{parts.query}" if parts.query else "")
 
 
 def args() -> argparse.Namespace:
@@ -47,6 +68,10 @@ def args() -> argparse.Namespace:
 
 
 def main() -> int:
+    # Imported here so the origin check can be tested without Scrapling installed.
+    from scrapling.fetchers import FetcherSession
+    from scrapling.spiders import Request, Response, Spider
+
     a = args()
     if not 1 <= a.port <= 65535 or not 1 <= a.max_pages <= 500 or not 0 < a.rate <= 10000:
         print("out of range: port must be 1 to 65535, max-pages 1 to 500, rate above 0 and at most 10000", file=sys.stderr)
@@ -56,27 +81,33 @@ def main() -> int:
     netloc = f"[{a.address}]:{a.port}" if ":" in a.address else f"{a.address}:{a.port}"
     origin = f"{a.scheme}://{netloc}"
     seen: set[str] = set()
+    queued: set[str] = set()
     pages = 0
+    written = 0
 
     def same_origin(url: str) -> str | None:
-        """The path and query of a URL on this origin, or None for any other place."""
-        parts = urlsplit(url)
-        if parts.scheme != a.scheme or parts.hostname is None:
-            return None
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-        if parts.hostname.strip("[]") != a.address or port != a.port:
-            return None
-        return (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        return origin_path(url, a.scheme, a.address, a.port)
+
+    def emit(record: dict) -> bool:
+        """Write one record unless the output budget is spent; False means stop."""
+        nonlocal written
+        line = json.dumps(record, sort_keys=True)
+        if written + len(line) + 1 > MAX_OUTPUT:
+            return False
+        print(line, flush=True)
+        written += len(line) + 1
+        return True
 
     class Crawl(Spider):
         name = "knight"
-        start_urls = [origin + s for s in SEEDS]
+        # The seeds count against max_pages like every other request.
+        start_urls = [origin + s for s in SEEDS][: a.max_pages]
         concurrent_requests = 1
         download_delay = 1.0 / a.rate
         autothrottle_enabled = True
         autothrottle_start_delay = 1.0 / a.rate
         logging_level = logging.WARNING
-        # Back off when the site pushes back, then move on: one retry, with the delay capped at 5 seconds, or two request intervals when the scope's rate is slower.
+        # Back off when the site pushes back, then move on: one retry, with the delay capped at 5 seconds.
         max_blocked_retries = 1
         autothrottle_max_delay = max(5.0, 2.0 / a.rate)
 
@@ -94,7 +125,8 @@ def main() -> int:
                 FetcherSession(
                     impersonate=None,
                     stealthy_headers=False,
-                    headers={"Host": host, "User-Agent": "knight-crawler (authorized security test)"},
+                    # identity: no compressed bodies, so a small response cannot inflate past the memory limit.
+                    headers={"Host": host, "User-Agent": "knight-crawler (authorized security test)", "Accept-Encoding": "identity"},
                     verify=False,
                     follow_redirects=False,
                     timeout=20,
@@ -130,22 +162,34 @@ def main() -> int:
                         "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
                     })
                 record["scripts"] = [cap(s) for s in response.css("script::attr(src)").getall()[:MAX_LIST]]
-                links = response.css("a::attr(href), link::attr(href)").getall() + record["scripts"]
+                links = (response.css("a::attr(href), link::attr(href)").getall() + record["scripts"])[:MAX_LINKS]
             elif path == "/robots.txt" and response.status == 200:
-                for line in response.body.decode("utf-8", "replace").splitlines()[:500]:
+                for line in response.body.decode("utf-8", "replace").splitlines()[:MAX_LINKS]:
                     key, _, value = line.partition(":")
                     if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
                         links.append(value.strip())
             elif path == "/sitemap.xml" and response.status == 200:
-                links = response.css("loc::text").getall()[:500]
+                links = response.css("loc::text").getall()[:MAX_LINKS]
             if headers.get("location"):
                 links.append(headers["location"])
-            print(json.dumps(record, sort_keys=True), flush=True)
+            if not emit(record):
+                # The output budget is spent: record nothing more and queue nothing more.
+                pages -= 1
+                a.max_pages = 0
+                return
             for link in links:
-                url = urljoin(origin + path, link.strip().split("#")[0])
-                if same_origin(url) not in (None, *seen) and pages < a.max_pages:
-                    yield Request(url, callback=self.parse)
+                try:
+                    url = urljoin(origin + path, link.strip().split("#")[0])
+                except ValueError:
+                    continue
+                target = same_origin(url)
+                # max_pages bounds requests, not just records: every queued URL counts.
+                if target is None or target in seen or target in queued or len(queued) + 1 > a.max_pages:
+                    continue
+                queued.add(target)
+                yield Request(url, callback=self.parse)
 
+    queued.update(s for s in SEEDS[: a.max_pages])
     Crawl().start()
     print(json.dumps({"kind": "summary", "pages": pages, "origin_port": a.port, "scheme": a.scheme}, sort_keys=True), flush=True)
     return 0

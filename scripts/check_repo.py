@@ -149,11 +149,22 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         # Where the tool comes from, so nobody mistakes someone else's code for Knight's or the reverse.
         if t["origin"] not in ("third_party", "in_house"):
             errors.append(f"catalog: {name} origin must be third_party or in_house, not {t['origin']}")
-        elif (t["origin"] == "in_house") != ("github.com/ET-sec/knight" in str(t["upstream"])):
+        elif (t["origin"] == "in_house") != (str(t["upstream"]).rstrip("/") == "https://github.com/ET-sec/knight"):
             errors.append(f"catalog: {name} origin {t['origin']} does not agree with upstream {t['upstream']}: in_house tools point upstream at github.com/ET-sec/knight, third_party tools at their own repository")
         wrapper = t.get("wrapper")
         if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
             errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
+        # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
+        # the harness reads the file (the rootless rule, the image), and the two must never drift.
+        for lane in t["lanes"]:
+            for f in sorted((ROOT / "profiles" / lane).glob(f"{name}.yaml")) + sorted((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")):
+                data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+                cp = data.get("catalog_profile")
+                want = (t.get("profiles") or {}).get(cp) if cp else t["class"]
+                if data.get("class") != want:
+                    errors.append(f"catalog: {f.relative_to(ROOT)} has class {data.get('class')}, the catalog says {want}")
+                if "build" in data and str(t.get("wrapper", "")).rstrip("/") != data["build"]:
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s wrapper folder")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
         if t["status"] == "current":
             for lane in t["lanes"]:

@@ -3,9 +3,9 @@
 `knight tools list` reads the catalog and the profile files: every tool with
 its status, lanes, origin (third party or in house), upstream repository, any
 wrapper folder of Knight's own code, and which profiles have a profile file
-the harness can run. `knight tools build` builds every image a profile builds
-from a folder in this repository (images.py), so the first call does not wait
-for a build.
+the harness can run. `knight tools build` builds the egress guard and every image a profile
+builds from a folder in this repository (images.py), so the first call does
+not wait for a build.
 """
 
 from __future__ import annotations
@@ -53,7 +53,11 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
+# Built from this repository for every call, whatever the tool.
+HARNESS_IMAGES = ("guard",)
+
+
 def build(root: Path | None = None) -> list[tuple[str, str]]:
-    """Build every image a runnable profile names under `build`; returns (folder, tag) pairs."""
-    folders = sorted({f for r in rows(root) for f in r["builds"]})
+    """Build the egress guard and every image a runnable profile names under `build`; returns (folder, tag) pairs."""
+    folders = sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
     return [(f, images.ensure(f, root)) for f in folders]

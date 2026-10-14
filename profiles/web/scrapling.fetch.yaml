@@ -16,7 +16,7 @@ build: crawler
 binary: /opt/knight/crawl.py
 upstream: https://github.com/D4Vinci/Scrapling
 license: BSD-3-Clause
-attack: [T1595.003, T1592]
+attack: [T1594, T1592]
 mode_input: scheme
 inputs:
   scheme: {type: enum, values: [http, https], default: http}

@@ -215,6 +215,7 @@ def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engag
     if network == guard.EGRESS_NETWORK:
         guard.ensure_egress_network()
     name = f"knight-resolve-{secrets.token_hex(4)}"
+    # Resolving uses the scout profile's pinned image or a build that already ran before the gate.
     proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement), name, 60)
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
@@ -287,6 +288,14 @@ def execute(
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane)
         result.record = write_record(result, extra)
         return result
+
+    # The image first, before any approval is checked or spent: a build can take minutes, and a
+    # halt or lane stop that lands during it must still stop the tool (checked again below).
+    try:
+        image = prof.image
+    except images.ImageError as exc:
+        return refuse([str(exc)])
+    extra["image"] = image
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
@@ -367,11 +376,6 @@ def execute(
     stopped_why = lane_stopped() if lane_stopped else None
     if stopped_why:
         return refuse([stopped_why])
-    try:
-        image = prof.image
-    except images.ImageError as exc:
-        return refuse([str(exc)])
-    extra["image"] = image
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     try:

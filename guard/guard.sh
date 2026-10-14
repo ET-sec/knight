@@ -14,6 +14,12 @@ for t in iptables ip6tables; do
   $t -P INPUT DROP
   $t -P FORWARD DROP
   $t -F
+done
+# Docker answers DNS on 127.0.0.11 inside this namespace and forwards it out,
+# which would give every tool a path past the firewall. The harness resolves
+# names before the tool starts, so the tool needs no DNS at all.
+iptables -A OUTPUT -d 127.0.0.11 -j DROP
+for t in iptables ip6tables; do
   $t -A OUTPUT -o lo -j ACCEPT
   $t -A INPUT -i lo -j ACCEPT
 done
