@@ -106,7 +106,9 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
             entry = json.loads(line)
         except ValueError as exc:
             raise AuditError(f"line {n + 1} is not JSON") from exc
-        if entry.get("seq") != n:
+        if not isinstance(entry, dict):
+            raise AuditError(f"line {n + 1} is not an entry")
+        if type(entry.get("seq")) is not int or entry["seq"] != n:
             raise AuditError(f"line {n + 1} has seq {entry.get('seq')}, expected {n}")
         if entry.get("prev") != prev:
             raise AuditError(f"entry {n} does not follow entry {n - 1}")

@@ -32,7 +32,9 @@ import base64
 import hashlib
 import ipaddress
 import json
+import os
 import re
+import stat
 import tomllib
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -56,6 +58,10 @@ TIERS = ("crown_jewel", "standard", "low")
 DEFAULT_TIER = "standard"
 # What the nmap profile runs when a call names no port profile.
 DEFAULT_PORT_PROFILE = "top100"
+# The gate's own patterns (policy/gate.rego), so the planner proposes only what the gate could allow.
+GATE_IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
+GATE_IPV6 = re.compile(r"[0-9a-f:.]+")
+GATE_HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 COST_KEY = re.compile(r"[a-z0-9_-]+/[a-z0-9_-]+/[a-z0-9_-]+")
 WEIGHT_KEYS = {"exploration_weight", "unreached_hops", "recon_likelihood", "recon_confidence", "tiers", "cost"}
 
@@ -150,6 +156,52 @@ def _network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None
     return net
 
 
+def _gate_canonical(value: str) -> str:
+    """The gate's `canonical`: lower case with one trailing dot removed, nothing more."""
+    low = value.lower()
+    return low[:-1] if low.endswith(".") else low
+
+
+def _gate_is_ip(value: str) -> bool:
+    return bool(GATE_IPV4.fullmatch(value)) or (":" in value and bool(GATE_IPV6.fullmatch(value)))
+
+
+def _gate_valid_entry(entry: Any) -> bool:
+    """The gate's `valid_entry`: an exclusion, decoy or resolved entry it can read."""
+    if not isinstance(entry, str) or not entry.isascii():
+        return False
+    c = _gate_canonical(entry)
+    if GATE_HOSTNAME.fullmatch(c) and not re.fullmatch(r"[0-9.]+", c):
+        return True
+    if not _gate_is_ip(c.split("/")[0]):
+        return False
+    try:
+        ipaddress.ip_network(c, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _gate_refuses_scope(sc: dict[str, Any]) -> str | None:
+    """Why the gate's `scope_lists_sound` would refuse every call against this scope, or None."""
+    excluded, decoys = sc.get("excluded"), sc.get("flagged_decoys")
+    if not isinstance(excluded, list) or not isinstance(decoys, list):
+        return "excluded and flagged_decoys must both be lists"
+    for e in excluded + decoys:
+        if not _gate_valid_entry(e):
+            return f"the exclusion or decoy entry {e!r} is not a hostname, IP address or range the gate can read"
+    resolved = sc.get("resolved", {})
+    if not isinstance(resolved, dict):
+        return "resolved must be a map of names to address lists"
+    for name, addrs in resolved.items():
+        if not isinstance(addrs, list):
+            return f"resolved addresses for {name!r} are not a list"
+        for a in addrs:
+            if not _gate_valid_entry(a) or not _gate_is_ip(_gate_canonical(a).split("/")[0]):
+                return f"the resolved address {a!r} for {name!r} is not an IP address or range the gate can read"
+    return None
+
+
 def _matches_one(target: str, entry: str) -> bool:
     net = _network(entry)
     if net is not None:
@@ -166,15 +218,13 @@ def _matches(target: str, entries: list[Any], resolved: Any = None) -> bool:
     scope's `resolved` map, so an excluded host is not proposed by its address.
     """
     resolved = resolved if isinstance(resolved, dict) else {}
+    # Every entry is text: _gate_refuses_scope refused the scope otherwise.
     for entry in entries:
-        if not isinstance(entry, str):
-            continue
         if _matches_one(target, entry):
             return True
-        if "/" in entry:
-            continue
         for name, addrs in resolved.items():
-            if isinstance(name, str) and isinstance(addrs, list) and graph.canonical_target(name) == graph.canonical_target(entry):
+            # The gate pairs a resolved name with an entry by its own canonical form, so this does too.
+            if isinstance(name, str) and isinstance(addrs, list) and _gate_canonical(name) == _gate_canonical(entry):
                 if any(isinstance(a, str) and _matches_one(target, a) for a in addrs):
                     return True
     return False
@@ -200,6 +250,14 @@ def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
         if "/" in entry:
             skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
             continue
+        if entry.isascii():
+            spelled = _gate_canonical(entry)
+            if _gate_is_ip(spelled) and graph._ip(spelled) is None:
+                skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
+                continue
+            if not _gate_is_ip(spelled) and not GATE_HOSTNAME.fullmatch(spelled):
+                skipped.append({"entry": entry, "why": "not a single host the gate accepts"})
+                continue
         target = graph.canonical_target(entry)
         if target in targets:
             continue
@@ -264,6 +322,9 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
 
 
 def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any]) -> dict[str, Any]:
+    refused = _gate_refuses_scope(sc)
+    if refused:
+        raise PlanError(f"the gate refuses every call against this scope: {refused}")
     targets, skipped = _targets(sc)
     rows = []
     for target in targets:
@@ -345,32 +406,64 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
     return _assemble(engagement, recorded)
 
 
+def _open_folder(parent_fd: int, name: str, where: Path) -> int:
+    """Open (creating if missing) an owner-only folder under parent_fd, never through a symbolic link."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    except OSError as exc:
+        if os.path.islink(where):
+            raise PlanError(f"{where} is a symbolic link; plans are written only to a real folder") from exc
+        raise PlanError(f"cannot open {where}: {exc}") from exc
+    if os.fstat(fd).st_mode & 0o077:
+        os.close(fd)
+        raise PlanError(f"{where} can be read or written by other users; make it owner-only (chmod 700)")
+    return fd
+
+
 def write(doc: dict[str, Any]) -> Path:
-    """Keep the plan under its hash. The same plan is stored once; a different file at that path is refused."""
-    plans = run.knight_home() / "plans"
-    folder = plans / audit._safe(doc["engagement"])
-    for level in (plans, folder):
-        if level.is_symlink():
-            raise PlanError(f"{level} is a symbolic link; plans are written only to a real folder")
-    run._private_dir(folder)
-    for level in (plans, folder):
-        if level.stat().st_mode & 0o077:
-            raise PlanError(f"{level} can be read or written by other users; make it owner-only (chmod 700)")
+    """Keep the plan under its hashes. The same plan is stored once; a different file at that path is refused.
+
+    Every folder and the file are opened relative to an open folder with
+    O_NOFOLLOW, so a symbolic link swapped in between a check and the write
+    cannot redirect it, and an existing path is read only if it is a regular file.
+    """
+    home = run._private_dir(run.knight_home())
+    plans, folder = home / "plans", home / "plans" / audit._safe(doc["engagement"])
     # The same plan can rest on recorded inputs that differ outside its hash (a
     # new signature over the same scope, a chain head moved by a refused call),
     # so the file name carries both hashes.
-    path = folder / f"{doc['sha256']}-{_hash(doc['recorded'])[:16]}.json"
+    name = f"{doc['sha256']}-{_hash(doc['recorded'])[:16]}.json"
+    path = folder / name
     data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
-    if path.is_symlink():
-        raise PlanError(f"{path} is a symbolic link; refused")
+    fds: list[int] = []
     try:
-        if path.exists():
-            if path.read_bytes() != data:
-                raise PlanError(f"{path} exists and holds something other than this plan")
+        fds.append(os.open(home, os.O_RDONLY | os.O_DIRECTORY))
+        fds.append(_open_folder(fds[-1], "plans", plans))
+        fds.append(_open_folder(fds[-1], folder.name, folder))
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fds[-1])
+        except FileExistsError:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fds[-1])
+            except OSError as exc:
+                raise PlanError(f"{path} is a symbolic link or cannot be read; refused") from exc
+            with os.fdopen(fd, "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    raise PlanError(f"{path} is not a regular file; refused") from None
+                if fh.read() != data:
+                    raise PlanError(f"{path} exists and holds something other than this plan") from None
             return path
-        run._write_private(path, data)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
     except OSError as exc:
         raise PlanError(f"cannot write {path}: {exc}") from exc
+    finally:
+        for fd in fds:
+            os.close(fd)
     return path
 
 
@@ -423,26 +516,33 @@ def check(doc: Any, pub: Path) -> list[str]:
 
 
 
-def against_chain(doc: dict[str, Any]) -> list[str] | None:
-    """Problems found by rebuilding the plan's graph and done jobs from the local audit chain at its recorded head.
+def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
+    """Rebuild the plan's graph and jobs done from the local audit chain at its recorded head.
 
-    None when this machine holds no audit chain for the engagement, so there is
-    nothing to compare with. Only call this on a plan that passed `check`.
+    Returns the problems found and `behind`, the number of chain entries
+    written after the plan was made: a plan that reproduces can still be
+    stale. None when this machine holds no audit chain for the engagement.
+    Only call this on a plan that passed `check`.
     """
     engagement, recorded = doc["engagement"], doc["recorded"]
     head = recorded["chain_head"]
     if not audit.chain_path(engagement).exists():
         return None
+    try:
+        now = graph.build(engagement)
+    except graph.GraphError as exc:
+        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0}
+    length = now["chain_head"]["seq"] + 1 if now["chain_head"] else 0
     if head is None:
-        if recorded["graph"]["nodes"] or recorded["done"]:
-            return ["the plan records facts but no audit chain entry they came from"]
-        return []
+        if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"]:
+            return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": length}
+        return {"problems": [], "behind": length}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
-        return ["the plan's chain head is not a sequence number and hash"]
+        return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0}
     try:
         g = graph.build(engagement, upto=head["seq"])
     except graph.GraphError as exc:
-        return [f"the audit chain cannot vouch for the plan's inputs: {exc}"]
+        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0}
     problems = []
     if g["chain_head"] != head:
         problems.append(f"audit chain entry {head['seq']} is not the one the plan was built from")
@@ -450,4 +550,4 @@ def against_chain(doc: dict[str, Any]) -> list[str] | None:
         problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
     if g["done"] != recorded["done"]:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
-    return problems
+    return {"problems": problems, "behind": length - head["seq"] - 1}

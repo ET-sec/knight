@@ -470,7 +470,7 @@ def test_a_broken_chain_is_refused(home, tmp_path, keys):
 
 def test_a_non_ascii_scope_entry_is_refused(home, tmp_path, keys):
     with pytest.raises(plan.PlanError, match="not ASCII"):
-        plan.compute({"scope": {"targets": ["juİce-shop.lab.test"]}, "done": [], "weights": plan.load_weights(), "advisor_proposals": []})
+        plain({"targets": ["ju\u0130ce-shop.lab.test"]})
 
 
 def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys):
@@ -531,7 +531,7 @@ def test_cli_refuses_incomplete_requests(home, capsys, argv, expected):
 
 def test_entries_that_are_not_text_are_ignored():
     w = plan.load_weights()
-    sc = {"targets": [7, None, "a.lab.test"], "excluded": [7], "flagged_decoys": [], "assets": [{"target": 7, "tier": "crown_jewel"}, "x"]}
+    sc = {"targets": [7, None, "a.lab.test"], "excluded": [], "flagged_decoys": [], "assets": [{"target": 7, "tier": "crown_jewel"}, "x"]}
     out = plan.compute({"scope": sc, "done": [], "weights": w, "advisor_proposals": []})
     assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top100/a.lab.test"]
     assert out["candidates"][0]["factors"]["tier"] == "standard"
@@ -570,6 +570,7 @@ def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
 
 def plain(sc, done=(), w=None):
     """compute() on a hand-built scope; the schema is not involved."""
+    sc = {"excluded": [], "flagged_decoys": [], **sc}
     return plan.compute({"scope": sc, "done": list(done), "weights": w or plan.load_weights(), "advisor_proposals": []})
 
 
@@ -586,7 +587,7 @@ def test_an_address_recorded_for_a_decoy_name_is_not_proposed():
 
 
 def test_resolved_addresses_of_other_names_do_not_exclude():
-    out = plain({"targets": ["10.20.0.7"], "excluded": ["db.internal", "10.9.0.0/16"], "resolved": {"other.internal": ["10.20.0.7"], "10.9.0.0/16": ["10.20.0.7"], "db.internal": "10.20.0.7"}})
+    out = plain({"targets": ["10.20.0.7"], "excluded": ["db.internal"], "resolved": {"other.internal": ["10.20.0.7"]}})
     assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top100/10.20.0.7"]
 
 
@@ -739,7 +740,7 @@ def test_a_plan_matches_the_chain_even_after_more_calls_ran(home, tmp_path, keys
     path = signed(tmp_path, keys)
     doc = plan.make("lab-001", path, keys[1])
     scan("top1000")
-    assert plan.against_chain(doc) == []
+    assert plan.against_chain(doc)["problems"] == []
 
 
 def test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain(home, tmp_path, keys):
@@ -749,25 +750,25 @@ def test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain(ho
     forged["done"] += [{"lane": "scout", "tool": "nmap", "target": "a.lab.test", "inputs": {"port_profile": p}} for p in ("top100", "top1000")]
     again = plan._assemble("lab-001", forged)
     assert plan.check(again, keys[1]) == []  # consistent with itself
-    assert plan.against_chain(again) == ["the recorded jobs done differ from those the audit chain gives at the plan's head"]
+    assert plan.against_chain(again)["problems"] == ["the recorded jobs done differ from those the audit chain gives at the plan's head"]
 
 
 def test_a_forged_graph_is_caught_by_the_chain(made):
     doc, _ = made
     forged = copy.deepcopy(doc["recorded"])
     forged["graph"]["nodes"] = []
-    assert plan.against_chain(plan._assemble("lab-001", forged)) == ["the recorded graph differs from the graph the audit chain gives at the plan's head"]
+    assert plan.against_chain(plan._assemble("lab-001", forged))["problems"] == ["the recorded graph differs from the graph the audit chain gives at the plan's head"]
 
 
 def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
     doc, _ = made
     bad = copy.deepcopy(doc)
     bad["recorded"]["chain_head"] = dict(bad["recorded"]["chain_head"], hash="0" * 64)
-    assert plan.against_chain(bad) == ["audit chain entry 0 is not the one the plan was built from"]
+    assert plan.against_chain(bad)["problems"] == ["audit chain entry 0 is not the one the plan was built from"]
     bad["recorded"]["chain_head"] = {"seq": 99, "hash": "0" * 64}
-    assert plan.against_chain(bad)[0].startswith("the audit chain cannot vouch for the plan's inputs: audit chain for 'lab-001' has no entry 99")
+    assert plan.against_chain(bad)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs: audit chain for 'lab-001' has no entry 99")
     bad["recorded"]["chain_head"] = {"seq": "0"}
-    assert plan.against_chain(bad) == ["the plan's chain head is not a sequence number and hash"]
+    assert plan.against_chain(bad)["problems"] == ["the plan's chain head is not a sequence number and hash"]
 
 
 def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
@@ -775,10 +776,10 @@ def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
     assert doc["recorded"]["chain_head"] is None
     assert plan.against_chain(doc) is None  # no chain here at all
     scan("top100")
-    assert plan.against_chain(doc) == []
+    assert plan.against_chain(doc)["problems"] == []
     forged = copy.deepcopy(doc)
     forged["recorded"]["done"] = [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
-    assert plan.against_chain(forged) == ["the plan records facts but no audit chain entry they came from"]
+    assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
 
 
 def test_cli_check_says_whether_the_chain_was_compared(home, tmp_path, keys, capsys):
@@ -807,9 +808,180 @@ def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
 def test_a_plan_that_cannot_be_written_is_a_refusal(home, tmp_path, keys, monkeypatch):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
 
-    def full(path, data):
-        raise OSError("disk full")
+    real_open = plan.os.open
 
-    monkeypatch.setattr(run, "_write_private", full)
+    def full(path, flags, *args, **kwargs):
+        if flags & plan.os.O_CREAT:
+            raise OSError(28, "disk full")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(plan.os, "open", full)
     with pytest.raises(plan.PlanError, match="cannot write .*disk full"):
+        plan.write(doc)
+
+
+# --- the edges of what a plan takes ----------------------------------------------------
+
+
+def test_tier_cap_is_exactly_1000():
+    plan.validate_weights(weights(tiers={"crown_jewel": "1000", "standard": "2", "low": "1"}))
+    with pytest.raises(plan.PlanError, match="at most 1000"):
+        plan.validate_weights(weights(tiers={"crown_jewel": "1000.000001", "standard": "2", "low": "1"}))
+
+
+def test_only_the_ipv4_mapped_block_is_read_as_ipv4():
+    assert plain({"targets": ["10.20.0.7"], "excluded": ["::ffff:0:0/96"]})["candidates"] == []
+    # NAT64 and other IPv6 ranges of the same length hold no IPv4 addresses.
+    assert len(plain({"targets": ["10.20.0.7"], "excluded": ["64:ff9b::a14:0/120"]})["candidates"]) == 1
+
+
+def test_any_one_resolved_address_is_enough_to_exclude():
+    out = plain({"targets": ["10.20.0.7"], "excluded": ["db.internal"], "resolved": {"db.internal": ["10.99.0.1", "10.20.0.7"]}})
+    assert out["candidates"] == []
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o705, 0o750])
+def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys, mode):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    run._private_dir(home)
+    (home / "plans").mkdir(mode=0o700)
+    (home / "plans").chmod(mode)
+    with pytest.raises(plan.PlanError, match="owner-only"):
+        plan.write(doc)
+
+
+def test_a_plans_folder_that_is_a_symlink_is_refused(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    run._private_dir(home)
+    (tmp_path / "other").mkdir(mode=0o700)
+    (home / "plans").symlink_to(tmp_path / "other")
+    with pytest.raises(plan.PlanError, match="symbolic link"):
+        plan.write(doc)
+
+
+def test_a_candidate_that_is_not_a_mapping_is_a_problem_not_a_crash(made):
+    doc, keys = made
+    problems = plan.check(mutated(doc, lambda d: d["candidates"].__setitem__(0, "x")), keys[1])
+    assert any(p.startswith("rank 1 differs when recomputed in ") and "the plan holds None" in p for p in problems)
+
+
+def test_a_plan_before_any_call_cannot_hold_graph_nodes_either(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    scan("top100")
+    forged = copy.deepcopy(doc)
+    forged["recorded"]["graph"]["nodes"] = [{"id": "vantage", "kind": "vantage"}]
+    assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
+
+
+def test_a_forged_edge_alone_is_caught_by_the_chain(made):
+    doc, _ = made
+    forged = copy.deepcopy(doc["recorded"])
+    forged["graph"]["edges"] = forged["graph"]["edges"][:1]
+    assert plan.against_chain(plan._assemble("lab-001", forged))["problems"] == ["the recorded graph differs from the graph the audit chain gives at the plan's head"]
+
+
+# --- a recorded plan, checked again -----------------------------------------
+
+
+def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, capsys):
+    scan("top100")
+    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    scan("top1000")
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    assert "stale: the audit chain has 1 newer entries; run knight plan again" in capsys.readouterr().out
+    assert plan.against_chain(json.loads(record.read_text()))["behind"] == 1
+
+
+def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
+    scan("top100")
+    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    assert "stale" not in capsys.readouterr().out
+
+
+def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    scan("top100")
+    assert plan.against_chain(doc) == {"problems": [], "behind": 1}
+    audit.chain_path("lab-001").write_text("[]\n")
+    assert plan.against_chain(doc)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs")
+
+
+@pytest.mark.parametrize(
+    ("sc", "expected"),
+    [
+        ({"excluded": ["h.lab.test/x"]}, "the exclusion or decoy entry 'h.lab.test/x'"),
+        ({"flagged_decoys": ["0127.0.0.5"]}, "the exclusion or decoy entry '0127.0.0.5'"),
+        ({"excluded": ["[2001:db8::1]"]}, "the exclusion or decoy entry '[2001:db8::1]'"),
+        ({"excluded": [7]}, "the exclusion or decoy entry 7"),
+        ({"excluded": "a.lab.test"}, "must both be lists"),
+        ({"resolved": []}, "resolved must be a map"),
+        ({"resolved": {"db.lab.test": "10.0.0.1"}}, "are not a list"),
+        ({"resolved": {"db.lab.test": ["db2.lab.test"]}}, "the resolved address 'db2.lab.test'"),
+    ],
+)
+def test_a_scope_the_gate_refuses_whole_is_refused(sc, expected):
+    with pytest.raises(plan.PlanError, match="the gate refuses every call against this scope") as err:
+        plain({"targets": ["a.lab.test"], **sc})
+    assert expected in str(err.value)
+
+
+def test_targets_the_gate_never_accepts_as_one_host_are_skipped():
+    out = plain({"targets": ["a_b.lab.test", "a.lab.test..", "127.0.0.999", "ok.lab.test"]})
+    assert [c["target"] for c in out["candidates"]] == ["ok.lab.test"]
+    assert out["skipped"] == [
+        {"entry": "127.0.0.999", "why": "not a host name, an IP address or a range"},
+        {"entry": "a.lab.test..", "why": "not a single host the gate accepts"},
+        {"entry": "a_b.lab.test", "why": "not a single host the gate accepts"},
+    ]
+
+
+def test_a_fifo_at_the_plan_path_is_refused_without_hanging(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = plan.write(doc)
+    path.unlink()
+    os.mkfifo(path, 0o600)
+    with pytest.raises(plan.PlanError, match="not a regular file"):
+        plan.write(doc)
+
+
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+
+
+@needs_opa
+@pytest.mark.parametrize(
+    ("target", "changes"),
+    [
+        ("127.0.0.5", {"excluded": ["127.0.0.0/30"], "resolved": {"127.0.0.0/30": ["127.0.0.5"]}}),
+        ("127.1.1.5", {"excluded": ["127.0.0.0/30"], "resolved": {"127.0.0.0/30": ["127.1.1.5"]}}),
+        ("127.0.0.1", {"excluded": ["127.0.0.2"], "resolved": {"::ffff:127.0.0.2": ["127.0.0.1"]}}),
+        ("127.20.0.7", {"excluded": ["db.lab.test"], "resolved": {"DB.lab.test.": ["127.20.0.7"]}}),
+        ("127.20.0.7", {"excluded": ["db.lab.test"], "resolved": {"db.lab.test": ["127.20.0.0/29"]}}),
+        ("127.20.0.7", {"excluded": ["::ffff:127.20.0.0/120"]}),
+        ("127.20.0.7", {"excluded": ["64:ff9b::7f14:0/120"]}),
+        ("127.20.0.7", {"flagged_decoys": ["127.20.0.7"]}),
+        ("127.20.0.8", {"excluded": ["127.20.0.5/30"]}),
+        ("127.20.0.9", {"excluded": ["127.20.0.5/30"]}),
+        ("a.lab.test", {"excluded": ["A.LAB.TEST."]}),
+        ("a.lab.test", {}),
+    ],
+)
+def test_the_planner_proposes_a_target_exactly_when_the_gate_allows_it(target, changes):
+    from knight import gate
+
+    sc = yaml.safe_load(EXAMPLE.read_text())["scope"]
+    sc.update(targets=[target], limits={"requests_per_second_per_target": 5}, **changes)
+    proposed = bool(plain(sc)["candidates"])
+    verified = copy.deepcopy(sc)
+    verified["authorization"]["signature_verified"] = True
+    call = {"engagement": "lab-001", "run_id": "r", "lane": "scout", "tool": "nmap", "target": target, "inputs": {"port_profile": "top100"}}
+    decision = gate.ask(call, verified)
+    assert proposed == decision.allow, decision.reasons
+
+
+def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    run._private_dir(home)
+    (home / "plans").write_text("not a folder")
+    with pytest.raises(plan.PlanError, match="cannot open"):
         plan.write(doc)

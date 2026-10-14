@@ -223,7 +223,7 @@ def _plan(args: argparse.Namespace) -> int:
             raise plan.PlanError(f"cannot read plan {args.check}: {exc}") from exc
         problems = plan.check(doc, Path(args.pub))
         chained = None if problems else plan.against_chain(doc)
-        problems += chained or []
+        problems += chained["problems"] if chained else []
         if problems:
             print("does not reproduce")
             for p in problems:
@@ -234,6 +234,8 @@ def _plan(args: argparse.Namespace) -> int:
             print("  note: no audit chain for this engagement here, so the graph and the jobs done were checked only against the plan's own hashes")
         else:
             print("  graph and jobs done match the audit chain at the plan's head")
+            if chained["behind"]:
+                print(f"  stale: the audit chain has {chained['behind']} newer entries; run knight plan again for a current plan")
         return 0
     if not args.engagement or not args.scope:
         raise plan.PlanError("give an engagement and --scope, or --check with a plan file")

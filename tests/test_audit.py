@@ -218,3 +218,9 @@ def test_real_halt_stops_a_running_scan_within_five_seconds(home, keys, tmp_path
     worker.join(30)
     assert out["result"].status == "halted"
     assert audit.verify(audit.chain_path("lab-001")) >= 2
+
+
+@pytest.mark.parametrize(("line", "expected"), [("[]", "is not an entry"), ("5", "is not an entry"), ('{"seq": false}', "has seq False"), ('{"seq": 0.0}', "has seq 0.0")])
+def test_a_chain_line_that_is_not_an_entry_is_refused(line, expected):
+    with pytest.raises(audit.AuditError, match=expected):
+        audit.verified_entries(line + "\n")

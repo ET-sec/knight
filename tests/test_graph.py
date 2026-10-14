@@ -543,3 +543,11 @@ def test_build_upto_stops_at_a_chain_entry(home):
     for bad in (2, -1, True, "0"):
         with pytest.raises(graph.GraphError, match="has no entry"):
             graph.build("lab-001", upto=bad)
+
+
+def test_chain_head_is_the_last_entry_counted(home):
+    record(nmap(port(80)))
+    record(nmap(port(443)), run_id="r2")
+    lines = [json.loads(line) for line in audit.chain_path("lab-001").read_text().splitlines()]
+    assert graph.build("lab-001")["chain_head"] == {"seq": 1, "hash": lines[1]["hash"]}
+    assert graph.build("lab-001", upto=0)["chain_head"] == {"seq": 0, "hash": lines[0]["hash"]}
