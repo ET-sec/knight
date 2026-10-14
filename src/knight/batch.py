@@ -93,6 +93,9 @@ def sign(
     engagement = doc["engagement"]
     if verified_scope.get("engagement") != engagement:
         raise BatchError(f"the scope is for {verified_scope.get('engagement')!r}, the plan for {engagement!r}")
+    # Checked here on purpose: nothing is signed for a halted engagement, whether the halt is in the scope or the halt file.
+    if verified_scope.get("halted") is not False or audit.halted(engagement):
+        raise BatchError(f"{engagement!r} is halted; resume it before signing")
     chained = plan.against_chain(doc)
     if chained is None:
         raise BatchError(f"no audit chain for {engagement!r} here, so the plan cannot be shown to be recorded and current")

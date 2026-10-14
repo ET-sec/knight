@@ -403,3 +403,68 @@ def plan_module():
     from knight import plan
 
     return plan
+
+
+
+# --- found by mutation testing -------------------------------------------------
+
+
+@pytest.mark.parametrize("field, value", [("lane", "other"), ("tool", "nuclei"), ("profile", "other"), ("target", "other.lab.test")])
+def test_every_bound_item_field_is_checked(home, tmp_path, keys, capsys, docker, field, value):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = json.loads(out.read_text())
+    rank = calls[0]["rank"]
+    next(i for i in doc["items"] if i["rank"] == rank)[field] = value
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=resign(doc, keys))
+    assert result.status == "refused"
+    assert f"batch rank {rank} {field}" in result.reasons[0]
+    assert docker == []
+
+
+def test_a_batch_one_second_past_expiry_is_refused(home, tmp_path, keys, capsys, docker, monkeypatch):
+    from datetime import UTC, datetime
+
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = json.loads(out.read_text())
+    expires = datetime.strptime(doc["expires"], approval.STAMP).replace(tzinfo=UTC)
+    monkeypatch.setattr(approval, "_now", lambda: expires + timedelta(seconds=1))
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert result.status == "refused" and "expired" in result.reasons[0]
+
+
+def test_the_expansion_keeps_the_batch_expiry_and_ignores_a_written_flag(home, tmp_path, keys, capsys, docker):
+    from knight import decision
+
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = dict(json.loads(out.read_text()), signature_verified=True)
+    call = run.execute(dict(calls[0]), verified(path, keys), keys[1], dry_run=True).call
+    one = batch.expand(doc, call, decision.plan_ref(dict(calls[0])), verified(path, keys)["operator"], keys[1])
+    assert one["expires"] == doc["expires"]
+    assert one["nonce"] == f"{doc['nonce']}.{calls[0]['rank']}"
+
+
+def test_call_and_plan_together_are_refused(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    call = tmp_path / "call.json"
+    call.write_text("{}")
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--out", str(tmp_path / "a.json"), "--call", str(call), "--plan", "p.json", "--pub", str(keys[1]), "--run-id", "r9"]) != 0
+    assert "--call for one call or --plan" in capsys.readouterr().err
+
+
+def test_plan_without_a_run_id_is_refused(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--out", str(tmp_path / "a.json"), "--plan", "p.json", "--pub", str(keys[1])]) != 0
+    assert "--plan needs --pub and --run-id" in capsys.readouterr().err
+
+
+def test_nothing_is_signed_for_a_halted_engagement(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    halt = audit.halt_path("lab-001")
+    halt.parent.mkdir(parents=True, exist_ok=True)
+    halt.write_text(json.dumps({"engagement": "lab-001", "halted": True}))
+    code, *_, out = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code != 0 and not out.exists()
+    assert "is halted; resume it before signing" in capsys.readouterr().err
+    halt.unlink()
+    with pytest.raises(batch.BatchError, match="is halted"):
+        batch.sign(doc, dict(verified(path, keys), halted=True), keys[1], keys[0], "r9")

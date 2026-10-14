@@ -58,7 +58,8 @@ def _approve(args: argparse.Namespace) -> int:
     if args.plan:
         if not args.pub or not args.run_id:
             raise batch.BatchError("--plan needs --pub and --run-id")
-        verified = audit.apply_halt(scope.verify(Path(args.scope), Path(args.pub)))
+        # The signed scope as is: the plan was made from it, and batch.sign checks the halt itself.
+        verified = scope.verify(Path(args.scope), Path(args.pub))
         try:
             doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:

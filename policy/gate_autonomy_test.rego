@@ -164,3 +164,32 @@ test_free_class_work_has_no_approval_basis_at_any_level if {
 	basis_with(recon, s) == "none"
 	allowed_with(recon, s)
 }
+
+# --- found by mutation testing -------------------------------------------------
+
+standing_metasploit := object.union(level("standing"), {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop"}]})
+
+test_every_never_auto_name_can_be_allowed if allowed_with(planned_exploit, lifted("autonomous", ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"]))
+
+test_unknown_names_are_never_allowed if {
+	a := gate.allowed_never_auto with input as planned_exploit with data.scope as lifted("autonomous", ["bogus"]) with time.now_ns as noon
+	not "bogus" in a
+}
+
+test_ask_never_counts_standing if {
+	s := object.union(scope, {"standing_approvals": [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop"}]})
+	not gate.standing_ok with input as planned_exploit with data.scope as s with time.now_ns as noon
+}
+
+test_a_signature_wins_over_a_matching_standing_approval if basis_with(object.union(planned_exploit, {"approval": signoff}), standing_metasploit) == "signed"
+
+test_allow_never_auto_as_a_mapping_is_refused if bad_shape in reasons_with(planned_exploit, object.union(scope, {"autonomy": {"level": "autonomous", "allow_never_auto": {"a": "off_plan"}}}))
+
+test_allow_never_auto_as_a_string_is_refused if bad_shape in reasons_with(planned_exploit, object.union(scope, {"autonomy": {"level": "autonomous", "allow_never_auto": "off_plan"}}))
+
+test_autonomy_as_a_list_is_refused if not allowed_with(planned_exploit, object.union(scope, {"autonomy": ["level"]}))
+
+test_a_signed_call_names_no_never_auto_reason if {
+	r := reasons_with(object.union(exploit, {"approval": signoff}), level("standing"))
+	count([x | some x in r; contains(x, "never-auto")]) == 0
+}
