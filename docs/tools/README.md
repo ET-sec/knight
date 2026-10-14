@@ -1,6 +1,6 @@
 # Tools by lane
 
-Status: design. Only the policy gate is built (see [roadmap.md](../roadmap.md)). Tool profiles, parsers and lane containers described here are the planned design, and no lane runs yet.
+Status: two tools run today, the nmap service scan in the scout lane and the Scrapling `fetch` crawl in the web lane, each with a profile, a parser and tests (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
 
 Knight runs every tool inside a lane: one container, one Model Context Protocol (MCP) server, one identity and one family of tools. The planner model never calls a tool. It proposes a typed action, the harness fills a fixed argument template from that action, the Open Policy Agent (OPA) gate in [policy/gate.rego](../../policy/gate.rego) allows or refuses the call, and the harness runs the tool with no shell. See [architecture.md](../architecture.md) sections 3, 10 and 24 and [how-knight-decides.md](../how-knight-decides.md).
 
@@ -11,7 +11,7 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 | Lane | Default tools (free) | What it tests | Page |
 |------|---------------------|---------------|------|
 | scout | nmap, subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
-| web | ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
+| web | Scrapling (the `fetch` crawl runs today), ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
 | identity | jwt_tool, BloodHound Community Edition, Playwright for sign-in flows | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
 | ai | garak, PyRIT, Playwright | Chatbots, retrieval-augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |
 | mcp | mcp-scan (now Snyk Agent Scan; the catalog id stays `mcp-scan`), Knight's MCP fuzz harness | MCP servers and clients | [mcp.md](mcp.md) |
@@ -53,6 +53,7 @@ Some tools have modes with different risk. Those tools carry a `profiles` map in
 | nuclei | `default-logins` | exploit |
 | nuclei | `kev-verify` | exploit |
 | metasploit | `check` | exploit |
+| scrapling | `fetch` | recon |
 
 Any other profile named on the lane pages is a proposal until it appears in this table and the catalog.
 
@@ -60,7 +61,7 @@ A tool missing from the catalog, without a class, or marked `status: proposed` o
 
 ## Catalog coverage
 
-The catalog has two kinds of entry that matter here. Tools with `status: current` can run once their lane exists: nmap, zap, playwright, jwt_tool, garak, pyrit, mcp-scan, nuclei, metasploit, rea, ghidra, tshark and zeek. Tools with `status: proposed` are documented and refused by the gate until they have a profile, a parser and tests: burp, dnsx, subfinder, testssl, replay, schemathesis, graphql-cop, grpcurl, bloodhound, mcp-fuzz, mcp-call, invoke-atomic, caldera-import, zizmor, poutine, gato-x-enum, prowler and kubescape. The emulate, cicd and cloud-audit lanes have only proposed tools, so the gate refuses every call in them today. Tools named on these pages that appear in neither list (the BloodHound collectors, the paid products) are ideas only. Adding or promoting a tool follows [maintenance.md](../maintenance.md): a catalog entry, a tool profile, a policy test, a lab fixture, and an update to the lane page here.
+The catalog has two kinds of entry that matter here. Tools with `status: current` can run once their lane exists: nmap, zap, playwright, scrapling, jwt_tool, garak, pyrit, mcp-scan, nuclei, metasploit, rea, ghidra, tshark and zeek. Tools with `status: proposed` are documented and refused by the gate until they have a profile, a parser and tests: burp, dnsx, subfinder, testssl, replay, schemathesis, graphql-cop, grpcurl, bloodhound, mcp-fuzz, mcp-call, invoke-atomic, caldera-import, zizmor, poutine, gato-x-enum, prowler and kubescape. The emulate, cicd and cloud-audit lanes have only proposed tools, so the gate refuses every call in them today. Tools named on these pages that appear in neither list (the BloodHound collectors, the paid products) are ideas only. Adding or promoting a tool follows [maintenance.md](../maintenance.md#attaching-a-tool): a catalog entry with its origin, a profile file per catalog profile, an image, a parser, a policy test, unit and live lab tests, and an update to the lane page here.
 
 To check the gate and catalog together, run `opa test policy catalog`.
 
@@ -73,6 +74,6 @@ Naming notes: the catalog and gate call the reverse engineering lane `re`. The a
 - Raw output is hashed and stored before parsing. Parsers cap length and character set, and every parsed field carries a basis: observed, derived, inferred or unknown.
 - Lane containers run as a non-root user with a read-only root filesystem, all Linux capabilities dropped, a seccomp profile and memory, central processing unit (CPU) and process limits ([architecture.md](../architecture.md) section 24).
 - Only two lanes may receive `NET_RAW`: scout, for raw scan profiles and only when the scope allows them, and capture, on a sensor runner and only for segments listed under `capture:` (capture may also need `NET_ADMIN`). Every other lane runs with no added capabilities. Under rootless user-mode networking, `NET_RAW` has no effect on traffic leaving the host, so raw scan profiles run only on a runner marked `raw_scan: true` that uses host networking, and capture runs only on a sensor runner ([architecture.md](../architecture.md) section 24, [scout.md](scout.md), [capture.md](capture.md)).
-- Profiles reference images by digest from a registry the operator controls, written `<registry>/knight-<tool>` on these pages, or from the upstream project's own registry. Knight does not publish images of third-party tools: publishing an image of nmap, jwt_tool, tshark or testssl.sh would be redistribution under their licenses, an open question listed in [LIMITATIONS.md](../../LIMITATIONS.md).
+- Profiles reference images by digest from a registry the operator controls, written `<registry>/knight-<tool>` on these pages, or from the upstream project's own registry, or name a folder in this repository that Knight builds locally and tags by the hash of its files (`build: crawler` for Scrapling). Knight does not publish images of third-party tools: publishing an image of nmap, jwt_tool, tshark or testssl.sh would be redistribution under their licenses, an open question listed in [LIMITATIONS.md](../../LIMITATIONS.md).
 - Knight never redistributes commercial tools. A paid tool is connected through an adapter the user installs and licenses.
 - Prices on these pages come from the vendor's public page when these pages were written, and change often. Check the vendor before buying.

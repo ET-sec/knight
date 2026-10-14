@@ -112,7 +112,7 @@ A per-call approval is a signature over `{engagement, run_id, lane, tool, profil
 | RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
 | Stolen operator session | Signed approvals (ed25519 key in solo mode, hardware key in team mode); scope changes need a new signed authorization |
 | Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
-| Supply chain | Images pinned by digest, cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
+| Supply chain | Images pinned by digest, or built from a repository folder that pins its base by digest and its packages by hash and tagged by the hash of its files; origin and upstream recorded for every catalog tool; cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
 | Loot leakage into logs or prompts | Loot only in vault; redaction before traces, trace exports and model calls |
 | Reaching in from the target network | Runners pull over mTLS, expose no ports |
 | Insider misuse | Two-person rule (team mode), audit chain, alert on unsigned scope |
@@ -265,6 +265,9 @@ From M1, CI tests the Linux platform. Multi-architecture images and CI on all th
 ## 15. Extensibility
 
 - A lane is a Python entry point plus a container image plus a tool profile (fixed argv templates, parser, evidence schema) plus a policy test. A lane without a policy test is refused at load time.
+- A tool profile is one YAML file per catalog profile, `profiles/<lane>/<tool>.<profile>.yaml` (or `<tool>.yaml` for a tool with no catalog profiles). It names the catalog profile it serves, and the harness refuses a call whose profile differs from the file, so the command that runs is the one the gate classed. It declares typed inputs (`enum`, `port`, or `int` with bounds), names the enum input that picks the argument template (`mode_input`), and fills templates only through whole-argument slots: `{resolved_ip}`, `{target}`, the scope's rate and `{inputs.<name>}`. Its own resolve step is optional; without one the harness resolves names with the scout lane's nmap list scan.
+- A profile names exactly one image source: `image`, pinned by digest, or `build`, a folder in this repository that Knight builds and tags `knight-<folder>:<hash>`, where the hash covers every file in the folder (`src/knight/images.py`). The build folder pins its base image by digest and its packages by hash. The egress guard is built the same way. `knight tools build` builds every such image ahead of time.
+- Every catalog tool records its `origin` (`third_party` or `in_house`), its `upstream`, and an optional `wrapper` folder of Knight's own code around a third-party tool, and `knight tools list` shows them. [maintenance.md](maintenance.md#attaching-a-tool) walks through attaching a tool.
 - Risk class lives in the catalog. A tool whose modes carry different risk lists them under `profiles`, each with its own class: for example jwt_tool `offline` is `analyze` and `live` is `exploit`. The caller names the profile, the catalog decides its class, and the gate refuses an unknown profile.
 - Detection adapters and report exporters use the same plug-in pattern.
 - Third-party commercial tools are integrated through adapters only; Knight never redistributes them.

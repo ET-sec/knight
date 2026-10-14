@@ -1,6 +1,6 @@
 # web lane
 
-Status: design. ZAP and Playwright have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. Burp, schemathesis, graphql-cop, grpcurl and a built-in replay tool are listed as `proposed`, so the gate refuses them. Profiles and parsers are planned (roadmap milestone M3) and do not run yet.
+Status: Scrapling `fetch` built and tested; the other tools are design. ZAP, Playwright and Scrapling have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. Burp, schemathesis, graphql-cop, grpcurl and a built-in replay tool are listed as `proposed`, so the gate refuses them. The Scrapling crawl runs today through `knight run`: profile [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml), image built from [crawler/](../../crawler/README.md), parser `scrapling_crawl_v1` in [src/knight/parse.py](../../src/knight/parse.py), and `knight pages <run_id>` for what it found. ZAP and Playwright profiles and parsers are planned (roadmap milestone M3) and do not run yet.
 
 ## What this lane tests
 
@@ -66,6 +66,65 @@ out:
   basis: observed
 ```
 
+### Scrapling
+
+**What it does.** Crawls one web origin and records what each page is: status, content type, server, redirect target, title, forms and scripts. Knight runs the HTTP fetcher and spider of Scrapling, a Python web scraping library by D4Vinci under the BSD 3-Clause license, version 0.4.15 [26][27]. The crawl itself is Knight's own script, [crawler/crawl.py](../../crawler/crawl.py), which drives Scrapling inside an image Knight builds. No browser is installed in that image.
+
+**Why this one.** It gives a fetcher, a spider with link following, and backoff on slow or refusing sites in one library, under a permissive license, and the same library has a browser fetcher and a stealth fetcher for the planned profiles. ZAP's spider is planned too, but it comes with the ZAP daemon and its API; a small crawl that only maps pages does not need either.
+
+**Gate class.** `recon`, through the `fetch` profile. The catalog lists only `fetch`, so the gate refuses a call with no profile or with any other profile (gate tests `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet`, `test_scrapling_stays_in_the_web_lane`). ATT&CK techniques in the profile: T1595.003 Wordlist Scanning and T1592 Gather Victim Host Information.
+
+**Inputs.** Every input is typed in the profile and checked before anything runs:
+
+| Input | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `scheme` | enum: `http`, `https` | `http` | Picks the argument template (`mode_input`) |
+| `port` | port, 1 to 65535 | 80 | The one port the crawl uses |
+| `max_pages` | int, 1 to 500 | 50 | Pages fetched before the crawl stops |
+
+The rate comes from the scope's `limits.requests_per_second_per_target`, never from the call. A crawl of the lab:
+
+```sh
+echo '{"engagement":"lab-001","run_id":"w1","lane":"web","tool":"scrapling","profile":"fetch","target":"juice-shop.lab.test","inputs":{"scheme":"http","port":3000,"max_pages":30}}' > /tmp/crawl.json
+knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/crawl.json
+knight pages w1
+```
+
+**What it records.** The crawler prints one JSON Lines record per page and a closing summary. The parser `scrapling_crawl_v1` keeps these fields by name, cleans and caps each, and refuses the whole output if anything is the wrong type, a path is not an absolute printable path, a list is longer than 64 items, the output holds more than 500 pages, or the summary is missing or counts a different number of pages. The records go to `pages` in the run record, each with the in-scope target name added, and `knight pages <run_id> [--json]` lists them.
+
+```yaml
+action: scrapling.fetch
+in:
+  target_ref: asset#12
+  scheme: http
+  port: 3000
+  max_pages: 30
+out:                              # one record per page
+  path: /ftp
+  status: 200                     # basis: observed
+  content_type: text/html; charset=utf-8
+  server: null
+  location: null                  # the Location header of a redirect
+  title: listing directory /ftp
+  forms: []                       # each: action, method (get, post, put, patch, delete or other), input names
+  scripts: []                     # script src values
+```
+
+In the live lab test the crawl found Juice Shop's exposed `/ftp` directory listing and a KeePass database file inside it (`test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder`).
+
+**Safety limits.**
+
+- One origin per call: the address the gate approved, on one port, with the in-scope name sent as the `Host` header. The crawler refuses to queue a URL with another scheme, address or port, and the egress guard drops traffic to any other address anyway.
+- Seeds are `/`, `/robots.txt`, `/sitemap.xml` and `/.well-known/security.txt`. It follows links, script sources, `Location` headers, and the `Allow`, `Disallow` and `Sitemap` lines of `robots.txt` and the entries of `sitemap.xml`, only on the same origin. It does not follow redirects on its own.
+- No browser and no disguise: the client does not impersonate a browser's network fingerprint, and the User-Agent reads `knight-crawler (authorized security test)`, so the client can match the traffic to their own logs.
+- One request at a time, at most the scope's rate or 10 requests a second, whichever is lower. Scrapling's AutoThrottle slows the crawl when the site answers slowly. Only a 429 or 503 answer counts as the site pushing back: the crawl retries that page once and moves on, with the delay capped at a few seconds. A 401, 403 or 404 is an answer, and the page is recorded.
+- The crawler does not verify Transport Layer Security (TLS) certificates.
+- The container gets the hardening every Knight tool gets (no shell, non-root user, read-only root, no capabilities), and the profile sets 512 MB of memory, 128 processes and a 15 minute timeout.
+
+**Origin and wrapper.** `origin: third_party` with `upstream: https://github.com/D4Vinci/Scrapling`. Knight's own code around it is the `crawler/` folder (`wrapper: crawler/` in the catalog): the crawl script, the Dockerfile and the lock file. The base image is pinned by digest, Scrapling and every dependency by version and hash, and the image is tagged `knight-crawler:<hash of the folder>`, so any change builds a new image. `knight tools build` builds it ahead of the first call.
+
+**What is planned.** A `browser` profile with Scrapling's browser fetcher, and a `stealth` profile for disguised traffic against an in-scope target, at exploit class so it needs an approval or the scope's autonomy level. Neither is in the catalog, so the gate refuses both today. Pages do not feed the attack graph or the planner yet; that is the next step. Proxy rotation, the Scrapling Model Context Protocol (MCP) server, stealth against sites outside the scope, CAPTCHA solving services and crawl checkpoints stay out, for the reasons in [red-armory.md](../red-armory.md).
+
 ### Burp Suite Professional (optional, paid)
 
 Burp Suite Professional is commercial software, and its license bars automated and pipeline use. Knight never drives it and never ships it. The catalog lists `burp` as `proposed` (class `verify`), so the gate refuses it. An operator who owns a license can confirm a finding by hand in Burp and attach the exported request and response as evidence; an import adapter for that is proposed. Automated use needs Burp Suite DAST under its own license. Pricing and license limits are under "Paid alternatives".
@@ -114,7 +173,7 @@ graphql-cop runs 12 checks for common GraphQL misconfigurations, such as introsp
 
 ## Swapping a tool
 
-A tool profile is a YAML file that fixes how a tool runs. The planned layout is `profiles/<lane>/<tool>.yaml`.
+A tool profile is a YAML file that fixes how a tool runs, one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`. [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml) is the one that runs today, and [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The ZAP example below is a design sketch in an older format.
 
 ```yaml
 id: zap.api
@@ -194,3 +253,5 @@ test_replay_class_is_verify if data.catalog.tools.replay.class == "verify"
 23. StackHawk pricing: https://www.stackhawk.com/pricing/
 24. Caido pricing: https://caido.io/pricing
 25. Burp REST API settings: https://portswigger.net/burp/documentation/desktop/settings/suite/rest-api
+26. Scrapling repository and license: https://github.com/D4Vinci/Scrapling
+27. Scrapling on the Python Package Index: https://pypi.org/project/scrapling/

@@ -10,7 +10,9 @@ Anything that changes over time is stored once, as data, and everything else rea
 
 | Fact | Single source | Read by |
 |------|---------------|---------|
-| Tools, their lanes, risk class (per profile where a tool has profiles), status, license, last review date | `catalog/tools.yaml` | The policy gate; the repo checker, which also checks the lane names in `docs/tools/README.md` against it |
+| Tools, their lanes, risk class (per profile where a tool has profiles), status, origin, upstream, wrapper, license, last review date | `catalog/tools.yaml` | The policy gate; `knight tools list`; the repo checker, which also checks the lane names in `docs/tools/README.md` against it and that every profile of a current tool with profile files has its file |
+| How each tool runs: image or build folder, binary, typed inputs, argument templates, parser | `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles | The harness (`src/knight/profile.py`) |
+| Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`), with a Dockerfile that pins its base by digest and a lock file with hashes | `src/knight/images.py`, which tags each image by a hash over every file in its folder |
 | Scope file format | [scope.md](scope.md) and `schemas/scope.schema.json` | The repo checker, which validates every example scope against the schema |
 | What an engagement may touch | `examples/scope/lab.yaml` for the lab, and each user's own scope | The policy tests (`opa test policy catalog examples/scope` loads the example at `data.scope`); the harness at runtime from M1 |
 | Policy rules | `policy/gate.rego` | The harness, through OPA |
@@ -51,14 +53,53 @@ If the answers hold, update `last_reviewed`. If not, mark it `deprecated` with a
 
 ## Swapping or adding a tool
 
-1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses, and moves to `current` once steps 2 to 4 are done.
-2. Add a tool profile (from M1): the fixed argument templates, the parser that turns output into typed fields, and the evidence schema. The model never writes arguments, so the profile defines everything the tool can be asked to do. Its profile names match the `profiles` keys in the catalog, which set the risk class of each.
+1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses, and moves to `current` once steps 2 to 4 are done.
+2. Add a tool profile: the fixed argument templates, the parser that turns output into typed fields, and the evidence schema. The model never writes arguments, so the profile defines everything the tool can be asked to do. A tool with catalog `profiles` has one profile file per catalog profile, and each file names the catalog profile it serves. "Attaching a tool" below walks through every file with a worked example.
 3. Add policy tests that prove the tool runs only in its lanes and that every exploit or capture class profile needs an approval. The coverage floor fails the build if a new gate rule has no test.
 4. Add a lab fixture that the tool must find, so the golden run covers it.
 5. Update the lane page in `docs/tools/`. The repo checker warns if a catalog tool is missing from the docs, and fails if a lane in the tools index is not in the catalog.
 6. To retire the old tool, set `status: retired`. The gate refuses it from that commit on, and older runs remain reproducible because each run records the tool versions it used.
 
 A new tool inherits least privilege from its lane, every call goes through the gate, and every result lands in the audit log and the trace export. Knight does not accept a tool that needs to bypass the gate or its lane.
+
+## Attaching a tool
+
+This is the full path from nothing to a tool the harness runs. The worked example is Scrapling, attached to the web lane as `web/scrapling/fetch` ([web.md](tools/web.md#scrapling)). Every file named here is in the repository.
+
+1. **Catalog entry.** Add the tool to `catalog/tools.yaml` with its lanes, class, status, license, upstream and `last_reviewed`. Set `origin`: `third_party` for someone else's tool, with `upstream` naming its repository, or `in_house` for a tool written for Knight, with `upstream` pointing at this repository. If Knight wraps a third-party tool in its own code, name that folder under `wrapper`. Give each mode with its own risk a line under `profiles`, and tag never-auto effects under `never_auto` or `profile_never_auto` (privilege escalation, credential use, persistence, data change). The repo checker refuses an unknown origin, an origin that disagrees with the upstream, and a wrapper that is not an existing folder around a third-party tool. Scrapling's entry:
+
+   ```yaml
+   scrapling:
+     lanes: [web]
+     class: recon
+     status: current
+     origin: third_party
+     wrapper: crawler/
+     license: BSD-3-Clause
+     upstream: https://github.com/D4Vinci/Scrapling
+     profiles:
+       fetch: recon
+   ```
+
+   The `fetch` profile changes nothing on the target, so it carries no never-auto tag.
+
+2. **Profile file.** Write one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, with `catalog_profile` set to that profile name. The harness loads the file for the profile the call names and refuses the call if `catalog_profile` disagrees, so the command that runs is the one the gate classed. Once a current tool has any profile file in a lane, the repo checker requires a file for every one of its catalog profiles in that lane. A tool with no catalog profiles keeps one file, `profiles/<lane>/<tool>.yaml`. In the file:
+   - `inputs` declares every value a call may pass, each with a type: `enum` (with `values`), `port` (a whole number from 1 to 65535) or `int` (with whole-number `min` and `max`). An undeclared input, a wrong type or a value out of range is refused before anything runs.
+   - `mode_input` names the enum input whose value picks the argument template from `argv_by_profile`; its values must match the template names exactly. It defaults to `port_profile`, the name nmap uses.
+   - Templates use whole-argument slots only: `{resolved_ip}`, `{target}`, `{limits.requests_per_second_per_target}` and `{inputs.<name>}` for a declared input. List flags that must never appear under `forbidden_flags`.
+   - `resolve_argv` is optional. Without it, the harness resolves a hostname with the scout lane's nmap list scan, which sends nothing to the target.
+
+   [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 1 to 500), and has no `resolve_argv`.
+
+3. **Image.** A profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest, as nmap uses. `build` names one folder at the top of this repository holding a Dockerfile; Knight builds it and tags it `knight-<folder>:<first 16 hex characters of a hash over every file in the folder>`, so any change to the Dockerfile, a script or the lock file gives a new tag. A folder without a Dockerfile, or holding a symbolic link, is refused. The folder pins its base image by digest and its packages by version and hash. Scrapling builds from [crawler/](../crawler/README.md): the base is `python:3.12-slim-trixie` by digest, `requirements.txt` pins `scrapling[fetchers]==0.4.15` and every dependency with hashes and is installed with `--require-hashes`, pip is removed afterward, and the image runs as user 65534. To move to a new release, change `requirements.in`, recompile the lock file with hashes, and review the upstream changes before the tests.
+
+4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path, refuses a missing summary or one whose page count disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows.
+
+5. **Gate test.** Add tests to `policy/gate_test.rego` for the allowed call, a call with no profile, a profile the catalog does not list, and the tool in a lane it does not serve. Scrapling's four are `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet` and `test_scrapling_stays_in_the_web_lane`. Run `opa test policy catalog`.
+
+6. **Unit and live lab tests.** Unit tests cover the typed inputs, unsafe profiles, the image tag, the parser on a clean fixture and on hostile ones, and a call through the run loop with Docker faked. A live test runs the real tool against the lab with `KNIGHT_LAB_TESTS=1`. Scrapling's are in `tests/test_tools.py`; its live test crawls Juice Shop and must find the exposed `/ftp` folder. Add the test file to the CI `lab` job.
+
+7. **Confirm.** `knight tools build` builds every image a runnable profile names under `build`, so the first call does not wait for a build. `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`. Then document the tool on its lane page in `docs/tools/` and run `python scripts/check_repo.py`.
 
 ## Versioning
 

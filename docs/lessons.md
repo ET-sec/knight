@@ -2,7 +2,7 @@
 
 Status: living record, newest entries first within each section. Started 2026-10-14 and back-filled from the commits of 2026-10-13.
 
-Acronyms: Open Policy Agent (OPA), American Standard Code for Information Interchange (ASCII), Domain Name System (DNS), Internationalized Domain Names in Applications (IDNA), Internet Protocol (IP), Internet Protocol version 4 and 6 (IPv4, IPv6), identifier (ID), pull request (PR), time of check to time of use (TOCTOU), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), architecture decision record (ADR), Request for Comments (RFC).
+Acronyms: Open Policy Agent (OPA), American Standard Code for Information Interchange (ASCII), Domain Name System (DNS), Internationalized Domain Names in Applications (IDNA), Internet Protocol (IP), Internet Protocol version 4 and 6 (IPv4, IPv6), identifier (ID), pull request (PR), time of check to time of use (TOCTOU), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), architecture decision record (ADR), Request for Comments (RFC), Hypertext Transfer Protocol (HTTP).
 
 This page explains why Knight looks the way it does. Each entry is a problem found while building it, what it could have caused, how it was fixed, and the principle it taught. The principles come first, because most of the odd-looking details in the code trace back to one of them.
 
@@ -109,6 +109,14 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 **R1. An unquoted date crashed signing (2026-10-13).** YAML reads an unquoted timestamp as a date object, which canonical JSON cannot encode, so signing crashed. Signing now refuses it and says to quote the value. Lesson: hand-written YAML can change a value's type without warning, so check types before signing or hashing. Test: `test_an_unquoted_window_time_is_refused`.
 
+### Tools
+
+**T3. Every refusal treated as a block (2026-10-14, Scrapling fetch, live lab test).** The first crawler counted a 403 as the site blocking it, so Scrapling's backoff waited about a minute before each retry. In the lab, every file that answered 403 cost about a minute, so the crawl spent most of its time waiting on pages that had already answered. A 401, 403 or 404 is an answer about the page, and recording it is the point of the crawl. Now only 429 and 503 count as the site pushing back; the crawler retries that page once, with the delay capped at a few seconds, and moves on. Lesson: decide which answers mean "slow down" from what the site says, and treat every other status as a finding. The crawler script has no unit test of its own; the live lab test (`test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder`) is the check.
+
+**T2. A disguise that broke the fetch (2026-10-14, Scrapling fetch, live lab test).** Scrapling's fetcher copies a Chrome browser's network fingerprint by default. Against the lab over plain HTTP that got empty replies, so the first crawl recorded nothing. Disguise was also the wrong default for this profile: traffic that looks like a browser is harder for the client to match to their own logs, which the Joust needs. Disguise belongs to the planned `stealth` profile, at exploit class. The `fetch` profile now turns impersonation and disguised headers off and sends the User-Agent `knight-crawler (authorized security test)`. Lesson: a library's defaults are the author's use case; for each one, ask whether it fits an authorized test, and put anything that hides Knight behind its own profile and class.
+
+**T1. A profile format shaped like its first tool (2026-10-14, before Scrapling).** The profile format had grown around nmap: the mode input was always `port_profile`, every profile had to carry an nmap style `resolve_argv`, the only image source was a digest, and the harness loaded one file per lane and tool, so a tool with several catalog profiles could not keep a file for each. Adding a second tool on top of that would have meant bending it to look like nmap. The format was generalized first: typed inputs (`enum`, `port`, `int` with bounds), `{inputs.<name>}` slots, `mode_input`, an optional resolve step that falls back to the scout lane's nmap list scan, `build` folders tagged by a hash of their files, and one file per catalog profile whose `catalog_profile` the harness checks against the call. nmap's profile still loads unchanged. Lesson: generalize from the second case, before writing it, so the second tool is the test of the new format. Tests: `test_the_scrapling_profile_fills_typed_inputs`, `test_inputs_are_checked_against_their_types`, `test_a_profile_file_must_be_for_the_catalog_profile_asked_for`, `test_unsafe_generic_profiles_are_refused`.
+
 ### Repository
 
 **S1. A public IP address in a test (2026-10-13, M1, caught before commit).** The pre-commit secret scan flagged a public IP address in a test. Tests now use private and documentation ranges (RFC 1918, RFC 5737) and lab names only, and the `public-ipv4` rule in `.gitleaks.toml` enforces it.
@@ -126,6 +134,7 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why does `knight plan --check` look at the audit chain?** Entry S6. A plan can agree with itself and still rest on forged facts. Entry S7 is why it also says when a plan is stale.
 - **Why does a planned call write a `plan_claim` entry before it runs?** Entry S13. The claim is the one atomic step that says this job, from this plan, runs once, in this run.
 - **Why does `plan.py` copy regular expressions from `gate.rego`?** Entry S8. The planner must propose exactly what the gate allows, and a test runs both on the same cases.
+- **Why does the crawler say who it is in its User-Agent?** Entry T2. The client must be able to match Knight's traffic to their own logs; disguise is a separate, approved profile.
 - **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
 
 ## Open items
@@ -134,5 +143,4 @@ Build steps since the attack graph get this review before they merge (earlier st
 - Diagrams are re-rendered at release, not per change.
 - Planner weights are not signed, so a plan proves which weights it used; nothing shows they were the defaults.
 - `knight plan` asks the gate about each candidate before recording it, and the gate refuses exploit and capture work that has no approval yet. A plan can therefore never hold exploit work at level `ask` or `standing`, so a batch cannot cover it until the preflight learns to accept a candidate that only lacks an approval. This must land with the first rule that plans exploit work.
-- The harness loads a tool profile file by lane and tool, not by the catalog profile name the gate reads. No multi-profile tool has a profile file yet; when one does, the run loop must refuse a call whose `profile` differs from the file it loads.
 - Calls a batch never started (their lane stopped first) are reported by `knight run` and are not chain entries.
