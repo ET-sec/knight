@@ -13,6 +13,7 @@ Every template leaves governing law and jurisdiction blank as `[governing law: _
 | Template | Use it to | Signed by |
 |----------|-----------|-----------|
 | [authorization-letter.md](authorization-letter.md) | Record the system owner's written permission and the signer's authority to grant it | The client's authorized signatory, and the tester |
+| [internal-approval.md](internal-approval.md) | Record an in-house approver's permission for authorization mode `internal`, with the reference number from whatever system the organization uses | The approver, and the tester of record |
 | [rules-of-engagement.md](rules-of-engagement.md) | Agree targets, exclusions, windows, techniques, stop conditions, contacts and data handling | Both parties |
 | [scope-worksheet.md](scope-worksheet.md) | Run the interview that `knight init` turns into a scope file | The operator, checked by the client contact |
 | [third-party-checklist.md](third-party-checklist.md) | Check hosting, cloud, SaaS and model provider testing rules before any target is listed | The operator |
@@ -25,7 +26,7 @@ Every template leaves governing law and jurisdiction blank as `[governing law: _
 1. Third-party checklist, so every hosting and provider rule is known before targets are fixed.
 2. Scope worksheet, filled in with the client contact.
 3. Rules of engagement and data handling, agreed and signed.
-4. Authorization letter, signed by someone with authority over every target.
+4. Authorization letter, signed by someone with authority over every target, or the internal approval for an in-house test.
 5. `knight init` builds the scope file from the worksheet. The operator signs it.
 6. The engagement runs.
 7. Cleanup attestation, then the findings report.
@@ -42,7 +43,7 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `window.start`, `window.end` | Rules of engagement, section 4; scope worksheet, section 3 | Yes, on the gate's own clock |
 | `authorization.mode` | Scope worksheet, section 9 | Yes |
 | `authorization.letter_sha256` | SHA-256 hash of the signed authorization letter together with the signed rules of engagement (mode `letter`) | Yes. Must be present for mode `letter` |
-| `authorization.approver`, `authorization.ticket` | Internal approver and change ticket (mode `internal`) | Yes. Both must be present for mode `internal` |
+| `authorization.approver`, `authorization.ticket` | Internal approval: the approver's name and title, and the reference number from any system (mode `internal`) | Yes. Both must be present for mode `internal` |
 | `authorization.owner_statement`, `authorization.owned` | Ownership statement and owned private ranges (mode `self_owned`) | Yes. Every target must be loopback, the bundled lab, or a listed private range no larger than a /24 (IPv4) or /120 (IPv6) |
 | `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, IP addresses or CIDR ranges; each call names one host |
 | `excluded` | Authorization letter, schedule B; rules of engagement, section 3; scope worksheet, section 5 | Yes. Wins over `targets` |

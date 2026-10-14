@@ -106,7 +106,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 
 ## 11. Review
 
-- [ ] Every target appears in schedule A of the authorization letter, or in the internal approval, or is self owned as defined above.
+- [ ] Every target appears in schedule A of the authorization letter, or in schedule A of the [internal approval](internal-approval.md), or is self owned as defined above.
 - [ ] Every exclusion and decoy is listed, with addresses for hostnames.
 - [ ] The window matches the rules of engagement.
 - [ ] Capture segments match the letter.
