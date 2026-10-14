@@ -387,3 +387,18 @@ def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(monkeypa
     monkeypatch.setattr(audit.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
     audit.stop_containers("lab-001", "")
     assert seen[0][-2:] == ["--filter", "label=knight.lane="]
+
+
+def test_lane_stopped_names_the_run(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    dispatch.execute_many([ranked("lure.lab.test", 0, rank=1)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    (entry,) = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert entry["data"]["run_id"] == "r0"
+
+
+def test_dispatch_hands_run_the_plan_reference(monkeypatch, home):
+    seen = []
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: seen.append(dict(c)) or run.Result("done", dict(c)))
+    dispatch.execute_many([dict(ranked("a.lab.test", 0, rank=2), plan_sha256="d" * 64)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert seen[0]["rank"] == 2 and seen[0]["plan_sha256"] == "d" * 64

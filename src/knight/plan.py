@@ -581,7 +581,10 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     try:
         # One verified read for everything said about entries after the plan's head.
-        entries = audit.verified_entries(audit.read_text(engagement) or "")
+        text = audit.read_text(engagement)
+        if text is None:
+            raise audit.AuditError("the chain disappeared while it was being read")
+        entries = audit.verified_entries(text)
     except (audit.AuditError, OSError, UnicodeDecodeError) as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     if head is None:

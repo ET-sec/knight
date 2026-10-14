@@ -1,7 +1,7 @@
 """Running many calls at once without hammering any one target.
 
 The scheduler is a queue with a pool of workers. Each call still goes through
-the whole run loop on its own: its approval, the gate by name and by address,
+the whole run loop on its own: its approval, its plan claim, the gate by name and by address,
 the halt check and its own container. On top of that the scheduler holds a
 limit per target, so ten workers do not open ten scans against the same host
 at once. A halt stops every worker's next call, and `knight halt` kills what

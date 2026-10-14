@@ -11,7 +11,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Harness | The code loop that takes the selected job, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
 | Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the selected job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
-| Decision record | The record written for each decision: options, scores, arguments, choice, reason |
+| Decision record | The record written for each decision: options, scores, arguments, choice, reason (today: `plan` entries in the audit chain; arguments arrive with the Skeptic and Defender) |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
 | Scope file | Signed YAML that lists the authorization, targets, exclusions, decoys, time window, capture segments, limits and standing approvals. The gate refuses any tool call outside it. See [scope.md](scope.md) |
 | Taint | A mark on any value that came from the target. Tainted values cannot become new targets or tool arguments |
@@ -50,7 +50,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Selector | The part of the planner that takes the top-ranked candidate job, with ties broken in a fixed order, so the same inputs always give the same plan |
 | Advisor | An optional model that proposes candidate jobs by reference and writes Skeptic and Defender notes. It never chooses which job runs |
 | Verifier | The component that reproduces each finding with a second tool against fixed criteria |
-| Attempt log | Every step tried, including failures and findings the verifier could not reproduce |
+| Attempt log | Every step tried, including failures and findings the verifier could not reproduce (today: `call` entries, shown by `knight audit attempts`) |
 | Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |
 | Basis | How a field is known: observed, derived, inferred or unknown |
 | Crown jewel | An asset the scope marks as most valuable; the priority formula measures reach to it |

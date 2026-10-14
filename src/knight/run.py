@@ -5,7 +5,11 @@ Order matters, and every step fails closed:
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
 2. Verify the approval, if the call carries one, and refuse a spent nonce.
-3. Ask the gate about the call by name, before any lookup happens.
+3. Ask the gate about the call by name, before any lookup happens. A call
+   that names a plan (`plan_sha256` and `rank`, from `knight plan
+   --calls-out`) is then claimed against its recorded plan under the audit
+   chain's write lock (decision.py); a refused claim is recorded. The gate
+   never sees the plan reference.
 4. Refuse exploit and capture work on a rootful container runtime unless the
    operator passed an override, which goes into the run record.
 5. Resolve a hostname from inside the network the tool will use, without
@@ -245,7 +249,7 @@ def execute(
     except profile.ProfileError as exc:
         result = Result("refused", call, reasons=[str(exc)])
         if not dry_run:
-            result.record = write_record(result, {})
+            result.record = write_record(result, {"plan": ref})
         return result
     digest = profile.args_sha256(template)
     if call.get("args_sha256") not in (None, digest):
@@ -260,12 +264,6 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
-    if ref is not None:
-        try:
-            # Under the chain's write lock: one run, once, from a current plan.
-            decision.claim(call, ref, signed_scope)
-        except decision.DecisionError as exc:
-            return refuse([str(exc)])
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     try:
         if approval_doc is not None:
@@ -282,6 +280,15 @@ def execute(
             network = network_for(call["target"])
         except RunError as exc:
             return refuse([str(exc)])
+        if ref is not None:
+            try:
+                # After the approval and the first gate check, so a call they refuse spends no claim;
+                # under the chain's write lock, so one plan record's job runs once.
+                claimed = decision.claim(call, ref, signed_scope)
+            except decision.DecisionError as exc:
+                return refuse([str(exc)])
+            # The plan record the claim was checked against, so the attempt log ties the call to it.
+            extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}
         if prof.tool_class in GATED_CLASSES:
             runtime = doctor.rootless()
             if runtime.status != doctor.OK:
@@ -302,7 +309,7 @@ def execute(
                 ledger.spend(approval_doc)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
-            audit.append(call["engagement"], "approval_spent", {"nonce": approval_doc["nonce"], "run_id": call["run_id"], "tool": call["tool"], "target": call["target"]})
+            audit.append(call["engagement"], "approval_spent", {"nonce": approval_doc["nonce"], "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan")})
     finally:
         ledger.close()
 

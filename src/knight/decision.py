@@ -1,32 +1,40 @@
 """Decision records: plans in the audit chain, and each planned job claimed once.
 
 `knight plan` writes the plan file and then records the decision in the
-audit chain as a `plan` entry: the plan hash, the chain entry it was built up
-to, the scope hash, the policy that approved it, every candidate with its rank,
-priority and factors' inputs, and what was skipped and why. The entry is only
-written if nothing landed in the chain after the plan's head, so a decision
-recorded there was made from the chain as it stands.
+audit chain as a `plan` entry. Among other fields it holds the plan hash, the
+chain entry the plan was built up to, the scope hash, the policy that approved
+it, every candidate with its rank, priority and score factors, and what was
+skipped and why. The entry is written only if nothing other than a plan
+record landed in the chain after the plan's head, so a decision recorded
+there was made from the chain as it stands.
 
 A call written by `knight plan --calls-out` names its plan and rank. Before
 such a call runs, the harness claims it with a `plan_claim` entry, under the
-chain's write lock, and the claim is refused when:
+chain's write lock. Unchanged facts give the same plan hash, so the same plan
+can be recorded more than once; a claim is checked against its newest
+record. The claim is refused when:
 
 - the plan is not recorded in this engagement's chain;
 - the call differs from the plan's candidate at that rank in lane, tool,
   target or inputs;
 - the scope the call runs under is not the scope the plan was made from;
-- the plan is stale: an entry other than a plan record, or one written by
-  this same run, landed after the plan's head (another run, a halt, a resume);
-- that rank of that plan was already claimed, by any run.
+- the plan is stale: after the plan's head, an entry landed that is not a
+  plan record, a credential issue or renewal, or this plan record's own work
+  (its claims, the calls and approval spends that name it, and refused calls
+  that name the plan). Another run's work, a halt, a resume, a revoked
+  credential or a stopped lane makes the plan stale;
+- that rank was already claimed under the same plan record, by any run.
 
 A refused claim is recorded like any refused call, so the attempt log shows
-it. Each planned job runs at most once per plan; to try again, plan again.
+it. Each planned job runs at most once per plan record; to try again, plan
+again, which records the plan anew.
 A call with no plan runs as before and is recorded as off-plan.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Any
 
@@ -36,6 +44,8 @@ PLAN = "plan"
 CLAIM = "plan_claim"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_RANK = 1_000_000
+# Entries that change no fact a plan was made from, whoever wrote them.
+NO_FACT = ("plan", "credential_issue", "credential_renew")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 
@@ -51,30 +61,48 @@ def scope_sha256(verified_scope: dict[str, Any]) -> str:
 def _head_seq(head: Any) -> int:
     if head is None:
         return -1
-    if not isinstance(head, dict) or type(head.get("seq")) is not int:
+    if not isinstance(head, dict) or type(head.get("seq")) is not int or head["seq"] < 0:
         raise DecisionError("the plan's chain head is not a sequence number and hash")
     return head["seq"]
 
 
-def _moved(entries: list[dict[str, Any]], head: Any, run_id: str | None = None) -> list[dict[str, Any]]:
-    """Entries after the plan's head that change what the plan was made from."""
+def _same(a: Any, b: Any) -> bool:
+    """Equal as JSON, so true is not 1 and 80 is not 80.0."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Entries after the plan's head that change what the plan was made from.
+
+    With `own`, the plan record a claim is checked against, the plan's own
+    work does not count: its claims and the calls and approval spends that
+    name that record, and refused calls that name the plan, which change no
+    fact. A run id proves nothing here, because the operator chooses it.
+    """
     start = _head_seq(head) + 1
     if start > len(entries) or (start > 0 and {"seq": entries[start - 1]["seq"], "hash": entries[start - 1]["hash"]} != head):
         raise DecisionError("the plan's chain head is not in this audit chain")
     moved = []
     for e in entries[start:]:
+        kind = e.get("kind")
         data = e.get("data") if isinstance(e.get("data"), dict) else {}
-        if e.get("kind") == PLAN:
+        ref = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+        if kind in NO_FACT:
             continue
-        if run_id is not None and data.get("run_id") == run_id:
-            continue
+        if own is not None:
+            if kind == CLAIM and data.get("plan_entry") == own["seq"]:
+                continue
+            if kind in ("call", "approval_spent") and ref.get("entry") == own["seq"]:
+                continue
+            if kind == "call" and data.get("status") == "refused" and ref.get("sha256") == own["data"].get("sha256"):
+                continue
         moved.append(e)
     return moved
 
 
 def plan_entry(entries: list[dict[str, Any]], sha256: str) -> dict[str, Any] | None:
-    """The first `plan` entry recording this plan hash."""
-    for e in entries:
+    """The newest `plan` entry recording this plan hash: re-planning on unchanged facts records the same hash again."""
+    for e in reversed(entries):
         if e.get("kind") == PLAN and isinstance(e.get("data"), dict) and e["data"].get("sha256") == sha256:
             return e
     return None
@@ -128,37 +156,45 @@ def plan_ref(call: dict[str, Any]) -> dict[str, Any] | None:
 
 def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, Any]:
     """Claim one planned job for this run, atomically. Raises DecisionError with the reason when refused."""
-    engagement, run_id = call["engagement"], call["run_id"]
+    engagement, run_id = call["engagement"], call["run_id"]  # recorded, never trusted
     sha, rank = ref["sha256"], ref["rank"]
     current_scope = scope_sha256(verified_scope)
+    # Filled in under the lock with the plan record the claim is checked against.
+    claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"], "run_id": run_id}
 
     def allowed(entries: list[dict[str, Any]]) -> str | None:
         entry = plan_entry(entries, sha)
         if entry is None:
             return f"plan {sha[:12]} is not recorded in the audit chain of {engagement!r}"
         data = entry["data"]
+        # One plan hash is one decision: records of it that disagree mean the chain was tampered with.
+        for other in entries:
+            od = other.get("data") if isinstance(other.get("data"), dict) else {}
+            if other.get("kind") == PLAN and od.get("sha256") == sha and not all(_same(od.get(k), data.get(k)) for k in ("candidates", "scope_sha256", "selected")):
+                return f"the audit chain holds records of plan {sha[:12]} that disagree (entries {other['seq']} and {entry['seq']})"
         if data.get("scope_sha256") != current_scope:
             return f"plan {sha[:12]} was made from another scope; plan again under this one"
         candidate = next((c for c in data.get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
         if candidate is None:
             return f"plan {sha[:12]} has no candidate at rank {rank}"
-        differs = [f for f in ("lane", "tool", "target", "inputs") if candidate.get(f) != (call.get(f) or ({} if f == "inputs" else None))]
+        differs = [f for f in ("lane", "tool", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
         if differs:
             return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
         for e in entries:
             d = e.get("data") if isinstance(e.get("data"), dict) else {}
-            if e.get("kind") == CLAIM and d.get("plan_sha256") == sha and d.get("rank") == rank:
+            if e.get("kind") == CLAIM and d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
                 return f"plan {sha[:12]} rank {rank} was already claimed at entry {e['seq']} by run {d.get('run_id')}; plan again to retry"
         try:
-            moved = _moved(entries, data.get("chain_head"), run_id)
+            moved = _moved(entries, data.get("chain_head"), entry)
         except DecisionError as exc:
             return str(exc)
         if moved:
             first = moved[0]
             return f"plan {sha[:12]} is stale: entry {first['seq']} ({first.get('kind')}) landed after it was made; plan again"
+        claim_data["plan_entry"] = entry["seq"]
         return None
 
     try:
-        return audit.append(engagement, CLAIM, {"plan_sha256": sha, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"], "run_id": run_id}, check=allowed)
+        return audit.append(engagement, CLAIM, claim_data, check=allowed)
     except audit.AuditError as exc:
         raise DecisionError(str(exc)) from exc

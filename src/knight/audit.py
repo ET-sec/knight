@@ -81,6 +81,7 @@ def append(
     `check`, when given, reads the verified chain under the same lock and
     returns why the entry must not be written, or None. Nothing can land
     between that check and the write, which is what makes a claim atomic.
+    The check may fill in `data` from what it read; the entry is built after it.
     """
     path = chain_path(engagement)
     _private_dir(path.parent)

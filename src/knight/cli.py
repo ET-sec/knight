@@ -1,11 +1,14 @@
 """The `knight` command.
 
-Today it covers what M1 needs first: making a signing key, signing and
+It covers making a signing key, signing and
 verifying a scope, signing an approval for one exact call, asking the gate
 about one call against a verified scope and approval, starting and
 stopping the bundled lab, checking the machine with `knight doctor`,
-running checked calls with `knight run`, showing the attack graph, and
-ranking the next jobs with `knight plan`. Only `knight run` runs a tool.
+running checked calls with `knight run`, showing the attack graph,
+ranking the next jobs with `knight plan` (which records each plan in the
+audit chain), the kill switch, and reading the audit chain with `knight
+audit verify`, `show`, `decisions` and `attempts`. Only `knight run` runs a
+tool.
 """
 
 from __future__ import annotations
@@ -192,32 +195,39 @@ def _verified_chain(engagement: str) -> list[dict]:
 
 def _plan_ref(d: dict) -> str:
     ref = d.get("plan")
-    return f"plan {t(str(ref.get('sha256'))[:12])} rank {ref.get('rank')}" if isinstance(ref, dict) else "off-plan"
+    return f"plan {t(str(ref.get('sha256'))[:12])} rank {t(ref.get('rank'))}" if isinstance(ref, dict) else "off-plan"
 
 
 def _audit_decisions(args: argparse.Namespace) -> int:
     entries = _verified_chain(args.engagement)
     plans = [e for e in entries if e["kind"] == decision.PLAN]
-    outcome: dict[tuple, str] = {}
+    # Every outcome per (plan record, rank), oldest first: a claim, then its call's status.
+    outcomes: dict[tuple, list[str]] = {}
     for e in entries:
         d = e["data"]
         if e["kind"] == decision.CLAIM:
-            outcome[(d.get("plan_sha256"), d.get("rank"))] = f"claimed by run {t(d.get('run_id'))} (entry {e['seq']})"
+            outcomes.setdefault((d.get("plan_entry"), d.get("rank")), []).append(f"claimed by run {d.get('run_id')} (entry {e['seq']})")
         elif e["kind"] == "call" and isinstance(d.get("plan"), dict):
-            outcome[(d["plan"].get("sha256"), d["plan"].get("rank"))] = f"{t(d.get('status'))} in run {t(d.get('run_id'))} (entry {e['seq']})"
+            key = (d["plan"].get("entry"), d["plan"].get("rank"))
+            outcomes.setdefault(key, []).append(f"{d.get('status')} in run {d.get('run_id')} (entry {e['seq']})")
+
+    def of(e: dict, c: dict) -> list[str]:
+        return outcomes.get((e["seq"], c.get("rank"))) or ["not run"]
+
     if args.json:
-        print(json.dumps([{**e, "outcomes": {str(c["rank"]): outcome.get((e["data"]["sha256"], c["rank"]), "not run") for c in e["data"]["candidates"]}} for e in plans], indent=2, sort_keys=True))
+        print(json.dumps([{**e, "outcomes": {str(c.get("rank")): of(e, c) for c in e["data"].get("candidates") or [] if isinstance(c, dict)}} for e in plans], indent=2, sort_keys=True))
         return 0 if plans else 1
     if not plans:
         print("no decision records: no plan has been recorded for this engagement")
         return 1
     for e in plans:
         d = e["data"]
-        head = d["chain_head"]["seq"] if isinstance(d.get("chain_head"), dict) else "none"
-        print(f"entry {e['seq']}  {e['time']}  plan {t(d['sha256'])}")
-        print(f"  rules {t(d['rules'])}  advisor {t(d['advisor'])}  built from chain entry {head}  policy {t(str(d.get('policy_sha256'))[:12])}  selected {t(d['selected'])}")
-        for c in d["candidates"]:
-            print(f"  {c['rank']:>3}  {t(c['priority'])}  {t(c['key'])}  {outcome.get((d['sha256'], c['rank']), 'not run')}")
+        head = d["chain_head"].get("seq") if isinstance(d.get("chain_head"), dict) else "none"
+        print(f"entry {e['seq']}  {t(e['time'])}  plan {t(d.get('sha256'))}")
+        print(f"  rules {t(d.get('rules'))}  advisor {t(d.get('advisor'))}  built from chain entry {t(head)}  policy {t(str(d.get('policy_sha256'))[:12])}  selected {t(d.get('selected'))}")
+        for c in d.get("candidates") or []:
+            if isinstance(c, dict):
+                print(f"  {t(c.get('rank')):>3}  {t(c.get('priority'))}  {t(c.get('key'))}  {t('; '.join(of(e, c)))}")
         for s in d.get("skipped") or []:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
     return 0
@@ -233,7 +243,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         return 1
     for e in calls:
         d = e["data"]
-        print(f"{e['seq']:>4}  {e['time']}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
+        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
     return 0

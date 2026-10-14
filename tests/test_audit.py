@@ -224,3 +224,16 @@ def test_real_halt_stops_a_running_scan_within_five_seconds(home, keys, tmp_path
 def test_a_chain_line_that_is_not_an_entry_is_refused(line, expected):
     with pytest.raises(audit.AuditError, match=expected):
         audit.verified_entries(line + "\n")
+
+
+def test_read_text_takes_a_shared_lock(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    audit.append("lab-001", "note", {})
+    ops = []
+    real = fcntl.flock
+    monkeypatch.setattr(audit.fcntl, "flock", lambda fh, op: ops.append(op) or real(fh, op))
+    assert audit.read_text("lab-001")
+    assert fcntl.LOCK_SH in ops
+    assert audit.read_text("other") is None
