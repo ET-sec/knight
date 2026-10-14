@@ -15,6 +15,7 @@ default allow := false
 allow if {
 	well_formed
 	authorized
+	owner_proven
 	scope_lists_sound
 	knowledge_sound
 	not halted
@@ -148,6 +149,30 @@ authorized if {
 nonempty(v) if {
 	is_string(v)
 	trim_space(v) != ""
+}
+
+# In letter mode the target's owner must have agreed to this exact scope
+# (decision 0014). The harness checks the owner's DNS record, a file on the
+# host or, for an address, the operator's attestation against the registry,
+# and writes the result under `authorization.domain_proofs`, keyed by the
+# scope entry. A value the scope file held is discarded first, as with
+# `signature_verified`, so only the harness can vouch for a proof. The gate
+# reads only `verified`, for an entry the target falls under. internal mode
+# records a proof when present and never needs one.
+owner_proven if auth.mode != "letter"
+
+owner_proven if {
+	auth.mode == "letter"
+	some e in data.scope.targets
+	matches(e)
+	proof_for(e).verified == true
+}
+
+proof_for(e) := p if {
+	proofs := object.get(auth, "domain_proofs", {})
+	is_object(proofs)
+	p := proofs[canonical(e)]
+	is_object(p)
 }
 
 # Self-owned scopes are limited to loopback, the bundled lab, and private
@@ -579,6 +604,18 @@ deny contains "letter mode needs letter_sha256" if {
 	auth.mode == "letter"
 	not nonempty(object.get(auth, "letter_sha256", ""))
 }
+
+deny contains msg if {
+	auth.mode == "letter"
+	target_in_scope
+	not owner_proven
+	msg := sprintf("letter mode needs proof from the owner of %q: %s", [input.target, owner_reason])
+}
+
+owner_reason := concat("; ", sort(reasons)) if {
+	reasons := {r | some e in data.scope.targets; matches(e); r := proof_for(e).reason; is_string(r)}
+	count(reasons) > 0
+} else := "Knight has not checked it"
 
 deny contains "internal mode needs an approver and a ticket" if {
 	auth.mode == "internal"

@@ -7,7 +7,11 @@ Order matters, and every step fails closed:
 2. Verify the approval, if the call carries one, and refuse a spent nonce.
    A batch approval over a signed plan (batch.py) is expanded here into the
    approval for this one call, with a nonce of its own.
-3. Ask the gate about the call by name, before any lookup happens. A call
+3. In letter mode, check the owner's proof for the target (authorize.py):
+   a DNS record, a file on the host, or an attestation for an address. The
+   result goes into the verified scope for the gate, and every lookup into
+   the audit chain. A run reuses an answer for an hour.
+   Ask the gate about the call by name, before any lookup of the target. A call
    that names a plan (`plan_sha256` and `rank`, from `knight plan
    --calls-out`) is then claimed against its recorded plan under the audit
    chain's write lock (decision.py); a refused claim is recorded. The gate
@@ -49,7 +53,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, batch, decision, doctor, gate, guard, images, lab, parse, passkey, profile
+from knight import approval, audit, authorize, batch, decision, doctor, gate, guard, images, lab, parse, passkey, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -270,8 +274,12 @@ def execute(
     dry_run: bool = False,
     lane_stopped: Callable[[], str | None] | None = None,
     batch_doc: dict[str, Any] | None = None,
+    prover: authorize.Prover | None = None,
 ) -> Result:
-    """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None."""
+    """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
+
+    `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
+    """
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
     # Fields only the harness may set; a caller's value is discarded.
@@ -320,6 +328,8 @@ def execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref}
     if dry_run:
         return Result("dry_run", call, argv=template)
+    # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
+    verified_scope = (prover or authorize.Prover()).attach(verified_scope, call["target"])
 
     def refuse(reasons: list[str], stop_lane: bool = False) -> Result:
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane)

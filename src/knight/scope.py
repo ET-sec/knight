@@ -14,6 +14,10 @@ Once the scope lists passkey approvers, or its engagement has them pinned,
 it also needs a passkey assertion over the same canonical bytes, kept in
 `<scope>.passkey.json` beside the signature (decision 0013). Verify checks
 both, so a forger needs the key file and the person at the authenticator.
+
+The owner's proofs under `authorization.domain_proofs` are treated the same
+way: the harness writes them (authorize.py), and the signature never covers
+them.
 """
 
 from __future__ import annotations
@@ -57,12 +61,17 @@ def load(path: Path) -> dict[str, Any]:
     return doc["scope"]
 
 
+# Fields only the harness writes: the signature check and the owner's proofs (authorize.py).
+HARNESS_FIELDS = ("signature_verified", "domain_proofs")
+
+
 def unverified(scope: dict[str, Any]) -> dict[str, Any]:
     """Return a copy of the scope with any claimed verification removed."""
     clean = copy.deepcopy(scope)
     auth = clean.get("authorization")
     if isinstance(auth, dict):
-        auth.pop("signature_verified", None)
+        for field in HARNESS_FIELDS:
+            auth.pop(field, None)
     return clean
 
 

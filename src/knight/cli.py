@@ -4,7 +4,9 @@ It covers making a signing key, signing and
 verifying a scope, signing an approval for one exact call, asking the gate
 about one call against a verified scope and approval, starting and
 stopping the bundled lab, checking the machine with `knight doctor`,
-running checked calls with `knight run`, showing the attack graph,
+running checked calls with `knight run`, the owner's proof of
+authorization with `knight authorize token`, `record` and `check`,
+showing the attack graph,
 ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, and reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`. Only `knight run` runs a
@@ -21,7 +23,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -194,6 +196,8 @@ def _check(args: argparse.Namespace) -> int:
                 raise approval.ApprovalError(f"approval nonce {signed['nonce']} was already used")
         finally:
             ledger.close()
+    # The owner's proof for the target, checked now, as the run loop would.
+    verified = authorize.Prover(Path(args.scope)).attach(verified, call.get("target"))
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -224,6 +228,8 @@ def _run(args: argparse.Namespace) -> int:
     if args.batch and args.approval:
         raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
     batch_doc = batch.load(Path(args.batch)) if args.batch else None
+    # One prover per run: owner proofs are checked at the first call to each target and every hour after.
+    prover = authorize.Prover(Path(args.scope))
     if args.calls:
         results = dispatch.execute_many(
             _load_calls(Path(args.calls)),
@@ -233,9 +239,10 @@ def _run(args: argparse.Namespace) -> int:
             per_target=args.per_target,
             ledger_path=Path(args.ledger) if args.ledger else None,
             allow_rootful=args.allow_rootful,
-            # Each renewal re-reads and re-verifies the scope file from disk.
-            recheck=lambda: scope.verify(Path(args.scope), Path(args.pub)),
+            # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof older than an hour.
+            recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
             batch_doc=batch_doc,
+            prover=prover,
         )
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
@@ -259,6 +266,7 @@ def _run(args: argparse.Namespace) -> int:
         allow_rootful=args.allow_rootful,
         dry_run=args.dry_run,
         batch_doc=batch_doc,
+        prover=prover,
     )
     if result.status == "dry_run":
         # The call with its argument hash, ready for `knight approve`.
@@ -274,6 +282,86 @@ def _run(args: argparse.Namespace) -> int:
         print(f"assets: {len(result.assets)} port records (knight assets {t(result.call['run_id'])})")
     print(f"record: {result.record}")
     return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
+
+
+def _authorize_token(args: argparse.Namespace) -> int:
+    print(authorize.new_token())
+    print("put it under authorization.token in the scope, then sign the scope", file=sys.stderr)
+    return 0
+
+
+def _authorize_record(args: argparse.Namespace) -> int:
+    from datetime import UTC, datetime
+
+    sc = scope.load(Path(args.scope))
+    auth = sc.get("authorization") if isinstance(sc.get("authorization"), dict) else {}
+    token = auth.get("token")
+    if not isinstance(token, str) or not authorize.TOKEN.fullmatch(token):
+        raise authorize.AuthorizationError(f"{args.scope} has no authorization.token; make one with knight authorize token")
+    if args.expires:
+        expires = args.expires
+    else:
+        try:
+            expires = datetime.fromisoformat(str((sc.get("window") or {}).get("end")).replace("Z", "+00:00")).astimezone(UTC).strftime(authorize.STAMP)
+        except ValueError as exc:
+            raise authorize.AuthorizationError("the scope window has no end to use as the record's expiry; give --expires") from exc
+    if not authorize.RECORD.fullmatch(f"v=knight1; scope={'0' * 64}; expires={expires}"):
+        raise authorize.AuthorizationError(f"--expires {expires!r} must read YYYY-MM-DDTHH:MM:SSZ")
+    value = authorize.record_value(sc, expires)
+    well_known = {authorize._canonical(h) for h in auth.get("well_known") or [] if isinstance(h, str)}
+    print(f"authorization summary SHA-256: {authorize.summary_sha256(sc)}")
+    for entry in sc.get("targets") or []:
+        if authorize.is_address(entry):
+            print(f"\n{t(entry)}: an address has no DNS record to check. Attest its registered owner under authorization.attested; Knight looks it up over RDAP.")
+        elif authorize._canonical(entry) in well_known:
+            print(f"\n{t(entry)}: the owner serves this one line at https://{t(authorize._canonical(entry))}/.well-known/knight-authorization.txt")
+            print(f"  {value}")
+        else:
+            print(f"\n{t(entry)}: the owner publishes this TXT record (here, or at a parent domain up to the registrable domain)")
+            print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
+            print(f"  value: {value}")
+    if args.summary_out:
+        Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
+        print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")
+        print(f"  ssh-keygen -Y sign -f <their key> -n {authorize.COSIGN_NAMESPACE} {args.summary_out}")
+        print(f"publishes their public key as a TXT record at _{token}._knight-key.<domain>, and sends back the .sig file; save it as {args.scope}{authorize.COSIGN_SUFFIX}")
+    return 0
+
+
+def _authorize_check(args: argparse.Namespace) -> int:
+    from datetime import UTC, datetime
+
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    prover = authorize.Prover(Path(args.scope))
+    required = prover.required(verified)
+    if not prover.wanted(verified):
+        print(f"authorization mode {t((verified.get('authorization') or {}).get('mode'))} needs no proof from the owner")
+        return 0
+    failed = 0
+    for entry in verified.get("targets") or []:
+        p = prover.proof(verified, entry, fresh=True)
+        if not p["verified"]:
+            failed += 1
+            print(f"{t(entry)}: NOT verified ({t(p['method'])}): {t(p.get('reason'))}")
+        elif p["method"] == "attested":
+            rdap = p.get("rdap") or {}
+            print(f"{t(entry)}: attested by the operator, not proven; RDAP lists {t(rdap.get('name'))} ({t(', '.join(rdap.get('entities') or []))})")
+        else:
+            print(f"{t(entry)}: verified by Knight ({t(p['method'])}, DNSSEC {t(p['dnssec'])}) at {t(p['name'])} until {t(p['expires'])}")
+            co = p.get("cosignature") or {}
+            if co.get("status") != "absent" and co:
+                print(f"  client co-signature: {t(co.get('status'))}{': ' + t(co.get('reason')) if co.get('reason') else ''}")
+        if not authorize.is_address(entry):
+            contact = authorize.security_txt(authorize.doh.https, entry, datetime.now(UTC))
+            audit.append(verified["engagement"], "contact_check", {"entry": entry, **contact})
+            if contact.get("found"):
+                state = "current" if contact.get("current") else "expired or undated"
+                print(f"  security.txt ({state}) contacts: {t(', '.join(contact.get('contacts') or [])) or 'none listed'}")
+            else:
+                print(f"  no security.txt ({t(contact.get('reason'))}); recorded, not refused")
+    print("\nSend this through the owner's published contact and record the reply in the engagement worksheet. Knight sends nothing:")
+    print(f"  {t(authorize.confirmation(verified))}")
+    return 2 if required and failed else 0
 
 
 def _halt(args: argparse.Namespace) -> int:
@@ -707,6 +795,19 @@ def build_parser() -> argparse.ArgumentParser:
     att.add_argument("--json", action="store_true", help="print the call entries")
     att.set_defaults(func=_audit_attempts)
 
+    authz_cmd = sub.add_parser("authorize", help="the owner's proof of authorization: make a token, print the record the owner publishes, check it")
+    authz_sub = authz_cmd.add_subparsers(dest="authorize_cmd", required=True)
+    authz_sub.add_parser("token", help="print a fresh random token for authorization.token").set_defaults(func=_authorize_token)
+    rec = authz_sub.add_parser("record", help="print the DNS record or well-known file line the owner publishes for each target")
+    rec.add_argument("scope")
+    rec.add_argument("--expires", help="the record's expiry, YYYY-MM-DDTHH:MM:SSZ (default: the end of the scope window)")
+    rec.add_argument("--summary-out", help="also write the authorization summary here, for the client's optional OpenSSH co-signature")
+    rec.set_defaults(func=_authorize_record)
+    chk = authz_sub.add_parser("check", help="verify the scope, check every target's proof now, and read each host's security.txt contact")
+    chk.add_argument("scope")
+    chk.add_argument("--pub", required=True, help="the operator's public key")
+    chk.set_defaults(func=_authorize_check)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.set_defaults(func=_doctor)
@@ -723,7 +824,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

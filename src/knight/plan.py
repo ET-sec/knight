@@ -43,7 +43,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, gate, graph, run, scope
+from knight import audit, authorize, gate, graph, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -456,19 +456,22 @@ def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
     return {"profile": candidate["profile"]} if candidate.get("profile") else {}
 
 
-def preflight(doc: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.Prover | None = None) -> dict[str, Any]:
     """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
 
     The ranking is computed from the planner's copy of the gate's rules, which
     keeps it reproducible with no gate and no clock. This asks the gate itself,
     the one authority, so a drift between the two copies stops planning
-    instead of producing a plan whose jobs the gate would refuse.
+    instead of producing a plan whose jobs the gate would refuse. In `letter`
+    mode the harness checks each target's owner proof first, as the run loop
+    will, so a target whose owner has not agreed stops planning with that reason.
     """
+    prover = prover or authorize.Prover()
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
         try:
-            decision = gate.ask(call, verified)
+            decision = gate.ask(call, prover.attach(verified, c["target"]))
         except scope.ScopeError as exc:
             raise PlanError(f"the gate could not be asked about {c['key']}: {exc}") from exc
         if not decision.allow:

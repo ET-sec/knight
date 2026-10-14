@@ -32,7 +32,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import audit, credential, run
+from knight import audit, authorize, credential, run
 
 MAX_WORKERS = 32
 MAX_RANK = 1_000_000
@@ -59,8 +59,13 @@ def execute_many(
     allow_rootful: bool = False,
     recheck: Callable[[], dict[str, Any]] | None = None,
     batch_doc: dict[str, Any] | None = None,
+    prover: authorize.Prover | None = None,
 ) -> list[run.Result]:
-    """Run every call in priority order; results come back in the order the calls were given."""
+    """Run every call in priority order; results come back in the order the calls were given.
+
+    One `prover` serves the whole run, so an owner's proof is checked before the first call to its
+    target and reused for an hour; `recheck` should check it again (Prover.recheck).
+    """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
     if not 1 <= per_target <= workers:
@@ -70,6 +75,7 @@ def execute_many(
     stopped: dict[str, str] = {}
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
+    prover = prover or authorize.Prover()
     cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope)) if calls and engagement else None
 
     def lane_stopped(lane: str) -> Callable[[], str | None]:
@@ -106,6 +112,7 @@ def execute_many(
                     ledger_path=ledger_path,
                     allow_rootful=allow_rootful,
                     lane_stopped=check,
+                    prover=prover,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])

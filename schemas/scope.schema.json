@@ -244,7 +244,37 @@
           "type": "boolean",
           "description": "Set by the harness after it verifies the operator's signature over the scope. Leave it out of scope files."
         },
+        "domain_proofs": {
+          "type": "object",
+          "description": "Set by the harness after it checks the owner's proof for each target (decision 0014). Leave it out of scope files; a value written here is discarded."
+        },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
+        "token": {
+          "type": "string",
+          "pattern": "^[a-z0-9]{16,63}$",
+          "description": "Random label for the owner's DNS record, _<token>._knight-authorization.<domain>, from knight authorize token. Required in letter mode; in internal mode a token makes Knight check and record a proof without requiring one."
+        },
+        "well_known": {
+          "description": "Hosts whose owner proves authorization with https://<host>/.well-known/knight-authorization.txt instead of a DNS record. Each covers that host only.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/entry" }
+        },
+        "attested": {
+          "description": "The operator's attestation, for each IP address or range in a letter mode scope, that the letter names the address's registered owner. Knight looks the owner up over RDAP and records it; reports mark these targets attested, never proven.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["range", "owner", "statement"],
+            "additionalProperties": false,
+            "properties": {
+              "range": { "$ref": "#/$defs/entry" },
+              "owner": { "$ref": "#/$defs/nonempty", "description": "The registered owner as RDAP lists it, or part of that name." },
+              "cloud_account": { "$ref": "#/$defs/nonempty", "description": "For a cloud address, which registers to the provider: the client's account the address belongs to." },
+              "statement": { "$ref": "#/$defs/nonempty" }
+            }
+          }
+        },
         "letter_sha256": { "$ref": "#/$defs/sha256" },
         "approver": { "$ref": "#/$defs/nonempty" },
         "ticket": { "$ref": "#/$defs/nonempty" },
@@ -265,7 +295,7 @@
       "allOf": [
         {
           "if": { "properties": { "mode": { "const": "letter" } } },
-          "then": { "required": ["letter_sha256"] }
+          "then": { "required": ["letter_sha256", "token"] }
         },
         {
           "if": { "properties": { "mode": { "const": "internal" } } },

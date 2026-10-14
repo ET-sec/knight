@@ -26,3 +26,15 @@ low = "1"
 [planner.cost]
 "scout/nmap/top100" = 1
 "scout/nmap/top1000" = 5
+
+# Proof of authorization from the target's owner (docs/decisions/0014-proof-of-authorization.md).
+# The DNS over HTTPS resolvers Knight asks for the owner's record. Knight asks
+# every one, validates DNSSEC itself from the bundled root trust anchor, and
+# refuses unless every answer agrees. List at least two run by different operators.
+# Knight speaks HTTP/1.1, so a resolver that only answers HTTP/2 (Quad9 does) cannot be used.
+[authorization]
+resolvers = [
+    "https://cloudflare-dns.com/dns-query",
+    "https://dns.google/dns-query",
+    "https://doh.opendns.com/dns-query",
+]

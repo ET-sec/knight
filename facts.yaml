@@ -39,6 +39,16 @@ facts:
     source: {python: src/knight/relay.py, name: TIMEOUT_SECONDS}
     untagged:
       - 'waits (\d+) seconds'
+  # Proof of authorization from the target's owner
+  proof_recheck_minutes:
+    source: {python: src/knight/authorize.py, name: RECHECK_MINUTES}
+    untagged:
+      - 'reused for (\d+) minutes'
+      - 'checks? again every (\d+) minutes'
+  proof_min_resolvers:
+    source: {python: src/knight/authorize.py, name: MIN_RESOLVERS}
+    untagged:
+      - 'at least (\d+) (?:DNS over HTTPS )?resolvers'
 
   # Run loop limits
   harness_output_cap_mb:

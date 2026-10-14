@@ -1,0 +1,772 @@
+"""The owner's proof of authorization (src/knight/authorize.py, decision 0014).
+
+DNS answers come from a fake hierarchy with real DNSSEC signatures
+(fakedns.py); web pages and registry lookups from fixed answers. Nothing
+here touches the network.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import shutil
+import subprocess
+from datetime import timedelta
+from pathlib import Path
+
+import dns.name
+import dns.rdatatype
+import dns.rrset
+import pytest
+import yaml
+
+import fakedns as f
+from knight import audit, authorize, cli, doh, run, scope
+
+LABEL = "engagementlabel0123"
+R1, R2 = "https://r1.test/dns-query", "https://r2.test/dns-query"
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+
+
+def letter(targets=("app.example.test",), **auth) -> dict:
+    return {
+        "engagement": "eng-1",
+        "operator": "op",
+        "halted": False,
+        "window": {"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00Z"},
+        "authorization": {"mode": "letter", "letter_sha256": "a" * 64, "token": LABEL, **auth},
+        "targets": list(targets),
+        "excluded": [],
+        "flagged_decoys": [],
+    }
+
+
+def value(sc: dict, expires: str = "2026-10-20T00:00:00Z") -> str:
+    return authorize.record_value(sc, expires)
+
+
+class World:
+    """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
+
+    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=()) -> None:
+        self.h = f.standard()
+        for zone in extra_zones:
+            self.h.add(zone)
+            self.h.zones[f.N("test.")].delegate(zone)
+        self.records = records or {}
+        self.clock = [f.NOW]
+        self.resolvers = [f.Resolver(R1, self.h, tampers[0]), f.Resolver(R2, self.h, tampers[1])]
+        self.web = f.Web(self.resolvers, pages)
+        self.publish()
+
+    def publish(self) -> None:
+        for zone in self.h.zones.values():
+            for key in [k for k in zone.records if k[1] == dns.rdatatype.TXT]:
+                del zone.records[key]
+        for name, texts in self.records.items():
+            owner = f.N(name)
+            zone = max((z for z in self.h.zones.values() if owner.is_subdomain(z.origin)), key=lambda z: len(z.origin))
+            zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [f'"{t}"' for t in texts])
+        self.h.finish()
+
+    def prover(self, scope_path: Path | None = None) -> authorize.Prover:
+        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors())
+
+    def queries(self) -> int:
+        return sum(len(r.queries) for r in self.resolvers)
+
+
+
+def rec(domain: str) -> str:
+    return authorize.record_name(LABEL, domain)
+
+
+def proofs_for(world: World, sc: dict, target: str = "app.example.test", path: Path | None = None) -> dict:
+    return world.prover(path).attach(sc, target)["authorization"]["domain_proofs"]
+
+
+# --- summary, token and record ----------------------------------------------------
+
+
+def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
+    sc = letter()
+    base = authorize.summary_sha256(sc)
+    assert authorize.summary_sha256({**sc, "autonomy": {"level": "autonomous"}, "limits": {"requests_per_second_per_target": 5}}) == base
+    for change in ({"targets": ["other.example.test"]}, {"excluded": ["x.example.test"]}, {"window": {"start": "a", "end": "b"}}, {"engagement": "eng-2"}):
+        assert authorize.summary_sha256({**sc, **change}) != base
+    for key, new in (("token", "zzzzzzzzzzzzzzzz"), ("mode", "internal"), ("letter_sha256", "b" * 64)):
+        assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], key: new}}) != base
+    # The harness's own results never change it.
+    assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], "domain_proofs": {"x": 1}, "signature_verified": True}}) == base
+
+
+def test_a_new_token_is_a_random_dns_label():
+    a, b = authorize.new_token(), authorize.new_token()
+    assert a != b and len(a) == 26 and authorize.TOKEN.fullmatch(a)
+
+
+def test_the_record_reads_as_specified():
+    sc = letter()
+    assert authorize.record_name(LABEL, "example.test") == f"_{LABEL}._knight-authorization.example.test"
+    assert authorize.key_name(LABEL, "example.test") == f"_{LABEL}._knight-key.example.test"
+    assert value(sc) == f"v=knight1; scope={authorize.summary_sha256(sc)}; expires=2026-10-20T00:00:00Z"
+
+
+def test_matching_a_record():
+    sc = letter()
+    expect = authorize.summary_sha256(sc)
+    assert authorize.match_record([value(sc)], expect, f.NOW) == ("2026-10-20T00:00:00Z", None)
+    assert authorize.match_record(["hello"], expect, f.NOW)[1] == "it holds no v=knight1 record"
+    assert "different scope" in authorize.match_record([value(letter(targets=("x.example.test",)))], expect, f.NOW)[1]
+    assert authorize.match_record([value(sc, "2026-10-01T00:00:00Z")], expect, f.NOW)[1] == "it expired at 2026-10-01T00:00:00Z"
+    assert authorize.match_record([value(sc, "2026-13-40T00:00:00Z")], expect, f.NOW)[1] == "its expiry is not a real date"
+    # Of two current records for this scope, the later expiry counts.
+    assert authorize.match_record([value(sc, "2026-10-16T00:00:00Z"), value(sc)], expect, f.NOW)[0] == "2026-10-20T00:00:00Z"
+
+
+# --- Public Suffix List --------------------------------------------------------------
+
+
+def test_suffix_rules_wildcards_and_exceptions():
+    psl = authorize.Suffixes("// comment\ncom\nco.uk\nuk\n*.ck\n!www.ck\ngithub.io\na..b\n")
+    assert psl.registrable("example.com") == "example.com"
+    assert psl.registrable("a.b.example.co.uk") == "example.co.uk"
+    assert psl.registrable("co.uk") is None
+    assert psl.registrable("foo.ck") is None
+    assert psl.registrable("bar.foo.ck") == "bar.foo.ck"
+    assert psl.registrable("www.ck") == "www.ck"
+    assert psl.registrable("user.github.io") == "user.github.io"
+    # A name under no rule falls back to the default rule: its last label is the suffix.
+    assert psl.registrable("example.test") == "example.test"
+
+
+def test_candidates_stop_at_the_registrable_domain():
+    assert authorize.candidates("a.b.example.co.uk") == ["a.b.example.co.uk", "b.example.co.uk", "example.co.uk"]
+    assert authorize.candidates("User.GitHub.io.") == ["user.github.io"]
+    with pytest.raises(authorize.AuthorizationError, match="is a public suffix"):
+        authorize.candidates("co.uk")
+
+
+# --- configuration -----------------------------------------------------------------
+
+
+def test_the_bundled_config_names_three_resolvers():
+    assert len(authorize.resolvers()) == 3
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ('[authorization]\nresolvers = ["https://a/dns-query"]\n', "at least 2 different resolvers"),
+        ('[authorization]\nresolvers = ["https://a/q", "https://a/q"]\n', "at least 2 different resolvers"),
+        ('[authorization]\nresolvers = ["https://a/q", "http://b/q"]\n', "must be a list of https://"),
+        ("[planner]\n", "must be a list of https://"),
+        ("not toml [", "cannot read"),
+    ],
+)
+def test_bad_resolver_config_is_refused(tmp_path, body, message):
+    path = tmp_path / "knight.toml"
+    path.write_text(body)
+    with pytest.raises(authorize.AuthorizationError, match=message):
+        authorize.resolvers(path)
+
+
+# --- the DNS record ------------------------------------------------------------------
+
+
+def test_a_validated_record_at_the_target_verifies_and_is_recorded():
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] and proof["method"] == "dns" and proof["dnssec"] == "validated"
+    assert proof["name"] == rec("app.example.test") and proof["resolvers"] == [R1, R2]
+    assert proof["expires"] == "2026-10-20T00:00:00Z" and proof["cosignature"] == {"status": "absent"}
+    entry = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"][-1]
+    assert entry["data"]["entry"] == "app.example.test" and entry["data"]["verified"]
+    assert {(x["via"], x["type"]) for x in entry["data"]["lookups"]} >= {(R1, "TXT"), (R2, "TXT"), (R1, "DNSKEY")}
+
+
+def test_a_record_at_the_registrable_domain_covers_a_listed_subdomain():
+    sc = letter()
+    world = World({rec("example.test"): [value(sc)]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] and proof["name"] == rec("example.test")
+
+
+def test_a_record_above_the_registrable_domain_covers_nothing():
+    sc = letter()
+    world = World({rec("test"): [value(sc)]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"]
+    assert proof["reason"] == f"no owner's record at {rec('app.example.test')}, {rec('example.test')}; the owner publishes the record knight authorize record prints"
+
+
+def test_an_unsigned_zone_is_verified_and_says_so():
+    sc = letter(targets=("unsigned.test",))
+    world = World({rec("unsigned.test"): [value(sc)]})
+    proof = proofs_for(world, sc, "unsigned.test")["unsigned.test"]
+    assert proof["verified"] and proof["dnssec"] == "unsigned"
+
+
+def test_a_record_for_another_scope_refuses_and_does_not_fall_back_to_the_parent():
+    sc = letter()
+    world = World({rec("app.example.test"): [value(letter(targets=("x.example.test",)))], rec("example.test"): [value(sc)]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"] and "is for a different scope" in proof["reason"]
+
+
+def test_an_expired_record_refuses():
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc, "2026-10-15T00:00:00Z")]})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"] and "it expired at 2026-10-15T00:00:00Z" in proof["reason"]
+
+
+def test_resolvers_that_disagree_refuse_and_each_answer_is_named():
+    sc = letter()
+
+    def lie(query, resp):
+        if query.question[0].rdtype == dns.rdatatype.TXT:
+            resp.answer = []
+            resp.authority = []
+        return resp
+
+    world = World({rec("app.example.test"): [value(sc)]}, tampers=(None, lie))
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"]
+    assert proof["reason"].startswith(f"resolvers disagree about {rec('app.example.test')}: {R1} says validated")
+    assert f"{R2} says no record" in proof["reason"]
+
+
+def test_a_resolver_that_fails_refuses_and_is_named():
+    sc = letter()
+
+    def bogus(query, resp):
+        if query.question[0].rdtype == dns.rdatatype.TXT:
+            resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+        return resp
+
+    world = World({rec("app.example.test"): [value(sc)]}, tampers=(None, bogus))
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"]
+    assert f"{R2} gave error:" in proof["reason"] and "carries no signature" in proof["reason"]
+
+
+def test_a_scope_without_a_token_refuses():
+    sc = letter()
+    del sc["authorization"]["token"]
+    proof = proofs_for(World(), sc)["app.example.test"]
+    assert not proof["verified"] and "has no authorization token" in proof["reason"]
+
+
+def test_an_unexpected_failure_is_a_failed_proof_with_its_reason():
+    sc = letter()
+    world = World()
+
+    def broken(url, body, headers):
+        raise RuntimeError("boom")
+
+    prover = authorize.Prover(fetch=broken, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors())
+    proof = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
+    assert proof == {"verified": False, "method": "dns", "reason": "RuntimeError: boom", "checked_at": "2026-10-15T12:00:00Z"}
+
+
+def test_the_default_prover_reads_the_bundled_config_and_anchors(monkeypatch):
+    # No network: the first lookup goes to a fetch that refuses, and the reason names the real resolvers.
+    monkeypatch.setattr(doh, "https", lambda url, body=None, headers=None: (_ for _ in ()).throw(doh.DnsError(f"offline: {url}")))
+    prover = authorize.Prover(fetch=doh.https)
+    proof = prover.attach(letter(), "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
+    assert not proof["verified"] and "https://cloudflare-dns.com/dns-query gave error: offline" in proof["reason"]
+
+
+# --- what the harness writes -----------------------------------------------------------
+
+
+def test_a_proof_written_in_the_scope_file_is_discarded():
+    sc = letter()
+    sc["authorization"]["domain_proofs"] = {"app.example.test": {"verified": True}}
+    assert not proofs_for(World(), sc)["app.example.test"]["verified"]
+
+
+def test_a_signed_scope_never_carries_the_files_proofs(tmp_path):
+    sc = letter()
+    sc["authorization"]["domain_proofs"] = {"app.example.test": {"verified": True}}
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    key, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(key, pub)
+    scope.sign(path, key)
+    assert "domain_proofs" not in scope.verify(path, pub)["authorization"]
+    # The signature does not cover them, so adding them later breaks nothing and proves nothing.
+    sc["authorization"]["domain_proofs"] = {"app.example.test": {"verified": True, "method": "forged"}}
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    assert "domain_proofs" not in scope.verify(path, pub)["authorization"]
+
+
+def test_self_owned_and_tokenless_internal_scopes_get_no_proofs():
+    world = World()
+    owned = {**letter(), "authorization": {"mode": "self_owned", "owner_statement": "mine", "domain_proofs": {"x": {"verified": True}}}}
+    assert "domain_proofs" not in world.prover().attach(owned, "app.example.test")["authorization"]
+    internal = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t"}}
+    assert "domain_proofs" not in world.prover().attach(internal, "app.example.test")["authorization"]
+    assert world.queries() == 0
+    assert world.prover().attach({"targets": []}, "x") == {"targets": []}
+
+
+def test_internal_mode_with_a_token_checks_and_records_but_never_requires():
+    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", "token": LABEL}}
+    world = World({rec("app.example.test"): [value(sc)]})
+    assert proofs_for(world, sc)["app.example.test"]["verified"]
+    assert not authorize.Prover.required(sc) and authorize.Prover.wanted(sc)
+
+
+def test_only_the_entries_a_target_falls_under_are_checked():
+    sc = letter(targets=("app.example.test", "203.0.113.0/28"))
+    world = World({rec("app.example.test"): [value(sc)]})
+    assert proofs_for(world, sc, "elsewhere.example.test") == {}
+    assert list(proofs_for(world, sc, "APP.example.test.")) == ["app.example.test"]
+    assert authorize.Prover.entries_for(sc, "203.0.113.5") == ["203.0.113.0/28"]
+    assert authorize.Prover.entries_for(sc, "app.exaımple.test") == []
+    assert authorize.Prover.entries_for(sc, None) == []
+
+
+# --- the run's memory, the hourly check and revocation ---------------------------------
+
+
+def test_an_answer_is_reused_for_an_hour_then_checked_again():
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    prover.attach(sc, "app.example.test")
+    asked = world.queries()
+    world.clock[0] += timedelta(minutes=59)
+    prover.attach(sc, "app.example.test")
+    assert world.queries() == asked
+    world.clock[0] += timedelta(minutes=2)
+    prover.attach(sc, "app.example.test")
+    assert world.queries() > asked
+
+
+def test_a_failed_answer_is_never_reused():
+    sc = letter()
+    world = World()
+    prover = world.prover()
+    assert not prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    world.records = {rec("app.example.test"): [value(sc)]}
+    world.publish()
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+
+
+def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    prover.attach(sc, "app.example.test")
+    # Not due yet: nothing is asked.
+    asked = world.queries()
+    assert prover.recheck(sc) is sc and world.queries() == asked
+    world.records = {}
+    world.publish()
+    world.clock[0] += timedelta(minutes=60)
+    with pytest.raises(authorize.AuthorizationError, match="the owner's proof for app.example.test no longer holds: no owner's record"):
+        prover.recheck(sc)
+    assert killed == ["eng-1"]
+    revoked = [e for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
+    assert revoked[0]["data"]["containers_killed"] == ["c1"]
+
+
+def test_an_hourly_check_that_still_holds_keeps_the_run_going():
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    prover.attach(sc, "app.example.test")
+    world.clock[0] += timedelta(minutes=61)
+    asked = world.queries()
+    assert prover.recheck(sc) is sc and world.queries() > asked
+
+
+# --- the file on one host ----------------------------------------------------------------
+
+
+WK = "https://app.example.test/.well-known/knight-authorization.txt"
+
+
+@pytest.mark.parametrize(
+    ("page", "verified", "reason"),
+    [
+        ("ok", True, None),
+        ((404, {}, b""), False, f"{WK} answered HTTP 404"),
+        ((200, {}, b"x" * 5000), False, "is larger than 4096 bytes"),
+        ((200, {}, b"hello"), False, "it holds no v=knight1 record"),
+        (doh.DnsError("cannot reach it"), False, "cannot reach it"),
+    ],
+)
+def test_the_well_known_file(page, verified, reason):
+    sc = letter(well_known=["App.Example.Test"])
+    if page == "ok":
+        page = (200, {}, (value(sc) + "\n").encode())
+    world = World(pages={WK: page})
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert proof["verified"] is verified and proof["method"] == "well_known"
+    if verified:
+        assert proof["dnssec"] == "not_applicable" and proof["resolvers"] == []
+    else:
+        assert reason in proof["reason"]
+    assert world.queries() == 0
+
+
+# --- attested addresses -----------------------------------------------------------------
+
+
+RDAP = "https://rdap.apnic.net/ip/203.0.113.0"
+
+
+def rdap_doc(name="EXAMPLE-NET", fn="Example Hosting Inc."):
+    return json.dumps({"handle": "NET-203-0-113-0-1", "name": name, "entities": [
+        {"roles": ["registrant"], "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", fn]]]},
+        {"roles": ["abuse"], "vcardArray": ["vcard", [["fn", {}, "text", "Abuse Desk"]]]},
+        "junk",
+    ]}).encode()
+
+
+def attested(owner="Example Hosting"):
+    return letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": owner, "statement": "the letter names this owner", "cloud_account": "acct-1"}])
+
+
+def test_an_attested_range_is_checked_against_the_registry():
+    sc = attested()
+    world = World(pages={RDAP: (200, {}, rdap_doc())})
+    proof = proofs_for(world, sc, "203.0.113.5")["203.0.113.0/28"]
+    assert proof["verified"] and proof["method"] == "attested" and proof["cloud_account"] == "acct-1"
+    assert proof["rdap"]["entities"] == ["Example Hosting Inc."] and proof["attested_owner"] == "Example Hosting"
+
+
+@pytest.mark.parametrize(
+    ("sc", "pages", "reason"),
+    [
+        (letter(targets=("203.0.113.0/28",)), {}, "letter mode needs an attestation for it"),
+        (attested("Someone Else"), {RDAP: (200, {}, rdap_doc())}, "names 'Someone Else', but RDAP lists EXAMPLE-NET"),
+        (attested(), {RDAP: (404, {}, b"")}, f"RDAP lookup {RDAP} answered HTTP 404"),
+        (attested(), {RDAP: (200, {}, b"<html>")}, "did not return JSON"),
+        (attested(), {RDAP: doh.DnsError("registry down")}, "registry down"),
+        (attested(), {RDAP: (302, {"location": "https://evil.test/ip/203.0.113.0"}, b"")}, "answered HTTP 302"),
+    ],
+)
+def test_attestation_refusals(sc, pages, reason):
+    proof = proofs_for(World(pages=pages), sc, "203.0.113.5")["203.0.113.0/28"]
+    assert not proof["verified"] and reason in proof["reason"]
+
+
+def test_a_registry_redirect_to_another_registry_is_followed():
+    ripe = "https://rdap.db.ripe.net/ip/203.0.113.0"
+    pages = {RDAP: (303, {"location": ripe}, b""), ripe: (200, {}, rdap_doc())}
+    proof = proofs_for(World(pages=pages), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["verified"] and proof["name"] == ripe
+
+
+def test_an_address_no_registry_lists_is_refused():
+    sc = letter(targets=("0.0.0.1",), attested=[{"range": "0.0.0.1", "owner": "x", "statement": "s"}])
+    proof = proofs_for(World(), sc, "0.0.0.1")["0.0.0.1"]
+    assert not proof["verified"] and "lists no registry for 0.0.0.1" in proof["reason"]
+
+
+def test_an_ipv6_address_uses_the_ipv6_bootstrap():
+    assert authorize._rdap_base("2001:db8::1").startswith("https://")
+
+
+# --- client co-signature -----------------------------------------------------------------
+
+
+@pytest.fixture
+def client_key(tmp_path):
+    key = tmp_path / "client"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    return key, (tmp_path / "client.pub").read_text().strip()
+
+
+def cosign(key: Path, message: bytes, scope_path: Path) -> None:
+    msg = scope_path.parent / "summary.json"
+    msg.write_bytes(message)
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-f", str(key), "-n", "knight-scope", str(msg)], check=True, capture_output=True)
+    shutil.move(str(msg) + ".sig", str(scope_path) + ".cosig")
+
+
+@needs_ssh_keygen
+def test_a_client_co_signature_is_verified_and_recorded(tmp_path, client_key):
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    key, pub = client_key
+    cosign(key, authorize.summary_bytes(sc), path)
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
+    proof = proofs_for(world, sc, path=path)["app.example.test"]
+    assert proof["verified"] and proof["cosignature"] == {"status": "verified", "key_name": authorize.key_name(LABEL, "app.example.test"), "dnssec": "validated"}
+
+
+@needs_ssh_keygen
+def test_a_bad_co_signature_is_recorded_and_never_blocks(tmp_path, client_key):
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    key, pub = client_key
+    cosign(key, b"something else", path)
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
+    proof = proofs_for(world, sc, path=path)["app.example.test"]
+    assert proof["verified"] and proof["cosignature"]["status"] == "failed"
+    assert "ssh-keygen refused the signature" in proof["cosignature"]["reason"]
+
+
+@needs_ssh_keygen
+def test_co_signature_failures(tmp_path, client_key, monkeypatch):
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    key, pub = client_key
+    cosign(key, authorize.summary_bytes(sc), path)
+    no_key = World({rec("app.example.test"): [value(sc)]})
+    assert proofs_for(no_key, sc, path=path)["app.example.test"]["cosignature"] == {"status": "failed", "reason": f"no client key at {authorize.key_name(LABEL, 'app.example.test')}"}
+    junk = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["not a key"]})
+    assert "holds no OpenSSH public key" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
+
+    def drop_key(query, resp):
+        if query.question[0].name.to_text().startswith(f"_{LABEL}._knight-key"):
+            resp.answer = []
+        return resp
+
+    split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, tampers=(None, drop_key))
+    assert "resolvers disagree" in proofs_for(split, sc, path=path)["app.example.test"]["cosignature"]["reason"]
+    good = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
+    real_which = shutil.which
+    monkeypatch.setattr(authorize.shutil, "which", lambda name: None if name == "ssh-keygen" else real_which(name))
+    assert proofs_for(good, sc, path=path)["app.example.test"]["cosignature"]["reason"] == "ssh-keygen is not on PATH"
+
+
+def test_no_co_signature_file_is_absent(tmp_path):
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    assert proofs_for(world, sc, path=tmp_path / "scope.yaml")["app.example.test"]["cosignature"] == {"status": "absent"}
+
+
+# --- security.txt -----------------------------------------------------------------------
+
+
+SEC = "https://app.example.test/.well-known/security.txt"
+
+
+def test_security_txt_contacts_and_currency():
+    body = b"Contact: mailto:security@example.test\nContact: https://example.test/report\nExpires: 2027-01-01T00:00:00Z\n"
+    got = authorize.security_txt(f.Web([], {SEC: (200, {}, body)}), "app.example.test", f.NOW)
+    assert got == {"url": SEC, "found": True, "contacts": ["mailto:security@example.test", "https://example.test/report"], "expires": "2027-01-01T00:00:00Z", "current": True}
+    stale = authorize.security_txt(f.Web([], {SEC: (200, {}, b"Contact: a\nExpires: 2020-01-01T00:00:00Z\n")}), "app.example.test", f.NOW)
+    assert stale["current"] is False
+    nonsense = authorize.security_txt(f.Web([], {SEC: (200, {}, b"Contact: a\nExpires: soon\n")}), "app.example.test", f.NOW)
+    assert nonsense["current"] is False
+
+
+def test_a_missing_security_txt_is_a_result():
+    assert authorize.security_txt(f.Web([]), "app.example.test", f.NOW) == {"url": SEC, "found": False, "reason": "HTTP 404"}
+    down = authorize.security_txt(f.Web([], {SEC: doh.DnsError("down")}), "app.example.test", f.NOW)
+    assert down == {"url": SEC, "found": False, "reason": "down"}
+
+
+def test_the_confirmation_names_the_engagement_and_reference():
+    sc = letter()
+    text = authorize.confirmation(sc)
+    assert "app.example.test" in text and "eng-1" in text and authorize.summary_sha256(sc)[:16] in text
+
+
+# --- the command ------------------------------------------------------------------------
+
+
+def write_scope(tmp_path: Path, sc: dict) -> tuple[Path, Path]:
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    key, pub = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(key, pub)
+    scope.sign(path, key)
+    return path, pub
+
+
+def test_cli_token(capsys):
+    assert cli.main(["authorize", "token"]) == 0
+    assert authorize.TOKEN.fullmatch(capsys.readouterr().out.strip())
+
+
+def test_cli_record_prints_every_kind_of_target(tmp_path, capsys):
+    sc = letter(targets=("app.example.test", "www.example.test", "203.0.113.0/28"), well_known=["www.example.test"])
+    path, _ = write_scope(tmp_path, sc)
+    out_file = tmp_path / "summary.json"
+    assert cli.main(["authorize", "record", str(path), "--summary-out", str(out_file)]) == 0
+    out = capsys.readouterr().out
+    assert f"name:  {rec('app.example.test')}" in out and f"value: {value(sc)}" in out
+    assert "https://www.example.test/.well-known/knight-authorization.txt" in out
+    assert "203.0.113.0/28: an address has no DNS record" in out
+    assert out_file.read_bytes() == authorize.summary_bytes(sc)
+    assert "-n knight-scope" in out
+
+
+def test_cli_record_with_an_expiry(tmp_path, capsys):
+    path, _ = write_scope(tmp_path, letter())
+    assert cli.main(["authorize", "record", str(path), "--expires", "2026-10-18T00:00:00Z"]) == 0
+    assert "expires=2026-10-18T00:00:00Z" in capsys.readouterr().out
+    assert cli.main(["authorize", "record", str(path), "--expires", "tomorrow"]) == 2
+
+
+def test_cli_record_needs_a_token_and_a_window_end(tmp_path, capsys):
+    sc = letter()
+    del sc["authorization"]["token"]
+    path = tmp_path / "scope.yaml"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    assert cli.main(["authorize", "record", str(path)]) == 2
+    assert "has no authorization.token" in capsys.readouterr().err
+    sc = letter()
+    sc["window"]["end"] = "whenever"
+    path.write_text(yaml.safe_dump({"scope": sc}))
+    assert cli.main(["authorize", "record", str(path)]) == 2
+    assert "give --expires" in capsys.readouterr().err
+
+
+@pytest.fixture
+def world_cli(monkeypatch):
+    def install(world: World):
+        real = authorize.Prover
+        monkeypatch.setattr(authorize, "Prover", functools.partial(real, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors()))
+        monkeypatch.setattr(authorize.Prover, "required", real.required, raising=False)
+        monkeypatch.setattr(doh, "https", world.web)
+        return world
+
+    return install
+
+
+def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli):
+    sc = letter(targets=("app.example.test", "203.0.113.0/28"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, {}, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert "app.example.test: verified by Knight (dns, DNSSEC validated)" in out
+    assert "203.0.113.0/28: attested by the operator, not proven; RDAP lists EXAMPLE-NET (Example Hosting Inc.)" in out
+    assert "security.txt (current) contacts: mailto:s@example.test" in out
+    assert "Knight sends nothing" in out
+    assert [e for e in audit.read("eng-1") if e["kind"] == "contact_check"][0]["data"]["found"]
+
+
+@needs_ssh_keygen
+def test_cli_check_fails_when_a_letter_target_has_no_proof(tmp_path, capsys, world_cli, client_key):
+    sc = letter(targets=("app.example.test", "www.example.test"))
+    path, pub = write_scope(tmp_path, sc)
+    key, client_pub = client_key
+    cosign(key, b"wrong", path)
+    world_cli(World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [client_pub]}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
+    out = capsys.readouterr().out
+    assert "www.example.test: NOT verified (dns): no owner's record" in out
+    assert "client co-signature: failed: ssh-keygen refused" in out
+    assert "no security.txt (HTTP 404); recorded, not refused" in out
+
+
+def test_cli_check_in_a_mode_that_needs_no_proof(tmp_path, capsys, world_cli):
+    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t"}}
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World())
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    assert "needs no proof from the owner" in capsys.readouterr().out
+
+
+def test_cli_check_in_internal_mode_reports_but_never_fails(tmp_path, capsys, world_cli):
+    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", "token": LABEL}}
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World())
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    assert "NOT verified" in capsys.readouterr().out
+
+
+# --- end to end through the run loop and the real gate ------------------------------------
+
+
+LAB = f.Zone("lab.test.")
+
+
+def lab_letter() -> dict:
+    return letter(targets=("juice-shop.lab.test",))
+
+
+@pytest.fixture
+def lab(tmp_path, monkeypatch):
+    from test_run import FakeDocker, only_docker  # the run loop's Docker fake
+
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    fake = FakeDocker()
+    monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": name)
+    monkeypatch.setattr(run.guard, "stop", lambda name: None)
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
+    sc = lab_letter()
+    path, pub = write_scope(tmp_path, sc)
+    return scope.verify(path, pub), pub, sc
+
+
+CALL = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
+
+
+@needs_opa
+def test_a_letter_mode_call_without_the_owners_record_is_refused_by_the_gate(lab):
+    verified, pub, sc = lab
+    world = World(extra_zones=(LAB,))
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    assert result.status == "refused"
+    assert result.reasons == [f'letter mode needs proof from the owner of "juice-shop.lab.test": no owner\'s record at {rec("juice-shop.lab.test")}, {rec("lab.test")}; the owner publishes the record knight authorize record prints']
+
+
+@needs_opa
+def test_a_letter_mode_call_with_the_owners_record_runs(lab):
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    result = run.execute(dict(CALL), verified, pub, prover=world.prover())
+    assert result.status == "done", result.reasons
+
+
+@needs_opa
+def test_a_forged_proof_in_the_verified_scope_does_not_reach_the_gate(lab):
+    verified, pub, sc = lab
+    forged = {**verified, "authorization": {**verified["authorization"], "domain_proofs": {"juice-shop.lab.test": {"verified": True}}}}
+    result = run.execute(dict(CALL), forged, pub, prover=World(extra_zones=(LAB,)).prover())
+    assert result.status == "refused" and "letter mode needs proof from the owner" in result.reasons[0]
+
+
+@needs_opa
+def test_a_run_of_many_calls_checks_the_owner_once(lab):
+    from knight import dispatch
+
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    prover = world.prover()
+    results = dispatch.execute_many([dict(CALL), dict(CALL, run_id="r1")], verified, pub, workers=1, prover=prover)
+    assert [r.status for r in results] == ["done", "done"]
+    checks = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"]
+    assert len(checks) == 1
+
+
+@needs_opa
+def test_gate_check_attaches_the_owners_proof(tmp_path, capsys, world_cli):
+    sc = lab_letter()
+    path, pub = write_scope(tmp_path, sc)
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(CALL))
+    world_cli(World(extra_zones=(LAB,)))
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(pub), "--call", str(call)]) == 2
+    assert "letter mode needs proof from the owner" in capsys.readouterr().out
+
+
+@needs_opa
+def test_planning_in_letter_mode_checks_the_owners_proof_first(lab):
+    from knight import plan
+
+    verified, pub, sc = lab
+    doc = {"engagement": "eng-1", "candidates": [{"rank": 1, "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}, "key": "scout/nmap/top100"}]}
+    with pytest.raises(plan.PlanError, match="letter mode needs proof from the owner of \"juice-shop.lab.test\""):
+        plan.preflight(doc, verified, World(extra_zones=(LAB,)).prover())
+    assert plan.preflight(doc, verified, World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)).prover())["candidates_allowed"] == 1
