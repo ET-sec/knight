@@ -150,7 +150,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if t["origin"] not in ("third_party", "in_house"):
             errors.append(f"catalog: {name} origin must be third_party or in_house, not {t['origin']}")
         elif (t["origin"] == "in_house") != ("github.com/ET-sec/knight" in str(t["upstream"])):
-            errors.append(f"catalog: {name} origin {t['origin']} does not agree with upstream {t['upstream']}")
+            errors.append(f"catalog: {name} origin {t['origin']} does not agree with upstream {t['upstream']}: in_house tools point upstream at github.com/ET-sec/knight, third_party tools at their own repository")
         wrapper = t.get("wrapper")
         if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
             errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
@@ -160,7 +160,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 for profile in (t.get("profiles") or {}):
                     f = ROOT / "profiles" / lane / f"{name}.{profile}.yaml"
                     if (ROOT / "profiles" / lane).is_dir() and any((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")) and not f.is_file():
-                        errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}")
+                        errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}; add it, or remove the profile from the catalog")
         # Effects the gate reads; a misspelled one would silently cover nothing.
         effect_lists = [("never_auto", t.get("never_auto", []))]
         per_profile = t.get("profile_never_auto", {})

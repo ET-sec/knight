@@ -8,7 +8,7 @@ any other scheme, address or port, so the crawl never even tries.
 
 Scrapling does the fetching (its HTTP fetcher), the link following and the
 backoff: AutoThrottle slows the crawl down when the site answers slowly or
-starts blocking, and the delay never drops below the scope's rate limit.
+starts blocking, and the crawl never sends faster than the scope's rate.
 
 Output is JSON Lines on stdout, one record per fetched page, then one summary
 record. Every value is capped here and again by Knight's parser, which treats
@@ -49,7 +49,7 @@ def args() -> argparse.Namespace:
 def main() -> int:
     a = args()
     if not 1 <= a.port <= 65535 or not 1 <= a.max_pages <= 500 or not 0 < a.rate <= 10000:
-        print("port, max-pages or rate out of range", file=sys.stderr)
+        print("out of range: port must be 1 to 65535, max-pages 1 to 500, rate above 0 and at most 10000", file=sys.stderr)
         return 2
     # The scope's rate is a ceiling for every tool; one crawler never needs more than 10 requests a second.
     a.rate = min(a.rate, 10.0)
@@ -76,7 +76,7 @@ def main() -> int:
         autothrottle_enabled = True
         autothrottle_start_delay = 1.0 / a.rate
         logging_level = logging.WARNING
-        # Back off when the site pushes back, then move on: one retry, and never a delay longer than a few seconds.
+        # Back off when the site pushes back, then move on: one retry, with the delay capped at 5 seconds, or two request intervals when the scope's rate is slower.
         max_blocked_retries = 1
         autothrottle_max_delay = max(5.0, 2.0 / a.rate)
 

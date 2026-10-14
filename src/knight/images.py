@@ -32,7 +32,7 @@ def _folder(name: str, root: Path | None = None) -> Path:
         raise ImageError(f"build folder {name!r} must be one folder name")
     path = (root or repo_root()) / name
     if not (path / "Dockerfile").is_file():
-        raise ImageError(f"build folder {name} has no Dockerfile")
+        raise ImageError(f"build folder {name} has no Dockerfile; add one, or fix `build` in the profile")
     return path
 
 
@@ -42,7 +42,7 @@ def tag(name: str, root: Path | None = None) -> str:
     digest = hashlib.sha256()
     for f in sorted(p for p in path.rglob("*") if "__pycache__" not in p.parts):
         if f.is_symlink():
-            raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}")
+            raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}; replace it with a real file so the hash covers what Docker reads")
         if f.is_file():
             digest.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes() + b"\0")
     return f"knight-{name}:{digest.hexdigest()[:16]}"
@@ -52,14 +52,14 @@ def ensure(name: str, root: Path | None = None) -> str:
     """The image tag for this folder, building it first if this machine does not have it."""
     docker = shutil.which("docker")
     if docker is None:
-        raise ImageError("`docker` is not on PATH")
+        raise ImageError("`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor")
     wanted = tag(name, root)
     have = subprocess.run([docker, "image", "inspect", wanted], capture_output=True, check=False)
     if have.returncode != 0:
         try:
             built = subprocess.run([docker, "build", "-q", "-t", wanted, str(_folder(name, root))], capture_output=True, text=True, timeout=BUILD_SECONDS, check=False)
         except subprocess.TimeoutExpired as exc:
-            raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds") from exc
+            raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
         if built.returncode != 0:
-            raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}")
+            raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
     return wanted

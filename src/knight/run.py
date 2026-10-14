@@ -432,7 +432,7 @@ def pages(run_id: str) -> list[dict[str, Any]]:
     """Every page a run's finished crawls recorded, one per target and path, latest first wins."""
     run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
     if not run_dir.is_dir():
-        raise RunError(f"no records for run {run_id!r}")
+        raise RunError(f"no records for run {run_id!r}; check the run id with knight audit attempts")
     merged: dict[tuple[Any, ...], dict[str, Any]] = {}
     for path in sorted(run_dir.glob("*-done.json")):
         for page in json.loads(path.read_text()).get("pages") or []:
@@ -444,7 +444,7 @@ def assets(run_id: str) -> list[dict[str, Any]]:
     """The asset inventory for a run: every parsed record from its finished calls, latest first wins."""
     run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
     if not run_dir.is_dir():
-        raise RunError(f"no records for run {run_id!r}")
+        raise RunError(f"no records for run {run_id!r}; check the run id with knight audit attempts")
     merged: dict[tuple[Any, ...], dict[str, Any]] = {}
     for path in sorted(run_dir.glob("*-done.json")):
         for asset in json.loads(path.read_text()).get("assets") or []:
