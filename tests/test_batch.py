@@ -512,3 +512,42 @@ def test_a_hand_signed_approval_claiming_a_batch_is_logged_as_signed(home, tmp_p
     # The extra field breaks the signature, so it never reaches the log.
     assert result.status == "refused"
     assert "does not match its contents" in result.reasons[0]
+
+
+# --- second mutation round ---------------------------------------------------------
+
+
+def test_the_approval_lists_a_profiled_rank_with_its_profile(home, tmp_path, keys, capsys, monkeypatch):
+    item = {"rank": 1, "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+    monkeypatch.setattr(batch, "sign", lambda *a, **k: {"items": [item], "plan_sha256": "b" * 64, "plan_entry": 1, "expires": "2026-01-01T00:00:00Z"})
+    code, *_ = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    assert "rank 1: infra/metasploit/check on juice-shop.lab.test" in capsys.readouterr().out
+
+
+def test_a_batch_the_gate_did_not_honor_is_not_logged_as_batch(home, tmp_path, keys, capsys, docker, monkeypatch):
+    from datetime import UTC, datetime
+
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    real = datetime.now(UTC).replace(microsecond=0)
+    doc = resign(json.loads(out.read_text()), keys, expires=(real - timedelta(minutes=1)).strftime(approval.STAMP))
+    # The harness clock says the batch is current; the gate's own clock says it lapsed, so the gate does not count it.
+    monkeypatch.setattr(approval, "_now", lambda: real - timedelta(minutes=5))
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert result.status == "done"
+    assert [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]["approval_basis"] == "none"
+
+
+def test_a_scope_with_no_halted_value_signs_nothing(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    unhalted = {k: v for k, v in verified(path, keys).items() if k != "halted"}
+    with pytest.raises(batch.BatchError, match="is halted; resume it before signing"):
+        batch.sign(doc, unhalted, keys[1], keys[0], "r9")
+
+
+def test_the_claim_refuses_a_swapped_profile_directly(home, tmp_path, keys, capsys):
+    from knight import decision
+
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    with pytest.raises(decision.DecisionError, match="in profile"):
+        decision.claim({**calls[0], "profile": "check"}, {"sha256": doc["sha256"], "rank": calls[0]["rank"]}, verified(path, keys))
