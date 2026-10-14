@@ -5,11 +5,15 @@ Order matters, and every step fails closed:
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
 2. Verify the approval, if the call carries one, and refuse a spent nonce.
+   A batch approval over a signed plan (batch.py) is expanded here into the
+   approval for this one call, with a nonce of its own.
 3. Ask the gate about the call by name, before any lookup happens. A call
    that names a plan (`plan_sha256` and `rank`, from `knight plan
    --calls-out`) is then claimed against its recorded plan under the audit
    chain's write lock (decision.py); a refused claim is recorded. The gate
-   never sees the plan reference.
+   never sees the plan reference, only `planned: true`, which the harness
+   alone sets, so a standing approval or the autonomous level can cover
+   exploit work only when a plan chose it.
 4. Refuse exploit and capture work on a rootful container runtime unless the
    operator passed an override, which goes into the run record.
 5. Resolve a hostname from inside the network the tool will use, without
@@ -44,7 +48,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, decision, doctor, gate, guard, lab, parse, profile
+from knight import approval, audit, batch, decision, doctor, gate, guard, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -133,6 +137,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "rootful_override": extra.get("rootful_override", False),
             "plan": extra.get("plan"),
             "claim_refused": extra.get("claim_refused", False),
+            "approval_basis": extra.get("approval_basis"),
         },
     )
     return path
@@ -218,9 +223,13 @@ def execute(
     allow_rootful: bool = False,
     dry_run: bool = False,
     lane_stopped: Callable[[], str | None] | None = None,
+    batch_doc: dict[str, Any] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None."""
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address")}
+    if approval_doc is not None and batch_doc is not None:
+        raise RunError("give a call its own approval or a batch approval, not both")
+    # Fields only the harness may set; a caller's value is discarded.
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned")}
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)
@@ -266,14 +275,25 @@ def execute(
         return result
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
+    spend: dict[str, Any] | None = None
     try:
         if approval_doc is not None:
             try:
                 call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
-            if ledger.is_spent(approval_doc["nonce"]):
-                return refuse([f"approval nonce {approval_doc['nonce']} was already used"])
+            spend = approval_doc
+        elif batch_doc is not None:
+            try:
+                call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key)
+            except batch.BatchError as exc:
+                return refuse([str(exc)])
+            spend = call["approval"]
+        if spend is not None and ledger.is_spent(spend["nonce"]):
+            return refuse([f"approval nonce {spend['nonce']} was already used"])
+        if ref is not None:
+            # Set here and nowhere else; the claim below refuses a call its plan did not choose.
+            call["planned"] = True
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse(verdict.reasons, verdict.stop_lane)
@@ -285,7 +305,8 @@ def execute(
             try:
                 # After the approval and the first gate check, so a call they refuse spends no claim;
                 # under the chain's write lock, so one plan record's job runs once.
-                claimed = decision.claim(call, ref, signed_scope)
+                expect = batch_doc.get("plan_entry") if batch_doc is not None else None
+                claimed = decision.claim(call, ref, signed_scope, expect_entry=expect if type(expect) is int else None)
             except decision.DecisionError as exc:
                 # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                 extra["claim_refused"] = True
@@ -306,13 +327,16 @@ def execute(
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse(verdict.reasons, verdict.stop_lane)
-        if approval_doc is not None:
+        # What let the call through, so the attempt log lists work that ran without a signature for it.
+        extra["approval_basis"] = verdict.approval_basis
+        if spend is not None:
             try:
                 # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
-                ledger.spend(approval_doc)
+                ledger.spend(spend)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
-            audit.append(call["engagement"], "approval_spent", {"nonce": approval_doc["nonce"], "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan")})
+            batch_nonce = (spend.get("batch") or {}).get("nonce") if isinstance(spend.get("batch"), dict) else None
+            audit.append(call["engagement"], "approval_spent", {"nonce": spend["nonce"], "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan")})
     finally:
         ledger.close()
 

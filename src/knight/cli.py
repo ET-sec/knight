@@ -20,7 +20,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, decision, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
+from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
 from knight.output import terminal as t
 
 
@@ -42,7 +42,35 @@ def _verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _ranks(text: str) -> list[int]:
+    try:
+        ranks = [int(r) for r in text.split(",")]
+    except ValueError as exc:
+        raise batch.BatchError(f"--ranks takes whole numbers separated by commas, not {text!r}") from exc
+    if any(r < 1 for r in ranks):
+        raise batch.BatchError("ranks start at 1")
+    return ranks
+
+
 def _approve(args: argparse.Namespace) -> int:
+    if bool(args.call) == bool(args.plan):
+        raise approval.ApprovalError("give --call for one call or --plan for a batch over a recorded plan")
+    if args.plan:
+        if not args.pub or not args.run_id:
+            raise batch.BatchError("--plan needs --pub and --run-id")
+        verified = audit.apply_halt(scope.verify(Path(args.scope), Path(args.pub)))
+        try:
+            doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise batch.BatchError(f"cannot read plan {args.plan}: {exc}") from exc
+        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl)
+        out = Path(args.out)
+        out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
+        ranks = ", ".join(str(i["rank"]) for i in signed["items"])
+        print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
+        return 0
+    if args.ranks or args.run_id:
+        raise approval.ApprovalError("--ranks and --run-id go with --plan")
     operator = scope.load(Path(args.scope)).get("operator")
     if not isinstance(operator, str) or not operator:
         raise scope.ScopeError(f"{args.scope} names no operator")
@@ -96,6 +124,9 @@ def _run(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if args.calls and (args.call or args.dry_run or args.approval):
         raise run.RunError("--calls runs a batch; --call, --approval and --dry-run are for one call")
+    if args.batch and args.approval:
+        raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
+    batch_doc = batch.load(Path(args.batch)) if args.batch else None
     if args.calls:
         results = dispatch.execute_many(
             _load_calls(Path(args.calls)),
@@ -107,6 +138,7 @@ def _run(args: argparse.Namespace) -> int:
             allow_rootful=args.allow_rootful,
             # Each renewal re-reads and re-verifies the scope file from disk.
             recheck=lambda: scope.verify(Path(args.scope), Path(args.pub)),
+            batch_doc=batch_doc,
         )
         for n, r in enumerate(results):
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
@@ -129,6 +161,7 @@ def _run(args: argparse.Namespace) -> int:
         ledger_path=Path(args.ledger) if args.ledger else None,
         allow_rootful=args.allow_rootful,
         dry_run=args.dry_run,
+        batch_doc=batch_doc,
     )
     if result.status == "dry_run":
         # The call with its argument hash, ready for `knight approve`.
@@ -248,7 +281,10 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         return 1
     for e in calls:
         d = e["data"]
-        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}")
+        basis = d.get("approval_basis")
+        # Work that ran without a signature for it is named, so nothing auto-approved hides.
+        how = f"  approved: {t(basis)}" if basis in ("signed", "standing", "autonomous") else ""
+        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
     return 0
@@ -415,10 +451,14 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--pub", required=True, help="the operator's public key")
     verify.set_defaults(func=_verify)
 
-    approve = sub.add_parser("approve", help="sign an approval for one exact call")
+    approve = sub.add_parser("approve", help="sign an approval for one exact call, or one batch over a recorded plan")
     approve.add_argument("--scope", required=True, help="the scope whose operator signs")
     approve.add_argument("--key", required=True, help="the operator's private key")
-    approve.add_argument("--call", required=True, help="JSON file with the call to approve")
+    approve.add_argument("--call", help="JSON file with the call to approve")
+    approve.add_argument("--plan", help="the plan file `knight plan` wrote; signs one batch over its ranks after checking it is recorded and current")
+    approve.add_argument("--pub", help="the operator's public key, to verify the scope and the plan (with --plan)")
+    approve.add_argument("--run-id", help="the run the batch is for (with --plan)")
+    approve.add_argument("--ranks", help="comma-separated ranks to approve (with --plan; default every rank)")
     approve.add_argument(
         "--ttl",
         type=int,
@@ -446,6 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--workers", type=int, default=4, help=f"calls running at once with --calls (default 4, at most {dispatch.MAX_WORKERS})")
     run_cmd.add_argument("--per-target", type=int, default=1, help="calls running at once against one target (default 1)")
     run_cmd.add_argument("--approval", help="signed approval for this call, from `knight approve`")
+    run_cmd.add_argument("--batch", help="signed batch approval over a plan, from `knight approve --plan`; covers the planned calls it lists")
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and the command, run nothing")
@@ -517,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

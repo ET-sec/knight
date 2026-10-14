@@ -181,8 +181,40 @@ def plan_ref(call: dict[str, Any]) -> dict[str, Any] | None:
     return {"sha256": sha, "rank": rank}
 
 
-def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> dict[str, Any]:
-    """Claim one planned job for this run, atomically. Raises DecisionError with the reason when refused."""
+def current_record(entries: list[dict[str, Any]], sha: str, scope_sha: str) -> tuple[dict[str, Any] | None, str | None]:
+    """The newest record of plan `sha` if work may still be done against it, else the reason it may not.
+
+    The record must exist, agree with every other record of the same hash,
+    come from this scope, and the chain must not have moved on since: the
+    checks a claim makes before its own rank, and a batch approval before it is signed.
+    """
+    entry = plan_entry(entries, sha)
+    if entry is None:
+        return None, f"plan {sha[:12]} is not recorded in this audit chain"
+    data = entry["data"]
+    # One plan hash is one decision: records of it that disagree mean the chain was tampered with.
+    for other in entries:
+        od = other.get("data") if isinstance(other.get("data"), dict) else {}
+        if other.get("kind") == PLAN and od.get("sha256") == sha and not all(_same(od.get(k), data.get(k)) for k in ("candidates", "scope_sha256", "selected")):
+            return None, f"the audit chain holds records of plan {sha[:12]} that disagree (entries {other['seq']} and {entry['seq']})"
+    if data.get("scope_sha256") != scope_sha:
+        return None, f"plan {sha[:12]} was made from another scope; plan again under this one"
+    try:
+        moved = _moved(entries, data.get("chain_head"), entry)
+    except DecisionError as exc:
+        return None, str(exc)
+    if moved:
+        first = moved[0]
+        return None, f"plan {sha[:12]} is stale: entry {first['seq']} ({first.get('kind')}) landed after it was made; plan again"
+    return entry, None
+
+
+def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None) -> dict[str, Any]:
+    """Claim one planned job for this run, atomically. Raises DecisionError with the reason when refused.
+
+    With `expect_entry`, the plan record a batch approval was signed against,
+    the claim is refused unless that record is still the newest of its plan.
+    """
     engagement, run_id = call["engagement"], call["run_id"]  # recorded, never trusted
     sha, rank = ref["sha256"], ref["rank"]
     current_scope = scope_sha256(verified_scope)
@@ -190,18 +222,14 @@ def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, A
     claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"], "run_id": run_id}
 
     def allowed(entries: list[dict[str, Any]]) -> str | None:
-        entry = plan_entry(entries, sha)
-        if entry is None:
+        if plan_entry(entries, sha) is None:
             return f"plan {sha[:12]} is not recorded in the audit chain of {engagement!r}"
-        data = entry["data"]
-        # One plan hash is one decision: records of it that disagree mean the chain was tampered with.
-        for other in entries:
-            od = other.get("data") if isinstance(other.get("data"), dict) else {}
-            if other.get("kind") == PLAN and od.get("sha256") == sha and not all(_same(od.get(k), data.get(k)) for k in ("candidates", "scope_sha256", "selected")):
-                return f"the audit chain holds records of plan {sha[:12]} that disagree (entries {other['seq']} and {entry['seq']})"
-        if data.get("scope_sha256") != current_scope:
-            return f"plan {sha[:12]} was made from another scope; plan again under this one"
-        candidate = next((c for c in data.get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
+        entry, problem = current_record(entries, sha, current_scope)
+        if entry is None:
+            return problem
+        if expect_entry is not None and entry["seq"] != expect_entry:
+            return f"the batch approval was signed for plan {sha[:12]} as recorded at entry {expect_entry}; its newest record is entry {entry['seq']}, so sign the batch again"
+        candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
         if candidate is None:
             return f"plan {sha[:12]} has no candidate at rank {rank}"
         differs = [f for f in ("lane", "tool", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
@@ -214,13 +242,6 @@ def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, A
         running = [c for c in open_claims(entries, sha) if c["data"].get("rank") == rank]
         if running:
             return f"plan {sha[:12]} rank {rank} is still running under the claim at entry {running[0]['seq']}"
-        try:
-            moved = _moved(entries, data.get("chain_head"), entry)
-        except DecisionError as exc:
-            return str(exc)
-        if moved:
-            first = moved[0]
-            return f"plan {sha[:12]} is stale: entry {first['seq']} ({first.get('kind')}) landed after it was made; plan again"
         claim_data["plan_entry"] = entry["seq"]
         return None
 

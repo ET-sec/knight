@@ -24,6 +24,8 @@ class Decision:
     reasons: list[str]
     # The gate's own verdict that this call reached a flagged decoy, so its lane stops.
     stop_lane: bool = False
+    # What let an allowed call through: signed, standing, autonomous, or none for free class work.
+    approval_basis: str = "none"
 
 
 def is_ip_literal(value: str) -> bool:
@@ -73,4 +75,10 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
         value = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
     except (ValueError, KeyError, IndexError):
         return Decision(False, ["gate returned no decision"])
-    return Decision(value.get("allow") is True, sorted(value.get("deny", [])), value.get("stop_lane") is True)
+    basis = value.get("approval_basis")
+    return Decision(
+        value.get("allow") is True,
+        sorted(value.get("deny", [])),
+        value.get("stop_lane") is True,
+        basis if basis in ("signed", "standing", "autonomous") else "none",
+    )

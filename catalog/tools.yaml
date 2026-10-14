@@ -19,6 +19,15 @@
 #         class comes from the requested profile, and a call with no profile or
 #         an unknown profile is refused. Profile names here match the tool
 #         profiles (argument templates) the harness runs from M1.
+# never_auto: optional list of never-auto effects the tool has in every
+#         profile; profile_never_auto: optional map of profile name to the
+#         effects of that profile. Effects: privilege_escalation,
+#         credential_use (signs in with or replays credentials), persistence,
+#         data_change (changes or deletes data on the target). A call with
+#         one needs a signed approval whatever its class or the scope's
+#         autonomy level, unless the scope names the effect under
+#         autonomy.allow_never_auto. The gate adds off_plan to exploit and
+#         capture calls no plan chose.
 catalog:
   review_every_days: 180
   tools:
@@ -39,6 +48,8 @@ catalog:
       profiles:
         baseline: scan
         active: exploit
+      profile_never_auto:
+        active: [data_change]
       last_reviewed: 2026-10-13
     playwright:
       lanes: [web, ai, identity]
@@ -65,6 +76,8 @@ catalog:
       profiles:
         offline: analyze
         live: exploit
+      profile_never_auto:
+        live: [credential_use]
       last_reviewed: 2026-10-13
     garak:
       lanes: [ai]
@@ -103,6 +116,8 @@ catalog:
         detect: scan
         default-logins: exploit
         kev-verify: exploit
+      profile_never_auto:
+        default-logins: [credential_use]
       last_reviewed: 2026-10-13
     metasploit:
       lanes: [infra]
@@ -212,6 +227,7 @@ catalog:
       lanes: [mcp]
       class: exploit
       status: proposed
+      never_auto: [data_change]
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
       last_reviewed: 2026-10-13
@@ -219,6 +235,7 @@ catalog:
       lanes: [emulate]
       class: exploit
       status: proposed
+      never_auto: [privilege_escalation, persistence, data_change]
       license: MIT
       upstream: https://github.com/redcanaryco/invoke-atomicredteam
       last_reviewed: 2026-10-13

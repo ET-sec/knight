@@ -27,6 +27,7 @@ allow if {
 	not target_is_decoy
 	address_ok
 	in_window
+	autonomy_sound
 	class_ok
 }
 
@@ -65,7 +66,19 @@ call_class := tools[input.tool].class if {
 
 free_classes := {"recon", "scan", "analyze", "verify"}
 
-class_ok if call_class in free_classes
+gated_classes := {"exploit", "capture"}
+
+# A free class call runs on its own unless it has a never-auto effect the
+# scope does not allow; then it needs a signed approval like exploit work.
+class_ok if {
+	call_class in free_classes
+	count(uncovered) == 0
+}
+
+class_ok if {
+	call_class in free_classes
+	signed
+}
 
 class_ok if {
 	call_class == "exploit"
@@ -409,9 +422,11 @@ in_window if {
 
 # A per-call approval covers exactly one command: engagement, run, lane,
 # tool, profile, target and the hash of the resolved arguments, until it
-# expires. The harness verifies the operator's ed25519 signature and records
-# the nonce in Postgres before asking the gate.
-approved if {
+# expires. The harness verifies the operator's ed25519 signature and spends
+# the nonce before the tool starts. An approval from a signed plan batch
+# reaches the gate in this same form: the harness expands the batch into one
+# approval per call, each with its own nonce.
+signed if {
 	a := input.approval
 	a.signature_verified == true
 	a.signed_by == data.scope.operator
@@ -427,14 +442,116 @@ approved if {
 	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
 }
 
+# --- autonomy ----------------------------------------------------------------
+
+# How much exploit and capture work runs without a signature per call. It
+# lives only in the signed scope, so nothing a target, a tool or a model
+# writes can change it. With no `autonomy` block the level is ask.
+#
+#   ask         every exploit and capture call needs a signed approval
+#   standing    the scope's standing approvals also count
+#   autonomous  any exploit or capture call the gate otherwise allows runs
+#
+# Silence is never consent: no level turns an unanswered request into an
+# approval, and a signed approval still expires on time.
+autonomy := object.get(data.scope, "autonomy", {})
+
+autonomy_level := object.get(autonomy, "level", "ask")
+
+autonomy_levels := {"ask", "standing", "autonomous"}
+
+# Effects that no autonomy level covers by default: a call with one needs a
+# signed approval, one call at a time or in a signed plan batch. The scope
+# lifts one only by naming it under autonomy.allow_never_auto. Names match
+# exactly; there is no wildcard and no "all".
+never_auto := {"privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"}
+
+allowed_never_auto := {e | some e in object.get(autonomy, "allow_never_auto", []); e in never_auto}
+
+# The catalog names a tool's never-auto effects, for every profile or for one.
+call_effects contains e if {
+	tool_runnable
+	some e in object.get(tools[input.tool], "never_auto", [])
+}
+
+call_effects contains e if {
+	tool_runnable
+	some e in object.get(object.get(tools[input.tool], "profile_never_auto", {}), object.get(input, "profile", ""), [])
+}
+
+# Exploit and capture work the plan did not choose. The harness sets
+# `planned` only for a call that names a recorded plan, and the claim it
+# makes before the tool starts refuses a call that differs from that plan.
+call_effects contains "off_plan" if {
+	call_class in gated_classes
+	not input.planned == true
+}
+
+uncovered contains e if {
+	some e in call_effects
+	not e in allowed_never_auto
+}
+
 # A standing approval is written into the signed scope: this lane may run
-# this tool profile against this target for the whole engagement.
-approved if {
+# this tool profile against this target for the whole engagement. It counts
+# at the standing and autonomous levels, and never for a never-auto effect.
+standing_ok if {
+	autonomy_level in {"standing", "autonomous"}
+	count(uncovered) == 0
 	some s in data.scope.standing_approvals
 	s.lane == input.lane
 	s.tool == input.tool
 	object.get(s, "profile", "") == object.get(input, "profile", "")
 	matches(s.target)
+}
+
+autonomous_ok if {
+	autonomy_level == "autonomous"
+	count(uncovered) == 0
+}
+
+approved if signed
+
+approved if standing_ok
+
+approved if autonomous_ok
+
+# Which approval let the call through, so the attempt log and the report can
+# list everything that ran without a signature for that call.
+default approval_basis := "none"
+
+approval_basis := "signed" if signed
+
+approval_basis := "standing" if {
+	not signed
+	standing_ok
+}
+
+approval_basis := "autonomous" if {
+	not signed
+	not standing_ok
+	autonomous_ok
+}
+
+# An autonomy block the gate cannot read refuses every call, and so do
+# standing approvals the level would ignore, so the scope never says more
+# than the gate does.
+autonomy_sound if {
+	is_object(autonomy)
+	every k in object.keys(autonomy) {
+		k in {"level", "allow_never_auto"}
+	}
+	autonomy_level in autonomy_levels
+	is_array(object.get(autonomy, "allow_never_auto", []))
+	every e in object.get(autonomy, "allow_never_auto", []) {
+		e in never_auto
+	}
+	not standing_ignored
+}
+
+standing_ignored if {
+	autonomy_level == "ask"
+	count(object.get(data.scope, "standing_approvals", [])) > 0
 }
 
 # --- reasons, for the decision record --------------------------------------
@@ -640,6 +757,32 @@ deny contains msg if {
 	not approved
 	msg := sprintf("%q is exploit class and needs a signed approval for this exact call", [input.tool])
 }
+
+deny contains msg if {
+	count(uncovered) > 0
+	not signed
+	never_auto_blocked
+	msg := sprintf("%q has never-auto effects %v, which only a signed approval covers unless the scope names each one under autonomy.allow_never_auto", [input.tool, sort(uncovered)])
+}
+
+# Named when a never-auto effect is what stands in the way: a free class
+# call, or a level that would otherwise have covered the call.
+never_auto_blocked if call_class in free_classes
+
+never_auto_blocked if autonomy_level in {"standing", "autonomous"}
+
+deny contains msg if {
+	not autonomy_level in autonomy_levels
+	msg := sprintf("scope autonomy level %q is not ask, standing or autonomous", [autonomy_level])
+}
+
+deny contains "scope autonomy must be an object with only level and allow_never_auto, and allow_never_auto a list of never-auto effects by exact name" if {
+	autonomy_level in autonomy_levels
+	not standing_ignored
+	not autonomy_sound
+}
+
+deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them" if standing_ignored
 
 deny contains msg if {
 	call_class == "capture"

@@ -1,0 +1,196 @@
+"""One signature over an approved plan, expanded into one approval per call.
+
+`knight approve --plan` signs a batch: the plan's hash and the plan record
+it was checked against, the run it is for, and for each chosen rank the
+lane, tool, profile, target and argument hash of that planned call, with an
+expiry, the operator's name and a nonce. The signature covers a canonical
+JSON encoding of every field except the signature itself, as for a single
+approval.
+
+Before signing, the plan must reproduce from its own recorded inputs, be
+recorded in this machine's audit chain, come from the scope given, and be
+current: a stale plan is refused, so the operator never signs work the
+facts have moved past.
+
+At run time the harness expands the batch for one call. The call must name
+the batch's plan and a rank the batch lists, and match that rank's item in
+every bound field. The expansion is an ordinary per-call approval with the
+flag `signature_verified` set and a nonce of its own (the batch nonce and
+the rank), so the gate checks it exactly like a single approval and the
+ledger spends it once. The claim then refuses the call unless the plan
+record the batch was signed against is still the newest record of its plan.
+
+Silence is never consent: an expired batch approves nothing, and a rank the
+batch does not list needs its own approval.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import json
+import secrets
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+
+from knight import approval, audit, decision, plan
+from knight.scope import _private_key, _public_key
+
+FORMAT = "knight-batch-approval/1"
+ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256")
+BOUND = ("lane", "tool", "profile", "target", "args_sha256")
+
+
+class BatchError(Exception):
+    """The batch cannot be signed, or does not approve this call."""
+
+
+def canonical_bytes(batch: dict[str, Any]) -> bytes:
+    body = copy.deepcopy(batch)
+    body.pop("signature", None)
+    body.pop("signature_verified", None)
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _ranks(doc: dict[str, Any], wanted: list[int] | None) -> list[dict[str, Any]]:
+    candidates = {c["rank"]: c for c in doc.get("candidates") or [] if isinstance(c, dict)}
+    if wanted is None:
+        wanted = sorted(candidates)
+    if not wanted:
+        raise BatchError("the plan has no candidates to approve")
+    if len(set(wanted)) != len(wanted):
+        raise BatchError("a rank is listed twice")
+    missing = [r for r in wanted if r not in candidates]
+    if missing:
+        raise BatchError(f"the plan has no candidate at rank {', '.join(str(r) for r in missing)}")
+    return [candidates[r] for r in sorted(wanted)]
+
+
+def sign(
+    doc: dict[str, Any],
+    verified_scope: dict[str, Any],
+    pub: Path,
+    private_key_path: Path,
+    run_id: str,
+    ranks: list[int] | None = None,
+    ttl_minutes: int = approval.TTL_DEFAULT_MINUTES,
+) -> dict[str, Any]:
+    """Return a signed batch approval for these ranks of a current, recorded plan."""
+    # Imported here: run imports this module.
+    from knight import run
+
+    operator = verified_scope.get("operator")
+    if not isinstance(operator, str) or not operator:
+        raise BatchError("the scope names no operator")
+    if not 1 <= ttl_minutes <= approval.TTL_MAX_MINUTES:
+        raise BatchError(f"ttl must be 1 to {approval.TTL_MAX_MINUTES} minutes")
+    problems = plan.check(doc, pub)
+    if problems:
+        raise BatchError(f"the plan does not reproduce: {problems[0]}")
+    engagement = doc["engagement"]
+    if verified_scope.get("engagement") != engagement:
+        raise BatchError(f"the scope is for {verified_scope.get('engagement')!r}, the plan for {engagement!r}")
+    chained = plan.against_chain(doc)
+    if chained is None:
+        raise BatchError(f"no audit chain for {engagement!r} here, so the plan cannot be shown to be recorded and current")
+    if chained["problems"]:
+        raise BatchError(f"the plan does not match the audit chain: {chained['problems'][0]}")
+    text = audit.read_text(engagement)
+    if text is None:
+        raise BatchError("the audit chain disappeared while it was being read")
+    try:
+        entries = audit.verified_entries(text)
+    except audit.AuditError as exc:
+        raise BatchError(str(exc)) from exc
+    entry, problem = decision.current_record(entries, doc["sha256"], decision.scope_sha256(verified_scope))
+    if entry is None:
+        raise BatchError(f"{problem}; nothing was signed")
+    items = []
+    for c in _ranks(doc, ranks):
+        call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]}
+        try:
+            dry = run.execute(call, verified_scope, pub, dry_run=True)
+        except run.RunError as exc:
+            raise BatchError(f"rank {c['rank']}: {exc}") from exc
+        if dry.status != "dry_run":
+            raise BatchError(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
+        item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
+        items.append(item)
+    batch = {
+        "format": FORMAT,
+        "engagement": engagement,
+        "run_id": run_id,
+        "plan_sha256": doc["sha256"],
+        "plan_entry": entry["seq"],
+        "items": items,
+        "signed_by": operator,
+        "expires": (approval._now() + timedelta(minutes=ttl_minutes)).strftime(approval.STAMP),
+        "nonce": secrets.token_urlsafe(16),
+    }
+    batch["signature"] = base64.b64encode(_private_key(private_key_path).sign(canonical_bytes(batch))).decode("ascii")
+    return batch
+
+
+def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path) -> dict[str, Any]:
+    """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise."""
+    if ref is None:
+        raise BatchError("a batch approval covers only calls that name its plan and rank")
+    if batch.get("format") != FORMAT:
+        raise BatchError(f"not a {FORMAT} document")
+    try:
+        signature = base64.b64decode(str(batch.get("signature", "")), validate=True)
+    except ValueError as exc:
+        raise BatchError("batch signature is not valid base64") from exc
+    if not signature:
+        raise BatchError("batch has no signature")
+    try:
+        _public_key(pub).verify(signature, canonical_bytes(batch))
+    except InvalidSignature as exc:
+        raise BatchError("batch signature does not match its contents") from exc
+    if not isinstance(batch.get("nonce"), str) or not batch["nonce"]:
+        raise BatchError("batch has no nonce")
+    if batch.get("signed_by") != operator:
+        raise BatchError(f"batch is signed by {batch.get('signed_by')!r}, the scope operator is {operator!r}")
+    try:
+        expires = datetime.strptime(str(batch.get("expires")), approval.STAMP).replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise BatchError("batch expiry is not a UTC timestamp") from exc
+    now = approval._now()
+    if now > expires:
+        raise BatchError(f"batch approval expired at {batch['expires']}")
+    if expires > now + timedelta(minutes=approval.TTL_MAX_MINUTES):
+        raise BatchError(f"batch expires at {batch['expires']}, more than {approval.TTL_MAX_MINUTES} minutes away")
+    if type(batch.get("plan_entry")) is not int:
+        raise BatchError("batch names no plan record")
+    for field, want in (("engagement", call.get("engagement")), ("run_id", call.get("run_id")), ("plan_sha256", ref["sha256"])):
+        if batch.get(field) != want:
+            raise BatchError(f"batch {field} {batch.get(field)!r} does not match the call's {want!r}")
+    items = batch.get("items")
+    if not isinstance(items, list):
+        raise BatchError("batch lists no items")
+    matching = [i for i in items if isinstance(i, dict) and i.get("rank") == ref["rank"]]
+    if len(matching) != 1:
+        raise BatchError(f"batch does not approve rank {ref['rank']} of plan {ref['sha256'][:12]}" if not matching else f"batch lists rank {ref['rank']} more than once")
+    item = matching[0]
+    for field in BOUND:
+        if item.get(field) != call.get(field):
+            raise BatchError(f"batch rank {ref['rank']} {field} {item.get(field)!r} does not match the call's {call.get(field)!r}")
+    one = {f: call[f] for f in approval.BOUND if f in call}
+    one.update(
+        signed_by=batch["signed_by"],
+        expires=batch["expires"],
+        nonce=f"{batch['nonce']}.{ref['rank']}",
+        batch={"nonce": batch["nonce"], "plan_sha256": batch["plan_sha256"], "plan_entry": batch["plan_entry"]},
+        signature_verified=True,
+    )
+    return one
+
+
+def load(path: Path) -> dict[str, Any]:
+    try:
+        return approval.load_json(path, "batch approval")
+    except approval.ApprovalError as exc:
+        raise BatchError(str(exc)) from exc

@@ -58,6 +58,7 @@ def execute_many(
     ledger_path: Path | None = None,
     allow_rootful: bool = False,
     recheck: Callable[[], dict[str, Any]] | None = None,
+    batch_doc: dict[str, Any] | None = None,
 ) -> list[run.Result]:
     """Run every call in priority order; results come back in the order the calls were given."""
     if not 1 <= workers <= MAX_WORKERS:
@@ -93,12 +94,15 @@ def execute_many(
                     cred.check()
                 except credential.CredentialError as exc:
                     return run.Result("refused", dict(call), reasons=[str(exc)])
+            if batch_doc is not None and approval_doc is not None:
+                return run.Result("refused", dict(call), reasons=["the call carries its own approval and the run has a batch approval; give one"])
             try:
                 return run.execute(
                     call,
                     verified_scope,
                     public_key,
                     approval_doc=approval_doc if isinstance(approval_doc, dict) else None,
+                    batch_doc=batch_doc,
                     ledger_path=ledger_path,
                     allow_rootful=allow_rootful,
                     lane_stopped=check,

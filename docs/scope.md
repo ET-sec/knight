@@ -51,7 +51,8 @@ Write timestamps in quotes so YAML keeps them as strings.
 | `excluded` | list of strings | yes | Hostnames, addresses and ranges that are refused even inside a target range. |
 | `flagged_decoys` | list of strings | yes | Assets the client marked as decoys. A call against one is refused and the lane stops. |
 | `capture` | list of strings | no | Segments where capture class tools may run. A capture call also needs an approval. An empty or missing list means no capture. |
-| `standing_approvals` | list of objects | no | Approvals signed once with the scope. See "Standing approvals". |
+| `standing_approvals` | list of objects | no | Approvals signed once with the scope. They count only at autonomy level `standing` or `autonomous`. See "Standing approvals". |
+| `autonomy` | object | no | How much exploit and capture work runs without a signature per call. Missing means level `ask`. See "Autonomy and never-auto effects". |
 | `resolved` | map of hostname to list of addresses | no | Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names. |
 
 The gate refuses every call when `excluded` or `flagged_decoys` is missing or not a list, or when any entry in them or in `resolved` is not a hostname, IP address or valid range, since these lists can only take calls away. The schema rejects unknown fields, so a typo such as `targt` fails the check instead of being ignored.
@@ -100,9 +101,48 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 It covers that lane, tool, profile and target for the whole engagement window. The call must still pass every other check, including exclusions, decoys and the kill switch.
 
 ```yaml
+autonomy:
+  level: standing
+  allow_never_auto: [data_change]   # ZAP active changes data on the target
 standing_approvals:
   - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test}
 ```
+
+A standing approval counts only when `autonomy.level` is `standing` or `autonomous`, only for a call a recorded plan chose, and never for a never-auto effect the scope does not lift. A scope that lists standing approvals at level `ask` is refused outright, so the file never says more than the gate does.
+
+### Autonomy and never-auto effects
+
+The operator decides how far Knight runs on its own, and writes it into the signed scope. Nothing a target, a tool or a model writes can change it, because the gate reads it only from the verified scope.
+
+| `autonomy.level` | Exploit and capture work runs when |
+|------------------|------------------------------------|
+| `ask` (default, and what a missing block means) | The operator signed that call, one at a time (`knight approve --call`) or in a batch over a plan (`knight approve --plan`) |
+| `standing` | As for `ask`, or a standing approval in the scope matches it |
+| `autonomous` | The gate allows it on every other check: scope, window, exclusions, decoys, halt, capture segment |
+
+Recon, scanning, analysis and verification run on their own at every level, as before.
+
+Some effects always ask, whatever the level. The catalog tags tools and profiles with them, and the gate adds `off_plan` itself:
+
+| Effect | Means | Example |
+|--------|-------|---------|
+| `privilege_escalation` | Gains higher rights on the target | Atomic tests for root or SYSTEM |
+| `credential_use` | Signs in with, or replays, credentials | nuclei `default-logins`, jwt_tool `live` |
+| `persistence` | Leaves something behind that survives a restart | Scheduled tasks, new accounts |
+| `data_change` | Changes or deletes data on the target | ZAP `active` submits forms |
+| `off_plan` | Exploit or capture work no recorded plan chose | A hand-written call |
+
+A call with one of these needs a signature for that call, even at `autonomous`, unless the scope names the effect under `allow_never_auto`:
+
+```yaml
+autonomy:
+  level: autonomous
+  allow_never_auto: [credential_use]
+```
+
+Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. A scope can lift every effect by naming all five, which is fully autonomous and is the operator's choice to sign.
+
+No level turns silence into consent: an approval nobody signed never exists, and a signed one still expires on time (10 minutes by default, 30 at most). Every allowed call records which approval let it through (`signed`, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` prints it, so nothing that ran without a signature for it is hidden.
 
 ### Knowledge level
 

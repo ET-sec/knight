@@ -352,27 +352,39 @@ test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "activ
 
 # --- standing approvals ----------------------------------------------------
 
-standing := object.union(scope, {"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop"}]})
+# Standing approvals count at the standing level, for planned calls. ZAP's
+# active profile changes data, so the scope must also lift data_change.
+standing := object.union(scope, {
+	"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop"}],
+	"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
+})
 
-test_standing_approval_allows_listed_profile if allowed_with(object.union(zap, {"profile": "active"}), standing)
+zap_active := object.union(zap, {"profile": "active", "planned": true})
+
+test_standing_approval_allows_listed_profile if allowed_with(zap_active, standing)
 
 test_standing_approval_is_profile_specific if {
 	s := object.union(standing, {"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop"}]})
-	not allowed_with(object.union(zap, {"profile": "active"}), s)
+	not allowed_with(zap_active, s)
 }
 
 test_standing_approval_is_target_specific if {
 	s := object.union(standing, {"targets": ["juice-shop", "dvwa"]})
-	not allowed_with(object.union(zap, {"profile": "active", "target": "dvwa"}), s)
+	not allowed_with(object.union(zap_active, {"target": "dvwa"}), s)
 }
 
 # --- capture ---------------------------------------------------------------
 
 capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5"}
 
-capture_scope := object.union(scope, {"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24"}]})
+capture_scope := object.union(scope, {
+	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24"}],
+	"autonomy": {"level": "standing"},
+})
 
-test_capture_with_approval_and_segment_allowed if allowed_with(capture, capture_scope)
+test_capture_with_approval_and_segment_allowed if allowed_with(object.union(capture, {"planned": true}), capture_scope)
+
+test_capture_off_plan_needs_a_signature if not allowed_with(capture, capture_scope)
 
 test_capture_without_approval_denied if not allowed(capture)
 
@@ -479,8 +491,11 @@ test_garak_adaptive_needs_approval if not allowed(object.union(garak, {"profile"
 test_garak_without_profile_denied if not allowed(garak)
 
 test_garak_harmful_content_with_standing_approval_allowed if {
-	s := object.union(scope, {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}]})
-	allowed_with(object.union(garak, {"profile": "harmful-content"}), s)
+	s := object.union(scope, {
+		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}],
+		"autonomy": {"level": "standing"},
+	})
+	allowed_with(object.union(garak, {"profile": "harmful-content", "planned": true}), s)
 }
 
 # --- address forms -----------------------------------------------------------

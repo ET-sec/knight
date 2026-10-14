@@ -120,6 +120,10 @@ def check_test_counts(errors: list[str]) -> None:
                     errors.append(f"{name}:{n}: says {m.group(1)} tests, policy/ has {actual}")
 
 
+# off_plan is the gate's to add, never the catalog's.
+NEVER_AUTO_EFFECTS = {"privilege_escalation", "credential_use", "persistence", "data_change"}
+
+
 def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     data = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]
     every = data["review_every_days"]
@@ -142,6 +146,23 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 errors.append(f"catalog: {name} profile {profile} has unknown class {cls}")
         if t["status"] not in statuses:
             errors.append(f"catalog: {name} has unknown status {t['status']}")
+        # Effects the gate reads; a misspelled one would silently cover nothing.
+        effect_lists = [("never_auto", t.get("never_auto", []))]
+        per_profile = t.get("profile_never_auto", {})
+        if not isinstance(per_profile, dict):
+            errors.append(f"catalog: {name} profile_never_auto must map profile names to lists")
+            per_profile = {}
+        for profile, effects in per_profile.items():
+            if profile not in (t.get("profiles") or {}):
+                errors.append(f"catalog: {name} profile_never_auto names unknown profile {profile}")
+            effect_lists.append((f"profile_never_auto.{profile}", effects))
+        for where, effects in effect_lists:
+            if not isinstance(effects, list) or not effects and where != "never_auto":
+                errors.append(f"catalog: {name} {where} must be a non-empty list")
+                continue
+            for effect in effects:
+                if effect not in NEVER_AUTO_EFFECTS:
+                    errors.append(f"catalog: {name} {where} has unknown effect {effect}")
         age = (today - t["last_reviewed"]).days
         if age > every:
             msg = f"catalog: {name} last reviewed {age} days ago (limit {every})"

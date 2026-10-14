@@ -1,0 +1,366 @@
+import json
+import shutil
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from knight import approval, audit, batch, cli, dispatch, gate, run, scope
+from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
+
+pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+
+
+def sign_batch(tmp_path, keys, capsys, *extra, run_id="r9", path=None, doc=None):
+    """Plan unless given a plan, sign a batch over it through the command line; return scope, plan, calls and batch file."""
+    calls = None
+    if doc is None:
+        path, doc, calls = planned(tmp_path, keys, capsys, run_id=run_id)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(doc))
+    out = tmp_path / "batch.json"
+    out.unlink(missing_ok=True)
+    code = cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(plan_file), "--run-id", run_id, "--out", str(out), *extra])
+    return code, path, doc, calls, out
+
+
+def run_calls(path, keys, calls, out, tmp_path):
+    calls_file = tmp_path / "calls.json"
+    calls_file.write_text(json.dumps(calls))
+    return cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(calls_file), "--batch", str(out)])
+
+
+def verified(path, keys):
+    return scope.verify(path, keys[1])
+
+
+def test_one_signature_covers_every_planned_call(home, tmp_path, keys, capsys, docker):
+    code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    said = capsys.readouterr().out
+    assert f"approved plan {doc['sha256'][:12]}" in said
+    signed_batch = json.loads(out.read_text())
+    assert [i["rank"] for i in signed_batch["items"]] == [c["rank"] for c in doc["candidates"]]
+    assert all(len(i["args_sha256"]) == 64 for i in signed_batch["items"])
+    assert run_calls(path, keys, calls, out, tmp_path) == 0
+    entries = audit.read("lab-001")
+    done = [e["data"] for e in entries if e["kind"] == "call"]
+    assert done and all(d["status"] == "done" and d["approval_basis"] == "signed" for d in done)
+    spent = [e["data"] for e in entries if e["kind"] == "approval_spent"]
+    assert {s["nonce"] for s in spent} == {f"{signed_batch['nonce']}.{c['rank']}" for c in calls}
+    assert all(s["batch"] == signed_batch["nonce"] for s in spent)
+    capsys.readouterr()
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    assert "approved: signed" in capsys.readouterr().out
+
+
+def test_a_batch_runs_each_rank_once(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert run_calls(path, keys, calls, out, tmp_path) == 0
+    capsys.readouterr()
+    assert run_calls(path, keys, calls, out, tmp_path) == 2
+    assert "already used" in capsys.readouterr().out
+
+
+def test_a_batch_covers_only_the_ranks_it_lists(home, tmp_path, keys, capsys, docker):
+    code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys, "--ranks", "1")
+    assert code == 0
+    assert [i["rank"] for i in json.loads(out.read_text())["items"]] == [1]
+    result = run.execute(dict(calls[0], rank=2), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "refused"
+    assert "does not approve rank 2" in result.reasons[0]
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda b: b["items"][0].update(target="other.lab.test"), "does not match its contents"),
+        (lambda b: b.update(signature=""), "has no signature"),
+        (lambda b: b.update(signature="!!"), "not valid base64"),
+        (lambda b: b.update(format="other"), "not a knight-batch-approval/1 document"),
+    ],
+)
+def test_a_tampered_batch_is_refused(home, tmp_path, keys, capsys, docker, change, reason):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = json.loads(out.read_text())
+    change(doc)
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert result.status == "refused"
+    assert reason in result.reasons[0]
+    assert docker == []
+
+
+def resign(doc, keys, **changes):
+    doc = dict(doc, **changes)
+    doc["signature"] = __import__("base64").b64encode(scope._private_key(keys[0]).sign(batch.canonical_bytes(doc))).decode()
+    return doc
+
+
+@pytest.mark.parametrize(
+    "changes, reason",
+    [
+        ({"run_id": "r0"}, "batch run_id 'r0' does not match"),
+        ({"engagement": "other"}, "batch engagement 'other' does not match"),
+        ({"plan_sha256": "0" * 64}, "batch plan_sha256"),
+        ({"signed_by": "someone"}, "the scope operator is"),
+        ({"nonce": ""}, "batch has no nonce"),
+        ({"plan_entry": "3"}, "names no plan record"),
+        ({"expires": "soon"}, "not a UTC timestamp"),
+        ({"items": "all"}, "lists no items"),
+    ],
+)
+def test_a_signed_batch_for_something_else_is_refused(home, tmp_path, keys, capsys, docker, changes, reason):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = resign(json.loads(out.read_text()), keys, **changes)
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert result.status == "refused"
+    assert reason in result.reasons[0]
+
+
+def test_an_item_that_differs_from_the_call_is_refused(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = json.loads(out.read_text())
+    doc["items"][0]["args_sha256"] = "0" * 64
+    doc = resign(doc, keys)
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert result.status == "refused"
+    assert "args_sha256" in result.reasons[0]
+
+
+def test_a_rank_listed_twice_is_refused(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    doc = json.loads(out.read_text())
+    doc = resign(doc, keys, items=[doc["items"][0], doc["items"][0]])
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert "more than once" in result.reasons[0]
+
+
+def test_silence_is_never_consent_an_expired_batch_approves_nothing(home, tmp_path, keys, capsys, docker, monkeypatch):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    later = approval._now() + timedelta(minutes=approval.TTL_DEFAULT_MINUTES + 1)
+    monkeypatch.setattr(approval, "_now", lambda: later)
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "refused"
+    assert "expired" in result.reasons[0]
+
+
+def test_a_batch_expiring_past_the_cap_is_refused(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    far = (approval._now() + timedelta(minutes=approval.TTL_MAX_MINUTES + 5)).strftime(approval.STAMP)
+    doc = resign(json.loads(out.read_text()), keys, expires=far)
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
+    assert "more than" in result.reasons[0]
+
+
+def test_an_off_plan_call_gets_nothing_from_a_batch(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    off = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")}
+    result = run.execute(off, verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "refused"
+    assert "covers only calls that name its plan" in result.reasons[0]
+
+
+def test_a_newer_record_of_the_plan_voids_the_batch(home, tmp_path, keys, capsys, docker):
+    _, path, doc, calls, out = sign_batch(tmp_path, keys, capsys)
+    capsys.readouterr()
+    # Planning again on unchanged facts records the same plan anew.
+    planned(tmp_path, keys, capsys, run_id="r8")
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "refused"
+    assert "sign the batch again" in result.reasons[0]
+
+
+def test_a_stale_plan_is_never_signed(home, tmp_path, keys, capsys, docker):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    # Another run's work lands after the plan.
+    other = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")}
+    assert run.execute(dict(other, run_id="r1"), verified(path, keys), keys[1]).status == "done"
+    code, *_ = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code != 0
+    assert "stale" in capsys.readouterr().err
+
+
+def test_a_plan_that_does_not_reproduce_is_never_signed(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    doc["candidates"][0]["target"] = "other.lab.test"
+    code, *_ = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code != 0
+    assert "does not reproduce" in capsys.readouterr().err
+
+
+def test_a_plan_with_no_chain_here_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    monkeypatch.setattr(batch.plan, "against_chain", lambda d: None)
+    with pytest.raises(batch.BatchError, match="no audit chain"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+
+
+def test_a_plan_the_chain_contradicts_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    monkeypatch.setattr(batch.plan, "against_chain", lambda d: {"problems": ["the recorded graph differs"], "behind": 0, "newer": []})
+    with pytest.raises(batch.BatchError, match="the recorded graph differs"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+
+
+def test_a_plan_from_another_scope_is_never_signed(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    other = signed(tmp_path, keys, flagged_decoys=["decoy.lab.test"])
+    with pytest.raises(batch.BatchError, match="another scope"):
+        batch.sign(doc, verified(other, keys), keys[1], keys[0], "r9")
+
+
+def test_a_scope_for_another_engagement_is_refused(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    with pytest.raises(batch.BatchError, match="the scope is for"):
+        batch.sign(doc, dict(verified(path, keys), engagement="other"), keys[1], keys[0], "r9")
+
+
+def test_a_scope_without_an_operator_is_refused(home, tmp_path, keys, capsys):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    with pytest.raises(batch.BatchError, match="names no operator"):
+        batch.sign(doc, dict(verified(path, keys), operator=""), keys[1], keys[0], "r9")
+
+
+@pytest.mark.parametrize("ttl", [0, approval.TTL_MAX_MINUTES + 1])
+def test_batch_ttl_out_of_bounds_is_refused(home, tmp_path, keys, capsys, ttl):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    with pytest.raises(batch.BatchError, match="ttl must be"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9", ttl_minutes=ttl)
+
+
+@pytest.mark.parametrize("ranks, reason", [("1,1", "listed twice"), ("99", "no candidate at rank 99"), ("x", "whole numbers"), ("0", "start at 1")])
+def test_bad_ranks_are_refused(home, tmp_path, keys, capsys, ranks, reason):
+    code, *_ = sign_batch(tmp_path, keys, capsys, "--ranks", ranks)
+    assert code != 0
+    assert reason in capsys.readouterr().err
+
+
+def test_a_plan_without_candidates_cannot_be_batched():
+    with pytest.raises(batch.BatchError, match="no candidates"):
+        batch._ranks({"candidates": []}, None)
+
+
+def test_a_candidate_the_runner_refuses_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    monkeypatch.setattr(run.profile, "load", lambda lane, tool, root=None: (_ for _ in ()).throw(run.profile.ProfileError("no profile")))
+    with pytest.raises(batch.BatchError, match="rank 1: no profile"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+
+
+def test_a_candidate_with_bad_fields_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    with pytest.raises(batch.BatchError, match="rank 1: call run_id"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "../x")
+
+
+def test_approve_needs_exactly_one_of_call_and_plan(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    base = ["approve", "--scope", str(path), "--key", str(keys[0]), "--out", str(tmp_path / "a.json")]
+    assert cli.main(base) != 0
+    assert "--call for one call or --plan" in capsys.readouterr().err
+    assert cli.main([*base, "--plan", "p.json"]) != 0
+    assert "--plan needs --pub and --run-id" in capsys.readouterr().err
+    call = tmp_path / "call.json"
+    call.write_text("{}")
+    assert cli.main([*base, "--call", str(call), "--ranks", "1"]) != 0
+    assert "go with --plan" in capsys.readouterr().err
+
+
+def test_an_unreadable_plan_is_refused(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    bad = tmp_path / "plan.json"
+    bad.write_text("{")
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(bad), "--run-id", "r9", "--out", str(tmp_path / "b.json")]) != 0
+    assert "cannot read plan" in capsys.readouterr().err
+
+
+def test_an_unreadable_batch_is_refused(tmp_path):
+    bad = tmp_path / "b.json"
+    bad.write_text("[]")
+    with pytest.raises(batch.BatchError, match="not a JSON object"):
+        batch.load(bad)
+
+
+def test_run_takes_one_approval_or_a_batch_not_both(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    with pytest.raises(run.RunError, match="not both"):
+        run.execute(dict(calls[0]), verified(path, keys), keys[1], approval_doc={}, batch_doc=json.loads(out.read_text()))
+    call = tmp_path / "one.json"
+    call.write_text(json.dumps(calls[0]))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call), "--approval", str(out), "--batch", str(out)]) != 0
+    assert "not both" in capsys.readouterr().err
+
+
+def test_the_dispatcher_refuses_a_call_with_its_own_approval_under_a_batch(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    results = dispatch.execute_many([dict(calls[0], approval={"nonce": "x"})], verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert results[0].status == "refused"
+    assert "give one" in results[0].reasons[0]
+
+
+def test_one_call_runs_under_a_batch(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    call = tmp_path / "one.json"
+    call.write_text(json.dumps(calls[0]))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call), "--batch", str(out)]) == 0
+
+
+# --- what the gate is told ------------------------------------------------------
+
+
+def test_only_the_harness_marks_a_call_planned(home, tmp_path, keys, capsys, docker, monkeypatch):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: seen.append(dict(call)) or real(call, s))
+    off = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")}
+    run.execute(dict(off, planned=True), verified(path, keys), keys[1])
+    assert seen and all("planned" not in c for c in seen)
+    seen.clear()
+    run.execute(dict(calls[0]), verified(path, keys), keys[1])
+    assert seen and all(c.get("planned") is True for c in seen)
+
+
+EXPLOIT = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+
+
+def lab_scope(path, keys, **changes):
+    return dict(audit.apply_halt(verified(path, keys)), **changes)
+
+
+def test_the_gate_reports_autonomous_work(home, tmp_path, keys):
+    s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "autonomous"})
+    allowed = gate.ask(dict(EXPLOIT, planned=True), s)
+    assert allowed.allow and allowed.approval_basis == "autonomous"
+    off = gate.ask(EXPLOIT, s)
+    assert not off.allow
+    assert any("never-auto effects" in r and "off_plan" in r for r in off.reasons)
+
+
+def test_the_gate_reports_standing_work_and_free_work(home, tmp_path, keys):
+    s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "standing"}, standing_approvals=[{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test"}])
+    assert gate.ask(dict(EXPLOIT, planned=True), s).approval_basis == "standing"
+    recon = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+    assert gate.ask(recon, s).approval_basis == "none"
+
+
+def test_an_unknown_basis_from_the_gate_reads_as_none(monkeypatch, tmp_path):
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **k: __import__("subprocess").CompletedProcess(a, 0, json.dumps({"result": [{"expressions": [{"value": {"allow": True, "approval_basis": "magic"}}]}]}), ""))
+    assert gate.ask({}, {}).approval_basis == "none"
+
+
+def test_an_unrecorded_plan_has_no_current_record():
+    from knight import decision
+
+    assert decision.current_record([], "a" * 64, "b" * 64) == (None, f"plan {'a' * 12} is not recorded in this audit chain")
+
+
+def test_a_chain_that_vanishes_or_breaks_while_signing_is_refused(home, tmp_path, keys, capsys, monkeypatch):
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    monkeypatch.setattr(batch.plan, "against_chain", lambda d: {"problems": [], "behind": 0, "newer": []})
+    monkeypatch.setattr(batch.audit, "read_text", lambda engagement: None)
+    with pytest.raises(batch.BatchError, match="disappeared"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+    monkeypatch.setattr(batch.audit, "read_text", lambda engagement: "not a chain\n")
+    with pytest.raises(batch.BatchError):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")

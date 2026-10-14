@@ -37,6 +37,11 @@
         "flagged_decoys"
       ],
       "additionalProperties": false,
+      "if": { "required": ["standing_approvals"], "properties": { "standing_approvals": { "minItems": 1 } } },
+      "then": {
+        "required": ["autonomy"],
+        "properties": { "autonomy": { "required": ["level"], "properties": { "level": { "enum": ["standing", "autonomous"] } } } }
+      },
       "properties": {
         "engagement": { "$ref": "#/$defs/nonempty", "description": "Engagement id. Every call must name the same id." },
         "operator": { "$ref": "#/$defs/nonempty", "description": "Operator identity whose signature the gate accepts on per-call approvals." },
@@ -56,6 +61,7 @@
         "flagged_decoys": { "$ref": "#/$defs/entries" },
         "capture": { "$ref": "#/$defs/entries", "description": "Segments where capture class tools may run." },
         "standing_approvals": {
+          "description": "Lane, tool, profile and target that may run exploit or capture work without a per-call signature. They count only when autonomy.level is standing or autonomous, only for planned calls, and never for a never-auto effect the scope does not lift.",
           "type": "array",
           "items": {
             "type": "object",
@@ -66,6 +72,23 @@
               "tool": { "$ref": "#/$defs/nonempty" },
               "profile": { "$ref": "#/$defs/nonempty" },
               "target": { "$ref": "#/$defs/entry" }
+            }
+          }
+        },
+        "autonomy": {
+          "description": "How much exploit and capture work runs without a signature per call. Missing means level ask. See docs/scope.md.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "level": {
+              "enum": ["ask", "standing", "autonomous"],
+              "description": "ask: every exploit and capture call needs a signed approval. standing: standing approvals also count. autonomous: any exploit or capture call the gate otherwise allows runs."
+            },
+            "allow_never_auto": {
+              "description": "Never-auto effects this scope lets run without a signature, each named exactly. There is no wildcard.",
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "enum": ["privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"] }
             }
           }
         },

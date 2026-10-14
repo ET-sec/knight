@@ -212,7 +212,7 @@ These remain after every designed control is built.
 7. **Tools Knight runs have their own bugs and their own network behavior.** Containment limits the effect; it does not remove it.
 8. **Harm to fragile targets.** Rate limits and stop conditions reduce the risk of outages; scanning can still break systems that fail under light load.
 9. **Excluded hostnames and DNS.** The gate refuses the addresses recorded for excluded and decoy hostnames when the scope was signed. If a host's address changes after signing, the gate only knows the old one until the scope is re-signed, and the egress layer's handling of address changes mid-run is not designed yet.
-10. **Approval fatigue.** A person who approves everything adds no safety. Standing approvals reduce prompts at the cost of breadth.
+10. **Approval fatigue.** A person who approves everything adds no safety. Batch approval over a reviewed plan, standing approvals and the autonomy level reduce prompts at the cost of breadth; never-auto effects keep the riskiest steps in front of a person unless the scope lifts them by name, and the attempt log names every call that ran without a signature for it.
 
 ## 7. Gaps and limitations
 

@@ -398,23 +398,24 @@ Every tool, and every profile of a tool, has a risk class in `catalog/tools.yaml
 | Class | Runs without an approval | What the gate needs |
 |-------|--------------------------|---------------------|
 | `recon`, `scan`, `analyze`, `verify` | Yes | A verified scope, an in-scope single host, the window, no halt |
-| `exploit` | No | All of the above plus a per-call approval or a standing approval |
+| `exploit` | No | All of the above plus a signed approval (per call, or from a signed plan batch), a standing approval at autonomy level `standing` or `autonomous`, or level `autonomous`; never-auto effects need a signature unless the scope lifts them by name |
 | `capture` | No | All of the above plus an approval, and the target must match a segment listed under `capture:` in the scope |
 
 Profiles keep one tool's harmless and risky modes apart: ZAP `baseline` is `scan` and `active` is `exploit`; jwt_tool `offline` is `analyze` and `live` is `exploit`; nuclei `detect` is `scan` while `default-logins` and `kev-verify` are `exploit`; garak `fixed-probes` is `scan` while `harmful-content` and `adaptive` are `exploit`; Metasploit `check` is `exploit`.
 
-There is no separate safety profile setting. What runs without asking is fixed by risk class; anything more runs only under approvals the operator signs, per call or in the scope.
+What runs without asking is fixed by risk class and by the scope's `autonomy` level, which the operator signs ([scope.md](scope.md#autonomy-and-never-auto-effects)). The catalog tags never-auto effects (privilege escalation, credential use, persistence, data change) per tool or profile, and the gate adds `off_plan` to exploit and capture work no plan chose; a call with one needs a signature at every level unless the scope names that effect.
 
 ### Reducing approval prompts
 
-1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. A matching exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check. An entry without a profile matches only calls that name no profile.
+1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. At autonomy level `standing` or `autonomous`, a matching planned exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check, and never for a never-auto effect the scope does not lift. An entry without a profile matches only calls that name no profile.
    ```yaml
    standing_approvals:
      - {lane: infra, tool: metasploit, profile: check, target: juice-shop.lab.test}
    ```
-2. **Batch approval (planned, M2).** After Classify, the operator reviews one batch: the ranked jobs with their exact commands, and signs once. The gate does not implement this. The harness would expand the signed batch into per-call approvals, each bound to its argument hash and its own nonce, before the gate sees them, so the gate's rule does not change.
-3. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
-4. **Approval expiry is short by default** (10 minutes, 30 at most, never past the engagement window), matching section 17.
+2. **Batch approval (built, M2).** `knight approve --plan PLAN --run-id R [--ranks 1,3]` checks that the plan reproduces, is recorded in the audit chain, comes from this scope and is current, then signs one batch: the plan hash, the plan record, the run, and each rank's lane, tool, profile, target and argument hash. A stale plan is refused, so nobody signs work the facts have moved past. `knight run --batch` expands the batch for each planned call into an ordinary per-call approval with its own nonce (batch nonce and rank), so the gate's rule does not change and the ledger spends each rank once. The claim refuses the call if the plan has been recorded again since the batch was signed. Batches expire like single approvals.
+3. **Autonomy level in the scope (built, M2).** `ask`, `standing` or `autonomous`, with never-auto effects that keep asking unless the scope lifts each by name ([scope.md](scope.md#autonomy-and-never-auto-effects)).
+4. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
+5. **Approval expiry is short by default** (10 minutes, 30 at most, never past the engagement window), matching section 17.
 
 Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator.
 
