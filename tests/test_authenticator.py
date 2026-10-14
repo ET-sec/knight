@@ -96,7 +96,8 @@ def test_relay_refuses_strangers_and_takes_one_answer():
         assert request(r, "POST", good, [1])[0] == 400
         assert not r.done.is_set()
         assert request(r, "POST", good, {"credential_id": "a"})[0] == 200
-        assert r.done.is_set() and r.answer == {"credential_id": "a"}
+        # The server answers first and marks itself done just after (lesson K5).
+        assert r.done.wait(5) and r.answer == {"credential_id": "a"}
         assert request(r, "POST", good, {"credential_id": "b"})[0] == 404
         assert request(r, "GET", f"/{r.token}/")[0] == 404
     finally:
