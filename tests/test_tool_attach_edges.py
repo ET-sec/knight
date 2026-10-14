@@ -314,7 +314,7 @@ def allow_all(monkeypatch):
     return asked
 
 
-def test_a_failing_build_refuses_before_the_approval_or_the_gate_and_spends_no_nonce(verified, home, docker, exploit_profile, allow_all, monkeypatch):
+def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(verified, home, docker, exploit_profile, allow_all, monkeypatch):
     signed = _approve(verified, SCAN)
     verified_approvals = []
     real_verify = approval.verify
@@ -327,7 +327,8 @@ def test_a_failing_build_refuses_before_the_approval_or_the_gate_and_spends_no_n
     monkeypatch.setattr(profile.Profile, "image", property(broken))
     result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert result.status == "refused" and result.reasons == ["cannot build crawler: no network"]
-    assert verified_approvals == [] and allow_all == [] and docker.calls == [] and docker.guards == []
+    # The gate said yes by name first, so a refused call never builds; nothing was resolved, started or spent.
+    assert verified_approvals == [1] and len(allow_all) == 1 and docker.calls == [] and docker.guards == []
     ledger = approval.Ledger(approval.default_ledger())
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
@@ -337,14 +338,14 @@ def test_a_failing_build_refuses_before_the_approval_or_the_gate_and_spends_no_n
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
 
 
-def test_the_image_is_built_before_the_gate_is_asked(verified, home, docker, allow_all, monkeypatch):
+def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker, allow_all, monkeypatch):
     order = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: order.append("build") or "knight-crawler:x")
     monkeypatch.setattr(run.gate, "ask", lambda call, s: order.append("gate") or run.gate.Decision(True, []))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    assert order[0] == "build" and order.count("build") == 1 and "gate" in order
+    assert order[:2] == ["gate", "build"] and order.count("build") == 1
 
 
 def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
@@ -367,3 +368,72 @@ def test_a_lane_stop_during_the_build_stops_the_tool_before_the_guard_starts(ver
     result = run.execute(dict(CRAWL), verified[0], verified[2], lane_stopped=lambda: stopped[0] if stopped else None)
     assert result.status == "refused" and result.reasons == ["lane web stopped: drill"]
     assert docker.guards == [] and all("-sL" in c for c in docker.calls)
+
+
+# --- second security round ------------------------------------------------------------
+
+
+def test_the_bounded_reader_kills_a_tool_that_floods_stdout_and_keeps_only_the_cap(monkeypatch):
+    import subprocess as sp
+    import sys
+
+    # A local process stands in for the container; the reader's "docker kill" stops it the way Docker would.
+    procs, killed = [], []
+    real_popen, real_run = sp.Popen, sp.run
+
+    def kill(cmd, **k):
+        if cmd[1] != "kill":
+            return real_run(cmd, **k)
+        killed.append(cmd[1:])
+        procs[0].kill()
+        return sp.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(run.subprocess, "Popen", lambda *a, **k: procs.append(real_popen(*a, **k)) or procs[-1])
+    monkeypatch.setattr(run.subprocess, "run", kill)
+    monkeypatch.setattr(run, "MAX_OUTPUT", 1000)
+    result = run._capture([sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 4096)"], "knight-flood", 30)
+    assert len(result.stdout) == 1001  # the cap plus one byte, so the caller sees it went over
+    assert killed == [["kill", "knight-flood"]]
+
+
+def test_the_bounded_reader_caps_stderr_and_returns_normal_output_whole():
+    import sys
+
+    result = run._capture([sys.executable, "-c", "import sys; sys.stdout.write('ok'); sys.stderr.write('e' * (2 * 1024 * 1024))"], "knight-x", 30)
+    assert result.returncode == 0 and result.stdout == b"ok"
+    assert len(result.stderr) == run.MAX_STDERR
+
+
+def test_the_bounded_reader_times_out():
+    import subprocess as sp
+    import sys
+
+    with pytest.raises(sp.TimeoutExpired):
+        run._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1)
+
+
+def test_an_out_of_scope_call_never_builds_an_image(verified, home, docker, monkeypatch):
+    built = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: built.append(folder) or "knight-crawler:x")
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: built.append("guard") or "knight-guard:x")
+    result = run.execute(dict(CRAWL, target="evil.example.com"), verified[0], verified[2])
+    assert result.status == "refused" and built == []
+
+
+def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, allow_all, monkeypatch):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: "knight-crawler:x")
+    stopped = []
+    monkeypatch.setattr(run.guard, "start", lambda *a, **k: audit.halt("lab-001", "drill", "tester") or a[2])
+    monkeypatch.setattr(run.guard, "stop", stopped.append)
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["engagement halted by kill switch before the tool started"]
+    assert stopped and all("-sL" in c for c in docker.calls)  # the guard came down and the tool never started
+
+
+def test_a_killed_tool_names_the_likely_cause(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: "knight-crawler:x")
+    docker.returncode = 137
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.reasons == ["tool exited with 137 (killed: usually its memory limit, or output over the cap)"]

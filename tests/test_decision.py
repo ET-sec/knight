@@ -64,6 +64,10 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": name)
     monkeypatch.setattr(run.guard, "stop", lambda name: None)
     monkeypatch.setattr(run, "network_for", lambda target: "knight-lab")
+    # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
+    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+
     return seen
 
 

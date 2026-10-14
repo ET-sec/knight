@@ -2,6 +2,7 @@ graft policy
 graft catalog
 graft profiles
 graft guard
+graft crawler
 graft lab
 graft schemas
 graft examples/scope

@@ -21,7 +21,7 @@ mode_input: scheme
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port, default: 80}
-  max_pages: {type: int, min: 1, max: 500, default: 50}
+  max_pages: {type: int, min: 5, max: 500, default: 50}  # the 4 discovery files and the home page always fit
 argv_by_profile:
   http: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]
   https: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]

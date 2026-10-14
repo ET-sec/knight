@@ -109,8 +109,8 @@ def main() -> int:
         autothrottle_enabled = True
         autothrottle_start_delay = 1.0 / a.rate
         logging_level = logging.WARNING
-        # Back off when the site pushes back, then move on: one retry, with the delay capped at 5 seconds.
-        max_blocked_retries = 1
+        # Back off when the site pushes back, then move on: no retry, with the delay capped at 5 seconds.
+        max_blocked_retries = 0  # a retry would be a request max_pages never counted
         autothrottle_max_delay = max(5.0, 2.0 / a.rate)
 
         async def is_blocked(self, response: Response) -> bool:

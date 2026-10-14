@@ -88,6 +88,10 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or name)
     monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
+    # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
+    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
     return fake
 
@@ -322,6 +326,8 @@ def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
 @needs_opa
 def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr(run.guard, "start", lambda *a: a[2])
     stopped = []
     monkeypatch.setattr(run.guard, "stop", stopped.append)
@@ -538,7 +544,8 @@ def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docke
 
 
 def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
-    answers = iter([None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
+    # Asked before the guard starts, after it is up, and after the tool ran; the stop lands while the tool runs.
+    answers = iter([None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "halted"
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]

@@ -39,6 +39,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -195,9 +196,45 @@ def container_argv(prof: profile.Profile, argv: list[str], network: str, name: s
     return cmd + ["--entrypoint", prof.binary, image or prof.image, *argv[1:]]
 
 
+MAX_STDERR = 1024 * 1024
+
+
+def _capture(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
+    """Run a container and read at most MAX_OUTPUT + 1 bytes of stdout and MAX_STDERR of stderr.
+
+    A tool that writes more is killed as soon as it passes the limit, so a
+    compromised or hostile tool cannot make Knight hold more than the caps in
+    memory. The extra byte lets the caller see that stdout went over.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    killed = threading.Event()
+
+    def read(stream: Any, limit: int, out: bytearray) -> None:
+        while chunk := stream.read(65536):
+            room = limit - len(out)
+            if room > 0:
+                out.extend(chunk[:room])
+            if len(chunk) > room and not killed.is_set():
+                killed.set()
+                subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
+
+    out, err = bytearray(), bytearray()
+    readers = [threading.Thread(target=read, args=(proc.stdout, MAX_OUTPUT + 1, out), daemon=True), threading.Thread(target=read, args=(proc.stderr, MAX_STDERR, err), daemon=True)]
+    for r in readers:
+        r.start()
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    for r in readers:
+        r.join()
+    return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
+
+
 def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        return _capture(cmd, name, timeout)
     except subprocess.TimeoutExpired as exc:
         subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
         raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
@@ -289,14 +326,6 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
-    # The image first, before any approval is checked or spent: a build can take minutes, and a
-    # halt or lane stop that lands during it must still stop the tool (checked again below).
-    try:
-        image = prof.image
-    except images.ImageError as exc:
-        return refuse([str(exc)])
-    extra["image"] = image
-
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
     from_batch = False
@@ -323,6 +352,15 @@ def execute(
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse(verdict.reasons, verdict.stop_lane)
+        # Images next: after the gate says yes by name, so a refused call never builds anything, and before
+        # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
+        # lane stop are checked again after the guard is up.
+        try:
+            image = prof.image
+            guard.ensure_image()
+        except (images.ImageError, guard.GuardError) as exc:
+            return refuse([str(exc)])
+        extra["image"] = image
         try:
             network = network_for(call["target"])
         except RunError as exc:
@@ -383,6 +421,11 @@ def execute(
     except guard.GuardError as exc:
         return refuse([str(exc)])
     extra["egress"] = {"network": network, "allowed": address}
+    # Starting the guard can take a while; a halt or lane stop in that time still stops the tool.
+    stopped_why = lane_stopped() if lane_stopped else None
+    if audit.halted(call["engagement"]) or stopped_why:
+        guard.stop(guard_name)
+        return refuse([stopped_why or "engagement halted by kill switch before the tool started"])
     started = time.monotonic()
     try:
         proc = _container(
@@ -414,7 +457,9 @@ def execute(
     if proc.stderr:
         extra["stderr_sha256"] = store_evidence(proc.stderr)
     if proc.returncode != 0:
-        result.reasons = [f"tool exited with {proc.returncode}"]
+        # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
+        hint = " (killed: usually its memory limit, or output over the cap)" if proc.returncode == 137 else ""
+        result.reasons = [f"tool exited with {proc.returncode}{hint}"]
     elif prof.data.get("parser"):
         try:
             records = parse.parse(prof.data["parser"], proc.stdout)

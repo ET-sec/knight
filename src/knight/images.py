@@ -64,8 +64,9 @@ def ensure(name: str, root: Path | None = None) -> str:
         raise ImageError("`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor")
     full = source_sha256(name, root)
     wanted = f"knight-{name}:{full[:16]}"
-    # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or a
-    # hand-tagged image is rebuilt, never run.
+    # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
+    # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
+    # Docker access is root on this machine, which the threat model treats as already compromised.
     have = subprocess.run([docker, "image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted], capture_output=True, text=True, check=False)
     if have.returncode != 0 or have.stdout.strip() != full:
         try:
