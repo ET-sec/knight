@@ -151,8 +151,13 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def build(engagement: str) -> dict[str, Any]:
-    """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust."""
+def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
+    """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust.
+
+    With `upto`, only chain entries up to and including that sequence number
+    count, so a plan can be checked against the chain as it stood when the
+    plan was made. `chain_head` names the last entry counted.
+    """
     path = audit.chain_path(engagement)
     try:
         text = path.read_text(encoding="utf-8")
@@ -164,6 +169,11 @@ def build(engagement: str) -> dict[str, Any]:
         entries = audit.verified_entries(text)
     except audit.AuditError as exc:
         raise GraphError(f"audit chain for {engagement!r} is broken: {exc}") from exc
+    if upto is not None:
+        if type(upto) is not int or not 0 <= upto < len(entries):
+            raise GraphError(f"audit chain for {engagement!r} has no entry {upto!r}")
+        entries = entries[: upto + 1]
+    head = {"seq": entries[-1]["seq"], "hash": entries[-1]["hash"]} if entries else None
 
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
@@ -226,4 +236,5 @@ def build(engagement: str) -> dict[str, Any]:
         **facts,
         "done": done_jobs,
         "sources": sorted(sources),
+        "chain_head": head,
     }

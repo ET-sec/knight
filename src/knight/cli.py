@@ -222,12 +222,18 @@ def _plan(args: argparse.Namespace) -> int:
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise plan.PlanError(f"cannot read plan {args.check}: {exc}") from exc
         problems = plan.check(doc, Path(args.pub))
+        chained = None if problems else plan.against_chain(doc)
+        problems += chained or []
         if problems:
             print("does not reproduce")
             for p in problems:
                 print(f"  - {t(p)}")
             return 2
         print(f"reproduces: {len(doc['candidates'])} candidates, rank for rank; sha256 {doc['sha256']}")
+        if chained is None:
+            print("  note: no audit chain for this engagement here, so the graph and the jobs done were checked only against the plan's own hashes")
+        else:
+            print("  graph and jobs done match the audit chain at the plan's head")
         return 0
     if not args.engagement or not args.scope:
         raise plan.PlanError("give an engagement and --scope, or --check with a plan file")

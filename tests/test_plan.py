@@ -219,6 +219,8 @@ def test_the_same_inputs_give_the_same_plan_on_another_machine(home, tmp_path, k
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
     scan("top100", run_id="another-run")
     second = plan.make("lab-001", path, keys[1])
+    # Only the chain head differs: it names an entry in this machine's chain, whose hash covers a timestamp.
+    assert first["recorded"].pop("chain_head") != second["recorded"].pop("chain_head")
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
@@ -249,7 +251,8 @@ def test_a_plan_reproduces_from_its_recorded_inputs(home, tmp_path, keys, capsys
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
     record = Path(out.strip().splitlines()[-1].removeprefix("record: "))
-    assert record.name == json.loads(record.read_text())["sha256"] + ".json"
+    stored = json.loads(record.read_text())
+    assert record.name == f"{stored['sha256']}-{plan._hash(stored['recorded'])[:16]}.json"
     assert oct(record.stat().st_mode & 0o777) == "0o600"
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
     assert "reproduces: 1 candidates, rank for rank" in capsys.readouterr().out
@@ -281,7 +284,7 @@ def test_a_swapped_rank_fails_the_check(made):
         d["candidates"][0], d["candidates"][1] = d["candidates"][1], d["candidates"][0]
 
     problems = plan.check(mutated(doc, swap), keys[1])
-    assert "rank 1 differs when recomputed: the plan holds scout/nmap/top1000/juice-shop.lab.test, recomputing gives scout/nmap/top100/b.lab.test" in problems
+    assert "rank 1 differs when recomputed in cost, inputs, key, rank, rule, target, why: the plan holds scout/nmap/top1000/juice-shop.lab.test, recomputing gives scout/nmap/top100/b.lab.test" in problems
     assert "the plan's sha256 does not match its contents" in problems
 
 
@@ -560,3 +563,253 @@ def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
     assert any(n["kind"] == "service" and n["port"] == 3000 for n in second["recorded"]["graph"]["nodes"])
     for doc in (first, second):
         assert plan.check(doc, keys[1]) == []
+
+
+# --- found in review -------------------------------------------------------------
+
+
+def plain(sc, done=(), w=None):
+    """compute() on a hand-built scope; the schema is not involved."""
+    return plan.compute({"scope": sc, "done": list(done), "weights": w or plan.load_weights(), "advisor_proposals": []})
+
+
+def test_an_address_recorded_for_an_excluded_name_is_not_proposed(home, tmp_path, keys):
+    path = signed(tmp_path, keys, targets=["10.20.0.7", "a.lab.test"], excluded=["db.internal"], resolved={"DB.internal.": ["10.20.0.7"]})
+    doc = plan.make("lab-001", path, keys[1])
+    assert keys_of(doc) == ["scout/nmap/top100/a.lab.test"]
+    assert doc["skipped"] == [{"entry": "10.20.0.7", "why": "excluded by the scope"}]
+
+
+def test_an_address_recorded_for_a_decoy_name_is_not_proposed():
+    out = plain({"targets": ["10.20.0.8"], "excluded": [], "flagged_decoys": ["lure.lab.test"], "resolved": {"lure.lab.test": ["10.20.0.8/29"]}})
+    assert out["candidates"] == [] and out["skipped"][0]["why"] == "flagged as a decoy by the scope"
+
+
+def test_resolved_addresses_of_other_names_do_not_exclude():
+    out = plain({"targets": ["10.20.0.7"], "excluded": ["db.internal", "10.9.0.0/16"], "resolved": {"other.internal": ["10.20.0.7"], "10.9.0.0/16": ["10.20.0.7"], "db.internal": "10.20.0.7"}})
+    assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top100/10.20.0.7"]
+
+
+def test_an_ipv4_mapped_range_holds_ipv4_targets_as_the_gate_reads_it():
+    out = plain({"targets": ["10.20.0.7", "10.21.0.7"], "excluded": ["::ffff:10.20.0.0/120"]})
+    assert [c["target"] for c in out["candidates"]] == ["10.21.0.7"]
+    assert plan._network("::ffff:10.20.0.0/120") == __import__("ipaddress").ip_network("10.20.0.0/24")
+    assert plan._network("::ffff:0:0/95").version == 6  # wider than the mapped block: stays IPv6
+
+
+def test_a_range_with_host_bits_still_excludes_and_is_skipped_as_a_range():
+    out = plain({"targets": ["10.0.0.9", "10.0.0.5/24"], "excluded": ["10.0.0.5/24"]})
+    assert out["candidates"] == []
+    assert [s["why"] for s in out["skipped"]] == ["a range needs host discovery, which no rule in this version does", "excluded by the scope"]
+
+
+def test_the_higher_of_two_tiers_wins_whichever_is_listed_first():
+    for assets in ([{"target": "a.lab.test", "tier": "low"}, {"target": "a.lab.test", "tier": "standard"}], [{"target": "a.lab.test", "tier": "standard"}, {"target": "a.lab.test", "tier": "low"}]):
+        assert plain({"targets": ["a.lab.test"], "assets": assets})["candidates"][0]["factors"]["tier"] == "standard"
+
+
+def test_unknown_tiers_and_assets_without_a_target_fall_back_to_standard():
+    out = plain({"targets": ["a.lab.test"], "assets": [{"target": "a.lab.test", "tier": "gold"}, {"tier": "low"}]})
+    assert out["candidates"][0]["factors"]["tier"] == "standard"
+
+
+def test_cost_breaks_a_tie_before_the_key():
+    w = plan.validate_weights(weights(cost={"scout/nmap/top100": 5, "scout/nmap/top1000": 1}))
+    out = plain({"targets": ["b.lab.test", "a.lab.test"]}, done=[{"lane": "scout", "tool": "nmap", "target": "a.lab.test", "inputs": {}}], w=w)
+    # By key alone b's top100 job sorts first; the cheaper top1000 job on a wins.
+    assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top1000/a.lab.test", "scout/nmap/top100/b.lab.test"]
+
+
+@pytest.mark.parametrize(
+    ("planner", "ok"),
+    [
+        ({"unreached_hops": 100}, True),
+        ({"unreached_hops": 101}, False),
+        ({"cost": {"scout/nmap/top100": 1_000_000}}, True),
+        ({"cost": {"scout/nmap/top100": 1_000_001}}, False),
+        ({"cost": {"scout/nmap/top100/x": 1}}, False),
+        ({"cost": {"Scout/nmap/top100": 1}}, False),
+        ({"tiers": {"crown_jewel": "1000", "standard": "2", "low": "1"}}, True),
+        ({"tiers": {"crown_jewel": "1e22", "standard": "2", "low": "1"}}, False),
+        ({"exploration_weight": "0.000001"}, True),
+        ({"exploration_weight": "0.0000001"}, False),
+        ({"exploration_weight": "0.1234567"}, False),
+        ({"exploration_weight": "1"}, True),
+    ],
+)
+def test_weight_bounds(planner, ok):
+    if ok:
+        plan.validate_weights(weights(**planner))
+    else:
+        with pytest.raises(plan.PlanError):
+            plan.validate_weights(weights(**planner))
+
+
+def test_scores_ignore_the_callers_decimal_settings():
+    import decimal
+
+    expected = plain({"targets": ["a.lab.test"]})
+    with decimal.localcontext(decimal.Context(prec=3, rounding=decimal.ROUND_DOWN)):
+        assert plain({"targets": ["a.lab.test"]}) == expected
+
+
+def test_a_score_too_large_to_hold_is_refused():
+    w = plan.load_weights()
+    w["tiers"]["crown_jewel"] = "1e30"  # past validation, as a hand-edited plan could hold
+    with pytest.raises(plan.PlanError, match="six decimal places"):
+        plain({"targets": ["a.lab.test"], "assets": [{"target": "a.lab.test", "tier": "crown_jewel"}]}, w=w)
+
+
+def test_the_same_scope_signed_with_a_new_key_is_stored_beside_the_first(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    first = plan.write(plan.make("lab-001", path, keys[1]))
+    scope.generate_key(tmp_path / "k2", tmp_path / "p2")
+    scope.sign(path, tmp_path / "k2")
+    second = plan.write(plan.make("lab-001", path, tmp_path / "p2"))
+    assert first != second and first.name[:64] == second.name[:64]
+
+
+def test_a_missing_key_is_a_refusal_not_a_traceback(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(tmp_path / "missing.pub")]) == 2
+    record = plan.write(plan.make("lab-001", path, keys[1]))
+    assert cli.main(["plan", "--check", str(record), "--pub", str(tmp_path / "missing.pub")]) == 2
+    assert "FileNotFoundError" in capsys.readouterr().out
+
+
+def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    run._private_dir(home / "plans")
+    (home / "plans" / "lab-001").symlink_to(elsewhere)
+    with pytest.raises(plan.PlanError, match="symbolic link"):
+        plan.write(doc)
+    (home / "plans" / "lab-001").unlink()
+    path = plan.write(doc)
+    path.unlink()
+    path.symlink_to(tmp_path / "dangling")
+    with pytest.raises(plan.PlanError, match="symbolic link"):
+        plan.write(doc)
+    path.unlink()
+    (home / "plans" / "lab-001").chmod(0o770)
+    with pytest.raises(plan.PlanError, match="owner-only"):
+        plan.write(doc)
+
+
+def test_a_signature_with_junk_appended_fails_the_check(made):
+    doc, keys = made
+    problems = plan.check(mutated(doc, lambda d: d["recorded"].update(scope_signature=d["recorded"]["scope_signature"] + "!")), keys[1])
+    assert problems and problems[-1].startswith("recorded inputs do not check out")
+
+
+def test_a_plan_missing_a_recorded_input_fails_the_check(made):
+    doc, keys = made
+    for key in ("done", "chain_head"):
+        assert "the plan holds no recorded inputs" in plan.check(mutated(doc, lambda d: d["recorded"].pop(key)), keys[1])
+
+
+def test_a_signed_scope_that_breaks_the_schema_fails_the_check(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    bad = copy.deepcopy(doc)
+    bad["recorded"]["scope"]["targets"] = "abc.lab.test"
+    sig = tmp_path / "s.yaml"
+    sig.write_text(yaml.safe_dump({"scope": bad["recorded"]["scope"]}))
+    scope.sign(sig, keys[0])
+    bad["recorded"]["scope_signature"] = scope.signature_path(sig).read_text().strip()
+    assert any("does not match the scope schema" in p for p in plan.check(bad, keys[1]))
+
+
+def test_two_changed_ranks_give_one_message_naming_the_field(made):
+    doc, keys = made
+
+    def edit(d):
+        for c in d["candidates"]:
+            c["why"] = "edited"
+
+    ranked = [p for p in plan.check(mutated(doc, edit), keys[1]) if p.startswith("rank")]
+    assert ranked == ["rank 1 differs when recomputed in why: the plan holds scout/nmap/top100/b.lab.test, recomputing gives scout/nmap/top100/b.lab.test"]
+
+
+# --- checking a plan against the audit chain --------------------------------------
+
+
+def test_a_plan_matches_the_chain_even_after_more_calls_ran(home, tmp_path, keys):
+    scan("top100")
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    scan("top1000")
+    assert plan.against_chain(doc) == []
+
+
+def test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain(home, tmp_path, keys):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "a.lab.test"]), keys[1])
+    forged = copy.deepcopy(doc["recorded"])
+    forged["done"] += [{"lane": "scout", "tool": "nmap", "target": "a.lab.test", "inputs": {"port_profile": p}} for p in ("top100", "top1000")]
+    again = plan._assemble("lab-001", forged)
+    assert plan.check(again, keys[1]) == []  # consistent with itself
+    assert plan.against_chain(again) == ["the recorded jobs done differ from those the audit chain gives at the plan's head"]
+
+
+def test_a_forged_graph_is_caught_by_the_chain(made):
+    doc, _ = made
+    forged = copy.deepcopy(doc["recorded"])
+    forged["graph"]["nodes"] = []
+    assert plan.against_chain(plan._assemble("lab-001", forged)) == ["the recorded graph differs from the graph the audit chain gives at the plan's head"]
+
+
+def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
+    doc, _ = made
+    bad = copy.deepcopy(doc)
+    bad["recorded"]["chain_head"] = dict(bad["recorded"]["chain_head"], hash="0" * 64)
+    assert plan.against_chain(bad) == ["audit chain entry 0 is not the one the plan was built from"]
+    bad["recorded"]["chain_head"] = {"seq": 99, "hash": "0" * 64}
+    assert plan.against_chain(bad)[0].startswith("the audit chain cannot vouch for the plan's inputs: audit chain for 'lab-001' has no entry 99")
+    bad["recorded"]["chain_head"] = {"seq": "0"}
+    assert plan.against_chain(bad) == ["the plan's chain head is not a sequence number and hash"]
+
+
+def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["recorded"]["chain_head"] is None
+    assert plan.against_chain(doc) is None  # no chain here at all
+    scan("top100")
+    assert plan.against_chain(doc) == []
+    forged = copy.deepcopy(doc)
+    forged["recorded"]["done"] = [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
+    assert plan.against_chain(forged) == ["the plan records facts but no audit chain entry they came from"]
+
+
+def test_cli_check_says_whether_the_chain_was_compared(home, tmp_path, keys, capsys):
+    scan("top100")
+    record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
+    assert "graph and jobs done match the audit chain at the plan's head" in capsys.readouterr().out
+    copied = tmp_path / "copy.json"
+    shutil.copy(record, copied)
+    audit.chain_path("lab-001").rename(tmp_path / "chain.jsonl")
+    assert cli.main(["plan", "--check", str(copied), "--pub", str(keys[1])]) == 0
+    assert "note: no audit chain for this engagement here" in capsys.readouterr().out
+
+
+def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    forged = copy.deepcopy(doc["recorded"])
+    forged["done"].append({"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top1000"}})
+    bad = tmp_path / "forged.json"
+    bad.write_text(json.dumps(plan._assemble("lab-001", forged)))
+    assert cli.main(["plan", "--check", str(bad), "--pub", str(keys[1])]) == 2
+    assert "the recorded jobs done differ" in capsys.readouterr().out
+
+
+def test_a_plan_that_cannot_be_written_is_a_refusal(home, tmp_path, keys, monkeypatch):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+
+    def full(path, data):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(run, "_write_private", full)
+    with pytest.raises(plan.PlanError, match="cannot write .*disk full"):
+        plan.write(doc)

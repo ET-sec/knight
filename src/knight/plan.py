@@ -14,9 +14,16 @@ priority (highest first), then cost (lowest first), then origin (rule before
 advisor), then the job key in plain text order. The key is unique, so the
 order is total.
 
-A plan stores the inputs it was computed from next to their hashes.
-`check` re-hashes them, re-verifies the scope signature and recomputes the
-plan from them; any difference, down to one rank, fails the check.
+A plan stores the inputs it was computed from next to their hashes, and the
+audit chain entry it was built up to. The scope signature and the chain head
+are recorded but left out of the plan hash, because they differ between
+machines and keys while the decision does not. `check` re-verifies the scope signature
+and the scope schema, re-hashes the inputs and recomputes the plan from them;
+any difference, down to one rank, fails it. `against_chain` then rebuilds the
+graph and the jobs done from the local audit chain as it stood at that entry,
+so a forged `done` list or graph fails too. The weights are the operator's
+own file and are not signed: a plan proves which weights it used, not that
+they were the defaults.
 """
 
 from __future__ import annotations
@@ -27,7 +34,7 @@ import ipaddress
 import json
 import re
 import tomllib
-from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +48,10 @@ RULES = "scout-1"
 ADVISOR = "off"
 ORIGINS = {"rule": 0, "advisor": 1}
 SIX = Decimal("0.000001")
+# One explicit arithmetic context, so no caller's decimal settings can change a score.
+CONTEXT = Context(prec=28, rounding=ROUND_HALF_EVEN)
+TIER_MAX = Decimal(1000)
+MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 TIERS = ("crown_jewel", "standard", "low")
 DEFAULT_TIER = "standard"
 # What the nmap profile runs when a call names no port profile.
@@ -78,7 +89,11 @@ def _decimal(value: Any, name: str, low: Decimal, high: Decimal | None) -> str:
     if not d.is_finite() or d <= low or (high is not None and d > high):
         bound = f"above {low}" + (f" and at most {high}" if high is not None else "")
         raise PlanError(f"weight {name} must be {bound}, not {value!r}")
-    return format(d.normalize(), "f")
+    d = d.normalize()
+    if d.as_tuple().exponent < -6:
+        # A finer value would round to a different number in every score.
+        raise PlanError(f"weight {name} has more than six decimal places: {value!r}")
+    return format(d, "f")
 
 
 def _whole(value: Any, name: str, high: int) -> int:
@@ -105,7 +120,7 @@ def validate_weights(doc: Any) -> dict[str, Any]:
         "unreached_hops": _whole(planner["unreached_hops"], "unreached_hops", 100),
         "recon_likelihood": _decimal(planner["recon_likelihood"], "recon_likelihood", Decimal(0), one),
         "recon_confidence": _decimal(planner["recon_confidence"], "recon_confidence", Decimal(0), one),
-        "tiers": {t: _decimal(tiers[t], f"tiers.{t}", Decimal(0), None) for t in TIERS},
+        "tiers": {t: _decimal(tiers[t], f"tiers.{t}", Decimal(0), TIER_MAX) for t in TIERS},
         "cost": {k: _whole(cost[k], f"cost.{k}", 1_000_000) for k in sorted(cost)},
     }
 
@@ -126,25 +141,43 @@ def _network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None
     if "/" not in entry:
         return None
     try:
-        return ipaddress.ip_network(entry, strict=False)
+        net = ipaddress.ip_network(entry, strict=False)
     except ValueError:
         return None
+    if net.version == 6 and net.prefixlen >= 96 and net.subnet_of(MAPPED):
+        # An IPv4-mapped range holds IPv4 addresses, as the gate's range check reads it.
+        return ipaddress.IPv4Network((int(net.network_address) & 0xFFFFFFFF, net.prefixlen - 96))
+    return net
 
 
-def _matches(target: str, entries: list[Any]) -> list[str]:
-    """Scope entries that name this canonical target: the same spelling, or a range holding its IP address."""
-    ip = graph._ip(target)
-    hits = []
+def _matches_one(target: str, entry: str) -> bool:
+    net = _network(entry)
+    if net is not None:
+        ip = graph._ip(target)
+        return ip is not None and ipaddress.ip_address(ip) in net
+    return "/" not in entry and graph.canonical_target(entry) == target
+
+
+def _matches(target: str, entries: list[Any], resolved: Any = None) -> bool:
+    """True if a scope entry names this canonical target, as the gate's matches_entry_or_address reads it.
+
+    An entry matches by spelling or by a range holding the target's IP address.
+    A hostname entry also matches the addresses recorded for it under the
+    scope's `resolved` map, so an excluded host is not proposed by its address.
+    """
+    resolved = resolved if isinstance(resolved, dict) else {}
     for entry in entries:
         if not isinstance(entry, str):
             continue
-        net = _network(entry)
-        if net is not None:
-            if ip is not None and ipaddress.ip_address(ip) in net:
-                hits.append(entry)
-        elif graph.canonical_target(entry) == target:
-            hits.append(entry)
-    return hits
+        if _matches_one(target, entry):
+            return True
+        if "/" in entry:
+            continue
+        for name, addrs in resolved.items():
+            if isinstance(name, str) and isinstance(addrs, list) and graph.canonical_target(name) == graph.canonical_target(entry):
+                if any(isinstance(a, str) and _matches_one(target, a) for a in addrs):
+                    return True
+    return False
 
 
 def _tier(target: str, assets: list[Any]) -> str:
@@ -170,9 +203,9 @@ def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
         target = graph.canonical_target(entry)
         if target in targets:
             continue
-        if _matches(target, sc.get("excluded") or []):
+        if _matches(target, sc.get("excluded") or [], sc.get("resolved")):
             skipped.append({"entry": entry, "why": "excluded by the scope"})
-        elif _matches(target, sc.get("flagged_decoys") or []):
+        elif _matches(target, sc.get("flagged_decoys") or [], sc.get("resolved")):
             skipped.append({"entry": entry, "why": "flagged as a decoy by the scope"})
         else:
             targets.append(target)
@@ -221,10 +254,13 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
     if recorded.get("advisor_proposals"):
         raise PlanError("the advisor is not built; a plan cannot hold advisor proposals yet")
     try:
-        return _rank(recorded["scope"], recorded["done"], recorded["weights"])
+        with localcontext(CONTEXT):
+            return _rank(recorded["scope"], recorded["done"], recorded["weights"])
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
+    except InvalidOperation as exc:
+        raise PlanError(f"a score cannot be held at six decimal places: {exc}") from exc
 
 
 def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any]) -> dict[str, Any]:
@@ -282,13 +318,16 @@ def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
 
 def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph."""
-    verified = scope.verify(scope_path, pub)
+    try:
+        verified = scope.verify(scope_path, pub)
+        signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
+    except (OSError, ValueError) as exc:
+        raise PlanError(f"cannot read the scope, its signature or the key: {exc}") from exc
     if verified.get("engagement") != engagement:
         raise PlanError(f"{scope_path} is for {verified.get('engagement')!r}, not {engagement!r}")
-    signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
     if not audit.chain_path(engagement).exists():
         # No call has run yet: plan from the scope alone.
-        g: dict[str, Any] = {"nodes": [], "edges": [], "done": []}
+        g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "chain_head": None}
     else:
         try:
             g = graph.build(engagement)
@@ -299,6 +338,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "scope_signature": signature,
         "graph": {"nodes": g["nodes"], "edges": g["edges"]},
         "done": g["done"],
+        "chain_head": g["chain_head"],
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
     }
@@ -307,14 +347,30 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
 
 def write(doc: dict[str, Any]) -> Path:
     """Keep the plan under its hash. The same plan is stored once; a different file at that path is refused."""
-    folder = run._private_dir(run.knight_home() / "plans" / audit._safe(doc["engagement"]))
-    path = folder / f"{doc['sha256']}.json"
+    plans = run.knight_home() / "plans"
+    folder = plans / audit._safe(doc["engagement"])
+    for level in (plans, folder):
+        if level.is_symlink():
+            raise PlanError(f"{level} is a symbolic link; plans are written only to a real folder")
+    run._private_dir(folder)
+    for level in (plans, folder):
+        if level.stat().st_mode & 0o077:
+            raise PlanError(f"{level} can be read or written by other users; make it owner-only (chmod 700)")
+    # The same plan can rest on recorded inputs that differ outside its hash (a
+    # new signature over the same scope, a chain head moved by a refused call),
+    # so the file name carries both hashes.
+    path = folder / f"{doc['sha256']}-{_hash(doc['recorded'])[:16]}.json"
     data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
-    if path.exists():
-        if path.read_bytes() != data:
-            raise PlanError(f"{path} exists and holds something other than this plan")
-        return path
-    run._write_private(path, data)
+    if path.is_symlink():
+        raise PlanError(f"{path} is a symbolic link; refused")
+    try:
+        if path.exists():
+            if path.read_bytes() != data:
+                raise PlanError(f"{path} exists and holds something other than this plan")
+            return path
+        run._write_private(path, data)
+    except OSError as exc:
+        raise PlanError(f"cannot write {path}: {exc}") from exc
     return path
 
 
@@ -326,7 +382,7 @@ def check(doc: Any, pub: Path) -> list[str]:
     if doc.get("sha256") != _hash(_body(doc)):
         problems.append("the plan's sha256 does not match its contents")
     recorded = doc.get("recorded")
-    needed = ("scope", "scope_signature", "graph", "done", "weights", "advisor_proposals")
+    needed = ("scope", "scope_signature", "graph", "done", "chain_head", "weights", "advisor_proposals")
     if not isinstance(recorded, dict) or not all(k in recorded for k in needed):
         return [*problems, "the plan holds no recorded inputs"]
     try:
@@ -335,9 +391,13 @@ def check(doc: Any, pub: Path) -> list[str]:
             problems.append("the recorded weights are not in canonical form")
         signature = base64.b64decode(recorded["scope_signature"], validate=True)
         scope._public_key(pub).verify(signature, scope.canonical_bytes(recorded["scope"]))
-    except (PlanError, scope.ScopeError, InvalidSignature, ValueError, TypeError, AttributeError) as exc:
+    except (PlanError, scope.ScopeError, InvalidSignature, OSError, ValueError, TypeError, AttributeError) as exc:
         problems.append(f"recorded inputs do not check out: {type(exc).__name__}: {exc}")
         return problems
+    from knight.schema import check_scope
+
+    for p in check_scope({"scope": recorded["scope"]})[:5]:
+        problems.append(f"the recorded scope does not match the scope schema: {p}")
     if recorded["scope"].get("engagement") != doc.get("engagement"):
         problems.append("the recorded scope is for another engagement")
     try:
@@ -353,10 +413,41 @@ def check(doc: Any, pub: Path) -> list[str]:
     else:
         for a, b in zip(mine, theirs):
             if a != b:
-                held = a.get("key") if isinstance(a, dict) else None
-                problems.append(f"rank {b['rank']} differs when recomputed: the plan holds {held}, recomputing gives {b['key']}")
+                held = a if isinstance(a, dict) else {}
+                fields = sorted(k for k in {*held, *b} if held.get(k) != b.get(k))
+                problems.append(f"rank {b['rank']} differs when recomputed in {', '.join(fields)}: the plan holds {held.get('key')}, recomputing gives {b['key']}")
                 break
     if doc.get("sha256") != again["sha256"]:
         problems.append("recomputing gives a different plan hash")
     return problems
 
+
+
+def against_chain(doc: dict[str, Any]) -> list[str] | None:
+    """Problems found by rebuilding the plan's graph and done jobs from the local audit chain at its recorded head.
+
+    None when this machine holds no audit chain for the engagement, so there is
+    nothing to compare with. Only call this on a plan that passed `check`.
+    """
+    engagement, recorded = doc["engagement"], doc["recorded"]
+    head = recorded["chain_head"]
+    if not audit.chain_path(engagement).exists():
+        return None
+    if head is None:
+        if recorded["graph"]["nodes"] or recorded["done"]:
+            return ["the plan records facts but no audit chain entry they came from"]
+        return []
+    if not isinstance(head, dict) or type(head.get("seq")) is not int:
+        return ["the plan's chain head is not a sequence number and hash"]
+    try:
+        g = graph.build(engagement, upto=head["seq"])
+    except graph.GraphError as exc:
+        return [f"the audit chain cannot vouch for the plan's inputs: {exc}"]
+    problems = []
+    if g["chain_head"] != head:
+        problems.append(f"audit chain entry {head['seq']} is not the one the plan was built from")
+    if {"nodes": g["nodes"], "edges": g["edges"]} != recorded["graph"]:
+        problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
+    if g["done"] != recorded["done"]:
+        problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
+    return problems

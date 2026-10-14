@@ -502,3 +502,44 @@ def test_done_jobs_list_every_finished_call_once_in_canonical_form(home):
     g = graph.build("lab-001")
     assert g["done"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
     assert g["done_sha256"] == graph._hash(g["done"])
+
+
+@pytest.mark.parametrize(("field", "value"), [("tool", "Nmap!"), ("lane", "scout!x"), ("lane", "Scout"), ("tool", "n" * 65)])
+def test_lane_and_tool_must_be_plain_lower_case_names(home, field, value):
+    body = body_from(record(nmap(port(80))))
+    body["call"][field] = value
+    plant(body)
+    with pytest.raises(graph.GraphError, match="not a plain name"):
+        graph.build("lab-001")
+
+
+def test_two_profiles_on_one_target_are_two_done_jobs(home):
+    for profile_name in ("top100", "top1000"):
+        run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": profile_name}}), {})
+    assert sorted(j["inputs"]["port_profile"] for j in graph.build("lab-001")["done"]) == ["top100", "top1000"]
+
+
+def test_done_jobs_sort_by_target_whatever_the_chain_order(home, tmp_path, monkeypatch):
+    def finish(target):
+        run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": target}), {})
+
+    finish("b.lab.test")
+    finish("a.lab.test")
+    first = graph.build("lab-001")
+    assert [j["target"] for j in first["done"]] == ["a.lab.test", "b.lab.test"]
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
+    finish("a.lab.test")
+    finish("b.lab.test")
+    assert graph.build("lab-001")["done_sha256"] == first["done_sha256"]
+
+
+def test_build_upto_stops_at_a_chain_entry(home):
+    record(nmap(port(80)))
+    record(nmap(port(443)), run_id="r2")
+    whole = graph.build("lab-001")
+    first = graph.build("lab-001", upto=0)
+    assert [n["port"] for n in first["nodes"] if n["kind"] == "service"] == [80]
+    assert first["chain_head"]["seq"] == 0 and whole["chain_head"]["seq"] == 1
+    for bad in (2, -1, True, "0"):
+        with pytest.raises(graph.GraphError, match="has no entry"):
+            graph.build("lab-001", upto=bad)

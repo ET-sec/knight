@@ -41,9 +41,23 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 **G1. An out-of-scope call refused by DNS, not by the gate (2026-10-13).** Found while testing for real in M1: an out-of-scope name failed DNS resolution before the gate saw it, so the refusal did not say it was out of scope. A refusal with the wrong reason misleads the operator and hides which control worked. The run loop now asks the gate by name before any lookup, and the M1 exit test checks that the reason "is not in scope" lands in the audit chain (`tests/test_m1_exit.py`).
 
+### Selector
+
+**S6. A plan that agreed with itself but not with the facts (2026-10-14).** The first `knight plan --check` re-hashed the plan's recorded inputs and recomputed the ranking. With two forged "jobs done" entries for one target and the plan recomputed, the check passed: the target had silently dropped out. The plan now records the audit chain entry it was built up to, and `--check` rebuilds the graph and the jobs done from the chain at that entry. Lesson: a hash only proves that something matches itself; something outside the plan has to vouch for the inputs. Principle P9. Tests: `test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain`, `test_cli_check_fails_on_a_forged_done_list`.
+
+**S5. The planner proposed a host the gate would refuse (2026-10-14).** The gate refuses the addresses recorded under `resolved` for an excluded name, and reads an IPv4-mapped IPv6 range as holding IPv4 addresses. The planner did neither, so its top job could be one the gate always refuses, and a loop that runs only the top job would stall. The planner now matches exclusions exactly as the gate does. Principle P4. Tests: `test_an_address_recorded_for_an_excluded_name_is_not_proposed`, `test_an_ipv4_mapped_range_holds_ipv4_targets_as_the_gate_reads_it`.
+
+**S4. Determinism that a timestamp would have broken (2026-10-14).** The first fix for S6 put the chain head and the scope signature into the plan hash. The chain head's hash covers a timestamp and the signature changes with every key, so the same decision got a different hash on every machine. Both now sit beside the plan, outside its hash, and the file name carries a hash of the recorded inputs so two plans with one decision never overwrite each other. Lesson, as in A9: decide what a hash is meant to prove before choosing what goes in it.
+
+**S3. Weights that quietly became zero or crashed (2026-10-14).** An exploration weight of 0.0000001 passed validation and rounded to zero in every score; a tier of 1e22 overflowed the decimal precision and crashed. Weights now have at most six decimal places, tiers are capped at 1000, and scores use one fixed decimal context so no caller's settings can change them.
+
+**S2. Exact decimals, not floats (2026-10-14, by design).** Binary floating point can round differently between platforms and libraries, so the same formula could reorder two jobs on another machine. Weights are read as decimal text, each factor is rounded to six places before multiplying, and the product is rounded half to even. Anyone can recompute a priority by hand from the printed factors. Test: `test_every_factor_is_printed_and_recomputes_by_hand`.
+
+**S1. Guards nobody tested, again (2026-10-14).** Mutation testing made 89 changes to the selector and the graph's jobs-done list; 21 survived, 18 of them real gaps: tier order, weight bounds, cost as a tie-break, a cost key with an extra part, range host bits, an asset with no target, a missing recorded input. Each now has a test. The three equivalent mutations sit on the origin tie-break, which only matters once the advisor exists. Principle P8.
+
 ### Attack graph
 
-**A9. A hash that changed with the clock (2026-10-13).** The graph's hash covered evidence hashes, and nmap writes a timestamp into its output. Two scans with identical findings therefore gave different hashes. Both behaviours are useful, so the graph has two: `sha256` (facts plus evidence, what the selector will record) and `facts_sha256` (facts only, the same across scan times). The lab fixture's `facts_sha256` is pinned in a test, so any change to the graph's shape is deliberate.
+**A9. A hash that changed with the clock (2026-10-13).** The graph's hash covered evidence hashes, and nmap writes a timestamp into its output. Two scans with identical findings therefore gave different hashes. Both behaviours are useful, so the graph has two: `sha256` (facts plus evidence, what the selector records) and `facts_sha256` (facts only, the same across scan times). The lab fixture's `facts_sha256` is pinned in a test, so any change to the graph's shape is deliberate.
 
 **A8. Guards nobody tested (2026-10-13).** Mutation testing broke 30 guards in the first round and 21 of those changes went unnoticed by the tests; a second round broke 49 guards in the hardened code and 9 went unnoticed. Examples: removing the check that an asset's target matches the call, removing the run ID cross-check, keeping evidence in arrival order instead of sorted. Each now has a test. Principle P8.
 
@@ -85,9 +99,14 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why does the gate have both `allow` and `deny`?** `allow` is a short list of conditions that must all hold, which is easy to audit. `deny` lists every reason a call failed, for the operator. Entry G2 is why they must agree.
 - **Why is the model only an advisor?** Principle P2 and ADR 0010.
 - **Why will the advisor see `asset#N` and not the IDs?** In the design (ADR 0010), the harness maps references to IDs, so the model never receives a hostname a target supplied. The advisor is not built yet.
+- **Why do priorities print as text like `0.333334`?** Entry S2. Exact decimals at six places, so a ranking is the same on every machine and recomputes by hand.
+- **Why does a plan file name carry two hashes?** Entry S4. The first is the decision, the second the recorded inputs behind it.
+- **Why does `knight plan --check` look at the audit chain?** Entry S6. A plan can agree with itself and still rest on forged facts.
 - **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
 
 ## Open items
 
 - The audit chain is not signed or anchored outside the machine, so someone who can rewrite it can still plant facts (threat model 4.7, Gap).
 - Diagrams are re-rendered at release, not per change.
+- Planner weights are not signed, so a plan proves which weights it used, not that they were the defaults.
+- Plans are not entries in the audit chain yet, so a deleted plan leaves no trace; decision records are next.
