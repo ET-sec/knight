@@ -555,7 +555,7 @@ def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
     base = ["--scope", str(path), "--pub", str(keys[1])]
     calls_file = tmp_path / "calls.json"
     assert cli.main(["plan", "lab-001", *base, "--calls-out", str(calls_file), "--run-id", "plan-live"]) == 0
-    first = Path(capsys.readouterr().out.split("record: ")[1].split()[0])
+    first = Path(capsys.readouterr().out.split("\nrecord: ")[1].split()[0])
     assert json.loads(calls_file.read_text())[0]["target"] == TARGET
     assert cli.main(["run", *base, "--calls", str(calls_file)]) == 0
     second = plan.make("lab-001", path, keys[1])
