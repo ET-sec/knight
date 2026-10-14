@@ -1,4 +1,4 @@
-# 0013: Scopes and approvals signed with a passkey and the key file together; synced passkeys in solo mode, device-bound in team and enterprise mode
+# 0013: Passkeys for scopes and approvals: optional and recommended in solo mode, device-bound and required in team and enterprise mode
 
 Status: accepted, 2026-10-14. Design only: no passkey enrollment, signing or verification is built. Knight stays private until every milestone is built and tested, so these defaults ship together in the first public release.
 
@@ -25,9 +25,13 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 
 0. **A passkey changes what signs, never how often Knight asks.** How often a person is asked stays where it is today: the scope's autonomy level (`ask`, `standing`, `autonomous`), signed plan batches that cover every planned call with one signature, and never-auto effects the scope may lift by name. The user tunes all of these. One touch can approve a whole plan, and under `standing` or `autonomous` planned calls need no touch at all. Knight must never turn into a prompt for every step: the owner nearly stopped using it when it asked that often.
 
-1. **Two signatures together.** Every signed document (scope, approval, plan batch) carries the ed25519 signature it carries today and, once a passkey is enrolled, a passkey assertion over the same canonical bytes. Verify checks both, so a forger needs the key file and the person at the authenticator. The key file alone still works where no person can touch anything: the lab tests, CI, and a machine with no authenticator, when the scope allows it.
+1. **Two signatures once a passkey is enrolled.** Every signed document (scope, approval, plan batch) carries the ed25519 signature it carries today and, once a passkey is enrolled, a passkey assertion over the same canonical bytes. Verify checks both, so a forger needs the key file and the person at the authenticator.
 
-   **Setup creates both.** `knight init` generates a fresh ed25519 key pair from the operating system's random source, written readable by its owner only; no two installs share a key. It then enrolls a passkey: in solo mode a synced passkey such as Touch ID through iCloud Keychain, in team and enterprise mode a device-bound credential (a security key or Windows Hello). The user or the organization can change either choice afterwards.
+   **Setup.** `knight init` always generates a fresh ed25519 key pair from the operating system's random source, written readable by its owner only; no two installs share a key. Then:
+   - **Solo mode: the passkey is optional and recommended.** Setup explains in two lines what a passkey adds and asks whether to set one up (a synced passkey such as Touch ID through iCloud Keychain). The default answer is yes, and no is a full answer: Knight works with the key file alone, nothing is degraded, and setup does not ask again. `knight doctor` mentions once that a passkey is available; `knight approver add` turns it on at any time.
+   - **Team and enterprise mode: a device-bound passkey is required** for every approver (a security key or Windows Hello), and the organization may change that policy; a change is recorded in the audit chain.
+
+   **Nothing leaves the machine.** Enrolling a passkey stores only its public key and credential ID in the local scope. The fingerprint, face or PIN never leaves the authenticator, Knight never sees it, and Knight sends no enrollment data anywhere. Setup says this in plain words, because a user who thinks the tool is collecting them will not turn it on.
 
 2. **The scope decides who may approve, and with what.** The signed scope gains `approvers`: a list of enrolled credentials, each with a name, credential ID, COSE public key, algorithm, relying party ID and AAGUID, plus `approval_signers: [webauthn]` or `[webauthn, ed25519]`. Because the scope is signed, adding a credential takes a new scope signature. The harness refuses an approval or batch signed by a credential the scope does not list, or by a kind the scope does not allow. A scope with no `approvers` keeps today's behavior, and `knight doctor` warns about it.
 
@@ -50,7 +54,7 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
    - Windows Hello: `python-fido2`'s Windows client, through `webauthn.dll`.
    - Touch ID on macOS, and any authenticator a browser can reach: Knight serves one page on `localhost` with a one-time path, opens the default browser, and the page asks for the assertion and posts it back. The page is a relay only. The challenge is computed and the assertion verified in the command, so a process that takes the port can block an approval but cannot get a different document accepted.
 
-6. **Synced in solo mode, device-bound in team and enterprise mode, by default.** Solo setup enrolls a synced passkey and records `synced: true` for it in the scope. Team and enterprise setup refuses any credential with BE set, so approvers use a security key or Windows Hello. Both are defaults the user or organization may change: `knight approver add --device-bound` in solo mode, and an administrator setting to allow synced passkeys in team or enterprise mode, which is recorded in the audit chain. Every approval record and audit entry names the credential and says whether it was synced, so a reviewer always sees which kind was used. A device-bound Touch ID key would need a native helper app or a non-WebAuthn Secure Enclave key; both are listed below as later options.
+6. **Synced in solo mode, device-bound in team and enterprise mode, by default.** A solo user who accepts the passkey gets a synced one, recorded as `synced: true` in the scope, and may choose a device-bound one instead with `knight approver add --device-bound`. Team and enterprise setup refuses any credential with BE set, so approvers use a security key or Windows Hello; an administrator setting may allow synced passkeys, recorded in the audit chain. Every approval record and audit entry names the credential and says whether it was synced, so a reviewer always sees which kind was used. A device-bound Touch ID key would need a native helper app or a non-WebAuthn Secure Enclave key; both are listed below as later options.
 
 7. **Attestation is recorded, and required only on request.** When an authenticator returns attestation (a YubiKey's packed attestation), enrollment checks the chain against the vendor root and stores the AAGUID. A scope may set `require_attestation: true`, which team mode is expected to use. Solo mode does not require it, because Apple passkeys return none.
 
@@ -74,7 +78,8 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 
 ## Consequences
 
-- A copied key file no longer forges approvals or scopes for an engagement that pins passkey approvers: every signature also needs the person at the authenticator, and the file cannot add its own approver or widen the targets.
+- For a user with a passkey, a copied key file no longer forges approvals or scopes for an engagement that pins passkey approvers: every signature also needs the person at the authenticator, and the file cannot add its own approver or widen the targets.
+- A solo user who declines the passkey keeps today's protection: the key file alone. The docs say plainly what that leaves open.
 - Limit: malware running as the operator on the operator's machine can change Knight's own code or delete the pin file, and nothing in this record stops that. Passkeys make each approval need a person at the authenticator; the integrity of the installed Knight package is a separate problem. Passkeys protect most where approvals travel between machines, as in team mode, where the control plane verifies them.
 - The verifier gains COSE key parsing and three signature algorithms. `cryptography` already provides the primitives; `python-fido2` becomes a dependency of the approve commands only, never of the gate or the harness's verify path.
 - The localhost page brings a browser into the approval path. Browser extensions can tamper with WebAuthn calls (a published 2025 attack), which is one more reason the command verifies the result and shows the document in the terminal.
@@ -83,10 +88,11 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 
 ## Owner decisions, 2026-10-14
 
-1. Sign with both: the passkey and the key file, on scopes, approvals and plan batches.
-2. Setup generates a fresh random key file for every install and enrolls a passkey: synced in solo mode, device-bound in team and enterprise mode. Each is a default the user or organization may change.
-3. Passkeys never add prompts. The user sets how often Knight asks through the autonomy level, batches and never-auto lifts.
-4. Everything is built and tested before the public release, so these defaults ship together.
+1. Solo mode never requires a passkey. Setup recommends one, asks permission, and Knight works fully without it. Once enrolled, scopes, approvals and plan batches carry both signatures.
+2. Setup generates a fresh random key file for every install. Solo passkeys are synced by default; team and enterprise passkeys are device-bound and required, a policy the organization may change.
+3. Setup states that nothing about the user leaves the machine: only a public key is stored, locally.
+4. Passkeys never add prompts. The user sets how often Knight asks through the autonomy level, batches and never-auto lifts.
+5. Everything is built and tested before the public release, so these defaults ship together.
 
 ## Notes
 
