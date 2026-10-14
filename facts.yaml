@@ -35,6 +35,11 @@ facts:
       - 'credentials[^.|]{0,60}renewed every (\d+)'
       - '\| Every (\d+) minutes, by the harness'
 
+  passkey_page_seconds:
+    source: {python: src/knight/relay.py, name: TIMEOUT_SECONDS}
+    untagged:
+      - 'waits (\d+) seconds'
+
   # Run loop limits
   harness_output_cap_mb:
     source: {python: src/knight/run.py, name: MAX_OUTPUT, divide_by: 1048576}

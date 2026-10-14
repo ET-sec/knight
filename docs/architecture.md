@@ -93,7 +93,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 
 | Identity | Authenticates with | Can | Cannot |
 |----------|-------------------|-----|--------|
-| Operator | Solo: local passkey, approvals signed with an ed25519 key. Team: SSO (OIDC) plus a hardware key for approvals | Sign scope, approve, halt | Approve own request in team mode |
+| Operator | Solo: approvals signed with an ed25519 key, plus an optional passkey signature ([passkeys.md](passkeys.md)). Team: SSO (OIDC) plus a hardware key for approvals | Sign scope, approve, halt | Approve own request in team mode |
 | Approver (team mode) | SSO + hardware key | Approve exploit-class and capture-class steps | Start runs |
 | Policy admin (team mode) | SSO + hardware key | Change policy through a signed, tested, audited update ([decision 0008](decisions/0008-no-master-override.md)) | Approve steps, bypass the gate |
 | Auditor | SSO | Read audit chain and reports | Read loot |
@@ -110,7 +110,7 @@ A per-call approval is a signature over `{engagement, run_id, lane, tool, profil
 |--------|---------|
 | Target attacks back through crafted responses | Disposable lane containers, read-only root, seccomp, no shared volumes, fuzzed parsers, size limits |
 | RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
-| Stolen operator session | Signed approvals (ed25519 key in solo mode, hardware key in team mode); scope changes need a new signed authorization |
+| Stolen operator session | Signed approvals (ed25519 key in solo mode, with a passkey signature too once the scope lists approvers; hardware key in team mode); scope changes need a new signed authorization |
 | Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
 | Supply chain | Images pinned by digest, or built from a repository folder that pins its base by digest and tagged by the hash of its files, with the full hash checked in an image label before reuse (the crawler also pins its packages by hash; the guard installs iptables from Alpine without version pins); origin and upstream recorded for every catalog tool; cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
 | Loot leakage into logs or prompts | Loot only in vault; redaction before traces, trace exports and model calls |
@@ -342,7 +342,7 @@ Exfiltration testing never moves real data. Knight plants a canary file of synth
 | Knight to the outside (Slack, Teams, Telegram, SIEM, ticketing) | Outbound webhooks, HMAC signed, timestamped, retried with backoff | Notifications for approval requests, halts, findings |
 | Detections into the Joust | Pull from SIEM APIs; optional signed inbound webhook from Falco, Squire or similar | Pull is the default because it needs no open port |
 
-Inbound webhooks never carry authority. A chat message can say an approval is waiting; the approval itself happens in Knight with a signature (ed25519 in solo mode, WebAuthn in team mode).
+Inbound webhooks never carry authority. A chat message can say an approval is waiting; the approval itself happens in Knight with a signature (ed25519, plus a WebAuthn passkey signature when the scope lists approvers).
 
 ### What Knight tests on targets
 
@@ -465,9 +465,9 @@ Solo and team are the same codebase ([decision 0006](decisions/0006-solo-and-tea
 |-----------|---------------|------|
 | Database | Postgres in one container | Postgres, managed or replicated |
 | Secrets and loot | Encrypted file store (age), key in the OS keychain | HashiCorp Vault |
-| Human identity | Local passkey (WebAuthn) | OIDC single sign-on, SCIM, group roles |
+| Human identity | Optional local passkey (WebAuthn) for signing, built ([passkeys.md](passkeys.md)) | OIDC single sign-on, SCIM, group roles |
 | Workload identity | Knight's built-in certificate authority issuing short-lived certs | SPIFFE IDs from SPIRE |
-| Approvals | ed25519 key held by the operator | WebAuthn signatures, two-person rule |
+| Approvals | ed25519 key held by the operator, plus a passkey signature once the scope lists approvers | WebAuthn signatures, two-person rule |
 | Egress control | nftables rules plus Knight's built-in forward proxy | Envoy egress proxy |
 | Traces | OpenTelemetry spans to local JSONL, viewed with `knight trace` | Same spans exported to Langfuse or any OpenTelemetry backend |
 | Audit chain | Hash-chained table, always on | Same, plus export to the SIEM |

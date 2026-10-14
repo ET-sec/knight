@@ -41,6 +41,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `approval_ttl_max` | 30 | `src/knight/approval.py` `TTL_MAX_MINUTES` |
 | `credential_lifetime_minutes` | 15 | `src/knight/credential.py` `LIFETIME` |
 | `credential_renew_minutes` | 10 | `src/knight/credential.py` `RENEW_EVERY` |
+| `passkey_page_seconds` | 180 | `src/knight/relay.py` `TIMEOUT_SECONDS` |
 | `harness_output_cap_mb` | 64 | `src/knight/run.py` `MAX_OUTPUT` |
 | `harness_stderr_cap_mb` | 1 | `src/knight/run.py` `MAX_STDERR` |
 | `parser_input_cap_mb` | 16 | `src/knight/parse.py` `MAX_INPUT` |

@@ -27,6 +27,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [team-mode.md](team-mode.md) | The team-mode design: single sign-on, workload identity, Vault, Kubernetes |
 | [threat-model.md](threat-model.md) | STRIDE by component, misuse cases and residual risks; each control labeled built and tested, or designed with its milestone |
 | [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
+| [passkeys.md](passkeys.md) | Optional passkey signatures on scopes, approvals and plan batches: setup, synced or device-bound, the pin, and what a passkey does not prove |
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
 | [standards.md](standards.md) | Standards Knight supports and claims it never makes |

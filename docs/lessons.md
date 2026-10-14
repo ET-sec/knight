@@ -109,6 +109,18 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 **R1. An unquoted date crashed signing (2026-10-13).** YAML reads an unquoted timestamp as a date object, which canonical JSON cannot encode, so signing crashed. Signing now refuses it and says to quote the value. Lesson: hand-written YAML can change a value's type without warning, so check types before signing or hashing. Test: `test_an_unquoted_window_time_is_refused`.
 
+### Passkeys (M2)
+
+**K5. A reply raced the shutdown (2026-10-14, passkeys PR, caught before commit).** The localhost page's server marked itself done before it finished answering the browser, so the command could close the server while the reply was still being written, and the page could report a failure for a signature that had worked. The server now answers first and then marks itself done. Lesson: in a one-shot server, the signal that ends it comes after the last byte it owes. Test: `test_relay_refuses_strangers_and_takes_one_answer`.
+
+**K4. Appended text could break the scope file (2026-10-14, passkeys PR, caught before commit).** `knight approver add` appends the new approver as text so the scope keeps its comments. A file that ends its YAML document with `...` turns appended text into a second document, which the loader refuses, and the first version left that broken file behind. The writer now reads the file back, and puts the old text back unless the approver landed inside the scope. Principle P1. Test: `test_add_approver_refusals`.
+
+**K3. The default had to close the threat, not just allow the passkey (2026-10-14, passkeys PR).** Decision 0013 says the key file "stays allowed" in solo and team mode, and also that a copied key file can no longer forge approvals once a passkey is enrolled. Both cannot be the default. The default is `approval_signers: [webauthn]` once approvers are listed, so the stated protection holds out of the box; `[webauthn, ed25519]` is the user's choice for a machine with no authenticator. Lesson: when a design record promises a protection and an exception, make the protection the default and the exception a setting. Test: `test_approval_needs_the_passkey_when_the_scope_says_so`.
+
+**K2. A pinned engagement is pinned for every scope (2026-10-14, passkeys PR).** Once an engagement has pinned approvers, a scope for it with no approvers at all still needs a pinned passkey's signature. Without that, a copied key file could simply drop the approvers and sign alone. The same rule makes removing the last approver a deliberate, signed act that drops the pin. Tests: `test_removing_the_last_approver_needs_the_pinned_passkey`, `test_scope_sign_from_the_command_line`.
+
+**K1. The approver list could vouch for itself (2026-10-14, passkeys PR, design).** The approver list sits inside the scope, and the scope is signed with the key file, so a copied key file could sign a scope listing the thief's own passkey and then sign with that passkey. The pin breaks the loop: the first approvers are pinned per engagement, and a later scope is checked against the pinned keys, never against the keys it lists itself. The mutation pass confirmed a test fails when verify checks the listed keys instead of the pinned ones. Principle P3. Test: `test_a_copied_key_file_cannot_add_its_own_approver`, `test_check_scope_against_the_pin`.
+
 ### Tools
 
 **T6. Docker's DNS was a path past the guard (2026-10-14).** On the egress network, Docker's embedded DNS resolver answers on 127.0.0.11 inside every container's network namespace, including the guard's, and forwards queries to the outside world. The guard allowed loopback, so a tool could resolve any name and could tunnel data out inside DNS queries, past the firewall that allows one address. The guard now drops traffic to 127.0.0.11 before it allows loopback. The harness resolves the target before the tool starts, so the tool needs no DNS at all. Lesson: a container network is not empty; list every service the runtime puts inside the namespace and decide for each one whether the tool may reach it. Test pending: the live guard test (`test_real_guard_allows_only_the_approved_address`) checks the approved port and the lab gateway but does not yet send a DNS query through the guard.
@@ -141,6 +153,8 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why does a planned call write a `plan_claim` entry before it runs?** Entry S13. The claim is the one atomic step that says this job, from this plan, runs once, in this run.
 - **Why does `plan.py` copy regular expressions from `gate.rego`?** Entry S8. The planner must propose exactly what the gate allows, and a test runs both on the same cases.
 - **Why does the crawler say who it is in its User-Agent?** Entry T2. The client must be able to match Knight's traffic to their own logs; disguise is a separate, approved profile.
+- **Why is there an `approvers.pin` file outside the scope?** Entry K1. A list inside a document cannot vouch for the document that holds it.
+- **Why does a passkey scope keep its passkey signature in a separate `.passkey.json`?** It sits beside `<scope>.sig` for the same reason: the signatures cover the scope's canonical bytes, so they cannot live inside it.
 - **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
 
 ## Open items

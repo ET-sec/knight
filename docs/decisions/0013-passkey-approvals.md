@@ -1,6 +1,6 @@
 # 0013: Passkeys for scopes and approvals: optional and recommended in solo and team mode, device-bound and required in enterprise mode
 
-Status: accepted, 2026-10-14. Design only: no passkey enrollment, signing or verification is built. Knight stays private until every milestone is built and tested, so these defaults ship together in the first public release.
+Status: accepted and built, 2026-10-14. How to use it is in [passkeys.md](../passkeys.md). Built as written, with three differences recorded under "Built" at the end. Knight stays private until every milestone is built and tested, so these defaults ship together in the first public release.
 
 Acronyms: Web Authentication (WebAuthn), Fast Identity Online 2 (FIDO2), Client to Authenticator Protocol (CTAP), CBOR Object Signing and Encryption (COSE), relying party (RP), user presence (UP), user verification (UV), backup eligible (BE), backup state (BS), Authenticator Attestation Globally Unique Identifier (AAGUID), Universal Serial Bus (USB), JavaScript Object Notation (JSON), Secure Hash Algorithm 256 (SHA-256), Elliptic Curve Digital Signature Algorithm with P-256 and SHA-256 (ES256), RSA signature with SHA-256 (RS256), Edwards-curve Digital Signature Algorithm (EdDSA), personal identification number (PIN), Trusted Platform Module (TPM), continuous integration (CI), architecture decision record (ADR).
 
@@ -98,3 +98,13 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 ## Notes
 
 - Sources checked on 2026-10-14: W3C WebAuthn Level 3 (Recommendation, 25 August 2026), sections 6.1 and 7.2; FIDO Alliance passkey types; Apple WWDC23 "Deploy passkeys at work" (attestation only on managed devices); Yubico WebAuthn developer guide (algorithms by firmware) and attestation guidance; RFC 9864 (COSE Ed25519 as -19); python-fido2 2.2.1 release notes and source (no macOS platform client); Yubico security advisory YSA-2026-01 (CVE-2026-40947, fixed in python-fido2 2.2.0); W3C WebAuthn issue 1204 (localhost as a secure context); SquareX "Passkeys Pwned" (browser extensions, 2025); SpecterOps "Pass-the-Passkey" (August 2026, assertion replay from logs).
+
+## Built, 2026-10-14
+
+Built in `src/knight/passkey.py` (verification with `cryptography` only, a strict CBOR reader for COSE keys and authenticator data, the pin, the setup modes), `src/knight/relay.py` (the localhost page), `src/knight/authenticator.py` (python-fido2 for USB keys and Windows Hello, the page for everything else) and `knight approver add` and `knight approver list`. Three differences from the text above:
+
+1. There is no `knight init` yet, so the setup offer lives in `knight approver add`, which explains what a passkey adds and that nothing leaves the machine, and in one `knight doctor` line. Running the command is the yes; Knight never prompts for it.
+2. The mode is read from `mode` in `$KNIGHT_HOME/knight.toml`, as decision 0011 says, with a `[passkeys]` table: `required` and `device_bound` for solo and team, `allow_synced` and `allow_key_file` as the enterprise administrator's relaxations. `knight approver add` records the mode and settings in the audit chain. An earlier draft's `--allow-synced` flag on enrollment is not built; the administrator setting replaces it.
+3. Once a scope lists approvers, `approval_signers` defaults to `[webauthn]`, so a copied key file cannot approve on its own (the first consequence above). A user who wants the key file to keep working on a machine with no authenticator sets `[webauthn, ed25519]` and signs with `knight approve --no-passkey` there.
+
+Attestation is checked for the `packed` format (self attestation and certificate chains) against vendor roots the operator installs in `$KNIGHT_HOME/attestation-roots/`; Knight bundles no roots, and other formats are recorded but never trusted. A live check with a real security key, Windows Hello and Touch ID is manual; the browser path is proven with Chrome's virtual authenticator in an opt-in test (`KNIGHT_BROWSER_TESTS=1`).

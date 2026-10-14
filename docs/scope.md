@@ -173,6 +173,9 @@ The gate reads the kill switch from `data.scope.halted`. The signed scope sets o
 | Field | Type | Read by | Use |
 |-------|------|---------|-----|
 | `limits.requests_per_second_per_target` | whole number | `knight run` (`src/knight/run.py`) | The rate passed to tool profiles that take one. Any whole number from 1 to 10000<!--fact:rate_max-->; without it the default is 50<!--fact:default_rate--> (`DEFAULT_RATE` in `src/knight/profile.py`). The crawler caps itself at 10<!--fact:crawler_rate_cap--> requests a second whatever the scope says. |
+| `approvers` | list of passkeys | `knight scope verify`, `knight approve`, `knight run` (`src/knight/passkey.py`) | The passkeys whose signature the scope, its approvals and its batches need beside the key file's; written by `knight approver add` and pinned per engagement ([passkeys.md](passkeys.md)). Holds public keys and credential IDs only. |
+| `approval_signers` | `[webauthn]` or `[webauthn, ed25519]` | the same | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval and batch. `[webauthn, ed25519]` also accepts the key file alone. |
+| `require_attestation` | boolean | `knight approver add`, `knight scope verify` | Accept only passkeys whose attestation chains to a vendor root in `$KNIGHT_HOME/attestation-roots/`. |
 | `assets` | list of `{target, tier}` | `knight plan` (`src/knight/plan.py`) | Asset value tiers for the priority formula: `crown_jewel`, `standard` or `low` ([how-knight-decides.md](how-knight-decides.md)). A target with no entry counts as `standard`; when two entries name it, the highest tier wins. |
 
 ## Planned fields

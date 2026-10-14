@@ -46,7 +46,7 @@ The roles below come from [architecture.md sections 5 and 17](architecture.md#5-
 
 | Role | Who holds it | Can | Cannot | Status |
 |------|--------------|-----|--------|--------|
-| Operator (`knight-operator`) | The named tester running the engagement | Sign the scope, sign per-call approvals, halt the run | Approve their own request in team mode | Scope and approval signing built and tested; local passkey sign-in designed |
+| Operator (`knight-operator`) | The named tester running the engagement | Sign the scope, sign per-call approvals, halt the run | Approve their own request in team mode | Scope and approval signing built and tested, with optional passkey signatures ([passkeys.md](passkeys.md)) |
 | Approver (`knight-approver`) | A second person in team mode | Approve exploit and capture class steps | Start runs | Designed, later |
 | Auditor (`knight-auditor`) | A reviewer with read access | Read the audit chain and reports | Read loot | Designed, later |
 | Viewer (`knight-viewer`) | Anyone who needs to follow a run | Named in the role list; its permissions are not yet specified | Not yet specified | Designed, later |
