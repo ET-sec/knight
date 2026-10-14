@@ -48,7 +48,8 @@ def browse(answer_for):
             req = json.loads(page[start : page.index(b"</script>", start)])
             open_browser.result = request(r, "POST", f"/{r.token}/result", answer_for(req))
 
-        threading.Thread(target=go, daemon=True).start()
+        open_browser.thread = threading.Thread(target=go, daemon=True)
+        open_browser.thread.start()
 
     return open_browser
 
@@ -65,6 +66,7 @@ def test_relay_get_round_trip():
     assert status == 200 and "script-src 'nonce-" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
     # The summary cannot close the data block early.
     assert b"</script><b>" not in page and b"\\u003c/script>" in page
+    opener.thread.join(5)
     assert opener.result[0] == 200
 
 
