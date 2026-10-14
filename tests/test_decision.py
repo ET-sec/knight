@@ -462,7 +462,7 @@ def test_inputs_compare_as_json(home, tmp_path, keys, capsys):
     assert decision._same({"n": 1}, {"n": 1}) and not decision._same({"n": True}, {"n": 1}) and not decision._same(80, 80.0)
     with pytest.raises(decision.DecisionError, match="in inputs"):
         decision.claim({**calls[0], "inputs": {"port_profile": True}}, {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
-    assert entry["kind"] == "plan"
+    assert entry["data"]["candidates"][0]["inputs"] == {"port_profile": "top100"}
 
 
 def test_plan_ref_bounds_and_full_hash():
@@ -480,7 +480,7 @@ def test_a_claim_with_another_lane_or_tool_is_refused(home, tmp_path, keys, caps
         decision.claim({**calls[0], field: "other"}, {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
 
 
-def test_claiming_one_plans_rank_does_not_claim_another_plans_rank(home, tmp_path, keys, capsys):
+def test_a_claim_under_one_plan_makes_another_plan_from_before_it_stale(home, tmp_path, keys, capsys):
     pa, a, ca = planned(tmp_path, keys, capsys)
     scope_a = scope.verify(pa, keys[1])
     pb, b, cb = planned(tmp_path, keys, capsys, run_id="r8", targets=["a.lab.test"])
@@ -505,3 +505,112 @@ def test_check_says_so_when_the_chain_disappears_while_read(home, tmp_path, keys
     real, reads = audit.read_text, []
     monkeypatch.setattr(audit, "read_text", lambda e: reads.append(e) or (real(e) if len(reads) == 1 else None))
     assert "disappeared" in plan.against_chain(doc)["problems"][0]
+
+
+# --- review findings, round two -------------------------------------------------------
+
+
+def test_planning_while_a_claimed_job_runs_is_refused_until_it_finishes_or_a_halt(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    assert "claimed work is still running (entry 1)" in capsys.readouterr().err
+    audit.halt("lab-001", "drill", "tester")
+    audit.resume("lab-001", "operator", keys[0], keys[1])
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+
+
+def test_a_finished_call_closes_its_claim(home, tmp_path, keys, capsys, docker):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert decision.open_claims(audit.read("lab-001")) == []
+    audit.append("lab-001", "plan_claim", {"plan_sha256": "e" * 64, "plan_entry": 9, "rank": 1})
+    assert len(decision.open_claims(audit.read("lab-001"))) == 1
+    assert decision.open_claims(audit.read("lab-001"), doc["sha256"]) == []
+
+
+def test_a_job_still_running_under_an_older_plan_record_is_not_claimed_again(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, verified)
+    # A newer record of the same plan, written past the guard in record_plan.
+    audit.append("lab-001", "plan", dict(audit.read("lab-001")[0]["data"], chain_head={"seq": 1, "hash": audit.read("lab-001")[1]["hash"]}))
+    with pytest.raises(decision.DecisionError, match="still running under the claim at entry 1"):
+        decision.claim({**calls[0], "run_id": "r2"}, {"sha256": doc["sha256"], "rank": 1}, verified)
+
+
+def test_a_lost_claim_is_marked_so_no_run_credential_counts_it(home, tmp_path, keys, capsys, docker):
+    from knight import credential
+
+    path, _, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    assert run.execute(calls[0], verified, keys[1]).status == "done"
+    lost = dict(calls[0], run_id="r2")
+    cred = credential.RunCredential("lab-001", {"r2"}, lambda: verified)
+    assert run.execute(lost, verified, keys[1]).status == "refused"
+    last = audit.read("lab-001")[-1]["data"]
+    assert last["claim_refused"] is True
+    assert cred._refused_since_renewal() == 0
+
+
+def test_a_refused_claim_shows_under_its_plan_in_decisions(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    run.execute(calls[0], verified, keys[1])
+    run.execute(dict(calls[0], run_id="r2"), verified, keys[1])
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    assert "done in run r9 (entry 2); refused in run r2 (entry 3)" in capsys.readouterr().out
+
+
+# --- review findings, round two mutants ------------------------------------------------
+
+
+def _chain(*specs):
+    for kind, data in specs:
+        audit.append("lab-001", kind, data)
+    return audit.read("lab-001")
+
+
+def test_a_call_from_an_older_record_of_the_same_plan_is_stale(home):
+    entries = _chain(("plan", {"sha256": "a" * 64}), ("plan", {"sha256": "a" * 64}), ("call", {"status": "done", "plan": {"sha256": "a" * 64, "rank": 1, "entry": 0}}))
+    head = {"seq": 0, "hash": entries[0]["hash"]}
+    assert [e["seq"] for e in decision._moved(entries, head, entries[1])] == [2]
+
+
+def test_only_refused_calls_naming_the_plan_are_exempt(home):
+    entries = _chain(("plan", {"sha256": "a" * 64}), ("call", {"status": "done", "plan": {"sha256": "a" * 64, "rank": 1}}), ("call", {"status": "refused", "plan": {"sha256": "a" * 64, "rank": 1}}), ("approval_spent", {"plan": {"sha256": "a" * 64, "rank": 1, "entry": 0}}))
+    assert [e["seq"] for e in decision._moved(entries, None, entries[0])] == [1]
+
+
+@pytest.mark.parametrize("field", ["scope_sha256", "selected"])
+def test_records_that_disagree_on_any_field_refuse(home, tmp_path, keys, capsys, field):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    audit.append("lab-001", "plan", dict(audit.read("lab-001")[0]["data"], **{field: "forged"}))
+    with pytest.raises(decision.DecisionError, match="that disagree"):
+        decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+
+
+def test_only_plan_entries_count_as_records_of_a_plan(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    audit.append("lab-001", "credential_issue", {"sha256": doc["sha256"], "candidates": []})
+    assert decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))["kind"] == "plan_claim"
+
+
+def test_a_rank_claimed_under_an_older_record_can_be_claimed_under_a_newer_one(home, tmp_path, keys, capsys):
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, verified)
+    audit.halt("lab-001", "drill", "tester")
+    audit.resume("lab-001", "operator", keys[0], keys[1])
+    _, again, calls2 = planned(tmp_path, keys, capsys, run_id="r10")
+    assert again["sha256"] == doc["sha256"]
+    assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == 4
+
+
+def test_a_candidate_with_integer_inputs_does_not_match_true(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    verified = scope.verify(path, keys[1])
+    audit.append("lab-001", "plan", {"sha256": "f" * 64, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [{"rank": 1, "lane": "scout", "tool": "nmap", "target": "t.lab.test", "inputs": {"n": 1}}]})
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "t.lab.test", "inputs": {"n": True}}
+    with pytest.raises(decision.DecisionError, match="in inputs"):
+        decision.claim(call, {"sha256": "f" * 64, "rank": 1}, verified)

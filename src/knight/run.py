@@ -132,6 +132,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "record_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "rootful_override": extra.get("rootful_override", False),
             "plan": extra.get("plan"),
+            "claim_refused": extra.get("claim_refused", False),
         },
     )
     return path
@@ -286,6 +287,8 @@ def execute(
                 # under the chain's write lock, so one plan record's job runs once.
                 claimed = decision.claim(call, ref, signed_scope)
             except decision.DecisionError as exc:
+                # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
+                extra["claim_refused"] = True
                 return refuse([str(exc)])
             # The plan record the claim was checked against, so the attempt log ties the call to it.
             extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}

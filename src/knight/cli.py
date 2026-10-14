@@ -203,12 +203,17 @@ def _audit_decisions(args: argparse.Namespace) -> int:
     plans = [e for e in entries if e["kind"] == decision.PLAN]
     # Every outcome per (plan record, rank), oldest first: a claim, then its call's status.
     outcomes: dict[tuple, list[str]] = {}
+    newest: dict[str, int] = {}
     for e in entries:
         d = e["data"]
+        if e["kind"] == decision.PLAN:
+            newest[d.get("sha256")] = e["seq"]
         if e["kind"] == decision.CLAIM:
             outcomes.setdefault((d.get("plan_entry"), d.get("rank")), []).append(f"claimed by run {d.get('run_id')} (entry {e['seq']})")
         elif e["kind"] == "call" and isinstance(d.get("plan"), dict):
-            key = (d["plan"].get("entry"), d["plan"].get("rank"))
+            # A call refused before or at its claim names no plan record; it belongs to the newest one of its hash.
+            entry = d["plan"].get("entry", newest.get(d["plan"].get("sha256")))
+            key = (entry, d["plan"].get("rank"))
             outcomes.setdefault(key, []).append(f"{d.get('status')} in run {d.get('run_id')} (entry {e['seq']})")
 
     def of(e: dict, c: dict) -> list[str]:

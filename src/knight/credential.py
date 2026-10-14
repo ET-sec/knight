@@ -88,7 +88,7 @@ class RunCredential:
         return sum(
             1
             for e in audit.read(self.engagement)
-            if e["kind"] == "call" and e["data"].get("run_id") in self.run_ids and e["data"].get("status") == "refused" and e["time"] >= since
+            if e["kind"] == "call" and e["data"].get("run_id") in self.run_ids and e["data"].get("status") == "refused" and not e["data"].get("claim_refused") and e["time"] >= since
         )
 
     def renew(self) -> bool:

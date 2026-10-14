@@ -568,3 +568,19 @@ def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
 def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker):
     result = run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2])
     assert result.status == "refused" and result.stop_lane is False
+
+
+def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, docker, exploit_profile, monkeypatch):
+    from knight import audit, decision, plan
+
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    call = dict(SCAN, plan_sha256=doc["sha256"], rank=1)
+    assert run.execute(call, verified[0], verified[2], approval_doc=signed).status == "done"
+    entries = audit.read("lab-001")
+    (spent,) = [e for e in entries if e["kind"] == "approval_spent"]
+    assert spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    assert decision._moved(entries, None, entries[0]) == []

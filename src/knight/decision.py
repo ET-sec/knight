@@ -14,16 +14,19 @@ chain's write lock. Unchanged facts give the same plan hash, so the same plan
 can be recorded more than once; a claim is checked against its newest
 record. The claim is refused when:
 
-- the plan is not recorded in this engagement's chain;
+- the plan is not recorded in this engagement's chain, or records of it
+  disagree;
+- the plan has no candidate at that rank;
 - the call differs from the plan's candidate at that rank in lane, tool,
-  target or inputs;
+  target or inputs (compared as JSON);
 - the scope the call runs under is not the scope the plan was made from;
 - the plan is stale: after the plan's head, an entry landed that is not a
   plan record, a credential issue or renewal, or this plan record's own work
   (its claims, the calls and approval spends that name it, and refused calls
   that name the plan). Another run's work, a halt, a resume, a revoked
   credential or a stopped lane makes the plan stale;
-- that rank was already claimed under the same plan record, by any run.
+- that rank was already claimed under the same plan record, by any run, or
+  is still running under an older record of the same plan.
 
 A refused claim is recorded like any refused call, so the attempt log shows
 it. Each planned job runs at most once per plan record; to try again, plan
@@ -100,6 +103,26 @@ def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None 
     return moved
 
 
+def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
+    """Claims whose job may still be running: no call has finished them and no halt has come since.
+
+    A halt kills every container of the engagement, so it closes every claim
+    before it. With `sha256`, only claims of that plan hash.
+    """
+    open_: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for e in entries:
+        kind = e.get("kind")
+        data = e.get("data") if isinstance(e.get("data"), dict) else {}
+        ref = data.get("plan") if isinstance(data.get("plan"), dict) else {}
+        if kind == CLAIM and (sha256 is None or data.get("plan_sha256") == sha256):
+            open_[(data.get("plan_entry"), data.get("rank"))] = e
+        elif kind == "call" and "entry" in ref:
+            open_.pop((ref.get("entry"), ref.get("rank")), None)
+        elif kind == "halt":
+            open_.clear()
+    return list(open_.values())
+
+
 def plan_entry(entries: list[dict[str, Any]], sha256: str) -> dict[str, Any] | None:
     """The newest `plan` entry recording this plan hash: re-planning on unchanged facts records the same hash again."""
     for e in reversed(entries):
@@ -128,6 +151,10 @@ def record_plan(doc: dict[str, Any], file_name: str) -> dict[str, Any]:
     }
 
     def unchanged(entries: list[dict[str, Any]]) -> str | None:
+        running = open_claims(entries)
+        if running:
+            # A job still running is not yet a fact, so a plan made now would propose it again.
+            return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt, then plan again"
         try:
             moved = _moved(entries, head)
         except DecisionError as exc:
@@ -184,6 +211,9 @@ def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, A
             d = e.get("data") if isinstance(e.get("data"), dict) else {}
             if e.get("kind") == CLAIM and d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
                 return f"plan {sha[:12]} rank {rank} was already claimed at entry {e['seq']} by run {d.get('run_id')}; plan again to retry"
+        running = [c for c in open_claims(entries, sha) if c["data"].get("rank") == rank]
+        if running:
+            return f"plan {sha[:12]} rank {rank} is still running under the claim at entry {running[0]['seq']}"
         try:
             moved = _moved(entries, data.get("chain_head"), entry)
         except DecisionError as exc:
