@@ -13,6 +13,7 @@ Status: design. The policy gate, scope and approval signing, `knight doctor`, th
 | A model to choose | [Choosing a model](models.md), before a first run |
 | A change to make | The [security checklist](security-checklist.md) and [maintenance](maintenance.md) |
 | Wondering why something is built the way it is | [Build lessons](lessons.md): every problem found so far, its fix and the principle behind it |
+| Curious what Knight chose not to wire in, and why | [The Red Armory](red-armory.md): proxy rotation, out-of-scope stealth, the Scrapling MCP server and other shelved capabilities |
 | A governance or audit review | The [GRC overview](grc.md), then [LIMITATIONS.md](../LIMITATIONS.md) |
 | A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
 
