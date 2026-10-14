@@ -72,7 +72,7 @@ out:
 
 **Why this one.** It gives a fetcher, a spider with link following, and backoff on slow or refusing sites in one library, under a permissive license, and the same library has a browser fetcher and a stealth fetcher for the planned profiles. ZAP's spider is planned too, but it comes with the ZAP daemon and its API; a small crawl that only maps pages does not need either.
 
-**Gate class.** `recon`, through the `fetch` profile. The catalog lists only `fetch`, so the gate refuses a call with no profile or with any other profile (gate tests `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet`, `test_scrapling_stays_in_the_web_lane`). ATT&CK techniques in the profile: T1595.003 Wordlist Scanning and T1592 Gather Victim Host Information.
+**Gate class.** `recon`, through the `fetch` profile. The catalog lists only `fetch`, so the gate refuses a call with no profile or with any other profile (gate tests `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet`, `test_scrapling_stays_in_the_web_lane`). ATT&CK techniques in the profile: T1594 Search Victim-Owned Websites and T1592 Gather Victim Host Information.
 
 **Inputs.** Every input is typed in the profile and checked before anything runs:
 
@@ -82,7 +82,7 @@ out:
 | `port` | port, 1 to 65535 | 80 | The one port the crawl uses |
 | `max_pages` | int, 1 to 500 | 50 | Pages fetched before the crawl stops |
 
-The rate comes from the scope's `limits.requests_per_second_per_target`, never from the call. A crawl of the lab:
+The rate comes from the scope's `limits.requests_per_second_per_target`, never from the call. When the scope sets no limit the harness passes 50, and the crawler caps any rate at 10 requests a second, so a scope with no limits crawls at 10 a second. A crawl of the lab:
 
 ```sh
 echo '{"engagement":"lab-001","run_id":"w1","lane":"web","tool":"scrapling","profile":"fetch","target":"juice-shop.lab.test","inputs":{"scheme":"http","port":3000,"max_pages":30}}' > /tmp/crawl.json
@@ -90,7 +90,7 @@ knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/crawl.json
 knight pages w1
 ```
 
-**What it records.** The crawler prints one JSON Lines record per page and a closing summary. The parser `scrapling_crawl_v1` keeps these fields by name, cleans and caps each, and refuses the whole output if anything is the wrong type, a path is not an absolute printable path, a list is longer than 64 items, the output holds more than 500 pages, or the summary is missing or counts a different number of pages. The records go to `pages` in the run record, each with the in-scope target name added, and `knight pages <run_id> [--json]` lists them.
+**What it records.** The crawler prints one JSON Lines record per page and a closing summary. The parser `scrapling_crawl_v1` keeps these fields by name, cleans and caps each, and refuses the whole output if anything is the wrong type, a path is not an absolute printable path with one leading slash and no backslash, a list is longer than 64 items, the output holds more than 500 pages, or the summary is missing, its page count is not an integer, or it counts a different number of pages. A `location`, form action or script source is kept only when it stays on the origin (no scheme and no host); any other value is dropped. The records go to `pages` in the run record, each with the in-scope target name added, and `knight pages <run_id> [--json]` lists them.
 
 ```yaml
 action: scrapling.fetch
@@ -110,18 +110,22 @@ out:                              # one record per page
   scripts: []                     # script src values
 ```
 
-In the live lab test the crawl found Juice Shop's exposed `/ftp` directory listing and a KeePass database file inside it (`test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder`).
+In the live lab test the crawl found Juice Shop's exposed `/ftp` directory listing and a KeePass database file inside it, `/ftp/incident-support.kdbx`, which the test asserts by path (`test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder`).
 
 **Safety limits.**
 
-- One origin per call: the address the gate approved, on one port, with the in-scope name sent as the `Host` header. The crawler refuses to queue a URL with another scheme, address or port, and the egress guard drops traffic to any other address anyway.
-- Seeds are `/`, `/robots.txt`, `/sitemap.xml` and `/.well-known/security.txt`. It follows links, script sources, `Location` headers, and the `Allow`, `Disallow` and `Sitemap` lines of `robots.txt` and the entries of `sitemap.xml`, only on the same origin. It does not follow redirects on its own.
+- One origin per call: the address the gate approved, on one port, with the in-scope name sent as the `Host` header. The crawler refuses to queue a URL with another scheme, address or port, a URL with a user name or password in it, a port that does not parse, or a path that starts with `//` or holds a backslash. The egress guard drops traffic to any other address anyway, and drops Domain Name System (DNS) queries too.
+- Seeds are `/`, `/robots.txt`, `/sitemap.xml` and `/.well-known/security.txt`. It follows links, script sources, `Location` headers, and the `Allow`, `Disallow` and `Sitemap` lines of `robots.txt` and the entries of `sitemap.xml`, only on the same origin. It reads at most 256 links from one page. It does not follow redirects on its own.
+- `max_pages` caps requests, not only records: the seeds and every queued URL together never exceed it.
+- Output is capped at 8 MB in all. When the next record would pass the cap, the crawl records nothing more and queues nothing more. Every field has control and format characters stripped before it is capped at 256 characters.
+- The crawler asks for uncompressed bodies only (`Accept-Encoding: identity`), so a small compressed response cannot expand past the memory limit.
 - No browser and no disguise: the client does not impersonate a browser's network fingerprint, and the User-Agent reads `knight-crawler (authorized security test)`, so the client can match the traffic to their own logs.
-- One request at a time, at most the scope's rate or 10 requests a second, whichever is lower. Scrapling's AutoThrottle slows the crawl when the site answers slowly. Only a 429 or 503 answer counts as the site pushing back: the crawl retries that page once and moves on, with the delay capped at 5 seconds, or two request intervals when the scope's rate is slower. A 401, 403 or 404 is an answer, and the page is recorded.
+- One request at a time, at the scope's rate (50 when the scope sets none), capped at 10 requests a second. Scrapling's AutoThrottle slows the crawl when the site answers slowly. Only a 429 or 503 answer counts as the site pushing back: the crawl retries that page once and moves on, with the backoff delay capped at 5 seconds. A 401, 403 or 404 is an answer, and the page is recorded.
 - The crawler does not verify Transport Layer Security (TLS) certificates, because lab and client test hosts often use self-signed certificates. The connection still goes only to the approved address.
-- The container gets the hardening every Knight tool gets (no shell, non-root user, read-only root, no capabilities), and the profile sets 512 MB of memory, 128 processes and a 15 minute timeout.
+- HTTPS limitation: the crawler connects to the address and sends the in-scope name only in the `Host` header, with no Server Name Indication (SNI) in the TLS handshake. A server that hosts several sites on one address may answer with its default site and certificate. HTTPS crawls of shared hosts are not supported yet.
+- The container gets the hardening every Knight tool gets (non-root user, read-only root, no capabilities), and the profile sets 512 MB of memory, 128 processes and a 15 minute timeout. There is no shell in the image: the build removes `sh`, `bash`, `dash` and `rbash`, and removes pip as both a command and a package, after the install (`test_the_crawler_image_has_no_shell_and_no_pip`, and the live `test_the_built_crawler_image_has_no_shell_and_no_pip`).
 
-**Origin and wrapper.** `origin: third_party` with `upstream: https://github.com/D4Vinci/Scrapling`. Knight's own code around it is the `crawler/` folder (`wrapper: crawler/` in the catalog): the crawl script, the Dockerfile and the lock file. The base image is pinned by digest, Scrapling and every dependency by version and hash, and the image is tagged `knight-crawler:<hash of the folder>`, so any change builds a new image. `knight tools build` builds it ahead of the first call.
+**Origin and wrapper.** `origin: third_party` with `upstream: https://github.com/D4Vinci/Scrapling`. Knight's own code around it is the `crawler/` folder (`wrapper: crawler/` in the catalog): the crawl script, the Dockerfile and the lock file. The base image is pinned by digest, Scrapling and every dependency by version and hash, and the image is tagged `knight-crawler:<first 16 hexadecimal characters of the folder hash>`, with the full hash in the image label `knight.src`, so any change builds a new image. `knight tools build` builds it ahead of the first call. The image is built from `scrapling[fetchers]`, which also installs the playwright and patchright Python packages and their Node.js drivers, but no browser binaries.
 
 **What is planned.** A `browser` profile with Scrapling's browser fetcher, and a `stealth` profile for disguised traffic against an in-scope target, at exploit class so it needs an approval or the scope's autonomy level. Neither is in the catalog, so the gate refuses both today. Pages do not feed the attack graph or the planner yet; that is the next step. Proxy rotation, the Scrapling Model Context Protocol (MCP) server, stealth against sites outside the scope, Completely Automated Public Turing test to tell Computers and Humans Apart (CAPTCHA) solving services and crawl checkpoints stay out, for the reasons in [red-armory.md](../red-armory.md).
 

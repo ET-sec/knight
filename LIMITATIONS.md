@@ -6,7 +6,7 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab `knight run` for the nmap scout profile against the lab, the asset parser, the hash-chained audit log, the runtime halt, parallel runs, the per-call egress guard, the attack graph, the selector (`knight plan`) and decision records for plans run, with their tests. The harness, lanes, verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile and the web lane's Scrapling fetch crawl, the asset parser, the hash-chained audit log, the runtime halt, parallel runs, the per-call egress guard, the attack graph, the selector (`knight plan`) and decision records for plans run, with their tests. The rest of the harness, the other lanes and tools, the verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 

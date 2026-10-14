@@ -26,7 +26,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 action: nmap.service_scan
 in:
   target_ref: asset#12            # resolves to an in-scope IP or hostname
-  port_profile: top1000           # enum: top100, top1000, all_tcp, udp_top50
+  port_profile: top1000           # enum in the real profile: top100, top1000 (all_tcp and udp_top50 are planned)
 out:                              # one record per port
   host: asset#12
   address: 10.20.0.5
@@ -98,7 +98,7 @@ Catalog id `testssl`.
 
 ## Swapping a tool
 
-A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool runs. The planned layout is `profiles/<lane>/<tool>.yaml`.
+A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool runs, one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles. [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. nmap has no catalog profiles, so its file is [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), and that is the profile that runs today. It offers `top100` (the default) and `top1000`, both TCP connect scans. The example below is a design sketch in an older format; it shows planned `all_tcp` and `udp_top50` modes that the real profile does not have.
 
 ```yaml
 id: nmap.service_scan

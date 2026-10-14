@@ -46,7 +46,7 @@ Stealth against an in-scope target is planned as the `stealth` profile of the Sc
 
 **What it is.** `scrapling mcp` exposes Scrapling's fetchers as MCP tools, so an AI agent can fetch and read pages directly.
 
-**First look (2026-10-14, version 0.4.15).** Runs over stdio by default. The HTTP transport requires a bearer token unless started with `--no-auth`, and has DNS rebinding protection. No `eval` or `exec` in the package; its one subprocess call runs a fixed command without a shell. Its extract commands have an `--ai-targeted` mode that strips hidden elements, comments and zero-width characters to reduce prompt injection.
+**First look (2026-10-14, version 0.4.15).** Runs over stdio by default. The HTTP transport requires a bearer token unless started with `--no-auth`, and has DNS rebinding protection only when started with `--allowed-host`. The package makes no `eval` or `exec` calls, but its `scrapling shell` command is an IPython console that runs whatever code it is given. One helper runs two fixed `playwright install` commands without a shell, and one of them installs operating system packages. Its extract commands have an `--ai-targeted` mode that strips hidden elements, comments and zero-width characters to reduce prompt injection.
 
 **Why it stays on the shelf.** Knight's rule is that a model never reads raw target text; tool output goes through a parser into typed fields, and prose goes only to the quarantined reader (see [how-knight-decides.md](how-knight-decides.md)). The MCP server gives the model the page itself, and the model then chooses what to fetch next, which moves a decision from the deterministic selector to the model. `--ai-targeted` lowers the injection risk but leaves some.
 

@@ -12,7 +12,7 @@ Anything that changes over time is stored once, as data, and everything else rea
 |------|---------------|---------|
 | Tools, their lanes, risk class (per profile where a tool has profiles), status, origin, upstream, wrapper, license, last review date | `catalog/tools.yaml` | The policy gate; `knight tools list`; the repo checker, which also checks the lane names in `docs/tools/README.md` against it and that every profile of a current tool with profile files has its file |
 | How each tool runs: image or build folder, binary, typed inputs, argument templates, parser | `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles | The harness (`src/knight/profile.py`) |
-| Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`), with a Dockerfile that pins its base by digest and a lock file with hashes | `src/knight/images.py`, which tags each image by a hash over every file in its folder |
+| Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`), each with a Dockerfile that pins its base by digest. Only `crawler/` has a lock file with hashes; `guard/` installs iptables from Alpine's package index with no version pins | `src/knight/images.py`, which tags each image by a hash over every file in its folder and stores the full hash in the image label `knight.src` |
 | Scope file format | [scope.md](scope.md) and `schemas/scope.schema.json` | The repo checker, which validates every example scope against the schema |
 | What an engagement may touch | `examples/scope/lab.yaml` for the lab, and each user's own scope | The policy tests (`opa test policy catalog examples/scope` loads the example at `data.scope`); the harness at runtime from M1 |
 | Policy rules | `policy/gate.rego` | The harness, through OPA |
@@ -83,7 +83,7 @@ Files you will touch:
    - Wrapper: if Knight wraps a third-party tool in its own code, name that folder under `wrapper`.
    - Profiles: give each mode with its own risk one line under `profiles`.
    - Never-auto tags: tag never-auto effects under `never_auto` or `profile_never_auto` (privilege escalation, credential use, persistence, data change).
-   - What the repo checker refuses: an unknown origin, an origin that disagrees with the upstream, and a wrapper that is not an existing folder around a third-party tool.
+   - What the repo checker refuses: an unknown origin, an `in_house` tool whose `upstream` is not exactly `https://github.com/ET-sec/knight` (or a `third_party` tool whose upstream is), a wrapper that is not an existing folder around a third-party tool, a profile file whose `class` differs from the catalog's class for its catalog profile, and a profile file whose `build` folder is not the tool's wrapper.
 
    Scrapling's entry:
 
@@ -114,19 +114,19 @@ Files you will touch:
 
 3. **Image.**
    - Pick one: a profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest, as nmap uses. `build` names one folder at the top of this repository holding a Dockerfile.
-   - What `build` does: Knight builds the folder and tags it `knight-<folder>:<first 16 hexadecimal characters of a hash over every file in the folder>`, so any change to the Dockerfile, a script or the lock file gives a new tag. The folder pins its base image by digest and its packages by version and hash.
-   - What is refused: a folder without a Dockerfile, or one holding a symbolic link.
-   - Scrapling builds from [crawler/](../crawler/README.md): the base is `python:3.12-slim-trixie` by digest, `requirements.txt` pins `scrapling[fetchers]==0.4.15` and every dependency with hashes and is installed with `--require-hashes`, pip is removed afterward, and the image runs as user 65534.
+   - What `build` does: Knight builds the folder and tags it `knight-<folder>:<first 16 hexadecimal characters of a hash over every file in the folder>`, so any change to the Dockerfile, a script or the lock file gives a new tag. The full hash goes in the image label `knight.src`. Before reusing a local image under that tag, Knight reads the label and rebuilds unless it carries the full hash, so a short-tag collision or an image someone tagged by hand never runs. The folder should pin its base image by digest and its packages by version and hash; `crawler/` does both, while `guard/` pins only its base and installs iptables from Alpine without version pins.
+   - What is refused: a folder without a Dockerfile, a folder that is itself a symbolic link, a folder holding a symbolic link, and a folder holding `__pycache__` or `.dockerignore`, because Docker would read files the hash leaves out. Delete cached bytecode before a build.
+   - Scrapling builds from [crawler/](../crawler/README.md): the base is `python:3.12-slim-trixie` by digest, `requirements.txt` pins `scrapling[fetchers]==0.4.15` and every dependency with hashes and is installed with `--require-hashes`, then pip (the command and the package) and every shell (`sh`, `bash`, `dash`, `rbash`) are removed, and the image runs as user 65534. `scrapling[fetchers]` brings the playwright and patchright Python packages and their Node.js drivers, but no browser binaries.
    - Upgrading a release: change the version in `requirements.in`, run `uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt`, review the upstream changes, then run the crawler tests and the live lab test.
 
-4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path, refuses a missing summary or one whose page count disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows.
+4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path with one leading slash and no backslash, keeps a `location`, form action or script only when it stays on the origin (no scheme, no host), refuses a missing summary or one whose page count is not an integer or disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows.
 
 5. **Gate test.** Add tests to `policy/gate_test.rego` for the allowed call, a call with no profile, a profile the catalog does not list, and the tool in a lane it does not serve. Scrapling's four are `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet` and `test_scrapling_stays_in_the_web_lane`. Run `opa test policy catalog`.
 
 6. **Unit and live lab tests.** Unit tests cover the typed inputs, unsafe profiles, the image tag, the parser on a clean fixture and on hostile ones, and a call through the run loop with Docker faked. A live test runs the real tool against the lab with `KNIGHT_LAB_TESTS=1`. Scrapling's are in `tests/test_tools.py`; its live test crawls Juice Shop and must find the exposed `/ftp` folder.
    - **Add the test file to the CI `lab` job** in `.github/workflows/ci.yml`, so the live test runs in CI.
 
-7. **Build and check.** `knight tools build` builds every image a runnable profile names under `build`, so the first call does not wait for a build. Then `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`.
+7. **Build and check.** `knight tools build` builds the egress guard and every build folder of a current tool, so the first call does not wait for a build. A call still builds or finds its image before any approval is checked or spent and before the gate is asked. Then `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`.
 
 8. **Document.** Describe the tool on its lane page in `docs/tools/`, then run `python scripts/check_repo.py`.
 

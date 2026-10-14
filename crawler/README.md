@@ -1,8 +1,17 @@
 # crawler
 
 Knight's web crawler image, built locally by `knight tools build` or the
-first time a `web/scrapling` call runs. It is tagged `knight-crawler:<hash>`
-from every file in this folder.
+first time a `web/scrapling` call runs, before any approval is spent or the
+gate is asked. It is tagged `knight-crawler:<first 16 hexadecimal characters>`
+of a hash over every file in this folder, and the full hash goes in the image
+label `knight.src`, which Knight checks before it reuses a local image. Knight
+refuses to build this folder while it holds `__pycache__`, `.dockerignore` or a
+symbolic link, so delete cached bytecode first.
+
+After the install the Dockerfile removes pip (the command and the package) and
+every shell (`sh`, `bash`, `dash`, `rbash`). `scrapling[fetchers]` brings the
+playwright and patchright Python packages and their Node.js drivers, but no
+browser binaries are installed.
 
 | Part | Origin |
 |------|--------|

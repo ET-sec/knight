@@ -88,7 +88,7 @@ REA supports IDA Pro and JEB as backends [1], so switching is a backend setting 
 
 ## Swapping a tool
 
-A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool runs. The planned layout is `profiles/<lane>/<tool>.yaml`.
+A tool profile is a YAML Ain't Markup Language (YAML) file that fixes how a tool runs. Each tool has one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles. [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The example below is a design sketch in an older format.
 
 ```yaml
 id: rea.static

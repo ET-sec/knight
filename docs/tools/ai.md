@@ -102,7 +102,7 @@ Playwright has no paid alternative listed. Hosted browser services would send tr
 
 ## Swapping a tool
 
-A tool profile is a YAML Ain't Markup Language (YAML) file that fixes everything about how a tool runs, so the model can only fill typed slots. The planned layout is `profiles/<lane>/<tool>.yaml`.
+A tool profile is a YAML Ain't Markup Language (YAML) file that fixes everything about how a tool runs, so the model can only fill typed slots. Each tool has one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles. [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The example below is a design sketch in an older format.
 
 ```yaml
 id: garak.injection_core

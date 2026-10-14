@@ -1,6 +1,6 @@
 # Knight documentation
 
-Status: design. The policy gate, scope and approval signing, `knight doctor`, the bundled lab and `knight run` for the nmap scout profile run today; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
+Status: design. The policy gate, scope and approval signing, `knight doctor`, the bundled lab and `knight run` for the nmap scout profile and the Scrapling fetch crawl in the web lane run today; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
 
 ## Read in this order
 
