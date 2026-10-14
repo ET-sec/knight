@@ -80,7 +80,7 @@ out:
 |-------|------|---------|---------|
 | `scheme` | enum: `http`, `https` | `http` | Picks the argument template (`mode_input`) |
 | `port` | port, 1 to 65535 | 80 | The one port the crawl uses |
-| `max_pages` | int, 1 to 500 | 50 | Pages fetched before the crawl stops |
+| `max_pages` | int, 5 to 500 | 50 | Requests the crawl may send, seeds included; at least 5 so robots.txt, sitemap.xml, security.txt and the home page always fit. Blocked answers (429, 503) are not retried, so no request falls outside the budget |
 
 The rate comes from the scope's `limits.requests_per_second_per_target`, never from the call. When the scope sets no limit the harness passes 50, and the crawler caps any rate at 10 requests a second, so a scope with no limits crawls at 10 a second. A crawl of the lab:
 

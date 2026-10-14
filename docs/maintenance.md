@@ -110,7 +110,7 @@ Files you will touch:
    - Templates use whole-argument slots only: `{resolved_ip}`, `{target}`, `{limits.requests_per_second_per_target}` and `{inputs.<name>}` for a declared input. List flags that must never appear under `forbidden_flags`.
    - `resolve_argv` is optional. Without it, the harness resolves a hostname with the scout lane's nmap list scan, which sends nothing to the target.
 
-   [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 1 to 500), and has no `resolve_argv`.
+   [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 5 to 500, so the four discovery files and the home page always fit), and has no `resolve_argv`.
 
 3. **Image.**
    - Pick one: a profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest, as nmap uses. `build` names one folder at the top of this repository holding a Dockerfile.
@@ -126,7 +126,7 @@ Files you will touch:
 6. **Unit and live lab tests.** Unit tests cover the typed inputs, unsafe profiles, the image tag, the parser on a clean fixture and on hostile ones, and a call through the run loop with Docker faked. A live test runs the real tool against the lab with `KNIGHT_LAB_TESTS=1`. Scrapling's are in `tests/test_tools.py`; its live test crawls Juice Shop and must find the exposed `/ftp` folder.
    - **Add the test file to the CI `lab` job** in `.github/workflows/ci.yml`, so the live test runs in CI.
 
-7. **Build and check.** `knight tools build` builds the egress guard and every build folder of a current tool, so the first call does not wait for a build. A call still builds or finds its image before any approval is checked or spent and before the gate is asked. Then `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`.
+7. **Build and check.** `knight tools build` builds the egress guard and every build folder of a current tool, so the first call does not wait for a build. A call still builds or finds its image and the guard's after the gate allows the call by name and before any claim or approval spend, so a refused call never builds anything. Then `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`.
 
 8. **Document.** Describe the tool on its lane page in `docs/tools/`, then run `python scripts/check_repo.py`.
 

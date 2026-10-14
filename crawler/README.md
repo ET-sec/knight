@@ -1,8 +1,8 @@
 # crawler
 
 Knight's web crawler image, built locally by `knight tools build` or the
-first time a `web/scrapling` call runs, before any approval is spent or the
-gate is asked. It is tagged `knight-crawler:<first 16 hexadecimal characters>`
+first time a `web/scrapling` call runs, after the gate allows that call and
+before any approval is spent. It is tagged `knight-crawler:<first 16 hexadecimal characters>`
 of a hash over every file in this folder, and the full hash goes in the image
 label `knight.src`, which Knight checks before it reuses a local image. Knight
 refuses to build this folder while it holds `__pycache__`, `.dockerignore` or a

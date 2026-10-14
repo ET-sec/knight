@@ -108,7 +108,8 @@ def _text(value: Any, name: str, line: int) -> str | None:
 
 def _local(value: str | None) -> str | None:
     """A link the page holds, kept only when it stays on this origin: no scheme, no host, no backslash."""
-    if value is None or "://" in value or value.startswith("//") or "\\" in value or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
+    # A scheme at the start or a leading "//" names another place; "next=https://..." inside a path does not.
+    if value is None or value.startswith("//") or "\\" in value or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
         return None
     return value
 
