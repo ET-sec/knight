@@ -1,35 +1,47 @@
 """The attack graph: what Knight knows about an engagement, built only from parsed tool output.
 
-The engagement's audit chain is the index. Every finished call in the chain
-names its run record and that record's SHA-256, so the graph reads exactly the
-records the chain vouches for: a record the chain does not name is never read,
-and a record whose bytes no longer match its hash stops the build. Editing a
-file under $KNIGHT_HOME therefore cannot add, change or hide a fact.
+The engagement's audit chain is the index. The chain is read once and
+verified, and every finished call in it names its run record and that
+record's SHA-256. The graph reads exactly the records the chain vouches for:
+a record the chain does not name is never read, and a record whose bytes no
+longer match its hash, whose shape is wrong, or whose evidence file no longer
+matches its hash stops the build. Editing or planting a run record alone
+therefore cannot add, change or hide a fact. Someone who can also rewrite or
+truncate the chain can, until the chain head is anchored outside the machine
+(docs/threat-model.md 4.7, Gap).
 
-Node ids are made only from scope target names and numbers (port and
-protocol), never from text a target supplied, so an id is safe to show to the
-advisor as a reference. Product, version and other tool-reported strings are
-attributes: already cleaned and capped by the parser, never parsed again here.
+Node IDs are made only from the scope's target name in the gate's canonical
+form, a canonical IP address, the port number and a protocol from a fixed
+set, never from free text a target supplied, so no target can shape an ID.
+The advisor sees `asset#N` references that map to these IDs. Product, version
+and other tool-reported strings are attributes: already cleaned and capped by
+the parser, never parsed again here.
 
-Facts merge in chain order, so a later observation of the same service
-replaces the earlier one, and every node and edge keeps the evidence hash of
-every observation behind it. The graph's hash covers its nodes and edges, not
-the record files or their timestamps, so the same tool output gives the same
-hash on any machine (docs/how-knight-decides.md, "The selector").
+Facts merge in chain order, so a later observation of the same service on the
+same address replaces the earlier one, and every host, service and edge keeps
+the evidence hash of every observation behind it. Two hashes come out:
+`sha256` covers the facts and their evidence hashes, and is what the selector
+records as its input; `facts_sha256` leaves the evidence hashes out, so the
+same facts give the same hash even when two scans differ only in timestamps.
+Neither covers record files, run IDs or $KNIGHT_HOME, so both are the same
+on any machine (docs/how-knight-decides.md, "The selector").
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
-from pathlib import Path
 from typing import Any
 
 from knight import audit, run
 
 VANTAGE = "vantage"
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
+RUN_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+PROTOCOLS = ("tcp", "udp", "sctp")
 SERVICE_FIELDS = ("state", "reason", "service", "service_method", "product", "version", "conf", "fingerprint_unmatched", "basis")
 
 
@@ -37,88 +49,140 @@ class GraphError(Exception):
     """The graph cannot be built from records the audit chain vouches for."""
 
 
+def canonical_target(target: str) -> str:
+    """The gate's spelling of a target: lower case, no trailing dot, IP addresses compressed."""
+    name = run.gate_canonical(target)
+    try:
+        return ipaddress.ip_address(name).compressed
+    except ValueError:
+        return name
+
+
+def _address(value: Any, name: str) -> str:
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError as exc:
+        raise GraphError(f"record {name} holds an address that is not an IP address") from exc
+
+
 def _record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
     name = data.get("record")
     if not isinstance(name, str) or not RECORD_NAME.fullmatch(name):
         raise GraphError(f"audit chain names a record that is not a plain file name: {name!r}")
-    path = run.knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", str(data.get("run_id"))) / name
+    run_id = data.get("run_id")
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or run_id in (".", ".."):
+        raise GraphError(f"audit chain names a run id that cannot name a directory: {run_id!r}")
+    path = run.knight_home() / "runs" / run_id / name
     try:
         raw = path.read_bytes()
     except OSError as exc:
         raise GraphError(f"record {name} named in the audit chain is missing") from exc
     if hashlib.sha256(raw).hexdigest() != data.get("record_sha256"):
         raise GraphError(f"record {name} does not match the hash in the audit chain; it was changed after the call")
-    body = json.loads(raw)
-    call = body.get("call") or {}
-    if call.get("engagement") != engagement or call.get("run_id") != data.get("run_id"):
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise GraphError(f"record {name} is not a JSON document") from exc
+    call = body.get("call") if isinstance(body, dict) else None
+    if not isinstance(call, dict) or not isinstance(call.get("target"), str):
+        raise GraphError(f"record {name} has no call with a target")
+    if call.get("engagement") != engagement or call.get("run_id") != run_id:
         raise GraphError(f"record {name} belongs to another engagement or run")
+    if call["target"] != data.get("target") or body.get("evidence_sha256") != data.get("evidence_sha256"):
+        raise GraphError(f"record {name} does not match its audit chain entry")
     return body
 
 
-def _canonical(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+def _evidence(digest: Any, name: str) -> str:
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise GraphError(f"record {name} has assets but no evidence hash")
+    try:
+        data = (run.knight_home() / "evidence" / digest).read_bytes()
+    except OSError as exc:
+        raise GraphError(f"evidence {digest} cited by record {name} is missing") from exc
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise GraphError(f"evidence {digest} cited by record {name} no longer matches its hash")
+    return digest
+
+
+def _asset(asset: Any, name: str) -> tuple[str, int, str]:
+    if not isinstance(asset, dict):
+        raise GraphError(f"record {name} holds an asset that is not a mapping")
+    port, protocol = asset.get("port"), asset.get("protocol")
+    if type(port) is not int or not 0 <= port <= 65535 or protocol not in PROTOCOLS:
+        raise GraphError(f"record {name} holds an asset without a valid port and protocol")
+    return _address(asset.get("address"), name), port, protocol
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def build(engagement: str) -> dict[str, Any]:
     """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust."""
     path = audit.chain_path(engagement)
-    if not path.exists():
-        raise GraphError(f"no audit chain for {engagement!r}")
     try:
-        audit.verify(path)
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise GraphError(f"no audit chain for {engagement!r}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GraphError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
+    try:
+        entries = audit.verified_entries(text)
     except audit.AuditError as exc:
         raise GraphError(f"audit chain for {engagement!r} is broken: {exc}") from exc
 
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
-    for entry in audit.read(engagement):
-        data = entry["data"]
-        if entry["kind"] != "call" or data.get("status") != "done":
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue
         body = _record(engagement, data)
         assets = body.get("assets")
         if not assets:
             continue
-        evidence = body.get("evidence_sha256")
-        if not isinstance(evidence, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence):
-            raise GraphError(f"record {data['record']} has assets but no evidence hash")
+        name = data["record"]
+        if not isinstance(assets, list):
+            raise GraphError(f"record {name} holds assets that are not a list")
+        evidence = _evidence(body.get("evidence_sha256"), name)
         sources.append(data["record_sha256"])
-        target = body["call"]["target"]
+        target = canonical_target(body["call"]["target"])
         for asset in assets:
-            if asset.get("target") != target:
-                raise GraphError(f"record {data['record']} holds an asset for another target")
+            address, port, protocol = _asset(asset, name)
+            if not isinstance(asset.get("target"), str) or canonical_target(asset["target"]) != target:
+                raise GraphError(f"record {name} holds an asset for another target")
             host_id = f"host:{target}"
             host = hosts.setdefault(host_id, {"id": host_id, "kind": "host", "target": target, "addresses": [], "evidence": []})
-            if asset["address"] not in host["addresses"]:
-                host["addresses"] = sorted([*host["addresses"], asset["address"]])
-            if evidence not in host["evidence"]:
-                host["evidence"] = sorted([*host["evidence"], evidence])
-            service_id = f"service:{target}:{int(asset['port'])}/{asset['protocol']}"
+            host["addresses"] = sorted({*host["addresses"], address})
+            host["evidence"] = sorted({*host["evidence"], evidence})
+            service_id = f"service:{target}@{address}:{port}/{protocol}"
             seen = services.get(service_id, {}).get("evidence", [])
             services[service_id] = {
                 "id": service_id,
                 "kind": "service",
                 "host": host_id,
-                "port": int(asset["port"]),
-                "protocol": asset["protocol"],
-                "address": asset["address"],
+                "address": address,
+                "port": port,
+                "protocol": protocol,
                 **{k: asset.get(k) for k in SERVICE_FIELDS},
                 "evidence": sorted({*seen, evidence}),
             }
 
+    ordered = sorted(services.values(), key=lambda s: (s["host"], s["address"], s["protocol"], s["port"]))
     edges = []
-    for s in services.values():
+    for s in ordered:
         edges.append({"from": s["host"], "to": s["id"], "kind": "exposes", "evidence": s["evidence"]})
         if s["state"] == "open":
             edges.append({"from": VANTAGE, "to": s["id"], "kind": "reaches", "evidence": s["evidence"]})
-    nodes = [{"id": VANTAGE, "kind": "vantage"}] if services else []
-    nodes += [hosts[k] for k in sorted(hosts)] + [services[k] for k in sorted(services)]
-    edges.sort(key=lambda e: (e["from"], e["to"], e["kind"]))
+    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services else []) + [hosts[k] for k in sorted(hosts)] + ordered
     facts = {"nodes": nodes, "edges": edges}
+    bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
     return {
         "engagement": engagement,
-        "sha256": hashlib.sha256(_canonical(facts)).hexdigest(),
+        "sha256": _hash(facts),
+        "facts_sha256": _hash(bare),
         **facts,
         "sources": sorted(sources),
     }

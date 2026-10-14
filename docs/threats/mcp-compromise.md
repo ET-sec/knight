@@ -203,7 +203,7 @@ The mcp lane's own client connects to hostile servers on purpose, so its profile
 The scout lane's nmap run has produced `asset#3` (`ledgerline.mcp-lab.test`, port 443, HTTP). The candidate rules turn that fact into jobs, and the selector takes the top-ranked one:
 
 ```text
-propose: lane=mcp tool=mcp-scan mode=inspect target_ref=asset#3
+select: lane=mcp tool=mcp-scan mode=inspect target_ref=asset#3
 ```
 
 The harness resolves `asset#3` to the hostname, fills the profile's fixed argument template, and hashes the arguments. The gate input:
@@ -251,7 +251,7 @@ Every later job on this server is bracketed by an `mcp-fuzz` re-list of the defi
 The selector first takes the audience test, which is scan class because it presents a token the tester owns and changes nothing:
 
 ```text
-propose: lane=mcp tool=mcp-fuzz check=audience-mismatch
+select: lane=mcp tool=mcp-fuzz check=audience-mismatch
          target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
 ```
 
@@ -260,7 +260,7 @@ The token handle names a lab token issued by `auth.mcp-lab.test` for `reports-ap
 Whether the server also forwards that token downstream, and what it reaches, needs a tool call. The next job in the ranking is the exploit-class step:
 
 ```text
-propose: lane=mcp tool=mcp-call tool_name=list_invoices
+select: lane=mcp tool=mcp-call tool_name=list_invoices
          target_ref=asset#3 token_ref=vault://lab-002/token/reports-api
 ```
 

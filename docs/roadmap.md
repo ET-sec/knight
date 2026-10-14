@@ -1,6 +1,6 @@
 # Roadmap
 
-Acronyms: Open Policy Agent (OPA), Classless Inter-Domain Routing (CIDR), Secure Shell (SSH), Windows Remote Management (WinRM), software as a service (SaaS), virtual machine (VM), single sign-on (SSO), SPIFFE Runtime Environment (SPIRE), continuous integration and delivery (CI/CD), Secure Hash Algorithm (SHA), Python Package Index (PyPI), Internet Protocol (IP), YAML Ain't Markup Language (YAML), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), artificial intelligence (AI), Model Context Protocol (MCP), application programming interface (API), Secure Sockets Layer (SSL).
+Acronyms: Open Policy Agent (OPA), Classless Inter-Domain Routing (CIDR), Secure Shell (SSH), Windows Remote Management (WinRM), software as a service (SaaS), virtual machine (VM), single sign-on (SSO), SPIFFE Runtime Environment (SPIRE), continuous integration and delivery (CI/CD), Secure Hash Algorithm (SHA), Python Package Index (PyPI), Internet Protocol (IP), YAML Ain't Markup Language (YAML), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), artificial intelligence (AI), Model Context Protocol (MCP), application programming interface (API), Secure Sockets Layer (SSL), Domain Name System (DNS), text record (TXT), continuous integration (CI).
 
 Knight is an open source red team agent for authorized testing. A planner turns a signed scope into jobs, narrow tool lanes run under a policy gate, a verifier reproduces every finding, a named human tester signs the report, and every decision is written down with its reasons.
 

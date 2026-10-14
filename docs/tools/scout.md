@@ -1,6 +1,6 @@
 # scout lane
 
-Status: design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
+Status: nmap built and tested (M1, graph in M2); the other tools are design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
 
 ## What this lane tests
 

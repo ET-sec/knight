@@ -194,15 +194,15 @@ def _graph(args: argparse.Namespace) -> int:
     g = graph.build(args.engagement)
     if args.json:
         print(json.dumps(g, indent=2, sort_keys=True))
-        return 0
-    if len(g["nodes"]) == 0:
+        return 0 if g["nodes"] else 1
+    if not g["nodes"]:
         print("no facts recorded")
         return 1
-    print(f"graph {t(g['engagement'])}  sha256 {g['sha256']}  from {len(g['sources'])} records")
+    print(f"graph {t(g['engagement'])}  sha256 {g['sha256']}  from {len(g['sources'])} record{'' if len(g['sources']) == 1 else 's'}")
     for n in g["nodes"]:
         if n["kind"] == "service":
             what = " ".join(t(x) for x in (n["service"], n["product"], n["version"]) if x)
-            print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [service {t(n['basis']['service'])}]")
+            print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [service {t(n['basis'].get('service') if isinstance(n['basis'], dict) else None)}]")
         elif n["kind"] == "host":
             print(f"  {t(n['id']):<48} {', '.join(t(a) for a in n['addresses'])}")
     for e in g["edges"]:

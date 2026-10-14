@@ -33,3 +33,7 @@ Postgres in both modes: one container in solo mode, managed or replicated in tea
 - Schema migrations are versioned and run in CI against both modes.
 - Backups, encryption at rest and retention are handled once, for one database.
 - If retrieval over prose is added later, it uses pgvector in the same database, indexes only Knight-authored fields, and is separated per tenant.
+
+## Notes
+
+- 2026-10-13: in solo mode today the attack graph is rebuilt from chain-verified run records on each call (`knight graph`, [architecture.md section 7](../architecture.md#7-attack-graph)). The nodes and edges tables arrive with the Postgres layer; the decision is unchanged.

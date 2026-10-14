@@ -68,7 +68,7 @@ Naming notes: the catalog and gate call the reverse engineering lane `re`. The a
 
 ## Rules that apply to every lane
 
-- A job holds only typed parameters (references such as `asset#42` and enum values such as a port profile name). It never writes a command line, uniform resource locator (URL), Internet Protocol (IP) address or script.
+- A job holds only typed parameters (references such as `asset#42` and enum values such as a port profile name). No model or rule writes a command line, uniform resource locator (URL), Internet Protocol (IP) address or script.
 - Every tool profile has a fixed argument template. Values come only from typed references that resolve to in-scope targets.
 - Raw output is hashed and stored before parsing. Parsers cap length and character set, and every parsed field carries a basis: observed, derived, inferred or unknown.
 - Lane containers run as a non-root user with a read-only root filesystem, all Linux capabilities dropped, a seccomp profile and memory, central processing unit (CPU) and process limits ([architecture.md](../architecture.md) section 24).

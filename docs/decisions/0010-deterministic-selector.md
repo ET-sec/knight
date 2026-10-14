@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-13
 
-Acronyms: large language model (LLM), Common Vulnerabilities and Exposures (CVE), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV).
+Acronyms: Secure Hash Algorithm 256 (SHA-256).
 
 ## Context
 
@@ -12,7 +12,7 @@ The M2 exit test already asks for a ranked plan reproducible from the same input
 
 ## Decision
 
-The owner decided on 2026-10-13 that the brain is deterministic.
+The owner decided on 2026-10-13 that choosing the next job is deterministic.
 
 1. **The selector is code.** The next job is the top-ranked candidate under the published formula. Ties break by estimated cost, then origin (rule before advisor), then the job key in plain text order, so the order is total.
 2. **The attack graph is built only from parsed tool output.** No model text becomes a node, an edge or a factor of the score.

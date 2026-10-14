@@ -8,7 +8,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Squire | A separate defender project (an agent that works like a security operations center analyst) that Knight can be scored against; any detection tool can take its place |
 | Joust | Comparing what Knight did with what the defender detected, step by step |
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
-| Harness | The code loop that takes a model's proposed action, checks it, runs the tool, and stores the result. The only code that runs tools |
+| Harness | The code loop that takes the selected job, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
 | Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the selected job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
 | Decision record | The record written for each decision: options, scores, arguments, choice, reason |

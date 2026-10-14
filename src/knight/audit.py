@@ -92,9 +92,14 @@ def append(engagement: str, kind: str, data: dict[str, Any]) -> dict[str, Any]:
 
 def verify(path: Path) -> int:
     """Return the number of entries if the chain is whole; raise at the first break."""
+    return len(verified_entries(path.read_text(encoding="utf-8")))
+
+
+def verified_entries(text: str) -> list[dict[str, Any]]:
+    """Parse and check a chain read once, so the entries used are the entries checked."""
     prev = GENESIS
-    count = 0
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+    entries: list[dict[str, Any]] = []
+    for n, line in enumerate(text.splitlines()):
         if not line.strip():
             raise AuditError(f"line {n + 1} is blank")
         try:
@@ -108,8 +113,8 @@ def verify(path: Path) -> int:
         if entry.get("hash") != _digest(entry):
             raise AuditError(f"entry {n} was changed after it was written")
         prev = entry["hash"]
-        count += 1
-    return count
+        entries.append(entry)
+    return entries
 
 
 def read(engagement: str) -> list[dict[str, Any]]:

@@ -17,7 +17,7 @@ Two things in this file are not Knight's call and never will be:
 |------|--------------|---------------|--------------------|
 | Advisor (optional) | Proposes a few candidate jobs by reference (`target_ref: asset#42`, `tool: zap, profile: baseline`) and writes the Skeptic and Defender notes in the decision review. It never chooses: classification, scoring and selection are code ([decision 0010](decisions/0010-deterministic-selector.md)), and with `advisor = "off"` Knight plans without a model | Reliable tool calling or structured output, sound multi-step reasoning, a context window large enough for the typed state of one engagement (64,000 tokens is comfortable for the lab; larger scopes need more) | Raw target text, tools, secrets, the policy text behind a refusal |
 | Quarantined reader | Reads one raw document (a page, a banner, a file) when a typed field is not enough, and answers with enums, booleans and byte-range references into stored evidence | Structured output that follows a JSON schema strictly; small and local is fine | Tools, memory between calls, any free-text output field |
-| Parser | Fills a schema from tool output when no deterministic parser exists yet | Strict structured output, low latency, low cost | Tools, memory, anything the planner sees directly |
+| Parser | Fills a schema from tool output when no deterministic parser exists yet | Strict structured output, low latency, low cost | Tools, memory, anything the advisor sees directly |
 
 Most parsing in Knight is plain code. The parser model covers tool output that has no deterministic parser yet, and each such case is a candidate for one.
 

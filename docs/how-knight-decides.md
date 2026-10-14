@@ -2,7 +2,7 @@
 
 Status: design. Of everything on this page, the policy gate, signed scopes and approvals, `knight run`, the parsers and the audit chain run today. The formula, the selector, the advisor, the verifier and the reporter arrive in milestones M2 and M3 ([roadmap.md](roadmap.md)). The selector is deterministic by owner decision ([decision 0010](decisions/0010-deterministic-selector.md)).
 
-Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP).
+Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP), Hypertext Transfer Protocol (HTTP).
 
 Every choice Knight makes falls into one of three kinds: rules in code, scores from a formula, and judgment from a person. A model can suggest and summarize, and it never chooses. This page lists which is which, so a reviewer can tell exactly where a model has influence and where it has none.
 

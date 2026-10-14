@@ -54,7 +54,7 @@ The model replies with a structured request, such as `lookup_order({"order_id": 
 
 This is the fact most agent security rests on: every tool call passes through application code, and that code is where control belongs. If the application runs whatever the model asks, the model's judgment is the only safeguard, and that judgment can be manipulated by any text in its context.
 
-> **In Knight:** This is design principle 1, "only the harness runs tools": a model can propose a call, and code decides whether it runs (architecture.md section 1). A model can only propose typed parameters (target reference, port list, profile name), and code selects which job runs; it never writes command line flags, a web address (URL), an Internet Protocol (IP) address or JavaScript ([how-knight-decides.md](../how-knight-decides.md), "What Knight's advisor, reader and parser never do").
+> **In Knight:** This is design principle 1, "only the harness runs tools": a model can propose a call, and code decides whether it runs (architecture.md section 1). A model can only propose typed parameters (target reference, port list, profile name), and code selects which job runs. The model never writes command line flags, a web address (URL), an Internet Protocol (IP) address or JavaScript ([how-knight-decides.md](../how-knight-decides.md), "What Knight's advisor, reader and parser never do").
 
 ## Agents and harnesses
 

@@ -49,7 +49,7 @@ This page treats Knight two ways: as an asset someone attacks, and as a tool tha
 | B2 | Lane to harness | Typed fields and evidence hashes | Typed schema; no raw text reaches a model |
 | B3 | Harness to advisor model | Typed fields and references such as `asset#42` | The model never sees raw target text and never writes a command line, URL or IP address |
 | B4 | Harness to quarantined reader | Raw text the planner needs summarized | The reader has no tools and no memory, and answers only with enums, booleans and byte-range references under a fixed schema |
-| B5 | Planner proposal to policy gate | A proposed call: engagement, run, lane, tool, profile, one target, argument hash, approval | The gate is an allow list, out of process, and fails closed |
+| B5 | Selected job to policy gate | A proposed call: engagement, run, lane, tool, profile, one target, argument hash, approval | The gate is an allow list, out of process, and fails closed |
 | B6 | Lane container to network | Packets to targets | Egress allowlist generated from the scope; rate limits per target |
 | B7 | Knight to model provider | Redacted typed fields | Governed by `model_policy` per engagement |
 | B8 | Operator to Knight | Signed scope, signed approvals, halt | Signatures checked by the harness; session cookies and chat messages carry no authority |
@@ -137,9 +137,9 @@ Each row names a threat, the control, its status, and where it is tested. "Gate 
 |--------|--------|---------|--------|-----------|
 | Spoofing | Fabricated evidence inserted to support a false finding | Evidence stored under its own hash; verifier reproduces with a second tool; a person validates | Designed, M1 (store), M3 (verifier) | Planned: M3 exit test, unreproducible finding dropped |
 | Tampering | Audit entry altered or deleted | Each row carries the previous row's hash; chain verification | Built and tested | `test_an_edited_entry_breaks_the_chain`, `test_a_deleted_entry_breaks_the_chain` |
-| Tampering | A run record edited or planted on disk to add, change or hide a fact in the attack graph | `knight graph` reads only records the verified chain names and refuses any whose SHA-256 differs | Built and tested | `test_a_changed_record_stops_the_build`, `test_a_record_the_chain_does_not_name_is_never_read` |
+| Tampering | A run record edited or planted on disk to add, change or hide a fact in the attack graph | `knight graph` reads only records the verified chain names and refuses any whose SHA-256 differs; a rewritten chain is the Gap row below | Built and tested | `test_a_changed_record_stops_the_build`, `test_a_record_the_chain_does_not_name_is_never_read` |
 | Tampering | Whole chain rewritten by someone with database access | Independent anchoring (signed chain head, trusted timestamps) | Gap | None yet |
-| Repudiation | Operator denies approving a step | Signed approval and nonce in the chain | Designed, M1 | Planned |
+| Repudiation | Operator denies approving a step | Signed approval and nonce in the chain | Built and tested | `test_a_nonce_is_spent_once`, `test_an_approval_works_once` |
 | Information disclosure | Evidence theft from disk or backups | Per-engagement data key, envelope encryption, access logged, key destroyed at end of retention | Designed, M1 | Planned |
 | Denial of service | Evidence destroyed before an audit or under a legal hold | Retention minimums and a legal hold flag | Gap (designed in research, not on the roadmap yet) | None yet |
 
