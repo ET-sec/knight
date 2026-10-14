@@ -16,7 +16,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 **Why this one.** It covers the known JWT attack classes in one maintained tool with a scriptable command line. The Burp JWT Editor extension does similar work but needs Burp.
 
-**Gate class.** Set per profile in the catalog. The `offline` profile (decode a captured token, crack its key against a dictionary) sends nothing to the target and is class `analyze`, so it runs without approval. The `live` profile sends a forged or modified token to the application, which is an attempt to act as someone else, so it is class `exploit` and needs a signed approval for the exact call or a standing approval in the signed scope.
+**Gate class.** Set per profile in the catalog. The `offline` profile (decode a captured token, crack its key against a dictionary) sends nothing to the target and is class `analyze`, so it runs without approval. The `live` profile sends a forged or modified token to the application, which is an attempt to act as someone else, so it is class `exploit` and needs a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. The catalog tags `live` with the never-auto effect `credential_use`, so it still needs a signature at every level unless the scope allows `credential_use` by name.
 
 **Typed action and parsed fields.**
 

@@ -37,7 +37,7 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | Scope field | Comes from | Read by the gate today |
 |-------------|------------|------------------------|
 | `engagement` | Scope worksheet, section 1; the engagement id on the authorization letter and rules of engagement | Yes. Every call must name the same id |
-| `operator` | Scope worksheet, section 2 | Yes. Per-call approvals must be signed by this identity |
+| `operator` | Scope worksheet, section 2 | Yes. Per-call and batch approvals must be signed by this identity |
 | `halted` | Set to `false` by `knight init`; the kill switch | Yes. Anything other than a literal `false` halts every call |
 | `window.start`, `window.end` | Rules of engagement, section 4; scope worksheet, section 3 | Yes, on the gate's own clock |
 | `authorization.mode` | Scope worksheet, section 9 | Yes |
@@ -48,7 +48,8 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `excluded` | Authorization letter, schedule B; rules of engagement, section 3; scope worksheet, section 5 | Yes. Wins over `targets` |
 | `flagged_decoys` | Scope worksheet, section 6 | Yes. The lane stops at a decoy |
 | `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment |
-| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement |
+| `autonomy` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. `level` is `ask` (the default when missing), `standing` or `autonomous`; `allow_never_auto` names each never-auto effect the client allows to run without a signature |
+| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement; they count only at autonomy level `standing` or `autonomous` and only for planned calls |
 | `white_cell`, `source_ips` | Rules of engagement, section 7 | Planned |
 | `limits` | Rules of engagement, section 5 | Planned |
 | `model_policy`, `ai_endpoints` | Third-party checklist, section 4; data handling, section 5 | Planned |

@@ -20,12 +20,14 @@
 #         an unknown profile is refused. Profile names here match the tool
 #         profiles (argument templates) the harness runs from M1.
 # never_auto: optional list of never-auto effects the tool has in every
-#         profile; profile_never_auto: optional map of profile name to the
-#         effects of that profile. Effects: privilege_escalation,
+#         profile.
+# profile_never_auto: optional map of profile name to the never-auto
+#         effects of that profile only.
+#         Effects: privilege_escalation,
 #         credential_use (signs in with or replays credentials), persistence,
 #         data_change (changes or deletes data on the target). A call with
 #         one needs a signed approval whatever its class or the scope's
-#         autonomy level, unless the scope names the effect under
+#         autonomy level, unless the scope allows the effect by name under
 #         autonomy.allow_never_auto. The gate adds off_plan to exploit and
 #         capture calls no plan chose.
 catalog:

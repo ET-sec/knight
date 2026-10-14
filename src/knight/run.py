@@ -127,6 +127,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "run_id": result.call["run_id"],
             "lane": result.call["lane"],
             "tool": result.call["tool"],
+            "profile": result.call.get("profile"),
             "target": result.call["target"],
             "resolved_address": result.call.get("resolved_address"),
             "args_sha256": result.call.get("args_sha256"),
@@ -283,7 +284,8 @@ def execute(
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
             spend = approval_doc
-        elif batch_doc is not None:
+        elif batch_doc is not None and ref is not None:
+            # A batch speaks only for its plan's calls; an off-plan call in the same file runs on its own terms.
             try:
                 call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key)
             except batch.BatchError as exc:
@@ -329,6 +331,9 @@ def execute(
             return refuse(verdict.reasons, verdict.stop_lane)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
+        if verdict.approval_basis == "signed" and isinstance((call.get("approval") or {}).get("batch"), dict):
+            # One signature over the plan, not one over this call: the log keeps the difference.
+            extra["approval_basis"] = "batch"
         if spend is not None:
             try:
                 # The INSERT is atomic, so of two runs racing on one approval exactly one wins.

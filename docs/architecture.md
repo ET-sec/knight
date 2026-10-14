@@ -102,7 +102,7 @@ Every byte that comes from a target is hostile. Each layer holds if the one abov
 | Verifier | Workload identity | Replay findings | New exploit-class targets |
 | Runner | mTLS cert, pulls jobs | Start lane containers it is assigned | Accept inbound connections |
 
-A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. `knight approve` writes it with a random one-time nonce. The harness verifies the signature, checks every field against the call and refuses a nonce already spent; it spends the nonce when the gate allows the call, before the tool starts. Solo mode keeps spent nonces in a local SQLite file (`$KNIGHT_HOME/approvals.db`), and team mode moves them to Postgres. The gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. Standing approvals in the signed scope are the other way a call is approved (section 21).
+A per-call approval is a signature over `{engagement, run_id, lane, tool, profile, target, args_sha256, expires}`. `knight approve` writes it with a random one-time nonce. The harness verifies the signature, checks every field against the call and refuses a nonce already spent; it spends the nonce when the gate allows the call, before the tool starts. Solo mode keeps spent nonces in a local SQLite file (`$KNIGHT_HOME/approvals.db`), and team mode moves them to Postgres. The gate then checks that every field matches the call, that `signed_by` equals the scope's `operator`, that `signature_verified` is true and that the approval has not expired. `policy/gate.rego` is the reference. A stolen browser session cannot produce one. A batch approval over a recorded plan, standing approvals in the signed scope and the scope's autonomy level are the other ways a call is approved (section 21).
 
 ## 6. Protecting Knight itself
 
@@ -303,7 +303,8 @@ Every component and every lane run gets a short-lived certificate from Knight's 
 |------|----------|---------|
 | Run credential and lane certificate | 15 minutes | Every 10 minutes, by the harness, while the run is live |
 | Per-call approval | 10 minutes by default, 30 at most | Never. It is single use; a new step needs a new signature |
-| Standing approval | The engagement window | Only by signing a new scope |
+| Standing approval | The engagement window, at autonomy level `standing` or `autonomous`, for planned calls only | Only by signing a new scope |
+| Batch approval (`knight approve --plan`) | 10 minutes by default, 30 at most | Never. Each rank is spent once, and the batch is void when `knight plan` records the plan again |
 
 The harness renews a run credential only after it checks, each time: the scope signature still verifies, the clock is inside the engagement window, the halt document says `false`, and the lane has made no refused call since the last renewal. Any failed check means no renewal, and the old credential dies at its expiry. A halt does not wait for expiry: the harness revokes every live run credential and certificate at once, alongside the egress drop. Each renewal issues a new credential and revokes the one it replaces, and both events go in the audit chain. Lanes never renew their own credentials. Today the credential is a batch's authority to start calls (`src/knight/credential.py`); when lanes hold vault tokens and certificates, the same renewal gates those.
 
@@ -398,28 +399,34 @@ Every tool, and every profile of a tool, has a risk class in `catalog/tools.yaml
 | Class | Runs without an approval | What the gate needs |
 |-------|--------------------------|---------------------|
 | `recon`, `scan`, `analyze`, `verify` | Yes | A verified scope, an in-scope single host, the window, no halt |
-| `exploit` | No | All of the above plus a signed approval (per call, or from a signed plan batch), a standing approval at autonomy level `standing` or `autonomous`, or level `autonomous`; never-auto effects need a signature unless the scope lifts them by name |
+| `exploit` | No | All of the above plus one of: a signed approval (one call, or a plan batch); a matching standing approval at level `standing` or `autonomous`; level `autonomous`. Never-auto effects still need a signature unless the scope allows them by name |
 | `capture` | No | All of the above plus an approval, and the target must match a segment listed under `capture:` in the scope |
 
 Profiles keep one tool's harmless and risky modes apart: ZAP `baseline` is `scan` and `active` is `exploit`; jwt_tool `offline` is `analyze` and `live` is `exploit`; nuclei `detect` is `scan` while `default-logins` and `kev-verify` are `exploit`; garak `fixed-probes` is `scan` while `harmful-content` and `adaptive` are `exploit`; Metasploit `check` is `exploit`.
 
-What runs without asking is fixed by risk class and by the scope's `autonomy` level, which the operator signs ([scope.md](scope.md#autonomy-and-never-auto-effects)). The catalog tags never-auto effects (privilege escalation, credential use, persistence, data change) per tool or profile, and the gate adds `off_plan` to exploit and capture work no plan chose; a call with one needs a signature at every level unless the scope names that effect.
+What runs without asking is fixed by risk class and by the scope's `autonomy` level, which the operator signs ([scope.md](scope.md#autonomy-and-never-auto-effects)). The catalog tags never-auto effects (privilege escalation, credential use, persistence, data change) per tool or profile, and the gate adds `off_plan` to exploit and capture work no plan chose; a call with one needs a signature at every level unless the scope allows that effect by name.
 
 ### Reducing approval prompts
 
-1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. At autonomy level `standing` or `autonomous`, a matching planned exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check, and never for a never-auto effect the scope does not lift. An entry without a profile matches only calls that name no profile.
+1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile and a target. At autonomy level `standing` or `autonomous`, a matching planned exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check, and never for a never-auto effect the scope does not allow by name. An entry without a profile matches only calls that name no profile.
    ```yaml
+   autonomy: {level: standing}
    standing_approvals:
      - {lane: infra, tool: metasploit, profile: check, target: juice-shop.lab.test}
    ```
-2. **Batch approval (built, M2).** `knight approve --plan PLAN --run-id R [--ranks 1,3]` checks that the plan reproduces, is recorded in the audit chain, comes from this scope and is current, then signs one batch: the plan hash, the plan record, the run, and each rank's lane, tool, profile, target and argument hash. A stale plan is refused, so nobody signs work the facts have moved past. `knight run --batch` expands the batch for each planned call into an ordinary per-call approval with its own nonce (batch nonce and rank), so the gate's rule does not change and the ledger spends each rank once. The claim refuses the call if the plan has been recorded again since the batch was signed. Batches expire like single approvals.
-3. **Autonomy level in the scope (built, M2).** `ask`, `standing` or `autonomous`, with never-auto effects that keep asking unless the scope lifts each by name ([scope.md](scope.md#autonomy-and-never-auto-effects)).
+2. **Batch approval (built, M2).** `knight approve --scope S --key K --pub P --plan PLAN --run-id R [--ranks 1,3] [--ttl N] --out FILE` signs once over the chosen ranks of a plan: the plan hash, the plan record, the run, and each rank's lane, tool, profile, target and argument hash.
+   - Before signing, it checks that the plan reproduces, is recorded in the audit chain, comes from this scope and is not stale (see the [glossary](glossary.md)).
+   - `knight run --batch FILE` turns the batch into one approval per call (batch nonce plus rank), so the gate's rule does not change and each rank runs once.
+   - A batch stops working when it expires (10 minutes by default, 30 at most), when `knight plan` records the plan again (even with the same hash), when the run id differs, or when its rank has already run.
+3. **Autonomy level in the scope (built, M2).** `ask`, `standing` or `autonomous`, with never-auto effects that keep asking unless the scope allows each by name ([scope.md](scope.md#autonomy-and-never-auto-effects)).
 4. **Asynchronous approval.** A waiting step never blocks the run. Other lanes keep working, the request goes to the operator's channel (CLI, Slack, Teams, Telegram), and the step runs when signed.
 5. **Approval expiry is short by default** (10 minutes, 30 at most, never past the engagement window), matching section 17.
 
+Today the only planner rule set, `scout-1`, plans only nmap recon, which runs without approval anyway. Batch approval, standing approvals and the `autonomous` level cover only planned calls, so they cover exploit work once a rule set plans it. Until then every exploit and capture call is hand-written, carries `off_plan`, and needs `knight approve --call`.
+
 Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator.
 
-A run with standing approvals for its main techniques asks the operator about once per phase.
+Once a rule set plans exploit work, a run with standing approvals for its main techniques should ask the operator about once per phase. Today it asks for every exploit call.
 
 ## 22. Models: bring your own
 

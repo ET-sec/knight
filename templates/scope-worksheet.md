@@ -66,13 +66,15 @@ Exclusions win over targets. If an excluded system is named by hostname, also li
 
 Leave `capture` empty unless section 4 of the authorization letter names the segment.
 
-## 8. Standing approvals
+## 8. Autonomy and standing approvals
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. | `[list]` | `standing_approvals` |
+| Which autonomy level did the client approve: `ask` (every exploit or capture call is signed), `standing` (standing approvals below also count) or `autonomous` (any planned call that passes every other check runs)? | `[ask / standing / autonomous]` | `autonomy.level` |
+| Which never-auto effects, if any, has the client allowed to run without a signature: `privilege_escalation`, `credential_use`, `persistence`, `data_change`, `off_plan`? Name each one; there is no wildcard. | `[none / list]` | `autonomy.allow_never_auto` |
+| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. | `[list]` | `standing_approvals` |
 
-An entry without a profile matches only calls that name no profile. Anything not listed needs a signed approval for the exact call.
+An entry without a profile matches only calls that name no profile. Standing approvals count only at level `standing` or `autonomous` and only for planned calls; the gate refuses a scope that lists them at level `ask`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
 
 ## 9. Authorization mode
 
@@ -108,7 +110,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 - [ ] Every exclusion and decoy is listed, with addresses for hostnames.
 - [ ] The window matches the rules of engagement.
 - [ ] Capture segments match the letter.
-- [ ] Standing approvals match the rules of engagement.
+- [ ] Autonomy level, allowed never-auto effects and standing approvals match the rules of engagement.
 - [ ] The third-party checklist is complete for every target.
 - [ ] The client contact has checked this worksheet: `[name]`, `[date]`.
 

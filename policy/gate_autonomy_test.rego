@@ -35,7 +35,7 @@ jwt_signoff := object.union(signoff, {"lane": "identity", "tool": "jwt_tool", "p
 test_no_autonomy_is_ask if not allowed_with(planned_exploit, scope)
 
 test_ask_names_the_exploit_reason if {
-	"\"metasploit\" is exploit class and needs a signed approval for this exact call" in reasons_with(planned_exploit, scope)
+	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons_with(planned_exploit, scope)
 	count([r | some r in reasons_with(planned_exploit, scope); contains(r, "never-auto")]) == 0
 }
 
@@ -47,7 +47,7 @@ test_recon_basis_is_none if basis_with(recon, scope) == "none"
 test_standing_approvals_at_ask_refuse_every_call if {
 	s := object.union(scope, {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}]})
 	not allowed_with(recon, s)
-	"the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them" in reasons_with(recon, s)
+	"the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" in reasons_with(recon, s)
 }
 
 test_empty_standing_list_at_ask_is_fine if allowed_with(recon, object.union(scope, {"standing_approvals": []}))
@@ -62,7 +62,7 @@ test_standing_level_covers_only_listed_calls if not allowed_with(planned_exploit
 test_standing_does_not_cover_off_plan_work if {
 	call := object.remove(garak_harmful, ["planned"])
 	not allowed_with(call, garak_standing)
-	"\"garak\" has never-auto effects [\"off_plan\"], which only a signed approval covers unless the scope names each one under autonomy.allow_never_auto" in reasons_with(call, garak_standing)
+	"\"garak\" has never-auto effects [\"off_plan\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope" in reasons_with(call, garak_standing)
 }
 
 test_planned_must_be_true_not_truthy if not allowed_with(object.union(garak_harmful, {"planned": "true"}), garak_standing)
@@ -90,7 +90,7 @@ test_autonomous_still_refuses_after_the_window if not gate.allow with input as p
 
 test_autonomous_does_not_cover_credential_use if {
 	not allowed_with(jwt_live, level("autonomous"))
-	"\"jwt_tool\" has never-auto effects [\"credential_use\"], which only a signed approval covers unless the scope names each one under autonomy.allow_never_auto" in reasons_with(jwt_live, level("autonomous"))
+	"\"jwt_tool\" has never-auto effects [\"credential_use\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope" in reasons_with(jwt_live, level("autonomous"))
 }
 
 test_credential_use_lifted_by_name if allowed_with(jwt_live, lifted("autonomous", ["credential_use"]))
@@ -111,7 +111,7 @@ nmap_changes_data := object.union(data.catalog.tools.nmap, {"never_auto": ["data
 test_free_class_with_never_auto_effect_needs_signature if {
 	not gate.allow with input as recon with data.scope as level("autonomous") with data.catalog.tools.nmap as nmap_changes_data with time.now_ns as noon
 	r := gate.deny with input as recon with data.scope as scope with data.catalog.tools.nmap as nmap_changes_data with time.now_ns as noon
-	"\"nmap\" has never-auto effects [\"data_change\"], which only a signed approval covers unless the scope names each one under autonomy.allow_never_auto" in r
+	"\"nmap\" has never-auto effects [\"data_change\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope" in r
 }
 
 test_free_class_with_never_auto_effect_and_signature_allowed if {
@@ -128,10 +128,10 @@ test_free_class_effect_lifted_by_name if {
 
 test_unknown_level_refused if {
 	not allowed_with(recon, level("yolo"))
-	"scope autonomy level \"yolo\" is not ask, standing or autonomous" in reasons_with(recon, level("yolo"))
+	"scope autonomy level yolo is not ask, standing or autonomous; fix it and re-sign the scope" in reasons_with(recon, level("yolo"))
 }
 
-bad_shape := "scope autonomy must be an object with only level and allow_never_auto, and allow_never_auto a list of never-auto effects by exact name"
+bad_shape := "scope autonomy is malformed: only level and allow_never_auto are allowed, and allow_never_auto must list effects from privilege_escalation, credential_use, persistence, data_change, off_plan; fix it and re-sign the scope"
 
 test_wildcard_never_auto_refused if {
 	not allowed_with(recon, lifted("autonomous", ["*"]))
@@ -148,4 +148,19 @@ test_unknown_autonomy_key_refused if {
 	bad_shape in reasons_with(recon, s)
 }
 
-test_autonomy_must_be_an_object if not allowed_with(recon, object.union(scope, {"autonomy": "autonomous"}))
+test_autonomy_must_be_an_object if {
+	s := object.union(scope, {"autonomy": "autonomous"})
+	not allowed_with(recon, s)
+	"scope autonomy must be a mapping with level and allow_never_auto; fix it and re-sign the scope" in reasons_with(recon, s)
+}
+
+test_a_numeric_level_is_named_plainly if {
+	"scope autonomy level 7 is not ask, standing or autonomous; fix it and re-sign the scope" in reasons_with(recon, level(7))
+}
+
+test_free_class_work_has_no_approval_basis_at_any_level if {
+	basis_with(recon, level("autonomous")) == "none"
+	s := object.union(level("standing"), {"standing_approvals": [{"lane": "scout", "tool": "nmap", "target": "juice-shop"}]})
+	basis_with(recon, s) == "none"
+	allowed_with(recon, s)
+}

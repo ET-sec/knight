@@ -21,7 +21,7 @@ These terms are often used loosely. In practice they describe different goals.
 
 A Common Vulnerabilities and Exposures (CVE) identifier names one published vulnerability. A scan that reports one has not proved it can be exploited; a pentest or red team tries to.
 
-> **In Knight:** Knight is designed to cover all four test types. Recon, scan, analyze and verify steps cover scanning and non-destructive testing and run without asking; exploit-class steps, each with a signed approval for the exact call or a standing approval in the signed scope, cover penetration testing; adversary profiles (roadmap milestone M6) cover red team emulation; and the Joust, which compares each Knight step with what the defender detected, is a purple team measurement ([glossary](../glossary.md), "Joust"; architecture.md section 21).
+> **In Knight:** Knight is designed to cover all four test types. Recon, scan, analyze and verify steps cover scanning and non-destructive testing and run without asking; exploit-class steps, each with a signed approval for the exact call or a plan batch (or, for a planned call, a standing approval or level `autonomous` set in the signed scope), cover penetration testing; adversary profiles (roadmap milestone M6) cover red team emulation; and the Joust, which compares each Knight step with what the defender detected, is a purple team measurement ([glossary](../glossary.md), "Joust"; architecture.md section 21).
 
 ## Rules of engagement
 

@@ -39,19 +39,20 @@ def test_one_signature_covers_every_planned_call(home, tmp_path, keys, capsys, d
     assert code == 0
     said = capsys.readouterr().out
     assert f"approved plan {doc['sha256'][:12]}" in said
+    assert "rank 1: scout/nmap on juice-shop.lab.test" in said
     signed_batch = json.loads(out.read_text())
     assert [i["rank"] for i in signed_batch["items"]] == [c["rank"] for c in doc["candidates"]]
     assert all(len(i["args_sha256"]) == 64 for i in signed_batch["items"])
     assert run_calls(path, keys, calls, out, tmp_path) == 0
     entries = audit.read("lab-001")
     done = [e["data"] for e in entries if e["kind"] == "call"]
-    assert done and all(d["status"] == "done" and d["approval_basis"] == "signed" for d in done)
+    assert done and all(d["status"] == "done" and d["approval_basis"] == "batch" for d in done)
     spent = [e["data"] for e in entries if e["kind"] == "approval_spent"]
     assert {s["nonce"] for s in spent} == {f"{signed_batch['nonce']}.{c['rank']}" for c in calls}
     assert all(s["batch"] == signed_batch["nonce"] for s in spent)
     capsys.readouterr()
     assert cli.main(["audit", "attempts", "lab-001"]) == 0
-    assert "approved: signed" in capsys.readouterr().out
+    assert "approved: batch" in capsys.readouterr().out
 
 
 def test_a_batch_runs_each_rank_once(home, tmp_path, keys, capsys, docker):
@@ -155,9 +156,12 @@ def test_a_batch_expiring_past_the_cap_is_refused(home, tmp_path, keys, capsys, 
 def test_an_off_plan_call_gets_nothing_from_a_batch(home, tmp_path, keys, capsys, docker):
     _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
     off = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")}
-    result = run.execute(off, verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
-    assert result.status == "refused"
-    assert "covers only calls that name its plan" in result.reasons[0]
+    # Free class recon in the same file still runs, with no approval and no spend.
+    result = run.execute(dict(off, run_id="r1"), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "done"
+    assert "approval_spent" not in [e["kind"] for e in audit.read("lab-001")]
+    with pytest.raises(batch.BatchError, match="covers only calls from its plan"):
+        batch.expand(json.loads(out.read_text()), off, None, "operator-1", keys[1])
 
 
 def test_a_newer_record_of_the_plan_voids_the_batch(home, tmp_path, keys, capsys, docker):
@@ -364,3 +368,38 @@ def test_a_chain_that_vanishes_or_breaks_while_signing_is_refused(home, tmp_path
     monkeypatch.setattr(batch.audit, "read_text", lambda engagement: "not a chain\n")
     with pytest.raises(batch.BatchError):
         batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
+
+
+def test_gate_check_ignores_a_planned_flag_in_the_call_file(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys, autonomy={"level": "autonomous"})
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(dict(EXPLOIT, planned=True)))
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call)]) == 2
+    assert "off_plan" in capsys.readouterr().out
+
+
+def test_a_planned_call_may_not_swap_its_profile(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    result = run.execute(dict(calls[0], profile="live"), verified(path, keys), keys[1])
+    assert result.status == "refused"
+    assert "profile" in result.reasons[0]
+
+
+def test_the_attempt_log_records_the_profile(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    assert run.execute(dict(calls[0]), verified(path, keys), keys[1]).status == "done"
+    assert [e["data"]["profile"] for e in audit.read("lab-001") if e["kind"] == "call"] == [None]
+
+
+def test_preflight_asks_the_gate_about_candidates_as_planned(home, tmp_path, keys, capsys, monkeypatch):
+    seen = []
+    real = gate.ask
+    monkeypatch.setattr(plan_module().gate, "ask", lambda call, s: seen.append(call) or real(call, s))
+    planned(tmp_path, keys, capsys)
+    assert seen and all(c.get("planned") is True for c in seen)
+
+
+def plan_module():
+    from knight import plan
+
+    return plan

@@ -16,7 +16,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 **Why this one.** Among the free scanners reviewed, it is the only one with an active scan engine, an API and a stable report format, and it is maintained by paid core developers. Burp Suite Community Edition has no scanner [7]. Nikto and wapiti are narrower.
 
-**Gate class.** Set per profile in the catalog. ZAP's own docs warn that active scanning "is an attack on those targets" [8]. The `baseline` profile (spider plus passive checks) is class `scan` and runs without approval. The packaged full and API scans run under the `active` profile, class `exploit`, because they send attack payloads and can change data; each needs a signed approval for the exact call or a standing approval in the signed scope.
+**Gate class.** Set per profile in the catalog. ZAP's own docs warn that active scanning "is an attack on those targets" [8]. The `baseline` profile (spider plus passive checks) is class `scan` and runs without approval. The packaged full and API scans run under the `active` profile, class `exploit`, because they send attack payloads and can change data; each needs a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. The catalog tags `active` with the never-auto effect `data_change`, so it still needs a signature at every level unless the scope allows `data_change` by name.
 
 **Typed action and parsed fields.**
 

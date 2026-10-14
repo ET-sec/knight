@@ -471,7 +471,7 @@ test_reason_window if {
 }
 
 test_reason_exploit if {
-	"\"metasploit\" is exploit class and needs a signed approval for this exact call" in reasons(exploit)
+	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(exploit)
 }
 
 test_reason_capture if {

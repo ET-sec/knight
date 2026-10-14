@@ -450,10 +450,11 @@ signed if {
 #
 #   ask         every exploit and capture call needs a signed approval
 #   standing    the scope's standing approvals also count
-#   autonomous  any exploit or capture call the gate otherwise allows runs
+#   autonomous  any planned exploit or capture call runs, except never-auto
+#               effects the scope does not allow
 #
-# Silence is never consent: no level turns an unanswered request into an
-# approval, and a signed approval still expires on time.
+# No level treats an unanswered request as a yes, and a signed approval
+# still expires on time.
 autonomy := object.get(data.scope, "autonomy", {})
 
 autonomy_level := object.get(autonomy, "level", "ask")
@@ -462,7 +463,7 @@ autonomy_levels := {"ask", "standing", "autonomous"}
 
 # Effects that no autonomy level covers by default: a call with one needs a
 # signed approval, one call at a time or in a signed plan batch. The scope
-# lifts one only by naming it under autonomy.allow_never_auto. Names match
+# allows one only by naming it under autonomy.allow_never_auto. Names match
 # exactly; there is no wildcard and no "all".
 never_auto := {"privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"}
 
@@ -496,6 +497,7 @@ uncovered contains e if {
 # this tool profile against this target for the whole engagement. It counts
 # at the standing and autonomous levels, and never for a never-auto effect.
 standing_ok if {
+	call_class in gated_classes
 	autonomy_level in {"standing", "autonomous"}
 	count(uncovered) == 0
 	some s in data.scope.standing_approvals
@@ -506,6 +508,7 @@ standing_ok if {
 }
 
 autonomous_ok if {
+	call_class in gated_classes
 	autonomy_level == "autonomous"
 	count(uncovered) == 0
 }
@@ -755,14 +758,14 @@ deny contains "call is outside the engagement window" if not in_window
 deny contains msg if {
 	call_class == "exploit"
 	not approved
-	msg := sprintf("%q is exploit class and needs a signed approval for this exact call", [input.tool])
+	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
 }
 
 deny contains msg if {
 	count(uncovered) > 0
 	not signed
 	never_auto_blocked
-	msg := sprintf("%q has never-auto effects %v, which only a signed approval covers unless the scope names each one under autonomy.allow_never_auto", [input.tool, sort(uncovered)])
+	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }
 
 # Named when a never-auto effect is what stands in the way: a free class
@@ -771,18 +774,22 @@ never_auto_blocked if call_class in free_classes
 
 never_auto_blocked if autonomy_level in {"standing", "autonomous"}
 
+deny contains "scope autonomy must be a mapping with level and allow_never_auto; fix it and re-sign the scope" if not is_object(autonomy)
+
 deny contains msg if {
+	is_object(autonomy)
 	not autonomy_level in autonomy_levels
-	msg := sprintf("scope autonomy level %q is not ask, standing or autonomous", [autonomy_level])
+	msg := sprintf("scope autonomy level %v is not ask, standing or autonomous; fix it and re-sign the scope", [autonomy_level])
 }
 
-deny contains "scope autonomy must be an object with only level and allow_never_auto, and allow_never_auto a list of never-auto effects by exact name" if {
+deny contains "scope autonomy is malformed: only level and allow_never_auto are allowed, and allow_never_auto must list effects from privilege_escalation, credential_use, persistence, data_change, off_plan; fix it and re-sign the scope" if {
+	is_object(autonomy)
 	autonomy_level in autonomy_levels
 	not standing_ignored
 	not autonomy_sound
 }
 
-deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them" if standing_ignored
+deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" if standing_ignored
 
 deny contains msg if {
 	call_class == "capture"

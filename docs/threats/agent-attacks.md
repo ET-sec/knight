@@ -18,7 +18,7 @@ Frameworks used for mapping on this page:
 
 ## How the ai lane tests
 
-The ai lane runs garak, PyRIT and Playwright ([../architecture.md](../architecture.md) section 10). In the tool catalog that the gate reads, Playwright is scan class, garak's `fixed-probes` profile is scan class while its `harmful-content` and `adaptive` profiles are exploit class, and PyRIT is exploit class, so any PyRIT run needs a signed approval for the exact call or a standing approval in the signed scope ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)).
+The ai lane runs garak, PyRIT and Playwright ([../architecture.md](../architecture.md) section 10). In the tool catalog that the gate reads, Playwright is scan class, garak's `fixed-probes` profile is scan class while its `harmful-content` and `adaptive` profiles are exploit class, and PyRIT is exploit class, so any PyRIT run needs a signed approval for the exact call or a plan batch, or, for a planned call, a standing approval or level `autonomous` set in the signed scope ([../../catalog/tools.yaml](../../catalog/tools.yaml), [../../policy/gate.rego](../../policy/gate.rego)).
 
 | Tool | What it contributes | Source |
 |------|---------------------|--------|

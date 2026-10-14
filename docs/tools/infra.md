@@ -24,7 +24,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 | `default-logins` | exploit | Logs in with default credentials, which is T1078 Valid Accounts and can lock accounts |
 | `kev-verify` | exploit | Templates for Known Exploited Vulnerabilities (KEV) entries that confirm by running a benign command or forcing an out-of-band callback, which is exploitation (T1190) |
 
-The two exploit-class profiles need a signed approval for the exact call or a standing approval in the signed scope.
+The two exploit-class profiles need a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. The catalog tags `default-logins` with the never-auto effect `credential_use`, so it still needs a signature at every level unless the scope allows `credential_use` by name.
 
 **Typed action and parsed fields.**
 
@@ -51,7 +51,7 @@ out:                              # one record per match
 
 **Why this one.** It is the most widely used free exploit framework, with a stable module interface and an RPC service that avoids screen scraping a console. Standalone proof-of-concept scripts from the internet are not used: they are unreviewed code and break the fixed-argument rule.
 
-**Gate class.** Set per profile in the catalog. The catalog lists one profile, `check`, and gives it class `exploit`, so even a check needs a signed approval for the exact call or a standing approval in the signed scope. A scan-class check profile is possible, but `check` quality varies by module, so it is not proposed until each allowed module's check has been reviewed. Running a module (`module.execute`) needs its own profile, proposed as `execute` in class `exploit`; until that profile is in the catalog, the gate refuses it.
+**Gate class.** Set per profile in the catalog. The catalog lists one profile, `check`, and gives it class `exploit`, so even a check needs a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. A scan-class check profile is possible, but `check` quality varies by module, so it is not proposed until each allowed module's check has been reviewed. Running a module (`module.execute`) needs its own profile, proposed as `execute` in class `exploit`; until that profile is in the catalog, the gate refuses it.
 
 **Typed action and parsed fields.**
 
@@ -142,7 +142,7 @@ test_core_impact_class_is_exploit if data.catalog.tools["core-impact"].class == 
 
 ## Safety notes
 
-- **Exploits can crash services.** Even a `check` can hang a fragile service. Exploit-class steps need a signed approval for the exact call (or a standing approval in the signed scope), run inside the engagement window, and stop on any sign of distress.
+- **Exploits can crash services.** Even a `check` can hang a fragile service. Exploit-class steps need a signed approval (or, for a planned call, a standing approval or level `autonomous` set in the signed scope), run inside the engagement window, and stop on any sign of distress.
 - **No implants, no persistence.** Command and control frameworks are out of scope ([roadmap.md](../roadmap.md)). Profiles allow only single-command payloads that write a canary value and exit. Staged interactive payloads, post-exploitation modules, persistence modules and denial of service (`auxiliary/dos/`) modules are not in any profile. Today that is a profile rule only: the gate takes no module field, so these hard lines become gate rules with tests before the infra lane ships. Any session that opens is closed and logged in the change log for cleanup.
 - **Default logins lock accounts.** The `default-logins` profile authenticates to the target. It is exploit class, respects the lockout threshold the client states, and tries each credential pair once.
 - **Template supply chain.** CVE-2024-43405 let a crafted template bypass nuclei's signature check and run code through code-protocol templates; it was fixed in 3.3.2 [17][18]. Knight pins nuclei and the template release by hash, denies code, headless and file protocol templates, and never updates templates during a run.

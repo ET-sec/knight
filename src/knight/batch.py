@@ -20,8 +20,8 @@ the rank), so the gate checks it exactly like a single approval and the
 ledger spends it once. The claim then refuses the call unless the plan
 record the batch was signed against is still the newest record of its plan.
 
-Silence is never consent: an expired batch approves nothing, and a rank the
-batch does not list needs its own approval.
+An expired batch approves nothing, and a rank the batch does not list
+needs its own approval.
 """
 
 from __future__ import annotations
@@ -89,7 +89,7 @@ def sign(
         raise BatchError(f"ttl must be 1 to {approval.TTL_MAX_MINUTES} minutes")
     problems = plan.check(doc, pub)
     if problems:
-        raise BatchError(f"the plan does not reproduce: {problems[0]}")
+        raise BatchError(f"the plan does not reproduce: {problems[0]}; run knight plan --check to see why")
     engagement = doc["engagement"]
     if verified_scope.get("engagement") != engagement:
         raise BatchError(f"the scope is for {verified_scope.get('engagement')!r}, the plan for {engagement!r}")
@@ -137,7 +137,7 @@ def sign(
 def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path) -> dict[str, Any]:
     """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise."""
     if ref is None:
-        raise BatchError("a batch approval covers only calls that name its plan and rank")
+        raise BatchError("a batch approval covers only calls from its plan; run the calls file knight plan --calls-out wrote")
     if batch.get("format") != FORMAT:
         raise BatchError(f"not a {FORMAT} document")
     try:
@@ -160,7 +160,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         raise BatchError("batch expiry is not a UTC timestamp") from exc
     now = approval._now()
     if now > expires:
-        raise BatchError(f"batch approval expired at {batch['expires']}")
+        raise BatchError(f"batch approval expired at {batch['expires']}; sign a new one with knight approve --plan")
     if expires > now + timedelta(minutes=approval.TTL_MAX_MINUTES):
         raise BatchError(f"batch expires at {batch['expires']}, more than {approval.TTL_MAX_MINUTES} minutes away")
     if type(batch.get("plan_entry")) is not int:
@@ -173,7 +173,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         raise BatchError("batch lists no items")
     matching = [i for i in items if isinstance(i, dict) and i.get("rank") == ref["rank"]]
     if len(matching) != 1:
-        raise BatchError(f"batch does not approve rank {ref['rank']} of plan {ref['sha256'][:12]}" if not matching else f"batch lists rank {ref['rank']} more than once")
+        raise BatchError(f"batch does not approve rank {ref['rank']} of plan {ref['sha256'][:12]}; approve it with knight approve --plan --ranks {ref['rank']}, or knight approve --call" if not matching else f"batch lists rank {ref['rank']} more than once")
     item = matching[0]
     for field in BOUND:
         if item.get(field) != call.get(field):

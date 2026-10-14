@@ -115,7 +115,7 @@ Excessive agency is OWASP's name (LLM06:2025) for giving an LLM system more powe
 
 Excessive agency is what turns a prompt injection from embarrassing into damaging. If the email assistant in the example above had no send tool, the hidden instruction would have had nothing to act through.
 
-> **In Knight:** Each lane is one container with only its own tools, its own identity and an egress allowlist equal to the scope (architecture.md section 2). The planner has no tools at all (architecture.md section 2, "Components"). Exploit-class steps need the operator's signature over the exact call, or a standing approval in the signed scope (architecture.md section 21). Each control maps to one of the three parts of excessive agency.
+> **In Knight:** Each lane is one container with only its own tools, its own identity and an egress allowlist equal to the scope (architecture.md section 2). The planner has no tools at all (architecture.md section 2, "Components"). Exploit-class steps need the operator's signature over the exact call or a plan batch, or, for a planned call, a standing approval or level `autonomous` set in the signed scope; never-auto effects need a signature unless the scope allows them by name (architecture.md section 21). Each control maps to one of the three parts of excessive agency.
 
 ## Why guardrail models are probabilistic
 

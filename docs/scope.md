@@ -100,6 +100,8 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 
 It covers that lane, tool, profile and target for the whole engagement window. The call must still pass every other check, including exclusions, decoys and the kill switch.
 
+A standing approval counts only when `autonomy.level` is `standing` or `autonomous`, only for a planned call (one that names a recorded plan and rank), and never for a never-auto effect the scope does not allow by name. A scope that lists standing approvals at level `ask` is refused, so a scope cannot list approvals the gate would quietly ignore. Set `autonomy.level: standing` or remove them, then re-sign. `autonomy` is explained below.
+
 ```yaml
 autonomy:
   level: standing
@@ -107,8 +109,6 @@ autonomy:
 standing_approvals:
   - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test}
 ```
-
-A standing approval counts only when `autonomy.level` is `standing` or `autonomous`, only for a call a recorded plan chose, and never for a never-auto effect the scope does not lift. A scope that lists standing approvals at level `ask` is refused outright, so the file never says more than the gate does.
 
 ### Autonomy and never-auto effects
 
@@ -118,11 +118,11 @@ The operator decides how far Knight runs on its own, and writes it into the sign
 |------------------|------------------------------------|
 | `ask` (default, and what a missing block means) | The operator signed that call, one at a time (`knight approve --call`) or in a batch over a plan (`knight approve --plan`) |
 | `standing` | As for `ask`, or a standing approval in the scope matches it |
-| `autonomous` | The gate allows it on every other check: scope, window, exclusions, decoys, halt, capture segment |
+| `autonomous` | As for `standing`, or it is a planned call the gate allows on every other check (scope, window, exclusions, decoys, halt, capture segment), except never-auto effects the scope does not allow |
 
-Recon, scanning, analysis and verification run on their own at every level, as before.
+Recon, scanning, analysis and verification run on their own at every level, unless the catalog tags the call with a never-auto effect.
 
-Some effects always ask, whatever the level. The catalog tags tools and profiles with them, and the gate adds `off_plan` itself:
+Some effects ask at every level unless the scope allows them by name. The catalog tags tools and profiles with them, and the gate adds `off_plan` itself:
 
 | Effect | Means | Example |
 |--------|-------|---------|
@@ -132,7 +132,7 @@ Some effects always ask, whatever the level. The catalog tags tools and profiles
 | `data_change` | Changes or deletes data on the target | ZAP `active` submits forms |
 | `off_plan` | Exploit or capture work no recorded plan chose | A hand-written call |
 
-A call with one of these needs a signature for that call, even at `autonomous`, unless the scope names the effect under `allow_never_auto`:
+A call with one of these needs a signed approval (`knight approve --call`, or a batch from `knight approve --plan`), even at `autonomous`, unless the scope lists the effect under `allow_never_auto`:
 
 ```yaml
 autonomy:
@@ -140,9 +140,9 @@ autonomy:
   allow_never_auto: [credential_use]
 ```
 
-Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. A scope can lift every effect by naming all five, which is fully autonomous and is the operator's choice to sign.
+Each effect must be named exactly. There is no wildcard and no `all`; an unknown name refuses the scope. Naming all five makes the run fully autonomous. Listing `off_plan` also lets hand-written exploit calls run unsigned. That is the operator's call to sign.
 
-No level turns silence into consent: an approval nobody signed never exists, and a signed one still expires on time (10 minutes by default, 30 at most). Every allowed call records which approval let it through (`signed`, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` prints it, so nothing that ran without a signature for it is hidden.
+No level treats an unanswered request as a yes. A request nobody signs never runs, and a signed approval still expires (10 minutes by default, 30 at most). Every allowed call records what let it through (`signed` for its own approval, `batch` for a plan batch, `standing`, `autonomous`, or `none` for free class work), and `knight audit attempts` shows it. Use that to list everything that ran without its own signature.
 
 ### Knowledge level
 

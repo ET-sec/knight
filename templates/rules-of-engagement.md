@@ -77,7 +77,11 @@ These values become the `limits` block in the scope file. The scope can only tig
 | Traffic capture | `[yes / no]` | Yes, capture class | Only on segments named in the authorization letter |
 | Denial of service, social engineering, implants, telemetry tampering | No | Not available | Outside Knight's design |
 
-**Standing approvals.** List any exploit or capture class step the Client approves for the whole engagement. Each entry names a lane, a tool, an optional profile and a target. Anything not listed needs a signed approval for the exact call.
+**Autonomy level.** `[ask / standing / autonomous]`. At `ask` the Tester signs every exploit or capture call. At `standing` the standing approvals below also count. At `autonomous` any planned call that passes every other check runs without a signature. Standing approvals and `autonomous` cover only calls from a recorded plan.
+
+**Never-auto effects the Client allows.** `[none / list]`. Privilege escalation, credential use, persistence, data change and work no plan chose need a signed approval at every level unless the Client approves each effect here by name.
+
+**Standing approvals.** List any exploit or capture class step the Client approves for the whole engagement. Each entry names a lane, a tool, an optional profile and a target. They count only at level `standing` or `autonomous`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
 
 | Lane | Tool | Profile | Target |
 |------|------|---------|--------|

@@ -460,7 +460,8 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
     instead of producing a plan whose jobs the gate would refuse.
     """
     for c in doc["candidates"]:
-        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]}
+        # The candidates are the plan, so the gate sees them as planned, as it will when they run.
+        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True}
         try:
             decision = gate.ask(call, verified)
         except scope.ScopeError as exc:

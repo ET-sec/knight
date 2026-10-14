@@ -1027,7 +1027,7 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     asked = []
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
     plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}, True)]
+    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True}, True)]
 
 
 def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):

@@ -44,7 +44,9 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Tool profile | A named mode of one tool (for example `zap` `baseline` or `active`). The catalog gives each profile its risk class, and a profile it does not list is refused. From M1, the profile YAML also fixes the argument template, parser and evidence schema |
 | Standing approval | An entry in the signed scope that approves one lane, tool, profile and target for the whole engagement, at autonomy level `standing` or `autonomous` |
 | Autonomy level | `ask`, `standing` or `autonomous`, signed into the scope: how much exploit and capture work runs without a signature per call. See [scope.md](scope.md#autonomy-and-never-auto-effects) |
-| Never-auto effect | Privilege escalation, credential use, persistence, data change, or exploit work no plan chose. A call with one needs a signature at every autonomy level unless the scope names the effect |
+| Never-auto effect | Privilege escalation, credential use, persistence, data change, or exploit or capture work no plan chose. A call with one needs a signature at every autonomy level unless the scope allows the effect by name under `autonomy.allow_never_auto` |
+| Planned call | A call from `knight plan --calls-out` that names a plan hash and rank. The harness marks it `planned`, and the claim before the tool starts refuses it if it differs from its plan |
+| Stale plan | A plan with anything after its record in the audit chain that could change it: other calls, a halt or resume, a revoked credential, a stopped lane. Run `knight plan` again and approve the new plan |
 | Batch approval | One operator signature over chosen ranks of a recorded, current plan, expanded by the harness into one approval per call |
 | Run mode | Solo mode or team mode, the two deployment modes ([decision 0006](decisions/0006-solo-and-team-modes.md)) |
 | `model_policy` | The scope field that limits which model providers an engagement may use |

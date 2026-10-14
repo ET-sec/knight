@@ -54,7 +54,7 @@ HTTP/2 and HTTP/3 change how these messages are packed on the wire (binary frame
 
 "Safe" and "idempotent" describe what the specification promises, not what an application does. A GET that deletes data violates the promise, and is also a real bug a tester may find. Testers also check whether a server accepts methods it should not, for example a `DELETE` on an endpoint the interface only ever calls with `GET`.
 
-> **In Knight:** Recon, scan, analyze and verify steps run without asking. A request that changes state on the target is exploit class and needs a signed approval for the exact call or a standing approval in the signed scope; ZAP's `active` profile is exploit class for this reason (architecture.md section 21).
+> **In Knight:** Recon, scan, analyze and verify steps run without asking. A request that changes state on the target is exploit class and needs a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it; ZAP's `active` profile is exploit class for this reason, and its never-auto effect `data_change` needs a signature at every level unless the scope allows it by name (architecture.md section 21).
 
 ## Status codes
 

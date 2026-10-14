@@ -18,7 +18,7 @@ record. The claim is refused when:
   disagree;
 - the plan has no candidate at that rank;
 - the call differs from the plan's candidate at that rank in lane, tool,
-  target or inputs (compared as JSON);
+  profile, target or inputs (compared as JSON);
 - the scope the call runs under is not the scope the plan was made from;
 - the plan is stale: after the plan's head, an entry landed that is not a
   plan record, a credential issue or renewal, or this plan record's own work
@@ -232,7 +232,8 @@ def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, A
         candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
         if candidate is None:
             return f"plan {sha[:12]} has no candidate at rank {rank}"
-        differs = [f for f in ("lane", "tool", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
+        # The profile decides the gate's risk class and never-auto effects, so a call may not swap it.
+        differs = [f for f in ("lane", "tool", "profile", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
         if differs:
             return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
         for e in entries:

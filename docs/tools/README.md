@@ -31,10 +31,10 @@ Every tool call has exactly one class, and the class always comes from [catalog/
 | scan | Sends test traffic or reads configuration to find weaknesses | No |
 | analyze | Works on a local copy of an artifact; no traffic to a target | No |
 | verify | Replays one known finding to confirm it | No |
-| exploit | Changes state, runs code, logs in, or proves impact on a target | Yes: a signed approval for the exact call, or a standing approval in the signed scope |
+| exploit | Changes state, runs code, logs in, or proves impact on a target | Yes: a signed approval for the exact call or a plan batch, or, for a planned call, a standing approval or level `autonomous` in the signed scope; never-auto effects need a signature unless the scope allows them by name |
 | capture | Records traffic on a network segment | Yes, and the target must also match a segment the scope lists under `capture:` |
 
-A signed approval covers one exact call (engagement, run, lane, tool, profile, target and the hash of the resolved arguments, until it expires), signed by the scope's operator. A standing approval is written into the signed scope and names a lane, a tool, optionally a profile, and a target; it covers that combination for the whole engagement. Approving a whole plan batch with one signature is planned for milestone M2 ([roadmap.md](../roadmap.md)).
+A signed approval covers one exact call (engagement, run, lane, tool, profile, target and the hash of the resolved arguments, until it expires), signed by the scope's operator. A standing approval is written into the signed scope and names a lane, a tool, optionally a profile, and a target; it covers that combination for the whole engagement, but only at autonomy level `standing` or `autonomous` and only for planned calls. A batch approval (`knight approve --plan`) signs chosen ranks of a recorded, current plan once and is expanded into one approval per call. A call with a never-auto effect (privilege escalation, credential use, persistence, data change, or exploit work no plan chose) needs a signed approval at every level unless the scope allows that effect by name ([scope.md](../scope.md#autonomy-and-never-auto-effects)). Today the only planner rule set plans only nmap recon, so every exploit call is hand-written and needs its own signature.
 
 ### Profiles
 

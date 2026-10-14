@@ -32,7 +32,7 @@ The Client authorizes the Tester to perform security testing of the systems in s
 
 - **Window start:** `[date and time with time zone offset]`
 - **Window end:** `[date and time with time zone offset]`
-- **Techniques permitted:** as listed in section 6 of the rules of engagement. Exploit class steps run only under a signed approval for the exact command, or a standing approval written into the signed scope.
+- **Techniques permitted:** as listed in section 6 of the rules of engagement. Exploit class steps run only under a signed approval for the exact command or a plan batch, a standing approval written into the signed scope, or autonomy level `autonomous` if the rules of engagement set it. Privilege escalation, credential use, persistence and data change always need a signed approval unless the rules of engagement allow that effect by name.
 - **Techniques excluded:** denial of service, social engineering of named people, command and control implants, persistence without a logged cleanup, tampering with or flooding the Client's security monitoring, and any testing of a cloud provider's own infrastructure. Add any others: `[additional exclusions]`.
 
 Systems in schedule B are excluded. Any system not in schedule A is excluded.

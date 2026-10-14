@@ -20,7 +20,7 @@ A container in its own network namespace sees only its own traffic. Under rootle
 
 **Why this one.** It is the reference capture tool, its file format (pcapng) is read by every analysis tool, and it runs headless. tcpdump captures equally well but has fewer stop conditions; dumpcap, which tshark uses underneath, can be called directly if a profile needs only the raw capture [5].
 
-**Gate class.** `capture`. Every capture needs an approval (a signed approval for the exact call, or a standing approval in the signed scope), and the call's target must match a segment listed under `capture:` in the scope as well as the scope's targets. The call names one host on the segment, usually the sensor's own address on the mirrored network; ranges stay in the scope.
+**Gate class.** `capture`. Every capture needs an approval (a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it), and the call's target must match a segment listed under `capture:` in the scope as well as the scope's targets. The call names one host on the segment, usually the sensor's own address on the mirrored network; ranges stay in the scope.
 
 **Typed action and parsed fields.**
 

@@ -83,7 +83,7 @@ target:        [host]
 lane / tool:   [lane] / [tool] [profile]
 arguments:     [resolved arguments, or the profile and argument hash]
 args_sha256:   [hash]
-approval:      [per-call approval id / standing approval / none needed for this class]
+approval:      [signed / batch / standing / autonomous / none]  [approval or batch id when signed]
 expected:      [what a vulnerable system returns]
 evidence:      [evidence hashes]
 ```

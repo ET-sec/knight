@@ -67,6 +67,9 @@ def _approve(args: argparse.Namespace) -> int:
         out = Path(args.out)
         out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
         ranks = ", ".join(str(i["rank"]) for i in signed["items"])
+        # Name every job the one signature covers, so nothing is approved unseen.
+        for i in signed["items"]:
+            print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
     if args.ranks or args.run_id:
@@ -86,8 +89,10 @@ def _check(args: argparse.Namespace) -> int:
     verified = audit.apply_halt(scope.verify(Path(args.scope), Path(args.pub)))
     call = approval.load_json(Path(args.call), "call")
     # An approval only reaches the gate through --approval, after its signature
-    # checks out. Anything under `approval` in the call file is discarded.
+    # checks out. Anything under `approval` in the call file is discarded, and
+    # so is `planned`, which only `knight run` sets for a claimed plan call.
     call.pop("approval", None)
+    call.pop("planned", None)
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub))
@@ -283,7 +288,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         d = e["data"]
         basis = d.get("approval_basis")
         # Work that ran without a signature for it is named, so nothing auto-approved hides.
-        how = f"  approved: {t(basis)}" if basis in ("signed", "standing", "autonomous") else ""
+        how = f"  approved: {t(basis)}" if basis in ("signed", "batch", "standing", "autonomous") else ""
         print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
@@ -458,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--plan", help="the plan file `knight plan` wrote; signs one batch over its ranks after checking it is recorded and current")
     approve.add_argument("--pub", help="the operator's public key, to verify the scope and the plan (with --plan)")
     approve.add_argument("--run-id", help="the run the batch is for (with --plan)")
-    approve.add_argument("--ranks", help="comma-separated ranks to approve (with --plan; default every rank)")
+    approve.add_argument("--ranks", help="ranks to approve, for example 1,3 (with --plan; default every rank)")
     approve.add_argument(
         "--ttl",
         type=int,
