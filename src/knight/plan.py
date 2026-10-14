@@ -42,7 +42,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, graph, run, scope
+from knight import audit, gate, graph, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -394,7 +394,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
             g = graph.build(engagement)
         except graph.GraphError as exc:
             raise PlanError(str(exc)) from exc
-    recorded = {
+    recorded: dict[str, Any] = {
         "scope": scope.unverified(verified),
         "scope_signature": signature,
         "graph": {"nodes": g["nodes"], "edges": g["edges"]},
@@ -403,7 +403,10 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
     }
-    return _assemble(engagement, recorded)
+    doc = _assemble(engagement, recorded)
+    # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
+    doc["recorded"]["gate_preflight"] = preflight(doc, verified)
+    return doc
 
 
 def _open_folder(parent_fd: int, name: str, where: Path) -> int:
@@ -422,6 +425,34 @@ def _open_folder(parent_fd: int, name: str, where: Path) -> int:
         os.close(fd)
         raise PlanError(f"{where} can be read or written by other users; make it owner-only (chmod 700)")
     return fd
+
+
+def policy_sha256() -> str:
+    """The gate's policy and catalog as this machine has them, so a plan names the rules it was checked against."""
+    root = repo_root()
+    digest = hashlib.sha256()
+    for part in sorted([root / "policy" / "gate.rego", *sorted((root / "catalog").glob("*.yaml"))]):
+        digest.update(part.relative_to(root).as_posix().encode() + b"\0" + part.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def preflight(doc: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
+    """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
+
+    The ranking is computed from the planner's copy of the gate's rules, which
+    keeps it reproducible with no gate and no clock. This asks the gate itself,
+    the one authority, so a drift between the two copies stops planning
+    instead of producing a plan whose jobs the gate would refuse.
+    """
+    for c in doc["candidates"]:
+        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]}
+        try:
+            decision = gate.ask(call, verified)
+        except scope.ScopeError as exc:
+            raise PlanError(f"the gate could not be asked about {c['key']}: {exc}") from exc
+        if not decision.allow:
+            raise PlanError(f"the gate refuses candidate {c['key']}, so the planner and the gate disagree and no plan is made: {'; '.join(decision.reasons)}")
+    return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"])}
 
 
 def write(doc: dict[str, Any]) -> Path:
@@ -531,18 +562,18 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     try:
         now = graph.build(engagement)
     except graph.GraphError as exc:
-        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0}
+        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     length = now["chain_head"]["seq"] + 1 if now["chain_head"] else 0
     if head is None:
         if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"]:
-            return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": length}
-        return {"problems": [], "behind": length}
+            return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": length, "newer": []}
+        return {"problems": [], "behind": length, "newer": _newer(engagement, 0)}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
-        return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0}
+        return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
         g = graph.build(engagement, upto=head["seq"])
     except graph.GraphError as exc:
-        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0}
+        return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     problems = []
     if g["chain_head"] != head:
         problems.append(f"audit chain entry {head['seq']} is not the one the plan was built from")
@@ -550,4 +581,24 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
     if g["done"] != recorded["done"]:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
-    return {"problems": problems, "behind": length - head["seq"] - 1}
+    return {"problems": problems, "behind": length - head["seq"] - 1, "newer": _newer(engagement, head["seq"] + 1)}
+
+
+def _newer(engagement: str, start: int) -> list[str]:
+    """One line per audit chain entry from `start` on: what happened after the plan was made."""
+    lines = []
+    for e in audit.read(engagement)[start:]:
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        what = " ".join(str(d.get(k)) for k in ("status", "lane", "tool", "target") if d.get(k)) or str(d.get("reason") or d.get("lane") or "")
+        lines.append(f"entry {e.get('seq')}: {e.get('kind')} {what}".rstrip())
+    return lines
+
+
+def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
+    """The plan's candidates as calls for `knight run --calls`, each carrying its rank so they start in plan order."""
+    if not graph.RUN_ID.fullmatch(run_id) or run_id in (".", ".."):
+        raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
+    return [
+        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"]}
+        for c in doc["candidates"]
+    ]

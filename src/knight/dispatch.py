@@ -7,22 +7,41 @@ limit per target, so ten workers do not open ten scans against the same host
 at once. A halt stops every worker's next call, and `knight halt` kills what
 is already running.
 
+Calls start in priority order: a call carrying `rank` (1 is first, as
+`knight plan` numbers its candidates) starts before any call ranked lower,
+and calls without a rank start after every ranked call, in the order given.
+
+A decoy is an interrupt, not a priority. When the gate refuses a call because
+its target or address is a flagged decoy, that call's lane stops at once: the
+stop is written to the audit chain, every running container in the lane is
+killed, and every call in the lane still waiting is refused without running.
+Other lanes go on.
+
 This is the solo form of the team mode design, where runners on many
-machines pull jobs from one Postgres queue (architecture.md, scaling).
+machines pull jobs from one Postgres queue ordered by priority
+(architecture.md, scaling).
 """
 
 from __future__ import annotations
 
+import heapq
 import threading
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from knight import credential, run
+from knight import audit, credential, run
 
 MAX_WORKERS = 32
+# The gate's reason when a target or its address is a flagged decoy (policy/gate.rego).
+DECOY = "is flagged as a decoy, lane stops"
+UNRANKED = 1 << 62
+
+
+def _rank(call: dict[str, Any]) -> int:
+    rank = call.get("rank")
+    return rank if type(rank) is int and rank >= 1 else UNRANKED
 
 
 def _key(call: dict[str, Any]) -> str:
@@ -39,7 +58,7 @@ def execute_many(
     allow_rootful: bool = False,
     recheck: Callable[[], dict[str, Any]] | None = None,
 ) -> list[run.Result]:
-    """Run every call; results come back in the order the calls were given."""
+    """Run every call in priority order; results come back in the order the calls were given."""
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
     if not 1 <= per_target <= workers:
@@ -62,7 +81,7 @@ def execute_many(
                     return run.Result("refused", dict(call), reasons=[str(exc)])
             try:
                 return run.execute(
-                    call,
+                    {k: v for k, v in call.items() if k != "rank"},
                     verified_scope,
                     public_key,
                     approval_doc=approval_doc if isinstance(approval_doc, dict) else None,
@@ -72,8 +91,62 @@ def execute_many(
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
 
+    queue = [(_rank(c), n) for n, c in enumerate(calls)]
+    heapq.heapify(queue)
+    results: list[run.Result | None] = [None] * len(calls)
+    stopped: dict[str, str] = {}
+
+    def stop_lane(lane: str, n: int, result: run.Result) -> None:
+        with guard:
+            if lane in stopped:
+                return
+            stopped[lane] = f"lane {lane} stopped: call {n} reached a flagged decoy ({result.call.get('target')})"
+        if not engagement:
+            return
+        try:
+            killed, kill_error = audit.stop_containers(engagement, lane), None
+        except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
+            killed, kill_error = [], f"{type(exc).__name__}: {exc}"
+        # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
+        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
+
+    failure: list[str] = []
+
+    def worker() -> None:
+        try:
+            pull()
+        except Exception as exc:  # noqa: BLE001 - fail closed: every worker stops and the rest are refused
+            with guard:
+                failure.append(f"{type(exc).__name__}: {exc}")
+
+    def pull() -> None:
+        while True:
+            with guard:
+                if not queue or failure:
+                    return
+                _, n = heapq.heappop(queue)
+                lane = str(calls[n].get("lane", ""))
+                why = stopped.get(lane)
+            if why is not None:
+                results[n] = run.Result("refused", dict(calls[n]), reasons=[why])
+                continue
+            result = one(calls[n])
+            results[n] = result
+            if result.status == "refused" and any(DECOY in r for r in result.reasons):
+                stop_lane(lane, n, result)
+
+    def drain() -> None:
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(workers, len(calls)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
     if cred is None:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(one, calls))
-    with credential.Renewer(cred), ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(one, calls))
+        drain()
+    else:
+        with credential.Renewer(cred):
+            drain()
+    # A call no worker answered is refused with the reason, never dropped.
+    why = f"not run: the dispatcher stopped ({failure[0]})" if failure else "not run: the dispatcher stopped"
+    return [r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why]) for n, r in enumerate(results)]

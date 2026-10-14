@@ -145,13 +145,16 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
     return verified_scope
 
 
-def stop_containers(engagement: str) -> list[str]:
-    """Kill every running container labelled with this engagement. Returns their ids."""
+def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
+    """Kill every running container labelled with this engagement, or with this engagement and lane. Returns their ids."""
     docker = shutil.which("docker")
     if docker is None:
         return []
+    filters = ["--filter", f"label=knight.engagement={engagement}"]
+    if lane is not None:
+        filters += ["--filter", f"label=knight.lane={lane}"]
     found = subprocess.run(
-        [docker, "ps", "-q", "--filter", f"label=knight.engagement={engagement}"],
+        [docker, "ps", "-q", *filters],
         capture_output=True, text=True, timeout=10, check=False,
     )
     ids = found.stdout.split()

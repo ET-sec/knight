@@ -154,7 +154,7 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str) -> list[str]:
+def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "") -> list[str]:
     docker = shutil.which("docker")
     if docker is None:
         raise RunError("`docker` is not on PATH")
@@ -162,6 +162,7 @@ def container_argv(prof: profile.Profile, argv: list[str], network: str, name: s
         docker, "run", "--rm", "--name", name,
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
+        "--label", f"knight.lane={lane}",
         "--network", network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
@@ -291,14 +292,14 @@ def execute(
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     try:
-        guard.start(address, network, guard_name, call["run_id"], call["engagement"])
+        guard.start(address, network, guard_name, call["run_id"], call["engagement"], call["lane"])
     except guard.GuardError as exc:
         return refuse([str(exc)])
     extra["egress"] = {"network": network, "allowed": address}
     started = time.monotonic()
     try:
         proc = _container(
-            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"]),
+            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], call["lane"]),
             name,
             int(prof.data.get("timeout_seconds", 1800)),
         )

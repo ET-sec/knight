@@ -153,3 +153,144 @@ def test_real_batch_against_the_lab(signed, tmp_path, monkeypatch):
     assert audit.verify(audit.chain_path("lab-001")) == 5
     assert audit.read("lab-001")[0]["kind"] == "credential_issue"
     print(f"batch of 4 took {time.monotonic() - started:.1f}s")
+
+
+# --- priority and the decoy interrupt ------------------------------------------------
+
+
+class Recorder:
+    """Stands in for run.execute: records start order and refuses decoys the way the gate does."""
+
+    def __init__(self, decoys=(), seconds=0.0):
+        self.started = []
+        self.decoys = set(decoys)
+        self.seconds = seconds
+        self.lock = threading.Lock()
+
+    def __call__(self, c, *args, **kwargs):
+        with self.lock:
+            self.started.append(c["run_id"])
+        assert "rank" not in c  # the harness never sees the planner's rank
+        time.sleep(self.seconds)
+        if c["target"] in self.decoys:
+            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'])
+        return run.Result("done", dict(c))
+
+
+def ranked(target, n, rank=None, lane="scout"):
+    c = dict(call(target, n), lane=lane)
+    if rank is not None:
+        c["rank"] = rank
+    return c
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    return tmp_path / "home"
+
+
+def test_calls_start_in_rank_order_and_unranked_calls_last(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    calls = [ranked("a.lab.test", 0), ranked("b.lab.test", 1, rank=3), ranked("c.lab.test", 2, rank=1), ranked("d.lab.test", 3), ranked("e.lab.test", 4, rank=2)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1)
+    assert rec.started == ["r2", "r4", "r1", "r0", "r3"]
+    assert [r.call["run_id"] for r in results] == ["r0", "r1", "r2", "r3", "r4"]  # results keep the given order
+
+
+@pytest.mark.parametrize("rank", [0, -1, True, 1.0, "1", None])
+def test_a_rank_that_is_not_a_positive_whole_number_counts_as_unranked(monkeypatch, rank):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    calls = [dict(ranked("a.lab.test", 0), rank=rank), ranked("b.lab.test", 1, rank=5)]
+    dispatch.execute_many(calls, {}, Path("x"), workers=1)
+    assert rec.started == ["r1", "r0"]
+
+
+def test_a_decoy_stops_its_lane_and_only_its_lane(monkeypatch, home):
+    rec = Recorder(decoys={"lure.lab.test"})
+    killed = []
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append((engagement, lane)) or ["c1"])
+    calls = [
+        ranked("lure.lab.test", 0, rank=1),
+        ranked("a.lab.test", 1, rank=2),
+        ranked("b.lab.test", 2, rank=3, lane="web"),
+        ranked("c.lab.test", 3, rank=4),
+    ]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert rec.started == ["r0", "r2"]  # the other scout calls never ran; web went on
+    assert [r.status for r in results] == ["refused", "refused", "done", "refused"]
+    assert results[1].reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    assert killed == [("lab-001", "scout")]
+    stops = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]
+    assert len(stops) == 1 and stops[0]["data"]["lane"] == "scout" and stops[0]["data"]["containers_killed"] == ["c1"]
+
+
+def test_two_decoys_in_one_lane_stop_it_once(monkeypatch, home):
+    rec = Recorder(decoys={"l1.lab.test", "l2.lab.test"}, seconds=0.05)
+    monkeypatch.setattr(run, "execute", rec)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = [ranked("l1.lab.test", 0, rank=1), ranked("l2.lab.test", 1, rank=1)]
+    dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=2)
+    assert len([e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"]) == 1
+
+
+def test_an_ordinary_refusal_does_not_stop_the_lane(monkeypatch):
+    def refuse_first(c, *a, **k):
+        if c["run_id"] == "r0":
+            return run.Result("refused", dict(c), reasons=['target "x" is not in scope'])
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", refuse_first)
+    results = dispatch.execute_many([ranked("x", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {}, Path("x"), workers=1)
+    assert [r.status for r in results] == ["refused", "done"]
+
+
+def test_a_failed_kill_is_recorded_and_the_lane_still_stops(monkeypatch, home):
+    def boom(engagement, lane=None):
+        raise RuntimeError("docker vanished")
+
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", boom)
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[1].reasons[0].startswith("lane scout stopped")
+    stop = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"][0]["data"]
+    assert stop["kill_error"] == "RuntimeError: docker vanished" and stop["containers_killed"] == []
+
+
+def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
+    real = audit.append
+
+    def cannot_write(engagement, kind, data):
+        if kind == "lane_stopped":
+            raise OSError("disk full")
+        return real(engagement, kind, data)
+
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(audit, "append", cannot_write)
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert len(results) == 2
+    assert results[1].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
+
+
+def test_stop_containers_can_filter_by_lane(monkeypatch):
+    seen = []
+
+    class Proc:
+        stdout = ""
+
+    monkeypatch.setattr(audit.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(audit.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    audit.stop_containers("lab-001", "scout")
+    audit.stop_containers("lab-001")
+    assert seen[0][-4:] == ["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]
+    assert seen[1][-2:] == ["--filter", "label=knight.engagement=lab-001"]
+
+
+def test_a_decoy_with_no_engagement_still_stops_the_lane(monkeypatch):
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {}, Path("x"), workers=1)
+    assert results[1].reasons[0].startswith("lane scout stopped")

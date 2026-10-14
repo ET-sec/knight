@@ -84,7 +84,7 @@ def docker(monkeypatch):
     fake.guards = []
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement: fake.guards.append((address, network, name)) or name)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, name)) or name)
     monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])

@@ -215,7 +215,7 @@ def _plan(args: argparse.Namespace) -> int:
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
     if args.check:
-        if args.engagement or args.scope or args.config:
+        if args.engagement or args.scope or args.config or args.calls_out or args.run_id:
             raise plan.PlanError("--check reads everything from the plan file; give only --pub with it")
         try:
             doc = json.loads(Path(args.check).read_text(encoding="utf-8"))
@@ -235,12 +235,20 @@ def _plan(args: argparse.Namespace) -> int:
         else:
             print("  graph and jobs done match the audit chain at the plan's head")
             if chained["behind"]:
-                print(f"  stale: the audit chain has {chained['behind']} newer entries; run knight plan again for a current plan")
+                # A plan that reproduces can still be out of date; nothing may act on it until it is made again.
+                print(f"stale: the audit chain has {chained['behind']} entries newer than this plan; run knight plan again")
+                for line in chained["newer"]:
+                    print(f"  {t(line)}")
+                return 3
         return 0
     if not args.engagement or not args.scope:
         raise plan.PlanError("give an engagement and --scope, or --check with a plan file")
+    if bool(args.calls_out) != bool(args.run_id):
+        raise plan.PlanError("--calls-out and --run-id go together")
     doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
     path = plan.write(doc)
+    if args.calls_out:
+        Path(args.calls_out).write_text(json.dumps(plan.calls(doc, args.run_id), indent=2) + "\n", encoding="utf-8")
     if args.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:
@@ -254,6 +262,8 @@ def _plan(args: argparse.Namespace) -> int:
         if not doc["candidates"]:
             print("  no candidate jobs: every rule in this version is satisfied")
         print(f"record: {path}")
+        if args.calls_out:
+            print(f"calls: {args.calls_out} ({len(doc['candidates'])}, ranked; run them with knight run --calls)")
     return 0 if doc["candidates"] else 1
 
 
@@ -364,7 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--pub", help="the operator's public key")
     plan_cmd.add_argument("--config", help="planner weights (default config/knight.toml)")
     plan_cmd.add_argument("--json", action="store_true", help="print the whole plan with its recorded inputs")
-    plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference")
+    plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference; exit 3 when it is stale")
+    plan_cmd.add_argument("--calls-out", metavar="FILE", help="also write the ranked candidates as calls for knight run --calls")
+    plan_cmd.add_argument("--run-id", help="the run id the written calls carry")
     plan_cmd.set_defaults(func=_plan)
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")

@@ -124,19 +124,19 @@ def test_spellings_of_one_target_are_one_job(home, tmp_path, keys):
     assert keys_of(doc) == [f"scout/nmap/top1000/{TARGET}"]
 
 
-def test_ranges_exclusions_and_decoys_are_skipped_with_the_reason(home, tmp_path, keys):
-    path = signed(
-        tmp_path,
-        keys,
-        targets=["10.0.0.0/24", "10.0.0.5", "10.9.0.7", "kept.lab.test", "gone.lab.test", "lure.lab.test", "a/b"],
-        excluded=["10.0.0.0/28", "GONE.lab.test"],
-        flagged_decoys=["lure.lab.test."],
+def test_ranges_exclusions_and_decoys_are_skipped_with_the_reason():
+    # The rules alone: a self_owned scope cannot hold ranges, so the gate preflight is not involved here.
+    doc = plain(
+        {
+            "targets": ["127.0.0.0/24", "127.0.0.5", "127.9.0.7", "kept.lab.test", "gone.lab.test", "lure.lab.test", "a/b"],
+            "excluded": ["127.0.0.0/28", "GONE.lab.test"],
+            "flagged_decoys": ["lure.lab.test."],
+        }
     )
-    doc = plan.make("lab-001", path, keys[1])
-    assert keys_of(doc) == ["scout/nmap/top100/10.9.0.7", "scout/nmap/top100/kept.lab.test"]
+    assert keys_of(doc) == ["scout/nmap/top100/127.9.0.7", "scout/nmap/top100/kept.lab.test"]
     assert doc["skipped"] == [
-        {"entry": "10.0.0.0/24", "why": "a range needs host discovery, which no rule in this version does"},
-        {"entry": "10.0.0.5", "why": "excluded by the scope"},
+        {"entry": "127.0.0.0/24", "why": "a range needs host discovery, which no rule in this version does"},
+        {"entry": "127.0.0.5", "why": "excluded by the scope"},
         {"entry": "a/b", "why": "not a host name, an IP address or a range"},
         {"entry": "gone.lab.test", "why": "excluded by the scope"},
         {"entry": "lure.lab.test", "why": "flagged as a decoy by the scope"},
@@ -180,8 +180,8 @@ def test_the_highest_tier_wins_and_ranges_name_ip_assets(home, tmp_path, keys):
     path = signed(
         tmp_path,
         keys,
-        targets=["10.1.0.4"],
-        assets=[{"target": "10.1.0.4", "tier": "low"}, {"target": "10.1.0.0/24", "tier": "crown_jewel"}],
+        targets=["127.1.0.4"],
+        assets=[{"target": "127.1.0.4", "tier": "low"}, {"target": "127.1.0.0/24", "tier": "crown_jewel"}],
     )
     assert plan.make("lab-001", path, keys[1])["candidates"][0]["factors"]["tier"] == "crown_jewel"
 
@@ -487,13 +487,13 @@ def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys)
 
 
 def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
-    path = signed(tmp_path, keys, targets=["10.0.0.0/24", TARGET])
+    path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
     assert "rules scout-1  advisor off" in out
     assert f"    1  0.333334  cost 1   scout/nmap/top100/{TARGET}" in out
     assert "0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.first-look: no scan of this target yet" in out
-    assert "skipped 10.0.0.0/24: a range needs host discovery" in out
+    assert "skipped lure.lab.test: flagged as a decoy by the scope" in out
 
 
 def test_cli_json_prints_the_whole_plan(home, tmp_path, keys, capsys):
@@ -547,22 +547,24 @@ live = pytest.mark.skipif(
 
 @live
 def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
-    """The selector closes the loop: its top job runs, the next plan moves on, and both plans reproduce."""
+    """The selector closes the loop: its ranked calls run in order, the next plan moves on, and the old plan reads as stale."""
     from knight import lab
 
     lab.up()
     path = signed(tmp_path, keys, limits={"requests_per_second_per_target": 5})
-    first = plan.make("lab-001", path, keys[1])
-    assert first["selected"] == f"scout/nmap/top100/{TARGET}"
-    top = first["candidates"][0]
-    call = {"engagement": "lab-001", "run_id": "plan-live", "lane": top["lane"], "tool": top["tool"], "target": top["target"], "inputs": top["inputs"]}
-    (tmp_path / "call.json").write_text(json.dumps(call))
-    assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--call", str(tmp_path / "call.json")]) == 0
+    base = ["--scope", str(path), "--pub", str(keys[1])]
+    calls_file = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", *base, "--calls-out", str(calls_file), "--run-id", "plan-live"]) == 0
+    first = Path(capsys.readouterr().out.split("record: ")[1].split()[0])
+    assert json.loads(calls_file.read_text())[0]["target"] == TARGET
+    assert cli.main(["run", *base, "--calls", str(calls_file)]) == 0
     second = plan.make("lab-001", path, keys[1])
     assert second["selected"] == f"scout/nmap/top1000/{TARGET}"
     assert any(n["kind"] == "service" and n["port"] == 3000 for n in second["recorded"]["graph"]["nodes"])
-    for doc in (first, second):
-        assert plan.check(doc, keys[1]) == []
+    assert plan.check(second, keys[1]) == [] and plan.against_chain(second)["behind"] == 0
+    capsys.readouterr()
+    assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
+    assert "stale:" in capsys.readouterr().out
 
 
 # --- found in review -------------------------------------------------------------
@@ -575,10 +577,10 @@ def plain(sc, done=(), w=None):
 
 
 def test_an_address_recorded_for_an_excluded_name_is_not_proposed(home, tmp_path, keys):
-    path = signed(tmp_path, keys, targets=["10.20.0.7", "a.lab.test"], excluded=["db.internal"], resolved={"DB.internal.": ["10.20.0.7"]})
+    path = signed(tmp_path, keys, targets=["127.20.0.7", "a.lab.test"], excluded=["db.internal"], resolved={"DB.internal.": ["127.20.0.7"]})
     doc = plan.make("lab-001", path, keys[1])
     assert keys_of(doc) == ["scout/nmap/top100/a.lab.test"]
-    assert doc["skipped"] == [{"entry": "10.20.0.7", "why": "excluded by the scope"}]
+    assert doc["skipped"] == [{"entry": "127.20.0.7", "why": "excluded by the scope"}]
 
 
 def test_an_address_recorded_for_a_decoy_name_is_not_proposed():
@@ -887,8 +889,10 @@ def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, caps
     scan("top100")
     record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
     scan("top1000")
-    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
-    assert "stale: the audit chain has 1 newer entries; run knight plan again" in capsys.readouterr().out
+    assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 3
+    out = capsys.readouterr().out
+    assert "stale: the audit chain has 1 entries newer than this plan; run knight plan again" in out
+    assert f"  entry 1: call done scout nmap {TARGET}" in out
     assert plan.against_chain(json.loads(record.read_text()))["behind"] == 1
 
 
@@ -902,7 +906,7 @@ def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
 def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
-    assert plan.against_chain(doc) == {"problems": [], "behind": 1}
+    assert plan.against_chain(doc) == {"problems": [], "behind": 1, "newer": [f"entry 0: call done scout nmap {TARGET}"]}
     audit.chain_path("lab-001").write_text("[]\n")
     assert plan.against_chain(doc)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs")
 
@@ -914,6 +918,8 @@ def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys)
         ({"flagged_decoys": ["0127.0.0.5"]}, "the exclusion or decoy entry '0127.0.0.5'"),
         ({"excluded": ["[2001:db8::1]"]}, "the exclusion or decoy entry '[2001:db8::1]'"),
         ({"excluded": [7]}, "the exclusion or decoy entry 7"),
+        ({"excluded": ["127.0.0.256"]}, "the exclusion or decoy entry '127.0.0.256'"),
+        ({"excluded": ["127.0.0.1/33"]}, "the exclusion or decoy entry '127.0.0.1/33'"),
         ({"excluded": "a.lab.test"}, "must both be lists"),
         ({"resolved": []}, "resolved must be a map"),
         ({"resolved": {"db.lab.test": "10.0.0.1"}}, "are not a list"),
@@ -985,3 +991,75 @@ def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
     (home / "plans").write_text("not a folder")
     with pytest.raises(plan.PlanError, match="cannot open"):
         plan.write(doc)
+
+
+# --- the gate preflight and calls for the runner -------------------------------------
+
+
+def test_every_plan_names_the_gate_that_approved_its_candidates(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["recorded"]["gate_preflight"] == {"policy_sha256": plan.policy_sha256(), "candidates_allowed": 1}
+    assert "gate_preflight" not in plan._body(doc)  # it records who checked, not part of the decision
+    assert plan.check(doc, keys[1]) == []
+
+
+def test_a_gate_that_refuses_a_candidate_stops_planning(home, tmp_path, keys, monkeypatch):
+    from knight import gate
+
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: gate.Decision(False, ["a rule the planner does not know"]))
+    with pytest.raises(plan.PlanError, match=f"the gate refuses candidate scout/nmap/top100/{TARGET}, so the planner and the gate disagree and no plan is made: a rule the planner does not know"):
+        plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert not (home / "plans").exists()
+
+
+def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkeypatch):
+    def no_opa(call, verified):
+        raise scope.ScopeError("Open Policy Agent (`opa`) is not on PATH")
+
+    monkeypatch.setattr(plan.gate, "ask", no_opa)
+    with pytest.raises(plan.PlanError, match="the gate could not be asked about"):
+        plan.make("lab-001", signed(tmp_path, keys), keys[1])
+
+
+def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, monkeypatch):
+    from knight import gate
+
+    asked = []
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
+    plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}, True)]
+
+
+def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "policy").mkdir(parents=True)
+    (root / "catalog").mkdir()
+    (root / "policy" / "gate.rego").write_text("package a")
+    (root / "catalog" / "tools.yaml").write_text("a: 1")
+    monkeypatch.setattr(plan, "repo_root", lambda: root)
+    first = plan.policy_sha256()
+    (root / "catalog" / "tools.yaml").write_text("a: 2")
+    assert plan.policy_sha256() != first
+
+
+def test_calls_out_writes_ranked_calls_the_runner_takes_in_order(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"])
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r9"]) == 0
+    calls = json.loads(out.read_text())
+    assert [(c["target"], c["rank"], c["run_id"]) for c in calls] == [("a.lab.test", 1, "r9"), ("b.lab.test", 2, "r9")]
+    assert "calls: " in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("argv", [["--calls-out", "x.json"], ["--run-id", "r1"]])
+def test_calls_out_and_run_id_go_together(home, tmp_path, keys, capsys, argv):
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), *argv]) == 2
+    assert "go together" in capsys.readouterr().err
+
+
+def test_a_bad_run_id_is_refused(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    for bad in ("..", "a/b", ""):
+        with pytest.raises(plan.PlanError, match="run id"):
+            plan.calls(doc, bad)

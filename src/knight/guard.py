@@ -67,7 +67,7 @@ def ensure_egress_network() -> None:
         subprocess.run([docker, "network", "create", EGRESS_NETWORK], capture_output=True, check=False)
 
 
-def start(address: str, network: str, name: str, run_id: str, engagement: str) -> str:
+def start(address: str, network: str, name: str, run_id: str, engagement: str, lane: str = "") -> str:
     """Start a guard open only to `address`; return its name once its firewall is in place."""
     docker, tag = _docker(), ensure_image()
     if network == EGRESS_NETWORK:
@@ -78,6 +78,7 @@ def start(address: str, network: str, name: str, run_id: str, engagement: str) -
             "--label", f"knight.run={run_id}",
             "--label", f"knight.engagement={engagement}",
             "--label", "knight.role=guard",
+            "--label", f"knight.lane={lane}",
             "--network", network,
             "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
             "--security-opt", "no-new-privileges:true",
