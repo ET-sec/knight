@@ -82,9 +82,10 @@ class FakeDocker:
 def docker(monkeypatch):
     fake = FakeDocker()
     fake.guards = []
+    fake.guard_lanes = []
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, name)) or name)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or name)
     monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
@@ -524,3 +525,46 @@ def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploi
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: run.execute(dict(SCAN), verified[0], verified[2], approval_doc=dict(signed)), range(2)))
     assert sorted(r.status for r in results) == ["done", "refused"]
+
+
+# --- lane stops ---------------------------------------------------------------------
+
+
+def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: "lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)")
+    assert result.status == "refused" and result.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    # Only the name lookup ran; no guard and no tool container started.
+    assert docker.guards == [] and len(docker.calls) == 1 and "-sL" in docker.calls[0]
+
+
+def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
+    answers = iter([None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
+    assert result.status == "halted"
+    assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
+
+
+def test_tool_and_guard_containers_carry_the_lane(verified, home, docker):
+    run.execute(dict(SCAN), verified[0], verified[2])
+    tool_cmd = docker.calls[-1]
+    assert "knight.lane=scout" in tool_cmd
+    assert docker.guard_lanes == ["scout"]
+
+
+@needs_opa
+def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
+    path = tmp_path / "decoy.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["flagged_decoys"] = ["juice-shop.lab.test"]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "d.key", tmp_path / "d.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    result = run.execute(dict(SCAN), scope.verify(path, public), public)
+    assert result.status == "refused" and result.stop_lane is True
+
+
+@needs_opa
+def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker):
+    result = run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2])
+    assert result.status == "refused" and result.stop_lane is False

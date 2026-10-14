@@ -586,6 +586,16 @@ deny contains msg if {
 	msg := sprintf("target %q is explicitly excluded", [input.target])
 }
 
+# A decoy stops the whole lane, not just this call. The runner reads this
+# value, never the wording of a reason, because reasons quote the target and
+# a target name could carry the same words.
+stop_lane if {
+	present("target")
+	target_is_decoy
+}
+
+stop_lane if address_is_decoy(resolved_address)
+
 deny contains msg if {
 	present("target")
 	target_is_decoy

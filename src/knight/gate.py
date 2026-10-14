@@ -22,6 +22,8 @@ from knight.scope import ScopeError
 class Decision:
     allow: bool
     reasons: list[str]
+    # The gate's own verdict that this call reached a flagged decoy, so its lane stops.
+    stop_lane: bool = False
 
 
 def is_ip_literal(value: str) -> bool:
@@ -71,4 +73,4 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
         value = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
     except (ValueError, KeyError, IndexError):
         return Decision(False, ["gate returned no decision"])
-    return Decision(value.get("allow") is True, sorted(value.get("deny", [])))
+    return Decision(value.get("allow") is True, sorted(value.get("deny", [])), value.get("stop_lane") is True)

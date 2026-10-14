@@ -36,6 +36,7 @@ import os
 import re
 import stat
 import tomllib
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
@@ -386,6 +387,18 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         raise PlanError(f"cannot read the scope, its signature or the key: {exc}") from exc
     if verified.get("engagement") != engagement:
         raise PlanError(f"{scope_path} is for {verified.get('engagement')!r}, not {engagement!r}")
+    # Say plainly why the gate would refuse everything, before the preflight blames the rules.
+    verified = audit.apply_halt(verified)
+    if verified.get("halted") is not False:
+        raise PlanError(f"engagement {engagement!r} is halted; resume it before planning")
+    window = verified.get("window") or {}
+    try:
+        start = datetime.fromisoformat(str(window["start"]).replace("Z", "+00:00"))
+        end = datetime.fromisoformat(str(window["end"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError) as exc:
+        raise PlanError(f"the scope window cannot be read: {exc}") from exc
+    if not start <= datetime.now(UTC) <= end:
+        raise PlanError(f"now is outside the signed window {window['start']} to {window['end']}; no call could run")
     if not audit.chain_path(engagement).exists():
         # No call has run yet: plan from the scope alone.
         g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "chain_head": None}
@@ -431,7 +444,9 @@ def policy_sha256() -> str:
     """The gate's policy and catalog as this machine has them, so a plan names the rules it was checked against."""
     root = repo_root()
     digest = hashlib.sha256()
-    for part in sorted([root / "policy" / "gate.rego", *sorted((root / "catalog").glob("*.yaml"))]):
+    # Everything `opa -d catalog` loads, at any depth, plus the gate itself.
+    catalog = [p for p in (root / "catalog").rglob("*") if p.is_file() and p.suffix in (".json", ".yml", ".yaml", ".rego")]
+    for part in sorted([root / "policy" / "gate.rego", *catalog]):
         digest.update(part.relative_to(root).as_posix().encode() + b"\0" + part.read_bytes() + b"\0")
     return digest.hexdigest()
 

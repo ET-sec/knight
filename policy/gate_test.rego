@@ -648,3 +648,20 @@ test_black_box_with_test_accounts_denied if {
 	not allowed_with(recon, s)
 	"a black_box scope cannot also provide material or test accounts" in reasons_with(recon, s)
 }
+
+# --- stop_lane -----------------------------------------------------------------
+
+stops_lane(i) if gate.stop_lane with input as i with data.scope as scope with time.now_ns as noon
+
+test_a_decoy_target_stops_the_lane if stops_lane(object.union(recon, {"target": "KEYCLOAK."}))
+
+test_a_decoy_address_stops_the_lane if {
+	s := object.union(scope, {"flagged_decoys": ["10.20.0.7"]})
+	gate.stop_lane with input as object.union(recon, {"target": "10.20.0.0", "resolved_address": "10.20.0.7"}) with data.scope as s with time.now_ns as noon
+}
+
+test_an_ordinary_refusal_does_not_stop_the_lane if not stops_lane(object.union(recon, {"target": "evil.example"}))
+
+test_a_target_named_like_the_reason_does_not_stop_the_lane if {
+	not stops_lane(object.union(recon, {"target": "x is flagged as a decoy, lane stops"}))
+}

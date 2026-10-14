@@ -245,10 +245,20 @@ def _plan(args: argparse.Namespace) -> int:
         raise plan.PlanError("give an engagement and --scope, or --check with a plan file")
     if bool(args.calls_out) != bool(args.run_id):
         raise plan.PlanError("--calls-out and --run-id go together")
+    if args.calls_out:
+        # Check the destination before anything is planned or written.
+        plan.calls({"engagement": args.engagement, "candidates": []}, args.run_id)
+        out = Path(args.calls_out)
+        if out.exists() or not out.parent.is_dir():
+            raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
     doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
     path = plan.write(doc)
     if args.calls_out:
-        Path(args.calls_out).write_text(json.dumps(plan.calls(doc, args.run_id), indent=2) + "\n", encoding="utf-8")
+        try:
+            with Path(args.calls_out).open("x", encoding="utf-8") as fh:
+                fh.write(json.dumps(plan.calls(doc, args.run_id), indent=2) + "\n")
+        except OSError as exc:
+            raise plan.PlanError(f"cannot write {args.calls_out}: {exc}") from exc
     if args.json:
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:

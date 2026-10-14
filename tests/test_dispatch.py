@@ -173,7 +173,7 @@ class Recorder:
         assert "rank" not in c  # the harness never sees the planner's rank
         time.sleep(self.seconds)
         if c["target"] in self.decoys:
-            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'])
+            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'], stop_lane=True)
         return run.Result("done", dict(c))
 
 
@@ -294,3 +294,97 @@ def test_a_decoy_with_no_engagement_still_stops_the_lane(monkeypatch):
     monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
     results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {}, Path("x"), workers=1)
     assert results[1].reasons[0].startswith("lane scout stopped")
+
+
+def test_a_reason_that_only_reads_like_a_decoy_does_not_stop_the_lane(monkeypatch):
+    def forged(c, *a, **k):
+        if c["run_id"] == "r0":
+            # A target named after the gate's decoy wording: the reason quotes it, the gate's flag is not set.
+            return run.Result("refused", dict(c), reasons=['target "x is flagged as a decoy, lane stops" is not a single host'])
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", forged)
+    results = dispatch.execute_many([ranked("x", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {}, Path("x"), workers=1)
+    assert [r.status for r in results] == ["refused", "done"]
+
+
+def test_a_call_waiting_for_its_target_slot_does_not_start_after_its_lane_stops(monkeypatch, home):
+    gate_open = threading.Event()
+    started = []
+
+    def slow_then_decoy(c, *a, lane_stopped=None, **k):
+        started.append(c["run_id"])
+        if c["target"] == "lure.lab.test":
+            return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True)
+        gate_open.wait(2)
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", slow_then_decoy)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = [ranked("a.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2), ranked("lure.lab.test", 2, rank=3)]
+    timer = threading.Timer(0.3, gate_open.set)
+    timer.start()
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=3, per_target=1)
+    timer.cancel()
+    # r1 waited behind r0 for a.lab.test's slot; the decoy stopped the lane meanwhile, so r1 never started.
+    assert "r1" not in started
+    assert results[1].reasons[0].startswith("lane scout stopped")
+
+
+def test_the_runner_hands_each_call_its_lane_stop_check(monkeypatch, home):
+    seen = []
+
+    def capture(c, *a, lane_stopped=None, **k):
+        seen.append(lane_stopped())
+        return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=c["target"] == "lure.lab.test")
+
+    monkeypatch.setattr(run, "execute", capture)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2, lane="web")], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert seen == [None, None]  # web was never stopped
+
+
+@pytest.mark.parametrize("rank", [dispatch.MAX_RANK + 1, 1 << 63])
+def test_a_rank_past_the_cap_counts_as_unranked(monkeypatch, rank):
+    rec = Recorder()
+    monkeypatch.setattr(run, "execute", rec)
+    dispatch.execute_many([dict(ranked("a.lab.test", 0), rank=rank), ranked("b.lab.test", 1), ranked("c.lab.test", 2, rank=dispatch.MAX_RANK)], {}, Path("x"), workers=1)
+    assert rec.started == ["r2", "r0", "r1"]
+
+
+def test_once_one_worker_fails_no_other_worker_takes_another_call(monkeypatch, home):
+    started = []
+
+    def run_one(c, *a, **k):
+        started.append(c["run_id"])
+        if c["target"] == "lure.lab.test":
+            return run.Result("refused", dict(c), reasons=["decoy"], stop_lane=True)
+        time.sleep(0.3)
+        return run.Result("done", dict(c))
+
+    real = audit.append
+
+    def cannot_write(engagement, kind, data):
+        if kind == "lane_stopped":
+            raise OSError("disk full")
+        return real(engagement, kind, data)
+
+    monkeypatch.setattr(run, "execute", run_one)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(audit, "append", cannot_write)
+    calls = [ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2, lane="web"), ranked("b.lab.test", 2, rank=3, lane="web")]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=2)
+    assert "r2" not in started
+    assert results[2].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
+
+
+def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(monkeypatch):
+    seen = []
+
+    class Proc:
+        stdout = ""
+
+    monkeypatch.setattr(audit.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(audit.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    audit.stop_containers("lab-001", "")
+    assert seen[0][-2:] == ["--filter", "label=knight.lane="]

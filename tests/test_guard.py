@@ -51,8 +51,9 @@ def test_image_tag_follows_the_sources():
 
 def test_guard_runs_with_only_the_capabilities_it_needs(fake):
     f = fake()
-    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001") == "g"
+    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout") == "g"
     cmd = next(c for c in f.calls if c[1] == "run")
+    assert "knight.lane=scout" in cmd
     assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
     assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"] == ["NET_ADMIN", "NET_RAW"]
     assert "--read-only" in cmd and "knight.role=guard" in cmd

@@ -11,8 +11,9 @@ Calls start in priority order: a call carrying `rank` (1 is first, as
 `knight plan` numbers its candidates) starts before any call ranked lower,
 and calls without a rank start after every ranked call, in the order given.
 
-A decoy is an interrupt, not a priority. When the gate refuses a call because
-its target or address is a flagged decoy, that call's lane stops at once: the
+A decoy interrupts the queue. When the gate refuses a call and
+reports `stop_lane` (its target or address is a flagged decoy; the runner
+reads that value, never the wording of a reason), the call's lane stops at once: the
 stop is written to the audit chain, every running container in the lane is
 killed, and every call in the lane still waiting is refused without running.
 Other lanes go on.
@@ -34,14 +35,14 @@ from typing import Any
 from knight import audit, credential, run
 
 MAX_WORKERS = 32
-# The gate's reason when a target or its address is a flagged decoy (policy/gate.rego).
-DECOY = "is flagged as a decoy, lane stops"
-UNRANKED = 1 << 62
+MAX_RANK = 1_000_000
+UNRANKED = MAX_RANK + 1
 
 
 def _rank(call: dict[str, Any]) -> int:
+    """A plan rank from 1 to MAX_RANK; anything else counts as unranked."""
     rank = call.get("rank")
-    return rank if type(rank) is int and rank >= 1 else UNRANKED
+    return rank if type(rank) is int and 1 <= rank <= MAX_RANK else UNRANKED
 
 
 def _key(call: dict[str, Any]) -> str:
@@ -65,15 +66,28 @@ def execute_many(
         raise run.RunError("per_target must be at least 1 and no more than workers")
     limits: dict[str, threading.Semaphore] = defaultdict(lambda: threading.Semaphore(per_target))
     guard = threading.Lock()
+    stopped: dict[str, str] = {}
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
     cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope)) if calls and engagement else None
+
+    def lane_stopped(lane: str) -> Callable[[], str | None]:
+        def why() -> str | None:
+            with guard:
+                return stopped.get(lane)
+
+        return why
 
     def one(call: dict[str, Any]) -> run.Result:
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
+        check = lane_stopped(str(call.get("lane", "")))
         with slot:
+            # The lane may have stopped while this call waited for its target's slot.
+            waited = check()
+            if waited:
+                return run.Result("refused", dict(call), reasons=[waited])
             if cred is not None:
                 try:
                     cred.check()
@@ -87,6 +101,7 @@ def execute_many(
                     approval_doc=approval_doc if isinstance(approval_doc, dict) else None,
                     ledger_path=ledger_path,
                     allow_rootful=allow_rootful,
+                    lane_stopped=check,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
@@ -94,7 +109,6 @@ def execute_many(
     queue = [(_rank(c), n) for n, c in enumerate(calls)]
     heapq.heapify(queue)
     results: list[run.Result | None] = [None] * len(calls)
-    stopped: dict[str, str] = {}
 
     def stop_lane(lane: str, n: int, result: run.Result) -> None:
         with guard:
@@ -132,7 +146,7 @@ def execute_many(
                 continue
             result = one(calls[n])
             results[n] = result
-            if result.status == "refused" and any(DECOY in r for r in result.reasons):
+            if result.stop_lane:
                 stop_lane(lane, n, result)
 
     def drain() -> None:

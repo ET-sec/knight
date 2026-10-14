@@ -1063,3 +1063,118 @@ def test_a_bad_run_id_is_refused(home, tmp_path, keys):
     for bad in ("..", "a/b", ""):
         with pytest.raises(plan.PlanError, match="run id"):
             plan.calls(doc, bad)
+
+
+def test_a_halted_engagement_is_named_as_the_reason_not_planned(home, tmp_path, keys):
+    path = signed(tmp_path, keys)
+    audit.halt("lab-001", "drill", "operator-1")
+    with pytest.raises(plan.PlanError, match="engagement 'lab-001' is halted; resume it before planning"):
+        plan.make("lab-001", path, keys[1])
+
+
+def test_a_halted_scope_is_named_as_the_reason(home, tmp_path, keys):
+    with pytest.raises(plan.PlanError, match="is halted"):
+        plan.make("lab-001", signed(tmp_path, keys, halted=True), keys[1])
+
+
+def test_outside_the_window_is_named_as_the_reason(home, tmp_path, keys):
+    path = signed(tmp_path, keys, window={"start": "2020-01-01T00:00:00Z", "end": "2020-12-31T23:59:59Z"})
+    with pytest.raises(plan.PlanError, match="outside the signed window 2020-01-01T00:00:00Z to 2020-12-31T23:59:59Z"):
+        plan.make("lab-001", path, keys[1])
+
+
+def test_the_policy_hash_covers_nested_catalog_files(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "policy").mkdir(parents=True)
+    (root / "catalog" / "more").mkdir(parents=True)
+    (root / "policy" / "gate.rego").write_text("package a")
+    (root / "catalog" / "more" / "extra.json").write_text("{}")
+    monkeypatch.setattr(plan, "repo_root", lambda: root)
+    first = plan.policy_sha256()
+    (root / "catalog" / "more" / "extra.json").write_text('{"a": 1}')
+    second = plan.policy_sha256()
+    (root / "catalog" / "notes.txt").write_text("not loaded by opa")
+    assert first != second == plan.policy_sha256()
+
+
+@pytest.mark.parametrize("where", ["exists", "nofolder", "folder"])
+def test_calls_out_is_checked_before_planning(home, tmp_path, keys, capsys, where):
+    path = signed(tmp_path, keys)
+    target = {"exists": tmp_path / "scope.yaml", "nofolder": tmp_path / "missing" / "c.json", "folder": tmp_path}[where]
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(target), "--run-id", "r1"]) == 2
+    assert "must be a new file in an existing folder" in capsys.readouterr().err
+    assert not (home / "plans").exists()
+
+
+def test_a_bad_run_id_for_calls_out_is_refused_before_planning(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(tmp_path / "c.json"), "--run-id", ".."]) == 2
+    assert not (home / "plans").exists()
+
+
+def test_a_calls_out_file_that_appears_meanwhile_is_a_refusal(home, tmp_path, keys, capsys, monkeypatch):
+    path = signed(tmp_path, keys)
+    out = tmp_path / "c.json"
+    real = plan.make
+
+    def make_then_race(*a, **k):
+        doc = real(*a, **k)
+        out.write_text("someone else's")
+        return doc
+
+    monkeypatch.setattr(plan, "make", make_then_race)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 2
+    assert out.read_text() == "someone else's"
+
+
+def test_an_unreadable_window_is_a_refusal(home, tmp_path, keys, monkeypatch):
+    path = signed(tmp_path, keys)
+    real = scope.verify
+    monkeypatch.setattr(plan.scope, "verify", lambda p, k: dict(real(p, k), window={"start": "soon"}))
+    with pytest.raises(plan.PlanError, match="the scope window cannot be read"):
+        plan.make("lab-001", path, keys[1])
+
+
+# --- what planted faults showed ---------------------------------------------
+
+
+def test_the_preflight_counts_every_candidate(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys, targets=["a.lab.test", "b.lab.test", "c.lab.test"]), keys[1])
+    assert doc["recorded"]["gate_preflight"]["candidates_allowed"] == 3
+
+
+def test_renaming_a_catalog_file_changes_the_policy_hash(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "policy").mkdir(parents=True)
+    (root / "catalog").mkdir()
+    (root / "policy" / "gate.rego").write_text("package a")
+    (root / "catalog" / "a.yaml").write_text("x: 1")
+    monkeypatch.setattr(plan, "repo_root", lambda: root)
+    first = plan.policy_sha256()
+    (root / "catalog" / "a.yaml").rename(root / "catalog" / "b.yaml")
+    assert plan.policy_sha256() != first
+
+
+def test_newer_lists_exactly_the_entries_after_the_head_with_halt_reasons(home, tmp_path, keys):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    scan("top1000")
+    audit.halt("lab-001", "client asked to pause", "operator-1")
+    audit.append("lab-001", "note", {})
+    assert plan.against_chain(doc)["newer"] == [
+        f"entry 1: call done scout nmap {TARGET}",
+        "entry 2: halt client asked to pause",
+        "entry 3: note",
+    ]
+
+
+def test_written_calls_carry_the_candidate_inputs(home, tmp_path, keys):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert [c["inputs"] for c in plan.calls(doc, "r1")] == [{"port_profile": "top1000"}]
+
+
+@pytest.mark.parametrize("extra", [["--calls-out", "c.json"], ["--run-id", "r1"]])
+def test_check_refuses_calls_out_and_run_id(home, capsys, extra):
+    assert cli.main(["plan", "--check", "p.json", "--pub", "k", *extra]) == 2
+    assert "give only --pub with it" in capsys.readouterr().err

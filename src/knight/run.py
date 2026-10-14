@@ -35,6 +35,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import ipaddress
@@ -57,6 +58,8 @@ class Result:
     call: dict[str, Any]
     reasons: list[str] = field(default_factory=list)
     argv: list[str] = field(default_factory=list)
+    # Set only from the gate's stop_lane value: this call reached a flagged decoy.
+    stop_lane: bool = False
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
@@ -208,7 +211,9 @@ def execute(
     ledger_path: Path | None = None,
     allow_rootful: bool = False,
     dry_run: bool = False,
+    lane_stopped: Callable[[], str | None] | None = None,
 ) -> Result:
+    """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None."""
     call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address")}
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
@@ -241,8 +246,8 @@ def execute(
     if dry_run:
         return Result("dry_run", call, argv=template)
 
-    def refuse(reasons: list[str]) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template)
+    def refuse(reasons: list[str], stop_lane: bool = False) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane)
         result.record = write_record(result, extra)
         return result
 
@@ -257,7 +262,7 @@ def execute(
                 return refuse([f"approval nonce {approval_doc['nonce']} was already used"])
         decision = gate.ask(call, verified_scope)
         if not decision.allow:
-            return refuse(decision.reasons)
+            return refuse(decision.reasons, decision.stop_lane)
         try:
             network = network_for(call["target"])
         except RunError as exc:
@@ -275,7 +280,7 @@ def execute(
         call["resolved_address"] = address
         decision = gate.ask(call, verified_scope)
         if not decision.allow:
-            return refuse(decision.reasons)
+            return refuse(decision.reasons, decision.stop_lane)
         if approval_doc is not None:
             try:
                 # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
@@ -289,6 +294,10 @@ def execute(
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
     if audit.halted(call["engagement"]):
         return refuse(["engagement halted by kill switch before the tool started"])
+    # The last check before anything reaches the network: a lane stopped while this call waited does not start.
+    stopped_why = lane_stopped() if lane_stopped else None
+    if stopped_why:
+        return refuse([stopped_why])
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     try:
@@ -310,8 +319,10 @@ def execute(
     finally:
         guard.stop(guard_name)
     extra["seconds"] = round(time.monotonic() - started, 3)
-    if audit.halted(call["engagement"]):
-        result = Result("halted", call, reasons=["the engagement was halted while the tool ran; its container was killed"], argv=argv, exit_code=proc.returncode)
+    stopped_why = lane_stopped() if lane_stopped else None
+    if audit.halted(call["engagement"]) or stopped_why:
+        why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
+        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode)
         if proc.stdout:
             result.evidence_sha256 = store_evidence(proc.stdout[:MAX_OUTPUT])
         result.record = write_record(result, extra)
