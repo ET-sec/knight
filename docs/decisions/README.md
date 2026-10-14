@@ -18,7 +18,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0010](0010-deterministic-selector.md) | A deterministic selector picks the next job; the model only advises | Accepted |
 | [0011](0011-editions-one-package-three-modes.md) | One package with three setup modes (solo, team, enterprise), with team and enterprise built alongside the core as Track B | Accepted, design only |
 | [0012](0012-team-queue-and-runner-transport.md) | Team mode job queue in Postgres, runners that only pull, mutual TLS on every hop | Accepted, design only |
-| [0013](0013-passkey-approvals.md) | Approvals signed with a passkey, device-bound by default; the ed25519 key stays for the lab and CI | Proposed, design only |
+| [0013](0013-passkey-approvals.md) | Scopes and approvals signed with a passkey and the key file together; synced passkeys in solo mode, device-bound in team and enterprise mode | Accepted, design only |
 
 ## Format
 

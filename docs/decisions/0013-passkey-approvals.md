@@ -1,6 +1,6 @@
-# 0013: Approvals signed with a passkey, device-bound by default
+# 0013: Scopes and approvals signed with a passkey and the key file together; synced passkeys in solo mode, device-bound in team and enterprise mode
 
-Status: proposed, 2026-10-14. Design only: no passkey enrollment, signing or verification is built. The owner decisions at the end must be settled before it is accepted.
+Status: accepted, 2026-10-14. Design only: no passkey enrollment, signing or verification is built. Knight stays private until every milestone is built and tested, so these defaults ship together in the first public release.
 
 Acronyms: Web Authentication (WebAuthn), Fast Identity Online 2 (FIDO2), Client to Authenticator Protocol (CTAP), CBOR Object Signing and Encryption (COSE), relying party (RP), user presence (UP), user verification (UV), backup eligible (BE), backup state (BS), Authenticator Attestation Globally Unique Identifier (AAGUID), Universal Serial Bus (USB), JavaScript Object Notation (JSON), Secure Hash Algorithm 256 (SHA-256), Elliptic Curve Digital Signature Algorithm with P-256 and SHA-256 (ES256), RSA signature with SHA-256 (RS256), Edwards-curve Digital Signature Algorithm (EdDSA), personal identification number (PIN), Trusted Platform Module (TPM), continuous integration (CI), architecture decision record (ADR).
 
@@ -23,7 +23,11 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 
 ## Decision
 
-1. **A second signer kind, never a replacement.** Every signed document (approval, plan batch) carries a `signature` object with a `kind`. `ed25519` is today's signature over the canonical JSON. `webauthn` is a passkey assertion. The ed25519 key stays for the lab, for CI and for machines with no authenticator. Scope signing stays ed25519 in this record.
+0. **A passkey changes what signs, never how often Knight asks.** How often a person is asked stays where it is today: the scope's autonomy level (`ask`, `standing`, `autonomous`), signed plan batches that cover every planned call with one signature, and never-auto effects the scope may lift by name. The user tunes all of these. One touch can approve a whole plan, and under `standing` or `autonomous` planned calls need no touch at all. Knight must never turn into a prompt for every step: the owner nearly stopped using it when it asked that often.
+
+1. **Two signatures together.** Every signed document (scope, approval, plan batch) carries the ed25519 signature it carries today and, once a passkey is enrolled, a passkey assertion over the same canonical bytes. Verify checks both, so a forger needs the key file and the person at the authenticator. The key file alone still works where no person can touch anything: the lab tests, CI, and a machine with no authenticator, when the scope allows it.
+
+   **Setup creates both.** `knight init` generates a fresh ed25519 key pair from the operating system's random source, written readable by its owner only; no two installs share a key. It then enrolls a passkey: in solo mode a synced passkey such as Touch ID through iCloud Keychain, in team and enterprise mode a device-bound credential (a security key or Windows Hello). The user or the organization can change either choice afterwards.
 
 2. **The scope decides who may approve, and with what.** The signed scope gains `approvers`: a list of enrolled credentials, each with a name, credential ID, COSE public key, algorithm, relying party ID and AAGUID, plus `approval_signers: [webauthn]` or `[webauthn, ed25519]`. Because the scope is signed, adding a credential takes a new scope signature. The harness refuses an approval or batch signed by a credential the scope does not list, or by a kind the scope does not allow. A scope with no `approvers` keeps today's behavior, and `knight doctor` warns about it.
 
@@ -46,13 +50,15 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
    - Windows Hello: `python-fido2`'s Windows client, through `webauthn.dll`.
    - Touch ID on macOS, and any authenticator a browser can reach: Knight serves one page on `localhost` with a one-time path, opens the default browser, and the page asks for the assertion and posts it back. The page is a relay only. The challenge is computed and the assertion verified in the command, so a process that takes the port can block an approval but cannot get a different document accepted.
 
-6. **Device-bound by default.** Enrollment (`knight approver add`) refuses a credential with BE set unless the operator passes `--allow-synced`, and the scope records `synced: true` for that credential. Every approval record names the credential and whether it was synced. In practice this means a security key or Windows Hello is device-bound out of the box, while Touch ID through a browser usually creates an iCloud Keychain passkey, which is synced. A device-bound Touch ID key needs either a native helper app or a non-WebAuthn Secure Enclave key; both are listed below as later options.
+6. **Synced in solo mode, device-bound in team and enterprise mode, by default.** Solo setup enrolls a synced passkey and records `synced: true` for it in the scope. Team and enterprise setup refuses any credential with BE set, so approvers use a security key or Windows Hello. Both are defaults the user or organization may change: `knight approver add --device-bound` in solo mode, and an administrator setting to allow synced passkeys in team or enterprise mode, which is recorded in the audit chain. Every approval record and audit entry names the credential and says whether it was synced, so a reviewer always sees which kind was used. A device-bound Touch ID key would need a native helper app or a non-WebAuthn Secure Enclave key; both are listed below as later options.
 
 7. **Attestation is recorded, and required only on request.** When an authenticator returns attestation (a YubiKey's packed attestation), enrollment checks the chain against the vendor root and stores the AAGUID. A scope may set `require_attestation: true`, which team mode is expected to use. Solo mode does not require it, because Apple passkeys return none.
 
 8. **The audit chain keeps the evidence.** Each spent approval's audit entry gains the credential ID, the signer kind, the synced flag and the SHA-256 of the full signature object, so the threat model row "signature and nonce in the audit chain" can move from built for the nonce to built.
 
 9. **No override.** Losing every enrolled authenticator means starting a new engagement ID with a new pin and a newly signed scope ([decision 0008](0008-no-master-override.md)). There is no recovery code that approves anything, and the old engagement stays locked.
+
+10. **The scope gets the passkey assertion too.** Without it, a copied key file could widen an engagement's targets, and free recon calls need no approval. Signing a scope is a once per engagement touch, not a per task one. The first scope of an engagement is signed with the key file and the first passkey assertion together, which writes the pin.
 
 ## Alternatives considered
 
@@ -68,18 +74,19 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 
 ## Consequences
 
-- A copied key file no longer forges exploit class approvals for an engagement that pins passkey approvers, and it cannot add its own approver to that engagement's scope.
+- A copied key file no longer forges approvals or scopes for an engagement that pins passkey approvers: every signature also needs the person at the authenticator, and the file cannot add its own approver or widen the targets.
 - Limit: malware running as the operator on the operator's machine can change Knight's own code or delete the pin file, and nothing in this record stops that. Passkeys make each approval need a person at the authenticator; the integrity of the installed Knight package is a separate problem. Passkeys protect most where approvals travel between machines, as in team mode, where the control plane verifies them.
 - The verifier gains COSE key parsing and three signature algorithms. `cryptography` already provides the primitives; `python-fido2` becomes a dependency of the approve commands only, never of the gate or the harness's verify path.
 - The localhost page brings a browser into the approval path. Browser extensions can tamper with WebAuthn calls (a published 2025 attack), which is one more reason the command verifies the result and shows the document in the terminal.
 - What a passkey proves has limits worth stating in the docs: UV says the authenticator checked a fingerprint, face or PIN. It does not say who the person is, and it does not prove they read the document. The approval summary in the terminal and on the page is the only defense against signing the wrong thing.
 - Tests need a software authenticator that produces real assertions (ES256, RS256 and EdDSA, with and without BE and UV) so verify is tested without hardware. A live test with a real security key stays manual.
 
-## Owner decisions needed before acceptance
+## Owner decisions, 2026-10-14
 
-1. Device-bound by default with `--allow-synced` as the escape hatch, or synced allowed by default with a warning. Device-bound by default means Touch ID on a Mac works only with `--allow-synced` until a helper app or Secure Enclave signer exists.
-2. Whether new scopes from `knight scope init` require `webauthn` approvers for exploit and capture work, or keep allowing the key file until the passkey path has been used on a real engagement.
-3. Whether the whole scope signature moves to a passkey in the same build, beyond the approver list change this record already requires, or in a following record.
+1. Sign with both: the passkey and the key file, on scopes, approvals and plan batches.
+2. Setup generates a fresh random key file for every install and enrolls a passkey: synced in solo mode, device-bound in team and enterprise mode. Each is a default the user or organization may change.
+3. Passkeys never add prompts. The user sets how often Knight asks through the autonomy level, batches and never-auto lifts.
+4. Everything is built and tested before the public release, so these defaults ship together.
 
 ## Notes
 
