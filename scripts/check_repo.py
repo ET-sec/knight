@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -300,6 +301,31 @@ def check_scopes(errors: list[str], warnings: list[str], strict: bool) -> None:
 # --- workflows -------------------------------------------------------------
 
 
+AUTHORIZATION_DATA = ROOT / "config/authorization"
+
+
+def check_authorization_data(errors: list[str], warnings: list[str], strict: bool) -> None:
+    """Every bundled file the owner's proof reads matches its recorded hash and is reviewed on the catalog's schedule."""
+    sources = tomllib.loads((AUTHORIZATION_DATA / "sources.toml").read_text(encoding="utf-8"))
+    every = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]["review_every_days"]
+    listed = set()
+    for name, entry in sources.items():
+        path = AUTHORIZATION_DATA / entry["file"]
+        listed.add(entry["file"])
+        if not path.is_file():
+            errors.append(f"config/authorization/sources.toml: [{name}] names {entry['file']}, which does not exist")
+            continue
+        if hashlib.sha256(path.read_bytes()).hexdigest() != entry["sha256"]:
+            errors.append(f"{rel(path)}: SHA-256 differs from config/authorization/sources.toml; record the new hash with its version and date")
+        age = (dt.date.today() - dt.date.fromisoformat(entry["fetched"])).days
+        if age > every:
+            msg = f"{rel(path)}: fetched {age} days ago, past the {every} day review; refresh it from {entry['source']}"
+            (errors if strict else warnings).append(msg)
+    for path in sorted(AUTHORIZATION_DATA.iterdir()):
+        if path.name != "sources.toml" and path.name not in listed:
+            errors.append(f"{rel(path)}: not listed in config/authorization/sources.toml")
+
+
 def check_workflows(errors: list[str]) -> None:
     """Every action a workflow uses is pinned to a full commit SHA."""
     for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
@@ -316,7 +342,7 @@ def main() -> int:
     ap.add_argument(
         "--strict-freshness",
         action="store_true",
-        help="fail on tools past their review date and on example scopes whose window has ended",
+        help="fail on tools and bundled authorization data past their review date, and on example scopes whose window has ended",
     )
     ap.add_argument("--record-renders", action="store_true", help="record diagram source hashes after npm run diagrams")
     args = ap.parse_args()
@@ -331,6 +357,7 @@ def main() -> int:
     check_catalog(errors, warnings, args.strict_freshness)
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
+    check_authorization_data(errors, warnings, args.strict_freshness)
     check_workflows(errors)
     for w in warnings:
         print("warning:", w)

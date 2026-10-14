@@ -1,0 +1,38 @@
+# Data the owner's proof of authorization reads (src/knight/authorize.py, src/knight/doh.py).
+# Bundled so Knight fetches nothing but the owner's own records at run time.
+# scripts/check_repo.py checks each file's SHA-256 against this list on every
+# pull request, and warns (fails with --strict-freshness) once a file is older
+# than the catalog's review period. To refresh one: download it from `source`,
+# read the diff, update `version`, `fetched` and `sha256` here in the same commit.
+
+[public_suffix_list]
+file = "public_suffix_list.dat"
+source = "https://publicsuffix.org/list/public_suffix_list.dat"
+version = "2026-10-07_07-28-19_UTC"
+fetched = "2026-10-14"
+license = "MPL-2.0"
+sha256 = "ba7d836c0ea57a8bcf9f1fcb868066a7554bed029b441ecc6204ad8494a32612"
+
+[root_anchors]
+file = "root-anchors.xml"
+source = "https://data.iana.org/root-anchors/root-anchors.xml"
+version = "KSK-2017 (key tag 20326) and KSK-2024 (key tag 38696)"
+fetched = "2026-10-14"
+license = "public data from IANA"
+sha256 = "3ccaab38830025ee0a0f6c1f25769427544f81ea2865aa860468f3ef5278b908"
+
+[rdap_ipv4]
+file = "rdap-ipv4.json"
+source = "https://data.iana.org/rdap/ipv4.json"
+version = "2019-06-07T19:00:02Z"
+fetched = "2026-10-14"
+license = "public data from IANA"
+sha256 = "f6ad30d1ebbd16fed6121e1eb54ae7db86edbf5e425345a040aa7893b0447d78"
+
+[rdap_ipv6]
+file = "rdap-ipv6.json"
+source = "https://data.iana.org/rdap/ipv6.json"
+version = "2024-11-01T22:00:01Z"
+fetched = "2026-10-14"
+license = "public data from IANA"
+sha256 = "3292eb71787b903f7a6798ff31f7f2239fb61ce346be142a3719ffa26deaf080"
