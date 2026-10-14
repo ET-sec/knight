@@ -41,3 +41,4 @@ Solo mode states what it gives up: no separation between operator and approver, 
 ## Notes
 
 - Note, 2026-10-13: team mode is listed under "Later" in the roadmap, so the both-modes CI run described above starts once team mode exists. Team-mode infrastructure is described in [team-mode.md](../team-mode.md).
+- Note, 2026-10-14: the "no enterprise mode" part of this record is superseded by [decision 0011](0011-editions-one-package-three-modes.md), which sets three setup modes in one package and starts team and enterprise work now as Track B. The rule of two implementations for each interface still holds.

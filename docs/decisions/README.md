@@ -2,7 +2,7 @@
 
 Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
-Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software development kit (SDK).
+Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS).
 
 | # | Decision | Status |
 |---|----------|--------|
@@ -11,11 +11,13 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0003](0003-policy-engine.md) | OPA for the policy gate | Accepted |
 | [0004](0004-database.md) | One Postgres database with JSONB, pgvector available but unused for prose in v1 | Accepted |
 | [0005](0005-no-model-router.md) | Provider SDKs plus one OpenAI-compatible endpoint, no model router | Accepted |
-| [0006](0006-solo-and-team-modes.md) | Two modes, solo and team, and no enterprise mode | Accepted |
+| [0006](0006-solo-and-team-modes.md) | Two modes, solo and team, and no enterprise mode | Accepted; "no enterprise mode" superseded by 0011 |
 | [0007](0007-rootless-containers.md) | Rootless containers by default, Kubernetes for team mode only | Accepted |
 | [0008](0008-no-master-override.md) | No universal override key or passkey | Accepted |
 | [0009](0009-telemetry.md) | OpenTelemetry spans to local JSONL, optional backends, a separate audit chain | Accepted |
 | [0010](0010-deterministic-selector.md) | A deterministic selector picks the next job; the model only advises | Accepted |
+| [0011](0011-editions-one-package-three-modes.md) | One package with three setup modes (solo, team, enterprise), with team and enterprise built alongside the core as Track B | Accepted, design only |
+| [0012](0012-team-queue-and-runner-transport.md) | Team mode job queue in Postgres, runners that only pull, mutual TLS on every hop | Accepted, design only |
 
 ## Format
 
