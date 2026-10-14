@@ -208,6 +208,11 @@ test_signoff_for_other_tool_rejected if {
 	not allowed(with_approval(object.union(signoff, {"tool": "jwt_tool", "lane": "identity"})))
 }
 
+# A signoff for a look-alike name lower-cases to the in-scope name; it must not count.
+test_signoff_for_non_ascii_look_alike_rejected if {
+	not allowed(with_approval(object.union(signoff, {"target": "ju\u0130ce-shop"})))
+}
+
 test_signoff_for_other_engagement_rejected if {
 	not allowed(with_approval(object.union(signoff, {"engagement": "other"})))
 }
@@ -307,6 +312,23 @@ test_look_alike_non_ascii_target_denied if not allowed(object.union(recon, {"tar
 
 test_non_ascii_scope_target_denied if {
 	s := object.union(scope, {"targets": ["ju\u0130ce-shop"]})
+	not allowed_with(recon, s)
+}
+
+# One ASCII target matching does not excuse a non-ASCII one beside it.
+test_mixed_scope_with_a_non_ascii_target_denied if {
+	s := object.union(scope, {"targets": ["juice-shop", "ju\u0130ce-shop"]})
+	not allowed_with(recon, s)
+}
+
+# A non-ASCII exclusion or decoy entry must refuse the scope, never silently stop excluding.
+test_non_ascii_exclusion_refuses_the_scope if {
+	s := object.union(scope, {"excluded": ["ju\u0130ce-shop"]})
+	not allowed_with(recon, s)
+}
+
+test_non_ascii_decoy_refuses_the_scope if {
+	s := object.union(scope, {"flagged_decoys": ["ju\u0130ce-shop"]})
 	not allowed_with(recon, s)
 }
 

@@ -21,6 +21,7 @@ allow if {
 	engagement_matches
 	lane_may_use_tool
 	single_host
+	scope_targets_ascii
 	target_in_scope
 	not target_excluded
 	not target_is_decoy
@@ -269,12 +270,14 @@ matches_entry_or_address(e) if {
 # missing list or an entry the gate cannot parse refuses the whole scope
 # instead of silently widening it.
 valid_entry(e) if {
+	ascii(e)
 	c := canonical(e)
 	hostname(c)
 	not regex.match(`^[0-9.]+$`, c)
 }
 
 valid_entry(e) if {
+	ascii(e)
 	c := canonical(e)
 	is_ip(split(c, "/")[0])
 	net.cidr_is_valid(net_of(c))
@@ -417,6 +420,7 @@ approved if {
 	a.lane == input.lane
 	a.tool == input.tool
 	object.get(a, "profile", "") == object.get(input, "profile", "")
+	ascii(a.target)
 	canonical(a.target) == target
 	nonempty(a.args_sha256)
 	a.args_sha256 == input.args_sha256
@@ -553,6 +557,14 @@ deny contains msg if {
 	present("target")
 	not ascii(input.target)
 	msg := sprintf("target %q is not ASCII; write an internationalized name in its xn-- form", [input.target])
+}
+
+# Every scope target must be ASCII, even when another entry matches the call,
+# so allow and deny never disagree.
+scope_targets_ascii if {
+	every e in data.scope.targets {
+		ascii(e)
+	}
 }
 
 deny contains msg if {
