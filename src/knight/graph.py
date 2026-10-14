@@ -21,9 +21,14 @@ Facts merge in chain order, so a later observation of the same service on the
 same address replaces the earlier one, and every host, service and edge keeps
 the evidence hash of every observation behind it. Two hashes come out:
 `sha256` covers the facts and their evidence hashes, and is what the
-selector will record as one of its inputs; `facts_sha256` leaves the evidence
+selector records as one of its inputs; `facts_sha256` leaves the evidence
 hashes out, so the same facts give the same hash even when two scans differ
 only in timestamps.
+
+The graph also lists the jobs already done: the lane, tool, canonical target
+and inputs of every finished call the chain vouches for, whether or not it
+found anything. The selector reads this list so a scan that found nothing is
+not proposed again. `done_sha256` covers it, apart from the facts hashes.
 Neither covers record files, run IDs or $KNIGHT_HOME, so both are the same
 on any machine (docs/how-knight-decides.md, "The selector").
 """
@@ -42,6 +47,7 @@ VANTAGE = "vantage"
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
 RUN_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+NAME = re.compile(r"[a-z0-9_-]{1,64}")
 PROTOCOLS = ("tcp", "udp", "sctp")
 SERVICE_FIELDS = ("state", "reason", "service", "service_method", "product", "version", "conf", "fingerprint_unmatched", "basis")
 
@@ -131,6 +137,16 @@ def _asset(asset: Any, name: str) -> tuple[str, int, str]:
     return _address(asset.get("address"), name), port, protocol
 
 
+def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
+    """The job a finished call did: lane, tool, canonical target and inputs, nothing a target wrote."""
+    lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
+    if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
+        raise GraphError(f"record {name} names a lane or tool that is not a plain name")
+    if not isinstance(inputs, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in inputs.items()):
+        raise GraphError(f"record {name} holds inputs that are not plain text")
+    return {"lane": lane, "tool": tool, "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
+
+
 def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -152,13 +168,16 @@ def build(engagement: str) -> dict[str, Any]:
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
+    done: dict[str, dict[str, Any]] = {}
     for entry in entries:
         data = entry.get("data")
         if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue
         body = _record(engagement, data)
-        assets = body.get("assets")
         name = data["record"]
+        job = _done_job(body["call"], name)
+        done[_hash(job)] = job
+        assets = body.get("assets")
         if assets is None:
             continue
         if not isinstance(assets, list):
@@ -198,10 +217,13 @@ def build(engagement: str) -> dict[str, Any]:
     nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services else []) + [hosts[k] for k in sorted(hosts)] + ordered
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
+    done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], k))]
     return {
         "engagement": engagement,
         "sha256": _hash(facts),
         "facts_sha256": _hash(bare),
+        "done_sha256": _hash(done_jobs),
         **facts,
+        "done": done_jobs,
         "sources": sorted(sources),
     }

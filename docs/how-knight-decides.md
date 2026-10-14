@@ -1,6 +1,6 @@
 # How Knight decides
 
-Status: design. Of everything on this page, the policy gate, signed scopes and approvals, `knight run`, the parsers and the audit chain run today. The formula, the selector, the advisor, the verifier and the reporter arrive in milestones M2 and M3 ([roadmap.md](roadmap.md)). The selector is deterministic by owner decision ([decision 0010](decisions/0010-deterministic-selector.md)).
+Status: partly built. The policy gate, signed scopes and approvals, `knight run`, the parsers, the audit chain, the attack graph and the selector (`knight plan`, with the formula for recon jobs and the first candidate rules) run today; see [Built today](#built-today). Finding scores from vulnerability data, decision records, the advisor, the verifier and the reporter arrive in milestones M2 and M3 ([roadmap.md](roadmap.md)). The selector is deterministic by owner decision ([decision 0010](decisions/0010-deterministic-selector.md)).
 
 Acronyms: Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), Cybersecurity and Infrastructure Security Agency (CISA), Common Weakness Enumeration (CWE), Secure Shell (SSH), Open Policy Agent (OPA), YAML Ain't Markup Language (YAML), uniform resource locator (URL), Internet Protocol (IP), Hypertext Transfer Protocol (HTTP).
 
@@ -76,6 +76,16 @@ The fourth key is unique, so the order is total and no two runs can break a tie 
 **What this gives up.** A formula only finds paths its rules describe. An advisor that could choose might spot a creative chain the rules rank low. The advisor can still propose that chain, and it runs if the facts score it highest. If it does not, the operator sees it in the decision record and can add a rule or run it by hand with a signed approval.
 
 **Why not set the model's temperature to 0.** Temperature 0 makes a model more repeatable, not deterministic: the same prompt can still give different output across runs, hardware and model versions. Determinism comes from taking the model out of the choice.
+
+## Built today
+
+`knight plan <engagement> --scope <file> --pub <key>` runs the selector ([src/knight/plan.py](../src/knight/plan.py)). It verifies the scope's signature, builds the attack graph from chain-verified records, applies the candidate rules, scores every candidate, sorts them and stores the plan under its SHA-256 in `$KNIGHT_HOME/plans/<engagement>/`. It runs nothing: the top job still goes through `knight run` and the gate.
+
+- **Rules `scout-1`.** `scout.first-look` proposes a top 100 port nmap scan for every single in-scope target that has no finished nmap scan yet. `scout.wider-ports` proposes a top 1000 port scan once only the top 100 has run. A finished scan counts even when it found nothing, so it is not proposed again; refused and failed calls do not count. Ranges are skipped until a host discovery rule exists, and targets the scope excludes or flags as decoys are skipped with the reason. The gate stays the authority: a hostname excluded only through its address is refused when it runs, not here.
+- **Scores.** These are recon jobs, so priority = reach x exploration weight x recon likelihood x recon confidence. Reach is the tier from the scope's `assets` list (`standard` when a target is not listed, the highest tier when two entries match) divided by one plus the hops to a crown jewel: 0 for a crown jewel itself, otherwise `unreached_hops` from the weights, because the graph has no host to host edges yet. Finding scores from CVSS, EPSS and KEV need the knowledge base, so the plan records `knowledge_base: null` until then.
+- **Precision.** The weights in [config/knight.toml](../config/knight.toml) are read as exact decimals; binary floating point is refused. Each factor is rounded to six places before it is multiplied and the product is rounded again, half to even, so a priority recomputes by hand from the printed factors. A job with no cost in the weights is refused rather than given a guessed cost.
+- **Inputs.** The plan records the SHA-256 of the signed scope bytes, the graph, the list of jobs already done, the weights and the advisor's proposals (an empty list while the advisor is off), and stores the inputs themselves beside the hashes.
+- **`knight plan --check <plan> --pub <key>`** re-verifies the scope signature, re-hashes the recorded inputs and recomputes the plan from them, with no `$KNIGHT_HOME` and no network. Any difference fails it: a hash, the selected job, the skipped list, or a single rank. The same inputs give the same plan hash on any machine; a test pins the lab plan's hash.
 
 ## How a step moves through Knight
 

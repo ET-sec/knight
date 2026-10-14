@@ -16,6 +16,7 @@ Knight is an open source red team agent for authorized security testing, in the 
 | `knight run`: one call through profile, approval, gate by name, rootless check, resolution inside the tool's network, gate by address, nonce spend, then the tool in a hardened container (no shell, no capabilities, read-only root, non-root user, limits); output stored under its SHA-256 with a run record, refusals recorded too. Tool profiles in [profiles/](profiles/), nmap first. Lab targets on the internal lab network; other targets on the `knight-egress` network behind the egress guard | Built and tested in CI; a live test scans the real lab with `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
 | Scout parser and asset inventory: nmap XML becomes typed port records with a basis per field (observed, derived, inferred), banners stripped of control characters and capped, entity definitions refused; `knight assets <run_id>` shows the inventory | Built and tested in CI with the real lab scan as a fixture and hostile fixtures; part of milestone M1 |
 | Attack graph: `knight graph <engagement>` builds host and service nodes with `exposes` and `reaches` edges from the parsed scans, reading only run records and evidence whose SHA-256 matches the audit chain; node identifiers (IDs) carry no target-supplied text, every fact cites its evidence hash, and the graph's hashes are the same for the same tool output on any machine | Built and tested in CI, with a live lab scan under `KNIGHT_LAB_TESTS=1`; part of milestone M2 |
+| Selector: `knight plan <engagement>` turns the graph into candidate jobs with versioned rules, scores them with the published formula at six decimal places, and sorts them by priority, cost, origin and job key; `knight plan --check` recomputes a stored plan from its recorded inputs and fails if a single rank differs | Built and tested in CI, with a live plan, run, plan loop against the lab; part of milestone M2. Rules cover scout recon so far; finding scores wait for the knowledge base |
 | Audit chain and kill switch: every outcome, approval spend, halt and resume chained by hash (`knight audit verify`, `knight audit show`); `knight halt` stops new calls at once and kills running containers (0.3 seconds in the live drill); `knight resume` needs the operator's key | Built and tested in CI, with a live timed halt under `KNIGHT_LAB_TESTS=1`; part of milestone M1 |
 | Parallel runs: `knight run --calls` takes a batch, a worker pool (`--workers`, at most 32) and a limit per target (`--per-target`), and every call still takes the full checked path | Built and tested in CI; a live batch ran three lab scans at once in the time of one |
 | Egress guard: every tool runs inside a per-call guard container whose firewall allows only the address the gate approved; the tool has no capability to change it, and a halt makes every guard drop all traffic. Targets outside the lab are now allowed, on the `knight-egress` network | Built and tested; the live test proves the approved port is open, the lab gateway is filtered, a root tool cannot change the rules, and a halt closes the open port |
@@ -106,6 +107,17 @@ graph lab-001  sha256 <64 hex characters>  from 1 record
   host:juice-shop.lab.test -exposes-> service:juice-shop.lab.test@172.18.0.2:3000/tcp
   vantage -reaches-> service:juice-shop.lab.test@172.18.0.2:3000/tcp
 ```
+
+`knight plan lab-001 --scope lab.yaml --pub op.pub` ranks what to do next. After one top 100 scan it proposes the wider one, and prints every factor so the score can be checked by hand:
+
+```text
+plan lab-001  sha256 <64 hex characters>  rules scout-1  advisor off
+    1  0.333334  cost 5   scout/nmap/top1000/juice-shop.lab.test
+       0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.wider-ports: only the top 100 ports have been scanned
+record: ~/.knight/plans/lab-001/<plan sha256>.json
+```
+
+`knight plan --check <that record> --pub op.pub` recomputes it from the inputs stored inside and prints `reproduces` only if every rank matches.
 
 To start the lab (needs Docker):
 

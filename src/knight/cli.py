@@ -3,8 +3,9 @@
 Today it covers what M1 needs first: making a signing key, signing and
 verifying a scope, signing an approval for one exact call, asking the gate
 about one call against a verified scope and approval, starting and
-stopping the bundled lab, checking the machine with `knight doctor`, and
-running one checked call with `knight run`. Nothing here runs a tool.
+stopping the bundled lab, checking the machine with `knight doctor`,
+running checked calls with `knight run`, showing the attack graph, and
+ranking the next jobs with `knight plan`. Only `knight run` runs a tool.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, dispatch, doctor, gate, graph, lab, parse, profile, run, scope
+from knight import __version__, approval, audit, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
 from knight.output import terminal as t
 
 
@@ -210,6 +211,44 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _plan(args: argparse.Namespace) -> int:
+    if not args.pub:
+        raise plan.PlanError("give --pub, the operator's public key")
+    if args.check:
+        if args.engagement or args.scope or args.config:
+            raise plan.PlanError("--check reads everything from the plan file; give only --pub with it")
+        try:
+            doc = json.loads(Path(args.check).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise plan.PlanError(f"cannot read plan {args.check}: {exc}") from exc
+        problems = plan.check(doc, Path(args.pub))
+        if problems:
+            print("does not reproduce")
+            for p in problems:
+                print(f"  - {t(p)}")
+            return 2
+        print(f"reproduces: {len(doc['candidates'])} candidates, rank for rank; sha256 {doc['sha256']}")
+        return 0
+    if not args.engagement or not args.scope:
+        raise plan.PlanError("give an engagement and --scope, or --check with a plan file")
+    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
+    path = plan.write(doc)
+    if args.json:
+        print(json.dumps(doc, indent=2, sort_keys=True))
+    else:
+        print(f"plan {t(doc['engagement'])}  sha256 {doc['sha256']}  rules {doc['rules']}  advisor {doc['advisor']}")
+        for c in doc["candidates"]:
+            f = c["factors"]
+            print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}")
+            print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(c['rule'])}: {t(c['why'])}")
+        for s in doc["skipped"]:
+            print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
+        if not doc["candidates"]:
+            print("  no candidate jobs: every rule in this version is satisfied")
+        print(f"record: {path}")
+    return 0 if doc["candidates"] else 1
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     lab.up()
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
@@ -311,6 +350,15 @@ def build_parser() -> argparse.ArgumentParser:
     graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
     graph_cmd.set_defaults(func=_graph)
 
+    plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
+    plan_cmd.add_argument("engagement", nargs="?")
+    plan_cmd.add_argument("--scope", help="the signed scope for this engagement")
+    plan_cmd.add_argument("--pub", help="the operator's public key")
+    plan_cmd.add_argument("--config", help="planner weights (default config/knight.toml)")
+    plan_cmd.add_argument("--json", action="store_true", help="print the whole plan with its recorded inputs")
+    plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference")
+    plan_cmd.set_defaults(func=_plan)
+
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
     halt_cmd.add_argument("engagement")
     halt_cmd.add_argument("--reason", required=True)
@@ -348,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

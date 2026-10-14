@@ -476,3 +476,29 @@ def test_a_real_lab_scan_builds_a_graph(tmp_path, monkeypatch):
     service = next(n["id"] for n in g["nodes"] if n["kind"] == "service" and n["port"] == 3000)
     assert ("vantage", "reaches", service) in [(e["from"], e["kind"], e["to"]) for e in g["edges"]]
     assert graph.build("lab-001")["sha256"] == g["sha256"]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ({"lane": "Scout Lane"}, "names a lane or tool that is not a plain name"),
+        ({"tool": None}, "names a lane or tool that is not a plain name"),
+        ({"inputs": {"port_profile": 100}}, "holds inputs that are not plain text"),
+        ({"inputs": ["top100"]}, "holds inputs that are not plain text"),
+    ],
+)
+def test_a_done_job_that_is_not_plain_names_stops_the_build(home, change, expected):
+    body = body_from(record(nmap(port(80))))
+    body["call"].update(change)
+    plant(body)
+    with pytest.raises(graph.GraphError, match=expected):
+        graph.build("lab-001")
+
+
+def test_done_jobs_list_every_finished_call_once_in_canonical_form(home):
+    record(nmap(port(80)), target="JUICE-SHOP.lab.test.")
+    record(nmap(""), run_id="r2")
+    record(b"", status="refused")
+    g = graph.build("lab-001")
+    assert g["done"] == [{"lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}]
+    assert g["done_sha256"] == graph._hash(g["done"])

@@ -11,7 +11,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "guard", "lab", "schemas", "examples/scope"]
+RESOURCES = ["policy", "catalog", "profiles", "guard", "lab", "schemas", "examples/scope", "config"]
 
 
 class BundleResources(build_py):

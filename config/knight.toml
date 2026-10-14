@@ -1,0 +1,28 @@
+# Planner weights. The formula and every factor are explained in
+# docs/how-knight-decides.md. A plan records the SHA-256 of these values, so
+# changing one changes every later plan's input fingerprint, never an old plan.
+#
+# Numbers are read as exact decimals, never as binary floating point, and every
+# score is rounded to six decimal places, so a ranking is the same on any machine.
+
+[planner]
+# A job on an asset with no finding yet (recon) takes the asset's reach times
+# this weight as its impact.
+exploration_weight = "0.5"
+# Hops assumed to the nearest crown jewel when the graph shows no path to one.
+unreached_hops = 2
+# Likelihood and confidence for recon jobs: a scan works whether or not anything is there.
+recon_likelihood = "1.0"
+recon_confidence = "1.0"
+
+[planner.tiers]
+crown_jewel = "3"
+standard = "2"
+low = "1"
+
+# Estimated cost of each lane/tool/profile, in rough units of target load and
+# time. On equal priority the cheaper job runs first. A job with no cost here is
+# refused, never given a guessed cost.
+[planner.cost]
+"scout/nmap/top100" = 1
+"scout/nmap/top1000" = 5

@@ -1,0 +1,362 @@
+"""The selector: candidate rules, the priority formula and a fixed tie-break.
+
+Given the same inputs, `make` returns the same plan, byte for byte, on any
+machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
+signed scope, the attack graph, the jobs already done, the planner weights in
+`config/knight.toml`, the rule version and the advisor's proposals. No model
+chooses anything here: the advisor is not built yet, so it is off and its
+proposals are an empty list, recorded like every other input.
+
+Every number is an exact decimal. Each factor is rounded to six places before
+it is multiplied, and the product is rounded again, so anyone can recompute a
+priority by hand from the factors the plan prints. Candidates sort by
+priority (highest first), then cost (lowest first), then origin (rule before
+advisor), then the job key in plain text order. The key is unique, so the
+order is total.
+
+A plan stores the inputs it was computed from next to their hashes.
+`check` re-hashes them, re-verifies the scope signature and recomputes the
+plan from them; any difference, down to one rank, fails the check.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import json
+import re
+import tomllib
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+
+from knight import audit, graph, run, scope
+from knight.gate import repo_root
+
+FORMAT = "knight-plan/1"
+RULES = "scout-1"
+ADVISOR = "off"
+ORIGINS = {"rule": 0, "advisor": 1}
+SIX = Decimal("0.000001")
+TIERS = ("crown_jewel", "standard", "low")
+DEFAULT_TIER = "standard"
+# What the nmap profile runs when a call names no port profile.
+DEFAULT_PORT_PROFILE = "top100"
+COST_KEY = re.compile(r"[a-z0-9_-]+/[a-z0-9_-]+/[a-z0-9_-]+")
+WEIGHT_KEYS = {"exploration_weight", "unreached_hops", "recon_likelihood", "recon_confidence", "tiers", "cost"}
+
+
+class PlanError(Exception):
+    """A plan cannot be made, or a recorded plan does not reproduce."""
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _six(value: Decimal) -> Decimal:
+    return value.quantize(SIX, rounding=ROUND_HALF_EVEN)
+
+
+def _text(value: Decimal) -> str:
+    return format(_six(value), "f")
+
+
+# --- weights ---------------------------------------------------------------------
+
+
+def _decimal(value: Any, name: str, low: Decimal, high: Decimal | None) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise PlanError(f"weight {name} must be a quoted decimal or a whole number, not {type(value).__name__}")
+    try:
+        d = Decimal(value)
+    except InvalidOperation as exc:
+        raise PlanError(f"weight {name} is not a number: {value!r}") from exc
+    if not d.is_finite() or d <= low or (high is not None and d > high):
+        bound = f"above {low}" + (f" and at most {high}" if high is not None else "")
+        raise PlanError(f"weight {name} must be {bound}, not {value!r}")
+    return format(d.normalize(), "f")
+
+
+def _whole(value: Any, name: str, high: int) -> int:
+    if type(value) is not int or not 0 <= value <= high:
+        raise PlanError(f"weight {name} must be a whole number from 0 to {high}, not {value!r}")
+    return value
+
+
+def validate_weights(doc: Any) -> dict[str, Any]:
+    """The planner weights in canonical form, or PlanError. Unknown keys are refused, never ignored."""
+    planner = doc.get("planner") if isinstance(doc, dict) else None
+    if not isinstance(planner, dict):
+        raise PlanError("weights have no [planner] table")
+    if set(planner) != WEIGHT_KEYS:
+        raise PlanError(f"[planner] must hold exactly {sorted(WEIGHT_KEYS)}, found {sorted(planner)}")
+    tiers, cost = planner["tiers"], planner["cost"]
+    if not isinstance(tiers, dict) or set(tiers) != set(TIERS):
+        raise PlanError(f"[planner.tiers] must hold exactly {list(TIERS)}")
+    if not isinstance(cost, dict) or not all(isinstance(k, str) and COST_KEY.fullmatch(k) for k in cost):
+        raise PlanError("[planner.cost] keys must read lane/tool/profile")
+    one = Decimal(1)
+    return {
+        "exploration_weight": _decimal(planner["exploration_weight"], "exploration_weight", Decimal(0), one),
+        "unreached_hops": _whole(planner["unreached_hops"], "unreached_hops", 100),
+        "recon_likelihood": _decimal(planner["recon_likelihood"], "recon_likelihood", Decimal(0), one),
+        "recon_confidence": _decimal(planner["recon_confidence"], "recon_confidence", Decimal(0), one),
+        "tiers": {t: _decimal(tiers[t], f"tiers.{t}", Decimal(0), None) for t in TIERS},
+        "cost": {k: _whole(cost[k], f"cost.{k}", 1_000_000) for k in sorted(cost)},
+    }
+
+
+def load_weights(path: Path | None = None) -> dict[str, Any]:
+    path = path or repo_root() / "config" / "knight.toml"
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise PlanError(f"cannot read weights {path}: {exc}") from exc
+    return validate_weights(doc)
+
+
+# --- candidate rules -------------------------------------------------------------
+
+
+def _network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    if "/" not in entry:
+        return None
+    try:
+        return ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        return None
+
+
+def _matches(target: str, entries: list[Any]) -> list[str]:
+    """Scope entries that name this canonical target: the same spelling, or a range holding its IP address."""
+    ip = graph._ip(target)
+    hits = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        net = _network(entry)
+        if net is not None:
+            if ip is not None and ipaddress.ip_address(ip) in net:
+                hits.append(entry)
+        elif graph.canonical_target(entry) == target:
+            hits.append(entry)
+    return hits
+
+
+def _tier(target: str, assets: list[Any]) -> str:
+    named = [a.get("tier") for a in assets if isinstance(a, dict) and isinstance(a.get("target"), str) and _matches(target, [a["target"]])]
+    known = [t for t in named if t in TIERS]
+    # The highest tier wins when two entries name the same asset.
+    return min(known, key=TIERS.index) if known else DEFAULT_TIER
+
+
+def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
+    """Single in-scope targets in canonical form, and the scope entries the rules skip, with why."""
+    targets: list[str] = []
+    skipped: list[dict[str, str]] = []
+    for entry in sc.get("targets") or []:
+        if not isinstance(entry, str):
+            continue
+        if _network(entry) is not None:
+            skipped.append({"entry": entry, "why": "a range needs host discovery, which no rule in this version does"})
+            continue
+        if "/" in entry:
+            skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
+            continue
+        target = graph.canonical_target(entry)
+        if target in targets:
+            continue
+        if _matches(target, sc.get("excluded") or []):
+            skipped.append({"entry": entry, "why": "excluded by the scope"})
+        elif _matches(target, sc.get("flagged_decoys") or []):
+            skipped.append({"entry": entry, "why": "flagged as a decoy by the scope"})
+        else:
+            targets.append(target)
+    return targets, sorted(skipped, key=lambda s: (s["entry"], s["why"]))
+
+
+def _rule_jobs(target: str, done: list[dict[str, Any]]) -> list[tuple[str, str, str, str, str]]:
+    """Rule set scout-1: (rule, lane, tool, port profile, why) for one target."""
+    scanned = {
+        (j.get("inputs") or {}).get("port_profile", DEFAULT_PORT_PROFILE)
+        for j in done
+        if j.get("lane") == "scout" and j.get("tool") == "nmap" and j.get("target") == target
+    }
+    if not scanned:
+        return [("scout.first-look", "scout", "nmap", "top100", "no scan of this target yet")]
+    if scanned == {"top100"}:
+        return [("scout.wider-ports", "scout", "nmap", "top1000", "only the top 100 ports have been scanned")]
+    return []
+
+
+# --- scoring and ranking ---------------------------------------------------------
+
+
+def _score(target: str, sc: dict[str, Any], w: dict[str, Any]) -> tuple[Decimal, dict[str, str]]:
+    tier = _tier(target, sc.get("assets") or [])
+    hops = 0 if tier == "crown_jewel" else w["unreached_hops"]
+    reach = _six(Decimal(w["tiers"][tier]) / (1 + hops))
+    impact = _six(Decimal(w["exploration_weight"]))
+    likelihood = _six(Decimal(w["recon_likelihood"]))
+    confidence = _six(Decimal(w["recon_confidence"]))
+    priority = _six(reach * impact * likelihood * confidence)
+    factors = {
+        "tier": tier,
+        "hops": str(hops),
+        "hops_basis": "the asset is a crown jewel" if hops == 0 else "no path to a crown jewel in the graph",
+        "reach": _text(reach),
+        "impact": _text(impact),
+        "likelihood": _text(likelihood),
+        "confidence": _text(confidence),
+    }
+    return priority, factors
+
+
+def compute(recorded: dict[str, Any]) -> dict[str, Any]:
+    """The ranked candidates for recorded inputs. A pure function: no clock, no files, no network."""
+    if recorded.get("advisor_proposals"):
+        raise PlanError("the advisor is not built; a plan cannot hold advisor proposals yet")
+    try:
+        return _rank(recorded["scope"], recorded["done"], recorded["weights"])
+    except graph.GraphError as exc:
+        # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
+        raise PlanError(str(exc)) from exc
+
+
+def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any]) -> dict[str, Any]:
+    targets, skipped = _targets(sc)
+    rows = []
+    for target in targets:
+        for rule, lane, tool, port_profile, why in _rule_jobs(target, done):
+            cost_key = f"{lane}/{tool}/{port_profile}"
+            if cost_key not in w["cost"]:
+                raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
+            priority, factors = _score(target, sc, w)
+            rows.append(
+                {
+                    "key": f"{cost_key}/{target}",
+                    "lane": lane,
+                    "tool": tool,
+                    "inputs": {"port_profile": port_profile},
+                    "target": target,
+                    "origin": "rule",
+                    "rule": rule,
+                    "why": why,
+                    "factors": factors,
+                    "priority": _text(priority),
+                    "cost": w["cost"][cost_key],
+                }
+            )
+    rows.sort(key=lambda r: (-Decimal(r["priority"]), r["cost"], ORIGINS[r["origin"]], r["key"]))
+    candidates = [{"rank": n, **r} for n, r in enumerate(rows, start=1)]
+    return {"candidates": candidates, "skipped": skipped, "selected": candidates[0]["key"] if candidates else None}
+
+
+# --- plans -----------------------------------------------------------------------
+
+
+def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "scope_sha256": hashlib.sha256(scope.canonical_bytes(recorded["scope"])).hexdigest(),
+        "graph_sha256": _hash({"nodes": recorded["graph"]["nodes"], "edges": recorded["graph"]["edges"]}),
+        "done_sha256": _hash(recorded["done"]),
+        "weights_sha256": _hash(recorded["weights"]),
+        "advisor_proposals_sha256": _hash(recorded["advisor_proposals"]),
+        # No rule in scout-1 reads vulnerability data, so there is no snapshot to pin yet.
+        "knowledge_base": None,
+    }
+
+
+def _body(doc: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in doc.items() if k not in ("sha256", "recorded")}
+
+
+def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
+    doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": ADVISOR, "inputs": _inputs(recorded), **compute(recorded)}
+    return {**doc, "sha256": _hash(doc), "recorded": recorded}
+
+
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None) -> dict[str, Any]:
+    """Plan the next jobs for an engagement from its signed scope and chain-verified graph."""
+    verified = scope.verify(scope_path, pub)
+    if verified.get("engagement") != engagement:
+        raise PlanError(f"{scope_path} is for {verified.get('engagement')!r}, not {engagement!r}")
+    signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
+    if not audit.chain_path(engagement).exists():
+        # No call has run yet: plan from the scope alone.
+        g: dict[str, Any] = {"nodes": [], "edges": [], "done": []}
+    else:
+        try:
+            g = graph.build(engagement)
+        except graph.GraphError as exc:
+            raise PlanError(str(exc)) from exc
+    recorded = {
+        "scope": scope.unverified(verified),
+        "scope_signature": signature,
+        "graph": {"nodes": g["nodes"], "edges": g["edges"]},
+        "done": g["done"],
+        "weights": load_weights(weights_path),
+        "advisor_proposals": [],
+    }
+    return _assemble(engagement, recorded)
+
+
+def write(doc: dict[str, Any]) -> Path:
+    """Keep the plan under its hash. The same plan is stored once; a different file at that path is refused."""
+    folder = run._private_dir(run.knight_home() / "plans" / audit._safe(doc["engagement"]))
+    path = folder / f"{doc['sha256']}.json"
+    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+    if path.exists():
+        if path.read_bytes() != data:
+            raise PlanError(f"{path} exists and holds something other than this plan")
+        return path
+    run._write_private(path, data)
+    return path
+
+
+def check(doc: Any, pub: Path) -> list[str]:
+    """Every way a recorded plan fails to reproduce from its own recorded inputs. Empty means it reproduces."""
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        return [f"not a {FORMAT} document"]
+    problems: list[str] = []
+    if doc.get("sha256") != _hash(_body(doc)):
+        problems.append("the plan's sha256 does not match its contents")
+    recorded = doc.get("recorded")
+    needed = ("scope", "scope_signature", "graph", "done", "weights", "advisor_proposals")
+    if not isinstance(recorded, dict) or not all(k in recorded for k in needed):
+        return [*problems, "the plan holds no recorded inputs"]
+    try:
+        weights = validate_weights({"planner": recorded["weights"]})
+        if weights != recorded["weights"]:
+            problems.append("the recorded weights are not in canonical form")
+        signature = base64.b64decode(recorded["scope_signature"], validate=True)
+        scope._public_key(pub).verify(signature, scope.canonical_bytes(recorded["scope"]))
+    except (PlanError, scope.ScopeError, InvalidSignature, ValueError, TypeError, AttributeError) as exc:
+        problems.append(f"recorded inputs do not check out: {type(exc).__name__}: {exc}")
+        return problems
+    if recorded["scope"].get("engagement") != doc.get("engagement"):
+        problems.append("the recorded scope is for another engagement")
+    try:
+        again = _assemble(doc["engagement"], recorded)
+    except (PlanError, KeyError, TypeError, AttributeError) as exc:
+        return [*problems, f"the plan cannot be recomputed: {exc}"]
+    for field in ("rules", "advisor", "inputs", "skipped", "selected"):
+        if doc.get(field) != again[field]:
+            problems.append(f"{field} differs when recomputed")
+    mine, theirs = doc.get("candidates"), again["candidates"]
+    if not isinstance(mine, list) or len(mine) != len(theirs):
+        problems.append(f"recomputing gives {len(theirs)} candidates, the plan holds {len(mine) if isinstance(mine, list) else 'none'}")
+    else:
+        for a, b in zip(mine, theirs):
+            if a != b:
+                held = a.get("key") if isinstance(a, dict) else None
+                problems.append(f"rank {b['rank']} differs when recomputed: the plan holds {held}, recomputing gives {b['key']}")
+                break
+    if doc.get("sha256") != again["sha256"]:
+        problems.append("recomputing gives a different plan hash")
+    return problems
+
