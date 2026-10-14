@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-14. Design only: nothing in this record is built. Solo mode is the only mode with code today.
 
-Acronyms: architecture decision record (ADR), Python Package Index (PyPI), single sign-on (SSO), OpenID Connect (OIDC), Secure Production Identity Framework for Everyone (SPIFFE), SPIFFE Runtime Environment (SPIRE), high availability (HA), security information and event management (SIEM), endpoint detection and response (EDR), Oracle Cloud Infrastructure (OCI), Oracle CPU (OCPU), central processing unit (CPU), continuous integration (CI), pull request (PR).
+Acronyms: architecture decision record (ADR), Python Package Index (PyPI), single sign-on (SSO), OpenID Connect (OIDC), Secure Production Identity Framework for Everyone (SPIFFE), SPIFFE Runtime Environment (SPIRE), high availability (HA), security information and event management (SIEM), endpoint detection and response (EDR), application programming interface (API), central processing unit (CPU), continuous integration (CI), pull request (PR).
 
 ## Context
 
@@ -26,8 +26,8 @@ Enterprise adds no third implementation of the interfaces in [architecture.md se
 
 - **Track A, core.** Solo mode on the path through M2 and M3, and the release gate. The milestone table in the roadmap stays the record for this track.
 - **Track B, enterprise proving ground.** Team and enterprise work behind the `mode` setting. Solo code paths do not import team or enterprise modules, and a solo install pulls in none of their dependencies. Track B code can be switched off and removed without touching Track A.
-- **Where Track B runs.** A shared arm64 host. Before anything is deployed there, every image Track B needs is checked for an arm64 build and pinned by its arm64 digest. That list is in [decision 0012](0012-team-queue-and-runner-transport.md#open-questions).
-- **One bar.** Both tracks meet the same bar before merge: tests for every guard, mutation testing, and attacks tried on purpose, as told in [lessons.md](../lessons.md#how-problems-are-found). Track B is held to the bar Track A meets, never a lighter one.
+- **Where Track B runs.** a shared host (arm64). Before anything is deployed there, every image Track B needs is checked for an arm64 build and pinned by its arm64 digest. That list is in [decision 0012](0012-team-queue-and-runner-transport.md#open-questions).
+- **One bar.** Both tracks meet the same bar before merge: tests for every guard, mutation testing, and attacks tried on purpose, as told in [lessons.md](../lessons.md#how-problems-are-found). Track B is held to the same bar as Track A.
 
 ## Alternatives considered
 
@@ -43,6 +43,6 @@ Enterprise adds no third implementation of the interfaces in [architecture.md se
 - The Helm chart that [decision 0007](0007-rootless-containers.md) and [team-mode.md](../team-mode.md#kubernetes-and-stronger-isolation) place in team mode moves to enterprise mode. Team mode runs on Docker Compose.
 - The roadmap keeps its milestone table. Track B appears as one line beside it, and the "Later" row's exit test (the full suite passes in both solo and team mode) still decides when team mode counts as done.
 - Nothing is published before the Release row, in either track.
-- The shared host already runs other services, so Track B containers run with memory and CPU limits, and a Track B failure there must not take down those services.
+- The test instance already runs other services, so Track B containers run with memory and CPU limits, and a Track B failure there must not take down those services.
 - Track B adds CI time once its tests exist. Those jobs run on every PR that touches team or enterprise code, and the solo suite must stay green on every PR whatever Track B's state.
 - Each Track B claim follows the same rule as the rest of the docs: it is described as design until a named test passes.

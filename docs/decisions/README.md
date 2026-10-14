@@ -12,7 +12,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0004](0004-database.md) | One Postgres database with JSONB, pgvector available but unused for prose in v1 | Accepted |
 | [0005](0005-no-model-router.md) | Provider SDKs plus one OpenAI-compatible endpoint, no model router | Accepted |
 | [0006](0006-solo-and-team-modes.md) | Two modes, solo and team, and no enterprise mode | Accepted; "no enterprise mode" superseded by 0011 |
-| [0007](0007-rootless-containers.md) | Rootless containers by default, Kubernetes for team mode only | Accepted |
+| [0007](0007-rootless-containers.md) | Rootless containers by default, Kubernetes for team mode only | Accepted; Helm chart moved to enterprise mode by 0011 |
 | [0008](0008-no-master-override.md) | No universal override key or passkey | Accepted |
 | [0009](0009-telemetry.md) | OpenTelemetry spans to local JSONL, optional backends, a separate audit chain | Accepted |
 | [0010](0010-deterministic-selector.md) | A deterministic selector picks the next job; the model only advises | Accepted |

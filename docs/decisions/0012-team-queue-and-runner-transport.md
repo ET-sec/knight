@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-14. Design only: no team mode queue, runner, transport or watcher is built. The open questions at the end are things to verify, and none of them is a claim.
 
-Acronyms: Transport Layer Security (TLS), mutual Transport Layer Security (mTLS), elliptic curve Diffie-Hellman ephemeral (ECDHE), Module-Lattice-Based Key-Encapsulation Mechanism (ML-KEM), Secure Hash Algorithm (SHA), Hypertext Transfer Protocol Secure (HTTPS), Secure Production Identity Framework for Everyone (SPIFFE), SPIFFE Runtime Environment (SPIRE), SPIFFE Verifiable Identity Document (SVID), Open Policy Agent (OPA), Oracle Cloud Infrastructure (OCI), identifier (ID).
+Acronyms: Transport Layer Security (TLS), mutual Transport Layer Security (mTLS), elliptic curve Diffie-Hellman ephemeral (ECDHE), Module-Lattice-Based Key-Encapsulation Mechanism (ML-KEM), Secure Hash Algorithm (SHA), Hypertext Transfer Protocol Secure (HTTPS), Secure Production Identity Framework for Everyone (SPIFFE), SPIFFE Runtime Environment (SPIRE), SPIFFE Verifiable Identity Document (SVID), Open Policy Agent (OPA), identifier (ID), pull request (PR), application programming interface (API).
 
 ## Context
 
@@ -30,7 +30,7 @@ Some of this is already settled. [Architecture section 8](../architecture.md#job
 
 9. **Every hop is TLS 1.3 with mutual authentication.** That covers runner to control plane, control plane to Postgres, every component to Vault, Keycloak and the SPIRE server, and remote lanes to their tool servers. TLS 1.2 and earlier are refused.
 10. **Forward secrecy on every connection.** Key exchange is ephemeral, so a stolen long-term key cannot decrypt recorded traffic. The X25519 group (ECDHE over Curve25519) is the baseline.
-11. **Post-quantum hybrid key exchange is on.** Each endpoint offers the hybrid group X25519MLKEM768 first, which combines X25519 with ML-KEM-768, so recorded traffic stays protected if either part is later broken. The group each hop negotiates is logged. A hop that can only do X25519 is listed as an open question until it is fixed, and it does not count as meeting this record.
+11. **Post-quantum hybrid key exchange is required.** Each endpoint offers the hybrid group X25519MLKEM768 first, which combines X25519 with ML-KEM-768, so recorded traffic stays protected if either part is later broken. The group each hop negotiates is logged. A hop that can only do X25519 is listed as an open question until it is fixed, and it does not count as meeting this record.
 12. **Hashes.** SHA-256 and SHA-384 in certificate signatures and the TLS 1.3 cipher suites are sufficient. SHA-3 is not required.
 13. **Data at rest uses envelope encryption.** Each engagement gets its own data key, which encrypts evidence and loot. Vault's transit engine wraps the data key in team mode, and the operating system keychain wraps it in solo mode. Destroying the wrapped key at the end of retention makes the engagement's data unreadable (crypto shredding). Transport encryption and encryption at rest are both required; neither stands in for the other.
 
@@ -68,16 +68,16 @@ Reordering and dropping remain possible. The watcher makes them visible after th
 - The watcher is a new component with its own identity, kept apart from the control plane so one compromise does not reach both.
 - A runner's clock matters to the gate. Runners need time synchronization, and the gate refuses work when a runner's clock drifts past a limit set in config.
 - Any capacity figure for team mode waits for a measured load test.
-- Track B on the shared host starts with the open questions below. Each one is answered by a test or a recorded check before the matching part is built.
+- Track B on the test instance starts with the open questions below. Each one is answered by a test or a recorded check before the matching part is built.
 
 ## Open questions
 
 These are to verify. None is claimed.
 
-1. **arm64 images.** Whether arm64 builds exist, at pinnable digests, for every image Track B needs on the shared host: Postgres 16, HashiCorp Vault, Keycloak, the SPIRE server and agent, OPA, the egress proxy, and each tool image (nmap first). Any image without one has to be built and signed by Knight or replaced.
+1. **arm64 images.** Whether arm64 builds exist, at pinnable digests, for every image Track B needs on the test instance: Postgres 16, HashiCorp Vault, Keycloak, the SPIRE server and agent, OPA, the egress proxy, and each tool image (nmap first). Any image without one has to be built and signed by Knight or replaced.
 2. **Hybrid group support in the Postgres path.** Which Postgres server builds and which client libraries (libpq under psycopg, and any pure Python driver considered) can negotiate X25519MLKEM768 on arm64, which TLS library version each links, and whether both ends expose a setting to require it.
 3. **Hybrid group support elsewhere.** The same check for Vault, Keycloak (Java runtime), SPIRE (Go runtime), the egress proxy and the runner's HTTPS client.
-4. **Claim throughput.** How many runners one Postgres instance on the shared host serves before claims slow down, from a load test.
+4. **Claim throughput.** How many runners one Postgres instance on the test instance serves before claims slow down, from a load test.
 5. **Lease length.** How long a lease lasts, and how a job that reached a target before its runner died is handled, so a lease expiry never runs a scan twice against a fragile target without a record of the first attempt.
 6. **Where the watcher runs** so that a compromise of the control plane host does not also reach it.
 7. **The queue cap.** The default size, and how the refusal shows up for the operator.
