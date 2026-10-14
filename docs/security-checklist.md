@@ -2,7 +2,7 @@
 
 Run this before every release and after any change to the gate, the harness, a lane, or a deployment file. Each item names how it is verified. An item with no automated check is reviewed by hand and signed off in the release notes.
 
-Acronyms used in this file: Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), software bill of materials (SBOM).
+Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), software bill of materials (SBOM).
 
 Status key:
 
@@ -47,6 +47,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Check | Status | How verified |
 |-------|--------|--------------|
 | The gate refuses a scope unless the harness marked its signature verified and the authorization mode carries its proof (letter hash, approver and ticket, or ownership statement) | auto | `policy` job |
+| In `letter` mode the gate refuses a target without the owner's verified proof, which only the harness writes (DNS record checked through at least two resolvers with DNSSEC validated by Knight, a well-known file, or an attested address checked against RDAP) | auto | `policy` job (`policy/gate_owner_test.rego`) and `tests/test_authorize.py`, `tests/test_doh.py` |
 | The harness verifies the operator's signature over the scope file | auto | `tests/test_scope.py` and `tests/test_run.py`: `knight gate check` and `knight run` verify the scope before the gate sees it |
 | Self-owned mode is limited to loopback, the bundled lab and individually attested private ranges of at most a /24 (IPv4) or /120 (IPv6) | auto | `policy` job |
 | Each call names one host; a range or a prefixed address in a call is refused | auto | `policy` job |

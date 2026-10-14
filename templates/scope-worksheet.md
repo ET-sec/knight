@@ -2,7 +2,7 @@
 
 **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
 
-Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
+Acronyms: Domain Name System (DNS), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
 
 This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned, no milestone set) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
 
@@ -39,8 +39,10 @@ The gate checks the window on its own clock. A call one second after `window.end
 |----------|--------|-------------|
 | Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | [list] | `targets` |
 | For each target, who owns or controls it? | [list] | Checked against the third-party checklist |
+| Mode `letter`: which hosts will the owner prove with a file on the host instead of a DNS record? | [list, usually none] | `authorization.well_known` |
+| Mode `letter`: for each IP address or range, which registered owner does the letter name, and for a cloud address, which client account? | [address, owner, account] | `authorization.attested` |
 
-Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
+In mode `letter` the owner of each hostname publishes a DNS record that `knight authorize record` prints, and Knight refuses a target until it finds the record ([../docs/scope.md](../docs/scope.md#the-owners-proof)). Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
 
 ## 5. Exclusions
 

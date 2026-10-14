@@ -2,7 +2,7 @@
 
 Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Fields the harness and planner read" are read by `knight run` and `knight plan`. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
 
-Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII), identifier (ID).
+Acronyms used in this file: Open Policy Agent (OPA), Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII), identifier (ID).
 
 The scope file says what an engagement may touch, when, and on whose authority. Every tool call is checked against it by the policy gate, and a call that does not match is refused. There are no default targets and no way to run without a scope ([decision 0008](decisions/0008-no-master-override.md)).
 
@@ -74,6 +74,10 @@ Each call names exactly one host: a hostname or a single IP address. A range or 
 | `signature_verified` | boolean | all | Set by `knight` after it verifies the operator's ed25519 signature over the scope file (`knight scope verify`, `knight gate check`). The signature sits in a detached `<scope>.sig` file and covers a canonical JSON encoding of the scope, so reformatting the YAML keeps it valid and changing any value breaks it. The gate refuses the scope unless it is `true`. Never write it in a scope file; the schema check refuses a file that does. |
 | `mode` | `letter`, `internal` or `self_owned` | all | How the authority is proven. Any other value is refused. |
 | `letter_sha256` | 64 lowercase hex characters | `letter` | SHA-256 of the signed authorization letter and rules of engagement. |
+| `token` | 16 to 63 lowercase letters and digits | `letter` (required), `internal` (optional) | The random label in the owner's DNS record, from `knight authorize token`. See "The owner's proof". |
+| `well_known` | list of hostnames | `letter`, `internal` | Hosts whose owner serves a file instead of publishing a DNS record. |
+| `attested` | list of `{range, owner, statement, cloud_account}` | `letter` | For each IP address or range in `targets`, the operator's statement that the letter names the address's registered owner. `cloud_account` is for a cloud address, which registers to the provider. |
+| `domain_proofs` | map | `letter`, `internal` | Set by the harness after it checks the owner's proof for each target. Never write it in a scope file: a value there is discarded, and the signature does not cover it. |
 | `approver` | string | `internal` | The internal approver's identity. |
 | `ticket` | string | `internal` | The change or engagement ticket id. |
 | `owner_statement` | string | `self_owned` | The operator's statement that they own the targets. |
@@ -86,6 +90,32 @@ In `self_owned` mode every entry in `targets` must be one of:
 - an entry listed under `owned` with a non-empty statement, inside a private range (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or `fc00::/7`), and no larger than a /24 for IPv4 or a /120 for IPv6.
 
 A private address on its own proves nothing about ownership: employer, school, hotel and cloud networks use the same ranges. Testing those needs `letter` or `internal` mode.
+
+### The owner's proof
+
+The operator signs the scope, which proves who wrote it, not that the target's owner agreed. So in `letter` mode the gate also refuses a target until the harness has checked the owner's proof for it ([decision 0014](decisions/0014-proof-of-authorization.md)). There are three kinds, one per target:
+
+- **A DNS record**, for a hostname. `knight authorize record <scope>` prints it: a TXT record at `_<token>._knight-authorization.<domain>` whose value is `v=knight1; scope=<hash>; expires=<UTC time>`. The hash covers the authorization summary: `engagement`, `targets`, `excluded`, `window`, and `token`, `mode` and `letter_sha256` from `authorization`. Changing any of these needs a new record; changing an operator setting such as `autonomy` or `limits` does not. The record may sit at the target's own name or at a parent domain up to the registrable domain (from the bundled Public Suffix List), never higher. Knight asks every resolver in `config/knight.toml`, at least 2<!--fact:proof_min_resolvers--> resolvers, over HTTPS, validates DNSSEC itself from the root, and refuses unless every resolver gives the same answer. An unsigned domain is accepted and recorded as unsigned; a signed one whose signatures fail is refused.
+- **A file**, for a host listed under `well_known`: the same value on one line at `https://<host>/.well-known/knight-authorization.txt`, served with a valid certificate. It covers that host only, and it is weaker than DNS because Knight fetches it from one place.
+- **An attestation**, for an address or range. There is no DNS record to check, so Knight looks up the registered owner over RDAP and refuses unless the `attested` entry's `owner` appears among the names the registry returns. These targets are attested by a person, never proven.
+
+```yaml
+authorization:
+  mode: letter
+  letter_sha256: "<sha256 of the signed letter>"
+  token: "<from knight authorize token>"
+  well_known: [legacy.example.com]
+  attested:
+    - {range: 203.0.113.0/28, owner: "Example Hosting", statement: "The letter names Example Hosting as the owner of this range."}
+```
+
+The harness checks a target before the first call to it in each run and keeps the answer for the run, checking again every 60<!--fact:proof_recheck_minutes--> minutes during a long run. A record that disappears, stops matching or expires stops the run at the next check: no new calls start, the engagement's running containers are killed, and the reason goes into the audit chain. Deleting the record is the owner's own off switch. Every lookup is recorded in the audit chain. `knight authorize check <scope> --pub <key>` runs every check at once, reads each host's `security.txt` contact, and prints a confirmation message for the operator to send; Knight sends nothing itself.
+
+In `internal` mode the proof is optional: a scope with a `token` gets the same checks, recorded, and the gate never requires them. `self_owned` mode needs none.
+
+The client may also co-sign the summary: `knight authorize record <scope> --summary-out summary.json` writes it, the client signs it with `ssh-keygen -Y sign -n knight-scope` and publishes their public key as a TXT record at `_<token>._knight-key.<domain>`, and the operator saves the signature as `<scope>.cosig`. Knight verifies it and records the result. It is never required.
+
+What the proof cannot show: control of a domain is not authority to approve a test. The letter, its named officer and the confirmation through a public phone number stay required.
 
 ### Standing approvals
 

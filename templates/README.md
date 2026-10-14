@@ -2,7 +2,7 @@
 
 **Template only.** This is not legal advice and no lawyer has reviewed these templates. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
 
-Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Secure Hash Algorithm 256 (SHA-256), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR).
+Acronyms: Domain Name System (DNS), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Secure Hash Algorithm 256 (SHA-256), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR).
 
 These templates are the paperwork around a Knight engagement. They are written in plain English and drafted with reference to public testing guidance: NIST SP 800-115, PTES, the PCI DSS penetration testing guidance, the FedRAMP penetration test guidance and TIBER-EU. None of them satisfies any regulation by itself. Whether an engagement meets a given regime is decided by the organization, its assessor and its regulator ([../docs/standards.md](../docs/standards.md)).
 
@@ -31,9 +31,10 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 2. Scope worksheet, filled in with the client contact.
 3. Rules of engagement and data handling, agreed and signed.
 4. Authorization letter, signed by someone with authority over every target, or the internal approval for an in-house test.
-5. `knight init` builds the scope file from the worksheet. The operator signs it.
-6. The engagement runs.
-7. Cleanup attestation, then the findings report.
+5. `knight init` builds the scope file from the worksheet, with a fresh token from `knight authorize token`. The operator signs it.
+6. In mode `letter`, `knight authorize record` prints the DNS record (or the well-known file line) for each target, and the client publishes it. `knight authorize check` confirms it and prints the confirmation message the operator sends through the client's published contact.
+7. The engagement runs.
+8. Cleanup attestation, then the findings report.
 
 ## How the templates map to the scope file
 
@@ -47,6 +48,8 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `window.start`, `window.end` | Rules of engagement, section 4; scope worksheet, section 3 | Yes, on the gate's own clock |
 | `authorization.mode` | Scope worksheet, section 9 | Yes |
 | `authorization.letter_sha256` | SHA-256 hash of the signed authorization letter together with the signed rules of engagement (mode `letter`) | Yes. Must be present for mode `letter` |
+| `authorization.token` | `knight authorize token`; the client publishes the record built from it (mode `letter`, optional for `internal`) | Not directly. The harness checks the owner's record with it and gives the gate the result |
+| `authorization.well_known`, `authorization.attested` | Scope worksheet, section 4: hosts whose owner serves a file instead of a DNS record, and for each IP address or range the registered owner the letter names (mode `letter`) | Not directly. The harness checks them and gives the gate the result; in mode `letter` the gate refuses a target without a verified proof |
 | `authorization.approver`, `authorization.ticket` | Internal approval: the approver's name and title, and the reference number from any system (mode `internal`) | Yes. Both must be present for mode `internal` |
 | `authorization.owner_statement`, `authorization.owned` | Ownership statement and owned private ranges (mode `self_owned`) | Yes. Every target must be loopback, the bundled lab, or a listed private range no larger than a /24 (IPv4) or /120 (IPv6) |
 | `targets` | Authorization letter, schedule A; scope worksheet, section 4 | Yes. Hostnames, IP addresses or CIDR ranges; each call names one host |

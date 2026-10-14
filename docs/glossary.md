@@ -1,6 +1,6 @@
 # Glossary
 
-Terms used across Knight's docs, in plain English. Acronyms in this table: virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC).
+Terms used across Knight's docs, in plain English. Acronyms in this table: Domain Name System (DNS), virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC).
 
 | Term | Meaning |
 |------|---------|
@@ -39,6 +39,7 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: virtu
 | Engagement | One signed scope with its targets, window and authorization |
 | Run | One execution of an engagement's plan, with its own id, credentials and records |
 | Authorization mode | How a scope proves its authority: `letter` (a signed authorization letter), `internal` (an approver and a ticket) or `self_owned` (the tester owns the systems) |
+| Owner's proof | In `letter` mode, evidence that the target's owner agreed to this exact scope: a DNS record at a random label holding the hash of the authorization summary, a file on one host, or for an address the operator's attestation checked against the registry. The harness checks it and the gate refuses a target without it. See [scope.md](scope.md#the-owners-proof) |
 | Catalog | `catalog/tools.yaml`, the single list of tools with their lanes, risk class, profiles, status and license |
 | Risk class | `recon`, `scan`, `analyze`, `verify`, `exploit` or `capture`. Exploit and capture need an approval; capture also needs a segment listed in the scope |
 | Tool profile | A named mode of one tool (for example `zap` `baseline` or `active`). The catalog gives each profile its risk class, and a profile it does not list is refused. Each catalog profile has its own profile file, `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles, which fixes the image, typed inputs, argument templates, parser and evidence |

@@ -19,7 +19,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0011](0011-editions-one-package-three-modes.md) | One package with three setup modes (solo, team, enterprise), with team and enterprise built alongside the core as Track B | Accepted, design only |
 | [0012](0012-team-queue-and-runner-transport.md) | Team mode job queue in Postgres, runners that only pull, mutual TLS on every hop | Accepted, design only |
 | [0013](0013-passkey-approvals.md) | Passkeys for scopes and approvals: optional and recommended in solo and team mode, device-bound and required in enterprise mode | Accepted, built |
-| [0014](0014-proof-of-authorization.md) | Proof of authorization from the target's owner: a DNS record checked through several resolvers, an optional client co-signature, and a contact check | Accepted, design only |
+| [0014](0014-proof-of-authorization.md) | Proof of authorization from the target's owner: a DNS record checked through several resolvers, an optional client co-signature, and a contact check | Accepted, built |
 
 ## Format
 

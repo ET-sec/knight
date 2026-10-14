@@ -2,7 +2,7 @@
 
 Tool versions and standards change. This page explains where every changeable fact lives, how it is checked, and how to swap a tool without breaking least privilege or the audit trail.
 
-Acronyms used in this file: Open Policy Agent (OPA), HyperText Markup Language (HTML), YAML Ain't Markup Language (YAML), Tom's Obvious Minimal Language (TOML), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
+Acronyms used in this file: Domain Name System (DNS), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), HyperText Markup Language (HTML), YAML Ain't Markup Language (YAML), Tom's Obvious Minimal Language (TOML), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
 
 ## Where facts live
 
@@ -18,6 +18,8 @@ Anything that changes over time is stored once, as data, and everything else rea
 | Policy rules | `policy/gate.rego` | The harness, through OPA |
 | Model choices per role | `knight.toml` (planned: no model table exists yet) | The harness, once models are configured |
 | Knowledge base source versions (ATT&CK, KEV, EPSS, NVD) | `catalog/sources.yaml` (from M2) | The knowledge base loader |
+| Data the owner's proof reads: the Public Suffix List, the DNS root trust anchors and the RDAP bootstrap files | `config/authorization/`, each file's source, version, date and SHA-256 in `config/authorization/sources.toml` | `src/knight/authorize.py` and `src/knight/doh.py`; the repo checker fails on a hash mismatch or an unlisted file |
+| DNS over HTTPS resolvers for the owner's proof | `[authorization]` in `config/knight.toml` | `src/knight/authorize.py` |
 | Lane views | `scripts/make_lane_views.py` | Writes `docs/diagrams/src/1*-lane-*.html`; the repo checker fails if those files differ from its output |
 | Diagrams | `docs/diagrams/src/*.html` and `style.css` | `npm run diagrams` renders PNG and PDF; `python scripts/check_repo.py --record-renders` then records the SHA-256 of each source in `docs/diagrams/.rendered.json` |
 
@@ -42,6 +44,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `credential_lifetime_minutes` | 15 | `src/knight/credential.py` `LIFETIME` |
 | `credential_renew_minutes` | 10 | `src/knight/credential.py` `RENEW_EVERY` |
 | `passkey_page_seconds` | 180 | `src/knight/relay.py` `TIMEOUT_SECONDS` |
+| `proof_recheck_minutes` | 60 | `src/knight/authorize.py` `RECHECK_MINUTES` |
+| `proof_min_resolvers` | 2 | `src/knight/authorize.py` `MIN_RESOLVERS` |
 | `harness_output_cap_mb` | 64 | `src/knight/run.py` `MAX_OUTPUT` |
 | `harness_stderr_cap_mb` | 1 | `src/knight/run.py` `MAX_STDERR` |
 | `parser_input_cap_mb` | 16 | `src/knight/parse.py` `MAX_INPUT` |
@@ -72,7 +76,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 193 | count of policy_tests |
+| `policy_tests` | 205 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 32 | count of catalog_tools |
 | `catalog_current` | 14 | count of catalog_status:current |
@@ -95,9 +99,10 @@ Every job below is in `.github/workflows/ci.yml`.
 | Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA | `repo-checks` (`scripts/check_repo.py`) |
 | Every pull request | Secrets in the full git history | `secrets` (gitleaks) |
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
-| Weekly | Tools past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
+| Weekly | Tools and bundled authorization data past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
 | Weekly | Update pull requests for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt`, the Node packages in `package.json`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
 | By hand | `requirements-dev.txt`, `crawler/requirements.txt`, the base image digests in `crawler/Dockerfile` and `guard/Dockerfile`, and the nmap image digest in `profiles/scout/nmap.yaml`: nothing proposes updates for these, so the tool review is when they move | Maintainer |
+| By hand | The owner's proof against public DNS: `KNIGHT_LIVE_DNS=1 python -m pytest tests/test_doh_live.py`, after changing the resolvers or refreshing the root trust anchors | Maintainer |
 | Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 
 The diagram render check warns instead of failing until `docs/diagrams/.rendered.json` is first recorded. The example scope's window warns 60<!--fact:window_warn_days--> days before it ends.

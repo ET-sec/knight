@@ -1,6 +1,6 @@
 # 0014: Proof of authorization from the target's owner before the first call to a domain
 
-Status: accepted, 2026-10-14. Design only: no DNS proof, client co-signature or contact check is built.
+Status: accepted and built, 2026-10-14. Code: `src/knight/authorize.py` and `src/knight/doh.py`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `policy/gate_owner_test.rego`. The section "As built" at the end records where the build differs in detail from the text above.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), text record (TXT), Secure Hash Algorithm 256 (SHA-256), Automatic Certificate Management Environment (ACME), certificate authority (CA), Multi-Perspective Issuance Corroboration (MPIC), Request for Comments (RFC), Registration Data Access Protocol (RDAP), Public Suffix List (PSL), Internet Protocol (IP), architecture decision record (ADR).
 
@@ -72,3 +72,18 @@ What no record can prove: that the person who added it has authority to approve 
 ## Notes
 
 - Sources checked on 2026-10-14: RFC 8555 (ACME, the DNS-01 challenge); CA/Browser Forum ballot SC-067 (multi-perspective domain validation, enforced from 15 March 2025, perspectives at least 500 km apart); RFC 9116 (`security.txt`, required `Contact` and `Expires`); RFC 9083 (RDAP responses); OpenSSH `ssh-keygen -Y sign` (SSH signatures with a namespace).
+
+## As built
+
+What the code does, where the decision above left a detail open or the build chose differently. Nothing here weakens a decision item.
+
+- **Commands.** `knight authorize token` prints a fresh token for `authorization.token` (26 lower-case letters and digits, 128 random bits). `knight authorize record <scope>` prints the TXT name and value for each domain target, the file line for each `well_known` host, and a note for each address; `--expires` overrides the default expiry, which is the end of the scope window, and `--summary-out` writes the summary bytes the client may co-sign. `knight authorize check <scope> --pub <key>` checks every target now, reads each host's `security.txt`, and prints the confirmation message; it exits 2 when a `letter` mode target has no verified proof.
+- **Scope fields.** `authorization.token` (required in `letter` mode by the schema), `authorization.well_known` (the hosts that use the file instead of DNS, so Knight never sends a request to a host the scope did not name for it), and `authorization.attested` (one entry per address or range: `range`, `owner`, `statement` and, for a cloud address, `cloud_account`). Knight compares the attested owner with the names RDAP returns and refuses when none contains it.
+- **Where the gate looks.** `authorization.domain_proofs` is keyed by the scope entry in the gate's canonical form, and the gate reads only `verified` for an entry the call's target falls under (`owner_proven` in `policy/gate.rego`). The refusal carries the harness's reason, for example `no owner's record at ...` or `it expired at ...`.
+- **A record that does not match** at the target's own name is a refusal; Knight looks at a parent domain only when the closer name has no record at all. Two records for the same scope at one name are fine, and the later expiry counts.
+- **DNSSEC.** Knight walks from the bundled root trust anchors (key tags 20326 and 38696) down through each zone's DS and DNSKEY records, and proves a zone unsigned only with a signed NSEC or NSEC3 denial of its DS record at a signed parent, including NSEC3 opt-out. Wildcard answers and CNAMEs are refused. NSEC3 with more than 150 iterations is refused (RFC 9276). Each resolver's answer is validated on its own before the answers are compared.
+- **Memory instead of a cache file.** A run keeps each verified answer in memory for 60 minutes; every new run checks afresh, and nothing is cached on disk where it could be edited. The durable record is the audit chain: an `authorization_check` entry per check, listing every lookup (resolver, name, type and result), and an `authorization_revoked` entry when a long run's hourly check fails, which also revokes the run credential and kills the engagement's running containers.
+- **The co-signature covers the authorization summary**, the same bytes the record's hash covers, so a change to an operator setting does not need the client to sign again. The client's signature file sits beside the scope as `<scope>.cosig`. Only the key type and base64 body of the published key are passed to `ssh-keygen`.
+- **Bundled data.** The Public Suffix List, the root trust anchors and the RDAP bootstrap files live in `config/authorization/`, with their sources, versions, dates and hashes in `sources.toml`. The repository checks fail on a hash mismatch and warn once a file is older than the catalog's review period.
+- **Reports.** Knight has no findings report yet (milestone M3). Until then the attested and verified wording appears in `knight authorize check` and in the audit chain; the report template takes it up when reports are built.
+

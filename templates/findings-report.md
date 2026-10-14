@@ -2,7 +2,7 @@
 
 **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. A report built from this template does not show that any regulation is met; the organization, its assessor and its regulator decide that.
 
-Acronyms: Secure Hash Algorithm 256 (SHA-256), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU).
+Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Secure Hash Algorithm 256 (SHA-256), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU).
 
 Drafted with reference to the reporting sections of NIST SP 800-115 and PTES, the report contents listed in the PCI DSS penetration testing guidance and the FedRAMP penetration test guidance, and the red team report items in TIBER-EU.
 
@@ -38,6 +38,12 @@ Each section below is marked **[both]** or **[full only]**. Knight's reporter, p
 - **Window:** [start] to [end]
 - **Targets:** [list, or a count in the sanitized tier]
 - **Excluded:** [list, or a count]
+- **The owner's proof, per target** (mode `letter`; from `knight authorize check` and the audit chain). Say which proofs Knight verified and which a person attested; an attestation is never written as proven:
+
+| Target | Proof | Verified by Knight or attested by a person | Detail |
+|--------|-------|--------------------------------------------|--------|
+| [target] | [DNS record / well-known file / attested address] | [verified by Knight / attested by the operator] | [record name and DNSSEC result, file address, or registry owner; client co-signature verified, failed or absent; security.txt contact and the confirmation received] |
+
 - **Deviations from the rules of engagement,** each with reason and approver:
 
 | Deviation | Reason | Approved by | When |
