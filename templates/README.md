@@ -1,12 +1,12 @@
 # Engagement kit
 
-> **Template only.** This is not legal advice and no lawyer has reviewed these templates. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
+**Template only.** This is not legal advice and no lawyer has reviewed these templates. Fill in governing law and jurisdiction yourself, and have your own counsel review every document before you rely on it.
 
 Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Secure Hash Algorithm 256 (SHA-256), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR).
 
 These templates are the paperwork around a Knight engagement. They are written in plain English and drafted with reference to public testing guidance: NIST SP 800-115, PTES, the PCI DSS penetration testing guidance, the FedRAMP penetration test guidance and TIBER-EU. None of them satisfies any regulation by itself. Whether an engagement meets a given regime is decided by the organization, its assessor and its regulator ([../docs/standards.md](../docs/standards.md)).
 
-Every template leaves governing law and jurisdiction blank as `[governing law: ________]`. Fill-in fields look like `[Client legal name]`. Example parties are called Example Corp.
+Every template leaves governing law and jurisdiction blank as [governing law: ________]. Fill-in fields look like [Client legal name]. Example parties are called Example Corp.
 
 ## The templates
 

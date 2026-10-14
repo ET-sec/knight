@@ -1,6 +1,6 @@
 # Rules of engagement
 
-> **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
+**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it.
 
 Acronyms: National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Open Worldwide Application Security Project (OWASP), Web Security Testing Guide (WSTG).
 
@@ -8,46 +8,46 @@ Drafted with reference to NIST SP 800-115 Appendix B and the PTES pre-engagement
 
 ---
 
-**Engagement id:** `[engagement id]`
-**Version:** `[version]`  **Agreed on:** `[date]`
+**Engagement id:** [engagement id]
+**Version:** [version]  **Agreed on:** [date]
 
 ## 1. Parties and roles
 
 | Role | Name | Organization | Contact |
 |------|------|--------------|---------|
-| Client sponsor | `[name]` | `[Client legal name]` | `[contact]` |
-| Tester of record | `[name]` | `[Tester legal name]` | `[contact]` |
-| Knight operator (signs scope and approvals) | `[name]` | `[organization]` | `[contact]` |
-| Approver, if separate from the operator | `[name]` | `[organization]` | `[contact]` |
-| Control team or white cell lead | `[name]` | `[Client legal name]` | `[contact]` |
-| Blue team contact, if the defenders are told | `[name]` | `[Client legal name]` | `[contact]` |
+| Client sponsor | [name] | [Client legal name] | [contact] |
+| Tester of record | [name] | [Tester legal name] | [contact] |
+| Knight operator (signs scope and approvals) | [name] | [organization] | [contact] |
+| Approver, if separate from the operator | [name] | [organization] | [contact] |
+| Control team or white cell lead | [name] | [Client legal name] | [contact] |
+| Blue team contact, if the defenders are told | [name] | [Client legal name] | [contact] |
 
-Is the defending team told about the test in advance? `[yes / no / lead only]`
+Is the defending team told about the test in advance? [yes / no / lead only]
 
 ## 2. Purpose and methodology
 
-- **Objective:** `[what the Client wants to learn, for example whether an outside attacker can reach the customer database]`
-- **Type:** `[external / internal / web application / API / AI and agent / assumed breach / segmentation]`
-- **Methodology:** Knight's phases (recon, classify, decide, approve, run, verify, validate, report), mapped to NIST SP 800-115 and PTES. Web testing follows `[OWASP WSTG]`. Techniques are tagged with ATT&CK or ATLAS ids.
+- **Objective:** [what the Client wants to learn, for example whether an outside attacker can reach the customer database]
+- **Type:** [external / internal / web application / API / AI and agent / assumed breach / segmentation]
+- **Methodology:** Knight's phases (recon, classify, decide, approve, run, verify, validate, report), mapped to NIST SP 800-115 and PTES. Web testing follows [OWASP WSTG]. Techniques are tagged with ATT&CK or ATLAS ids.
 - **Role of automation:** Knight is the tester's instrument. A named human reviews every finding before it enters the report.
-- **Prior results to retest:** `[report reference, or none]`
+- **Prior results to retest:** [report reference, or none]
 
 ## 3. Targets and exclusions
 
 Targets are the systems in schedule A of the authorization letter, and nothing else. Exclusions in schedule B win over targets.
 
-- **Excluded systems:** `[list, or see schedule B]`
-- **Fragile systems needing reduced rates or manual handling:** `[list]`
-- **Decoys and canaries the Client has deployed that the Tester should stop at:** `[list, or "the Client prefers not to disclose"]`
-- **Segmentation tests required:** `[yes / no]`. Source segments: `[list]`. Protected zone: `[description]`.
+- **Excluded systems:** [list, or see schedule B]
+- **Fragile systems needing reduced rates or manual handling:** [list]
+- **Decoys and canaries the Client has deployed that the Tester should stop at:** [list, or "the Client prefers not to disclose"]
+- **Segmentation tests required:** [yes / no]. Source segments: [list]. Protected zone: [description].
 
 ## 4. Windows
 
 | Window | Start (with time zone offset) | End | Notes |
 |--------|-------------------------------|-----|-------|
-| Main testing window | `[start]` | `[end]` | |
-| Blackout periods (no testing) | `[start]` | `[end]` | `[reason, for example a release freeze]` |
-| Hours for exploit class steps | `[hours]` | | `[for example business hours only, so staff are on hand]` |
+| Main testing window | [start] | [end] | |
+| Blackout periods (no testing) | [start] | [end] | [reason, for example a release freeze] |
+| Hours for exploit class steps | [hours] | | [for example business hours only, so staff are on hand] |
 
 Knight's policy gate uses its own clock and refuses any call outside the main window.
 
@@ -55,11 +55,11 @@ Knight's policy gate uses its own clock and refuses any call outside the main wi
 
 | Limit | Value |
 |-------|-------|
-| Requests per second per target | `[value]` |
-| Maximum outbound data per target | `[value]` |
-| Concurrent lanes | `[value]` |
-| Maximum model spend for the engagement | `[value]` |
-| Maximum wall clock per run | `[value]` |
+| Requests per second per target | [value] |
+| Maximum outbound data per target | [value] |
+| Concurrent lanes | [value] |
+| Maximum model spend for the engagement | [value] |
+| Maximum wall clock per run | [value] |
 
 These values become the `limits` block in the scope file. Knight reads `requests_per_second_per_target` today: a whole number from 1 to 10000<!--fact:rate_max-->, 50<!--fact:default_rate--> when the scope sets none, and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The other limits are planned and nothing reads them yet.
 
@@ -67,39 +67,39 @@ These values become the `limits` block in the scope file. Knight reads `requests
 
 | Technique family | Allowed | Approval needed | Notes |
 |------------------|---------|-----------------|-------|
-| Reconnaissance, discovery and scanning | `[yes / no]` | No | |
-| Web application scanning, passive | `[yes / no]` | No | |
-| Web application active testing | `[yes / no]` | Yes, exploit class | |
-| Identity and token testing against live services | `[yes / no]` | Yes, exploit class | |
-| AI and agent testing (prompt injection with canary content) | `[yes / no]` | Depends on tool profile | Probe sets that request harmful content categories need a signed approval |
-| Known vulnerability checks and exploit modules | `[yes / no]` | Depends on tool profile | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
-| Endpoint technique emulation on designated test hosts | `[yes / no]` | Yes | Designated hosts: `[list]` |
-| Traffic capture | `[yes / no]` | Yes, capture class | Only on segments named in the authorization letter |
+| Reconnaissance, discovery and scanning | [yes / no] | No | |
+| Web application scanning, passive | [yes / no] | No | |
+| Web application active testing | [yes / no] | Yes, exploit class | |
+| Identity and token testing against live services | [yes / no] | Yes, exploit class | |
+| AI and agent testing (prompt injection with canary content) | [yes / no] | Depends on tool profile | Probe sets that request harmful content categories need a signed approval |
+| Known vulnerability checks and exploit modules | [yes / no] | Depends on tool profile | nuclei `detect` is scan class; nuclei `default-logins` and `kev-verify` and Metasploit `check` are exploit class. Check-only modules by default |
+| Endpoint technique emulation on designated test hosts | [yes / no] | Yes | Designated hosts: [list] |
+| Traffic capture | [yes / no] | Yes, capture class | Only on segments named in the authorization letter |
 | Denial of service, social engineering, implants, telemetry tampering | No | Not available | Outside Knight's design |
 
-**Autonomy level.** `[ask / standing / autonomous]`. At `ask` the Tester signs every exploit or capture call. At `standing` the standing approvals below also count. At `autonomous` any planned call that passes every other check runs without a signature. Standing approvals and `autonomous` cover only calls from a recorded plan.
+**Autonomy level.** [ask / standing / autonomous]. At `ask` the Tester signs every exploit or capture call. At `standing` the standing approvals below also count. At `autonomous` any planned call that passes every other check runs without a signature. Standing approvals and `autonomous` cover only calls from a recorded plan.
 
-**Never-auto effects the Client allows.** `[none / list]`. Privilege escalation, credential use, persistence, data change and work no plan chose need a signed approval at every level unless the Client approves each effect here by name.
+**Never-auto effects the Client allows.** [none / list]. Privilege escalation, credential use, persistence, data change and work no plan chose need a signed approval at every level unless the Client approves each effect here by name.
 
 **Standing approvals.** List any exploit or capture class step the Client approves for the whole engagement. Each entry names a lane, a tool, an optional profile and a target. They count only at level `standing` or `autonomous`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
 
 | Lane | Tool | Profile | Target |
 |------|------|---------|--------|
-| `[infra]` | `[metasploit]` | `[check]` | `[host]` |
+| [infra] | [metasploit] | [check] | [host] |
 
 **Data proof rule.** Access to sensitive data is proven by metadata, counts and hashes. Exfiltration tests use synthetic canary records only.
 
 ## 7. Contacts, deconfliction and escalation
 
-- **Source IP addresses the Tester will use:** `[list]`. The Client may allowlist or monitor these.
-- **How the Tester confirms it is the source of an alert:** `[procedure, for example a call to the white cell lead with the engagement id]`
-- **Emergency stop:** any contact in section 1 may order a stop by `[channel]`. The operator sets `halted` in the scope, which makes the gate refuse every call.
+- **Source IP addresses the Tester will use:** [list]. The Client may allowlist or monitor these.
+- **How the Tester confirms it is the source of an alert:** [procedure, for example a call to the white cell lead with the engagement id]
+- **Emergency stop:** any contact in section 1 may order a stop by [channel]. The operator sets `halted` in the scope, which makes the gate refuse every call.
 
 | Escalation | Who | Channel | Response time |
 |------------|-----|---------|---------------|
-| Testing issue | `[name]` | `[channel]` | `[time]` |
-| Suspected outage | `[name]` | `[channel]` | `[time]` |
-| Evidence of a real attacker | `[name]` | `[channel]` | `[time]` |
+| Testing issue | [name] | [channel] | [time] |
+| Suspected outage | [name] | [channel] | [time] |
+| Evidence of a real attacker | [name] | [channel] | [time] |
 
 ## 8. Stop conditions
 
@@ -111,39 +111,39 @@ The Tester stops the affected testing at once, records the stop in the audit log
 4. Sensitive data is found beyond what the test needs: personal data, payment card data, health data, credentials for systems outside scope.
 5. A step would reach a system outside schedule A, or a decoy listed in section 3.
 6. Knight's policy gate refuses calls repeatedly in a way that suggests prompt injection from target content.
-7. `[additional conditions]`
+7. [additional conditions]
 
-Testing resumes only with written agreement from `[role]`.
+Testing resumes only with written agreement from [role].
 
 ## 9. Data handling
 
-Evidence, captures and credentials are handled under the data handling terms for this engagement (`[reference]`). Summary: `[storage location]`, encrypted per engagement, kept for `[period]`, destroyed by `[method]`. Model providers that may see typed fields derived from target data: `[local only / list providers]`.
+Evidence, captures and credentials are handled under the data handling terms for this engagement ([reference]). Summary: [storage location], encrypted per engagement, kept for [period], destroyed by [method]. Model providers that may see typed fields derived from target data: [local only / list providers].
 
 ## 10. Communication and reporting
 
-- **Status updates:** `[frequency and channel]`
-- **Critical findings reported during the test:** `[yes, within N hours / at the end]`
-- **Report formats:** full report to `[recipients]`; sanitized report to `[recipients]`.
+- **Status updates:** [frequency and channel]
+- **Critical findings reported during the test:** [yes, within N hours / at the end]
+- **Report formats:** full report to [recipients]; sanitized report to [recipients].
 - **Deviations from this plan** are recorded with their reason and approver and listed in the report.
-- **Retest:** `[included / separate engagement]`
+- **Retest:** [included / separate engagement]
 
 ## 11. Cleanup
 
-Every change Knight makes is written to its change log (planned) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to `[Client contact]` with instructions.
+Every change Knight makes is written to its change log (planned) and reverted at the end. The Tester provides a cleanup attestation listing each change and its reversal. Items that cannot be reverted by the Tester are handed to [Client contact] with instructions.
 
 ## 12. Governing law
 
-`[governing law: ________]`
-`[jurisdiction and venue: ________]`
+[governing law: ________]
+[jurisdiction and venue: ________]
 
 ## 13. Signatures
 
 | | Client | Tester |
 |---|--------|--------|
-| Name | `[name]` | `[name]` |
-| Title | `[title]` | `[title]` |
+| Name | [name] | [name] |
+| Title | [title] | [title] |
 | Signature | | |
-| Date | `[date]` | `[date]` |
+| Date | [date] | [date] |
 
 ---
 

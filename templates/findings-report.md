@@ -1,6 +1,6 @@
 # Findings report
 
-> **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. A report built from this template does not show that any regulation is met; the organization, its assessor and its regulator decide that.
+**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. A report built from this template does not show that any regulation is met; the organization, its assessor and its regulator decide that.
 
 Acronyms: Secure Hash Algorithm 256 (SHA-256), Common Vulnerabilities and Exposures (CVE), Common Vulnerability Scoring System (CVSS), Common Weakness Enumeration (CWE), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), MITRE Adversarial Threat Landscape for Artificial-Intelligence Systems (ATLAS), Exploit Prediction Scoring System (EPSS), Known Exploited Vulnerabilities (KEV), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES), Payment Card Industry Data Security Standard (PCI DSS), Federal Risk and Authorization Management Program (FedRAMP), Threat Intelligence-Based Ethical Red Teaming (TIBER-EU).
 
@@ -17,64 +17,64 @@ Each section below is marked **[both]** or **[full only]**. Knight's reporter, p
 
 ---
 
-# `[Report title]`
+# [Report title]
 
-**Engagement id:** `[engagement id]` **[both]**
-**Client:** `[Client legal name]` **[both]**
-**Tester:** `[Tester legal name]` **[both]**
-**Tier:** `[full / sanitized]` **[both]**
-**Report version and hash:** `[version]`, `[SHA-256 of this file]` **[both]**
-**Governing law for the engagement:** `[governing law: ________]` **[full only]**
+**Engagement id:** [engagement id] **[both]**
+**Client:** [Client legal name] **[both]**
+**Tester:** [Tester legal name] **[both]**
+**Tier:** [full / sanitized] **[both]**
+**Report version and hash:** [version], [SHA-256 of this file] **[both]**
+**Governing law for the engagement:** [governing law: ________] **[full only]**
 
 ## 1. Summary [both]
 
-- What was tested, when, and why: `[two or three sentences]`
-- The most important results in plain language: `[three to five bullets]`
-- Overall view of risk: `[one paragraph]`
+- What was tested, when, and why: [two or three sentences]
+- The most important results in plain language: [three to five bullets]
+- Overall view of risk: [one paragraph]
 
 ## 2. Scope and authorization [both]
 
-- **Authorization mode:** `[letter / internal / self_owned]`, proof reference `[letter hash / approver and ticket / owner statement]`
-- **Window:** `[start]` to `[end]`
-- **Targets:** `[list, or a count in the sanitized tier]`
-- **Excluded:** `[list, or a count]`
+- **Authorization mode:** [letter / internal / self_owned], proof reference [letter hash / approver and ticket / owner statement]
+- **Window:** [start] to [end]
+- **Targets:** [list, or a count in the sanitized tier]
+- **Excluded:** [list, or a count]
 - **Deviations from the rules of engagement,** each with reason and approver:
 
 | Deviation | Reason | Approved by | When |
 |-----------|--------|-------------|------|
-| `[deviation]` | `[reason]` | `[name]` | `[when]` |
+| [deviation] | [reason] | [name] | [when] |
 
 ## 3. Methodology [both]
 
 - Phases followed and how they map to NIST SP 800-115 and PTES.
 - Lanes and tools used, with versions (versions in the full tier only).
 - Role of automation: which steps Knight ran, which steps people ran, and who reviewed every finding.
-- Models used for planning, by provider, model and version, and what data each saw: `[local only / typed fields after redaction]`.
+- Models used for planning, by provider, model and version, and what data each saw: [local only / typed fields after redaction].
 - Knowledge base releases pinned for the run (ATT&CK, ATLAS, CVE, KEV, EPSS).
 
 ## 4. Findings [both, redacted in the sanitized tier]
 
 Only findings that a second tool reproduced and a named person validated appear here. Findings that were not reproduced are listed in section 6.
 
-### Finding `[id]`: `[short title]`
+### Finding [id]: [short title]
 
 | Field | Value |
 |-------|-------|
-| Severity | `[critical / high / medium / low / informational]`, set or confirmed by `[reviewer]` |
-| Priority | `[value]`, with factors: reach `[x]`, impact `[x]`, likelihood `[x]`, confidence `[x]` |
-| Affected asset | `[host or reference]` |
-| Weakness | `[CWE id]`; `[CVE id and CVSS base score, if any]` |
-| Technique | `[ATT&CK or ATLAS id]` |
-| Basis | `[observed / derived / inferred]` |
-| Evidence | `[evidence SHA-256 hashes]` **[full only]** |
-| Reproduced by | `[second tool]`, `[result; for model-dependent findings, k of n attempts]` |
-| Validated by | `[reviewer name]`, `[date]` |
+| Severity | [critical / high / medium / low / informational], set or confirmed by [reviewer] |
+| Priority | [value], with factors: reach [x], impact [x], likelihood [x], confidence [x] |
+| Affected asset | [host or reference] |
+| Weakness | [CWE id]; [CVE id and CVSS base score, if any] |
+| Technique | [ATT&CK or ATLAS id] |
+| Basis | [observed / derived / inferred] |
+| Evidence | [evidence SHA-256 hashes] **[full only]** |
+| Reproduced by | [second tool], [result; for model-dependent findings, k of n attempts] |
+| Validated by | [reviewer name], [date] |
 
-**What we found.** `[plain description]`
+**What we found.** [plain description]
 
-**Why it matters.** `[impact on the client, in business terms]`
+**Why it matters.** [impact on the client, in business terms]
 
-**How to fix it.** `[specific remediation]`
+**How to fix it.** [specific remediation]
 
 **Reproduce** **[full only]**
 
@@ -94,7 +94,7 @@ Repeat for each finding.
 
 | Step | Technique | Verdict (alerted / logged but silent / invisible) | Detection source |
 |------|-----------|---------------------------------------------------|------------------|
-| `[step]` | `[id]` | `[verdict]` | `[source]` |
+| [step] | [id] | [verdict] | [source] |
 
 Delete this section if detection scoring was not part of the engagement.
 
@@ -104,7 +104,7 @@ List every technique tried that did not succeed, and every finding the verifier 
 
 | Attempt | Target | Outcome | Notes |
 |---------|--------|---------|-------|
-| `[technique]` | `[asset]` | `[failed / blocked / not reproduced]` | `[notes]` |
+| [technique] | [asset] | [failed / blocked / not reproduced] | [notes] |
 
 ## 7. Not tested and why [both]
 
@@ -113,19 +113,19 @@ Every part of the agreed scope, and every attack vector a regime or the client e
 | Area or vector | Reason not tested |
 |----------------|-------------------|
 | Denial of service | Outside Knight's design and the rules of engagement |
-| Social engineering, including phishing | Outside Knight's design; `[tested by people under separate terms / not tested]` |
-| `[mobile application]` | `[reason]` |
-| `[host or range]` | `[unreachable / out of window / provider policy / stopped under a stop condition]` |
+| Social engineering, including phishing | Outside Knight's design; [tested by people under separate terms / not tested] |
+| [mobile application] | [reason] |
+| [host or range] | [unreachable / out of window / provider policy / stopped under a stop condition] |
 
 ## 8. Stops and incidents [both]
 
 | When | Stop condition | What happened | Resumed |
 |------|----------------|---------------|---------|
-| `[when]` | `[condition]` | `[description]` | `[yes, approved by / no]` |
+| [when] | [condition] | [description] | [yes, approved by / no] |
 
 ## 9. Cleanup [both]
 
-Cleanup attestation reference: `[reference]`. Items left for the client: `[list]`.
+Cleanup attestation reference: [reference]. Items left for the client: [list].
 
 ## 10. Appendix: machine-only results [full only]
 
@@ -137,13 +137,13 @@ I reviewed every finding in section 4, and I am the tester of record for this re
 
 | | |
 |---|---|
-| Name | `[full name]` |
-| Organization | `[Tester legal name]` |
-| Qualifications | `[relevant qualifications]` |
-| Independence statement | `[how the tester is independent of the people who run the tested systems, or "not independent" with the reason]` |
-| Report hash signed | `[SHA-256]` |
+| Name | [full name] |
+| Organization | [Tester legal name] |
+| Qualifications | [relevant qualifications] |
+| Independence statement | [how the tester is independent of the people who run the tested systems, or "not independent" with the reason] |
+| Report hash signed | [SHA-256] |
 | Signature | |
-| Date | `[date]` |
+| Date | [date] |
 
 ---
 

@@ -1,12 +1,12 @@
 # Scope worksheet
 
-> **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
+**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. This worksheet records answers; it does not grant permission. Permission comes from the authorization letter, an internal approval, or your own ownership of the systems.
 
 Acronyms: Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Secure Hash Algorithm 256 (SHA-256), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
 
 This is the interview `knight init` walks through. Each answer maps to a field in the scope file described in [../docs/scope.md](../docs/scope.md). The command (planned, no milestone set) writes the file, and the operator signs it. Fill it in with the client contact, then check every answer against the signed authorization letter and rules of engagement.
 
-**Governing law for the engagement documents:** `[governing law: ________]`
+**Governing law for the engagement documents:** [governing law: ________]
 
 ---
 
@@ -14,22 +14,22 @@ This is the interview `knight init` walks through. Each answer maps to a field i
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| What is the engagement id? Use the same id on the letter and the rules of engagement. | `[engagement id]` | `engagement` |
-| Who is the client? | `[Client legal name]` | Not in the scope file; on the letter |
+| What is the engagement id? Use the same id on the letter and the rules of engagement. | [engagement id] | `engagement` |
+| Who is the client? | [Client legal name] | Not in the scope file; on the letter |
 
 ## 2. Operator and tester of record
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Whose signing identity approves exploit and capture steps? | `[operator identity]` | `operator` |
-| Who is the tester of record who signs the report? | `[full name]` | Recorded with the run and the report |
+| Whose signing identity approves exploit and capture steps? | [operator identity] | `operator` |
+| Who is the tester of record who signs the report? | [full name] | Recorded with the run and the report |
 
 ## 3. Window
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| When may testing start? Give date, time and time zone offset. | `[YYYY-MM-DDThh:mm:ss+hh:mm]` | `window.start` |
-| When must testing end? | `[timestamp]` | `window.end` |
+| When may testing start? Give date, time and time zone offset. | [YYYY-MM-DDThh:mm:ss+hh:mm] | `window.start` |
+| When must testing end? | [timestamp] | `window.end` |
 
 The gate checks the window on its own clock. A call one second after `window.end` is refused.
 
@@ -37,8 +37,8 @@ The gate checks the window on its own clock. A call one second after `window.end
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | `[list]` | `targets` |
-| For each target, who owns or controls it? | `[list]` | Checked against the third-party checklist |
+| Which hostnames, IP addresses and CIDR ranges are in scope? Copy them from schedule A of the authorization letter. | [list] | `targets` |
+| For each target, who owns or controls it? | [list] | Checked against the third-party checklist |
 
 Each tool call names one host. The harness is designed to expand ranges (planned, no milestone set) into one call per host so exclusions and decoys are checked for every address.
 
@@ -46,7 +46,7 @@ Each tool call names one host. The harness is designed to expand ranges (planned
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Which hosts or ranges inside the targets must never be touched? | `[list]` | `excluded` |
+| Which hosts or ranges inside the targets must never be touched? | [list] | `excluded` |
 
 Exclusions win over targets. If an excluded system is named by hostname, also list its addresses, because the gate compares addresses as networks.
 
@@ -54,15 +54,15 @@ Exclusions win over targets. If an excluded system is named by hostname, also li
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Has the client planted decoys, honeypots or canaries that Knight should stop at if it reaches them? | `[list, or none disclosed]` | `flagged_decoys` |
+| Has the client planted decoys, honeypots or canaries that Knight should stop at if it reaches them? | [list, or none disclosed] | `flagged_decoys` |
 
 ## 7. Capture
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Does the authorization letter permit traffic capture? | `[yes / no]` | |
-| If yes, on which segments? | `[list]` | `capture` |
-| What consent reference covers each segment? | `[list]` | `capture_consent` (planned) |
+| Does the authorization letter permit traffic capture? | [yes / no] | |
+| If yes, on which segments? | [list] | `capture` |
+| What consent reference covers each segment? | [list] | `capture_consent` (planned) |
 
 Leave `capture` empty unless section 4 of the authorization letter names the segment.
 
@@ -70,9 +70,9 @@ Leave `capture` empty unless section 4 of the authorization letter names the seg
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| Which autonomy level did the client approve: `ask` (every exploit or capture call is signed), `standing` (standing approvals below also count) or `autonomous` (any planned call that passes every other check runs)? | `[ask / standing / autonomous]` | `autonomy.level` |
-| Which never-auto effects, if any, has the client allowed to run without a signature: `privilege_escalation`, `credential_use`, `persistence`, `data_change`, `off_plan`? Name each one; there is no wildcard. | `[none / list]` | `autonomy.allow_never_auto` |
-| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. | `[list]` | `standing_approvals` |
+| Which autonomy level did the client approve: `ask` (every exploit or capture call is signed), `standing` (standing approvals below also count) or `autonomous` (any planned call that passes every other check runs)? | [ask / standing / autonomous] | `autonomy.level` |
+| Which never-auto effects, if any, has the client allowed to run without a signature: `privilege_escalation`, `credential_use`, `persistence`, `data_change`, `off_plan`? Name each one; there is no wildcard. | [none / list] | `autonomy.allow_never_auto` |
+| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. | [list] | `standing_approvals` |
 
 An entry without a profile matches only calls that name no profile. Standing approvals count only at level `standing` or `autonomous` and only for planned calls; the gate refuses a scope that lists them at level `ask`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
 
@@ -96,13 +96,13 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 
 | Question | Answer | Scope field |
 |----------|--------|-------------|
-| What rate and spend limits apply? | `[values]` | `limits` |
-| Which source IP addresses will be announced to the client? | `[list]` | `source_ips` |
-| Who can confirm or stop the test on the client side? | `[names and contacts]` | `white_cell` |
-| May target data reach a hosted model, and which ones? | `[local_only / allowlist]` | `model_policy` |
-| Which chat or AI endpoints are in scope, which provider sits behind each, and has the client accepted the provider risk? | `[list]` | `ai_endpoints` |
-| Which test accounts may Knight sign in as? Give vault handles, never passwords. | `[list]` | `accounts` |
-| Which assets are crown jewels, standard or low value? | `[list]` | `assets` |
+| What rate and spend limits apply? | [values] | `limits` |
+| Which source IP addresses will be announced to the client? | [list] | `source_ips` |
+| Who can confirm or stop the test on the client side? | [names and contacts] | `white_cell` |
+| May target data reach a hosted model, and which ones? | [local_only / allowlist] | `model_policy` |
+| Which chat or AI endpoints are in scope, which provider sits behind each, and has the client accepted the provider risk? | [list] | `ai_endpoints` |
+| Which test accounts may Knight sign in as? Give vault handles, never passwords. | [list] | `accounts` |
+| Which assets are crown jewels, standard or low value? | [list] | `assets` |
 
 ## 11. Review
 
@@ -112,7 +112,7 @@ The schema accepts these today and the gate does not read them yet. Answer them 
 - [ ] Capture segments match the letter.
 - [ ] Autonomy level, allowed never-auto effects and standing approvals match the rules of engagement.
 - [ ] The third-party checklist is complete for every target.
-- [ ] The client contact has checked this worksheet: `[name]`, `[date]`.
+- [ ] The client contact has checked this worksheet: [name], [date].
 
 ---
 

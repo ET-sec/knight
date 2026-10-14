@@ -1,20 +1,20 @@
 # Third-party checklist
 
-> **Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. Provider policies change. Read each provider's current page on the day you fill this in, and record the date you read it.
+**Template only.** This is not legal advice and no lawyer has reviewed it. Fill in governing law and jurisdiction yourself, and have your own counsel review it before you rely on it. Provider policies change. Read each provider's current page on the day you fill this in, and record the date you read it.
 
 Acronyms: infrastructure as a service (IaaS), platform as a service (PaaS), software as a service (SaaS), content delivery network (CDN), Domain Name System (DNS), Internet Protocol (IP), application programming interface (API), National Institute of Standards and Technology Special Publication (NIST SP), Penetration Testing Execution Standard (PTES).
 
 A client can authorize testing of what it owns. It cannot authorize testing of a provider's infrastructure, and a provider's terms can forbid techniques the client is happy to allow. Fill in one section per provider that hosts, fronts or serves any target. Targets that fail this checklist stay out of the scope file.
 
-**Engagement id:** `[engagement id]`
-**Completed by:** `[name]`  **On:** `[date]`
-**Governing law for the engagement documents:** `[governing law: ________]`
+**Engagement id:** [engagement id]
+**Completed by:** [name]  **On:** [date]
+**Governing law for the engagement documents:** [governing law: ________]
 
 ## 1. Who controls each target
 
 | Target | Hosted by | Fronted by (CDN, web application firewall, DNS) | Managed by (managed service provider, parent company) | Client controls it? | Other party's consent needed? |
 |--------|-----------|---------------------------------------------------|-------------------------------------------------------|---------------------|-------------------------------|
-| `[app.example.com]` | `[provider]` | `[provider]` | `[party]` | `[yes / no]` | `[yes / no, reference]` |
+| [app.example.com] | [provider] | [provider] | [party] | [yes / no] | [yes / no, reference] |
 
 A target the client does not control needs the controlling party's written permission, attached to the authorization letter.
 
@@ -29,13 +29,13 @@ The well-known public penetration testing policy pages are listed below. These U
 | Google Cloud | https://support.google.com/cloud/answer/6262505 | The Cloud Security FAQ entry on penetration testing, the acceptable use policy and terms it points to, and the rule that tests affect only the client's own projects |
 | Oracle Cloud Infrastructure | https://docs.oracle.com/en-us/iaas/Content/Security/Concepts/security_testing-policy.htm | The cloud security testing policy: notice requirements and prohibited activities. The address may redirect to a newer page |
 | Heroku | https://devcenter.heroku.com/articles/pentest-instructions | Testing instructions and any notice requirement |
-| Other provider | `[URL]` | `[record the same items]` |
+| Other provider | [URL] | [record the same items] |
 
 For each provider used:
 
-- [ ] Policy page read on `[date]`, URL `[URL]`, saved copy or hash `[reference]`.
+- [ ] Policy page read on [date], URL [URL], saved copy or hash [reference].
 - [ ] Every planned technique is allowed. Techniques the provider prohibits are removed from the rules of engagement.
-- [ ] Notice or approval filed if the policy asks for one: `[reference]`.
+- [ ] Notice or approval filed if the policy asks for one: [reference].
 - [ ] Testing targets only the client's own resources (accounts, subscriptions, projects, tenancies), never the provider's shared services or other customers.
 - [ ] The cloud-audit lane is limited to read-only configuration review under the client's own credentials.
 
@@ -45,7 +45,7 @@ Many SaaS vendors forbid customer testing or allow it only under a written proce
 
 | Service | Vendor testing policy (URL or "none published") | Testing allowed? | Conditions | Reference |
 |---------|--------------------------------------------------|------------------|------------|-----------|
-| `[service]` | `[URL]` | `[yes / no / with approval]` | `[conditions]` | `[reference]` |
+| [service] | [URL] | [yes / no / with approval] | [conditions] | [reference] |
 
 - [ ] Where no policy is published, the vendor has given written permission, or the service is out of scope.
 - [ ] Only the client's own tenant, configuration and data are tested.
@@ -60,12 +60,12 @@ Two kinds of model provider can be involved.
 
 | Item | Answer |
 |------|--------|
-| Planner, reader and parser models | `[provider and model for each]` |
-| Hosted or local | `[hosted / local]` |
-| Provider usage policy read on `[date]` | `[URL]` |
-| Provider's data retention for this account | `[retention]` |
-| Does the provider require a verified access program for security testing use? | `[yes / no / unknown]` |
-| Client agrees to this data flow | `[yes / no]`, recorded as `model_policy` in the scope |
+| Planner, reader and parser models | [provider and model for each] |
+| Hosted or local | [hosted / local] |
+| Provider usage policy read on [date] | [URL] |
+| Provider's data retention for this account | [retention] |
+| Does the provider require a verified access program for security testing use? | [yes / no / unknown] |
+| Client agrees to this data flow | [yes / no], recorded as `model_policy` in the scope |
 
 Knight never switches models to get past a refusal. A provider refusal ends that step.
 
@@ -81,7 +81,7 @@ Commonly read usage policy pages, to check on the day:
 
 | Endpoint | Provider and model behind it | Account owner | Client accepts the provider risk? |
 |----------|------------------------------|---------------|-----------------------------------|
-| `[chat.example.com]` | `[provider]` | `[Example Corp]` | `[yes / no]` |
+| [chat.example.com] | [provider] | [Example Corp] | [yes / no] |
 
 These answers become `ai_endpoints` in the scope file (planned). Probe sets that request harmful content categories run only under a signed approval.
 
@@ -92,7 +92,7 @@ These answers become `ai_endpoints` in the scope file (planned). Probe sets that
 - [ ] Copies or hashes of every policy page read are stored with the engagement records.
 - [ ] Prohibited techniques are removed from the rules of engagement.
 
-Signed: `[name]`, `[role]`, `[date]`
+Signed: [name], [role], [date]
 
 ---
 
