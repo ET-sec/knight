@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from knight import approval, lab
+from knight import approval, lab, passkey
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -130,8 +130,22 @@ def signing_key(path: Path) -> Check:
     return Check("signing key", OK, f"{path} is owner-only")
 
 
+def passkeys() -> Check:
+    """Whether any engagement pins passkey approvers, and the mode's rule. A passkey is never a failure in solo or team mode."""
+    try:
+        current = passkey.settings()
+        pins = passkey.read_pins()
+    except passkey.PasskeyError as exc:
+        return Check("passkeys", FAIL, str(exc))
+    if pins:
+        return Check("passkeys", OK, f"{len(pins)} engagement(s) pin passkey approvers ({current.mode} mode)")
+    if current.required:
+        return Check("passkeys", WARN, f"{current.mode} mode requires a passkey on every scope; add one with knight approver add")
+    return Check("passkeys", OK, "none enrolled; optional and recommended, knight approver add sets one up, and Knight works fully without it")
+
+
 def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, rootless, lab_health, state_dir]
+    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, rootless, lab_health, state_dir, passkeys]
     if key is not None:
         checks.append(lambda: signing_key(key))
     return [check() for check in checks]

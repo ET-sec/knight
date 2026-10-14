@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -30,9 +31,68 @@ def _keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _signer(args: argparse.Namespace):
+    # Imported here: only commands that sign reach an authenticator.
+    from knight import authenticator
+
+    return authenticator.signer(args.authenticator)
+
+
 def _sign(args: argparse.Namespace) -> int:
-    out = scope.sign(Path(args.scope), Path(args.key))
-    print(f"signed {args.scope}; signature in {out}")
+    out = scope.sign(Path(args.scope), Path(args.key), _signer(args))
+    extra = scope.passkey_path(Path(args.scope))
+    print(f"signed {args.scope}; signature in {out}" + (f", passkey signature in {extra}" if extra.exists() else ""))
+    return 0
+
+
+PASSKEY_INTRO = """A passkey adds a second signature to this engagement's scope, approvals and plan batches,
+so a copied key file alone can no longer sign for it. It changes what signs, never how often Knight asks.
+Nothing about you leaves this machine: Knight keeps only the passkey's public key and credential ID, in
+this scope file. Your fingerprint, face or PIN stays on your device, and Knight never sees it."""
+
+
+def _approver_add(args: argparse.Namespace) -> int:
+    from knight import authenticator
+
+    path = Path(args.scope)
+    doc = scope.load(path)
+    current = passkey.settings()
+    device_bound = args.device_bound or current.device_bound
+    attestation = doc.get("require_attestation") is True
+    print(PASSKEY_INTRO)
+    challenge = secrets.token_bytes(32)
+    raw = authenticator.register(args.authenticator, args.name, challenge, device_bound, attestation)
+    entry = passkey.verify_registration(raw, challenge, args.name)
+    if entry["synced"] and device_bound:
+        why = "you asked for --device-bound" if args.device_bound else f"{current.mode} mode takes device-bound passkeys only"
+        raise passkey.PasskeyError(f"that passkey can sync to other devices and {why}; use a security key or Windows Hello")
+    if attestation and not entry["attestation"]["chain_verified"]:
+        raise passkey.PasskeyError("the scope requires attestation and this authenticator's does not chain to a root in $KNIGHT_HOME/attestation-roots")
+    old = scope.add_approver(path, entry)
+    try:
+        scope.sign(path, Path(args.key), authenticator.signer(args.authenticator))
+    except (scope.ScopeError, passkey.PasskeyError):
+        # Nothing half done: the file goes back to what it was, and the old signature still matches it.
+        path.write_text(old, encoding="utf-8")
+        raise
+    audit.append(str(doc.get("engagement")), "approver_added", {
+        "name": entry["name"], "credential_id": entry["credential_id"], "synced": entry["synced"],
+        "aaguid": entry.get("aaguid"), "attestation": entry["attestation"]["format"], "settings": current.summary(),
+    })
+    kind = "synced" if entry["synced"] else "device-bound"
+    print(f"added {kind} passkey {t(args.name)} to {path} and signed the scope with both signatures; approvals for {t(str(doc.get('engagement')))} now need it")
+    return 0
+
+
+def _approver_list(args: argparse.Namespace) -> int:
+    doc = scope.load(Path(args.scope))
+    pin = passkey.pinned(str(doc.get("engagement")))
+    listed = passkey.approvers(doc)
+    print(f"mode {passkey.settings().mode}; approval signers {', '.join(sorted(passkey.approval_signers(doc)))}; {'pinned' if pin is not None else 'not pinned yet'}")
+    for a in listed:
+        print(f"  {t(str(a.get('name')))}  {'synced' if a.get('synced') else 'device-bound'}  alg {a.get('alg')}  {t(str(a.get('credential_id')))[:16]}")
+    if not listed:
+        print("  no passkey approvers; the key file alone signs (knight approver add sets one up)")
     return 0
 
 
@@ -64,7 +124,10 @@ def _approve(args: argparse.Namespace) -> int:
             doc = json.loads(Path(args.plan).read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise batch.BatchError(f"cannot read plan {args.plan}: {exc}") from exc
-        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl)
+        if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+            raise batch.BatchError("this scope does not accept the key file alone; drop --no-passkey")
+        signer = None if args.no_passkey else _signer(args)
+        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer)
         out = Path(args.out)
         out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
         ranks = ", ".join(str(i["rank"]) for i in signed["items"])
@@ -75,11 +138,15 @@ def _approve(args: argparse.Namespace) -> int:
         return 0
     if args.ranks or args.run_id:
         raise approval.ApprovalError("--ranks and --run-id go with --plan")
-    operator = scope.load(Path(args.scope)).get("operator")
+    doc = scope.load(Path(args.scope))
+    operator = doc.get("operator")
     if not isinstance(operator, str) or not operator:
         raise scope.ScopeError(f"{args.scope} names no operator")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(doc):
+        raise approval.ApprovalError("this scope does not accept the key file alone; drop --no-passkey")
     call = approval.load_json(Path(args.call), "call")
-    signed = approval.sign(call, operator, Path(args.key), args.ttl)
+    listed = None if args.no_passkey else passkey.approvers(doc)
+    signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None)
     out = Path(args.out)
     out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
     print(f"approved {t(call['tool'])} on {t(call['target'])} for run {t(call['run_id'])} until {signed['expires']}; wrote {out}")
@@ -96,7 +163,7 @@ def _check(args: argparse.Namespace) -> int:
     call.pop("planned", None)
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
-        call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub))
+        call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)
         ledger = approval.Ledger(Path(args.ledger) if args.ledger else approval.default_ledger())
         try:
             if ledger.is_spent(signed["nonce"]):
@@ -487,7 +554,21 @@ def build_parser() -> argparse.ArgumentParser:
     sign = scope_sub.add_parser("sign", help="sign a scope file")
     sign.add_argument("scope")
     sign.add_argument("--key", required=True, help="the operator's private key")
+    sign.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     sign.set_defaults(func=_sign)
+
+    approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
+    approver_sub = approver_cmd.add_subparsers(dest="action", required=True)
+    add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode")
+    add.add_argument("scope")
+    add.add_argument("--key", required=True, help="the operator's private key, to sign the scope again")
+    add.add_argument("--name", required=True, help="a name for this passkey, such as the device it lives on")
+    add.add_argument("--device-bound", action="store_true", help="refuse a passkey that can sync to other devices (use a security key or Windows Hello)")
+    add.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey (default auto)")
+    add.set_defaults(func=_approver_add)
+    lst = approver_sub.add_parser("list", help="list a scope's passkey approvers and whether they are pinned")
+    lst.add_argument("scope")
+    lst.set_defaults(func=_approver_list)
 
     verify = scope_sub.add_parser("verify", help="verify a scope file's signature")
     verify.add_argument("scope")
@@ -509,6 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"minutes until the approval expires (default {approval.TTL_DEFAULT_MINUTES}, at most {approval.TTL_MAX_MINUTES})",
     )
     approve.add_argument("--out", required=True, help="path for the signed approval")
+    approve.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     approve.set_defaults(func=_approve)
 
     gate_cmd = sub.add_parser("gate", help="ask the policy gate about one call")
@@ -614,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

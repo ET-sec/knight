@@ -9,6 +9,11 @@ The policy gate never checks signatures itself. It refuses any scope whose
 `authorization.signature_verified` is not true, and only this module sets
 that flag, after the signature checks out. A value for the flag written in
 the file is always discarded first, so a hand-edited scope cannot claim it.
+
+Once the scope lists passkey approvers, or its engagement has them pinned,
+it also needs a passkey assertion over the same canonical bytes, kept in
+`<scope>.passkey.json` beside the signature (decision 0013). Verify checks
+both, so a forger needs the key file and the person at the authenticator.
 """
 
 from __future__ import annotations
@@ -16,6 +21,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +33,12 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from knight import passkey
+
 SIGNATURE_SUFFIX = ".sig"
+PASSKEY_SUFFIX = ".passkey.json"
+# Asks an authenticator to sign: the document's canonical bytes, the credentials allowed, a summary to show.
+PasskeySigner = Callable[[bytes, list[dict[str, Any]], str], dict[str, Any]]
 
 
 class ScopeError(Exception):
@@ -100,11 +111,51 @@ def signature_path(scope_path: Path) -> Path:
     return scope_path.with_name(scope_path.name + SIGNATURE_SUFFIX)
 
 
-def sign(scope_path: Path, private_key_path: Path) -> Path:
-    """Sign the scope and write the detached signature next to it."""
-    signature = _private_key(private_key_path).sign(canonical_bytes(load(scope_path)))
+def passkey_path(scope_path: Path) -> Path:
+    return scope_path.with_name(scope_path.name + PASSKEY_SUFFIX)
+
+
+def summary(scope: dict[str, Any]) -> str:
+    """What a person sees before touching an authenticator for a scope."""
+    window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
+    names = ", ".join(str(a.get("name")) for a in passkey.approvers(scope)) or "none"
+    return (
+        f"scope for engagement {scope.get('engagement')}, operator {scope.get('operator')}; "
+        f"targets {', '.join(str(x) for x in scope.get('targets') or [])}; "
+        f"window {window.get('start')} to {window.get('end')}; approvers {names}"
+    )
+
+
+def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None) -> Path:
+    """Sign the scope and write the detached signature next to it, with a passkey assertion when it needs one.
+
+    A scope whose engagement has pinned approvers is signed by one of them,
+    which is how a change to the approver list is confirmed; the pin then
+    moves to the new list, or is dropped when the list is empty.
+    """
+    doc = load(scope_path)
+    document = canonical_bytes(doc)
+    signature = _private_key(private_key_path).sign(document)
+    listed = passkey.approvers(doc)
+    engagement = str(doc.get("engagement"))
+    try:
+        pin = passkey.pinned(engagement)
+        assertion = None
+        if listed or pin is not None:
+            if passkey_signer is None:
+                raise ScopeError(f"{scope_path} needs a passkey signature from {'a pinned' if pin is not None else 'a listed'} approver")
+            assertion = passkey_signer(document, pin if pin is not None else listed, summary(doc))
+            passkey.check_scope(unverified(doc), document, assertion, moving=True)
+    except passkey.PasskeyError as exc:
+        raise ScopeError(str(exc)) from exc
     out = signature_path(scope_path)
     out.write_text(base64.b64encode(signature).decode("ascii") + "\n", encoding="ascii")
+    extra = passkey_path(scope_path)
+    if assertion is None:
+        extra.unlink(missing_ok=True)
+    else:
+        extra.write_text(json.dumps(assertion, indent=2) + "\n", encoding="utf-8")
+        passkey.write_pin(engagement, listed)
     return out
 
 
@@ -132,5 +183,64 @@ def verify(scope_path: Path, public_key_path: Path) -> dict[str, Any]:
     auth = verified.get("authorization")
     if not isinstance(auth, dict):
         raise ScopeError(f"{scope_path} has no authorization block")
+    _check_passkey(scope_path, verified)
     auth["signature_verified"] = True
     return verified
+
+
+def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
+    """The passkey half of verify. A scope with no approvers and no pin passes untouched."""
+    extra = passkey_path(scope_path)
+    assertion = None
+    if extra.exists():
+        try:
+            assertion = json.loads(extra.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ScopeError(f"cannot read passkey signature {extra}: {exc}") from exc
+    try:
+        engagement = str(scope.get("engagement"))
+        first = passkey.pinned(engagement) is None
+        checked = passkey.check_scope(scope, canonical_bytes(scope), assertion)
+        if checked is not None and first:
+            # Trust on first use: the first verified approvers are the ones a later change must get past.
+            passkey.write_pin(engagement, passkey.approvers(scope))
+    except passkey.PasskeyError as exc:
+        raise ScopeError(f"{scope_path}: {exc}") from exc
+
+
+def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:
+    """Add one approver to the scope file and return the file's old text, so a failed signing can put it back.
+
+    With no `approvers` key yet, the entry is appended as text, which keeps
+    the file's comments. Otherwise the file is written out again, which drops
+    them; the caller says so.
+    """
+    old = scope_path.read_text(encoding="utf-8")
+    current = load(scope_path)
+    listed = current.get("approvers")
+    if listed is not None and not isinstance(listed, list):
+        raise ScopeError(f"{scope_path}: approvers is not a list")
+    if any(isinstance(a, dict) and a.get("credential_id") == entry["credential_id"] for a in listed or []):
+        raise ScopeError("this passkey is already a listed approver")
+    if listed is None:
+        lines = old.splitlines()
+        if "scope:" not in lines:
+            raise ScopeError(f"{scope_path} does not open its scope with a plain `scope:` line; add the approver by hand")
+        # Indent like the scope's first field, so the appended block lands inside the scope mapping.
+        fields = [ln for ln in lines[lines.index("scope:") + 1 :] if ln.strip() and not ln.lstrip().startswith("#")]
+        indent = fields[0][: len(fields[0]) - len(fields[0].lstrip())] if fields else "  "
+        block = yaml.safe_dump({"approvers": [entry]}, sort_keys=False, default_flow_style=False)
+        text = old.rstrip("\n") + "\n" + "".join(f"{indent}{ln}\n" for ln in block.splitlines())
+    else:
+        doc = yaml.safe_load(old)
+        doc["scope"]["approvers"] = [*listed, entry]
+        text = yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)
+    scope_path.write_text(text, encoding="utf-8")
+    try:
+        landed = load(scope_path).get("approvers", [])[-1:] == [entry]
+    except ScopeError:
+        landed = False
+    if not landed:
+        scope_path.write_text(old, encoding="utf-8")
+        raise ScopeError(f"{scope_path} could not take the approver as text; add it by hand")
+    return old

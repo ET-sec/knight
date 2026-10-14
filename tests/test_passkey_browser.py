@@ -1,0 +1,62 @@
+"""The passkey page in a real browser (opt-in: KNIGHT_BROWSER_TESTS=1).
+
+Chromium runs headless with Chrome's virtual authenticator, which signs with
+a real ES256 key through the browser's own WebAuthn code, so the page, the
+relay and the verifier are proven together without hardware. It needs
+Node.js and the repository's Playwright (`npm ci`). A real security key and
+Touch ID stay manual checks.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from knight import approval, audit, cli, passkey, relay, scope
+from test_decision import keys  # noqa: F401 - fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+pytestmark = pytest.mark.skipif(
+    os.environ.get("KNIGHT_BROWSER_TESTS") != "1" or shutil.which("node") is None or not (ROOT / "node_modules" / "playwright").exists(),
+    reason="set KNIGHT_BROWSER_TESTS=1 with node and npm ci done",
+)
+
+
+@pytest.fixture
+def browser(monkeypatch):
+    proc = subprocess.Popen(["node", str(ROOT / "tests" / "live" / "webauthn_page.mjs")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+    opened = []
+
+    def open_browser(url):
+        opened.append(url)
+        proc.stdin.write(url + "\n")
+        proc.stdin.flush()
+
+    monkeypatch.setattr(relay.webbrowser, "open", open_browser)
+    yield opened
+    proc.stdin.close()
+    proc.wait(timeout=30)
+
+
+def test_enroll_sign_and_approve_through_a_real_browser(tmp_path, keys, browser, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "chromium", "--authenticator", "browser"]) == 0
+    # One page to create the passkey, one to sign the scope with it.
+    assert len(browser) == 2
+    entry = scope.load(path)["approvers"][0]
+    assert entry["name"] == "chromium" and entry["rp_id"] == "localhost" and entry["alg"] == passkey.ES256
+    verified = scope.verify(path, keys[1])
+    assert [e["kind"] for e in audit.read("lab-001")] == ["approver_added"]
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+    call_file = tmp_path / "call.json"
+    call_file.write_text(json.dumps(call))
+    out = tmp_path / "approval.json"
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call_file), "--out", str(out), "--authenticator", "browser"]) == 0
+    assert len(browser) == 3
+    got = approval.verify(json.loads(out.read_text()), call, "operator-1", keys[1], verified)
+    assert got["signer"]["kind"] == "webauthn" and got["signer"]["name"] == "chromium"

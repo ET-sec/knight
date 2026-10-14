@@ -11,6 +11,12 @@ approval whose `signature_verified` is not true, and only `verify` here sets
 that flag, after the signature checks out and every bound field matches the
 call. Any value for the flag written in the file is discarded first.
 
+When the scope lists passkey approvers, the approval also carries a passkey
+assertion under `passkey`, over the same canonical bytes (decision 0013).
+Verify checks it against the scope's approvers and records who signed, with
+which kind of signature, whether the passkey was synced, and the SHA-256 of
+the whole signature object, so the audit chain can name it.
+
 The nonce makes an approval single use. `Ledger` records spent nonces in a
 local SQLite file; the run loop spends a nonce after the gate allows the call
 and before the tool starts, so a second use of the same approval is refused.
@@ -30,7 +36,8 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight.scope import _private_key, _public_key
+from knight import passkey
+from knight.scope import PasskeySigner, _private_key, _public_key
 
 # Fields copied from the call and checked against it again on verify.
 BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256")
@@ -62,9 +69,10 @@ def unverified(approval: dict[str, Any]) -> dict[str, Any]:
 
 
 def canonical_bytes(approval: dict[str, Any]) -> bytes:
-    """The exact bytes a signature covers: every field but the signature and the flag."""
+    """The exact bytes a signature covers: every field but the signatures and the flag."""
     body = unverified(approval)
     body.pop("signature", None)
+    body.pop("passkey", None)
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
@@ -78,8 +86,24 @@ def load_json(path: Path, what: str) -> dict[str, Any]:
     return doc
 
 
-def sign(call: dict[str, Any], operator: str, private_key_path: Path, ttl_minutes: int = TTL_DEFAULT_MINUTES) -> dict[str, Any]:
-    """Return a signed approval for exactly this call."""
+def summary(approval: dict[str, Any]) -> str:
+    """What a person sees before touching an authenticator for one call."""
+    profile = f"/{approval['profile']}" if approval.get("profile") else ""
+    return (
+        f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']} "
+        f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, until {approval['expires']}"
+    )
+
+
+def sign(
+    call: dict[str, Any],
+    operator: str,
+    private_key_path: Path,
+    ttl_minutes: int = TTL_DEFAULT_MINUTES,
+    approvers: list[dict[str, Any]] | None = None,
+    passkey_signer: PasskeySigner | None = None,
+) -> dict[str, Any]:
+    """Return a signed approval for exactly this call, with a passkey assertion when `approvers` are given."""
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
         raise ApprovalError(f"call is missing {', '.join(missing)}")
@@ -89,23 +113,38 @@ def sign(call: dict[str, Any], operator: str, private_key_path: Path, ttl_minute
     approval["signed_by"] = operator
     approval["expires"] = (_now() + timedelta(minutes=ttl_minutes)).strftime(STAMP)
     approval["nonce"] = secrets.token_urlsafe(16)
-    signature = _private_key(private_key_path).sign(canonical_bytes(approval))
+    document = canonical_bytes(approval)
+    signature = _private_key(private_key_path).sign(document)
     approval["signature"] = base64.b64encode(signature).decode("ascii")
+    if approvers:
+        if passkey_signer is None:
+            raise ApprovalError("the scope lists passkey approvers, so this approval needs a passkey signature")
+        approval["passkey"] = passkey_signer(document, approvers, summary(approval))
     return approval
 
 
-def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public_key_path: Path) -> dict[str, Any]:
-    """Return the approval with `signature_verified: true` if, and only if, it is valid for this call."""
+def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public_key_path: Path, verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return the approval with `signature_verified: true` if, and only if, it is valid for this call.
+
+    `verified_scope` brings the scope's passkey approvers. The harness and
+    `knight gate check` always pass it; without it the approval is checked as
+    one for a scope with no approvers.
+    """
     try:
         signature = base64.b64decode(str(approval.get("signature", "")), validate=True)
     except ValueError as exc:
         raise ApprovalError("approval signature is not valid base64") from exc
     if not signature:
         raise ApprovalError("approval has no signature")
+    document = canonical_bytes(approval)
     try:
-        _public_key(public_key_path).verify(signature, canonical_bytes(approval))
+        _public_key(public_key_path).verify(signature, document)
     except InvalidSignature as exc:
         raise ApprovalError("approval signature does not match its contents") from exc
+    try:
+        signer = passkey.check_document(approval, document, verified_scope)
+    except passkey.PasskeyError as exc:
+        raise ApprovalError(f"approval passkey: {exc}") from exc
     if not approval.get("nonce"):
         raise ApprovalError("approval has no nonce")
     if approval.get("signed_by") != operator:
@@ -122,6 +161,7 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     if expires > _now() + timedelta(minutes=TTL_MAX_MINUTES):
         raise ApprovalError(f"approval expires at {approval['expires']}, more than {TTL_MAX_MINUTES} minutes away")
     verified = unverified(approval)
+    verified["signer"] = signer
     verified["signature_verified"] = True
     return verified
 

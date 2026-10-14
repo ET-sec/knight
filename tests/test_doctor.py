@@ -105,7 +105,7 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "docker", "rootless", "lab_health", "state_dir"):
+    for name in ("python", "opa", "gate_tests", "docker", "rootless", "lab_health", "state_dir", "passkeys"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
-    assert [c.name for c in doctor.run_all()][-1] == "state_dir"
+    assert [c.name for c in doctor.run_all()][-1] == "passkeys"
     assert doctor.run_all(tmp_path / "k")[-1].name == "signing key"

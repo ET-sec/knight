@@ -49,7 +49,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, batch, decision, doctor, gate, guard, images, lab, parse, profile
+from knight import approval, audit, batch, decision, doctor, gate, guard, images, lab, parse, passkey, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -332,14 +332,14 @@ def execute(
     try:
         if approval_doc is not None:
             try:
-                call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key)
+                call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key, verified_scope)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
             spend = approval_doc
         elif batch_doc is not None and ref is not None:
             # A batch speaks only for its plan's calls; an off-plan call in the same file runs on its own terms.
             try:
-                call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key)
+                call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key, verified_scope)
             except batch.BatchError as exc:
                 return refuse([str(exc)])
             spend = call["approval"]
@@ -403,7 +403,12 @@ def execute(
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
-            audit.append(call["engagement"], "approval_spent", {"nonce": spend["nonce"], "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan")})
+            # Who signed, with what, and a hash of the whole signature object (decision 0013).
+            signer = dict(call["approval"].get("signer") or {})
+            warning = passkey.note_counter(signer)
+            if warning:
+                signer["counter_warning"] = warning
+            audit.append(call["engagement"], "approval_spent", {"nonce": spend["nonce"], "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer})
     finally:
         ledger.close()
 

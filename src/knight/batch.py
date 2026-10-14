@@ -22,6 +22,11 @@ record the batch was signed against is still the newest record of its plan.
 
 An expired batch approves nothing, and a rank the batch does not list
 needs its own approval.
+
+When the scope lists passkey approvers, the batch also carries a passkey
+assertion under `passkey`, over the same canonical bytes, so one touch
+approves the whole plan (decision 0013). Every expanded approval names that
+signer.
 """
 
 from __future__ import annotations
@@ -36,8 +41,8 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import approval, audit, decision, plan
-from knight.scope import _private_key, _public_key
+from knight import approval, audit, decision, passkey, plan
+from knight.scope import PasskeySigner, _private_key, _public_key
 
 FORMAT = "knight-batch-approval/1"
 ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256")
@@ -51,6 +56,7 @@ class BatchError(Exception):
 def canonical_bytes(batch: dict[str, Any]) -> bytes:
     body = copy.deepcopy(batch)
     body.pop("signature", None)
+    body.pop("passkey", None)
     body.pop("signature_verified", None)
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -77,8 +83,12 @@ def sign(
     run_id: str,
     ranks: list[int] | None = None,
     ttl_minutes: int = approval.TTL_DEFAULT_MINUTES,
+    passkey_signer: PasskeySigner | None = None,
 ) -> dict[str, Any]:
-    """Return a signed batch approval for these ranks of a current, recorded plan."""
+    """Return a signed batch approval for these ranks of a current, recorded plan.
+
+    With passkey approvers in the scope, `passkey_signer` is asked once for the whole batch.
+    """
     # Imported here: run imports this module.
     from knight import run
 
@@ -133,12 +143,29 @@ def sign(
         "expires": (approval._now() + timedelta(minutes=ttl_minutes)).strftime(approval.STAMP),
         "nonce": secrets.token_urlsafe(16),
     }
-    batch["signature"] = base64.b64encode(_private_key(private_key_path).sign(canonical_bytes(batch))).decode("ascii")
+    document = canonical_bytes(batch)
+    batch["signature"] = base64.b64encode(_private_key(private_key_path).sign(document)).decode("ascii")
+    listed = passkey.approvers(verified_scope)
+    if listed and passkey_signer is not None:
+        batch["passkey"] = passkey_signer(document, listed, summary(batch))
+    elif listed and passkey.ED25519 not in passkey.approval_signers(verified_scope):
+        raise BatchError("the scope lists passkey approvers and does not accept the key file alone, so this batch needs a passkey signature")
     return batch
 
 
-def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path) -> dict[str, Any]:
-    """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise."""
+def summary(batch: dict[str, Any]) -> str:
+    """What a person sees before touching an authenticator for a batch: every job it covers."""
+    jobs = "; ".join(
+        f"rank {i['rank']} {i['lane']}/{i['tool']}{'/' + i['profile'] if i.get('profile') else ''} on {i['target']}" for i in batch["items"]
+    )
+    return f"approve plan {batch['plan_sha256'][:12]} (record {batch['plan_entry']}) for run {batch['run_id']} of {batch['engagement']} until {batch['expires']}: {jobs}"
+
+
+def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | None, operator: Any, pub: Path, verified_scope: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The per-call approval this batch gives `call`, with `signature_verified` set. Raises BatchError otherwise.
+
+    `verified_scope` brings the scope's passkey approvers; the harness always passes it.
+    """
     if ref is None:
         raise BatchError("a batch approval covers only calls from its plan; run the calls file knight plan --calls-out wrote")
     if batch.get("format") != FORMAT:
@@ -149,10 +176,15 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         raise BatchError("batch signature is not valid base64") from exc
     if not signature:
         raise BatchError("batch has no signature")
+    document = canonical_bytes(batch)
     try:
-        _public_key(pub).verify(signature, canonical_bytes(batch))
+        _public_key(pub).verify(signature, document)
     except InvalidSignature as exc:
         raise BatchError("batch signature does not match its contents") from exc
+    try:
+        signer = passkey.check_document(batch, document, verified_scope)
+    except passkey.PasskeyError as exc:
+        raise BatchError(f"batch passkey: {exc}") from exc
     if not isinstance(batch.get("nonce"), str) or not batch["nonce"]:
         raise BatchError("batch has no nonce")
     if batch.get("signed_by") != operator:
@@ -187,6 +219,7 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
         expires=batch["expires"],
         nonce=f"{batch['nonce']}.{ref['rank']}",
         batch={"nonce": batch["nonce"], "plan_sha256": batch["plan_sha256"], "plan_entry": batch["plan_entry"]},
+        signer=signer,
         signature_verified=True,
     )
     return one
