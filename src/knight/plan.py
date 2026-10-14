@@ -451,6 +451,11 @@ def policy_sha256() -> str:
     return digest.hexdigest()
 
 
+def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
+    """The candidate's profile as a call field, when its rule names one; the claim compares it."""
+    return {"profile": candidate["profile"]} if candidate.get("profile") else {}
+
+
 def preflight(doc: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
     """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
 
@@ -461,7 +466,7 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any]) -> dict[str, Any]:
     """
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
-        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True}
+        call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
         try:
             decision = gate.ask(call, verified)
         except scope.ScopeError as exc:
@@ -634,6 +639,6 @@ def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
     if not graph.RUN_ID.fullmatch(run_id) or run_id in (".", ".."):
         raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
     return [
-        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]}
+        {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c)
         for c in doc["candidates"]
     ]

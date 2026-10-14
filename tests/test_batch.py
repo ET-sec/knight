@@ -468,3 +468,47 @@ def test_nothing_is_signed_for_a_halted_engagement(home, tmp_path, keys, capsys)
     halt.unlink()
     with pytest.raises(batch.BatchError, match="is halted"):
         batch.sign(doc, dict(verified(path, keys), halted=True), keys[1], keys[0], "r9")
+
+
+# --- a second round of fixes ---------------------------------------------------------
+
+
+def test_a_rule_that_names_a_profile_carries_it_into_calls_preflight_and_the_record(home, tmp_path, keys, monkeypatch):
+    from knight import decision, plan
+
+    doc = {"engagement": "lab-001", "sha256": "a" * 64, "candidates": [{"rank": 1, "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test", "inputs": {}, "key": "web/zap"}]}
+    assert plan.calls(doc, "r9")[0]["profile"] == "baseline"
+    seen = []
+    monkeypatch.setattr(plan.gate, "ask", lambda call, s: seen.append(call) or gate.Decision(True, []))
+    plan.preflight(doc, {})
+    assert seen[0]["profile"] == "baseline"
+    assert plan._profile({"profile": ""}) == {}
+    written = []
+    monkeypatch.setattr(decision.audit, "append", lambda engagement, kind, data, check=None: written.append(data))
+    full = dict(doc, format="f", rules="r", advisor="off", inputs={"scope_sha256": "s"}, selected=1, skipped=[], recorded={"chain_head": None})
+    full["candidates"] = [dict(doc["candidates"][0], priority="1", cost=1, origin="rule", rule="x", factors={})]
+    decision.record_plan(full, "plan.json")
+    assert written[0]["candidates"][0]["profile"] == "baseline"
+
+
+def test_an_empty_profile_means_no_profile_everywhere(home, tmp_path, keys, capsys, docker):
+    _, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    result = run.execute(dict(calls[0], profile=""), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
+    assert result.status == "done"
+
+
+def test_a_profile_that_is_not_a_name_is_refused(home, tmp_path, keys, capsys):
+    path = signed(tmp_path, keys)
+    with pytest.raises(run.RunError, match="must be a profile name"):
+        run.execute({"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "profile": 0}, verified(path, keys), keys[1])
+
+
+def test_a_hand_signed_approval_claiming_a_batch_is_logged_as_signed(home, tmp_path, keys, capsys, docker):
+    path, _, calls = planned(tmp_path, keys, capsys)
+    dry = run.execute(dict(calls[0]), verified(path, keys), keys[1], dry_run=True)
+    signed_one = approval.sign(dry.call, "operator-1", keys[0])
+    signed_one["batch"] = {"nonce": "FAKE"}
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], approval_doc=signed_one)
+    # The extra field breaks the signature, so it never reaches the log.
+    assert result.status == "refused"
+    assert "does not match its contents" in result.reasons[0]

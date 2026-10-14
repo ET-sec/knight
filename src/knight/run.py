@@ -238,6 +238,11 @@ def execute(
         raise RunError(str(exc)) from exc
     call.pop("plan_sha256", None)
     call.pop("rank", None)
+    # One form for "no profile", so the claim, a batch item and the gate all agree.
+    if call.get("profile") in ("", None):
+        call.pop("profile", None)
+    elif not isinstance(call["profile"], str):
+        raise RunError(f"call profile {call['profile']!r} must be a profile name")
     signed_scope = verified_scope
     missing = [f for f in REQUIRED if not isinstance(call.get(f), str) or not call[f]]
     if missing:
@@ -277,6 +282,7 @@ def execute(
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
+    from_batch = False
     try:
         if approval_doc is not None:
             try:
@@ -291,6 +297,7 @@ def execute(
             except batch.BatchError as exc:
                 return refuse([str(exc)])
             spend = call["approval"]
+            from_batch = True
         if spend is not None and ledger.is_spent(spend["nonce"]):
             return refuse([f"approval nonce {spend['nonce']} was already used"])
         if ref is not None:
@@ -331,7 +338,7 @@ def execute(
             return refuse(verdict.reasons, verdict.stop_lane)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
-        if verdict.approval_basis == "signed" and isinstance((call.get("approval") or {}).get("batch"), dict):
+        if verdict.approval_basis == "signed" and from_batch:
             # One signature over the plan, not one over this call: the log keeps the difference.
             extra["approval_basis"] = "batch"
         if spend is not None:
@@ -340,7 +347,7 @@ def execute(
                 ledger.spend(spend)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
-            batch_nonce = (spend.get("batch") or {}).get("nonce") if isinstance(spend.get("batch"), dict) else None
+            batch_nonce = spend["batch"]["nonce"] if from_batch else None
             audit.append(call["engagement"], "approval_spent", {"nonce": spend["nonce"], "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan")})
     finally:
         ledger.close()

@@ -146,7 +146,8 @@ def record_plan(doc: dict[str, Any], file_name: str) -> dict[str, Any]:
         "inputs": doc["inputs"],
         "policy_sha256": (recorded.get("gate_preflight") or {}).get("policy_sha256"),
         "selected": doc["selected"],
-        "candidates": [{k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} for c in doc["candidates"]],
+        # The profile is part of what was planned whenever a rule names one.
+        "candidates": [{k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} | ({"profile": c["profile"]} if "profile" in c else {}) for c in doc["candidates"]],
         "skipped": doc["skipped"],
     }
 

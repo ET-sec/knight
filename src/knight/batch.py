@@ -113,7 +113,7 @@ def sign(
         raise BatchError(f"{problem}; nothing was signed")
     items = []
     for c in _ranks(doc, ranks):
-        call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]}
+        call = {"engagement": engagement, "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"]} | plan._profile(c)
         try:
             dry = run.execute(call, verified_scope, pub, dry_run=True)
         except run.RunError as exc:

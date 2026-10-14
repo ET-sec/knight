@@ -133,5 +133,6 @@ Build steps since the attack graph get this review before they merge (earlier st
 - The audit chain is not signed or anchored outside the machine, so someone who can rewrite it can still plant facts (threat model 4.7, Gap).
 - Diagrams are re-rendered at release, not per change.
 - Planner weights are not signed, so a plan proves which weights it used; nothing shows they were the defaults.
+- `knight plan` asks the gate about each candidate before recording it, and the gate refuses exploit and capture work that has no approval yet. A plan can therefore never hold exploit work at level `ask` or `standing`, so a batch cannot cover it until the preflight learns to accept a candidate that only lacks an approval. This must land with the first rule that plans exploit work.
 - The harness loads a tool profile file by lane and tool, not by the catalog profile name the gate reads. No multi-profile tool has a profile file yet; when one does, the run loop must refuse a call whose `profile` differs from the file it loads.
 - Calls a batch never started (their lane stopped first) are reported by `knight run` and are not chain entries.
