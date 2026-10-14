@@ -1,0 +1,34 @@
+# Scrapling fetch profile for the web lane: a same-host crawl with Scrapling's
+# HTTP fetcher, no browser and no disguise. Field reference: docs/tools/web.md.
+#
+# Built by Knight from crawler/ (Scrapling pinned by version and hash, base
+# image by digest). The crawler connects to {resolved_ip}, the address the
+# gate approved, and sends the in-scope name as the Host header; it refuses to
+# follow a link to any other scheme, address or port, and the egress guard
+# drops anything else anyway. It identifies itself in its User-Agent so the
+# client can match the traffic to their logs.
+id: scrapling.fetch
+tool: scrapling
+lane: web
+catalog_profile: fetch
+class: recon
+build: crawler
+binary: /opt/knight/crawl.py
+upstream: https://github.com/D4Vinci/Scrapling
+license: BSD-3-Clause
+attack: [T1595.003, T1592]
+mode_input: scheme
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+  max_pages: {type: int, min: 1, max: 500, default: 50}
+argv_by_profile:
+  http: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]
+  https: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 900
+memory: 512m
+pids: 128
+parser: scrapling_crawl_v1
+evidence: [stdout_jsonl]

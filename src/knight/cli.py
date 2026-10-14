@@ -20,7 +20,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, lab, parse, plan, profile, run, scope
+from knight import __version__, approval, audit, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -296,6 +296,43 @@ def _audit_attempts(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pages(args: argparse.Namespace) -> int:
+    rows = run.pages(args.run_id)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("no pages recorded")
+        return 1
+    for p in rows:
+        forms = f"  forms {len(p['forms'])}" if p["forms"] else ""
+        print(f"{p['status']}  {t(p['target'])}{t(p['path'])}  {t(p['content_type'] or '')}  {t(p['title'] or '')}{forms}")
+    return 0
+
+
+def _tools_list(args: argparse.Namespace) -> int:
+    rows = tools.rows()
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        where = "in house" if r["origin"] == "in_house" else f"third party, {r['upstream']}"
+        wrap = f", wrapped by {r['wrapper']}" if r["wrapper"] else ""
+        ready = ", ".join(r["runnable"]) or "no profile yet"
+        print(f"{t(r['tool']):<15} {t(r['status']):<10} {t(where)}{t(wrap)}")
+        print(f"{'':<15} runs as: {t(ready)}")
+    return 0
+
+
+def _tools_build(args: argparse.Namespace) -> int:
+    built = tools.build()
+    for folder, tag in built:
+        print(f"{folder}: {tag}")
+    if not built:
+        print("no tool builds an image from this repository")
+    return 0
+
+
 def _assets(args: argparse.Namespace) -> int:
     rows = run.assets(args.run_id)
     if args.json:
@@ -498,6 +535,19 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and the command, run nothing")
     run_cmd.set_defaults(func=_run)
 
+    pages_cmd = sub.add_parser("pages", help="show the web pages a run's crawls found")
+    pages_cmd.add_argument("run_id")
+    pages_cmd.add_argument("--json", action="store_true", help="print the typed records")
+    pages_cmd.set_defaults(func=_pages)
+
+    tools_cmd = sub.add_parser("tools", help="list the tools Knight can run and where each comes from, or build their images")
+    tools_sub = tools_cmd.add_subparsers(dest="action", required=True)
+    tools_list = tools_sub.add_parser("list", help="every catalog tool: status, origin, upstream, wrapper and runnable profiles")
+    tools_list.add_argument("--json", action="store_true")
+    tools_list.set_defaults(func=_tools_list)
+    tools_build = tools_sub.add_parser("build", help="build every tool image Knight builds from this repository")
+    tools_build.set_defaults(func=_tools_build)
+
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
     assets_cmd.add_argument("run_id")
     assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
@@ -564,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

@@ -1,0 +1,324 @@
+"""Attaching tools: generic profiles, images built from this repository, the catalog's origin fields, the crawl parser and Scrapling end to end."""
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import cli, images, parse, profile, run, scope, tools
+from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+live = pytest.mark.skipif(
+    os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
+    reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
+)
+CRAWL = {
+    "engagement": "lab-001",
+    "run_id": "w1",
+    "lane": "web",
+    "tool": "scrapling",
+    "profile": "fetch",
+    "target": "juice-shop.lab.test",
+    "inputs": {"scheme": "http", "port": 3000, "max_pages": 20},
+}
+
+
+def page(**changes):
+    return {"kind": "page", "path": "/", "status": 200, "content_type": "text/html", "server": "", "location": "", "title": "Home", "forms": [], "scripts": [], **changes}
+
+
+def jsonl(*records, summary=True):
+    pages = [r for r in records if r.get("kind") == "page"]
+    lines = [json.dumps(r) for r in records]
+    if summary:
+        lines.append(json.dumps({"kind": "summary", "pages": len(pages)}))
+    return ("\n".join(lines) + "\n").encode()
+
+
+# --- generic profiles -------------------------------------------------------------
+
+
+def test_the_scrapling_profile_fills_typed_inputs():
+    prof = profile.load("web", "scrapling", catalog_profile="fetch")
+    argv = prof.argv({"scheme": "https", "port": 8443, "max_pages": 5}, {"target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "5", "resolved_ip": "172.18.0.2"})
+    assert argv == ["scrapling", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "8443", "--scheme", "https", "--max-pages", "5", "--rate", "5"]
+    assert prof.data["build"] == "crawler"
+
+
+@pytest.mark.parametrize(
+    "inputs, message",
+    [
+        ({"port": 0}, "port 0 is not a whole number from 1 to 65535"),
+        ({"port": "80"}, "port '80' is not a whole number"),
+        ({"port": True}, "port True is not a whole number"),
+        ({"max_pages": 501}, "max_pages 501 is not a whole number from 1 to 500"),
+        ({"scheme": "ftp"}, "scheme 'ftp' is not one of"),
+        ({"script": "x"}, "unknown input 'script'"),
+    ],
+)
+def test_inputs_are_checked_against_their_types(inputs, message):
+    prof = profile.load("web", "scrapling", catalog_profile="fetch")
+    with pytest.raises(profile.ProfileError, match=message):
+        prof.argv(inputs, {})
+
+
+def test_nmap_still_rejects_an_unknown_input():
+    with pytest.raises(profile.ProfileError, match="unknown input"):
+        profile.load("scout", "nmap").argv({"port_profile": "top100", "extra": 1}, {})
+
+
+def test_a_profile_file_must_be_for_the_catalog_profile_asked_for(tmp_path):
+    data = profile.load("web", "scrapling", catalog_profile="fetch").data
+    folder = tmp_path / "profiles" / "web"
+    folder.mkdir(parents=True)
+    (folder / "scrapling.stealth.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(profile.ProfileError, match="is for catalog profile 'fetch', not 'stealth'"):
+        profile.load("web", "scrapling", tmp_path, catalog_profile="stealth")
+    with pytest.raises(profile.ProfileError, match="bad lane, tool or profile name"):
+        profile.load("web", "scrapling", catalog_profile="../x")
+    with pytest.raises(profile.ProfileError, match="no usable profile for web/scrapling/browser"):
+        profile.load("web", "scrapling", catalog_profile="browser")
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"image": "x@sha256:" + "a" * 64}, "exactly one of image"),
+        ({"build": "../crawler"}, "must name one folder"),
+        ({"inputs": {"port": {"type": "float"}}}, "every input needs a type"),
+        ({"inputs": {"scheme": {"type": "enum", "values": []}}}, "enum input scheme needs values"),
+        ({"inputs": {"scheme": {"type": "enum", "values": ["http", "https"]}, "n": {"type": "int", "min": 5, "max": 1}}}, "int input n needs whole-number min and max"),
+        ({"mode_input": "port"}, "mode input port must be an enum"),
+        ({"argv_by_profile": {"http": ["scrapling", "{inputs.nope}"], "https": ["scrapling"]}}, "unknown slot"),
+    ],
+)
+def test_unsafe_generic_profiles_are_refused(tmp_path, change, message):
+    data = dict(profile.load("web", "scrapling", catalog_profile="fetch").data, **change)
+    folder = tmp_path / "profiles" / "web"
+    folder.mkdir(parents=True)
+    (folder / "scrapling.fetch.yaml").write_text(yaml.safe_dump(data))
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.load("web", "scrapling", tmp_path, catalog_profile="fetch")
+
+
+# --- images built from this repository ------------------------------------------------
+
+
+def test_an_image_tag_follows_every_file_in_its_folder(tmp_path):
+    (tmp_path / "box").mkdir()
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    first = images.tag("box", tmp_path)
+    assert first.startswith("knight-box:") and len(first.split(":")[1]) == 16
+    (tmp_path / "box" / "extra.txt").write_text("x")
+    assert images.tag("box", tmp_path) != first
+    assert images.tag("crawler").startswith("knight-crawler:")
+
+
+def test_a_folder_without_a_dockerfile_or_with_a_link_is_refused(tmp_path):
+    with pytest.raises(images.ImageError, match="one folder name"):
+        images.tag("../etc", tmp_path)
+    (tmp_path / "box").mkdir()
+    with pytest.raises(images.ImageError, match="has no Dockerfile"):
+        images.tag("box", tmp_path)
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    (tmp_path / "box" / "link").symlink_to("/etc/passwd")
+    with pytest.raises(images.ImageError, match="symbolic link"):
+        images.tag("box", tmp_path)
+
+
+def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
+    (tmp_path / "box").mkdir()
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
+    calls = []
+    answers = {"inspect": 1, "build": 0}
+
+    def fake(cmd, **kw):
+        calls.append(cmd[1])
+        return subprocess.CompletedProcess(cmd, answers[cmd[1] if cmd[1] != "image" else "inspect"], "", "boom")
+
+    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    assert images.ensure("box", tmp_path).startswith("knight-box:")
+    assert calls == ["image", "build"]
+    answers["inspect"] = 0
+    calls.clear()
+    images.ensure("box", tmp_path)
+    assert calls == ["image"]
+    answers.update(inspect=1, build=1)
+    with pytest.raises(images.ImageError, match="cannot build box: boom"):
+        images.ensure("box", tmp_path)
+
+    def slow(cmd, **kw):
+        if cmd[1] == "build":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(images.subprocess, "run", slow)
+    with pytest.raises(images.ImageError, match="longer than"):
+        images.ensure("box", tmp_path)
+    monkeypatch.setattr(images.shutil, "which", lambda n: None)
+    with pytest.raises(images.ImageError, match="not on PATH"):
+        images.ensure("box", tmp_path)
+
+
+# --- the catalog and knight tools -----------------------------------------------------
+
+
+def test_every_catalog_tool_says_where_it_comes_from():
+    for name, t in tools.catalog().items():
+        assert t["origin"] in ("third_party", "in_house"), name
+    s = tools.catalog()["scrapling"]
+    assert s["origin"] == "third_party" and s["upstream"] == "https://github.com/D4Vinci/Scrapling" and s["wrapper"] == "crawler/"
+
+
+def test_tools_list_shows_origin_and_runnable_profiles(capsys):
+    assert cli.main(["tools", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "third party, https://github.com/D4Vinci/Scrapling, wrapped by crawler/" in out
+    assert "runs as: web/scrapling/fetch" in out
+    assert "runs as: scout/nmap" in out
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["scrapling"]["builds"] == ["crawler"] and rows["nmap"]["builds"] == []
+    assert rows["mcp-fuzz"]["origin"] == "in_house"
+
+
+def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
+    built = []
+    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or f"knight-{f}:x")
+    assert cli.main(["tools", "build"]) == 0
+    assert built == ["crawler"]
+    assert "crawler: knight-crawler:x" in capsys.readouterr().out
+    monkeypatch.setattr(tools, "rows", lambda root=None: [])
+    assert cli.main(["tools", "build"]) == 0
+    assert "no tool builds" in capsys.readouterr().out
+
+
+# --- the crawl parser -------------------------------------------------------------------
+
+
+def test_the_parser_keeps_typed_fields_only():
+    form = {"action": "/login", "method": "POST", "inputs": ["email", "", "password"], "evil": 1}
+    records = parse.parse("scrapling_crawl_v1", jsonl(page(forms=[form], scripts=["/main.js"], title="Hi\x1b[31m", extra="dropped")))
+    assert records == [{
+        "path": "/", "status": 200, "content_type": "text/html", "server": None, "location": None, "title": "Hi[31m",
+        "forms": [{"action": "/login", "method": "other", "inputs": ["email", "password"]}], "scripts": ["/main.js"],
+        "basis": {"status": "observed", "content_type": "observed", "title": "observed", "forms": "observed"},
+    }]
+    assert parse.parse("scrapling_crawl_v1", jsonl(page(forms=[{"method": "post"}])))[0]["forms"][0]["method"] == "post"
+
+
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        (jsonl(page(path="http://evil.example/")), "not an absolute printable path"),
+        (jsonl(page(path="/a b")), "not an absolute printable path"),
+        (jsonl(page(path="/" + "a" * 300)), "not an absolute printable path"),
+        (jsonl(page(status=99)), "not an HTTP status"),
+        (jsonl(page(status="200")), "not an HTTP status"),
+        (jsonl(page(title=7)), "title is not text"),
+        (jsonl(page(forms="x")), "forms must be a list"),
+        (jsonl(page(forms=["x"])), "a form is not a mapping"),
+        (jsonl(page(scripts=["a"] * 65)), "scripts must be a list of at most 64"),
+        (jsonl(page(), summary=False), "no summary"),
+        (jsonl(page(), {"kind": "summary", "pages": 5}, summary=False), "does not match"),
+        (jsonl({"kind": "summary", "pages": 0}, page(), summary=False), "comes after the summary"),
+        (jsonl({"kind": "other"}), "not a page or summary"),
+        (b"{not json\n", "is not JSON"),
+        (b"\xff\xfe", "not UTF-8"),
+        (b"x" * (parse.MAX_INPUT + 1), "larger than"),
+    ],
+)
+def test_the_parser_refuses_hostile_or_broken_output(data, message):
+    with pytest.raises(parse.ParseError, match=message):
+        parse.parse("scrapling_crawl_v1", data)
+
+
+def test_the_parser_caps_the_page_count(monkeypatch):
+    monkeypatch.setattr(parse, "MAX_PAGES", 2)
+    with pytest.raises(parse.ParseError, match="more than 2 pages"):
+        parse.parse("scrapling_crawl_v1", jsonl(page(), page(path="/a"), page(path="/b")))
+
+
+def test_blank_lines_are_skipped():
+    assert len(parse.parse("scrapling_crawl_v1", b"\n" + jsonl(page()))) == 1
+
+
+# --- through the run loop -------------------------------------------------------------
+
+
+@needs_opa
+def test_a_crawl_runs_on_the_built_image_and_records_pages(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    docker.stdout = jsonl(page(), page(path="/ftp", title="listing directory /ftp"))
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    tool_run = docker.calls[-1]
+    assert "knight-crawler:test" in tool_run and "--entrypoint" in tool_run and "/opt/knight/crawl.py" in tool_run
+    assert tool_run[tool_run.index("knight-crawler:test") + 1 :][:4] == ["--address", "172.18.0.2", "--host", "juice-shop.lab.test"]
+    # Name resolution went through the scout lane's list scan, which sends nothing to the target.
+    assert any("-sL" in c for c in docker.calls)
+    assert [p["path"] for p in result.pages] == ["/", "/ftp"] and result.assets is None
+    assert json.loads(result.record.read_text())["image"] == "knight-crawler:test"
+    assert [p["path"] for p in run.pages("w1")] == ["/", "/ftp"]
+
+
+@needs_opa
+def test_knight_pages_lists_what_a_run_found(verified, home, docker, monkeypatch, capsys):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    docker.stdout = jsonl(page(forms=[{"action": "/login", "method": "post", "inputs": ["email"]}]))
+    run.execute(dict(CRAWL), verified[0], verified[2])
+    assert cli.main(["pages", "w1"]) == 0
+    assert "200  juice-shop.lab.test/  text/html  Home  forms 1" in capsys.readouterr().out
+    assert cli.main(["pages", "w1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["forms"][0]["action"] == "/login"
+    with pytest.raises(run.RunError, match="no records"):
+        run.pages("nope")
+
+
+def test_knight_pages_with_nothing_found(home, capsys):
+    (home / "runs" / "empty").mkdir(parents=True)
+    assert cli.main(["pages", "empty"]) == 1
+    assert "no pages recorded" in capsys.readouterr().out
+
+
+@needs_opa
+def test_an_image_that_cannot_be_built_refuses_the_call(verified, home, docker, monkeypatch):
+    def broken(folder, root=None):
+        raise images.ImageError("cannot build crawler: no network")
+
+    monkeypatch.setattr(run.images, "ensure", broken)
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons == ["cannot build crawler: no network"]
+
+
+@needs_opa
+def test_a_crawl_call_must_name_its_profile(verified, home, docker):
+    result = run.execute({k: v for k, v in CRAWL.items() if k != "profile"}, verified[0], verified[2])
+    assert result.status == "refused"
+    assert "no usable profile for web/scrapling" in result.reasons[0]
+
+
+# --- the real thing -----------------------------------------------------------------
+
+
+@live
+def test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder(verified, home):
+    from knight import lab
+
+    lab.up()
+    result = run.execute(dict(CRAWL, inputs={"scheme": "http", "port": 3000, "max_pages": 30}), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    paths = {p["path"]: p for p in result.pages}
+    assert paths["/"]["title"] == "OWASP Juice Shop"
+    assert paths["/ftp"]["status"] == 200
+    assert "/robots.txt" in paths
+    # Every page is on the one origin the gate approved.
+    assert all(p["target"] == "juice-shop.lab.test" and p["path"].startswith("/") for p in result.pages)

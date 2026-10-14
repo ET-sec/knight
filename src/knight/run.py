@@ -48,7 +48,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, batch, decision, doctor, gate, guard, lab, parse, profile
+from knight import approval, audit, batch, decision, doctor, gate, guard, images, lab, parse, profile
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -72,6 +72,7 @@ class Result:
     exit_code: int | None = None
     record: Path | None = None
     assets: list[dict[str, Any]] | None = None
+    pages: list[dict[str, Any]] | None = None
 
 
 def knight_home() -> Path:
@@ -116,6 +117,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         "evidence_sha256": result.evidence_sha256,
         "exit_code": result.exit_code,
         "assets": result.assets,
+        "pages": result.pages,
         **extra,
     }
     _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -169,7 +171,7 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "") -> list[str]:
+def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None) -> list[str]:
     docker = shutil.which("docker")
     if docker is None:
         raise RunError("`docker` is not on PATH")
@@ -190,7 +192,7 @@ def container_argv(prof: profile.Profile, argv: list[str], network: str, name: s
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
-    return cmd + ["--entrypoint", prof.binary, prof.image, *argv[1:]]
+    return cmd + ["--entrypoint", prof.binary, image or prof.image, *argv[1:]]
 
 
 def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
@@ -202,9 +204,14 @@ def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedP
 
 
 def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str) -> str:
-    """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target."""
+    """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target.
+
+    A profile without its own resolve step resolves with the scout lane's nmap list scan.
+    """
     if gate.is_ip_literal(target):
         return target
+    if "resolve_argv" not in prof.data:
+        prof = profile.load("scout", "nmap")
     if network == guard.EGRESS_NETWORK:
         guard.ensure_egress_network()
     name = f"knight-resolve-{secrets.token_hex(4)}"
@@ -260,7 +267,8 @@ def execute(
         raise RunError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
     slots = {"target": call["target"], "limits.requests_per_second_per_target": str(rate)}
     try:
-        prof = profile.load(call["lane"], call["tool"])
+        # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
+        prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
         template = prof.argv(inputs, slots)
     except profile.ProfileError as exc:
         result = Result("refused", call, reasons=[str(exc)])
@@ -271,7 +279,7 @@ def execute(
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest
-    extra: dict[str, Any] = {"image": prof.image, "profile_id": prof.data.get("id"), "plan": ref}
+    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref}
     if dry_run:
         return Result("dry_run", call, argv=template)
 
@@ -359,6 +367,11 @@ def execute(
     stopped_why = lane_stopped() if lane_stopped else None
     if stopped_why:
         return refuse([stopped_why])
+    try:
+        image = prof.image
+    except images.ImageError as exc:
+        return refuse([str(exc)])
+    extra["image"] = image
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     try:
@@ -369,7 +382,7 @@ def execute(
     started = time.monotonic()
     try:
         proc = _container(
-            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], call["lane"]),
+            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], call["lane"], image),
             name,
             int(prof.data.get("timeout_seconds", 1800)),
         )
@@ -400,15 +413,31 @@ def execute(
         result.reasons = [f"tool exited with {proc.returncode}"]
     elif prof.data.get("parser"):
         try:
-            assets = parse.parse(prof.data["parser"], proc.stdout)
+            records = parse.parse(prof.data["parser"], proc.stdout)
         except parse.ParseError as exc:
             result.status = "failed"
             result.reasons = [f"parser refused the output: {exc}"]
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
-            result.assets = [{"target": call["target"], **a} for a in assets]
+            named = [{"target": call["target"], **r} for r in records]
+            if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
+                result.pages = named
+            else:
+                result.assets = named
     result.record = write_record(result, extra)
     return result
+
+
+def pages(run_id: str) -> list[dict[str, Any]]:
+    """Every page a run's finished crawls recorded, one per target and path, latest first wins."""
+    run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
+    if not run_dir.is_dir():
+        raise RunError(f"no records for run {run_id!r}")
+    merged: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for path in sorted(run_dir.glob("*-done.json")):
+        for page in json.loads(path.read_text()).get("pages") or []:
+            merged[(page["target"], page["path"])] = page
+    return [merged[k] for k in sorted(merged)]
 
 
 def assets(run_id: str) -> list[dict[str, Any]]:

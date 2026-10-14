@@ -246,7 +246,7 @@ def test_a_plan_without_candidates_cannot_be_batched():
 
 def test_a_candidate_the_runner_refuses_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
     path, doc, _ = planned(tmp_path, keys, capsys)
-    monkeypatch.setattr(run.profile, "load", lambda lane, tool, root=None: (_ for _ in ()).throw(run.profile.ProfileError("no profile")))
+    monkeypatch.setattr(run.profile, "load", lambda lane, tool, root=None, catalog_profile=None: (_ for _ in ()).throw(run.profile.ProfileError("no profile")))
     with pytest.raises(batch.BatchError, match="rank 1: no profile"):
         batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
 

@@ -14,13 +14,12 @@ tool process dies.
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
-from knight.gate import repo_root
+from knight import images
 
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
@@ -39,25 +38,15 @@ def _docker() -> str:
 
 
 def image_tag(root: Path | None = None) -> str:
-    """Tagged by the hash of its sources, so a changed guard is always rebuilt."""
-    src = (root or repo_root()) / "guard"
-    digest = hashlib.sha256()
-    for name in ("Dockerfile", "guard.sh"):
-        digest.update((src / name).read_bytes())
-    return f"knight-guard:{digest.hexdigest()[:16]}"
+    """Tagged by the hash of its folder, so a changed guard is always rebuilt (images.py)."""
+    return images.tag("guard", root)
 
 
 def ensure_image() -> str:
-    docker, tag = _docker(), image_tag()
-    have = subprocess.run([docker, "image", "inspect", tag], capture_output=True, check=False)
-    if have.returncode != 0:
-        built = subprocess.run(
-            [docker, "build", "-q", "-t", tag, str(repo_root() / "guard")],
-            capture_output=True, text=True, timeout=600, check=False,
-        )
-        if built.returncode != 0:
-            raise GuardError(f"cannot build the egress guard: {built.stderr.strip()[-300:]}")
-    return tag
+    try:
+        return images.ensure("guard")
+    except images.ImageError as exc:
+        raise GuardError(f"cannot build the egress guard: {exc}") from exc
 
 
 def ensure_egress_network() -> None:

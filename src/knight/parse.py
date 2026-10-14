@@ -13,6 +13,7 @@ probing, and `inferred` for what it read from a banner or guessed.
 
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -90,7 +91,89 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-PARSERS = {"nmap_xml_v1": nmap_xml_v1}
+MAX_PAGES = 500
+MAX_ITEMS = 64
+PATH = re.compile(r"^/[\x21-\x7e]*$")
+
+
+def _text(value: Any, name: str, line: int) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ParseError(f"crawl line {line}: {name} is not text")
+    return clean(value)
+
+
+def _list(value: Any, name: str, line: int) -> list[Any]:
+    if not isinstance(value, list) or len(value) > MAX_ITEMS:
+        raise ParseError(f"crawl line {line}: {name} must be a list of at most {MAX_ITEMS}")
+    return value
+
+
+def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per fetched page from Knight's crawler (crawler/crawl.py), JSON Lines.
+
+    The output repeats what the target sent, so every field is taken by name,
+    typed, cleaned and capped, and anything else is refused. A page path must
+    be an absolute path in printable ASCII, so it can never name another host.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"crawl output is larger than {MAX_INPUT} bytes")
+    try:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ParseError("crawl output is not UTF-8") from exc
+    records: list[dict[str, Any]] = []
+    summary = None
+    for n, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            doc = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ParseError(f"crawl line {n} is not JSON") from exc
+        if not isinstance(doc, dict) or doc.get("kind") not in ("page", "summary") or summary is not None:
+            raise ParseError(f"crawl line {n} is not a page or summary record, or comes after the summary")
+        if doc["kind"] == "summary":
+            summary = doc
+            continue
+        path = doc.get("path")
+        status = doc.get("status")
+        if not isinstance(path, str) or len(path) > MAX_FIELD or not PATH.fullmatch(path):
+            raise ParseError(f"crawl line {n}: path is not an absolute printable path")
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ParseError(f"crawl line {n}: status is not an HTTP status")
+        forms = []
+        for f in _list(doc.get("forms", []), "forms", n):
+            if not isinstance(f, dict):
+                raise ParseError(f"crawl line {n}: a form is not a mapping")
+            method = _text(f.get("method"), "method", n) or "get"
+            forms.append({
+                "action": _text(f.get("action"), "action", n),
+                "method": method if method in ("get", "post", "put", "patch", "delete") else "other",
+                "inputs": [x for x in (_text(i, "input", n) for i in _list(f.get("inputs", []), "inputs", n)) if x],
+            })
+        records.append({
+            "path": path,
+            "status": status,
+            "content_type": _text(doc.get("content_type"), "content_type", n),
+            "server": _text(doc.get("server"), "server", n),
+            "location": _text(doc.get("location"), "location", n),
+            "title": _text(doc.get("title"), "title", n),
+            "forms": forms,
+            "scripts": [x for x in (_text(i, "script", n) for i in _list(doc.get("scripts", []), "scripts", n)) if x],
+            "basis": {"status": "observed", "content_type": "observed", "title": "observed", "forms": "observed"},
+        })
+        if len(records) > MAX_PAGES:
+            raise ParseError(f"crawl output holds more than {MAX_PAGES} pages")
+    if summary is None or summary.get("pages") != len(records):
+        raise ParseError("crawl output has no summary, or the summary's page count does not match its pages")
+    return records
+
+
+PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1}
+# Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed `knight pages`.
+RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages"}
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:

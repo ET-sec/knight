@@ -128,7 +128,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     data = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]
     every = data["review_every_days"]
     today = dt.date.today()
-    required = {"lanes", "class", "status", "license", "upstream", "last_reviewed"}
+    required = {"lanes", "class", "status", "origin", "license", "upstream", "last_reviewed"}
     classes = {"recon", "scan", "analyze", "verify", "exploit", "capture"}
     statuses = {"current", "deprecated", "proposed", "retired"}
     tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in (ROOT / "docs/tools").glob("*.md"))
@@ -146,6 +146,21 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 errors.append(f"catalog: {name} profile {profile} has unknown class {cls}")
         if t["status"] not in statuses:
             errors.append(f"catalog: {name} has unknown status {t['status']}")
+        # Where the tool comes from, so nobody mistakes someone else's code for Knight's or the reverse.
+        if t["origin"] not in ("third_party", "in_house"):
+            errors.append(f"catalog: {name} origin must be third_party or in_house, not {t['origin']}")
+        elif (t["origin"] == "in_house") != ("github.com/ET-sec/knight" in str(t["upstream"])):
+            errors.append(f"catalog: {name} origin {t['origin']} does not agree with upstream {t['upstream']}")
+        wrapper = t.get("wrapper")
+        if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
+            errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
+        # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
+        if t["status"] == "current":
+            for lane in t["lanes"]:
+                for profile in (t.get("profiles") or {}):
+                    f = ROOT / "profiles" / lane / f"{name}.{profile}.yaml"
+                    if (ROOT / "profiles" / lane).is_dir() and any((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")) and not f.is_file():
+                        errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}")
         # Effects the gate reads; a misspelled one would silently cover nothing.
         effect_lists = [("never_auto", t.get("never_auto", []))]
         per_profile = t.get("profile_never_auto", {})

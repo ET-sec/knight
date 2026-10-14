@@ -1,10 +1,20 @@
 """Tool profiles: the fixed way each tool runs.
 
-A profile in `profiles/<lane>/<tool>.yaml` holds the pinned image, the binary,
-and an argument template per port profile or mode. The harness fills only
-named `{slots}`, and each slot is a whole argument, so a value can never add a
-flag or split into two arguments. Nothing the model or the call says becomes
-part of a command line except through a slot.
+A profile in `profiles/<lane>/<tool>.yaml` holds the image, the binary, and an
+argument template per mode. A tool whose catalog entry has profiles keeps one
+file per profile, `profiles/<lane>/<tool>.<profile>.yaml`, naming its catalog
+profile under `catalog_profile`, so the command that runs is always the one
+the gate classed.
+
+The image is either pinned by digest (`image`) or built by Knight from a
+folder in this repository (`build`), tagged by the hash of that folder; see
+images.py. The harness fills only named `{slots}`, and each slot is a whole
+argument, so a value can never add a flag or split into two arguments.
+Nothing the model or the call says becomes part of a command line except
+through a slot, and every input is checked against its declared type first.
+
+Attaching a tool takes a catalog entry, this profile, a parser and a gate
+test; docs/maintenance.md walks through it.
 """
 
 from __future__ import annotations
@@ -22,6 +32,8 @@ from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
 KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target"}
+NAME = re.compile(r"[a-z0-9_-]+")
+INPUT_TYPES = {"enum", "port", "int"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 
@@ -36,6 +48,11 @@ class Profile:
 
     @property
     def image(self) -> str:
+        """The image to run: the pinned one, or the one Knight builds from its folder."""
+        if "build" in self.data:
+            from knight import images
+
+            return images.ensure(self.data["build"])
         return self.data["image"]
 
     @property
@@ -46,18 +63,34 @@ class Profile:
     def tool_class(self) -> str:
         return self.data["class"]
 
+    def values(self, inputs: dict[str, Any]) -> dict[str, Any]:
+        """Every declared input, checked against its type, with defaults filled. Undeclared inputs are refused."""
+        specs = self.data["inputs"]
+        extra = sorted(set(inputs) - set(specs))
+        if extra:
+            raise ProfileError(f"unknown input {extra[0]!r}; this profile takes {', '.join(sorted(specs))}")
+        out = {}
+        for name, spec in specs.items():
+            value = inputs.get(name, spec.get("default"))
+            kind = spec["type"]
+            if kind == "enum" and value not in spec["values"]:
+                raise ProfileError(f"{name} {value!r} is not one of {spec['values']}")
+            if kind in ("port", "int"):
+                low, high = (1, 65535) if kind == "port" else (spec["min"], spec["max"])
+                if type(value) is not int or not low <= value <= high:
+                    raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
+            out[name] = value
+        return out
+
     def mode(self, inputs: dict[str, Any]) -> str:
-        spec = self.data["inputs"]["port_profile"]
-        value = inputs.get("port_profile", spec.get("default"))
-        if value not in spec["values"]:
-            raise ProfileError(f"port_profile {value!r} is not one of {spec['values']}")
-        return value
+        return self.values(inputs)[self.data.get("mode_input", "port_profile")]
 
     def template(self, inputs: dict[str, Any]) -> list[str]:
         return list(self.data["argv_by_profile"][self.mode(inputs)])
 
     def argv(self, inputs: dict[str, Any], slots: dict[str, str]) -> list[str]:
-        return fill(self.template(inputs), slots)
+        filled = {f"inputs.{k}": str(v) for k, v in self.values(inputs).items()}
+        return fill(self.template(inputs), {**filled, **slots})
 
     def resolve_argv(self, target: str) -> list[str]:
         return fill(self.data["resolve_argv"], {"target": target})
@@ -86,30 +119,47 @@ def args_sha256(template_argv: list[str]) -> str:
     return hashlib.sha256(json.dumps(template_argv, separators=(",", ":")).encode()).hexdigest()
 
 
-def load(lane: str, tool: str, root: Path | None = None) -> Profile:
-    if not re.fullmatch(r"[a-z0-9_-]+", lane) or not re.fullmatch(r"[a-z0-9_-]+", tool):
-        raise ProfileError(f"bad lane or tool name {lane!r}/{tool!r}")
-    path = (root or repo_root()) / "profiles" / lane / f"{tool}.yaml"
+def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
+    """The profile for this lane and tool, and for a catalog profile when the call names one."""
+    if not NAME.fullmatch(lane) or not NAME.fullmatch(tool) or (catalog_profile is not None and not NAME.fullmatch(catalog_profile)):
+        raise ProfileError(f"bad lane, tool or profile name {lane!r}/{tool!r}/{catalog_profile!r}")
+    name = f"{tool}.{catalog_profile}.yaml" if catalog_profile else f"{tool}.yaml"
+    path = (root or repo_root()) / "profiles" / lane / name
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
-        raise ProfileError(f"no usable profile for {lane}/{tool}: {exc}") from exc
+        raise ProfileError(f"no usable profile for {lane}/{tool}{'/' + catalog_profile if catalog_profile else ''}: {exc}") from exc
     validate(data, lane, tool)
+    if data.get("catalog_profile") != catalog_profile:
+        raise ProfileError(f"profile file {name} is for catalog profile {data.get('catalog_profile')!r}, not {catalog_profile!r}")
     return Profile(data)
 
 
 def validate(data: Any, lane: str, tool: str) -> None:
     if not isinstance(data, dict):
         raise ProfileError("profile is not a mapping")
-    for key in ("tool", "lane", "class", "image", "binary", "inputs", "argv_by_profile", "resolve_argv", "forbidden_flags"):
+    for key in ("tool", "lane", "class", "binary", "inputs", "argv_by_profile", "forbidden_flags"):
         if key not in data:
             raise ProfileError(f"profile is missing {key}")
     if data["tool"] != tool or data["lane"] != lane:
         raise ProfileError(f"profile is for {data['lane']}/{data['tool']}, not {lane}/{tool}")
-    if not DIGEST.match(data["image"]):
+    if ("image" in data) == ("build" in data):
+        raise ProfileError("profile needs exactly one of image (pinned by digest) or build (a folder in this repository)")
+    if "image" in data and not DIGEST.match(data["image"]):
         raise ProfileError(f"image {data['image']!r} is not pinned by sha256 digest")
+    if "build" in data and not (isinstance(data["build"], str) and NAME.fullmatch(data["build"])):
+        raise ProfileError(f"build {data['build']!r} must name one folder at the top of the repository")
+    specs = data["inputs"]
+    if not isinstance(specs, dict) or not all(isinstance(v, dict) and v.get("type") in INPUT_TYPES and NAME.fullmatch(str(k)) for k, v in specs.items()):
+        raise ProfileError(f"every input needs a type from {sorted(INPUT_TYPES)}")
+    for name, spec in specs.items():
+        if spec["type"] == "enum" and not (isinstance(spec.get("values"), list) and spec["values"]):
+            raise ProfileError(f"enum input {name} needs values")
+        if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
+            raise ProfileError(f"int input {name} needs whole-number min and max")
     forbidden = set(data["forbidden_flags"])
-    templates = list(data["argv_by_profile"].values()) + [data["resolve_argv"]]
+    templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
+    slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs}
     for argv in templates:
         if not argv or argv[0] != tool:
             raise ProfileError(f"argument template must start with {tool}")
@@ -120,7 +170,10 @@ def validate(data: Any, lane: str, tool: str) -> None:
             if name in forbidden:
                 raise ProfileError(f"argument {arg} is a forbidden flag")
             m = SLOT.match(arg)
-            if m and m.group(1) not in KNOWN_SLOTS:
+            if m and m.group(1) not in slots_ok:
                 raise ProfileError(f"unknown slot {arg}")
             if "{" in arg and not m:
                 raise ProfileError(f"slot {arg} must be a whole argument")
+    mode_input = data.get("mode_input", "port_profile")
+    if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
+        raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")

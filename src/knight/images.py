@@ -1,0 +1,65 @@
+"""Images Knight builds from folders in this repository.
+
+A tool profile can name `build: <folder>` instead of a pinned image. Knight
+builds that folder with Docker the first time it is needed and tags it
+`knight-<folder>:<hash>`, where the hash covers every file in the folder, so
+a changed Dockerfile, script or lock file always gives a new image and an old
+build is never reused by mistake. The folder pins its own base image by
+digest and its packages by hash; `knight tools build` builds every one ahead
+of time. The egress guard is built the same way.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from knight.gate import repo_root
+
+FOLDER = re.compile(r"[a-z0-9_-]+")
+BUILD_SECONDS = 1800
+
+
+class ImageError(Exception):
+    """The folder is missing or unsafe, or Docker could not build it."""
+
+
+def _folder(name: str, root: Path | None = None) -> Path:
+    if not FOLDER.fullmatch(name):
+        raise ImageError(f"build folder {name!r} must be one folder name")
+    path = (root or repo_root()) / name
+    if not (path / "Dockerfile").is_file():
+        raise ImageError(f"build folder {name} has no Dockerfile")
+    return path
+
+
+def tag(name: str, root: Path | None = None) -> str:
+    """`knight-<folder>:<first 16 hex of the folder hash>`. Symbolic links are refused, so the hash covers what Docker reads."""
+    path = _folder(name, root)
+    digest = hashlib.sha256()
+    for f in sorted(p for p in path.rglob("*") if "__pycache__" not in p.parts):
+        if f.is_symlink():
+            raise ImageError(f"build folder {name} holds a symbolic link, {f.relative_to(path)}")
+        if f.is_file():
+            digest.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes() + b"\0")
+    return f"knight-{name}:{digest.hexdigest()[:16]}"
+
+
+def ensure(name: str, root: Path | None = None) -> str:
+    """The image tag for this folder, building it first if this machine does not have it."""
+    docker = shutil.which("docker")
+    if docker is None:
+        raise ImageError("`docker` is not on PATH")
+    wanted = tag(name, root)
+    have = subprocess.run([docker, "image", "inspect", wanted], capture_output=True, check=False)
+    if have.returncode != 0:
+        try:
+            built = subprocess.run([docker, "build", "-q", "-t", wanted, str(_folder(name, root))], capture_output=True, text=True, timeout=BUILD_SECONDS, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds") from exc
+        if built.returncode != 0:
+            raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}")
+    return wanted

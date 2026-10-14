@@ -353,7 +353,7 @@ def exploit_profile(tmp_path, monkeypatch):
     """A scout-shaped profile marked exploit class, to drive the approval path."""
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root))
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
 
 
 def _approve(verified, call):

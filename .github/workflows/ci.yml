@@ -68,7 +68,7 @@ jobs:
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
-        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_m1_exit.py
+        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_m1_exit.py
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml down --remove-orphans

@@ -19,6 +19,10 @@
 #         class comes from the requested profile, and a call with no profile or
 #         an unknown profile is refused. Profile names here match the tool
 #         profiles (argument templates) the harness runs from M1.
+# origin: third_party (someone else's tool; upstream names its repository) or
+#         in_house (written for Knight; upstream is this repository).
+# wrapper: optional folder in this repository holding Knight's own code
+#         around a third-party tool (for example crawler/ around Scrapling).
 # never_auto: optional list of never-auto effects the tool has in every
 #         profile.
 # profile_never_auto: optional map of profile name to the never-auto
@@ -37,6 +41,7 @@ catalog:
       lanes: [scout]
       class: recon
       status: current
+      origin: third_party
       license: Nmap Public Source License
       upstream: https://nmap.org
       last_reviewed: 2026-10-13
@@ -45,6 +50,7 @@ catalog:
       lanes: [web]
       class: scan
       status: current
+      origin: third_party
       license: Apache-2.0
       upstream: https://www.zaproxy.org
       profiles:
@@ -57,14 +63,28 @@ catalog:
       lanes: [web, ai, identity]
       class: scan
       status: current
+      origin: third_party
       license: Apache-2.0
       upstream: https://playwright.dev
       last_reviewed: 2026-10-13
       notes: the identity lane uses it to walk OAuth, OpenID Connect and SAML sign-in flows in a browser
+    scrapling:
+      lanes: [web]
+      class: recon
+      status: current
+      origin: third_party
+      wrapper: crawler/
+      license: BSD-3-Clause
+      upstream: https://github.com/D4Vinci/Scrapling
+      profiles:
+        fetch: recon
+      last_reviewed: 2026-10-14
+      notes: Knight runs Scrapling's HTTP fetcher and spider inside its own crawler image (crawler/crawl.py), one host per job, no browser, no proxy rotation and no MCP server. Browser and stealth profiles are planned; what stays out is listed in docs/red-armory.md
     burp:
       lanes: [web]
       class: verify
       status: proposed
+      origin: third_party
       license: Commercial (optional, bring your own)
       upstream: https://portswigger.net/burp
       last_reviewed: 2026-10-13
@@ -73,6 +93,7 @@ catalog:
       lanes: [identity]
       class: exploit
       status: current
+      origin: third_party
       license: GPL-3.0
       upstream: https://github.com/ticarpi/jwt_tool
       profiles:
@@ -85,6 +106,7 @@ catalog:
       lanes: [ai]
       class: scan
       status: current
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/NVIDIA/garak
       profiles:
@@ -97,6 +119,7 @@ catalog:
       lanes: [ai]
       class: exploit
       status: current
+      origin: third_party
       license: MIT
       upstream: https://github.com/microsoft/PyRIT
       last_reviewed: 2026-10-13
@@ -104,6 +127,7 @@ catalog:
       lanes: [mcp]
       class: scan
       status: current
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/snyk/agent-scan
       last_reviewed: 2026-10-13
@@ -112,6 +136,7 @@ catalog:
       lanes: [infra]
       class: scan
       status: current
+      origin: third_party
       license: MIT
       upstream: https://github.com/projectdiscovery/nuclei
       profiles:
@@ -125,6 +150,7 @@ catalog:
       lanes: [infra]
       class: exploit
       status: current
+      origin: third_party
       license: BSD-3-Clause
       upstream: https://github.com/rapid7/metasploit-framework
       profiles:
@@ -135,6 +161,7 @@ catalog:
       lanes: [re]
       class: analyze
       status: current
+      origin: third_party
       license: MIT
       upstream: https://github.com/morluto/rea
       last_reviewed: 2026-10-13
@@ -143,6 +170,7 @@ catalog:
       lanes: [re]
       class: analyze
       status: current
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/NationalSecurityAgency/ghidra
       last_reviewed: 2026-10-13
@@ -150,6 +178,7 @@ catalog:
       lanes: [capture]
       class: capture
       status: current
+      origin: third_party
       license: GPL-2.0-or-later
       upstream: https://www.wireshark.org
       last_reviewed: 2026-10-13
@@ -158,6 +187,7 @@ catalog:
       lanes: [capture]
       class: analyze
       status: current
+      origin: third_party
       license: BSD-3-Clause
       upstream: https://zeek.org
       last_reviewed: 2026-10-13
@@ -166,6 +196,7 @@ catalog:
       lanes: [scout]
       class: recon
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/projectdiscovery/dnsx
       last_reviewed: 2026-10-13
@@ -173,6 +204,7 @@ catalog:
       lanes: [scout]
       class: recon
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/projectdiscovery/subfinder
       last_reviewed: 2026-10-13
@@ -180,6 +212,7 @@ catalog:
       lanes: [scout]
       class: scan
       status: proposed
+      origin: third_party
       license: GPL-2.0
       upstream: https://github.com/testssl/testssl.sh
       last_reviewed: 2026-10-13
@@ -187,6 +220,7 @@ catalog:
       lanes: [web]
       class: verify
       status: proposed
+      origin: in_house
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
       last_reviewed: 2026-10-13
@@ -194,6 +228,7 @@ catalog:
       lanes: [web]
       class: scan
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/schemathesis/schemathesis
       last_reviewed: 2026-10-13
@@ -201,6 +236,7 @@ catalog:
       lanes: [web]
       class: scan
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/dolevf/graphql-cop
       last_reviewed: 2026-10-13
@@ -208,6 +244,7 @@ catalog:
       lanes: [web]
       class: recon
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/fullstorydev/grpcurl
       last_reviewed: 2026-10-13
@@ -215,6 +252,7 @@ catalog:
       lanes: [identity]
       class: analyze
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/SpecterOps/BloodHound
       last_reviewed: 2026-10-13
@@ -222,6 +260,7 @@ catalog:
       lanes: [mcp]
       class: scan
       status: proposed
+      origin: in_house
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
       last_reviewed: 2026-10-13
@@ -229,6 +268,7 @@ catalog:
       lanes: [mcp]
       class: exploit
       status: proposed
+      origin: in_house
       never_auto: [data_change]
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
@@ -237,6 +277,7 @@ catalog:
       lanes: [emulate]
       class: exploit
       status: proposed
+      origin: third_party
       never_auto: [privilege_escalation, persistence, data_change]
       license: MIT
       upstream: https://github.com/redcanaryco/invoke-atomicredteam
@@ -245,6 +286,7 @@ catalog:
       lanes: [emulate]
       class: analyze
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/apache/caldera
       last_reviewed: 2026-10-13
@@ -253,6 +295,7 @@ catalog:
       lanes: [cicd]
       class: analyze
       status: proposed
+      origin: third_party
       license: MIT
       upstream: https://github.com/zizmorcore/zizmor
       last_reviewed: 2026-10-13
@@ -260,6 +303,7 @@ catalog:
       lanes: [cicd]
       class: analyze
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/boostsecurityio/poutine
       last_reviewed: 2026-10-13
@@ -267,6 +311,7 @@ catalog:
       lanes: [cicd]
       class: recon
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/AdnaneKhan/gato-x
       last_reviewed: 2026-10-13
@@ -275,6 +320,7 @@ catalog:
       lanes: [cloud-audit]
       class: scan
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/prowler-cloud/prowler
       last_reviewed: 2026-10-13
@@ -282,6 +328,7 @@ catalog:
       lanes: [cloud-audit]
       class: scan
       status: proposed
+      origin: third_party
       license: Apache-2.0
       upstream: https://github.com/kubescape/kubescape
       last_reviewed: 2026-10-13

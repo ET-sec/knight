@@ -1,0 +1,59 @@
+"""What tools Knight can run, where each comes from, and building their images.
+
+`knight tools list` reads the catalog and the profile files: every tool with
+its status, lanes, origin (third party or in house), upstream repository, any
+wrapper folder of Knight's own code, and which profiles have a profile file
+the harness can run. `knight tools build` builds every image a profile builds
+from a folder in this repository (images.py), so the first call does not wait
+for a build.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from knight import images, profile
+from knight.gate import repo_root
+
+
+def catalog(root: Path | None = None) -> dict[str, Any]:
+    return yaml.safe_load(((root or repo_root()) / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+
+
+def runnable(name: str, t: dict[str, Any], root: Path | None = None) -> list[profile.Profile]:
+    """The profiles the harness can load for this tool, in every lane it serves."""
+    found = []
+    for lane in t.get("lanes") or []:
+        for p in sorted(t.get("profiles") or {}) or [None]:
+            try:
+                found.append(profile.load(lane, name, root, catalog_profile=p))
+            except profile.ProfileError:
+                continue
+    return found
+
+
+def rows(root: Path | None = None) -> list[dict[str, Any]]:
+    out = []
+    for name, t in sorted(catalog(root).items()):
+        profs = runnable(name, t, root)
+        out.append({
+            "tool": name,
+            "status": t.get("status"),
+            "lanes": t.get("lanes") or [],
+            "origin": t.get("origin"),
+            "upstream": t.get("upstream"),
+            "wrapper": t.get("wrapper"),
+            "license": t.get("license"),
+            "runnable": [f"{p.data['lane']}/{name}" + (f"/{p.data['catalog_profile']}" if p.data.get("catalog_profile") else "") for p in profs],
+            "builds": sorted({p.data["build"] for p in profs if "build" in p.data}),
+        })
+    return out
+
+
+def build(root: Path | None = None) -> list[tuple[str, str]]:
+    """Build every image a runnable profile names under `build`; returns (folder, tag) pairs."""
+    folders = sorted({f for r in rows(root) for f in r["builds"]})
+    return [(f, images.ensure(f, root)) for f in folders]

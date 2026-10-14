@@ -348,6 +348,16 @@ test_jwt_offline_is_analyze if allowed(object.union(recon, {"lane": "identity", 
 
 test_jwt_live_needs_approval if not allowed(object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live"}))
 
+scrapling := object.union(recon, {"lane": "web", "tool": "scrapling"})
+
+test_scrapling_fetch_is_recon_and_runs if allowed(object.union(scrapling, {"profile": "fetch"}))
+
+test_scrapling_needs_a_profile if not allowed(scrapling)
+
+test_scrapling_has_no_stealth_profile_yet if not allowed(object.union(scrapling, {"profile": "stealth"}))
+
+test_scrapling_stays_in_the_web_lane if not allowed(object.union(scrapling, {"lane": "scout", "profile": "fetch"}))
+
 test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "active", "class": "scan"}))
 
 # --- standing approvals ----------------------------------------------------
