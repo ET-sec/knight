@@ -1,6 +1,6 @@
 # 0014: Proof of authorization from the target's owner before the first call to a domain
 
-Status: proposed, 2026-10-14. Design only: no DNS proof, client co-signature or contact check is built. The owner decisions at the end must be settled before it is accepted.
+Status: accepted, 2026-10-14. Design only: no DNS proof, client co-signature or contact check is built.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), text record (TXT), Secure Hash Algorithm 256 (SHA-256), Automatic Certificate Management Environment (ACME), certificate authority (CA), Multi-Perspective Issuance Corroboration (MPIC), Request for Comments (RFC), Registration Data Access Protocol (RDAP), Public Suffix List (PSL), Internet Protocol (IP), architecture decision record (ADR).
 
@@ -14,7 +14,7 @@ What no record can prove: that the person who added it has authority to approve 
 
 ## Decision
 
-1. **Where it applies.** `letter` mode needs a verified proof for every domain in `targets` before the first call to it. `internal` mode may use the same proof and records it when present; in-house targets often have no public DNS. `self_owned` mode is unchanged, since its targets are already limited to loopback, the bundled lab and small private ranges the operator owns.
+1. **Where it applies.** `letter` mode needs a verified proof for every domain in `targets` before the first call to it. `internal` mode may use the same proof and records it when present, and never requires it: in-house targets often have no public DNS, and the mode already names an approver and a reference number. `self_owned` mode is unchanged, since its targets are already limited to loopback, the bundled lab and small private ranges the operator owns.
 
 2. **The DNS record.** The client publishes a TXT record at `_<token>._knight-authorization.<domain>`, where `<token>` is a random label Knight generates for the engagement and writes into the scope. The record's value is:
 
@@ -30,11 +30,11 @@ What no record can prove: that the person who added it has authority to approve 
 
 4. **The single host file.** For one host where DNS is hard to change, the client may serve the same value at `https://<host>/.well-known/knight-authorization.txt` instead, over HTTPS with a valid certificate. It covers only that host, never its parent or siblings, and records `method: well_known`. It is weaker than DNS, because Knight fetches it from one vantage point, and the record says so.
 
-5. **When it is checked, and revocation.** Knight checks before the first call to each domain, at the start of every run, and again at least every 24 hours during a run. If the record disappears, stops matching or expires, Knight stops calls to that domain at once and records why. Deleting the record is the client's own off switch, which needs nothing from the operator.
+5. **When it is checked, and revocation.** Knight checks before the first call to each domain and at the start of every run. A run still going after an hour checks again, every hour, and an answer less than an hour old is reused so Knight does not query DNS for every step. If the record disappears, stops matching or expires, Knight stops new runs against that domain at once, stops a running one within the hour, and records why. Deleting the record is the client's own off switch, which needs nothing from the operator.
 
 6. **How the gate learns the result.** The harness writes each result into the verified scope as `authorization.domain_proofs.<domain>` with `verified`, `method`, `checked_at`, the resolvers asked and the DNSSEC result. Any value for these fields written in the scope file is discarded first, exactly as `signature_verified` is today, and they are left out of the bytes the scope signature and the authorization summary cover. The gate refuses a `letter` mode target whose domain has no verified proof.
 
-7. **Client co-signature.** The client may also sign the scope. To spare clients from installing Knight, the signature is an OpenSSH signature (`ssh-keygen -Y sign -n knight-scope`), which ships with Windows 10 and later, macOS and Linux. The client publishes the public key in a TXT record at `_<token>._knight-key.<domain>`. Knight verifies the signature against that key and records it. Co-signing is recommended and recorded, and optional unless the owner decides otherwise below.
+7. **Client co-signature.** The client may also sign the scope. To spare clients from installing Knight, the signature is an OpenSSH signature (`ssh-keygen -Y sign -n knight-scope`), which ships with Windows 10 and later, macOS and Linux. The client publishes the public key in a TXT record at `_<token>._knight-key.<domain>`. Knight verifies the signature against that key and records it. Co-signing is recommended and recorded, never required: the DNS record already shows the owner agreed, and a second step would add work for every client.
 
 8. **The contact check.** Knight fetches the target's `/.well-known/security.txt` (RFC 9116, which requires a `Contact` and an `Expires` field), records the contact and whether the file was current, and prints a confirmation message for the operator to send through that contact. Knight never sends anything itself. The operator records the confirmation (who, when, by what channel) in the engagement worksheet. A missing `security.txt` is recorded, not refused, because many owners do not publish one.
 
@@ -61,13 +61,13 @@ What no record can prove: that the person who added it has authority to approve 
 - Knight makes outbound DoH and HTTPS requests to resolvers and the target before testing. They are recorded in the audit chain, and the resolvers are the user's choice.
 - Proof needs internet access at check time. Testing a public target needs it anyway.
 - Limits stated in the docs: DNS proves control of the domain, not authority to approve a test; the well-known file is checked from one vantage point; bare IPs are attested, not proven.
-- Tests need a fake DoH resolver, signed and unsigned zones, disagreeing resolvers, an expired record, a removed record mid-run, and a bad co-signature. The lab gets a local resolver for the live tests.
+- Tests need a fake DoH resolver, signed and unsigned zones, disagreeing resolvers, an expired record, a record removed during a long run, and a bad co-signature. The lab gets a local resolver for the live tests.
 
-## Owner decisions needed before acceptance
+## Owner decisions, 2026-10-14
 
-1. Whether `internal` mode requires the DNS proof for targets that have public DNS, or keeps it optional.
-2. Whether the client co-signature is required in `letter` mode, or recommended and recorded.
-3. The re-check interval during a run: 24 hours as written, or shorter.
+1. `internal` mode keeps the DNS proof optional.
+2. The client co-signature is recommended and recorded, never required.
+3. Knight checks before every run, re-checks every hour during a long run, and reuses an answer less than an hour old.
 
 ## Notes
 
