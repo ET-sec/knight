@@ -21,6 +21,10 @@ Every template leaves governing law and jurisdiction blank as [governing law: __
 | [findings-report.md](findings-report.md) | Write the full and sanitized report, with a reproduce block per finding and a "not tested and why" section | The tester of record |
 | [cleanup-attestation.md](cleanup-attestation.md) | State what Knight changed and how each change was reverted | The tester of record, acknowledged by the client |
 
+## Printable forms
+
+[forms/](forms/) holds short, general purpose versions of the two permission documents as Word and PDF files, in Arial and solid black, for any organization to fill in and sign, with or without Knight: the security testing authorization (a client permits an outside tester) and the internal security testing approval (a team tests its own organization). `python scripts/make_forms.py` rebuilds them; it needs `python-docx` and LibreOffice.
+
 ## Order of use
 
 1. Third-party checklist, so every hosting and provider rule is known before targets are fixed.
