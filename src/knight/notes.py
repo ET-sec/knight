@@ -51,10 +51,14 @@ def for_plan(doc: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
         try:
             # The class, effects and standing match as the gate reads them, from one shared reading (estimate.py).
             approval = estimate._approval(c, recorded["scope"], catalog)
-            if approval["class"] not in GATED:
-                continue
-            out[str(c["rank"])] = _notes(c, approval, recorded, root)
         except Exception as exc:  # noqa: BLE001 - a note that cannot be worked out is written down, never a reason to stop
+            out[str(c["rank"])] = {"unavailable": f"its class cannot be worked out, so whether it needs notes is unknown: {type(exc).__name__}: {exc}"}
+            continue
+        if approval["class"] not in GATED:
+            continue
+        try:
+            out[str(c["rank"])] = _notes(c, approval, recorded, root)
+        except Exception as exc:  # noqa: BLE001 - as above
             out[str(c["rank"])] = {"unavailable": f"{type(exc).__name__}: {exc}"}
     return out
 
@@ -63,15 +67,19 @@ def _notes(c: dict[str, Any], approval: dict[str, Any], recorded: dict[str, Any]
     effects = approval["never_auto"]
     try:
         cleanup = profile.load(c["lane"], c["tool"], root, c.get("profile")).data.get("cleanup")
-        no_profile = False
-    except profile.ProfileError:
-        cleanup, no_profile = None, True
+        no_profile = None
+    except profile.ProfileError as exc:
+        # A file that is there but fails its checks is named as such, never as missing.
+        name = f"{c['tool']}.{c['profile']}.yaml" if c.get("profile") else f"{c['tool']}.yaml"
+        there = isinstance(c["lane"], str) and (root / "profiles" / c["lane"] / name).is_file()
+        cleanup = None
+        no_profile = f"its profile cannot be read ({exc}), so no cleanup is declared" if there else "it has no profile file here, so no cleanup is declared"
     skeptic: list[dict[str, str]] = []
     defender: list[dict[str, str]] = []
     if (c.get("factors") or {}).get("tier") == "crown_jewel":
         skeptic.append({"check": "crown_jewel", "says": "it touches an asset the scope marks as a crown jewel"})
     if no_profile:
-        skeptic.append({"check": "no_rollback", "says": "it has no profile file here, so no cleanup is declared"})
+        skeptic.append({"check": "no_rollback", "says": no_profile})
     elif not cleanup:
         skeptic.append({"check": "no_rollback", "says": "its profile declares no rollback or cleanup"})
     if effects:
@@ -104,5 +112,5 @@ def lines(notes: dict[str, Any], rank: Any) -> list[str]:
     if "unavailable" in n:
         return [f"notes unavailable: {n['unavailable']}"]
     # A record edited by hand can hold anything; only well-formed notes are printed.
-    said = [("skeptic", x) for x in n.get("skeptic") or [] if isinstance(x, dict)] + [("defender", x) for x in n.get("defender") or [] if isinstance(x, dict)]
+    said = [(side, x) for side in ("skeptic", "defender") for x in (n.get(side) if isinstance(n.get(side), list) else []) if isinstance(x, dict)]
     return [f"{side}: {x.get('says')}" for side, x in said]

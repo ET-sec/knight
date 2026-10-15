@@ -169,7 +169,25 @@ def test_any_failure_inside_a_note_is_recorded_for_its_rank(home, tmp_path, keys
     from knight import estimate
 
     monkeypatch.setattr(estimate, "_approval", lambda c, sc, cat: (_ for _ in ()).throw(KeyError(0)))
-    assert notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT))["1"] == {"unavailable": "KeyError: 0"}
+    # Rank 1 is recon: with no class worked out, the record says the class is the unknown, not that notes went missing.
+    assert notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT))["1"] == {"unavailable": "its class cannot be worked out, so whether it needs notes is unknown: KeyError: 0"}
+
+
+def test_a_failure_after_the_class_is_known_is_recorded_plainly(home, tmp_path, keys, monkeypatch):
+    monkeypatch.setattr(notes, "_notes", lambda *a: (_ for _ in ()).throw(KeyError(0)))
+    out = notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT))
+    assert out["2"] == {"unavailable": "KeyError: 0"} and "1" not in out
+
+
+def test_a_profile_that_fails_its_checks_is_not_called_missing(home, tmp_path, keys):
+    root = a_repo(tmp_path)
+    p = root / "profiles" / "infra" / "metasploit.check.yaml"
+    data = yaml.safe_load(p.read_text())
+    data["cleanup"] = "  "
+    p.write_text(yaml.safe_dump(data))
+    n = notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT), root)["2"]
+    says = n["skeptic"][0]["says"]
+    assert says.startswith("its profile cannot be read (") and "cleanup must say in words" in says and says.endswith("), so no cleanup is declared")
 
 
 def test_versions_read_from_banners_are_called_out(home, tmp_path, keys):
@@ -228,3 +246,4 @@ def test_lines_handle_every_shape():
     assert notes.lines(None, 1) == [] and notes.lines({"2": {}}, 1) == []
     assert notes.lines({"1": {"unavailable": "x"}}, 1) == ["notes unavailable: x"]
     assert notes.lines({"1": {"skeptic": ["x", {"says": "y"}], "defender": [3]}}, 1) == ["skeptic: y"]
+    assert notes.lines({"1": {"skeptic": 5, "defender": True}}, 1) == [] and notes.lines({"1": {"skeptic": "ab", "defender": [{"says": "z"}]}}, 1) == ["defender: z"]

@@ -10,8 +10,8 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Lane | One group of related tools (`scout`, `web`, `identity`, `ai` and so on) running in its own container, or in a disposable VM for the `re` lane, with its own identity |
 | Harness | The code loop that takes the selected job, checks it, runs the tool, and stores the result. The only code that runs tools |
 | Policy gate (the gate) | The OPA policy that allows or refuses every tool call. It is code, and nothing else can allow a call |
-| Decision review | Before an exploit-class step, two model seats (Skeptic and Defender) argue against the selected job. Their arguments are recorded and advisory; they cannot change the gate, the formula or the approval |
-| Decision record | The record written for each decision: options, scores, arguments, choice, reason (today: `plan` entries in the audit chain; arguments arrive with the Skeptic and Defender) |
+| Decision review | Before an exploit or capture step, two sets of fixed checks (Skeptic and Defender) write notes for and against the job. The notes are recorded and advisory; they cannot change the gate, the formula or the approval |
+| Decision record | The record written for each decision: options, scores, arguments, choice, reason (`plan` entries in the audit chain, with the Skeptic and Defender notes for exploit and capture steps) |
 | Audit chain | Append-only log where each entry includes the hash of the one before, so edits or deletions are detectable |
 | Scope file | Signed YAML that lists the authorization, targets, exclusions, decoys, time window, capture segments, limits and standing approvals. The gate refuses any tool call outside it. See [scope.md](scope.md) |
 | Taint | A mark on any value that came from the target. Tainted values cannot become new targets or tool arguments |

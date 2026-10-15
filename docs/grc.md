@@ -65,7 +65,7 @@ The roles below come from [architecture.md sections 5 and 17](architecture.md#5-
 | Record | What it holds | Where | Status |
 |--------|---------------|-------|--------|
 | Architecture decision records | Each design choice: context, decision, alternatives that lost, consequences. A decision changes only through a new record that supersedes it; factual corrections are dated notes | [decisions/](decisions/README.md) | In use |
-| Decision records per gated step during an engagement | Every candidate and its origin (rule or advisor), every factor of its score, its rank, the job selected, the input hashes, and the Skeptic and Defender notes | `plan` entries in the audit chain, shown by `knight audit decisions` | Built and tested for plans; Skeptic and Defender notes Designed, M2 |
+| Decision records per gated step during an engagement | Every candidate and its origin (rule or advisor), every factor of its score, its rank, the job selected, the input hashes, and the Skeptic and Defender notes | `plan` entries in the audit chain, shown by `knight audit decisions` | Built and tested for plans and for Skeptic and Defender notes on exploit and capture steps |
 | The plan of record | Milestones and their exit tests | [roadmap.md](roadmap.md) | In use |
 
 [How Knight decides](how-knight-decides.md) lists every decision in the system and whether code, a formula, a model or a person makes it. Code decides what is allowed, a published formula decides priority and the top-ranked job runs, a model only advises and never chooses, and a person decides exploit steps, scope, which findings are valid and the final report.
@@ -239,7 +239,7 @@ The "Supports" column uses NIST SP 800-53 Revision 5 control identifiers, sectio
 | Per-call approvals | The exact call, expiry, nonce and signature | JSON written by `knight approve` | Built |
 | Nonce ledger | Spent approval nonces, kept across restarts | `$KNIGHT_HOME/approvals.db` (SQLite) in solo mode; Postgres in team mode | Built in solo mode |
 | Gate refusal reasons | Every reason a call was refused | Printed by `knight gate check`; kept in the run record and the audit chain by `knight run` | Built |
-| Decision records per gated step | Options, scores, choice and reason; arguments from the Skeptic and Defender seats once built | `plan` and `plan_claim` entries in the audit chain | Built and tested for plans; arguments Designed, M2 |
+| Decision records per gated step | Options, scores, choice and reason; Skeptic and Defender notes for exploit and capture steps | `plan` and `plan_claim` entries in the audit chain | Built and tested |
 | Attempt log | Every attempt, including failures and unreproducible findings | `call` entries in the audit chain, shown by `knight audit attempts` | Built and tested for calls that reach the profile check; malformed calls and calls a batch never started are reported by `knight run` only; unreproducible findings arrive with the verifier, M3 |
 | Run records | One owner-only JSON file per call under `$KNIGHT_HOME/runs/<run_id>/`: status, the call with its resolved address, gate reasons, the exact command, image digest, exit code, evidence hash and any rootful override. Knight version, catalog and policy hashes and model ids are Designed, no milestone set | Per call | Built |
 | Evidence store | Raw tool output under its SHA-256 hash | `$KNIGHT_HOME/evidence/`, owner-only; encryption per engagement Designed, no milestone set | Built (hashing); Designed, no milestone set (encryption) |
