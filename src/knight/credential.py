@@ -7,7 +7,9 @@ halted, and the run has made no refused call since the last renewal (a
 refusal at a flagged decoy only stops its lane, as dispatch.py says). Any
 failed check revokes it, and workers start no further calls. Every issue,
 renewal and revocation goes into the audit chain. A halt revokes at once,
-because a credential checks the halt file every time it is used.
+because a credential checks the halt file every time it is used, and so
+does the end of the window, which it checks against the last scope that
+verified.
 
 Lanes never renew their own credentials; only this harness does.
 """
@@ -44,12 +46,13 @@ def _in_window(scope: dict[str, Any], now: datetime) -> bool:
 
 
 class RunCredential:
-    def __init__(self, engagement: str, run_ids: set[str], recheck: Callable[[], dict[str, Any]]) -> None:
-        """`recheck` re-verifies the scope file from disk and returns it, or raises."""
+    def __init__(self, engagement: str, run_ids: set[str], recheck: Callable[[], dict[str, Any]], scope: dict[str, Any] | None = None) -> None:
+        """`recheck` re-verifies the scope file from disk and returns it, or raises. `scope`, the verified scope, sets the window."""
         self.engagement = engagement
         self.run_ids = set(run_ids)
         self.run_id = ",".join(sorted(self.run_ids))
         self._recheck = recheck
+        self.scope = scope
         self._lock = threading.Lock()
         self.revoked_reason: str | None = None
         self.token = ""
@@ -81,8 +84,20 @@ class RunCredential:
         if audit.halted(self.engagement):
             self.revoke("engagement halted")
             raise CredentialError("run credential revoked: engagement halted")
+        # Every verified scope has a window (the schema requires it); renewal refuses one it cannot read.
+        if self.scope is not None and "window" in self.scope and not _in_window(self.scope, _now()):
+            self.revoke("outside the engagement window")
+            raise CredentialError("run credential revoked: outside the engagement window")
         if _now() > self.expires:
             raise CredentialError("run credential expired")
+
+    def stopped(self) -> str | None:
+        """Why no call may start now, or None; for checks that must not raise."""
+        try:
+            self.check()
+        except CredentialError as exc:
+            return str(exc)
+        return None
 
     def _refused_since_renewal(self) -> int:
         since = self.renewed_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -93,7 +108,7 @@ class RunCredential:
             and e["data"].get("run_id") in self.run_ids
             and e["data"].get("status") == "refused"
             # A plan's bookkeeping refused it, or a decoy stopped its lane: the lane stop already answered that.
-            and not (e["data"].get("claim_refused") or e["data"].get("decoy") or e["data"].get("lane_stopped"))
+            and not (e["data"].get("claim_refused") or e["data"].get("decoy") or e["data"].get("lane_stopped") or e["data"].get("run_stopped"))
             and e["time"] >= since
         )
 
@@ -119,6 +134,7 @@ class RunCredential:
             self.revoke(reason)
             return False
         with self._lock:
+            self.scope = scope
             self._issue("renew")
         return True
 

@@ -19,13 +19,19 @@ killed, and every call in the lane still waiting is refused without running.
 Other lanes go on.
 
 Repeated refusals pause the whole run. A planned batch should pass the
-gate; when the gate itself refuses PAUSE_AFTER_REFUSALS of its calls (a
-decoy stop and the calls that only follow it do not count), the dispatcher
-treats it as likely injection: it revokes the run credential at once, so no
-worker starts another call, writes `injection_suspected` with every refusal
-to the audit chain, and refuses the rest of the queue with that reason.
-Calls already running finish. Nothing prompts: the operator reads the
-reasons with `knight audit attempts` and starts a new run.
+gate; when the gate itself refuses PAUSE_AFTER_REFUSALS of its calls for a
+reason a target caused, the dispatcher treats it as likely injection: it
+revokes the run credential at once, writes `injection_suspected` with every
+refusal to the audit chain, and refuses the rest of the queue with that
+reason. Uncounted: a decoy stop and the calls that only follow it, a
+refusal the gate reports as `run_wide` (the scope, the halt, the window or
+the owner's proof), and anything after the credential was already revoked.
+Calls already past their checks are stopped too: each call asks
+`run_stopped` just before its guard starts and again just before its tool
+starts, and that check also answers for a credential revoked by a renewal
+or by an owner's proof that stopped holding. Nothing prompts: the operator
+reads the reasons with `knight audit attempts` and starts a new run, and
+the result list's `paused` says why the run paused, or None.
 
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
@@ -61,6 +67,12 @@ def _key(call: dict[str, Any]) -> str:
     return str(call.get("target", "")).lower().rstrip(".")
 
 
+class Results(list):
+    """The results, in the order the calls were given, and `paused`: why the run paused, or None."""
+
+    paused: str | None = None
+
+
 def execute_many(
     calls: list[dict[str, Any]],
     verified_scope: dict[str, Any],
@@ -72,7 +84,7 @@ def execute_many(
     recheck: Callable[[], dict[str, Any]] | None = None,
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
-) -> list[run.Result]:
+) -> Results:
     """Run every call in priority order; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
@@ -90,10 +102,16 @@ def execute_many(
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
     prover = prover or authorize.Prover()
-    cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope)) if calls and engagement else None
+    cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope), verified_scope) if calls and engagement else None
     if cred is not None:
         # A call that sees an owner's proof stop holding revokes the credential, so no worker starts another call.
         prover.on_revoke = cred.revoke
+
+    def run_stopped() -> str | None:
+        with guard:
+            if paused:
+                return paused[0]
+        return cred.stopped() if cred is not None else None
 
     def lane_stopped(lane: str) -> Callable[[], str | None]:
         def why() -> str | None:
@@ -130,6 +148,7 @@ def execute_many(
                     allow_rootful=allow_rootful,
                     lane_stopped=check,
                     prover=prover,
+                    run_stopped=run_stopped,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
@@ -154,7 +173,10 @@ def execute_many(
 
     def pause_if_due(n: int, result: run.Result) -> None:
         """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""
-        if result.status != "refused" or not result.gate_refused or result.stop_lane:
+        if result.status != "refused" or not result.gate_refused or result.stop_lane or result.run_wide:
+            return
+        if cred is not None and cred.revoked_reason is not None:
+            # The run already stopped for another reason; what follows is not a target's doing.
             return
         with guard:
             refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": result.call.get("target"), "reasons": result.reasons})
@@ -208,4 +230,6 @@ def execute_many(
             drain()
     # A call no worker answered is refused with the reason, never dropped.
     why = f"not run: the dispatcher stopped ({failure[0]})" if failure else "not run: the dispatcher stopped"
-    return [r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why]) for n, r in enumerate(results)]
+    done = Results(r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why]) for n, r in enumerate(results))
+    done.paused = paused[0] if paused else None
+    return done

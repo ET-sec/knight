@@ -76,6 +76,8 @@ class Result:
     stop_lane: bool = False
     # The policy gate itself refused the call (not an approval, a claim, a stopped lane or a tool error).
     gate_refused: bool = False
+    # The gate said the refusal is one the whole run shares (scope, halt, window, owner's proof).
+    run_wide: bool = False
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
@@ -151,6 +153,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             # A refusal at a flagged decoy stops its lane; refusals that only follow a stopped lane are marked too.
             "decoy": result.stop_lane,
             "lane_stopped": extra.get("lane_stopped", False),
+            "run_stopped": extra.get("run_stopped", False),
             "approval_basis": extra.get("approval_basis"),
         },
     )
@@ -297,9 +300,13 @@ def execute(
     lane_stopped: Callable[[], str | None] | None = None,
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
+    run_stopped: Callable[[], str | None] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
+    `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
+    credential revoked or expired), or None. Both are asked just before the guard starts and again just
+    before the tool starts, so a call that passed its checks before the stop never starts its tool.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     """
     if approval_doc is not None and batch_doc is not None:
@@ -354,8 +361,8 @@ def execute(
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
 
-    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate)
+    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
         result.record = write_record(result, extra)
         return result
 
@@ -384,7 +391,7 @@ def execute(
             call["planned"] = True
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True)
+            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
@@ -425,7 +432,7 @@ def execute(
         verified_scope = prover.attach_address(verified_scope, address)
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True)
+            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
         if verdict.approval_basis == "signed" and from_batch:
@@ -456,7 +463,12 @@ def execute(
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
     if audit.halted(call["engagement"]):
         return refuse(["engagement halted by kill switch before the tool started"])
-    # The last check before anything reaches the network: a lane stopped while this call waited does not start.
+    # The last check before anything reaches the network: a run or lane stopped while this call waited does not start.
+    halted_why = run_stopped() if run_stopped else None
+    if halted_why:
+        # The stop was decided once, by the run; this call only follows it.
+        extra["run_stopped"] = True
+        return refuse([halted_why])
     stopped_why = lane_stopped() if lane_stopped else None
     if stopped_why:
         # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
@@ -469,12 +481,14 @@ def execute(
     except guard.GuardError as exc:
         return refuse([str(exc)])
     extra["egress"] = {"network": network, "allowed": address}
-    # Starting the guard can take a while; a halt or lane stop in that time still stops the tool.
+    # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
+    halted_why = run_stopped() if run_stopped else None
     stopped_why = lane_stopped() if lane_stopped else None
-    if audit.halted(call["engagement"]) or stopped_why:
+    if audit.halted(call["engagement"]) or halted_why or stopped_why:
         guard.stop(guard_name)
-        extra["lane_stopped"] = bool(stopped_why)
-        return refuse([stopped_why or "engagement halted by kill switch before the tool started"])
+        extra["run_stopped"] = bool(halted_why)
+        extra["lane_stopped"] = bool(stopped_why) and not halted_why
+        return refuse([halted_why or stopped_why or "engagement halted by kill switch before the tool started"])
     started = time.monotonic()
     try:
         proc = _container(

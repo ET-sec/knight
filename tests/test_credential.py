@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -108,6 +108,33 @@ def test_a_refusal_in_another_run_does_not_count(home):
     c = cred()
     audit.append("lab-001", "call", {"run_id": "other", "status": "refused"})
     assert c.renew()
+
+
+def test_the_window_ending_stops_the_credential_at_once(home, monkeypatch):
+    c = credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE, SCOPE)
+    c.check()
+    monkeypatch.setattr(credential, "_now", lambda: datetime(2099, 6, 1, tzinfo=UTC))
+    with pytest.raises(credential.CredentialError, match="outside the engagement window"):
+        c.check()
+    assert c.stopped() == "run credential revoked: outside the engagement window"
+    assert "credential_revoke" in kinds()
+
+
+def test_stopped_is_none_while_the_credential_holds(home):
+    assert cred().stopped() is None
+
+
+@pytest.mark.parametrize("flag", ["run_stopped"])
+def test_a_call_stopped_with_its_run_does_not_count(home, flag):
+    c = cred()
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", flag: True})
+    assert c.renew()
+
+
+def test_a_renewal_keeps_the_scope_it_verified(home):
+    newer = dict(SCOPE, engagement="lab-001")
+    c = credential.RunCredential("lab-001", {"r1"}, lambda: newer, SCOPE)
+    assert c.renew() and c.scope is newer
 
 
 def test_revoking_twice_records_once(home):

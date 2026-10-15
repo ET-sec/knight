@@ -26,6 +26,9 @@ class Decision:
     stop_lane: bool = False
     # What let an allowed call through: signed, standing, autonomous, or none for free class work.
     approval_basis: str = "none"
+    # The gate's own verdict that the refusal is one every call in the run shares (scope, halt, window,
+    # owner's proof), so no target caused it and it does not count toward the injection pause.
+    run_wide: bool = False
 
 
 def is_ip_literal(value: str) -> bool:
@@ -81,4 +84,5 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
         sorted(value.get("deny", [])),
         value.get("stop_lane") is True,
         basis if basis in ("signed", "standing", "autonomous") else "none",
+        value.get("run_wide") is True,
     )

@@ -485,3 +485,95 @@ def test_the_cli_prints_an_alert_when_the_run_pauses(monkeypatch, signed, tmp_pa
     assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"]) == 2
     err = capsys.readouterr().err
     assert err.startswith("ALERT: run paused as likely injection")
+
+
+def test_the_pause_is_reported_when_the_third_refusal_is_the_last_call(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    # No call is left to carry the pause in its reasons, so the run reports it itself.
+    assert all(dispatch.PAUSED not in reason for r in results for reason in r.reasons)
+    assert results.paused.startswith(dispatch.PAUSED)
+
+
+def test_no_pause_is_reported_for_a_clean_run(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Gate())
+    assert dispatch.execute_many([ranked("lure.lab.test", 0)], {"engagement": "lab-001"}, Path("x")).paused is None
+
+
+def test_the_cli_alerts_when_exactly_three_calls_are_refused(monkeypatch, signed, tmp_path, capsys):
+    monkeypatch.setattr(run, "execute", Gate())
+    path = tmp_path / "calls.json"
+    path.write_text(json.dumps([dict(call("offscope.lab.test", n), rank=n + 1) for n in range(3)]))
+    assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"]) == 2
+    assert capsys.readouterr().err.startswith("ALERT: run paused as likely injection")
+
+
+def test_a_call_past_its_checks_does_not_start_its_tool_after_the_pause(monkeypatch, home):
+    # Four workers: the slow call passes the credential check, then the other three are refused and the run pauses.
+    paused = threading.Event()
+    started = []
+
+    def execute(c, *a, run_stopped=None, **k):
+        if c["target"] == "slow.lab.test":
+            paused.wait(5)
+            why = run_stopped()
+            if why:
+                return run.Result("refused", dict(c), reasons=[why])
+            started.append(c["run_id"])
+            return run.Result("done", dict(c))
+        result = run.Result("refused", dict(c), reasons=['target "x" is not in scope'], gate_refused=True)
+        return result
+
+    real_append = audit.append
+
+    def append(engagement, kind, data):
+        real_append(engagement, kind, data)
+        if kind == "injection_suspected":
+            paused.set()
+
+    monkeypatch.setattr(run, "execute", execute)
+    monkeypatch.setattr(audit, "append", append)
+    calls = [ranked("slow.lab.test", 0, rank=1)] + [ranked(f"o{n}.lab.test", n, rank=n + 1, lane="web") for n in range(1, 4)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=4)
+    assert started == []
+    assert results[0].reasons[0].startswith(dispatch.PAUSED)
+
+
+def test_run_stopped_also_answers_for_a_revoked_credential(monkeypatch, home):
+    seen = []
+
+    def execute(c, *a, run_stopped=None, prover=None, **k):
+        prover.on_revoke("the owner's record was deleted")
+        seen.append(run_stopped())
+        return run.Result("done", dict(c))
+
+    monkeypatch.setattr(run, "execute", execute)
+    dispatch.execute_many([ranked("lure.lab.test", 0)], {"engagement": "lab-001"}, Path("x"))
+    assert seen == ["run credential revoked: the owner's record was deleted"]
+
+
+def test_run_wide_refusals_do_not_count_toward_the_pause(monkeypatch, home):
+    def execute(c, *a, **k):
+        if c["target"] == "lure.lab.test":
+            return run.Result("done", dict(c))
+        return run.Result("refused", dict(c), reasons=["call is outside the engagement window"], gate_refused=True, run_wide=True)
+
+    monkeypatch.setattr(run, "execute", execute)
+    calls = [ranked("a.lab.test", n, rank=n + 1) for n in range(4)] + [ranked("lure.lab.test", 4, rank=5)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results.paused is None and results[4].status == "done"
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+def test_refusals_after_the_credential_was_revoked_do_not_count(monkeypatch, home):
+    def execute(c, *a, prover=None, **k):
+        if c["run_id"] == "r0":
+            prover.on_revoke("the owner's record was deleted")
+        return run.Result("refused", dict(c), reasons=['target "x" is not in scope'], gate_refused=True)
+
+    monkeypatch.setattr(run, "execute", execute)
+    calls = [ranked(f"o{n}.lab.test", n, rank=n + 1) for n in range(4)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=4)
+    assert results.paused is None
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]

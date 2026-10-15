@@ -794,6 +794,31 @@ stop_lane if {
 
 stop_lane if address_is_decoy(resolved_address)
 
+# A refusal every call in the run shares: the scope, its signature or its
+# lists, the owner's proof, the halt, the engagement id, the window or the
+# autonomy block. No target caused it, so the dispatcher does not count it
+# as possible injection (docs/decisions/0016-injection-suite.md). Like
+# stop_lane it only reports; it never grants anything.
+run_wide if not authorized
+
+# Only for a target the scope lists: a target outside it has no proof either, and that refusal is the target's.
+run_wide if {
+	target_in_scope
+	not owner_proven
+}
+
+run_wide if not scope_lists_sound
+
+run_wide if not knowledge_sound
+
+run_wide if halted
+
+run_wide if not engagement_matches
+
+run_wide if not in_window
+
+run_wide if not autonomy_sound
+
 deny contains msg if {
 	present("target")
 	target_is_decoy

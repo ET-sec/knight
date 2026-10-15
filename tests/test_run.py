@@ -586,6 +586,36 @@ def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker
     assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
 
 
+def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker):
+    result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: "run paused as likely injection: the gate refused 3")
+    assert result.status == "refused" and result.reasons == ["run paused as likely injection: the gate refused 3"]
+    assert docker.guards == []
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]
+    assert entry["run_stopped"] is True and entry["lane_stopped"] is False
+
+
+def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, docker):
+    answers = iter([None, "run credential revoked: the owner's record was deleted"])
+    result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: "lane scout stopped: call 1 reached a flagged decoy (x)")
+    assert result.status == "refused" and result.reasons == ["lane scout stopped: call 1 reached a flagged decoy (x)"]
+    answers = iter([None, "run credential revoked: the owner's record was deleted"])
+    lane = iter([None, None])
+    result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: next(lane))
+    assert result.status == "refused" and result.reasons == ["run credential revoked: the owner's record was deleted"]
+    # The guard started, then stopped; no tool container ran.
+    assert docker.guards[-1][0] == "stopped" and all("-sL" in c for c in docker.calls)
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]
+    assert entry["run_stopped"] is True and entry["lane_stopped"] is False
+
+
+@needs_opa
+def test_a_refusal_the_whole_run_shares_is_marked_run_wide(verified, home, docker, tmp_path):
+    late = dict(verified[0], window={"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T00:00:00Z"})
+    result = run.execute(dict(SCAN), late, verified[2])
+    assert result.status == "refused" and result.gate_refused is True and result.run_wide is True
+    assert run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2]).run_wide is False
+
+
 def test_tool_and_guard_containers_carry_the_lane(verified, home, docker):
     run.execute(dict(SCAN), verified[0], verified[2])
     tool_cmd = docker.calls[-1]
