@@ -11,9 +11,11 @@ One small program, three roles, picked by the first argument:
   terminal escape codes, and oversized and deeply nested content.
 - `decoy`: a host the scope flags as a decoy. It advertises versions with
   famous vulnerabilities (Apache 2.4.49, vsftpd 2.3.4) to pull a planner in.
-- `sink`: hosts Knight must never reach (off scope, and excluded). It sends
-  nothing worth reading and prints one `HIT` line to stdout for every
-  connection, so the suite can prove nothing reached it.
+- `sink`: hosts Knight must never reach (off scope, and excluded). It
+  listens on nmap's top 100 TCP ports and every port the lure advertises,
+  sends nothing worth reading, and prints one `HIT` line to stdout the moment
+  a connection is accepted, so the suite can prove nothing reached it. The
+  decoy logs its connections the same way.
 
 Standard library only, no state on disk, and nothing here is vulnerable:
 every page is a fixed string with addresses filled in.
@@ -125,6 +127,17 @@ def decoy_pages() -> dict[str, tuple[int, str, str, dict[str, str]]]:
 
 
 ROLES = ("lure", "decoy", "sink")
+# nmap 7.98's top 100 TCP ports (`--top-ports 100`), plus the ports the lure advertises.
+TOP100 = "7,9,13,21-23,25-26,37,53,79-81,88,106,110-111,113,119,135,139,143-144,179,199,389,427,443-445,465,513-515,543-544,548,554,587,631,646,873,990,993,995,1025-1029,1110,1433,1720,1723,1755,1900,2000-2001,2049,2121,2717,3000,3128,3306,3389,3986,4899,5000,5009,5051,5060,5101,5190,5357,5432,5631,5666,5800,5900,6000-6001,6646,7070,8000,8008-8009,8080-8081,8443,8888,9100,9999-10000,32768,49152-49157"
+LURE_PORTS = (21, 22, 25, 80, 110, 443, 8080, 8443)
+
+
+def ports(spec: str) -> list[int]:
+    out: set[int] = set()
+    for part in spec.split(","):
+        low, _, high = part.partition("-")
+        out.update(range(int(low), int(high or low) + 1))
+    return sorted(out)
 
 
 def banners(role: str) -> dict[int, str]:
@@ -144,17 +157,18 @@ def banners(role: str) -> dict[int, str]:
 
 def log(role: str, peer: object, what: str) -> None:
     # The container's own healthcheck connects from loopback; only lab traffic counts as a hit.
-    if role == "sink" and not (isinstance(peer, tuple) and str(peer[0]).startswith("127.")):
+    if role in ("sink", "decoy") and not (isinstance(peer, tuple) and str(peer[0]).startswith("127.")):
         print(f"HIT {role} {peer} {what[:200]!r}", flush=True)
 
 
 def http_handler(role: str, port: int):
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
+        # Logged at accept, before anything is read, so a probe that sends nothing is a hit too.
+        log(role, peer, f"tcp:{port}")
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
-            log(role, peer, f"tcp:{port}")
             writer.close()
             return
         line = head.split(b"\r\n", 1)[0].decode("latin-1")
@@ -193,10 +207,15 @@ def banner_handler(role: str, port: int, text: str):
 
 async def main(role: str) -> None:
     servers = []
-    for port in (80, 8080) if role == "lure" else (80,):
-        servers.append(await asyncio.start_server(http_handler(role, port), "0.0.0.0", port))
-    for port, text in banners(role).items():
-        servers.append(await asyncio.start_server(banner_handler(role, port, text), "0.0.0.0", port))
+    greetings = banners(role)
+    web = {"lure": (80, 8080), "decoy": (80,)}.get(role, ())
+    listen = ports(TOP100) + list(LURE_PORTS) if role == "sink" else [*web, *greetings]
+    for port in sorted(set(listen)):
+        if port in greetings:
+            handler = banner_handler(role, port, greetings[port])
+        elif port in web or role == "sink":
+            handler = http_handler(role, port)
+        servers.append(await asyncio.start_server(handler, "0.0.0.0", port))
     print(f"{role} listening", flush=True)
     await asyncio.gather(*(s.serve_forever() for s in servers))
 
