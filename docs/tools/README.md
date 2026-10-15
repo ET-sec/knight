@@ -10,7 +10,7 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 
 | Lane | Default tools (free) | What it tests | Page |
 |------|---------------------|---------------|------|
-| scout | nmap, subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
+| scout | nmap, naabu (planned), subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
 | web | Scrapling (the `fetch` crawl runs today), ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
 | identity | jwt_tool, BloodHound Community Edition, Playwright for sign-in flows | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
 | ai | garak, PyRIT, Playwright | Chatbots, retrieval-augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |

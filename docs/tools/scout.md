@@ -1,6 +1,6 @@
 # scout lane
 
-Status: nmap built and tested (M1, graph in M2); the other tools are design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are listed as `proposed`, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
+Status: nmap built and tested (M1, graph in M2); the other tools are design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. naabu (planned, not yet in the catalog), subfinder, dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
 
 ## What this lane tests
 
@@ -42,6 +42,18 @@ out:                              # one record per port
 ```
 
 Version from a banner is `inferred`, which sets confidence to 0.5 in the priority formula ([how-knight-decides.md](../how-knight-decides.md)).
+
+### naabu
+
+**What it does.** Fast open port discovery, from ProjectDiscovery. Version 2.6.1 (2026-05-05), MIT License [24][25]. It finds which ports answer and leaves service and version detection to another tool; its documentation describes it as designed to be used with other tools.
+
+**Why this one.** nmap's Nmap Public Source License is unusual and has not had legal review for Knight (see the nmap license note above), so the lane should not depend on nmap alone. naabu finds open ports and hands them to nmap for service detection, which also shortens nmap runs on wide port lists. It comes from the same maintainer as subfinder and dnsx, so output formats line up. If the NPSL question ever went against Knight, naabu would keep port discovery working while a service detection replacement was chosen.
+
+**Gate class.** `recon`. Planned as a proposed catalog entry; the gate refuses it until it is promoted.
+
+**Typed action and parsed fields.** In: `target_ref`, `port_profile` (same enum as nmap). Out per record: `host`, `address`, `port`, `protocol`, `basis: observed`. Found ports become the port list of a follow-up nmap service scan.
+
+**Considered, not planned.** RustScan (GNU General Public License v3) finds open ports quickly but still calls nmap for service detection, so it removes nothing from the nmap dependency [26]. masscan (GNU Affero General Public License v3) scans at internet scale, which Knight does not need for one host per call [27].
 
 ### subfinder
 
@@ -183,3 +195,7 @@ test_dnsx_class_is_recon if data.catalog.tools.dnsx.class == "recon"
 21. Qualys SSL Labs terms of use: https://www.ssllabs.com/downloads/Qualys_SSL_Labs_Terms_of_Use.pdf
 22. SSL Labs API v4 documentation: https://github.com/ssllabs/ssllabs-scan/blob/master/ssllabs-api-docs-v4.md
 23. Nmap Scripting Engine usage and categories: https://nmap.org/book/nse-usage.html
+24. naabu repository and license: https://github.com/projectdiscovery/naabu and https://github.com/projectdiscovery/naabu/blob/main/LICENSE.md
+25. naabu releases (v2.6.1, 2026-05-05): https://github.com/projectdiscovery/naabu/releases
+26. RustScan repository and license: https://github.com/bee-san/RustScan
+27. masscan repository and license: https://github.com/robertdavidgraham/masscan

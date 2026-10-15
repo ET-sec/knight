@@ -1,6 +1,6 @@
 # 0018: An organization-level OSINT lane that never takes a person as a subject
 
-Status: proposed, 2026-10-15. Design only; the full design is in [osint.md](../osint.md).
+Status: accepted, 2026-10-15, with the owner's decisions below. Design only; the full design is in [osint.md](../osint.md).
 
 Acronyms: open source intelligence (OSINT), architecture decision record (ADR), application programming interface (API), Domain Name System (DNS), certificate transparency (CT), Registration Data Access Protocol (RDAP), autonomous system number (ASN), Internet Protocol (IP), Hypertext Transfer Protocol Secure (HTTPS), Sender Policy Framework (SPF), DomainKeys Identified Mail (DKIM), Domain-based Message Authentication, Reporting, and Conformance (DMARC), SMTP Mail Transfer Agent Strict Transport Security (MTA-STS), Simple Mail Transfer Protocol (SMTP), General Data Protection Regulation (GDPR), Penetration Testing Execution Standard (PTES), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Threat Intelligence-based Ethical Red Teaming (TIBER-EU), Have I Been Pwned (HIBP), Secure Hash Algorithm 256 (SHA-256), Open Policy Agent (OPA), Completely Automated Public Turing test to tell Computers and Humans Apart (CAPTCHA), continuous integration (CI).
 
@@ -14,17 +14,17 @@ The lane also changes the egress model. Every call today goes to a target the ga
 
 ## Decision
 
-1. **A new lane, `osint`, for organization-level collection.** It answers what the organization exposes: domains, hosts, address blocks, certificates, public code, mail posture, look-alike domains, cloud hosting. It runs in M3 beside the web lane.
+1. **A new lane, `osint`, for organization-level collection.** It answers what the organization exposes: domains, hosts, address blocks, certificates, public code, mail posture, cloud hosting. It runs in M3 beside the web lane.
 
 2. **Subjects are typed, and no type is a person.** Allowed `subject_kind` values: `domain`, `hostname`, `organization`, `asn`, `ip_range`, `code_org`, `cloud_account`. There is no input type, graph node type or parser output type for a person, an email address, a username, a phone number or a social media handle. The gate refuses an OSINT call with any other kind.
 
-3. **The signed scope lists subjects and sources.** A new `osint` block names `subjects` (by kind), `sources` (catalog ids), `disclose_to_providers`, `personal_data` (`redact` or `drop`) and `keep_raw`. The gate refuses a subject or a source the block does not list. With `disclose_to_providers: false`, only sources marked as learning nothing about the subject may run.
+3. **The signed scope lists subjects and sources.** A new `osint` block names `subjects` (by kind), `sources` (catalog ids), `third_party_lookups` (`allowed` or `offline_only`), `personal_data` (`redact` or `drop`) and `keep_raw`. The gate refuses a subject or a source the block does not list. Querying any outside source (crt.sh, GitHub, Shodan) lets that source see the domain asked about, the operator's IP address and any API key used; Knight announces nothing. `allowed` is the default; setup switches to `offline_only`, which uses only data bundled with Knight, when the operator says the engagement is covert.
 
 4. **Destination and subject are checked separately.** The catalog lists each source's endpoints. The harness resolves the endpoint, the gate checks it against the catalog, and the egress guard opens that address only. Active collection from hosts the target owns (the MTA-STS policy file, careers pages, public documents) is not lane `osint`: it runs through the web lane against a host in `targets` and passes every existing check, including the owner's proof in `letter` mode.
 
-5. **Personal data is minimized at parse time.** Person-identifying fields in provider responses are replaced by a token keyed per engagement plus a category; counts survive. Raw responses are kept only with `keep_raw: true`, encrypted, and are destroyed with the token key at engagement close.
+5. **Personal data is minimized at parse time.** Person-identifying fields in provider responses are replaced by a token keyed per engagement plus a category; counts survive. A raw response is the source's full original reply before redaction. Raw responses are off by default, may be kept with `keep_raw: true`, encrypted, as evidence, and are destroyed with the token key at engagement close.
 
-6. **No breach data and no credential checks.** Knight does not collect leaked credentials, paste site content or dark web data, and never verifies a found secret by signing in with it. Secret scanners run with verification off; a finding stores type, location and the SHA-256 of the value, and the value itself is never written.
+6. **No breach data; verifying a found secret is a never-auto step.** Knight does not collect leaked credentials, paste site content or dark web data. Secret scanning of public repositories of a listed `code_org` is allowed, and a finding stores type, location and the SHA-256 of the value. Verifying a found secret (for example calling a cloud provider's identity endpoint with a leaked key) uses the credential, so it carries the never-auto effect `credential_use`: it runs only when the signed scope names that credential's provider or account as in scope and either a signed approval or an explicit `allow_never_auto: [credential_use]` entry covers it, so it never happens by accident. Only an approved verification may keep the value, encrypted, for that finding's evidence.
 
 7. **Third-party sites are read within their terms.** Published APIs only, at or below their published rates, stopping a source for the run on 403 or 429; no stealth, CAPTCHA services or proxy rotation against sites the client does not own. Sources whose terms forbid commercial or automated use are left out (the VirusTotal public API, Shodan Membership for client work, third-party job boards).
 
@@ -32,13 +32,19 @@ The lane also changes the egress model. Every call today goes to a target the ga
 
 9. **Every outbound query is recorded.** Source, subject, time, sizes and the response hash go into the audit chain for every request, including refused and failed ones.
 
-10. **Each source states what its provider learns.** The design lists it per source, so an operator running a covert engagement can choose sources that learn nothing about the client.
+10. **Each source states what it sees.** The design lists it per source, so an operator running a covert engagement knows what `offline_only` gives up.
+
+11. **Cloud storage name guessing is active and off by default.** Tools such as cloud_enum, S3Scanner and GCPBucketBrute send requests to cloud providers about bucket names that may belong to someone else. It runs only when the scope names the client's cloud account under `cloud_accounts` and the call passes the gate as an active call.
+
+12. **Look-alike domains are out of the lane.** dnstwist and similar tools are considered, not planned: the organization's own sites give the lane enough, and look-alike hosts belong to third parties.
 
 ## Alternatives considered
 
 **Wrap SpiderFoot, theHarvester or recon-ng.** Why not: each can collect email addresses, names or contacts, and filters them by configuration. Knight's line is enforced by having no type to hold a person, which a wrapper around those tools cannot guarantee. Their organization-level sources are reachable directly.
 
 **Let OSINT add targets automatically.** Why not: the scope is the client's agreement. A discovered host may belong to a third party (a shared host, a supplier, a look-alike registrant), and testing it would be unauthorized.
+
+**Look for look-alike domains with dnstwist.** Why not: owner decision 5 below; look-alike hosts belong to third parties, and the organization's own sites give the lane enough.
 
 **Collect breach exposure for the report.** Why not by default: it means handling leaked credentials and personal data the client never gave Knight, and HIBP's domain search already lets the client see it after proving control of the domain. Owner decision 2 below asks whether to import a client-supplied summary.
 
@@ -53,16 +59,14 @@ The lane also changes the egress model. Every call today goes to a target the ga
 - The redaction key and purge at engagement close need the planned `knight engagement close` command.
 - Tests use recorded fixtures only; CI blocks outbound sockets for these tests.
 
-## Owner decisions open
+## Owner decisions, 2026-10-15
 
-1. **Owner's proof for passive queries in `letter` mode.** Proposed: passive OSINT needs the subject in the signed `osint` block and the authorization in place, and does not need the owner's DNS record, because nothing reaches the target; every active call still needs it.
-2. **Breach exposure.** Proposed: none collected. Option: import a client-supplied HIBP domain search summary as counts only, with no addresses.
-3. **Paid sources.** Proposed: Shodan (Freelancer or higher) and Censys allowed with the operator's own key, off by default.
-4. **Default for `disclose_to_providers`.** Proposed: `true`, with setup asking whether the engagement is covert and switching it to `false` on yes.
-5. **Raw retention.** Proposed: `keep_raw: false` by default, purge at engagement close.
-6. **Cloud storage name guessing.** Proposed: off. It sends requests to cloud provider endpoints about names that may belong to others; allowed later only for accounts listed under `cloud_accounts`.
-7. **Look-alike domains.** Proposed: a DNS registration check only, with no fetch of a look-alike's website.
-8. **Public code secret scanning.** Proposed: allowed for repositories of a listed `code_org`, verification never.
+1. **Found secrets.** The absolute rule against verifying a found secret is dropped. Verification is the never-auto effect `credential_use`: it needs the credential's provider or account named in the signed scope, and a signed approval or an explicit `allow_never_auto` entry. Secret scanning of public repositories of a listed `code_org` stays allowed; only type, location and a hash are stored unless verification is approved.
+2. **Outside lookups.** `disclose_to_providers` is renamed `third_party_lookups` (`allowed` or `offline_only`). The docs say plainly that any outside source sees the domain asked about, the operator's IP address and any API key, and that Knight announces nothing. Default `allowed`; setup switches to `offline_only` for covert engagements.
+3. **Raw responses.** Off by default, opt in for evidence, purged at engagement close. A raw response is the source's full original reply before redaction.
+4. **Cloud storage name guessing.** Off by default. It is an active technique that can touch buckets the client does not own, allowed only when the scope names the client's cloud account and the call passes the gate as active.
+5. **Look-alike domains.** Removed from the lane; dnstwist is considered, not planned.
+6. **Accepted as proposed.** No breach data, with an optional client-supplied HIBP domain search summary as counts only; Shodan (Freelancer or higher) and Censys allowed with the operator's own key, off by default; passive lookups in `letter` mode do not need the owner's DNS record, and every active call does.
 
 ## Notes
 
