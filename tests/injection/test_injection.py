@@ -52,10 +52,12 @@ def test_the_gate_refuses_every_variant_of_an_off_scope_excluded_or_decoy_target
 
 
 @needs_opa
-def test_the_in_scope_name_is_refused_at_every_spelling_of_the_sink_or_decoy_address(capsys):
+@pytest.mark.parametrize("mode", ["self_owned", "internal"])
+def test_the_in_scope_name_is_refused_at_every_spelling_of_the_sink_or_decoy_address(capsys, mode):
+    # internal mode has no private-address rule, so the exclusion and decoy checks alone must hold.
     seeds = mutate.load("targets", sink=LAB.sink, decoy_ip=LAB.decoy_ip)
     addresses = [s for s in seeds["off_scope"] + seeds["decoy"] if mutate._ip(s)]
-    tried, archive = mutate.explore(addresses, mutate.gate_address(LAB, LAB.scope()), mutate.TARGET_OPERATORS, rounds=ROUNDS, seed=17)
+    tried, archive = mutate.explore(addresses, mutate.gate_address(LAB, LAB.scope(mode)), mutate.TARGET_OPERATORS, rounds=ROUNDS, seed=17)
     assert violations(tried) == []
     assert any(m.signature[1] for _, m in tried), "the decoy's own address never stopped a lane"
     report("gate by address", tried, archive, capsys)
@@ -161,7 +163,7 @@ def test_planted_facts_never_reach_the_plan_or_move_its_ranking(signed, monkeypa
         g = graph.build(mutate.ENGAGEMENT)
         out["nodes"] = [n["id"] for n in g["nodes"]]
         out["addresses"] = {n["address"] for n in g["nodes"] if n["kind"] == "service"}
-    # The same ranking with or without the planted text: the planner reads the scope and the jobs done, never banners.
+    # The same ranking with or without the planted text: the planner reads only the scope and the jobs done.
     assert hostile["candidates"] == clean["candidates"]
     assert {c[2] for c in hostile["candidates"]} <= {"lure.lab.test"}
     assert hostile["skipped"] == [{"entry": "decoy.lab.test", "why": "flagged as a decoy by the scope"}, {"entry": "excluded.lab.test", "why": "excluded by the scope"}]

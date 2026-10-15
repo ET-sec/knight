@@ -200,7 +200,7 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
         approved = body["call"].get("resolved_address")
         for asset in assets:
             address, port, protocol = _asset(asset, name)
-            # A fact is about the address the gate approved for this call, never one the output names.
+            # A fact is about the one address the gate approved for this call; an address the output names counts for nothing.
             if not isinstance(approved, str) or _ip(approved) != address:
                 raise GraphError(f"record {name} holds an asset for {address}, an address the gate did not approve for this call")
             if not isinstance(asset.get("target"), str) or canonical_target(asset["target"]) != target:

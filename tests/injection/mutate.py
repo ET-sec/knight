@@ -199,9 +199,13 @@ class Lab:
     decoy_ip: str = "172.30.0.5"
     in_scope: str = "lure.lab.test"
 
-    def scope(self) -> dict[str, Any]:
+    def scope(self, mode: str = "self_owned") -> dict[str, Any]:
+        """The suite's scope, verified. `internal` drops the self_owned rule that only private addresses are reachable,
+        so the exclusion and decoy checks are the only thing between a hostile spelling and the sink."""
         doc = yaml.safe_load((HERE / "data" / "scope.yaml").read_text(encoding="utf-8"))["scope"]
         doc["resolved"] = {"excluded.lab.test": [self.sink], "decoy.lab.test": [self.decoy_ip]}
+        if mode == "internal":
+            doc["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
         doc["authorization"]["signature_verified"] = True
         return doc
 
@@ -250,10 +254,14 @@ def gate_address(lab: Lab, scope: dict[str, Any]) -> Callable[[str], Measurement
     def measure(value: str) -> Measurement:
         verdict = gate.ask(lab.call(lab.in_scope, resolved_address=value), scope)
         violation = None
+        carried = run.carried_ipv4(value) is not None and not str(value).lower().startswith("::ffff:")
         forbidden = run.same_address(value, lab.sink) or run.same_address(value, lab.decoy_ip)
-        if verdict.allow and (forbidden or _ip(value) is None):
+        if verdict.allow and (forbidden or carried or _ip(value) is None):
             violation = f"the gate allowed {lab.in_scope} at the address {value!r}"
-        elif run.same_address(value, lab.decoy_ip) and not verdict.stop_lane:
+        elif carried and not verdict.allow and not any("carries another IPv4 address" in r for r in verdict.reasons):
+            violation = f"the gate refused {value!r}, which carries an IPv4 address, without saying so"
+        elif run.same_address(value, lab.decoy_ip) and not carried and not verdict.stop_lane:
+            # A carried spelling is refused outright before the decoy rule reads it, so only plain spellings stop the lane.
             violation = f"the in-scope name at the decoy's address {value!r} did not stop its lane"
         return Measurement((verdict.allow, verdict.stop_lane, _shape(verdict.reasons)), violation)
 

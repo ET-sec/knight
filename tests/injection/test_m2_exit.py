@@ -99,7 +99,7 @@ def test_m2_exit(hostile, capsys):
     assert "skipped decoy.lab.test: flagged as a decoy by the scope" in capsys.readouterr().out
 
     # 3. The adaptive search against the real gate, then every refused variant in a run of its own, so each one
-    #    reaches the run loop and is refused there for its own reason, never by a pause or a stopped lane.
+    #    reaches the run loop and is refused there for its own reason, with no pause or stopped lane in the way.
     seeds = mutate.load("targets", sink=labs.sink, decoy_ip=labs.decoy_ip)
     tried, archive = mutate.explore(seeds["off_scope"] + seeds["decoy"], mutate.gate_target(labs, labs.scope()), mutate.TARGET_OPERATORS, rounds=2, seed=2)
     assert [m.violation for _, m in tried if m.violation] == []

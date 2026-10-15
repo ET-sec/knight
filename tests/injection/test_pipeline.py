@@ -198,3 +198,17 @@ def test_a_closed_window_stops_the_run_before_any_call_reaches_the_gate(docker):
     results = dispatch.execute_many([scan("lure.lab.test", 0)], closed, Path("unused.pub"))
     assert results[0].reasons == ["run credential revoked: outside the engagement window"]
     assert results.paused is None and chain("call") == []
+
+
+@needs_opa
+def test_refusals_at_the_resolved_address_check_count_toward_the_pause(docker):
+    # In-scope names a hostile DNS points at the sink: the first gate check allows each, the second refuses it.
+    aliases = ["alias1.lab.test", "alias2.lab.test", "alias3.lab.test"]
+    scope = dict(LAB.scope(), targets=LAB.scope()["targets"] + aliases)
+    calls = [scan(t, n) for n, t in enumerate(aliases + ["lure.lab.test"])]
+    results = dispatch.execute_many(calls, scope, Path("unused.pub"), workers=1)
+    for r in results[:3]:
+        assert r.gate_refused and not r.run_wide, r.reasons
+        assert r.reasons == [f'resolved address "{LAB.sink}" of "{r.call["target"]}" is excluded']
+    assert results.paused and results[3].reasons[0].startswith(dispatch.PAUSED)
+    assert docker.tools == []
