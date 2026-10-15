@@ -109,7 +109,7 @@ osint:
   keep_raw: false                     # true keeps each source's full original reply, encrypted, until purge
 ```
 
-The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `third_party_lookups` says whether the lane may ask outside sources at all. With `allowed` (the default), each listed source is queried and sees the domain asked about, the operator's IP address and any API key used. With `offline_only`, the lane uses only data bundled with Knight (cloud provider ranges, the PSL), and mail posture checks are off too, because they go through public resolvers. Setup asks whether the engagement is covert and sets `offline_only` on yes.
+The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `third_party_lookups` says whether the lane may ask outside sources at all. With `allowed` (the default), each listed source is queried and sees the domain asked about, the operator's IP address and any API key used. With `offline_only`, the lane uses only data bundled with Knight (cloud provider ranges, the PSL), and mail posture checks are off too, because they go through public resolvers. Setup asks for every new engagement whether it is covert and sets `offline_only` on yes; `default_third_party_lookups` in `$KNIGHT_HOME/knight.toml` answers the question once for operators who always work one way.
 
 ### Gate
 
