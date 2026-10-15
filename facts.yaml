@@ -33,7 +33,8 @@ facts:
     source: {python: src/knight/credential.py, name: RENEW_EVERY}
     untagged:
       - 'credentials[^.|]{0,60}renewed every (\d+)'
-      - '\| Every (\d+) minutes, by the harness'
+      - '\| Every (\d+) min(?:ute|utes)?, by the harness'
+      - 'credential renews every (\d+) min'
 
   passkey_page_seconds:
     source: {python: src/knight/relay.py, name: TIMEOUT_SECONDS}
@@ -41,7 +42,7 @@ facts:
       - 'waits (\d+) seconds'
   # Proof of authorization from the target's owner
   proof_recheck_minutes:
-    source: {python: src/knight/authorize.py, name: RECHECK_MINUTES}
+    source: {toml: config/knight.toml, path: authorization.recheck_minutes}
     untagged:
       - 'reused for (\d+) minutes'
       - 'checks? again every (\d+) minutes'

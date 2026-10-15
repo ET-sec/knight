@@ -10,7 +10,7 @@ Order matters, and every step fails closed:
 3. In letter mode, check the owner's proof for the target (authorize.py):
    a DNS record, a file on the host, or an attestation for an address. The
    result goes into the verified scope for the gate, and every lookup into
-   the audit chain. A run reuses an answer for an hour. After resolution, in
+   the audit chain. A run reuses an answer for recheck_minutes (five by default). After resolution, in
    letter mode, the address must also sit in an attested range.
    Ask the gate about the call by name, before any lookup of the target. A call
    that names a plan (`plan_sha256` and `rank`, from `knight plan

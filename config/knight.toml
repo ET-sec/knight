@@ -33,6 +33,10 @@ low = "1"
 # refuses unless every answer agrees. List at least two run by different operators.
 # Knight speaks HTTP/1.1, so a resolver that only answers HTTP/2 (Quad9 does) cannot be used.
 [authorization]
+# How many minutes a run reuses an owner's answer before asking again, a whole number from 1 to 60.
+# Five matches the common 300 second TXT time to live: resolvers cache to it, so asking sooner learns
+# nothing new. A long run's credential renews every minute and asks again once an answer is due.
+recheck_minutes = 5
 resolvers = [
     "https://cloudflare-dns.com/dns-query",
     "https://dns.google/dns-query",

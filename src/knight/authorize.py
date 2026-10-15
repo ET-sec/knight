@@ -35,12 +35,13 @@ held, and the gate refuses a `letter` mode target without one that holds.
 `internal` mode records a proof when the scope carries a token and never
 requires one. `self_owned` mode is unchanged.
 
-Each run checks a target before its first call and keeps the answer for up
-to an hour, or until the record's own expiry if that comes first. The run
-credential of a `knight run --calls` batch checks again within ten minutes
-of the hour passing, so a record that disappears, stops matching or expires
-stops the run within about 70 minutes; a single call is its own run and
-always checks afresh. Every lookup goes into the audit chain.
+Each run checks a target before its first call and keeps the answer for
+`recheck_minutes` (five by default, set in knight.toml), or until the
+record's own expiry if that comes first. The run credential of a
+`knight run --calls` batch renews every minute and checks again any answer
+that is due, so a record that disappears, stops matching or expires stops
+the run within about recheck_minutes plus one minute; a single call is its
+own run and always checks afresh. Every lookup goes into the audit chain.
 
 The client may also co-sign the authorization summary with OpenSSH
 (`ssh-keygen -Y sign -n knight-scope`) and publish the public key at
@@ -80,7 +81,11 @@ import dns.rdatatype
 from knight import audit, doh
 from knight.gate import repo_root
 
-RECHECK_MINUTES = 60
+# How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
+# Five minutes matches the common 300 second TXT time to live: resolvers cache to it, so asking sooner learns nothing.
+DEFAULT_RECHECK_MINUTES = 5
+RECHECK_MINUTES_MIN = 1
+RECHECK_MINUTES_MAX = 60
 MIN_RESOLVERS = 2
 FILE_LIMIT = 4096
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -242,14 +247,29 @@ def candidates(domain: str, psl: Suffixes | None = None) -> list[str]:
 # --- configuration --------------------------------------------------------------
 
 
-def resolvers(path: Path | None = None) -> list[str]:
-    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, on different hosts."""
+def _config(path: Path | None) -> tuple[Path, dict[str, Any]]:
     path = path or repo_root() / "config" / "knight.toml"
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise AuthorizationError(f"cannot read {path}: {exc}") from exc
-    found = (doc.get("authorization") or {}).get("resolvers")
+    section = doc.get("authorization")
+    return path, section if isinstance(section, dict) else {}
+
+
+def recheck_minutes(path: Path | None = None) -> int:
+    """How long an owner's answer is reused within a run: `[authorization] recheck_minutes` in knight.toml, a whole number from 1 to 60."""
+    path, section = _config(path)
+    value = section.get("recheck_minutes", DEFAULT_RECHECK_MINUTES)
+    if type(value) is not int or not RECHECK_MINUTES_MIN <= value <= RECHECK_MINUTES_MAX:
+        raise AuthorizationError(f"{path} [authorization] recheck_minutes must be a whole number from {RECHECK_MINUTES_MIN} to {RECHECK_MINUTES_MAX}, not {value!r}")
+    return value
+
+
+def resolvers(path: Path | None = None) -> list[str]:
+    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, on different hosts."""
+    path, section = _config(path)
+    found = section.get("resolvers")
     if not isinstance(found, list) or not all(isinstance(r, str) and r.startswith("https://") for r in found):
         raise AuthorizationError(f"{path} [authorization] resolvers must be a list of https:// addresses")
     hosts = {(urllib.parse.urlsplit(r).hostname or "").lower() for r in found}
@@ -293,7 +313,7 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
 
 
 class Prover:
-    """Checks and remembers owner proofs for one run. Answers older than an hour are checked again."""
+    """Checks and remembers owner proofs for one run. An answer older than `recheck_after` is checked again."""
 
     def __init__(
         self,
@@ -302,8 +322,11 @@ class Prover:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         resolver_urls: list[str] | None = None,
         anchors: list[Any] | None = None,
+        recheck: int | None = None,
     ) -> None:
         self.scope_path = scope_path
+        # Read once, when the run starts; a broken setting stops the run before any call.
+        self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
         self._anchors = anchors
         self._fetch = fetch
         self._now = now
@@ -402,7 +425,7 @@ class Prover:
         return {"attested": False, "reason": "; ".join(reasons)}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
-        """The proof for one scope entry, from this run's memory if under an hour old.
+        """The proof for one scope entry, from this run's memory if checked within `recheck_after`.
 
         A failed answer is remembered too, so a batch of calls to a target whose owner has not agreed
         asks the resolvers once for the whole batch; each refused call still revokes the run credential
@@ -412,7 +435,7 @@ class Prover:
         now = self._now()
         with self._lock:
             cached = self._cache.get(key)
-        if not fresh and cached and now - cached[0] < timedelta(minutes=RECHECK_MINUTES) and not _expired(cached[1], now):
+        if not fresh and cached and now - cached[0] < self.recheck_after and not _expired(cached[1], now):
             return cached[1]
         result = self.check(scope, entry)
         with self._lock:
@@ -421,7 +444,7 @@ class Prover:
             revoke = current is not None and holds(current[1]) and not holds(result)
             self._cache[key] = (now, result)
         if revoke:
-            # Whatever noticed first, a call or the hourly check, the run stops here.
+            # Whatever noticed first, a call or the credential's check, the run stops here.
             engagement = str(scope.get("engagement", ""))
             why = f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
             if self.on_revoke is not None:
@@ -432,11 +455,11 @@ class Prover:
         return result
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
-        """For the run credential: check every proof older than an hour again. A proof that stopped holding stops the run."""
+        """For the run credential: check again every proof older than `recheck_after`. A proof that stopped holding stops the run."""
         sha = summary_sha256(scope)
         now = self._now()
         with self._lock:
-            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= timedelta(minutes=RECHECK_MINUTES) or _expired(v[1], now))]
+            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= self.recheck_after or _expired(v[1], now))]
         for (_, entry), (_, before) in due:
             after = self.proof(scope, entry, fresh=True)
             if holds(before) and not holds(after):

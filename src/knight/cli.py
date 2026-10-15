@@ -231,7 +231,7 @@ def _run(args: argparse.Namespace) -> int:
     if args.batch and args.approval:
         raise run.RunError("give --approval for one call or --batch for a signed plan, not both")
     batch_doc = batch.load(Path(args.batch)) if args.batch else None
-    # One prover per run: owner proofs are checked at the first call to each target and every hour after.
+    # One prover per run: owner proofs are checked at the first call to each target and again once they are due.
     prover = authorize.Prover(Path(args.scope))
     if args.calls:
         results = dispatch.execute_many(
@@ -242,7 +242,7 @@ def _run(args: argparse.Namespace) -> int:
             per_target=args.per_target,
             ledger_path=Path(args.ledger) if args.ledger else None,
             allow_rootful=args.allow_rootful,
-            # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof older than an hour.
+            # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
             recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
             batch_doc=batch_doc,
             prover=prover,

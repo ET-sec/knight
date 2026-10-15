@@ -64,7 +64,7 @@ def execute_many(
     """Run every call in priority order; results come back in the order the calls were given.
 
     One `prover` serves the whole run, so an owner's proof is checked before the first call to its
-    target and reused for an hour; `recheck` should check it again (Prover.recheck).
+    target and reused for `Prover.recheck_after`; `recheck` should check it again (Prover.recheck).
     """
     if not 1 <= workers <= MAX_WORKERS:
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")

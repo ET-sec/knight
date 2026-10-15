@@ -80,8 +80,8 @@ class World:
                 zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [f'"{t}"' for t in texts])
             h.finish()
 
-    def prover(self, scope_path: Path | None = None) -> authorize.Prover:
-        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors())
+    def prover(self, scope_path: Path | None = None, recheck: int | None = None) -> authorize.Prover:
+        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck)
 
     def queries(self) -> int:
         return sum(len(r.queries) for r in self.resolvers)
@@ -399,18 +399,76 @@ def test_only_the_entries_a_target_falls_under_are_checked():
 # --- the run's memory, the hourly check and revocation ---------------------------------
 
 
-def test_an_answer_is_reused_for_an_hour_then_checked_again():
+@pytest.mark.parametrize(("configured", "minutes"), [(None, 5), (30, 30), (1, 1)])
+def test_an_answer_is_reused_for_the_recheck_window_then_checked_again(configured, minutes):
+    # The default comes from config/knight.toml (5 minutes, the common 300 second TXT time to live).
     sc = letter()
     world = World({rec("app.example.test"): [value(sc)]})
-    prover = world.prover()
+    prover = world.prover(recheck=configured)
+    assert prover.recheck_after == timedelta(minutes=minutes)
     prover.attach(sc, "app.example.test")
     asked = world.queries()
-    world.clock[0] += timedelta(minutes=59)
+    world.clock[0] += timedelta(minutes=minutes) - timedelta(seconds=1)
     prover.attach(sc, "app.example.test")
     assert world.queries() == asked
-    world.clock[0] += timedelta(minutes=2)
+    world.clock[0] += timedelta(seconds=2)
     prover.attach(sc, "app.example.test")
     assert world.queries() > asked
+
+
+def test_the_recheck_window_comes_from_knight_toml(tmp_path, monkeypatch):
+    assert authorize.recheck_minutes() == authorize.DEFAULT_RECHECK_MINUTES == 5
+    path = tmp_path / "knight.toml"
+    path.write_text("[authorization]\nrecheck_minutes = 12\n")
+    assert authorize.recheck_minutes(path) == 12
+    path.write_text("[planner]\n")
+    assert authorize.recheck_minutes(path) == 5
+    monkeypatch.setattr(authorize, "recheck_minutes", lambda path=None: 17)
+    assert authorize.Prover().recheck_after == timedelta(minutes=17)
+
+
+@pytest.mark.parametrize("bad", ["0", "61", "-5", '"5"', "5.0", "true"])
+def test_a_recheck_window_out_of_bounds_is_refused(tmp_path, bad):
+    path = tmp_path / "knight.toml"
+    path.write_text(f"[authorization]\nrecheck_minutes = {bad}\n")
+    with pytest.raises(authorize.AuthorizationError, match="recheck_minutes must be a whole number from 1 to 60"):
+        authorize.recheck_minutes(path)
+
+
+def test_a_broken_recheck_setting_stops_the_run_before_any_call(monkeypatch):
+    def broken(path=None):
+        raise authorize.AuthorizationError("recheck_minutes must be a whole number from 1 to 60, not 0")
+
+    monkeypatch.setattr(authorize, "recheck_minutes", broken)
+    with pytest.raises(authorize.AuthorizationError, match="recheck_minutes"):
+        authorize.Prover()
+
+
+@pytest.mark.parametrize("configured", [None, 15])
+def test_a_deleted_record_stops_a_batch_within_recheck_plus_one_renewal(monkeypatch, configured):
+    # The owner's worst case: deleted just after a check, it is noticed once the answer is due, at the next renewal.
+    from knight import credential
+
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover(recheck=configured)
+    prover.attach(sc, "app.example.test")
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
+    prover.on_revoke = cred.revoke
+    world.records = {}
+    world.publish()
+    deleted = world.clock[0]
+    renewals = 0
+    while cred.revoked_reason is None:
+        renewals += 1
+        world.clock[0] = deleted + renewals * credential.RENEW_EVERY
+        cred.renew()
+    bound = prover.recheck_after + credential.RENEW_EVERY
+    assert world.clock[0] - deleted <= bound
+    assert world.clock[0] - deleted >= prover.recheck_after
+    assert "no longer holds: no owner's record" in cred.revoked_reason and killed == ["eng-1"]
 
 
 def test_a_failed_answer_is_kept_for_the_run_and_a_new_run_checks_afresh():
@@ -427,7 +485,7 @@ def test_a_failed_answer_is_kept_for_the_run_and_a_new_run_checks_afresh():
     assert world.prover().attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
 
 
-def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch):
+def test_a_record_deleted_during_a_long_run_stops_it_once_the_answer_is_due(monkeypatch):
     killed = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
     sc = letter()
@@ -439,7 +497,7 @@ def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch
     assert prover.recheck(sc) is sc and world.queries() == asked
     world.records = {}
     world.publish()
-    world.clock[0] += timedelta(minutes=60)
+    world.clock[0] += prover.recheck_after
     with pytest.raises(authorize.AuthorizationError, match="the owner's proof for app.example.test no longer holds: no owner's record"):
         prover.recheck(sc)
     assert killed == ["eng-1"]
@@ -448,7 +506,7 @@ def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch
 
 
 def test_a_call_that_notices_the_deleted_record_first_still_stops_the_run(monkeypatch):
-    # Whichever notices first, a call or the hourly check, kills the containers and records the revocation.
+    # Whichever notices first, a call or the credential's check, kills the containers and records the revocation.
     killed = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
     sc = letter()
@@ -457,7 +515,7 @@ def test_a_call_that_notices_the_deleted_record_first_still_stops_the_run(monkey
     prover.attach(sc, "app.example.test")
     world.records = {}
     world.publish()
-    world.clock[0] += timedelta(minutes=61)
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
     assert not prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
     assert killed == ["eng-1"]
     assert [e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"] == ["app.example.test"]
@@ -478,7 +536,7 @@ def test_workers_that_notice_at_once_revoke_once(monkeypatch):
     prover.attach(sc, "app.example.test")
     world.records = {}
     world.publish()
-    world.clock[0] += timedelta(minutes=61)
+    world.clock[0] += prover.recheck_after + timedelta(seconds=1)
     real_check = prover.check
 
     def slow_check(scope, entry):
@@ -498,30 +556,30 @@ def test_workers_that_notice_at_once_revoke_once(monkeypatch):
 
 
 def test_a_remembered_proof_ends_at_the_records_own_expiry(monkeypatch):
-    # A record that expires at 12:05 is not reused at 12:50.
+    # A record that expires at 12:05 is not reused at 12:50, even with a long recheck window.
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     sc = letter()
     world = World({rec("app.example.test"): [value(sc, "2026-10-15T12:05:00Z")]})
-    prover = world.prover()
+    prover = world.prover(recheck=60)
     assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
     world.clock[0] += timedelta(minutes=50)
     proof = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
     assert not proof["verified"] and "it expired at 2026-10-15T12:05:00Z" in proof["reason"]
-    # The hourly check sees an expired answer as due too, even inside the hour.
+    # The credential's check sees an expired answer as due too, inside the window.
     world2 = World({rec("app.example.test"): [value(sc, "2026-10-15T12:05:00Z")]})
-    second = world2.prover()
+    second = world2.prover(recheck=60)
     second.attach(sc, "app.example.test")
     world2.clock[0] += timedelta(minutes=10)
     with pytest.raises(authorize.AuthorizationError, match="it expired"):
         second.recheck(sc)
 
 
-def test_an_hourly_check_that_still_holds_keeps_the_run_going():
+def test_a_due_check_that_still_holds_keeps_the_run_going():
     sc = letter()
     world = World({rec("app.example.test"): [value(sc)]})
     prover = world.prover()
     prover.attach(sc, "app.example.test")
-    world.clock[0] += timedelta(minutes=61)
+    world.clock[0] += prover.recheck_after
     asked = world.queries()
     assert prover.recheck(sc) is sc and world.queries() > asked
 

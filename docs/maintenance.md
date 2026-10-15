@@ -19,7 +19,7 @@ Anything that changes over time is stored once, as data, and everything else rea
 | Model choices per role | `knight.toml` (planned: no model table exists yet) | The harness, once models are configured |
 | Knowledge base source versions (ATT&CK, KEV, EPSS, NVD) | `catalog/sources.yaml` (from M2) | The knowledge base loader |
 | Data the owner's proof reads: the Public Suffix List, the DNS root trust anchors and the RDAP bootstrap files | `config/authorization/`, each file's source, version, date and SHA-256 in `config/authorization/sources.toml` | `src/knight/authorize.py` and `src/knight/doh.py`; the repo checker fails on a hash mismatch or an unlisted file |
-| DNS over HTTPS resolvers for the owner's proof | `[authorization]` in `config/knight.toml` | `src/knight/authorize.py` |
+| DNS over HTTPS resolvers for the owner's proof, and how long a run reuses an answer (`recheck_minutes`) | `[authorization]` in `config/knight.toml` | `src/knight/authorize.py` |
 | Lane views | `scripts/make_lane_views.py` | Writes `docs/diagrams/src/1*-lane-*.html`; the repo checker fails if those files differ from its output |
 | Diagrams | `docs/diagrams/src/*.html` and `style.css` | `npm run diagrams` renders PNG and PDF; `python scripts/check_repo.py --record-renders` then records the SHA-256 of each source in `docs/diagrams/.rendered.json` |
 
@@ -42,9 +42,9 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `approval_ttl_default` | 10 | `src/knight/approval.py` `TTL_DEFAULT_MINUTES` |
 | `approval_ttl_max` | 30 | `src/knight/approval.py` `TTL_MAX_MINUTES` |
 | `credential_lifetime_minutes` | 15 | `src/knight/credential.py` `LIFETIME` |
-| `credential_renew_minutes` | 10 | `src/knight/credential.py` `RENEW_EVERY` |
+| `credential_renew_minutes` | 1 | `src/knight/credential.py` `RENEW_EVERY` |
 | `passkey_page_seconds` | 180 | `src/knight/relay.py` `TIMEOUT_SECONDS` |
-| `proof_recheck_minutes` | 60 | `src/knight/authorize.py` `RECHECK_MINUTES` |
+| `proof_recheck_minutes` | 5 | `config/knight.toml` `authorization.recheck_minutes` |
 | `attest_min_prefix_v4` | 16 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V4` |
 | `attest_min_prefix_v6` | 48 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V6` |
 | `proof_min_resolvers` | 2 | `src/knight/authorize.py` `MIN_RESOLVERS` |

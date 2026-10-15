@@ -22,7 +22,7 @@ from typing import Any
 from knight import audit
 
 LIFETIME = timedelta(minutes=15)
-RENEW_EVERY = timedelta(minutes=10)
+RENEW_EVERY = timedelta(minutes=1)
 
 
 class CredentialError(Exception):
