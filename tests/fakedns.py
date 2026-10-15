@@ -145,6 +145,13 @@ class Zone:
             rrset = dns.rrset.from_text(owner, TTL, "IN", "NSEC3", f"{self.nsec3_algorithm} {flags} {self.iterations} aabb {nxt.upper()} {' '.join(types)}")
             self.denials[name] = [rrset, self._sign(rrset, self.zsk)]
 
+    def nsec_covering(self, name: dns.name.Name) -> list[dns.rrset.RRset]:
+        for rrsets in self.denials.values():
+            owner, nxt = rrsets[0].name, rrsets[0][0].next
+            if owner < name < nxt or (nxt <= owner and (name > owner or name < nxt)):
+                return list(rrsets)
+        return []
+
     def covering_nsec3(self, name: dns.name.Name) -> list[dns.rrset.RRset]:
         h = self._hash(name)
         for rrsets in self.denials.values():
@@ -152,7 +159,7 @@ class Zone:
             owner = rrsets[0].name.labels[0].decode()
             nxt = base64.b32hexencode(rd.next).decode().lower()
             if owner < h < nxt or (nxt <= owner and (h > owner or h < nxt)):
-                return rrsets
+                return list(rrsets)
         return []
 
 
@@ -209,20 +216,36 @@ class Hierarchy:
         put(resp.authority, (zone.origin, dns.rdatatype.SOA))
         if not exists:
             resp.set_rcode(dns.rcode.NXDOMAIN)
+        if not zone.signed:
             return resp
-        if zone.signed:
-            if name in zone.denials:
-                resp.authority.extend(zone.denials[name])
-            elif zone.nsec3:
-                # Opt-out: the closest encloser's NSEC3 and the one covering the next closer name.
-                encloser = name.parent()
-                while encloser not in zone.denials:
-                    encloser = encloser.parent()
-                closer = name
-                while closer.parent() != encloser:
-                    closer = closer.parent()
-                resp.authority.extend(zone.denials[encloser])
-                resp.authority.extend(zone.covering_nsec3(closer))
+        proof: list[dns.rrset.RRset] = []
+        if exists and name in zone.denials:
+            proof += zone.denials[name]
+        elif exists and not zone.nsec3:
+            # An empty non-terminal: the record that covers it.
+            proof += zone.nsec_covering(name)
+        else:
+            # The closest provable encloser, the record covering the next closer name and, for a missing name, the wildcard.
+            names = zone.names() if not zone.nsec3 else set(zone.denials)
+            encloser = name.parent()
+            while encloser not in names:
+                encloser = encloser.parent()
+            closer = name
+            while closer.parent() != encloser:
+                closer = closer.parent()
+            wildcard = dns.name.Name([b"*"]).concatenate(encloser)
+            if zone.nsec3:
+                proof += zone.denials[encloser] + zone.covering_nsec3(closer)
+                if not exists:
+                    proof += zone.covering_nsec3(wildcard)
+            else:
+                proof += zone.nsec_covering(name) + zone.nsec_covering(wildcard)
+        seen = set()
+        for rrset in proof:
+            key = (rrset.name, rrset.rdtype, rrset.covers)
+            if key not in seen:
+                seen.add(key)
+                resp.authority.append(rrset)
         return resp
 
 
