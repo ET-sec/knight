@@ -23,7 +23,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -471,6 +471,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
         for c in d.get("candidates") or []:
             if isinstance(c, dict):
                 print(f"  {t(c.get('rank')):>3}  {t(c.get('priority'))}  {t(c.get('key'))}  {t('; '.join(of(e, c)))}")
+                for line in notes.lines(d.get("notes"), c.get("rank")):
+                    print(f"       {t(line)}")
         for s in d.get("skipped") or []:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
         if d.get("needs_signature"):
@@ -627,8 +629,10 @@ def _plan(args: argparse.Namespace) -> int:
             raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
     doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
     path = plan.write(doc)
+    # The decision review as rules: written into the record, never a reason to stop.
+    review = notes.for_plan(doc)
     try:
-        entry = decision.record_plan(doc, path.name)
+        entry = decision.record_plan(doc, path.name, review)
     except decision.DecisionError as exc:
         raise plan.PlanError(str(exc)) from exc
     if args.calls_out:
@@ -645,6 +649,8 @@ def _plan(args: argparse.Namespace) -> int:
             f = c["factors"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}")
             print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(c['rule'])}: {t(c['why'])}")
+            for line in notes.lines(review, c["rank"]):
+                print(f"       {t(line)}")
         for s in doc["skipped"]:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         if not doc["candidates"]:
@@ -654,6 +660,8 @@ def _plan(args: argparse.Namespace) -> int:
             listed = ",".join(str(r) for r in needs)
             print(f"needs your signature: ranks {listed}; sign them in one batch with:")
             print(f"  knight approve --scope {t(args.scope)} --key <your key> --pub {t(args.pub)} --plan {t(path)} --run-id <run id> --ranks {listed} --out <batch file>")
+        if "unavailable" in review:
+            print(f"notes unavailable: {t(review['unavailable'])}")
         print(f"decision record: audit chain entry {entry['seq']}")
         print(f"record: {path}")
         if args.calls_out:

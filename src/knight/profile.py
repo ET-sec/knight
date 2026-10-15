@@ -191,6 +191,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
+    if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
+        raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, set(data["argv_by_profile"]))
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:

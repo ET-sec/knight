@@ -133,8 +133,12 @@ def plan_entry(entries: list[dict[str, Any]], sha256: str) -> dict[str, Any] | N
     return None
 
 
-def record_plan(doc: dict[str, Any], file_name: str) -> dict[str, Any]:
-    """Write the plan's decision record into the audit chain. Refused if the chain moved since the plan was made."""
+def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write the plan's decision record into the audit chain. Refused if the chain moved since the plan was made.
+
+    `notes` are the Skeptic and Defender notes (notes.py), kept beside the candidates and never
+    compared between records of one plan, since they read files the plan does not record.
+    """
     recorded = doc["recorded"]
     head = recorded["chain_head"]
     data = {
@@ -153,6 +157,7 @@ def record_plan(doc: dict[str, Any], file_name: str) -> dict[str, Any]:
         # The profile is part of what was planned whenever a rule names one.
         "candidates": [{k: c[k] for k in CANDIDATE_FIELDS} | {"factors": c["factors"]} | ({"profile": c["profile"]} if "profile" in c else {}) for c in doc["candidates"]],
         "skipped": doc["skipped"],
+        "notes": notes or {},
     }
 
     def unchanged(entries: list[dict[str, Any]]) -> str | None:

@@ -55,7 +55,7 @@ Knight is an open source red team agent that plans from threat intelligence. It 
 | Evidence store | Raw artifacts by SHA-256, encrypted per engagement | |
 | Audit chain | Hash-chained log of every decision and call | Append-only |
 
-**Decision review.** Before an exploit-class step, two model seats, the Skeptic and the Defender, argue against the selected job. Their arguments are recorded in the decision record for the operator and are advisory: they cannot change the gate, the priority formula, the ranking or the approval.
+**Decision review.** Before an exploit or capture step, the Skeptic and the Defender write notes into the decision record for the operator. They start as fixed checks in code ([decision 0017](decisions/0017-model-providers-and-advisor.md), `src/knight/notes.py`): the Skeptic names a crown jewel touched, no declared cleanup, a never-auto effect, a host known only by inferred facts, and first contact with a host; the Defender names a step ranked first, a standing approval that names it, and a declared cleanup with no lasting effect. Model-written notes come later. Either way they are advisory: they cannot change the gate, the priority formula, the ranking or the approval.
 
 ## 3. The harness loop
 
