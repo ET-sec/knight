@@ -1,9 +1,10 @@
 """Run credentials: a batch's authority to keep starting calls, minutes at a time.
 
-A batch gets a credential that lives 15 minutes. Every 10 minutes the harness
+A batch gets a credential that lives 15 minutes. Every minute the harness
 renews it, and only after it checks, each time: the scope file still
 verifies, the clock is inside the engagement window, the engagement is not
-halted, and the run has made no refused call since the last renewal. Any
+halted, and the run has made no refused call since the last renewal (a
+refusal at a flagged decoy only stops its lane, as dispatch.py says). Any
 failed check revokes it, and workers start no further calls. Every issue,
 renewal and revocation goes into the audit chain. A halt revokes at once,
 because a credential checks the halt file every time it is used.
@@ -88,7 +89,12 @@ class RunCredential:
         return sum(
             1
             for e in audit.read(self.engagement)
-            if e["kind"] == "call" and e["data"].get("run_id") in self.run_ids and e["data"].get("status") == "refused" and not e["data"].get("claim_refused") and e["time"] >= since
+            if e["kind"] == "call"
+            and e["data"].get("run_id") in self.run_ids
+            and e["data"].get("status") == "refused"
+            # A plan's bookkeeping refused it, or a decoy stopped its lane: the lane stop already answered that.
+            and not (e["data"].get("claim_refused") or e["data"].get("decoy") or e["data"].get("lane_stopped"))
+            and e["time"] >= since
         )
 
     def renew(self) -> bool:

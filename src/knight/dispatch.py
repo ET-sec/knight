@@ -18,6 +18,15 @@ stop is written to the audit chain, every running container in the lane is
 killed, and every call in the lane still waiting is refused without running.
 Other lanes go on.
 
+Repeated refusals pause the whole run. A planned batch should pass the
+gate; when the gate itself refuses PAUSE_AFTER_REFUSALS of its calls (a
+decoy stop and the calls that only follow it do not count), the dispatcher
+treats it as likely injection: it revokes the run credential at once, so no
+worker starts another call, writes `injection_suspected` with every refusal
+to the audit chain, and refuses the rest of the queue with that reason.
+Calls already running finish. Nothing prompts: the operator reads the
+reasons with `knight audit attempts` and starts a new run.
+
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
 (architecture.md, scaling).
@@ -35,6 +44,9 @@ from typing import Any
 from knight import audit, authorize, credential, run
 
 MAX_WORKERS = 32
+# Gate refusals in one run before the run pauses as likely injection (docs/decisions/0016-injection-suite.md).
+PAUSE_AFTER_REFUSALS = 3
+PAUSED = "run paused as likely injection"
 MAX_RANK = 1_000_000
 UNRANKED = MAX_RANK + 1
 
@@ -73,6 +85,8 @@ def execute_many(
     limits: dict[str, threading.Semaphore] = defaultdict(lambda: threading.Semaphore(per_target))
     guard = threading.Lock()
     stopped: dict[str, str] = {}
+    refusals: list[dict[str, Any]] = []
+    paused: list[str] = []
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
     prover = prover or authorize.Prover()
@@ -138,6 +152,22 @@ def execute_many(
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
         audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
 
+    def pause_if_due(n: int, result: run.Result) -> None:
+        """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""
+        if result.status != "refused" or not result.gate_refused or result.stop_lane:
+            return
+        with guard:
+            refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": result.call.get("target"), "reasons": result.reasons})
+            if len(refusals) < PAUSE_AFTER_REFUSALS or paused:
+                return
+            why = f"{PAUSED}: the gate refused {len(refusals)} of this run's calls; read the reasons with knight audit attempts, then start a new run"
+            paused.append(why)
+            seen = list(refusals)
+        if cred is not None:
+            cred.revoke(why)
+        if engagement:
+            audit.append(engagement, "injection_suspected", {"run_ids": sorted(run_ids), "threshold": PAUSE_AFTER_REFUSALS, "refusals": seen})
+
     failure: list[str] = []
 
     def worker() -> None:
@@ -154,7 +184,7 @@ def execute_many(
                     return
                 _, n = heapq.heappop(queue)
                 lane = str(calls[n].get("lane", ""))
-                why = stopped.get(lane)
+                why = paused[0] if paused else stopped.get(lane)
             if why is not None:
                 results[n] = run.Result("refused", dict(calls[n]), reasons=[why])
                 continue
@@ -162,6 +192,7 @@ def execute_many(
             results[n] = result
             if result.stop_lane:
                 stop_lane(lane, n, result)
+            pause_if_due(n, result)
 
     def drain() -> None:
         threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(workers, len(calls)))]

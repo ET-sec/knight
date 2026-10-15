@@ -74,6 +74,8 @@ class Result:
     argv: list[str] = field(default_factory=list)
     # Set only from the gate's stop_lane value: this call reached a flagged decoy.
     stop_lane: bool = False
+    # The policy gate itself refused the call (not an approval, a claim, a stopped lane or a tool error).
+    gate_refused: bool = False
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
@@ -146,6 +148,9 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "rootful_override": extra.get("rootful_override", False),
             "plan": extra.get("plan"),
             "claim_refused": extra.get("claim_refused", False),
+            # A refusal at a flagged decoy stops its lane; refusals that only follow a stopped lane are marked too.
+            "decoy": result.stop_lane,
+            "lane_stopped": extra.get("lane_stopped", False),
             "approval_basis": extra.get("approval_basis"),
         },
     )
@@ -349,8 +354,8 @@ def execute(
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
 
-    def refuse(reasons: list[str], stop_lane: bool = False) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane)
+    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate)
         result.record = write_record(result, extra)
         return result
 
@@ -379,7 +384,7 @@ def execute(
             call["planned"] = True
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane)
+            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True)
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
@@ -420,7 +425,7 @@ def execute(
         verified_scope = prover.attach_address(verified_scope, address)
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane)
+            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
         if verdict.approval_basis == "signed" and from_batch:
@@ -454,6 +459,8 @@ def execute(
     # The last check before anything reaches the network: a lane stopped while this call waited does not start.
     stopped_why = lane_stopped() if lane_stopped else None
     if stopped_why:
+        # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
+        extra["lane_stopped"] = True
         return refuse([stopped_why])
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
@@ -466,6 +473,7 @@ def execute(
     stopped_why = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or stopped_why:
         guard.stop(guard_name)
+        extra["lane_stopped"] = bool(stopped_why)
         return refuse([stopped_why or "engagement halted by kill switch before the tool started"])
     started = time.monotonic()
     try:

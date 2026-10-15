@@ -96,6 +96,14 @@ def test_renewal_fails_after_a_refused_call(home):
     assert "1 refused calls" in c.revoked_reason
 
 
+@pytest.mark.parametrize("flag", ["decoy", "lane_stopped", "claim_refused"])
+def test_a_decoy_stop_and_the_refusals_that_follow_it_do_not_count(home, flag):
+    # A decoy stops only its lane (dispatch.py); revoking the whole run for it would stop every other lane too.
+    c = cred()
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", flag: True})
+    assert c.renew()
+
+
 def test_a_refusal_in_another_run_does_not_count(home):
     c = cred()
     audit.append("lab-001", "call", {"run_id": "other", "status": "refused"})

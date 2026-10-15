@@ -251,6 +251,9 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
         counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
+        if any(dispatch.PAUSED in reason for r in results for reason in r.reasons):
+            # No prompt: the run stopped itself, and the operator decides what happens next.
+            print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more planned calls, which planted content steering the run would cause. Read knight audit attempts, check the targets, then start a new run.", file=sys.stderr)
         if counts["halted"]:
             return 3
         if counts["failed"]:

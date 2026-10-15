@@ -564,6 +564,9 @@ def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploi
 def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docker):
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: "lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)")
     assert result.status == "refused" and result.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
+    # Marked as following the stop, so neither the run credential nor the injection pause counts it again.
+    assert result.gate_refused is False
+    assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
     # Only the name lookup ran; no guard and no tool container started.
     assert docker.guards == [] and len(docker.calls) == 1 and "-sL" in docker.calls[0]
 
@@ -574,6 +577,13 @@ def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home,
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "halted"
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
+
+
+def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker):
+    answers = iter([None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
+    assert result.status == "refused"
+    assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
 
 
 def test_tool_and_guard_containers_carry_the_lane(verified, home, docker):
@@ -593,13 +603,15 @@ def test_a_gate_refusal_for_a_decoy_sets_stop_lane(tmp_path, home, docker):
     scope.generate_key(private, public)
     scope.sign(path, private)
     result = run.execute(dict(SCAN), scope.verify(path, public), public)
-    assert result.status == "refused" and result.stop_lane is True
+    assert result.status == "refused" and result.stop_lane is True and result.gate_refused is True
+    entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]
+    assert entry["decoy"] is True and entry["lane_stopped"] is False
 
 
 @needs_opa
 def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker):
     result = run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2])
-    assert result.status == "refused" and result.stop_lane is False
+    assert result.status == "refused" and result.stop_lane is False and result.gate_refused is True
 
 
 def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, docker, exploit_profile, monkeypatch):

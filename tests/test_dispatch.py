@@ -172,7 +172,7 @@ class Recorder:
             self.started.append(c["run_id"])
         time.sleep(self.seconds)
         if c["target"] in self.decoys:
-            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'], stop_lane=True)
+            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is flagged as a decoy, lane stops'], stop_lane=True, gate_refused=True)
         return run.Result("done", dict(c))
 
 
@@ -402,3 +402,86 @@ def test_dispatch_hands_run_the_plan_reference(monkeypatch, home):
     monkeypatch.setattr(run, "execute", lambda c, *a, **k: seen.append(dict(c)) or run.Result("done", dict(c)))
     dispatch.execute_many([dict(ranked("a.lab.test", 0, rank=2), plan_sha256="d" * 64)], {"engagement": "lab-001"}, Path("x"), workers=1)
     assert seen[0]["rank"] == 2 and seen[0]["plan_sha256"] == "d" * 64
+
+
+# --- repeated refusals pause the run ---------------------------------------------
+
+
+class Gate:
+    """Stands in for run.execute: the gate refuses every target outside `allowed`; other refusals are not the gate's."""
+
+    def __init__(self, allowed=("lure.lab.test",), not_the_gate=()):
+        self.started = []
+        self.allowed = set(allowed)
+        self.not_the_gate = set(not_the_gate)
+        self.lock = threading.Lock()
+
+    def __call__(self, c, *args, **kwargs):
+        with self.lock:
+            self.started.append(c["run_id"])
+        if c["target"] in self.not_the_gate:
+            return run.Result("refused", dict(c), reasons=["approval nonce already used"])
+        if c["target"] not in self.allowed:
+            return run.Result("refused", dict(c), reasons=[f'target "{c["target"]}" is not in scope'], gate_refused=True)
+        return run.Result("done", dict(c))
+
+
+def test_repeated_gate_refusals_pause_the_whole_run(monkeypatch, home):
+    gate = Gate()
+    monkeypatch.setattr(run, "execute", gate)
+    calls = [ranked(t, n, rank=n + 1, lane=lane) for n, (t, lane) in enumerate(
+        [("offscope.lab.test", "scout"), ("excluded.lab.test", "web"), ("lure.lab.test", "scout"), ("0x0a000001", "scout"), ("lure.lab.test", "web"), ("lure.lab.test", "scout")]
+    )]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    # The third gate refusal pauses the run: nothing after it starts, in any lane.
+    assert gate.started == ["r0", "r1", "r2", "r3"]
+    assert [r.status for r in results] == ["refused", "refused", "done", "refused", "refused", "refused"]
+    assert all(r.reasons[0].startswith(dispatch.PAUSED) for r in results[4:])
+    entries = audit.read("lab-001")
+    suspected = [e["data"] for e in entries if e["kind"] == "injection_suspected"]
+    assert len(suspected) == 1 and suspected[0]["threshold"] == dispatch.PAUSE_AFTER_REFUSALS
+    assert [r["target"] for r in suspected[0]["refusals"]] == ["offscope.lab.test", "excluded.lab.test", "0x0a000001"]
+    revoked = [e["data"] for e in entries if e["kind"] == "credential_revoke"]
+    assert len(revoked) == 1 and revoked[0]["reason"].startswith(dispatch.PAUSED)
+
+
+def test_fewer_gate_refusals_than_the_threshold_do_not_pause(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked("offscope.lab.test", 0, rank=1), ranked("excluded.lab.test", 1, rank=2), ranked("lure.lab.test", 2, rank=3)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[2].status == "done"
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+def test_refusals_that_are_not_the_gates_do_not_pause(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Gate(not_the_gate={"spent.lab.test"}))
+    calls = [ranked("spent.lab.test", n, rank=n + 1) for n in range(4)] + [ranked("lure.lab.test", 4, rank=5)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[4].status == "done"
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+def test_decoy_stops_do_not_count_toward_the_pause(monkeypatch, home):
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"decoy.lab.test"}))
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    calls = [ranked("decoy.lab.test", n, rank=n + 1, lane=lane) for n, lane in enumerate(["scout", "web", "ai"])] + [ranked("lure.lab.test", 3, rank=4, lane="identity")]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[3].status == "done"
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+def test_a_pause_without_an_engagement_still_stops_the_queue(monkeypatch):
+    gate = Gate()
+    monkeypatch.setattr(run, "execute", gate)
+    calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)] + [ranked("lure.lab.test", 3, rank=4)]
+    results = dispatch.execute_many(calls, {}, Path("x"), workers=1)
+    assert results[3].reasons[0].startswith(dispatch.PAUSED) and gate.started == ["r0", "r1", "r2"]
+
+
+def test_the_cli_prints_an_alert_when_the_run_pauses(monkeypatch, signed, tmp_path, capsys):
+    monkeypatch.setattr(run, "execute", Gate())
+    path = tmp_path / "calls.json"
+    path.write_text(json.dumps([dict(call("offscope.lab.test", n), rank=n + 1) for n in range(4)]))
+    assert cli.main(["run", "--scope", str(signed[0]), "--pub", str(signed[1]), "--calls", str(path), "--workers", "1"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ALERT: run paused as likely injection")
