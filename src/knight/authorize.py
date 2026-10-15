@@ -74,6 +74,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 import dns.name
 import dns.rcode
 import dns.rdatatype
@@ -94,6 +97,9 @@ TOKEN = re.compile(r"[a-z0-9]{16,62}")
 RECORD = re.compile(r"v=knight1; scope=([0-9a-f]{64}); expires=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
 COSIGN_NAMESPACE = "knight-scope"
 COSIGN_SUFFIX = ".cosig"
+# Client co-signature keys Knight accepts, and the RSA floor it shares with the passkey verifier.
+COSIGN_KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ecdsa-sha2-nistp256", "ssh-rsa")
+COSIGN_RSA_MIN_BITS = 2048
 SUMMARY_FIELDS = ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
 # The widest range an attestation may cover in letter mode, as a prefix length.
 ATTEST_MIN_PREFIX_V4 = 16
@@ -625,21 +631,55 @@ class Prover:
             return {"status": "failed", "reason": str(exc)}
         if not answer.found:
             return {"status": "failed", "reason": f"no client key at {name}"}
+        _, refused = cosign_keys(answer.strings)
+        extra = {"refused_keys": refused} if refused else {}
         why = ssh_verify(answer.strings, sig, summary_bytes(scope))
         if why:
-            return {"status": "failed", "key_name": name, "reason": why}
-        return {"status": "verified", "key_name": name, "dnssec": answer.dnssec}
+            return {"status": "failed", "key_name": name, "reason": why, **extra}
+        return {"status": "verified", "key_name": name, "dnssec": answer.dnssec, **extra}
+
+
+def cosign_keys(keys: list[str]) -> tuple[list[str], list[str]]:
+    """The published client keys Knight will pass to ssh-keygen, and why each other one was refused.
+
+    Each key is parsed first. Ed25519 (plain or security key) and ECDSA P-256 are accepted; RSA only with
+    at least 2048 bits and the exponent 65537, the passkey verifier's floor, because OpenSSH itself accepts
+    RSA down to 1024 bits. Only the key type and its base64 body go on; a comment after them is dropped.
+    """
+    usable, refused = [], []
+    for text in keys:
+        m = re.match(r"(\S+) ([A-Za-z0-9+/=]+)(?=\s|$)", text.strip())
+        if m is None:
+            refused.append(f"{text.strip()[:40]!r} is not an OpenSSH public key")
+            continue
+        kind, line = m.group(1), m.group(0)
+        if kind not in COSIGN_KEY_TYPES:
+            refused.append(f"key type {kind[:40]} is not accepted; use {', '.join(COSIGN_KEY_TYPES)}")
+            continue
+        try:
+            key = serialization.load_ssh_public_key(line.encode("ascii"))
+        except (ValueError, UnsupportedAlgorithm) as exc:
+            refused.append(f"the {kind} key does not parse: {exc}")
+            continue
+        if isinstance(key, rsa.RSAPublicKey):
+            if key.key_size < COSIGN_RSA_MIN_BITS:
+                refused.append(f"the ssh-rsa key has {key.key_size} bits; at least {COSIGN_RSA_MIN_BITS} are required")
+                continue
+            if key.public_numbers().e != 65537:
+                refused.append(f"the ssh-rsa key's exponent is {key.public_numbers().e}; only 65537 is accepted")
+                continue
+        usable.append(line)
+    return usable, refused
 
 
 def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
-    """None if `ssh-keygen -Y verify` accepts the signature under one of `keys`, or why it does not."""
+    """None if `ssh-keygen -Y verify` accepts the signature under one of the acceptable `keys`, or why it does not."""
     ssh_keygen = shutil.which("ssh-keygen")
     if ssh_keygen is None:
         return "ssh-keygen is not on PATH"
-    # The key type and its base64 body only; a comment after them is dropped, never passed to ssh-keygen.
-    usable = [m.group(0) for k in keys if (m := re.match(r"(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa|sk-ssh-ed25519@openssh\.com) [A-Za-z0-9+/=]+(?=\s|$)", k.strip()))]
+    usable, refused = cosign_keys(keys)
     if not usable:
-        return "the client key record holds no OpenSSH public key"
+        return "the client key record holds no acceptable OpenSSH public key" + (f": {'; '.join(refused)}" if refused else "")
     with tempfile.TemporaryDirectory() as tmp:
         allowed = Path(tmp) / "allowed_signers"
         allowed.write_text("".join(f'client namespaces="{COSIGN_NAMESPACE}" {k}\n' for k in usable), encoding="ascii")

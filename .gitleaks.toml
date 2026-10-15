@@ -11,7 +11,7 @@ id = "email-address"
 description = "Email address outside documentation domains"
 regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'''
 [rules.allowlist]
-regexes = ['''@([a-z0-9.-]+\.(example|test|invalid|localhost)|example\.(com|org|net)|users\.noreply\.github\.com|noreply\.github\.com|anthropic\.com)$''', '''^(noreply|security|support)@''', '''git@github\.com''']
+regexes = ['''@([a-z0-9.-]+\.(example|test|invalid|localhost)|example\.(com|org|net)|users\.noreply\.github\.com|noreply\.github\.com|anthropic\.com)$''', '''^(noreply|security|support)@''', '''git@github\.com''', '''-ed25519@openssh\.com$''']
 # The Public Suffix List names the people who submitted each entry; it is public third-party data.
 paths = ['''^config/authorization/public_suffix_list\.dat$''']
 

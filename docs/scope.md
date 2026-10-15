@@ -2,7 +2,7 @@
 
 Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Fields the harness and planner read" are read by `knight run` and `knight plan`. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
 
-Acronyms used in this file: Open Policy Agent (OPA), Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), text record (TXT), Delegation Signer (DS), Network Address Translation from IPv6 to IPv4 (NAT64), Next Secure (NSEC), Next Secure version 3 (NSEC3), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII), identifier (ID).
+Acronyms used in this file: Open Policy Agent (OPA), Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), text record (TXT), Elliptic Curve Digital Signature Algorithm (ECDSA), Rivest-Shamir-Adleman (RSA), Delegation Signer (DS), Network Address Translation from IPv6 to IPv4 (NAT64), Next Secure (NSEC), Next Secure version 3 (NSEC3), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII), identifier (ID).
 
 The scope file says what an engagement may touch, when, and on whose authority. Every tool call is checked against it by the policy gate, and a call that does not match is refused. There are no default targets and no way to run without a scope ([decision 0008](decisions/0008-no-master-override.md)).
 
@@ -118,7 +118,7 @@ The harness checks a target before the first call to it in each run, and keeps t
 
 In `internal` mode the proof is optional: a scope with a `token` gets the same checks, recorded, and the gate never requires them. `self_owned` mode needs none.
 
-The client may also co-sign the summary: `knight authorize record <scope> --summary-out summary.json` writes it, the client signs it with `ssh-keygen -Y sign -n knight-scope` and publishes their public key as a TXT record at `_<token>._knight-key.<domain>`, and the operator saves the signature as `<scope>.cosig`. Knight verifies it and records the result. It is never required.
+The client may also co-sign the summary: `knight authorize record <scope> --summary-out summary.json` writes it, the client signs it with `ssh-keygen -Y sign -n knight-scope` and publishes their public key as a TXT record at `_<token>._knight-key.<domain>`, and the operator saves the signature as `<scope>.cosig`. Knight accepts an Ed25519 key (`ssh-ed25519`, or `sk-ssh-ed25519@openssh.com` from a security key), an ECDSA P-256 key (`ecdsa-sha2-nistp256`), or an RSA key (`ssh-rsa`) of at least 2048 bits with the exponent 65537, the same floor as the passkey verifier; OpenSSH alone would accept RSA down to 1024 bits. Knight parses each published key first, records why any key was refused, verifies the signature and records the result. It is never required, and no failure here fails the owner's proof.
 
 Limits to know:
 

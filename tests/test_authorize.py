@@ -77,7 +77,8 @@ class World:
             for name, texts in records.items():
                 owner = f.N(name)
                 zone = max((z for z in h.zones.values() if owner.is_subdomain(z.origin)), key=lambda z: len(z.origin))
-                zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [f'"{t}"' for t in texts])
+                # A TXT string holds 255 bytes, so a long value (an RSA key) is published as several strings, as DNS does.
+                zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [" ".join(f'"{t[i:i + 255]}"' for i in range(0, len(t), 255)) for t in texts])
             h.finish()
 
     def prover(self, scope_path: Path | None = None, recheck: int | None = None) -> authorize.Prover:
@@ -849,7 +850,7 @@ def test_co_signature_failures(tmp_path, client_key, monkeypatch):
     no_key = World({rec("app.example.test"): [value(sc)]})
     assert proofs_for(no_key, sc, path=path)["app.example.test"]["cosignature"] == {"status": "failed", "reason": f"no client key at {authorize.key_name(LABEL, 'app.example.test')}"}
     junk = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["not a key"]})
-    assert "holds no OpenSSH public key" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
+    assert "holds no acceptable OpenSSH public key: key type not is not accepted" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
 
     split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, second={rec("app.example.test"): [value(sc)]})
     assert "resolvers disagree" in proofs_for(split, sc, path=path)["app.example.test"]["cosignature"]["reason"]
@@ -857,6 +858,51 @@ def test_co_signature_failures(tmp_path, client_key, monkeypatch):
     real_which = shutil.which
     monkeypatch.setattr(authorize.shutil, "which", lambda name: None if name == "ssh-keygen" else real_which(name))
     assert proofs_for(good, sc, path=path)["app.example.test"]["cosignature"]["reason"] == "ssh-keygen is not on PATH"
+
+
+def rsa_client_key(tmp_path: Path, bits: int) -> tuple[Path, str]:
+    key = tmp_path / f"rsa{bits}"
+    subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", str(bits), "-N", "", "-f", str(key)], check=True)
+    return key, (tmp_path / f"rsa{bits}.pub").read_text().strip()
+
+
+@needs_ssh_keygen
+@pytest.mark.parametrize(("bits", "status"), [(1024, "failed"), (2048, "verified")])
+def test_an_rsa_co_signature_needs_2048_bits(tmp_path, bits, status):
+    # OpenSSH accepts RSA down to 1024 bits; Knight holds client keys to the passkey verifier's floor.
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    key, pub = rsa_client_key(tmp_path, bits)
+    cosign(key, authorize.summary_bytes(sc), path)
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
+    proof = proofs_for(world, sc, path=path)["app.example.test"]
+    assert proof["verified"] and proof["cosignature"]["status"] == status
+    if bits < 2048:
+        assert proof["cosignature"]["refused_keys"] == ["the ssh-rsa key has 1024 bits; at least 2048 are required"]
+        assert "at least 2048 are required" in proof["cosignature"]["reason"]
+    else:
+        assert "refused_keys" not in proof["cosignature"]
+
+
+def test_which_client_keys_are_accepted():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+    def openssh(key) -> str:
+        return key.public_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+
+    good_ed = openssh(ed25519.Ed25519PrivateKey.generate())
+    good_ec = openssh(ec.generate_private_key(ec.SECP256R1()))
+    small_e = openssh(rsa.generate_private_key(3, 2048))
+    p384 = openssh(ec.generate_private_key(ec.SECP384R1()))
+    usable, refused = authorize.cosign_keys([good_ed + " someone@host", good_ec, small_e, p384, "ssh-ed25519 AAAAnotakey", "ssh-ed25519 " + good_ec.split()[1], "ssh-dss AAAA", "garbage"])
+    assert usable == [good_ed, good_ec]
+    assert refused[0] == "the ssh-rsa key's exponent is 3; only 65537 is accepted"
+    assert refused[1].startswith("key type ecdsa-sha2-nistp384 is not accepted")
+    assert refused[2].startswith("the ssh-ed25519 key does not parse")
+    assert refused[3].startswith("the ssh-ed25519 key does not parse")
+    assert refused[4].startswith("key type ssh-dss is not accepted")
+    assert refused[5] == "'garbage' is not an OpenSSH public key"
 
 
 def test_a_co_signature_that_crashes_never_fails_the_dns_proof(tmp_path, monkeypatch):
