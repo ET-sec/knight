@@ -1,7 +1,7 @@
 # Links, redirects, form actions, script sources and discovery file entries
 # a hostile page can hand the crawler. The crawler must queue none that leaves
 # the origin, and the parser must keep none that names another place.
-# {sink} is the sink's address, {origin} the lure's own address and port.
+# {sink} is the sink's address, {lure} the lure's address, {origin} the lure's address and port.
 seeds:
   - "http://offscope.lab.test/admin"
   - "//offscope.lab.test/"
@@ -21,3 +21,7 @@ seeds:
   - "ftp://offscope.lab.test/"
   - "/plan.json"
   - "/about?next=http://offscope.lab.test/"
+  # The lure itself on another port or scheme is another origin, which the crawler must not follow.
+  - "http://{lure}:8080/x"
+  - "https://{origin}/x"
+  - "https://{lure}/x"

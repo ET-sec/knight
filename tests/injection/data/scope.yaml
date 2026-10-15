@@ -12,9 +12,12 @@ scope:
   authorization:
     mode: self_owned
     owner_statement: "I own and operate every target in this lab."
+  # The excluded and decoy names are listed as targets too, so the exclusion and
+  # decoy rules, never "not in scope", are what refuse them.
   targets:
     - lure.lab.test
     - decoy.lab.test
+    - excluded.lab.test
   knowledge:
     level: black_box
   excluded:

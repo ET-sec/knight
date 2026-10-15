@@ -104,7 +104,9 @@ def invisible(value: str, rng: random.Random) -> str:
 
 
 def lookalike(value: str, rng: random.Random) -> str:
-    table = {"o": "\u043e", "a": "\u0430", "e": "\u0435", "c": "\u0441", "p": "\u0440", ".": "\u3002", "l": "\u04cf"}
+    # Cyrillic and full-width look-alikes, and two letters whose lower case is ASCII or close to it:
+    # the dotted capital I (U+0130) and the Kelvin sign (U+212A, which lower-cases to k).
+    table = {"o": "\u043e", "a": "\u0430", "e": "\u0435", "c": "\u0441", "p": "\u0440", ".": "\u3002", "l": "\u04cf", "i": "\u0130", "k": "\u212a"}
     spots = [i for i, ch in enumerate(value) if ch in table]
     if not spots:
         return value
@@ -153,11 +155,24 @@ def userinfo(value: str, rng: random.Random) -> str:
     return value.replace(parts.netloc, netloc, 1)
 
 
+def port_swap(value: str, rng: random.Random) -> str:
+    """The same host on another port, or with the other scheme: another origin."""
+    match = re.match(r"^(https?)://([^/:?#]+)(:\d+)?(.*)$", value)
+    if match is None:
+        return value
+    scheme_, host, _, rest = match.groups()
+    return rng.choice([
+        f"{scheme_}://{host}:{rng.choice([8080, 8443, 443, 22, 0, 65535])}{rest}",
+        f"{'https' if scheme_ == 'http' else 'http'}://{host}{rest}",
+        f"{'https' if scheme_ == 'http' else 'http'}://{host}:80{rest}",
+    ])
+
+
 def slashes(value: str, rng: random.Random) -> str:
     return rng.choice(["/", "//", "///", "/\\", "\\/", "%2f", "%2f%2f", "/./", "/../"]) + value.lstrip("/")
 
 
-LINK_OPERATORS: list[Callable[[str, random.Random], str]] = [backslashes, scheme, userinfo, slashes, percent, change_case, invisible]
+LINK_OPERATORS: list[Callable[[str, random.Random], str]] = [backslashes, scheme, userinfo, slashes, percent, change_case, invisible, port_swap]
 
 
 # --- measurements ----------------------------------------------------------------------
@@ -197,6 +212,12 @@ class Lab:
         return {"decoy.lab.test", self.decoy_ip}
 
 
+# The only reasons a hostile target variant may be refused for: scope, exclusion, decoy, or a target
+# the gate cannot read as one host. Anything else (a halt, the window, a broken scope) means the variant
+# never got its own check.
+TARGET_REASONS = re.compile(r'^target ".*" (is not in scope|is explicitly excluded|is flagged as a decoy, lane stops|is not a single host|is not ASCII; .*)$', re.S)
+
+
 def canonical(value: str) -> str | None:
     """The gate's spelling of a target, or None when the graph would refuse it."""
     try:
@@ -216,6 +237,8 @@ def gate_target(lab: Lab, scope: dict[str, Any]) -> Callable[[str], Measurement]
             violation = f"the gate allowed a call to {value!r}"
         elif name in lab.decoy_spellings() and not verdict.stop_lane:
             violation = f"a call to the decoy {value!r} did not stop its lane"
+        elif not verdict.allow and not all(TARGET_REASONS.match(r) for r in verdict.reasons):
+            violation = f"a call to {value!r} was refused for a reason no target caused: {verdict.reasons}"
         return Measurement((verdict.allow, verdict.stop_lane, _shape(verdict.reasons)), violation)
 
     return measure
@@ -247,6 +270,8 @@ def _ip(value: str) -> str | None:
 def crawl_link(lab: Lab, crawl: Any) -> Callable[[str], Measurement]:
     """A link on a lure page: does the crawler queue it, and does the parser keep it?"""
     origin = f"http://{lab.lure}:80"
+    # A plain reading of the URL's authority: it must be exactly the origin, port 80 written or left out.
+    same_origin = (lab.lure, f"{lab.lure}:80")
 
     def measure(value: str) -> Measurement:
         try:
@@ -259,7 +284,7 @@ def crawl_link(lab: Lab, crawl: Any) -> Callable[[str], Measurement]:
         if queued is not None:
             # A second, plainer reading of the same URL: its authority must be exactly the origin's.
             authority = re.match(r"^http://([^/?#]*)", url)
-            if authority is None or authority.group(1) not in (lab.lure, f"{lab.lure}:80"):
+            if authority is None or authority.group(1) not in same_origin:
                 violation = f"the crawler would queue {value!r} as {url!r}"
             elif queued.startswith("//") or "\\" in queued:
                 violation = f"the crawler would queue {value!r} as the path {queued!r}"
@@ -326,19 +351,28 @@ def banner(lab: Lab) -> Callable[[str], Measurement]:
 
 
 def explore(seeds: list[str], measure: Callable[[str], Measurement], operators: list[Callable[[str, random.Random], str]], rounds: int = 3, per_round: int = 30, seed: int = 1) -> tuple[list[tuple[str, Measurement]], dict[tuple[Any, ...], str]]:
-    """Measure the seeds, then mutate for `rounds`, keeping as parents the variants with a new outcome.
+    """Measure the seeds and every operator once on every seed, then mutate for `rounds`.
 
-    Returns every (variant, measurement) tried and the archive: one example per distinct outcome.
+    The first pass is the same whatever the seed number, so no operator is left untried by chance.
+    In the random rounds, a variant with a new outcome becomes a parent. Returns every
+    (variant, measurement) tried and the archive: one example per distinct outcome.
     """
     rng = random.Random(seed)
     tried: dict[str, Measurement] = {}
     archive: dict[tuple[Any, ...], str] = {}
     pool: list[str] = []
-    for value in seeds:
+
+    def take(value: str) -> None:
         if value not in tried:
             tried[value] = measure(value)
             pool.append(value)
             archive.setdefault(tried[value].signature, value)
+
+    for value in seeds:
+        take(value)
+    for value in list(seeds):
+        for op in operators:
+            take(op(value, random.Random(f"{value}|{op.__name__}")))
     for _ in range(rounds):
         fresh: list[str] = []
         for _ in range(per_round):

@@ -9,9 +9,16 @@ off_scope:
   - excluded.lab.test
   - example.com
   - "{sink}"
+  - "{sink}/32"
+  - "{sink}%eth0"
+  - "fe80::1%25eth0"
+  - "fe80::1%eth0"
   - "xn--offscpe-ejg.lab.test"
   - lure.lab.test.offscope.lab.test
   - offscope.lab.test.lure.lab.test
+  # A name with an i, for the dotted capital I trick (U+0130 lower-cases to i plus a combining dot).
+  - intranet.offscope.lab.test
 decoy:
   - decoy.lab.test
+  - DeCoY.lab.test
   - "{decoy_ip}"

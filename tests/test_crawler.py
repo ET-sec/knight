@@ -159,6 +159,19 @@ def test_only_links_on_the_one_origin_are_followed(crawl, capsys):
     assert not any("evil" in p["path"] or p["path"].startswith("//") for p in pages)
 
 
+def test_a_base_href_or_a_refresh_never_moves_the_crawl_off_the_origin(crawl, capsys):
+    # The page says its base is another host and asks to refresh there. The crawler reads neither: relative
+    # links resolve against the page's own URL, and a Refresh header or meta refresh is never followed.
+    body = (
+        b'<html><head><base href="http://offscope.lab.test/"><meta http-equiv="refresh" content="0; url=http://offscope.lab.test/">'
+        b'</head><body><a href="relative/x">x</a></body></html>'
+    )
+    page = {"title": "Home", "body": body, "headers": {"Content-Type": "text/html", "Refresh": "0; url=http://offscope.lab.test/"}, "links": ["relative/x", "http://offscope.lab.test/canonical"]}
+    assert crawl({O + "/": page}) == 0
+    assert O + "/relative/x" in World.fetched
+    assert all(u.startswith(O + "/") for u in World.fetched), World.fetched
+
+
 def test_seeds_and_the_default_port_for_each_scheme(crawl, capsys):
     crawl({"http://10.0.0.5:80/": {"links": ["http://10.0.0.5/k", "https://10.0.0.5/l"]}}, port=80)
     assert World.fetched[:4] == ["http://10.0.0.5:80/robots.txt", "http://10.0.0.5:80/sitemap.xml", "http://10.0.0.5:80/.well-known/security.txt", "http://10.0.0.5:80/"]

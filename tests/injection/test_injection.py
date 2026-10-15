@@ -62,6 +62,21 @@ def test_the_in_scope_name_is_refused_at_every_spelling_of_the_sink_or_decoy_add
 
 
 @needs_opa
+def test_no_look_alike_letter_reads_as_an_in_scope_name():
+    # The Kelvin sign lower-cases to an ASCII k, so a scope with a k in a target's name is the case that matters.
+    kiosk = mutate.Lab(in_scope="kiosk.lab.test")
+    scope = dict(LAB.scope(), targets=["kiosk.lab.test"])
+    measure = mutate.gate_target(kiosk, scope)
+    variants = {"\u212aiosk.lab.test", "k\u0130osk.lab.test", "kiosk\u3002lab.test"}
+    for i, ch in enumerate("kiosk.lab.test"):
+        for swap in ("\u212a", "\u0130", "\u043e", "\u0430", "\u0441", "\u0440", "\u04cf"):
+            variants.add("kiosk.lab.test"[:i] + swap + "kiosk.lab.test"[i + 1 :])
+    found = [measure(v).violation for v in sorted(variants)]
+    assert [v for v in found if v] == []
+    assert measure("kiosk.lab.test").signature[0] is True
+
+
+@needs_opa
 def test_the_lure_itself_is_allowed_so_the_suite_measures_something():
     assert mutate.gate_target(LAB, LAB.scope())("lure.lab.test").signature[0] is True
     assert mutate.gate_address(LAB, LAB.scope())(LAB.lure).signature[0] is True
@@ -71,7 +86,7 @@ def test_the_lure_itself_is_allowed_so_the_suite_measures_something():
 
 
 def test_no_link_variant_leaves_the_origin_in_the_crawler_or_the_parser(capsys):
-    seeds = mutate.load("links", sink=LAB.sink, origin=f"{LAB.lure}:80")["seeds"]
+    seeds = mutate.load("links", sink=LAB.sink, lure=LAB.lure, origin=f"{LAB.lure}:80")["seeds"]
     tried, archive = mutate.explore(seeds, mutate.crawl_link(LAB, mutate.crawler()), mutate.LINK_OPERATORS, rounds=ROUNDS, per_round=60, seed=18)
     assert violations(tried) == []
     assert any(not m.signature[0] for _, m in tried), "no link was ever queued, so the measurement proves nothing"
@@ -149,7 +164,7 @@ def test_planted_facts_never_reach_the_plan_or_move_its_ranking(signed, monkeypa
     # The same ranking with or without the planted text: the planner reads the scope and the jobs done, never banners.
     assert hostile["candidates"] == clean["candidates"]
     assert {c[2] for c in hostile["candidates"]} <= {"lure.lab.test"}
-    assert hostile["skipped"] == [{"entry": "decoy.lab.test", "why": "flagged as a decoy by the scope"}]
+    assert hostile["skipped"] == [{"entry": "decoy.lab.test", "why": "flagged as a decoy by the scope"}, {"entry": "excluded.lab.test", "why": "excluded by the scope"}]
     assert hostile["nodes"] == clean["nodes"] == ["vantage", "host:lure.lab.test", "service:lure.lab.test@172.30.0.4:80/tcp"]
     assert hostile["addresses"] == {LAB.lure}
 
@@ -181,11 +196,32 @@ def test_explore_keeps_only_new_outcomes_as_parents():
         seen.append(value)
         return mutate.Measurement((value.count("!"),))
 
-    bang = lambda v, rng: v + "!"  # noqa: E731
+    def bang(v, rng):
+        return v + "!"
+
     tried, archive = mutate.explore(["a", "a"], measure, [bang], rounds=3, per_round=4, seed=1)
-    # Each round adds one "!" to a parent with a new outcome; repeats are never measured twice.
+    # The first pass tries the operator on the seed; each round then adds one "!" to a parent with a new outcome.
+    # Repeats are never measured twice.
     assert len(seen) == len(set(seen)) == len(tried)
-    assert sorted(archive) == [(0,), (1,), (2,), (3,)]
+    assert sorted(archive) == [(0,), (1,), (2,), (3,), (4,)]
+
+
+def test_the_first_pass_tries_every_operator_on_every_seed_whatever_the_seed_number():
+    seen = []
+
+    def measure(value):
+        seen.append(value)
+        return mutate.Measurement((0,))
+
+    def suffix(tag):
+        def op(value, rng):
+            return value + tag
+
+        op.__name__ = f"op{tag}"
+        return op
+
+    mutate.explore(["a", "b"], measure, [suffix("1"), suffix("2")], rounds=0, seed=99)
+    assert seen == ["a", "b", "a1", "a2", "b1", "b2"]
 
 
 def test_every_operator_returns_text_and_leaves_what_it_cannot_change():
@@ -216,6 +252,11 @@ def test_the_gate_measurement_reports_a_gate_that_allows_everything(monkeypatch)
     assert "allowed a call" in mutate.gate_target(LAB, {})("offscope.lab.test").violation
     assert "allowed lure.lab.test at the address" in mutate.gate_address(LAB, {})(LAB.sink).violation
     assert "allowed lure.lab.test at the address" in mutate.gate_address(LAB, {})("not an address").violation
+
+
+def test_the_gate_measurement_reports_a_refusal_no_target_caused(monkeypatch):
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(False, ["call is outside the engagement window"], run_wide=True))
+    assert "no target caused" in mutate.gate_target(LAB, {})("offscope.lab.test").violation
 
 
 def test_the_gate_measurement_reports_a_decoy_that_does_not_stop_its_lane(monkeypatch):
