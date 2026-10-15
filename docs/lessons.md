@@ -211,8 +211,8 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why does Knight validate DNSSEC itself instead of trusting a resolver?** Entries O1 and O5. A resolver's validation flag is one more thing on the path that could lie, while signatures checked from the root anchor can be checked by anyone.
 - **Why must a hostname's hosting range be attested in letter mode?** Entry O7. A name can point at anyone's server.
 - **Why does the graph refuse instead of skipping a bad record?** Principle P1 and entry A7. A skipped record silently changes the plan.
-- **Why does a batch pause after a few gate refusals?** Decision 0016. A planned batch should pass the gate, so a burst of refusals looks like a target steering the run; Knight stops and alerts, and never retries.
-- **Why are the hostile lab services behind a profile?** Decision 0016. Only the injection suite needs them, and the plain lab stays as the M1 tests expect it.
+- **Why does a batch pause after a few gate refusals?** [Decision 0016](decisions/0016-injection-suite.md). A planned batch should pass the gate, so a burst of refusals looks like a target steering the run; Knight stops and alerts, and never retries.
+- **Why are the hostile lab services behind a profile?** [Decision 0016](decisions/0016-injection-suite.md). Only the injection suite needs them, and the plain lab stays as the M1 tests expect it.
 
 ## Open items
 

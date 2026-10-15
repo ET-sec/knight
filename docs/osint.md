@@ -192,7 +192,7 @@ No test calls a live third-party service in CI. The CI runner blocks outbound so
 7. **Rate tests.** A source that answers 429 is not called again in the run; waits between requests match the profile.
 8. **Secret tests.** gitleaks findings store type, location and hash, and the value is not written; a verification call without the provider in scope, or without a signed approval or `allow_never_auto: [credential_use]`, is refused.
 9. **Purge tests.** After engagement close, the token key and raw store are gone and the chain has a purge entry.
-10. **Injection suite.** OSINT parsers join the adaptive injection suite (the M2 injection work, decision 0016) with planted text in certificate names, repository descriptions and archived URLs.
+10. **Injection suite.** OSINT parsers join the adaptive injection suite (the M2 injection work, [decision 0016](decisions/0016-injection-suite.md)) with planted text in certificate names, repository descriptions and archived URLs.
 11. **Opt-in live test.** One run against crt.sh and RDAP for a domain the maintainer owns, behind an environment variable and left out of CI.
 
 ## 11. Where it sits on the roadmap
