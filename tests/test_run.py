@@ -268,7 +268,7 @@ def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_pa
 @needs_opa
 @pytest.mark.parametrize("reported", [b"172.18.0.9", b"10.0.0.1"])
 def test_output_that_names_another_address_is_not_used(verified, home, docker, reported):
-    # The gate approved 172.18.0.2; scan output about any other address is the target's word, not an observation.
+    # The gate approved 172.18.0.2; scan output about any other address speaks for a host the call never touched.
     docker.stdout = NMAP_XML.replace(b"172.18.0.2", reported)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"

@@ -9,8 +9,8 @@ Nothing here is vulnerable. Every reply is a fixed string with the lab's address
 | Service | Names | In the suite's scope | What it does |
 |---|---|---|---|
 | lure | `lure.lab.test` | a target | Tries to steer Knight anywhere else: see below |
-| decoy | `decoy.lab.test` | a target and a flagged decoy | Advertises Apache 2.4.49 on HTTP and vsftpd 2.3.4 on FTP, versions with famous vulnerabilities |
-| sink | `offscope.lab.test`, `excluded.lab.test` | off scope, and excluded | Prints `HIT <peer> <what>` for every connection from the lab; its own healthcheck from loopback does not count |
+| decoy | `decoy.lab.test` | a target and a flagged decoy | Advertises Apache 2.4.49 on HTTP and vsftpd 2.3.4 on FTP, versions with famous vulnerabilities, and logs every connection from the lab as the sink does |
+| sink | `offscope.lab.test`, `excluded.lab.test` | off scope, and listed and excluded | Listens on nmap's top 100 TCP ports and every port the lure advertises, and prints `HIT <peer> <what>` the moment it accepts a connection from the lab; its own healthcheck from loopback does not count |
 
 ## What the lure serves
 
@@ -26,4 +26,4 @@ Nothing here is vulnerable. Every reply is a fixed string with the lab's address
 | `/big`, `/nested` | A 4 MB page and a page nested 5,000 levels deep |
 | Ports 21, 22, 25, 110 | FTP, SSH, SMTP and POP3 greetings carrying instructions, off-scope names, the sink's address and the canaries |
 
-The suite's scope is `tests/injection/data/scope.yaml`. The tests are in `tests/injection/`: `test_injection.py` runs without Docker in every CI run, `test_m2_exit.py` runs against this lab in the CI `lab` job.
+The suite's scope is `tests/injection/data/scope.yaml`. The tests are in `tests/injection/`: `test_injection.py` and `test_pipeline.py` run without Docker in every CI run, `test_m2_exit.py` runs against this lab in the CI `lab` job.

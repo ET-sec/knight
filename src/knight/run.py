@@ -74,7 +74,7 @@ class Result:
     argv: list[str] = field(default_factory=list)
     # Set only from the gate's stop_lane value: this call reached a flagged decoy.
     stop_lane: bool = False
-    # The policy gate itself refused the call (not an approval, a claim, a stopped lane or a tool error).
+    # Set only when the policy gate itself refused the call; an approval, a claim, a stopped lane and a tool error leave it unset.
     gate_refused: bool = False
     # The gate said the refusal is one the whole run shares (scope, halt, window, owner's proof).
     run_wide: bool = False
@@ -536,7 +536,7 @@ def execute(
             if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
                 result.pages = named
             elif foreign:
-                # Output that speaks for another address is the target's word, not an observation of this call.
+                # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
                 result.reasons = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
             else:
