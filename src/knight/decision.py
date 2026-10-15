@@ -48,7 +48,7 @@ CLAIM = "plan_claim"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_RANK = 1_000_000
 # Entries that change no fact a plan was made from, whoever wrote them.
-NO_FACT = ("plan", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement")
+NO_FACT = ("plan", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 

@@ -586,6 +586,10 @@ def test_only_refused_calls_naming_the_plan_are_exempt(home):
     assert [e["seq"] for e in decision._moved(entries, None, entries[0])] == [1]
 
 
+def test_passkey_bookkeeping_does_not_make_a_plan_stale(home):
+    entries = _chain(("plan", {"sha256": "a" * 64}), ("approver_added", {}), ("passkey_policy", {}), ("passkey_policy_changed", {}), ("passkey_fresh_engagement", {}), ("passkey_pin_moved", {}), ("passkey_pin_dropped", {}), ("halt", {}))
+    assert [e["kind"] for e in decision._moved(entries, None, entries[0])] == ["halt"]
+
 @pytest.mark.parametrize("field", ["scope_sha256", "selected"])
 def test_records_that_disagree_on_any_field_refuse(home, tmp_path, keys, capsys, field):
     path, doc, calls = planned(tmp_path, keys, capsys)
