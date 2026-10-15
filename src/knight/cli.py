@@ -39,16 +39,26 @@ def _signer(args: argparse.Namespace):
 
 
 def _sign(args: argparse.Namespace) -> int:
-    out = scope.sign(Path(args.scope), Path(args.key), _signer(args))
+    out = scope.sign(Path(args.scope), Path(args.key), _signer(args), change_approvers=args.change_approvers)
     extra = scope.passkey_path(Path(args.scope))
     print(f"signed {args.scope}; signature in {out}" + (f", passkey signature in {extra}" if extra.exists() else ""))
     return 0
 
 
-PASSKEY_INTRO = """A passkey adds a second signature to this engagement's scope, approvals and plan batches,
-so a copied key file alone can no longer sign for it. It changes what signs, never how often Knight asks.
-Nothing about you leaves this machine: Knight keeps only the passkey's public key and credential ID, in
-this scope file. Your fingerprint, face or PIN stays on your device, and Knight never sees it."""
+PASSKEY_INTRO = """A passkey adds a second signature to this engagement's scope, approvals and plan batches.
+With approval_signers left at its default, a copied key file alone can no longer sign for the engagement.
+It changes what signs, and how often Knight asks stays your choice.
+Nothing about you leaves this machine. Knight keeps the passkey's public key, credential ID, model identifier
+and attestation result in this scope file, and its pin, counter and audit records under $KNIGHT_HOME.
+Your fingerprint or face stays on your device. A security key PIN, when asked, is typed here and passed
+straight to the key; Knight never stores or logs it."""
+
+
+def _confirm(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
 
 def _approver_add(args: argparse.Namespace) -> int:
@@ -63,16 +73,27 @@ def _approver_add(args: argparse.Namespace) -> int:
     challenge = secrets.token_bytes(32)
     raw = authenticator.register(args.authenticator, args.name, challenge, device_bound, attestation)
     entry = passkey.verify_registration(raw, challenge, args.name)
+    # Whoever answered the page first created this passkey, so the person checks it is theirs before it is pinned.
+    print(
+        f"new passkey: model {entry.get('aaguid')}, {'synced' if entry['synced'] else 'device-bound'}, "
+        f"attestation {t(entry['attestation']['format'])}, credential ID {entry['credential_id'][:12]}"
+    )
     if entry["synced"] and device_bound:
         why = "you asked for --device-bound" if args.device_bound else f"{current.mode} mode takes device-bound passkeys only"
         raise passkey.PasskeyError(f"that passkey can sync to other devices and {why}; use a security key or Windows Hello")
     if attestation and not entry["attestation"]["chain_verified"]:
         raise passkey.PasskeyError("the scope requires attestation and this authenticator's does not chain to a root in $KNIGHT_HOME/attestation-roots")
+    if not args.yes and not _confirm("Is this the passkey you just created? If your browser said Knight refused the answer, say no."):
+        print("nothing was added; the scope is unchanged")
+        return 1
+    rewrites = doc.get("approvers") is not None
     old = scope.add_approver(path, entry)
+    if rewrites and "#" in old:
+        print(f"note: {path} was written out again to add the approver, so its comments were dropped; the old text is not kept")
     try:
-        scope.sign(path, Path(args.key), authenticator.signer(args.authenticator))
-    except (scope.ScopeError, passkey.PasskeyError):
-        # Nothing half done: the file goes back to what it was, and the old signature still matches it.
+        scope.sign(path, Path(args.key), authenticator.signer(args.authenticator), change_approvers=True)
+    except BaseException:
+        # Nothing half done, even on Ctrl-C: the file goes back to what it was, and the old signature still matches it.
         path.write_text(old, encoding="utf-8")
         raise
     audit.append(str(doc.get("engagement")), "approver_added", {
@@ -555,6 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("scope")
     sign.add_argument("--key", required=True, help="the operator's private key")
     sign.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    sign.add_argument("--change-approvers", action="store_true", help="confirm that this scope adds or removes pinned passkey approvers")
     sign.set_defaults(func=_sign)
 
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
@@ -565,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--name", required=True, help="a name for this passkey, such as the device it lives on")
     add.add_argument("--device-bound", action="store_true", help="refuse a passkey that can sync to other devices (use a security key or Windows Hello)")
     add.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey (default auto)")
+    add.add_argument("--yes", action="store_true", help="add the new passkey without asking to confirm its model and credential ID")
     add.set_defaults(func=_approver_add)
     lst = approver_sub.add_parser("list", help="list a scope's passkey approvers and whether they are pinned")
     lst.add_argument("scope")

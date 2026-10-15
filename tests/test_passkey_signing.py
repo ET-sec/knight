@@ -44,7 +44,7 @@ def test_scope_carries_both_signatures_and_pins_its_approvers(tmp_path, keys, ow
     path = enrolled(tmp_path, keys, owner)
     assert scope.passkey_path(path).exists()
     # Signing with the first passkey writes the pin.
-    assert [a["name"] for a in passkey.pinned("lab-001")] == ["laptop"]
+    assert [a["name"] for a in passkey.pinned("lab-001")["approvers"]] == ["laptop"]
     verified = scope.verify(path, keys[1])
     assert verified["authorization"]["signature_verified"] is True
 
@@ -53,7 +53,7 @@ def test_a_scope_signed_elsewhere_is_pinned_on_first_verify(tmp_path, keys, owne
     path = enrolled(tmp_path, keys, owner)
     passkey.write_pin("lab-001", [])
     scope.verify(path, keys[1])
-    assert [a["name"] for a in passkey.pinned("lab-001")] == ["laptop"]
+    assert [a["name"] for a in passkey.pinned("lab-001")["approvers"]] == ["laptop"]
 
 
 def test_scope_with_approvers_needs_its_passkey_signature(tmp_path, keys, owner):
@@ -81,8 +81,10 @@ def test_a_copied_key_file_cannot_add_its_own_approver(tmp_path, keys, owner):
     scope.verify(path, keys[1])
     thief = SoftAuthenticator()
     scope.add_approver(path, thief.approver("thief"))
-    with pytest.raises(scope.ScopeError, match="not a listed approver"):
+    with pytest.raises(scope.ScopeError, match="changes the pinned approvers"):
         scope.sign(path, keys[0], thief.signer())
+    with pytest.raises(scope.ScopeError, match="not a listed approver"):
+        scope.sign(path, keys[0], thief.signer(), change_approvers=True)
     # Writing the files by hand gets no further: verify wants a pinned approver too.
     doc = scope.load(path)
     path.with_name(path.name + ".sig").write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(doc))).decode())
@@ -97,8 +99,8 @@ def test_a_pinned_approver_confirms_a_change_and_the_pin_moves(tmp_path, keys, o
     second = SoftAuthenticator(passkey.RS256)
     old = scope.add_approver(path, second.approver("desk key"))
     assert "approvers:" in old
-    scope.sign(path, keys[0], owner.signer())
-    assert {a["name"] for a in passkey.pinned("lab-001")} == {"laptop", "desk key"}
+    scope.sign(path, keys[0], owner.signer(), change_approvers=True)
+    assert {a["name"] for a in passkey.pinned("lab-001")["approvers"]} == {"laptop", "desk key"}
     scope.verify(path, keys[1])
     # The new approver may now sign on its own.
     scope.sign(path, keys[0], second.signer())
@@ -120,9 +122,11 @@ def test_removing_the_last_approver_needs_the_pinned_passkey(tmp_path, keys, own
     path = enrolled(tmp_path, keys, owner)
     scope.verify(path, keys[1])
     edit(path, lambda s: s.pop("approvers"))
+    with pytest.raises(scope.ScopeError, match="changes the pinned approvers"):
+        scope.sign(path, keys[0], owner.signer())
     with pytest.raises(scope.ScopeError, match="needs a passkey signature from a pinned approver"):
-        scope.sign(path, keys[0])
-    scope.sign(path, keys[0], owner.signer())
+        scope.sign(path, keys[0], change_approvers=True)
+    scope.sign(path, keys[0], owner.signer(), change_approvers=True)
     assert passkey.pinned("lab-001") is None
     scope.verify(path, keys[1])
     # Back to the key file alone: the next signature needs no passkey and drops the old assertion.
@@ -154,9 +158,24 @@ def test_mode_rules_apply_at_verify(tmp_path, keys, owner, monkeypatch):
 
 
 def test_scope_summary_names_what_is_signed(tmp_path, owner):
-    text = scope.summary({"engagement": "e", "operator": "o", "targets": ["a", "b"], "window": {"start": "s", "end": "f"}, "approvers": [{"name": "k"}]})
-    assert text == "scope for engagement e, operator o; targets a, b; window s to f; approvers k"
+    text = scope.summary({"engagement": "e", "operator": "o", "targets": ["a", "b"], "window": {"start": "s", "end": "f"}, "approvers": [{"name": "k", "credential_id": "abcdefghijklmnop"}]})
+    assert text.startswith("scope for engagement e, operator o; targets a, b; window s to f; approvers k (abcdefghijkl); approval signers webauthn")
     assert "approvers none" in scope.summary({"window": "x"})
+
+
+def test_scope_summary_shows_every_field_that_grants_authority():
+    doc = {
+        "engagement": "e",
+        "approvers": [{"name": "k", "credential_id": "c1"}],
+        "approval_signers": ["webauthn", "ed25519"],
+        "require_attestation": True,
+        "autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
+        "standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "t"}, {"lane": "infra", "tool": "x", "target": "u"}],
+        "capture": ["10.0.0.0/24"],
+    }
+    text = scope.summary(doc)
+    for part in ("approval signers ed25519, webauthn", "require attestation yes", "autonomy standing, never-auto lifted: data_change", "standing approvals 2: web/zap/active on t, infra/x on u", "capture 10.0.0.0/24"):
+        assert part in text
 
 
 def test_the_schema_holds_approver_entries(owner):
@@ -330,9 +349,10 @@ def soft(monkeypatch, owner):
 def test_approver_add_enrolls_signs_and_records(tmp_path, keys, soft, capsys):
     path = tmp_path / "scope.yaml"
     shutil.copy(EXAMPLE, path)
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"]) == 0
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop", "--yes"]) == 0
     said = capsys.readouterr().out
     assert "Nothing about you leaves this machine" in said and "added device-bound passkey laptop" in said
+    assert f"credential ID {passkey.b64url(soft.credential_id)[:12]}" in said and "model 00010203-0405-0607-0809-0a0b0c0d0e0f" in said
     assert scope.load(path)["approvers"][0]["name"] == "laptop"
     scope.verify(path, keys[1])
     (entry,) = [e for e in audit.read("lab-001") if e["kind"] == "approver_added"]
@@ -352,14 +372,16 @@ def test_approver_list_with_none(tmp_path, capsys):
 def test_approver_add_refuses_a_synced_passkey_when_device_bound(tmp_path, keys, monkeypatch, capsys):
     synced = SoftAuthenticator(backup=True)
     monkeypatch.setattr(authenticator, "register", lambda method, name, challenge, device_bound=False, attestation=False, summary="": synced.register(challenge))
+    # Never a real browser, even if a regression gets past the refusal.
+    monkeypatch.setattr(authenticator, "signer", lambda method: synced.signer())
     path = tmp_path / "scope.yaml"
     shutil.copy(EXAMPLE, path)
     before = path.read_text()
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "phone", "--device-bound"]) == 2
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "phone", "--device-bound", "--yes"]) == 2
     assert "you asked for --device-bound" in capsys.readouterr().err
     passkey.home().mkdir(parents=True, exist_ok=True)
     (passkey.home() / "knight.toml").write_text('mode = "enterprise"\n')
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "phone"]) == 2
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "phone", "--yes"]) == 2
     assert "enterprise mode takes device-bound passkeys only" in capsys.readouterr().err
     assert path.read_text() == before
 
@@ -369,7 +391,7 @@ def test_approver_add_honours_require_attestation(tmp_path, keys, soft, capsys):
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"]["require_attestation"] = True
     path.write_text(yaml.safe_dump(doc))
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "x"]) == 2
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "x", "--yes"]) == 2
     assert "requires attestation" in capsys.readouterr().err
 
 
@@ -385,7 +407,7 @@ def test_approver_add_puts_the_file_back_when_signing_fails(tmp_path, keys, soft
         return sign
 
     monkeypatch.setattr(authenticator, "signer", refuse)
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "x"]) == 2
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "x", "--yes"]) == 2
     assert "NotAllowedError" in capsys.readouterr().err
     assert path.read_text() == before
     scope.verify(path, keys[1])
@@ -401,8 +423,10 @@ def test_scope_sign_from_the_command_line(tmp_path, keys, soft, capsys):
     scope.add_approver(path, soft.approver())
     assert cli.main(["scope", "sign", str(path), "--key", str(keys[0])]) == 0
     assert "passkey signature in" in capsys.readouterr().out
-    # The engagement is pinned now, so even its plain scope needs the passkey.
-    assert cli.main(["scope", "sign", str(plain), "--key", str(keys[0])]) == 0
+    # The engagement is pinned now, so its plain scope is an approver change that needs the flag and the passkey.
+    assert cli.main(["scope", "sign", str(plain), "--key", str(keys[0])]) == 2
+    assert "--change-approvers" in capsys.readouterr().err
+    assert cli.main(["scope", "sign", str(plain), "--key", str(keys[0]), "--change-approvers"]) == 0
     assert "passkey signature in" in capsys.readouterr().out
 
 
@@ -483,7 +507,7 @@ def test_a_batch_with_the_key_file_alone_when_allowed(tmp_path, home, keys, soft
 
 
 def test_doctor_mentions_passkeys(tmp_path, keys, owner):
-    assert "optional and recommended" in doctor.passkeys().detail
+    assert "nothing about you leaves this machine" in doctor.passkeys().detail
     passkey.home().mkdir(parents=True, exist_ok=True)
     (passkey.home() / "knight.toml").write_text('mode = "team"\n[passkeys]\nrequired = true\n')
     assert doctor.passkeys().status == doctor.WARN
@@ -502,3 +526,221 @@ def test_gate_check_holds_approvals_to_the_scope_approvers(tmp_path, keys, soft,
     plain.write_text(json.dumps(approval.sign(dict(CALL), "operator-1", keys[0])))
     assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(keys[1]), "--call", str(call_file), "--approval", str(plain)]) == 2
     assert "needs a passkey signature" in capsys.readouterr().err
+
+
+# --- More cases -----------------------------------------------------------------------
+
+
+def resign_key_file(path, keys):
+    path.with_name(path.name + ".sig").write_text(__import__("base64").b64encode(scope._private_key(keys[0]).sign(scope.canonical_bytes(scope.load(path)))).decode())
+
+
+def test_an_older_passkey_signed_scope_put_back_is_refused(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"], targets=["juice-shop.lab.test", "wide.lab.test"])
+    old = {f: f.read_bytes() for f in (path, scope.signature_path(path), scope.passkey_path(path))}
+    edit(path, lambda s: s.update(approval_signers=["webauthn"], targets=["juice-shop.lab.test"]))
+    scope.sign(path, keys[0], owner.signer())
+    tightened = scope.verify(path, keys[1])
+    plain = approval.sign(dict(CALL), "operator-1", keys[0])
+    with pytest.raises(approval.ApprovalError, match="needs a passkey signature"):
+        approval.verify(plain, CALL, "operator-1", keys[1], tightened)
+    # Someone with the key file and write access puts the older, wider, key-file-friendly scope back.
+    for f, data in old.items():
+        f.write_bytes(data)
+    with pytest.raises(scope.ScopeError, match="not the latest scope"):
+        scope.verify(path, keys[1])
+
+
+def test_engagement_ids_that_differ_only_by_case_are_refused(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    twin = tmp_path / "twin.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["engagement"] = "LAB-001"
+    twin.write_text(yaml.safe_dump(doc))
+    # Signing goes by the pin, which is keyed without case, so it already asks for the pinned passkey.
+    with pytest.raises(scope.ScopeError, match="changes the pinned approvers"):
+        scope.sign(twin, keys[0])
+    resign_key_file(twin, keys)
+    with pytest.raises(scope.ScopeError, match="differs only by case"):
+        scope.verify(twin, keys[1])
+    with pytest.raises(audit.AuditError, match="differs only by case"):
+        audit.append("LAB-001", "note", {})
+    with pytest.raises(audit.AuditError, match="differs only by case"):
+        audit.halt_path("LAB-001")
+
+
+def test_a_fresh_engagement_beside_pinned_ones_is_warned_and_recorded_once(tmp_path, keys, owner, capsys):
+    scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    swap = tmp_path / "swap.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["engagement"] = "lab-001b"
+    swap.write_text(yaml.safe_dump(doc))
+    scope.sign(swap, keys[0])
+    scope.verify(swap, keys[1])
+    scope.verify(swap, keys[1])
+    err = capsys.readouterr().err
+    assert err.count("engagement lab-001b has no pinned passkey on this machine, while lab-001 do") == 2
+    assert [e["kind"] for e in audit.read("lab-001b")] == ["passkey_fresh_engagement"]
+
+
+def test_enterprise_holds_a_new_engagement_to_the_administrators_approvers(tmp_path, keys, owner, monkeypatch):
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    admin = folder / "knight.toml"
+    monkeypatch.setattr(passkey, "admin_path", lambda: admin)
+    monkeypatch.setattr(passkey, "ROOT_UID", __import__("os").getuid())
+    admin.write_text(f'mode = "enterprise"\n[passkeys]\napprovers = ["{passkey.b64url(owner.credential_id)}"]\n')
+    scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    thief = SoftAuthenticator()
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(scope.ScopeError, match="not on the administrator's approver list"):
+        enrolled(other, keys, thief, engagement="lab-002")
+    # The operator's own file cannot switch enterprise off.
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    (passkey.home() / "knight.toml").write_text('mode = "solo"\n')
+    assert passkey.settings().mode == "enterprise"
+
+
+def test_a_passkey_slipped_in_under_a_familiar_name_is_refused(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    thief = SoftAuthenticator()
+    scope.add_approver(path, thief.approver("laptop"))
+    with pytest.raises(scope.ScopeError, match="share a name"):
+        scope.sign(path, keys[0], owner.signer(), change_approvers=True)
+
+
+def test_an_approver_change_is_named_and_needs_the_flag(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    thief = SoftAuthenticator()
+    scope.add_approver(path, thief.approver("desk"))
+    shown = []
+
+    def touch(document, approvers, summary):
+        shown.append(summary)
+        return owner.assertion(document)
+
+    with pytest.raises(scope.ScopeError, match=f"adds desk \\({passkey.b64url(thief.credential_id)[:12]}\\)"):
+        scope.sign(path, keys[0], touch)
+    assert shown == []
+    scope.sign(path, keys[0], touch, change_approvers=True)
+    assert f"APPROVER CHANGE: adds desk ({passkey.b64url(thief.credential_id)[:12]}); removes none" in shown[0]
+
+
+def test_an_authority_change_shows_in_the_summary(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    seen = []
+    scope.sign(path, keys[0], lambda d, a, s: (seen.append(s), owner.assertion(d))[1])
+    edit(path, lambda s: s.update(approval_signers=["webauthn", "ed25519"]))
+    scope.sign(path, keys[0], lambda d, a, s: (seen.append(s), owner.assertion(d))[1])
+    assert seen[0] != seen[1] and "approval signers ed25519, webauthn" in seen[1]
+
+
+def test_a_relaxed_setting_is_recorded_in_the_chain(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    (passkey.home() / "knight.toml").write_text('mode = "team"\n[passkeys]\nrequired = true\n')
+    scope.verify(path, keys[1])
+    (passkey.home() / "knight.toml").write_text('mode = "solo"\n')
+    scope.verify(path, keys[1])
+    records = [(e["kind"], e["data"]["settings"]["mode"]) for e in audit.read("lab-001") if e["kind"].startswith("passkey_policy")]
+    assert records == [("passkey_policy", "solo"), ("passkey_policy_changed", "team"), ("passkey_policy_changed", "solo")]
+
+
+def test_a_synced_passkey_called_device_bound_is_caught_at_approval(tmp_path, keys):
+    synced = SoftAuthenticator(backup=True)
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    entry = {**synced.approver("phone"), "synced": False}
+    scope.add_approver(path, entry)
+    with pytest.raises(scope.ScopeError, match="recorded as device-bound"):
+        scope.sign(path, keys[0], synced.signer())
+
+
+def test_dropping_the_approvers_and_the_passkey_file_does_not_get_back_to_the_key_file(tmp_path, keys, owner):
+    """Lesson K2, end to end: a pinned engagement's scope needs the pinned passkey even with no approvers listed."""
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    edit(path, lambda s: s.pop("approvers"))
+    resign_key_file(path, keys)
+    scope.passkey_path(path).unlink()
+    with pytest.raises(scope.ScopeError, match="carries no passkey signature"):
+        scope.verify(path, keys[1])
+
+
+@pytest.mark.parametrize(
+    "toml, changes, why",
+    [
+        ('mode = "enterprise"\n', {"approval_signers": ["webauthn", "ed25519"]}, "does not accept key file approvals"),
+        ("", {"require_attestation": True}, "attestation chained to a vendor root"),
+        ("", {"approval_signers": ["ed25519"]}, "must include webauthn"),
+    ],
+)
+def test_scope_verify_applies_the_passkey_rules(tmp_path, keys, owner, toml, changes, why):
+    path = enrolled(tmp_path, keys, owner)
+    if toml:
+        (passkey.home() / "knight.toml").write_text(toml)
+    edit(path, lambda s: s.update(changes))
+    resign_key_file(path, keys)
+    with pytest.raises(scope.ScopeError, match=why):
+        scope.verify(path, keys[1])
+
+
+def test_approver_add_asks_before_using_the_new_passkey(tmp_path, keys, soft, monkeypatch, capsys):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    before = path.read_text()
+    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"]) == 1
+    assert "nothing was added" in capsys.readouterr().out
+    assert path.read_text() == before and passkey.pinned("lab-001") is None
+
+    def eof(prompt):
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"]) == 1
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"]) == 0
+
+
+def test_approver_add_puts_the_file_back_on_ctrl_c(tmp_path, keys, soft, monkeypatch):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.sign(path, keys[0])
+    before = path.read_text()
+
+    def interrupted(method):
+        def sign(document, approvers, summary):
+            raise KeyboardInterrupt
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "x", "--yes"])
+    assert path.read_text() == before
+    scope.verify(path, keys[1])
+
+
+def test_approver_add_says_when_comments_are_dropped(tmp_path, keys, owner, monkeypatch, capsys):
+    path = enrolled(tmp_path, keys, owner)
+    path.write_text("# a comment\n" + path.read_text())
+    scope.sign(path, keys[0], owner.signer())
+    second = SoftAuthenticator()
+    monkeypatch.setattr(authenticator, "register", lambda method, name, challenge, device_bound=False, attestation=False, summary="": second.register(challenge))
+    monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "desk", "--yes"]) == 0
+    assert "its comments were dropped" in capsys.readouterr().out
+    assert {a["name"] for a in passkey.pinned("lab-001")["approvers"]} == {"laptop", "desk"}
+
+
+def test_a_setting_changed_before_a_spend_is_recorded_with_it(tmp_path, home, keys, owner, docker, exploit_scan):
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
+    signed = approval.sign(dry.call, "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
+    (passkey.home() / "knight.toml").write_text('mode = "team"\n')
+    assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds.index("passkey_policy_changed") < kinds.index("approval_spent")

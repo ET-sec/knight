@@ -405,6 +405,8 @@ def execute(
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
             # Who signed, with what, and a hash of the whole signature object (decision 0013).
             signer = dict(call["approval"].get("signer") or {})
+            # The passkey settings in force, recorded again when they changed since the last record.
+            passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
             warning = passkey.note_counter(signer)
             if warning:
                 signer["counter_warning"] = warning

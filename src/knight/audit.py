@@ -57,8 +57,25 @@ def _private_dir(path: Path) -> Path:
     return path
 
 
+def _one_case(name: str) -> str:
+    """Refuse an engagement ID that differs from an existing one only by case.
+
+    On macOS and Windows the two IDs would share one chain file and one halt
+    file, so one engagement could write into the other's record.
+    """
+    for folder, suffix in (("audit", ".jsonl"), ("halt", ".json")):
+        place = _home() / folder
+        if not place.is_dir():
+            continue
+        for entry in place.iterdir():
+            stem = entry.name[: -len(suffix)] if entry.name.endswith(suffix) else None
+            if stem is not None and stem != name and stem.casefold() == name.casefold():
+                raise AuditError(f"engagement id {name!r} differs only by case from the existing {stem!r}; use the existing id or a different one")
+    return name
+
+
 def chain_path(engagement: str) -> Path:
-    return _home() / "audit" / f"{_safe(engagement)}.jsonl"
+    return _home() / "audit" / f"{_one_case(_safe(engagement))}.jsonl"
 
 
 def _digest(entry: dict[str, Any]) -> str:
@@ -158,7 +175,7 @@ def read(engagement: str) -> list[dict[str, Any]]:
 
 
 def halt_path(engagement: str) -> Path:
-    return _home() / "halt" / f"{_safe(engagement)}.json"
+    return _home() / "halt" / f"{_one_case(_safe(engagement))}.json"
 
 
 def halted(engagement: str) -> bool:

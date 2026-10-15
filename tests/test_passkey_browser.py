@@ -45,13 +45,13 @@ def browser(monkeypatch):
 def test_enroll_sign_and_approve_through_a_real_browser(tmp_path, keys, browser, capsys):
     path = tmp_path / "scope.yaml"
     shutil.copy(EXAMPLE, path)
-    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "chromium", "--authenticator", "browser"]) == 0
+    assert cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "chromium", "--authenticator", "browser", "--yes"]) == 0
     # One page to create the passkey, one to sign the scope with it.
     assert len(browser) == 2
     entry = scope.load(path)["approvers"][0]
     assert entry["name"] == "chromium" and entry["rp_id"] == "localhost" and entry["alg"] == passkey.ES256
     verified = scope.verify(path, keys[1])
-    assert [e["kind"] for e in audit.read("lab-001")] == ["approver_added"]
+    assert [e["kind"] for e in audit.read("lab-001")] == ["approver_added", "passkey_policy"]
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
     call_file = tmp_path / "call.json"
     call_file.write_text(json.dumps(call))

@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -115,23 +117,43 @@ def passkey_path(scope_path: Path) -> Path:
     return scope_path.with_name(scope_path.name + PASSKEY_SUFFIX)
 
 
-def summary(scope: dict[str, Any]) -> str:
-    """What a person sees before touching an authenticator for a scope."""
+def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
+    """What a person sees before touching an authenticator for a scope: what it covers and every field that grants authority.
+
+    With the engagement's pin, the approvers the scope adds and removes are
+    named with a credential ID prefix, so a passkey slipped in under a
+    familiar name shows.
+    """
     window = scope.get("window") if isinstance(scope.get("window"), dict) else {}
-    names = ", ".join(str(a.get("name")) for a in passkey.approvers(scope)) or "none"
-    return (
-        f"scope for engagement {scope.get('engagement')}, operator {scope.get('operator')}; "
-        f"targets {', '.join(str(x) for x in scope.get('targets') or [])}; "
-        f"window {window.get('start')} to {window.get('end')}; approvers {names}"
-    )
+    autonomy = scope.get("autonomy") if isinstance(scope.get("autonomy"), dict) else {}
+    names = ", ".join(f"{a.get('name')} ({str(a.get('credential_id'))[:12]})" for a in passkey.approvers(scope)) or "none"
+    standing = scope.get("standing_approvals") or []
+    parts = [
+        f"scope for engagement {scope.get('engagement')}, operator {scope.get('operator')}",
+        f"targets {', '.join(str(x) for x in scope.get('targets') or [])}",
+        f"window {window.get('start')} to {window.get('end')}",
+        f"approvers {names}",
+        f"approval signers {', '.join(sorted(passkey.approval_signers(scope)))}",
+        f"require attestation {'yes' if scope.get('require_attestation') else 'no'}",
+        f"autonomy {autonomy.get('level', 'ask')}, never-auto lifted: {', '.join(autonomy.get('allow_never_auto') or []) or 'none'}",
+        f"standing approvals {len(standing)}"
+        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')}" for a in standing if isinstance(a, dict)) if standing else ""),
+        f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
+    ]
+    added, removed = passkey.approver_diff(passkey.approvers(scope), pin)
+    if added or removed:
+        parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
+    return "; ".join(parts)
 
 
-def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None) -> Path:
+def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner | None = None, change_approvers: bool = False) -> Path:
     """Sign the scope and write the detached signature next to it, with a passkey assertion when it needs one.
 
     A scope whose engagement has pinned approvers is signed by one of them,
-    which is how a change to the approver list is confirmed; the pin then
-    moves to the new list, or is dropped when the list is empty.
+    and the pin then records this scope as the latest. A change to the
+    approver list also needs `change_approvers`, the operator saying so on
+    purpose; the pin then moves to the new list, or is dropped when the list
+    is empty.
     """
     doc = load(scope_path)
     document = canonical_bytes(doc)
@@ -141,10 +163,16 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     try:
         pin = passkey.pinned(engagement)
         assertion = None
+        if pin is not None and passkey.pinned_form(listed) != pin["approvers"] and not change_approvers:
+            added, removed = passkey.approver_diff(listed, pin)
+            raise ScopeError(
+                f"{scope_path} changes the pinned approvers (adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}); "
+                "if you mean it, sign again with --change-approvers"
+            )
         if listed or pin is not None:
             if passkey_signer is None:
                 raise ScopeError(f"{scope_path} needs a passkey signature from {'a pinned' if pin is not None else 'a listed'} approver")
-            assertion = passkey_signer(document, pin if pin is not None else listed, summary(doc))
+            assertion = passkey_signer(document, pin["approvers"] if pin is not None else listed, summary(doc, pin))
             passkey.check_scope(unverified(doc), document, assertion, moving=True)
     except passkey.PasskeyError as exc:
         raise ScopeError(str(exc)) from exc
@@ -155,7 +183,7 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
         extra.unlink(missing_ok=True)
     else:
         extra.write_text(json.dumps(assertion, indent=2) + "\n", encoding="utf-8")
-        passkey.write_pin(engagement, listed)
+        passkey.write_pin(engagement, listed, hashlib.sha256(document).hexdigest())
     return out
 
 
@@ -197,15 +225,45 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
             assertion = json.loads(extra.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ScopeError(f"cannot read passkey signature {extra}: {exc}") from exc
+    # Imported here: audit imports approval, which imports this module.
+    from knight import audit
+
     try:
         engagement = str(scope.get("engagement"))
-        first = passkey.pinned(engagement) is None
-        checked = passkey.check_scope(scope, canonical_bytes(scope), assertion)
-        if checked is not None and first:
-            # Trust on first use: the first verified approvers are the ones a later change must get past.
-            passkey.write_pin(engagement, passkey.approvers(scope))
-    except passkey.PasskeyError as exc:
+        current = passkey.settings()
+        pins = passkey.read_pins()
+        pin = pins.get(passkey.pin_key(engagement))
+        document = canonical_bytes(scope)
+        checked = passkey.check_scope(scope, document, assertion, current)
+        if pin is None:
+            others = sorted(p["engagement"] for k, p in pins.items() if k != passkey.pin_key(engagement))
+            if others:
+                _fresh_engagement(engagement, others)
+            if checked is not None:
+                # Trust on first use: the first verified approvers are the ones a later change must get past.
+                passkey.write_pin(engagement, passkey.approvers(scope), hashlib.sha256(document).hexdigest())
+        passkey.record_policy(engagement, current, force=checked is not None or pin is not None)
+    except (passkey.PasskeyError, audit.AuditError) as exc:
         raise ScopeError(f"{scope_path}: {exc}") from exc
+
+
+def _fresh_engagement(engagement: str, others: list[str]) -> None:
+    """Say so when an engagement starts with no pin while others on this machine have one, and record it once.
+
+    A new engagement ID is how a lost authenticator is recovered (decision
+    0008), and also the way around a pin with a copied key file, so it is
+    allowed and never silent.
+    """
+    from knight import audit
+
+    print(
+        f"warning: engagement {engagement} has no pinned passkey on this machine, while {', '.join(others)} do; "
+        "if you did not start this engagement on purpose, stop and check who signed its scope",
+        file=sys.stderr,
+    )
+    text = audit.read_text(engagement)
+    if text is None or not any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(text)):
+        audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
 
 
 def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:
