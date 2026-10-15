@@ -197,7 +197,10 @@ def _check(args: argparse.Namespace) -> int:
         finally:
             ledger.close()
     # The owner's proof for the target, checked now, as the run loop would.
-    verified = authorize.Prover(Path(args.scope)).attach(verified, call.get("target"))
+    prover = authorize.Prover(Path(args.scope))
+    verified = prover.attach(verified, call.get("target"))
+    if isinstance(call.get("resolved_address"), str):
+        verified = prover.attach_address(verified, call["resolved_address"])
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -320,6 +323,8 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"\n{t(entry)}: the owner publishes this TXT record (here, or at a parent domain up to the registrable domain)")
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
+    if auth.get("mode") == "letter":
+        print("\nIn letter mode every address these names resolve to must also sit in a range listed under authorization.attested; for a cloud host, attest the provider's range with the client's account.")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")
@@ -340,12 +345,13 @@ def _authorize_check(args: argparse.Namespace) -> int:
     failed = 0
     for entry in verified.get("targets") or []:
         p = prover.proof(verified, entry, fresh=True)
-        if not p["verified"]:
+        if not authorize.holds(p):
             failed += 1
-            print(f"{t(entry)}: NOT verified ({t(p['method'])}): {t(p.get('reason'))}")
+            print(f"{t(entry)}: NOT accepted ({t(p['method'])}): {t(p.get('reason'))}")
         elif p["method"] == "attested":
             rdap = p.get("rdap") or {}
-            print(f"{t(entry)}: attested by the operator, not proven; RDAP lists {t(rdap.get('name'))} ({t(', '.join(rdap.get('entities') or []))})")
+            seen = f"RDAP lists {t(rdap.get('name'))} ({t(', '.join(rdap.get('entities') or []))})" if rdap else t(p.get("registry"))
+            print(f"{t(entry)}: attested by a person, and the registry agrees; {seen}")
         else:
             print(f"{t(entry)}: verified by Knight ({t(p['method'])}, DNSSEC {t(p['dnssec'])}) at {t(p['name'])} until {t(p['expires'])}")
             co = p.get("cosignature") or {}

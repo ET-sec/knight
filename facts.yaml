@@ -45,6 +45,14 @@ facts:
     untagged:
       - 'reused for (\d+) minutes'
       - 'checks? again every (\d+) minutes'
+  attest_min_prefix_v4:
+    source: {python: src/knight/authorize.py, name: ATTEST_MIN_PREFIX_V4}
+    untagged:
+      - 'no wider than /(\d+) for IPv4'
+  attest_min_prefix_v6:
+    source: {python: src/knight/authorize.py, name: ATTEST_MIN_PREFIX_V6}
+    untagged:
+      - 'no wider than /\d+[^/]{0,40}/(\d+) for IPv6'
   proof_min_resolvers:
     source: {python: src/knight/authorize.py, name: MIN_RESOLVERS}
     untagged:

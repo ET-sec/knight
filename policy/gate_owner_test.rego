@@ -56,3 +56,45 @@ test_an_out_of_scope_target_gets_no_owner_reason if {
 	r := gate.deny with input as object.union(g.recon, {"target": "elsewhere"}) with data.scope as no_proofs with time.now_ns as g.noon
 	not "letter mode needs proof from the owner of \"elsewhere\": Knight has not checked it" in r
 }
+
+test_an_attested_proof_holds if allowed_with(with_proofs({"juice-shop": {"verified": false, "attested": true, "method": "attested"}}))
+
+test_attested_must_be_the_boolean_true if not allowed_with(with_proofs({"juice-shop": {"attested": "true"}}))
+
+# --- the address a hostname resolves to ------------------------------
+
+bare_address_auth := object.remove(g.scope.authorization, ["address_proofs"])
+
+with_address_proofs(p) := object.union(object.remove(g.scope, ["authorization"]), {"authorization": object.union(bare_address_auth, {"address_proofs": p})})
+
+to_address(a) := object.union(g.recon, {"resolved_address": a})
+
+test_a_foreign_address_behind_a_proven_name_denied if {
+	s := with_address_proofs({})
+	not gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+	r := gate.deny with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+	"letter mode needs the address \"198.51.100.8\" to sit in an attested range: Knight has not checked it" in r
+}
+
+test_an_address_outside_every_attested_range_is_denied_with_the_harness_reason if {
+	s := with_address_proofs({"198.51.100.8": {"attested": false, "reason": "the address 198.51.100.8 is in no attested range"}})
+	r := gate.deny with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+	"letter mode needs the address \"198.51.100.8\" to sit in an attested range: the address 198.51.100.8 is in no attested range" in r
+}
+
+test_an_address_in_an_attested_range_allowed if {
+	gate.allow with input as to_address("198.51.100.8") with data.scope as with_address_proofs({"198.51.100.8": {"attested": true}}) with time.now_ns as g.noon
+}
+
+test_a_proof_for_another_address_does_not_count if {
+	not gate.allow with input as to_address("198.51.100.8") with data.scope as with_address_proofs({"198.51.100.9": {"attested": true}}) with time.now_ns as g.noon
+}
+
+test_address_proofs_that_are_not_an_object_denied if {
+	not gate.allow with input as to_address("198.51.100.8") with data.scope as with_address_proofs(["198.51.100.8"]) with time.now_ns as g.noon
+}
+
+test_address_proofs_are_read_only_in_letter_mode if {
+	s := object.union(object.remove(g.scope, ["authorization"]), {"authorization": {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}})
+	gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+}

@@ -16,6 +16,9 @@ after_window := 1793577600000000000
 # The harness's owner proofs for every target the tests put in scope (decision 0014).
 proofs := {t: {"verified": true, "method": "dns"} | some t in ["juice-shop", "keycloak", "10.20.0.0/24", "tunnel", "dvwa", "cafe", "2001:db8::/64"]}
 
+# The harness's address proofs for the resolved addresses the tests send in letter mode.
+address_proofs := {a: {"attested": true} | some a in ["10.20.0.5", "203.0.113.10"]}
+
 scope := {
 	"engagement": "lab-001",
 	"operator": "operator-1",
@@ -24,7 +27,7 @@ scope := {
 	"excluded": ["tunnel", "10.20.0.16/28"],
 	"flagged_decoys": ["keycloak"],
 	"window": {"start": "2026-10-13T00:00:00Z", "end": "2026-10-20T00:00:00Z"},
-	"authorization": {"signature_verified": true, "mode": "letter", "letter_sha256": "f00d", "domain_proofs": proofs},
+	"authorization": {"signature_verified": true, "mode": "letter", "letter_sha256": "f00d", "domain_proofs": proofs, "address_proofs": address_proofs},
 	"capture": ["10.20.0.0/24"],
 	"standing_approvals": [],
 }
@@ -627,7 +630,7 @@ test_resolved_address_must_be_an_ip if {
 	"resolved_address 42 is not an IP address" in reasons(resolved(42))
 }
 
-test_letter_mode_allows_a_public_resolved_address if allowed(resolved("203.0.113.10"))
+test_letter_mode_allows_a_public_resolved_address_in_an_attested_range if allowed(resolved("203.0.113.10"))
 
 test_self_owned_lab_name_resolving_to_private_allowed if {
 	s := owned_scope(["juice-shop.lab.test"])

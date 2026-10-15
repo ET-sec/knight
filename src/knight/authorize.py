@@ -4,11 +4,12 @@ The operator signs the scope, but a signature only says who wrote it. In
 `letter` mode Knight also needs the owner of each target to say yes, in a
 way only the owner can:
 
-- **A DNS record.** The owner publishes a TXT record at
+- **A DNS record.** The owner publishes a text record (TXT) at
   `_<token>._knight-authorization.<domain>`, where the token is a random
   label in the scope, holding `v=knight1; scope=<hash>; expires=<UTC>`. The
   hash is the SHA-256 of the authorization summary: the engagement, token,
-  targets, exclusions, window, mode and letter hash. A record at a parent
+  targets, exclusions, decoys, the addresses recorded for them, window, mode
+  and letter hash. A record at a parent
   domain covers a listed subdomain, up to the registrable domain from the
   bundled Public Suffix List, never a domain the scope does not list.
   Knight asks every resolver in `config/knight.toml` (at least two) over
@@ -17,20 +18,29 @@ way only the owner can:
 - **A file on one host.** For a host listed under `authorization.well_known`,
   the same value at `https://<host>/.well-known/knight-authorization.txt`,
   over HTTPS with a valid certificate. It covers that host only.
-- **An attestation, for a bare address.** An IP address or range has no DNS
-  record to check. Knight looks up its registered owner over RDAP and the
-  scope must carry the operator's attestation naming that owner. Reports
-  call these attested, never proven.
+- **An attestation, for an address.** An IP address or range has no DNS
+  record to check. The scope must carry the operator's attestation naming
+  the registered owner, Knight looks the range up over RDAP, and the
+  attested range must sit inside the registry's block and name that owner.
+  A result is marked `attested`, a statement by a person that the registry
+  agrees with, and never `verified`.
+
+A name proves nothing about the address it points to, so in `letter` mode
+every address a hostname resolves to must also sit in an attested range
+(`authorization.address_proofs`), or the gate refuses the call.
 
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
-held, and the gate refuses a `letter` mode target without a verified one.
+held, and the gate refuses a `letter` mode target without one that holds.
 `internal` mode records a proof when the scope carries a token and never
 requires one. `self_owned` mode is unchanged.
 
-Answers are checked at the start of every run and reused for up to an hour;
-a long run checks again every hour, and a record that disappears, stops
-matching or expires stops the run. Every lookup goes into the audit chain.
+Each run checks a target before its first call and keeps the answer for up
+to an hour, or until the record's own expiry if that comes first. The run
+credential of a `knight run --calls` batch checks again within ten minutes
+of the hour passing, so a record that disappears, stops matching or expires
+stops the run within about 70 minutes; a single call is its own run and
+always checks afresh. Every lookup goes into the audit chain.
 
 The client may also co-sign the authorization summary with OpenSSH
 (`ssh-keygen -Y sign -n knight-scope`) and publish the public key at
@@ -40,7 +50,7 @@ it is never required.
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access
 Protocol (RDAP), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal
-Time (UTC), Internet Protocol (IP).
+Time (UTC), Internet Protocol (IP), text record (TXT).
 """
 
 from __future__ import annotations
@@ -57,6 +67,7 @@ import subprocess
 import tempfile
 import threading
 import tomllib
+import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -73,11 +84,17 @@ RECHECK_MINUTES = 60
 MIN_RESOLVERS = 2
 FILE_LIMIT = 4096
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
-TOKEN = re.compile(r"[a-z0-9]{16,63}")
+# A label is at most 63 octets and the record name puts an underscore before the token.
+TOKEN = re.compile(r"[a-z0-9]{16,62}")
 RECORD = re.compile(r"v=knight1; scope=([0-9a-f]{64}); expires=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)")
 COSIGN_NAMESPACE = "knight-scope"
 COSIGN_SUFFIX = ".cosig"
-SUMMARY_FIELDS = ("engagement", "targets", "excluded", "window")
+SUMMARY_FIELDS = ("engagement", "targets", "excluded", "flagged_decoys", "resolved", "window")
+# The widest range an attestation may cover in letter mode, as a prefix length.
+ATTEST_MIN_PREFIX_V4 = 16
+ATTEST_MIN_PREFIX_V6 = 48
+# The shortest owner name an attestation may give; it must match a whole name or whole words in the registry record.
+OWNER_MIN_LENGTH = 3
 
 
 class AuthorizationError(Exception):
@@ -211,7 +228,7 @@ def candidates(domain: str, psl: Suffixes | None = None) -> list[str]:
 
 
 def resolvers(path: Path | None = None) -> list[str]:
-    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, no repeats."""
+    """The DNS over HTTPS resolvers from `[authorization]` in knight.toml: at least two, each HTTPS, on different hosts."""
     path = path or repo_root() / "config" / "knight.toml"
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -220,8 +237,9 @@ def resolvers(path: Path | None = None) -> list[str]:
     found = (doc.get("authorization") or {}).get("resolvers")
     if not isinstance(found, list) or not all(isinstance(r, str) and r.startswith("https://") for r in found):
         raise AuthorizationError(f"{path} [authorization] resolvers must be a list of https:// addresses")
-    if len(set(found)) != len(found) or len(found) < MIN_RESOLVERS:
-        raise AuthorizationError(f"{path} [authorization] needs at least {MIN_RESOLVERS} different resolvers, found {len(set(found))}")
+    hosts = {(urllib.parse.urlsplit(r).hostname or "").lower() for r in found}
+    if len(hosts) != len(found) or len(found) < MIN_RESOLVERS:
+        raise AuthorizationError(f"{path} [authorization] needs at least {MIN_RESOLVERS} resolvers on different hosts, found {len(hosts)}")
     return found
 
 
@@ -247,6 +265,16 @@ def match_record(strings: list[str], expect: str, now: datetime) -> tuple[str | 
     if latest <= now:
         return None, f"it expired at {latest.strftime(STAMP)}"
     return latest.strftime(STAMP), None
+
+
+def holds(proof: dict[str, Any]) -> bool:
+    """A proof the gate accepts: verified by Knight, or attested by a person and agreed by the registry."""
+    return proof.get("verified") is True or proof.get("attested") is True
+
+
+def _expired(proof: dict[str, Any], now: datetime) -> bool:
+    expires = proof.get("expires")
+    return isinstance(expires, str) and _parse_stamp(expires) <= now
 
 
 class Prover:
@@ -306,6 +334,7 @@ class Prover:
             return out
         # Only the harness writes these; a value from the file is never trusted.
         auth.pop("domain_proofs", None)
+        auth.pop("address_proofs", None)
         if not self.wanted(scope):
             return out
         proofs = {}
@@ -314,22 +343,65 @@ class Prover:
         auth["domain_proofs"] = proofs
         return out
 
+    def attach_address(self, scope: dict[str, Any], address: str) -> dict[str, Any]:
+        """The scope with `authorization.address_proofs` for the address a call will reach. Never raises.
+
+        A name's owner can point it at any address, so in letter mode the address must also sit in a range
+        the operator attested and the registry agrees with; otherwise the gate refuses the call.
+        """
+        out = copy.deepcopy(scope)
+        auth = out.get("authorization")
+        if not isinstance(auth, dict):
+            return out
+        auth.pop("address_proofs", None)
+        if not self.required(scope):
+            return out
+        auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address)}
+        return out
+
+    def address_proof(self, scope: dict[str, Any], address: str) -> dict[str, Any]:
+        try:
+            ip = ipaddress.ip_address(_canonical(address))
+        except ValueError:
+            return {"attested": False, "reason": f"{address!r} is not an IP address"}
+        ranges = []
+        for att in (scope.get("authorization") or {}).get("attested") or []:
+            try:
+                if isinstance(att, dict) and isinstance(att.get("range"), str) and ip in ipaddress.ip_network(_canonical(att["range"]), strict=False):
+                    ranges.append(att["range"])
+            except ValueError:
+                continue
+        if not ranges:
+            return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client's account)"}
+        reasons = []
+        for entry in ranges:
+            proof = self.proof(scope, entry)
+            if holds(proof):
+                return {"attested": True, "range": entry}
+            reasons.append(f"{entry}: {proof.get('reason')}")
+        return {"attested": False, "reason": "; ".join(reasons)}
+
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
         """The proof for one scope entry, from this run's memory if under an hour old.
 
         A failed answer is remembered too, so a batch of calls to a target whose owner has not agreed
-        asks the resolvers once, not once per call; each refused call still revokes the run credential
+        asks the resolvers once for the whole batch; each refused call still revokes the run credential
         at its next renewal, and the next run checks afresh.
         """
         key = (summary_sha256(scope), _canonical(entry))
         now = self._now()
         with self._lock:
             cached = self._cache.get(key)
-        if not fresh and cached and now - cached[0] < timedelta(minutes=RECHECK_MINUTES):
+        if not fresh and cached and now - cached[0] < timedelta(minutes=RECHECK_MINUTES) and not _expired(cached[1], now):
             return cached[1]
         result = self.check(scope, entry)
         with self._lock:
             self._cache[key] = (now, result)
+        if cached and holds(cached[1]) and not holds(result):
+            # Whatever noticed first, a call or the hourly check, the run stops here.
+            engagement = str(scope.get("engagement", ""))
+            killed = audit.stop_containers(engagement)
+            audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": killed})
         return result
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
@@ -337,13 +409,10 @@ class Prover:
         sha = summary_sha256(scope)
         now = self._now()
         with self._lock:
-            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and now - v[0] >= timedelta(minutes=RECHECK_MINUTES)]
+            due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= timedelta(minutes=RECHECK_MINUTES) or _expired(v[1], now))]
         for (_, entry), (_, before) in due:
             after = self.proof(scope, entry, fresh=True)
-            if before["verified"] and not after["verified"]:
-                engagement = str(scope.get("engagement", ""))
-                killed = audit.stop_containers(engagement)
-                audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": after.get("reason"), "containers_killed": killed})
+            if holds(before) and not holds(after):
                 raise AuthorizationError(f"the owner's proof for {entry} no longer holds: {after.get('reason')}")
         return scope
 
@@ -463,14 +532,34 @@ class Prover:
         if not found:
             raise AuthorizationError(f"{entry} is an address with no DNS record to check; letter mode needs an attestation for it under authorization.attested")
         att = found[0]
-        owner = rdap_owner(self._fetch, str(ipaddress.ip_network(_canonical(entry), strict=False).network_address), lookups)
+        net = ipaddress.ip_network(_canonical(entry), strict=False)
+        widest = ATTEST_MIN_PREFIX_V4 if net.version == 4 else ATTEST_MIN_PREFIX_V6
+        if net.prefixlen < widest:
+            raise AuthorizationError(f"{entry} is wider than /{widest}, the widest range letter mode accepts for IPv{net.version}; attest the client's blocks one by one")
+        base = {"verified": False, "method": "attested", "resolvers": [], "dnssec": "not_applicable", "attested_owner": att.get("owner"), "cloud_account": att.get("cloud_account")}
+        if not routed(net):
+            # No registry holds private, loopback or shared addresses, so the attestation is all there is.
+            return {**base, "attested": True, "registry": "none: the range is not publicly routed"}
+        owner = rdap_owner(self._fetch, str(net.network_address), lookups)
+        if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
+            shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"
+            raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})")
         names = [n for n in (owner.get("name"), owner.get("handle"), *owner.get("entities", [])) if n]
-        if not any(str(att.get("owner", "")).lower() in n.lower() for n in names):
-            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}")
-        return {"verified": True, "method": "attested", "name": owner.get("url"), "resolvers": [], "dnssec": "not_applicable", "rdap": owner, "attested_owner": att.get("owner"), "cloud_account": att.get("cloud_account")}
+        if not owner_matches(str(att.get("owner", "")), names):
+            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}; give the registered owner's whole name or whole words of it, at least {OWNER_MIN_LENGTH} characters")
+        return {**base, "attested": True, "name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
 
     def _cosignature(self, scope: dict[str, Any], token: str, domain: str, now: datetime, lookups: list[dict[str, Any]], validators: dict[str, doh.Validator]) -> dict[str, Any]:
-        """Verify the client's OpenSSH signature over the summary, if one sits next to the scope. Recorded, never required."""
+        """Verify the client's OpenSSH signature over the summary, if one sits next to the scope. Recorded, never required.
+
+        Nothing here can fail the DNS proof it sits in: any error becomes a failed co-signature.
+        """
+        try:
+            return self._cosign(scope, token, domain, validators)
+        except Exception as exc:  # noqa: BLE001 - optional evidence must never turn a verified proof into a failure
+            return {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"}
+
+    def _cosign(self, scope: dict[str, Any], token: str, domain: str, validators: dict[str, doh.Validator]) -> dict[str, Any]:
         if self.scope_path is None:
             return {"status": "absent"}
         sig = self.scope_path.with_name(self.scope_path.name + COSIGN_SUFFIX)
@@ -509,6 +598,37 @@ def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
 
 
 # --- RDAP and security.txt ------------------------------------------------------
+
+
+def routed(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """Whether a registry can know the range's owner. Private, loopback, shared and documentation ranges have none."""
+    return net.is_global
+
+
+def owner_matches(owner: str, names: list[str]) -> bool:
+    """The attested owner equals a registry name, or appears in one as whole words, ignoring case and spacing."""
+    wanted = " ".join(owner.split()).casefold()
+    if len(wanted) < OWNER_MIN_LENGTH or not re.search(r"\w", wanted):
+        return False
+    pattern = re.compile(r"(?<!\w)" + re.escape(wanted) + r"(?!\w)")
+    return any(pattern.search(" ".join(n.split()).casefold()) for n in names)
+
+
+def _blocks(doc: dict[str, Any]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The address blocks an RDAP network object covers: its start and end addresses, and its cidr0 prefixes."""
+    blocks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    try:
+        start, end = ipaddress.ip_address(doc["startAddress"]), ipaddress.ip_address(doc["endAddress"])
+        blocks += ipaddress.summarize_address_range(start, end)
+    except (KeyError, TypeError, ValueError):
+        pass
+    for cidr in doc.get("cidr0_cidrs") or []:
+        try:
+            prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
+            blocks.append(ipaddress.ip_network(f"{prefix}/{int(cidr['length'])}"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return blocks
 
 
 def _rdap_base(address: str) -> str:
@@ -562,18 +682,21 @@ def rdap_owner(fetch: doh.Fetch, address: str, lookups: list[dict[str, Any]]) ->
         for item in (ent.get("vcardArray") or [None, []])[1]:
             if isinstance(item, list) and len(item) >= 4 and item[0] == "fn" and isinstance(item[3], str):
                 entities.append(item[3])
-    return {"url": url, "handle": doc.get("handle"), "name": doc.get("name"), "entities": entities}
+    return {"url": url, "handle": doc.get("handle"), "name": doc.get("name"), "entities": entities, "blocks": _blocks(doc)}
 
 
 def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
-    """The host's /.well-known/security.txt (RFC 9116): its contacts and whether it is current. A missing file is a result, not an error."""
+    """The host's /.well-known/security.txt (RFC 9116): its contacts and whether it is current. A missing file is recorded as a result."""
     url = f"https://{_canonical(host)}/.well-known/security.txt"
     try:
-        status, _, body = fetch(url, None, {"accept": "text/plain"})
+        status, headers, body = fetch(url, None, {"accept": "text/plain"})
     except doh.DnsError as exc:
         return {"url": url, "found": False, "reason": str(exc)}
     if status != 200:
         return {"url": url, "found": False, "reason": f"HTTP {status}"}
+    kind = headers.get("content-type", "")
+    if not kind.split(";")[0].strip().lower() == "text/plain":
+        return {"url": url, "found": False, "reason": f"served as {kind or 'no content type'}; RFC 9116 requires text/plain"}
     contacts, expires = [], None
     for line in body.decode("utf-8", "replace").splitlines():
         field, _, value = line.partition(":")
@@ -584,7 +707,9 @@ def security_txt(fetch: doh.Fetch, host: str, now: datetime) -> dict[str, Any]:
     current = False
     if expires:
         try:
-            current = datetime.fromisoformat(expires.replace("Z", "+00:00")) > now
+            when = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            # RFC 9116 asks for a time zone; a date without one is invalid, never current.
+            current = when.tzinfo is not None and when > now
         except ValueError:
             current = False
     return {"url": url, "found": True, "contacts": contacts, "expires": expires, "current": current}

@@ -15,9 +15,9 @@ it also needs a passkey assertion over the same canonical bytes, kept in
 `<scope>.passkey.json` beside the signature (decision 0013). Verify checks
 both, so a forger needs the key file and the person at the authenticator.
 
-The owner's proofs under `authorization.domain_proofs` are treated the same
-way: the harness writes them (authorize.py), and the signature never covers
-them.
+The owner's proofs under `authorization.domain_proofs` and
+`authorization.address_proofs` are treated the same way: the harness writes
+them (authorize.py), and the signature never covers them.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ def load(path: Path) -> dict[str, Any]:
 
 
 # Fields only the harness writes: the signature check and the owner's proofs (authorize.py).
-HARNESS_FIELDS = ("signature_verified", "domain_proofs")
+HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs")
 
 
 def unverified(scope: dict[str, Any]) -> dict[str, Any]:

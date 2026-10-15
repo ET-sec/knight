@@ -7,7 +7,7 @@ name = "knightsec"
 version = "0.0.1"
 description = "Open source red team agent for authorized security testing, with scope signing, a policy gate, signed approvals, a run loop for nmap and a web crawler, proof of authorization from the target's owner, and a hash-chained audit log."
 readme = "README.md"
-license = "Apache-2.0"
+license = "Apache-2.0 AND MPL-2.0"
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=44",

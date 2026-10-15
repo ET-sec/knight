@@ -49,26 +49,36 @@ def value(sc: dict, expires: str = "2026-10-20T00:00:00Z") -> str:
 class World:
     """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
 
-    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=()) -> None:
-        self.h = f.standard()
-        for zone in extra_zones:
-            self.h.add(zone)
-            self.h.zones[f.N("test.")].delegate(zone)
+    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None) -> None:
+        """`second`, when given, is what the second resolver sees instead: a resolver with other, validly signed data."""
+        self.h = self._hierarchy(extra_zones)
+        self.h2 = self._hierarchy(extra_zones) if second is not None else self.h
         self.records = records or {}
+        self.second = second
         self.clock = [f.NOW]
-        self.resolvers = [f.Resolver(R1, self.h, tampers[0]), f.Resolver(R2, self.h, tampers[1])]
+        self.resolvers = [f.Resolver(R1, self.h, tampers[0]), f.Resolver(R2, self.h2, tampers[1])]
         self.web = f.Web(self.resolvers, pages)
         self.publish()
 
+    @staticmethod
+    def _hierarchy(extra_zones) -> f.Hierarchy:
+        h = f.standard()
+        for zone in extra_zones:
+            h.add(zone)
+            h.zones[f.N("test.")].delegate(zone)
+        return h
+
     def publish(self) -> None:
-        for zone in self.h.zones.values():
-            for key in [k for k in zone.records if k[1] == dns.rdatatype.TXT]:
-                del zone.records[key]
-        for name, texts in self.records.items():
-            owner = f.N(name)
-            zone = max((z for z in self.h.zones.values() if owner.is_subdomain(z.origin)), key=lambda z: len(z.origin))
-            zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [f'"{t}"' for t in texts])
-        self.h.finish()
+        pairs = [(self.h, self.records)] + ([(self.h2, self.second)] if self.second is not None else [])
+        for h, records in pairs:
+            for zone in h.zones.values():
+                for key in [k for k in zone.records if k[1] == dns.rdatatype.TXT]:
+                    del zone.records[key]
+            for name, texts in records.items():
+                owner = f.N(name)
+                zone = max((z for z in h.zones.values() if owner.is_subdomain(z.origin)), key=lambda z: len(z.origin))
+                zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [f'"{t}"' for t in texts])
+            h.finish()
 
     def prover(self, scope_path: Path | None = None) -> authorize.Prover:
         return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors())
@@ -93,7 +103,8 @@ def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
     sc = letter()
     base = authorize.summary_sha256(sc)
     assert authorize.summary_sha256({**sc, "autonomy": {"level": "autonomous"}, "limits": {"requests_per_second_per_target": 5}}) == base
-    for change in ({"targets": ["other.example.test"]}, {"excluded": ["x.example.test"]}, {"window": {"start": "a", "end": "b"}}, {"engagement": "eng-2"}):
+    # Decoys and the addresses recorded for excluded names are part of what the owner agrees to.
+    for change in ({"targets": ["other.example.test"]}, {"excluded": ["x.example.test"]}, {"window": {"start": "a", "end": "b"}}, {"engagement": "eng-2"}, {"flagged_decoys": ["d.example.test"]}, {"resolved": {"x.example.test": ["10.0.0.9"]}}):
         assert authorize.summary_sha256({**sc, **change}) != base
     for key, new in (("token", "zzzzzzzzzzzzzzzz"), ("mode", "internal"), ("letter_sha256", "b" * 64)):
         assert authorize.summary_sha256({**sc, "authorization": {**sc["authorization"], key: new}}) != base
@@ -104,6 +115,17 @@ def test_the_summary_covers_what_the_owner_agrees_to_and_nothing_else():
 def test_a_new_token_is_a_random_dns_label():
     a, b = authorize.new_token(), authorize.new_token()
     assert a != b and len(a) == 26 and authorize.TOKEN.fullmatch(a)
+
+
+def test_a_token_leaves_room_for_its_underscore_in_one_label():
+    # `_<token>` must fit the 63 octet label limit.
+    from knight.schema import check_scope
+
+    assert authorize.TOKEN.fullmatch("a" * 62) and not authorize.TOKEN.fullmatch("a" * 63)
+    sc = letter()
+    sc["authorization"]["token"] = "a" * 63
+    assert any("token" in problem for problem in check_scope({"scope": sc}))
+    dns.name.from_text(authorize.record_name("a" * 62, "example.test"))
 
 
 def test_the_record_reads_as_specified():
@@ -158,8 +180,10 @@ def test_the_bundled_config_names_three_resolvers():
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ('[authorization]\nresolvers = ["https://a/dns-query"]\n', "at least 2 different resolvers"),
-        ('[authorization]\nresolvers = ["https://a/q", "https://a/q"]\n', "at least 2 different resolvers"),
+        ('[authorization]\nresolvers = ["https://a/dns-query"]\n', "at least 2 resolvers on different hosts"),
+        ('[authorization]\nresolvers = ["https://a/q", "https://a/q"]\n', "at least 2 resolvers on different hosts"),
+        # Two paths on one host are one resolver.
+        ('[authorization]\nresolvers = ["https://a/q", "https://A/other"]\n', "at least 2 resolvers on different hosts"),
         ('[authorization]\nresolvers = ["https://a/q", "http://b/q"]\n', "must be a list of https://"),
         ("[planner]\n", "must be a list of https://"),
         ("not toml [", "cannot read"),
@@ -225,18 +249,59 @@ def test_an_expired_record_refuses():
 
 def test_resolvers_that_disagree_refuse_and_each_answer_is_named():
     sc = letter()
-
-    def lie(query, resp):
-        if query.question[0].rdtype == dns.rdatatype.TXT:
-            resp.answer = []
-            resp.authority = []
-        return resp
-
-    world = World({rec("app.example.test"): [value(sc)]}, tampers=(None, lie))
+    # The second resolver holds a validly signed zone without the record, as a stale cache would.
+    world = World({rec("app.example.test"): [value(sc)]}, second={})
     proof = proofs_for(world, sc)["app.example.test"]
     assert not proof["verified"]
     assert proof["reason"].startswith(f"resolvers disagree about {rec('app.example.test')}: {R1} says validated")
     assert f"{R2} says no record" in proof["reason"]
+
+
+def test_a_forged_record_under_an_opt_out_parent_does_not_pass_as_unsigned():
+    # End to end: the owner published nothing; the attacker answers every resolver.
+    sc = letter()
+    holder = {}
+
+    def forge(query, resp):
+        q = query.question[0]
+        name = f.N(rec("app.example.test"))
+        tld = holder["w"].h.zones[f.N("test.")]
+        if q.name == name and q.rdtype == dns.rdatatype.TXT:
+            resp.set_rcode(dns.rcode.NOERROR)
+            resp.authority = []
+            resp.answer = [dns.rrset.from_text(name, 300, "IN", "TXT", f'"{value(sc)}"')]
+        elif q.name.is_subdomain(f.N("example.test.")) and q.name != f.N("example.test.") and q.rdtype == dns.rdatatype.DS:
+            resp.set_rcode(dns.rcode.NOERROR)
+            resp.answer = []
+            resp.authority = list(tld.denials[f.N("example.test.")]) + tld.covering_nsec3(q.name)
+        return resp
+
+    real = f.standard
+    f.standard = lambda **kw: real(tld_nsec3=True, tld_opt_out=True)
+    try:
+        world = World({}, tampers=(forge, forge))
+    finally:
+        f.standard = real
+    holder["w"] = world
+    proof = proofs_for(world, sc)["app.example.test"]
+    assert not proof["verified"] and "is signed by test., but the zone holding it is example.test." in proof["reason"]
+
+
+def test_a_forged_missing_record_cannot_hide_a_refusing_one_behind_a_parent_record():
+    # End to end: the target's own record names another scope; a forged "no such name" must not let the parent record speak.
+    sc = letter()
+    target = f.N(rec("app.example.test"))
+
+    def hide(query, resp):
+        q = query.question[0]
+        if q.name == target and q.rdtype == dns.rdatatype.TXT:
+            resp.answer, resp.authority = [], []
+            resp.set_rcode(dns.rcode.NXDOMAIN)
+        return resp
+
+    records = {rec("app.example.test"): [value(letter(targets=("x.example.test",)))], rec("example.test"): [value(sc)]}
+    proof = proofs_for(World(records, tampers=(hide, hide)), sc)["app.example.test"]
+    assert not proof["verified"] and "sent no denial" in proof["reason"]
 
 
 def test_a_resolver_that_fails_refuses_and_is_named():
@@ -382,6 +447,41 @@ def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch
     assert revoked[0]["data"]["containers_killed"] == ["c1"]
 
 
+def test_a_call_that_notices_the_deleted_record_first_still_stops_the_run(monkeypatch):
+    # Whichever notices first, a call or the hourly check, kills the containers and records the revocation.
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    prover.attach(sc, "app.example.test")
+    world.records = {}
+    world.publish()
+    world.clock[0] += timedelta(minutes=61)
+    assert not prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    assert killed == ["eng-1"]
+    assert [e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"] == ["app.example.test"]
+
+
+def test_a_remembered_proof_ends_at_the_records_own_expiry(monkeypatch):
+    # A record that expires at 12:05 is not reused at 12:50.
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc, "2026-10-15T12:05:00Z")]})
+    prover = world.prover()
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    world.clock[0] += timedelta(minutes=50)
+    proof = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
+    assert not proof["verified"] and "it expired at 2026-10-15T12:05:00Z" in proof["reason"]
+    # The hourly check sees an expired answer as due too, even inside the hour.
+    world2 = World({rec("app.example.test"): [value(sc, "2026-10-15T12:05:00Z")]})
+    second = world2.prover()
+    second.attach(sc, "app.example.test")
+    world2.clock[0] += timedelta(minutes=10)
+    with pytest.raises(authorize.AuthorizationError, match="it expired"):
+        second.recheck(sc)
+
+
 def test_an_hourly_check_that_still_holds_keeps_the_run_going():
     sc = letter()
     world = World({rec("app.example.test"): [value(sc)]})
@@ -409,6 +509,7 @@ WK = "https://app.example.test/.well-known/knight-authorization.txt"
     ],
 )
 def test_the_well_known_file(page, verified, reason):
+    # Every fetch, including a failed one, lands in the audit chain.
     sc = letter(well_known=["App.Example.Test"])
     if page == "ok":
         page = (200, {}, (value(sc) + "\n").encode())
@@ -420,6 +521,8 @@ def test_the_well_known_file(page, verified, reason):
     else:
         assert reason in proof["reason"]
     assert world.queries() == 0
+    entry = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"][-1]
+    assert entry["data"]["lookups"][0]["name"] == WK
 
 
 # --- attested addresses -----------------------------------------------------------------
@@ -428,8 +531,11 @@ def test_the_well_known_file(page, verified, reason):
 RDAP = "https://rdap.apnic.net/ip/203.0.113.0"
 
 
-def rdap_doc(name="EXAMPLE-NET", fn="Example Hosting Inc."):
-    return json.dumps({"handle": "NET-203-0-113-0-1", "name": name, "entities": [
+def rdap_doc(name="EXAMPLE-NET", fn="Example Hosting Inc.", start="203.0.113.0", end="203.0.113.255", cidrs=None):
+    block = {"startAddress": start, "endAddress": end} if start else {}
+    if cidrs is not None:
+        block["cidr0_cidrs"] = cidrs
+    return json.dumps({"handle": "NET-203-0-113-0-1", "name": name, **block, "entities": [
         {"roles": ["registrant"], "vcardArray": ["vcard", [["version", {}, "text", "4.0"], ["fn", {}, "text", fn]]]},
         {"roles": ["abuse"], "vcardArray": ["vcard", [["fn", {}, "text", "Abuse Desk"]]]},
         "junk",
@@ -440,11 +546,19 @@ def attested(owner="Example Hosting"):
     return letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": owner, "statement": "the letter names this owner", "cloud_account": "acct-1"}])
 
 
-def test_an_attested_range_is_checked_against_the_registry():
+@pytest.fixture
+def routed(monkeypatch):
+    """Treat the documentation ranges the tests use as publicly routed, so the registry is asked about them."""
+    monkeypatch.setattr(authorize, "routed", lambda net: True)
+
+
+def test_an_attested_range_is_checked_against_the_registry(routed):
     sc = attested()
     world = World(pages={RDAP: (200, {}, rdap_doc())})
     proof = proofs_for(world, sc, "203.0.113.5")["203.0.113.0/28"]
-    assert proof["verified"] and proof["method"] == "attested" and proof["cloud_account"] == "acct-1"
+    # A person attested it and the registry agreed: never marked verified (QC L2).
+    assert proof["attested"] is True and proof["verified"] is False and proof["method"] == "attested"
+    assert proof["cloud_account"] == "acct-1" and proof["registry_blocks"] == ["203.0.113.0/24"]
     assert proof["rdap"]["entities"] == ["Example Hosting Inc."] and proof["attested_owner"] == "Example Hosting"
 
 
@@ -457,24 +571,100 @@ def test_an_attested_range_is_checked_against_the_registry():
         (attested(), {RDAP: (200, {}, b"<html>")}, "did not return JSON"),
         (attested(), {RDAP: doh.DnsError("registry down")}, "registry down"),
         (attested(), {RDAP: (302, {"location": "https://evil.test/ip/203.0.113.0"}, b"")}, "answered HTTP 302"),
+        # The registry's block must hold the whole attested range.
+        (attested(), {RDAP: (200, {}, rdap_doc(start="203.0.113.0", end="203.0.113.7"))}, "reaches outside the registry block RDAP gives for it (203.0.113.0/29)"),
+        (attested(), {RDAP: (200, {}, rdap_doc(start=None))}, "reaches outside the registry block RDAP gives for it (no address range)"),
+        # A fragment of a name is not the owner.
+        (attested("e"), {RDAP: (200, {}, rdap_doc())}, "at least 3 characters"),
+        (attested(" "), {RDAP: (200, {}, rdap_doc())}, "at least 3 characters"),
+        (attested("Hostin"), {RDAP: (200, {}, rdap_doc())}, "names 'Hostin'"),
     ],
 )
-def test_attestation_refusals(sc, pages, reason):
+def test_attestation_refusals(routed, sc, pages, reason):
     proof = proofs_for(World(pages=pages), sc, "203.0.113.5")["203.0.113.0/28"]
-    assert not proof["verified"] and reason in proof["reason"]
+    assert not authorize.holds(proof) and reason in proof["reason"]
 
 
-def test_a_registry_redirect_to_another_registry_is_followed():
+def test_a_cidr0_block_from_the_registry_covers_the_range(routed):
+    doc = rdap_doc(start=None, cidrs=[{"v4prefix": "203.0.113.0", "length": 26}, {"junk": 1}, "junk"])
+    proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["attested"] and proof["registry_blocks"] == ["203.0.113.0/26"]
+
+
+def test_the_owner_is_matched_as_whole_words_ignoring_case_and_spacing():
+    names = ["Example Hosting Inc.", "NET-1"]
+    assert authorize.owner_matches("example   HOSTING", names)
+    assert authorize.owner_matches("Example Hosting Inc.", names)
+    assert authorize.owner_matches("net-1", names)
+    assert not authorize.owner_matches("Hosting In", names)
+    assert not authorize.owner_matches("---", names)
+    assert not authorize.owner_matches("ex", names)
+
+
+def test_a_range_wider_than_the_letter_mode_cap_is_refused(routed):
+    for wide in ("10.0.0.0/15", "2001:db8::/47"):
+        sc = letter(targets=(wide,), attested=[{"range": wide, "owner": "Example Hosting", "statement": "s"}])
+        proof = proofs_for(World(), sc, wide.split("/")[0])[wide]
+        assert not authorize.holds(proof) and "the widest range letter mode accepts" in proof["reason"]
+
+
+def test_a_private_range_is_attested_without_a_registry():
+    sc = letter(targets=("10.20.0.0/24",), attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
+    world = World()
+    proof = proofs_for(world, sc, "10.20.0.5")["10.20.0.0/24"]
+    assert proof["attested"] and proof["registry"] == "none: the range is not publicly routed"
+    assert world.web.fetched == []
+
+
+def test_a_registry_redirect_to_another_registry_is_followed(routed):
     ripe = "https://rdap.db.ripe.net/ip/203.0.113.0"
     pages = {RDAP: (303, {"location": ripe}, b""), ripe: (200, {}, rdap_doc())}
     proof = proofs_for(World(pages=pages), attested(), "203.0.113.5")["203.0.113.0/28"]
-    assert proof["verified"] and proof["name"] == ripe
+    assert proof["attested"] and proof["name"] == ripe
 
 
-def test_an_address_no_registry_lists_is_refused():
-    sc = letter(targets=("0.0.0.1",), attested=[{"range": "0.0.0.1", "owner": "x", "statement": "s"}])
+def test_an_address_no_registry_lists_is_refused(routed):
+    sc = letter(targets=("0.0.0.1",), attested=[{"range": "0.0.0.1", "owner": "xyz", "statement": "s"}])
     proof = proofs_for(World(), sc, "0.0.0.1")["0.0.0.1"]
-    assert not proof["verified"] and "lists no registry for 0.0.0.1" in proof["reason"]
+    assert not authorize.holds(proof) and "lists no registry for 0.0.0.1" in proof["reason"]
+
+
+def test_publicly_routed_space_is_asked_about_and_reserved_space_is_not():
+    import ipaddress
+
+    assert not authorize.routed(ipaddress.ip_network("10.0.0.0/8"))
+    assert not authorize.routed(ipaddress.ip_network("203.0.113.0/24"))
+    assert authorize.routed(ipaddress.ip_network("1.0.0.0/24"))  # gitleaks:allow
+
+
+# --- the address behind a name -------------------------------------------------
+
+
+def test_an_address_outside_every_attested_range_is_refused_with_advice():
+    sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
+    out = World().prover().attach_address(sc, "10.30.0.1")["authorization"]["address_proofs"]
+    assert out == {"10.30.0.1": {"attested": False, "reason": "the address 10.30.0.1 is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client's account)"}}
+
+
+def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_named(monkeypatch):
+    sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}, {"range": "not a range", "owner": "x", "statement": "s"}])
+    prover = World().prover()
+    assert prover.attach_address(sc, "10.20.0.9")["authorization"]["address_proofs"]["10.20.0.9"] == {"attested": True, "range": "10.20.0.0/24"}
+    monkeypatch.setattr(authorize, "routed", lambda net: True)
+    bad = attested("Someone Else")
+    got = World(pages={RDAP: (200, {}, rdap_doc())}).prover().attach_address(bad, "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
+    assert not got["attested"] and got["reason"].startswith("203.0.113.0/28: the attestation for 203.0.113.0/28 names 'Someone Else'")
+
+
+def test_address_proofs_only_in_letter_mode_and_never_from_the_file():
+    world = World()
+    internal = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", "address_proofs": {"10.0.0.1": {"attested": True}}}}
+    assert "address_proofs" not in world.prover().attach_address(internal, "10.0.0.1")["authorization"]
+    assert world.prover().attach_address({"targets": []}, "10.0.0.1") == {"targets": []}
+    assert world.prover().attach_address(letter(), "not-an-ip")["authorization"]["address_proofs"] == {"not-an-ip": {"attested": False, "reason": "'not-an-ip' is not an IP address"}}
+    forged = letter()
+    forged["authorization"]["address_proofs"] = {"8.8.8.8": {"attested": True}}  # gitleaks:allow
+    assert "8.8.8.8" not in world.prover().attach_address(forged, "10.1.1.1")["authorization"]["address_proofs"]  # gitleaks:allow
 
 
 def test_an_ipv6_address_uses_the_ipv6_bootstrap():
@@ -532,17 +722,23 @@ def test_co_signature_failures(tmp_path, client_key, monkeypatch):
     junk = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["not a key"]})
     assert "holds no OpenSSH public key" in proofs_for(junk, sc, path=path)["app.example.test"]["cosignature"]["reason"]
 
-    def drop_key(query, resp):
-        if query.question[0].name.to_text().startswith(f"_{LABEL}._knight-key"):
-            resp.answer = []
-        return resp
-
-    split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, tampers=(None, drop_key))
+    split = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]}, second={rec("app.example.test"): [value(sc)]})
     assert "resolvers disagree" in proofs_for(split, sc, path=path)["app.example.test"]["cosignature"]["reason"]
     good = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [pub]})
     real_which = shutil.which
     monkeypatch.setattr(authorize.shutil, "which", lambda name: None if name == "ssh-keygen" else real_which(name))
     assert proofs_for(good, sc, path=path)["app.example.test"]["cosignature"]["reason"] == "ssh-keygen is not on PATH"
+
+
+def test_a_co_signature_that_crashes_never_fails_the_dns_proof(tmp_path, monkeypatch):
+    # Optional evidence cannot turn a verified proof into a failure.
+    sc = letter()
+    path = tmp_path / "scope.yaml"
+    (tmp_path / "scope.yaml.cosig").write_text("sig")
+    monkeypatch.setattr(authorize, "ssh_verify", lambda *a: (_ for _ in ()).throw(RuntimeError("ssh-keygen hung")))
+    world = World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): ["ssh-ed25519 AAAA"]})
+    proof = proofs_for(world, sc, path=path)["app.example.test"]
+    assert proof["verified"] and proof["cosignature"] == {"status": "failed", "reason": "RuntimeError: ssh-keygen hung"}
 
 
 def test_no_co_signature_file_is_absent(tmp_path):
@@ -555,16 +751,27 @@ def test_no_co_signature_file_is_absent(tmp_path):
 
 
 SEC = "https://app.example.test/.well-known/security.txt"
+PLAIN = {"content-type": "text/plain; charset=utf-8"}
 
 
 def test_security_txt_contacts_and_currency():
     body = b"Contact: mailto:security@example.test\nContact: https://example.test/report\nExpires: 2027-01-01T00:00:00Z\n"
-    got = authorize.security_txt(f.Web([], {SEC: (200, {}, body)}), "app.example.test", f.NOW)
+    got = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, body)}), "app.example.test", f.NOW)
     assert got == {"url": SEC, "found": True, "contacts": ["mailto:security@example.test", "https://example.test/report"], "expires": "2027-01-01T00:00:00Z", "current": True}
-    stale = authorize.security_txt(f.Web([], {SEC: (200, {}, b"Contact: a\nExpires: 2020-01-01T00:00:00Z\n")}), "app.example.test", f.NOW)
+    stale = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a\nExpires: 2020-01-01T00:00:00Z\n")}), "app.example.test", f.NOW)
     assert stale["current"] is False
-    nonsense = authorize.security_txt(f.Web([], {SEC: (200, {}, b"Contact: a\nExpires: soon\n")}), "app.example.test", f.NOW)
+    nonsense = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a\nExpires: soon\n")}), "app.example.test", f.NOW)
     assert nonsense["current"] is False
+    # A date with no time zone used to crash; RFC 9116 makes it invalid, so it is never current.
+    naive = authorize.security_txt(f.Web([], {SEC: (200, PLAIN, b"Contact: a\nExpires: 2027-01-01T00:00:00\n")}), "app.example.test", f.NOW)
+    assert naive["found"] and naive["current"] is False
+
+
+def test_security_txt_served_as_anything_but_plain_text_is_not_found():
+    # An HTML error page at the address is not a security.txt file.
+    for headers in ({"content-type": "text/html"}, {}):
+        got = authorize.security_txt(f.Web([], {SEC: (200, headers, b"Contact: mailto:a@example.test\n")}), "app.example.test", f.NOW)
+        assert got["found"] is False and "RFC 9116 requires text/plain" in got["reason"]
 
 
 def test_a_missing_security_txt_is_a_result():
@@ -642,14 +849,14 @@ def world_cli(monkeypatch):
     return install
 
 
-def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli):
+def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli, routed):
     sc = letter(targets=("app.example.test", "203.0.113.0/28"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
     path, pub = write_scope(tmp_path, sc)
-    world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, {}, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
+    world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, PLAIN, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
     out = capsys.readouterr().out
     assert "app.example.test: verified by Knight (dns, DNSSEC validated)" in out
-    assert "203.0.113.0/28: attested by the operator, not proven; RDAP lists EXAMPLE-NET (Example Hosting Inc.)" in out
+    assert "203.0.113.0/28: attested by a person, and the registry agrees; RDAP lists EXAMPLE-NET (Example Hosting Inc.)" in out
     assert "security.txt (current) contacts: mailto:s@example.test" in out
     assert "Knight sends nothing" in out
     assert [e for e in audit.read("eng-1") if e["kind"] == "contact_check"][0]["data"]["found"]
@@ -664,7 +871,7 @@ def test_cli_check_fails_when_a_letter_target_has_no_proof(tmp_path, capsys, wor
     world_cli(World({rec("app.example.test"): [value(sc)], authorize.key_name(LABEL, "app.example.test"): [client_pub]}))
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
     out = capsys.readouterr().out
-    assert "www.example.test: NOT verified (dns): no owner's record" in out
+    assert "www.example.test: NOT accepted (dns): no owner's record" in out
     assert "client co-signature: failed: ssh-keygen refused" in out
     assert "no security.txt (HTTP 404); recorded, not refused" in out
 
@@ -682,7 +889,7 @@ def test_cli_check_in_internal_mode_reports_but_never_fails(tmp_path, capsys, wo
     path, pub = write_scope(tmp_path, sc)
     world_cli(World())
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
-    assert "NOT verified" in capsys.readouterr().out
+    assert "NOT accepted" in capsys.readouterr().out
 
 
 # --- end to end through the run loop and the real gate ------------------------------------
@@ -692,7 +899,8 @@ LAB = f.Zone("lab.test.")
 
 
 def lab_letter() -> dict:
-    return letter(targets=("juice-shop.lab.test",))
+    # The lab network is private, so its attestation needs no registry; letter mode still needs it for the address.
+    return letter(targets=("juice-shop.lab.test",), attested=[{"range": "172.18.0.0/16", "owner": "Knight lab", "statement": "the bundled lab network"}])
 
 
 @pytest.fixture
@@ -734,6 +942,17 @@ def test_a_letter_mode_call_with_the_owners_record_runs(lab):
 
 
 @needs_opa
+def test_a_proven_name_pointing_at_an_unattested_address_is_refused(lab):
+    # Owning the name is not owning what it points to.
+    verified, pub, sc = lab
+    bare = {**verified, "authorization": {k: v for k, v in verified["authorization"].items() if k != "attested"}}
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    result = run.execute(dict(CALL), bare, pub, prover=world.prover())
+    assert result.status == "refused"
+    assert result.reasons == ['letter mode needs the address "172.18.0.2" to sit in an attested range: the address 172.18.0.2 is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client\'s account)']
+
+
+@needs_opa
 def test_a_forged_proof_in_the_verified_scope_does_not_reach_the_gate(lab):
     verified, pub, sc = lab
     forged = {**verified, "authorization": {**verified["authorization"], "domain_proofs": {"juice-shop.lab.test": {"verified": True}}}}
@@ -750,8 +969,9 @@ def test_a_run_of_many_calls_checks_the_owner_once(lab):
     prover = world.prover()
     results = dispatch.execute_many([dict(CALL), dict(CALL, run_id="r1")], verified, pub, workers=1, prover=prover)
     assert [r.status for r in results] == ["done", "done"]
-    checks = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"]
-    assert len(checks) == 1
+    checks = sorted(e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_check")
+    # The name once and the attested range behind its address once, for two calls.
+    assert checks == ["172.18.0.0/16", "juice-shop.lab.test"]
 
 
 @needs_opa

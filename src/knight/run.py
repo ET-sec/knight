@@ -10,7 +10,8 @@ Order matters, and every step fails closed:
 3. In letter mode, check the owner's proof for the target (authorize.py):
    a DNS record, a file on the host, or an attestation for an address. The
    result goes into the verified scope for the gate, and every lookup into
-   the audit chain. A run reuses an answer for an hour.
+   the audit chain. A run reuses an answer for an hour. After resolution, in
+   letter mode, the address must also sit in an attested range.
    Ask the gate about the call by name, before any lookup of the target. A call
    that names a plan (`plan_sha256` and `rank`, from `knight plan
    --calls-out`) is then claimed against its recorded plan under the audit
@@ -329,7 +330,8 @@ def execute(
     if dry_run:
         return Result("dry_run", call, argv=template)
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
-    verified_scope = (prover or authorize.Prover()).attach(verified_scope, call["target"])
+    prover = prover or authorize.Prover()
+    verified_scope = prover.attach(verified_scope, call["target"])
 
     def refuse(reasons: list[str], stop_lane: bool = False) -> Result:
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane)
@@ -398,6 +400,8 @@ def execute(
         except RunError as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
+        # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
+        verified_scope = prover.attach_address(verified_scope, address)
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse(verdict.reasons, verdict.stop_lane)

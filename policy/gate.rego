@@ -16,6 +16,7 @@ allow if {
 	well_formed
 	authorized
 	owner_proven
+	address_owner_ok
 	scope_lists_sound
 	knowledge_sound
 	not halted
@@ -156,22 +157,49 @@ nonempty(v) if {
 # host or, for an address, the operator's attestation against the registry,
 # and writes the result under `authorization.domain_proofs`, keyed by the
 # scope entry. A value the scope file held is discarded first, as with
-# `signature_verified`, so only the harness can vouch for a proof. The gate
-# reads only `verified`, for an entry the target falls under. internal mode
-# records a proof when present and never needs one.
+# `signature_verified`, so only the harness can vouch for a proof. A proof
+# holds when Knight verified it (`verified`) or when a person attested it and
+# the registry agreed (`attested`), for an entry the target falls under.
+# internal mode records a proof when present and never needs one.
 owner_proven if auth.mode != "letter"
 
 owner_proven if {
 	auth.mode == "letter"
 	some e in data.scope.targets
 	matches(e)
-	proof_for(e).verified == true
+	proof_holds(proof_for(e))
 }
+
+proof_holds(p) if p.verified == true
+
+proof_holds(p) if p.attested == true
 
 proof_for(e) := p if {
 	proofs := object.get(auth, "domain_proofs", {})
 	is_object(proofs)
 	p := proofs[canonical(e)]
+	is_object(p)
+}
+
+# A name's owner can point it at any address, someone else's included, so
+# in letter mode the address a call will reach must sit in a range the
+# operator attested and the registry agrees with. The harness writes that
+# under `authorization.address_proofs`, keyed by the address. A call asked
+# about by name alone, before resolution, has no address yet; the harness
+# always asks again with it before the tool starts.
+address_owner_ok if auth.mode != "letter"
+
+address_owner_ok if not "resolved_address" in object.keys(input)
+
+address_owner_ok if {
+	auth.mode == "letter"
+	address_proof(resolved_address).attested == true
+}
+
+address_proof(a) := p if {
+	proofs := object.get(auth, "address_proofs", {})
+	is_object(proofs)
+	p := proofs[a]
 	is_object(p)
 }
 
@@ -611,6 +639,18 @@ deny contains msg if {
 	not owner_proven
 	msg := sprintf("letter mode needs proof from the owner of %q: %s", [input.target, owner_reason])
 }
+
+deny contains msg if {
+	auth.mode == "letter"
+	"resolved_address" in object.keys(input)
+	not address_owner_ok
+	msg := sprintf("letter mode needs the address %q to sit in an attested range: %s", [input.resolved_address, address_reason])
+}
+
+address_reason := r if {
+	r := address_proof(resolved_address).reason
+	is_string(r)
+} else := "Knight has not checked it"
 
 owner_reason := concat("; ", sort(reasons)) if {
 	reasons := {r | some e in data.scope.targets; matches(e); r := proof_for(e).reason; is_string(r)}
