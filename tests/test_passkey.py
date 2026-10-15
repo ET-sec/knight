@@ -31,7 +31,7 @@ def test_cbor_round_trip(value):
         (b"\x81" * 10 + b"\x01", "too deep"),
         (b"\xa2\x01\x01\x01\x02", "repeats key"),
         (b"\x62\xff\xfe", "not UTF-8"),
-        (b"\xf9\x00\x00", "major type 7"),
+        (b"\xf9\x10\x00", "major type 7"),
         (b"\xc1\x01", "major type 6"),
         (b"", "ends early"),
         (b"\x19\x01", "ends early"),
@@ -470,7 +470,6 @@ def test_settings_default_to_solo_with_nothing_required():
         ('mode = "team"\n', passkey.Settings("team")),
         ('mode = "team"\n[passkeys]\nrequired = true\ndevice_bound = true\n', passkey.Settings("team", required=True, device_bound=True)),
         ('mode = "enterprise"\n', passkey.Settings("enterprise", required=True, device_bound=True)),
-        ('mode = "enterprise"\n[passkeys]\nallow_synced = true\nallow_key_file = true\n', passkey.Settings("enterprise", required=True, device_bound=False, allow_synced=True, allow_key_file=True)),
         ("", passkey.Settings()),
     ],
 )
@@ -487,7 +486,9 @@ def test_settings_read_the_mode(tmp_path, monkeypatch, text, want):
         ("[passkeys]\nrequired = 1\n", "true or false"),
         ("[passkeys]\nsomething = true\n", "true or false"),
         ("passkeys = 3\n", "true or false"),
-        ("[passkeys]\nallow_synced = true\n", "enterprise mode only"),
+        ("[passkeys]\nallow_synced = true\n", "only in the administrator's file"),
+        ('mode = "enterprise"\n[passkeys]\nallow_key_file = true\n', "only in the administrator's file"),
+        ("[passkeys]\napprovers = []\n", "true or false"),
     ],
 )
 def test_settings_refusals(tmp_path, monkeypatch, text, why):
@@ -497,7 +498,9 @@ def test_settings_refusals(tmp_path, monkeypatch, text, why):
 
 
 def test_settings_summary():
-    assert passkey.Settings("team", True).summary() == {"mode": "team", "required": True, "device_bound": False, "allow_synced": False, "allow_key_file": False}
+    assert passkey.Settings("team", True).summary() == {
+        "mode": "team", "required": True, "device_bound": False, "allow_synced": False, "allow_key_file": False, "from_admin_file": False, "admin_approvers": [],
+    }
 
 
 def test_approval_signers_default():
@@ -536,15 +539,17 @@ def test_scope_problems(approver):
 
 def test_pin_write_read_and_drop(approver):
     assert passkey.read_pins() == {} and passkey.pinned("e1") is None
-    passkey.write_pin("e1", [approver])
+    passkey.write_pin("e1", [approver], "ab" * 32)
     pinned = passkey.pinned("e1")
-    assert pinned == [{k: approver[k] for k in ("name", "credential_id", "public_key", "alg", "rp_id")}]
+    assert pinned == {"engagement": "e1", "approvers": [{k: approver[k] for k in ("name", "credential_id", "public_key", "alg", "rp_id", "synced")}], "scope_sha256": "ab" * 32}
+    # Case does not make a second engagement.
+    assert passkey.pinned("E1") == pinned
     assert oct(passkey.pin_path().stat().st_mode & 0o777) == "0o600"
     passkey.write_pin("e1", [])
     assert passkey.pinned("e1") is None
 
 
-@pytest.mark.parametrize("text, why", [("{", "cannot read"), ("[1]", "not a pin file"), ('{"e": 1}', "not a pin file")])
+@pytest.mark.parametrize("text, why", [("{", "cannot read"), ("[1]", "not a pin file"), ('{"e": 1}', "not a pin file"), ('{"e": []}', "not a pin file"), ('{"e": {"engagement": "e", "approvers": 1, "scope_sha256": ""}}', "not a pin file")])
 def test_a_broken_pin_file_is_never_guessed_around(text, why):
     passkey.pin_path().parent.mkdir(parents=True, exist_ok=True)
     passkey.pin_path().write_text(text)
@@ -576,7 +581,8 @@ def test_check_scope_against_the_pin():
     thief = SoftAuthenticator()
     theirs = thief.approver("thief")
     assert passkey.check_scope(_scope([mine]), DOC, owner.assertion(DOC), passkey.Settings()).name == "owner"
-    passkey.write_pin("e1", [mine])
+    passkey.write_pin("e1", [mine], hashlib.sha256(DOC).hexdigest())
+    assert passkey.check_scope(_scope([mine]), DOC, owner.assertion(DOC), passkey.Settings()).name == "owner"
     # A copied key file signs a scope listing the thief's own passkey: the pin refuses it.
     with pytest.raises(passkey.PasskeyError, match="not a listed approver"):
         passkey.check_scope(_scope([mine, theirs]), DOC, thief.assertion(DOC), passkey.Settings())
@@ -632,3 +638,449 @@ def test_counter_warnings():
     path.write_text("[]")
     assert passkey.note_counter(signer) is None
     assert auth.counter == 0
+
+
+
+# --- the verifier ------------------------------------------------------
+
+
+def _assertion_with_flags(auth, document, flags):
+    auth.counter += 1
+    raw = auth.auth_data(flags)
+    client = client_data("webauthn.get", passkey.challenge_for(document))
+    return _resigned(auth, raw, client)
+
+
+def test_backup_state_without_backup_eligible_is_refused(pair):
+    auth, approver = pair
+    with pytest.raises(passkey.PasskeyError, match="BS set, BE clear"):
+        passkey.verify_assertion(_assertion_with_flags(auth, DOC, passkey.UP | passkey.UV | passkey.BS), DOC, [approver])
+    challenge = os.urandom(32)
+    raw = auth.auth_data(passkey.UP | passkey.UV | passkey.AT | passkey.BS, attested=auth.attested())
+    client = client_data("webauthn.create", challenge)
+    reg = {"attestation_object": passkey.b64url(cbor({"fmt": "none", "attStmt": {}, "authData": raw})), "client_data_json": passkey.b64url(client)}
+    with pytest.raises(passkey.PasskeyError, match="BS set, BE clear"):
+        passkey.verify_registration(reg, challenge, "x", roots=[])
+
+
+def test_the_backup_flag_must_match_the_recorded_sync_state(pair):
+    auth, approver = pair
+    # Registered device-bound, now says it can sync.
+    with pytest.raises(passkey.PasskeyError, match="recorded as device-bound"):
+        passkey.verify_assertion(_assertion_with_flags(auth, DOC, passkey.UP | passkey.UV | passkey.BE), DOC, [approver])
+    synced = SoftAuthenticator(backup=True)
+    entry = {**synced.approver(), "synced": False}
+    # A scope that calls a synced passkey device-bound is caught by the authenticator's own flag.
+    with pytest.raises(passkey.PasskeyError, match="recorded as device-bound"):
+        passkey.verify_assertion(synced.assertion(DOC), DOC, [entry])
+    with pytest.raises(passkey.PasskeyError, match="device-bound passkeys only"):
+        passkey.verify_assertion(synced.assertion(DOC), DOC, [synced.approver()], device_bound=True)
+
+
+@pytest.mark.parametrize("value", [0, 0.0, None, "false", []])
+def test_cross_origin_must_be_absent_or_exactly_false(pair, value):
+    auth, approver = pair
+    with pytest.raises(passkey.PasskeyError, match="cross-origin"):
+        passkey.verify_assertion(auth.assertion(DOC, extra={"crossOrigin": value}), DOC, [approver])
+
+
+def test_rsa_keys_are_checked_by_bits_and_exponent():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    small = rsa.generate_private_key(public_exponent=65537, key_size=1024).public_key().public_numbers().n
+    big = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_numbers().n
+    for n, e, why in (
+        (small.to_bytes(256, "big"), b"\x01\x00\x01", "2048 bits"),
+        (b"\x00" + big.to_bytes(256, "big"), b"\x01\x00\x01", "2048 bits"),
+        (big.to_bytes(256, "big"), b"\x03", "65537"),
+        (big.to_bytes(256, "big"), b"\x01", "65537"),
+        (big.to_bytes(256, "big"), b"\x00\x01\x00\x01", "65537"),
+    ):
+        with pytest.raises(passkey.PasskeyError, match=why):
+            passkey.cose_key(cbor({1: 3, 3: -257, -1: n, -2: e}))
+    assert passkey.cose_key(cbor({1: 3, 3: -257, -1: big.to_bytes(256, "big"), -2: b"\x01\x00\x01"}))[1].key_size == 2048
+
+
+def _torsion_ok(y: int) -> bool:
+    """Recompute that y is the y-coordinate of an Ed25519 point of order dividing 8."""
+    p = passkey.P25519
+    d = (-121665 * pow(121666, -1, p)) % p
+    y %= p
+    x2 = (y * y - 1) * pow(d * y * y + 1, -1, p) % p
+    x = pow(x2, (p + 3) // 8, p)
+    if (x * x - x2) % p:
+        x = x * pow(2, (p - 1) // 4, p) % p
+    if (x * x - x2) % p:
+        return False
+
+    def add(a, b):
+        (x1, y1), (x2_, y2) = a, b
+        t = d * x1 * x2_ * y1 * y2 % p
+        return ((x1 * y2 + x2_ * y1) * pow(1 + t, -1, p) % p, (y1 * y2 + x1 * x2_) * pow(1 - t, -1, p) % p)
+
+    point = (x, y)
+    for _ in range(3):
+        point = add(point, point)
+    return point == (0, 1)
+
+
+def test_the_small_order_list_is_exactly_the_eight_torsion_points():
+    canonical = {y for y in passkey.SMALL_ORDER_Y if y < passkey.P25519}
+    assert len(canonical) == 5 and all(_torsion_ok(y) for y in canonical)
+    # The two order-8 pairs plus y = 0, 1 and -1 cover all eight points; p and p + 1 are non-canonical spellings of 0 and 1.
+    assert {y % passkey.P25519 for y in passkey.SMALL_ORDER_Y} == canonical
+
+
+@pytest.mark.parametrize("y", sorted(passkey.SMALL_ORDER_Y))
+@pytest.mark.parametrize("sign", [0, 1])
+def test_small_order_eddsa_keys_are_refused(y, sign):
+    raw = (y | (sign << 255)).to_bytes(32, "little")
+    with pytest.raises(passkey.PasskeyError, match="small-order"):
+        passkey.cose_key(cbor({1: 1, 3: -8, -1: 6, -2: raw}))
+
+
+def test_the_identity_key_cannot_register_or_forge():
+    ident = bytes([1]) + bytes(31)
+    cred = os.urandom(16)
+    challenge = os.urandom(32)
+    rp = hashlib.sha256(b"localhost").digest()
+    raw = rp + bytes([passkey.UP | passkey.UV | passkey.AT]) + bytes(4) + bytes(16) + len(cred).to_bytes(2, "big") + cred + cbor({1: 1, 3: -8, -1: 6, -2: ident})
+    reg = {"attestation_object": passkey.b64url(cbor({"fmt": "none", "attStmt": {}, "authData": raw})), "client_data_json": passkey.b64url(client_data("webauthn.create", challenge))}
+    with pytest.raises(passkey.PasskeyError, match="small-order"):
+        passkey.verify_registration(reg, challenge, "x", roots=[])
+    entry = {"name": "x", "credential_id": passkey.b64url(cred), "public_key": passkey.b64url(cbor({1: 1, 3: -8, -1: 6, -2: ident})), "alg": -8, "rp_id": "localhost", "synced": False}
+    a2 = rp + bytes([passkey.UP | passkey.UV]) + (7).to_bytes(4, "big")
+    c2 = client_data("webauthn.get", passkey.challenge_for(DOC))
+    forged = {"credential_id": entry["credential_id"], "authenticator_data": passkey.b64url(a2), "client_data_json": passkey.b64url(c2), "signature": passkey.b64url(ident + bytes(32))}
+    with pytest.raises(passkey.PasskeyError, match="small-order"):
+        passkey.verify_assertion(forged, DOC, [entry])
+
+
+def _leaf_reg(auth, challenge, leaf, leaf_key, alg=passkey.ES256, chain=(), sig=None):
+    raw = auth.auth_data(auth.flags(attested=True), attested=auth.attested())
+    client = client_data("webauthn.create", challenge)
+    signed = raw + hashlib.sha256(client).digest()
+    if sig is None:
+        sig = auth.raw_sign(signed, key=leaf_key, alg=alg)
+    x5c = [c.public_bytes(serialization.Encoding.DER) for c in (leaf, *chain)]
+    return {"attestation_object": passkey.b64url(cbor({"fmt": "packed", "attStmt": {"alg": alg, "sig": sig, "x5c": x5c}, "authData": raw})), "client_data_json": passkey.b64url(client)}
+
+
+@pytest.fixture
+def vendor():
+    key = ec.generate_private_key(ec.SECP256R1())
+    return key, certificate("Vendor Root", key, ca=True)
+
+
+def test_an_issuer_that_is_not_a_certificate_authority_breaks_the_chain(vendor):
+    root_key, root = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    batch_key = ec.generate_private_key(ec.SECP256R1())
+    batch = certificate("Batch", batch_key, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    forged_key = ec.generate_private_key(ec.SECP256R1())
+    forged = certificate("Forged", forged_key, issuer=("Batch", batch_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, forged, forged_key, chain=[batch]), challenge, "x", roots=[root])["attestation"]["chain_verified"] is False
+    no_sign_key = ec.generate_private_key(ec.SECP256R1())
+    no_sign = certificate("No keyCertSign", no_sign_key, issuer=("Vendor Root", root_key), ca=True, key_usage=False)
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf = certificate("Leaf", leaf_key, issuer=("No keyCertSign", no_sign_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, leaf, leaf_key, chain=[no_sign]), challenge, "x", roots=[root])["attestation"]["chain_verified"] is False
+    signs_key = ec.generate_private_key(ec.SECP256R1())
+    signs = certificate("Signs", signs_key, issuer=("Vendor Root", root_key), ca=True, key_usage=True)
+    leaf2 = certificate("Leaf2", leaf_key, issuer=("Signs", signs_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, leaf2, leaf_key, chain=[signs]), challenge, "x", roots=[root])["attestation"]["chain_verified"] is True
+    plain_key = ec.generate_private_key(ec.SECP256R1())
+    plain = certificate("Plain", plain_key, issuer=("Vendor Root", root_key), basic=False)
+    leaf3 = certificate("Leaf3", leaf_key, issuer=("Plain", plain_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, leaf3, leaf_key, chain=[plain]), challenge, "x", roots=[root])["attestation"]["chain_verified"] is False
+
+
+def test_validity_windows_are_checked(vendor):
+    root_key, root = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    expired = certificate("Old", leaf_key, issuer=("Vendor Root", root_key), aaguid=auth.aaguid, days=(-4000, -3000))
+    with pytest.raises(passkey.PasskeyError, match="validity window"):
+        passkey.verify_registration(_leaf_reg(auth, challenge, expired, leaf_key), challenge, "x", roots=[root])
+    mid_key = ec.generate_private_key(ec.SECP256R1())
+    old_mid = certificate("Old Mid", mid_key, issuer=("Vendor Root", root_key), ca=True, days=(-4000, -3000))
+    leaf = certificate("Leaf", leaf_key, issuer=("Old Mid", mid_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, leaf, leaf_key, chain=[old_mid]), challenge, "x", roots=[root])["attestation"]["chain_verified"] is False
+    old_root_key = ec.generate_private_key(ec.SECP256R1())
+    old_root = certificate("Old Root", old_root_key, ca=True, days=(-4000, -3000))
+    leaf4 = certificate("Leaf4", leaf_key, issuer=("Old Root", old_root_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, leaf4, leaf_key), challenge, "x", roots=[old_root])["attestation"]["chain_verified"] is False
+
+
+@pytest.mark.parametrize(
+    "kwargs, why",
+    [
+        ({"ou": None}, "OU is not Authenticator Attestation"),
+        ({"ou": "Something Else"}, "OU is not Authenticator Attestation"),
+        ({"ca": True, "ou": "Authenticator Attestation"}, "is a certificate authority"),
+        ({"basic": False}, "no basic constraints"),
+        ({"critical_aaguid": True}, "marks the model critical"),
+    ],
+)
+def test_leaf_rules(vendor, kwargs, why):
+    root_key, _ = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf = certificate("Leaf", leaf_key, issuer=("Vendor Root", root_key), aaguid=auth.aaguid, **kwargs)
+    with pytest.raises(passkey.PasskeyError, match=why):
+        passkey.verify_registration(_leaf_reg(auth, challenge, leaf, leaf_key), challenge, "x", roots=[])
+
+
+def test_leaf_must_be_version_3(vendor, monkeypatch):
+    from cryptography import x509
+
+    root_key, _ = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    leaf = certificate("Leaf", leaf_key, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    reg = _leaf_reg(auth, challenge, leaf, leaf_key)
+    real = x509.load_der_x509_certificate
+
+    class V1:
+        def __init__(self, cert):
+            self._cert = cert
+
+        def __getattr__(self, name):
+            return x509.Version.v1 if name == "version" else getattr(self._cert, name)
+
+    monkeypatch.setattr(passkey.x509, "load_der_x509_certificate", lambda data: V1(real(data)))
+    with pytest.raises(passkey.PasskeyError, match="not version 3"):
+        passkey.verify_registration(reg, challenge, "x", roots=[])
+
+
+def test_aaguid_extension_must_be_exactly_an_octet_string(vendor):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    import datetime
+
+    root_key, root = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.UTC)
+    junk = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "j"), x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Authenticator Attestation")]))
+        .issuer_name(root.subject).public_key(key.public_key()).serial_number(2)
+        .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.UnrecognizedExtension(passkey.AAGUID_OID, b"JUNKJUNK" + auth.aaguid), critical=False)
+        .sign(root_key, hashes.SHA256())
+    )
+    with pytest.raises(passkey.PasskeyError, match="another authenticator model"):
+        passkey.verify_registration(_leaf_reg(auth, challenge, junk, key), challenge, "x", roots=[root])
+
+
+def test_leaf_key_must_fit_the_algorithm(vendor):
+    from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
+
+    root_key, root = vendor
+    auth = SoftAuthenticator()
+    challenge = os.urandom(32)
+    rk = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    rleaf = certificate("rsa leaf", rk, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    with pytest.raises(passkey.PasskeyError, match="does not fit algorithm -7"):
+        passkey.verify_registration(_leaf_reg(auth, challenge, rleaf, rk, sig=b"\x30\x06\x02\x01\x01\x02\x01\x01"), challenge, "x", roots=[root])
+    ek = ed25519.Ed25519PrivateKey.generate()
+    eleaf = certificate("ed leaf", ek, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    with pytest.raises(passkey.PasskeyError, match="does not fit algorithm -257"):
+        passkey.verify_registration(_leaf_reg(auth, challenge, eleaf, ek, alg=passkey.RS256, sig=bytes(64)), challenge, "x", roots=[root])
+    p384 = ec.generate_private_key(ec.SECP384R1())
+    pleaf = certificate("p384 leaf", p384, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    with pytest.raises(passkey.PasskeyError, match="does not fit algorithm -7"):
+        passkey.verify_registration(_leaf_reg(auth, challenge, pleaf, p384, sig=b"\x30\x06\x02\x01\x01\x02\x01\x01"), challenge, "x", roots=[root])
+    # A matching key verifies; each algorithm has its check.
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, eleaf, ek, alg=passkey.EDDSA), challenge, "x", roots=[root])["attestation"]["chain_verified"] is True
+    rleaf_ok = certificate("rsa leaf 2", rk, issuer=("Vendor Root", root_key), aaguid=auth.aaguid)
+    assert passkey.verify_registration(_leaf_reg(auth, challenge, rleaf_ok, rk, alg=passkey.RS256), challenge, "x", roots=[root])["attestation"]["chain_verified"] is True
+
+
+def test_a_type_error_in_signature_checking_is_a_refusal():
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key()
+    with pytest.raises(passkey.PasskeyError, match="does not match"):
+        passkey._check_signature(passkey.ES256, key, b"sig", b"data")
+
+
+@pytest.mark.parametrize("key_alg, stmt_alg", [(passkey.EDDSA, passkey.ED25519_ALG), (passkey.ED25519_ALG, passkey.EDDSA)])
+def test_self_attestation_treats_the_two_eddsa_numbers_as_one(key_alg, stmt_alg):
+    auth = SoftAuthenticator(alg=key_alg)
+    challenge = os.urandom(32)
+    raw = auth.auth_data(auth.flags(attested=True), attested=auth.attested())
+    client = client_data("webauthn.create", challenge)
+    sig = auth.key.sign(raw + hashlib.sha256(client).digest())
+    reg = {"attestation_object": passkey.b64url(cbor({"fmt": "packed", "attStmt": {"alg": stmt_alg, "sig": sig}, "authData": raw})), "client_data_json": passkey.b64url(client)}
+    assert passkey.verify_registration(reg, challenge, "x", roots=[])["attestation"]["self"] is True
+
+
+def test_cbor_true_is_not_one(pair):
+    auth, _ = pair
+    pub = auth.key.public_key().public_numbers()
+    x, y = pub.x.to_bytes(32, "big"), pub.y.to_bytes(32, "big")
+    with pytest.raises(passkey.PasskeyError, match="not a number or text"):
+        passkey.cose_key(bytes([0xA5, 0xF5, 0x02]) + cbor(3) + cbor(-7) + cbor(-1) + cbor(1) + cbor(-2) + cbor(x) + cbor(-3) + cbor(y))
+    with pytest.raises(passkey.PasskeyError, match="uncompressed P-256"):
+        passkey.cose_key(cbor({1: 2, 3: -7, -1: True, -2: x, -3: y}))
+    with pytest.raises(passkey.PasskeyError, match="Ed25519"):
+        passkey.cose_key(cbor({1: True, 3: -8, -1: 6, -2: b"\x05" * 32}))
+
+
+@pytest.mark.parametrize("raw", [b"\x18\x01", b"\x19\x00\x10", b"\x1a\x00\x00\x01\x00", b"\x1b\x00\x00\x00\x00\x00\x01\x00\x00", b"\x38\x01", b"\x58\x01a"])
+def test_cbor_refuses_longer_heads_than_needed(raw):
+    with pytest.raises(passkey.PasskeyError, match="longer head"):
+        passkey.cbor_loads(raw)
+
+
+# --- settings, the pin and policy ---------------------------------------------
+
+
+@pytest.fixture
+def admin(tmp_path, monkeypatch):
+    """An administrator's file this test may write, standing in for a root-owned one."""
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    path = folder / "knight.toml"
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    return path
+
+
+def test_the_administrators_enterprise_mode_cannot_be_downgraded(admin, tmp_path, monkeypatch):
+    admin.write_text('mode = "enterprise"\n[passkeys]\nallow_synced = true\napprovers = ["abc"]\n')
+    (tmp_path / "home").mkdir()
+    _toml(tmp_path / "home", monkeypatch, 'mode = "solo"\n')
+    got = passkey.settings()
+    assert got.mode == "enterprise" and got.admin and got.allow_synced and not got.device_bound and got.approvers == ("abc",)
+    admin.write_text('mode = "enterprise"\n')
+    assert passkey.settings() == passkey.Settings("enterprise", required=True, device_bound=True, admin=True)
+
+
+def test_a_solo_or_team_administrator_file_sets_a_floor(admin, tmp_path, monkeypatch):
+    admin.write_text('mode = "team"\n[passkeys]\nrequired = true\n')
+    (tmp_path / "home").mkdir()
+    _toml(tmp_path / "home", monkeypatch, 'mode = "enterprise"\n[passkeys]\ndevice_bound = true\n')
+    assert passkey.settings() == passkey.Settings("team", required=True, device_bound=True, admin=True)
+    admin.write_text('mode = "team"\n[passkeys]\nallow_synced = true\n')
+    with pytest.raises(passkey.PasskeyError, match="relax enterprise mode"):
+        passkey.settings()
+
+
+@pytest.mark.parametrize("text, why", [("[passkeys]\napprovers = [1]\n", "list of credential IDs"), ("[passkeys]\napprovers = \"x\"\n", "list of credential IDs")])
+def test_administrator_approver_list_shape(admin, text, why):
+    admin.write_text(text)
+    with pytest.raises(passkey.PasskeyError, match=why):
+        passkey.settings()
+
+
+def test_an_administrator_file_anyone_can_write_is_refused(tmp_path, monkeypatch):
+    folder = tmp_path / "etc-knight"
+    folder.mkdir()
+    path = folder / "knight.toml"
+    path.write_text('mode = "solo"\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    with pytest.raises(passkey.PasskeyError, match="not owned by root"):
+        passkey.settings()
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    path.chmod(0o666)
+    with pytest.raises(passkey.PasskeyError, match="writable by its group or by everyone"):
+        passkey.settings()
+    path.chmod(0o644)
+    folder.chmod(0o777)
+    with pytest.raises(passkey.PasskeyError, match="writable by its group or by everyone"):
+        passkey.settings()
+    folder.chmod(0o755)
+    assert passkey.settings().admin is True
+
+
+def test_the_admin_path_default():
+    assert str(passkey.admin_path()) == "/etc/knight/knight.toml"
+
+
+def test_scope_problems_for_admin_approvers_and_duplicate_names(approver):
+    assert "administrator's approver list" in passkey.scope_problems({"approvers": [approver]}, passkey.Settings("enterprise", True, True, approvers=("other",)))[0]
+    assert passkey.scope_problems({"approvers": [approver]}, passkey.Settings("enterprise", True, True, approvers=(approver["credential_id"],))) == []
+    twin = {**SoftAuthenticator().approver(), "name": approver["name"].upper()}
+    assert "share a name" in passkey.scope_problems({"approvers": [approver, twin]}, passkey.Settings())[0]
+
+
+def test_check_scope_refuses_a_rolled_back_scope():
+    owner = SoftAuthenticator()
+    mine = owner.approver("owner")
+    passkey.write_pin("e1", [mine], hashlib.sha256(b"newer").hexdigest())
+    with pytest.raises(passkey.PasskeyError, match="not the latest scope"):
+        passkey.check_scope(_scope([mine]), DOC, owner.assertion(DOC), passkey.Settings())
+
+
+def test_check_scope_refuses_a_case_twin():
+    owner = SoftAuthenticator()
+    mine = owner.approver("owner")
+    passkey.write_pin("e1", [mine], hashlib.sha256(DOC).hexdigest())
+    with pytest.raises(passkey.PasskeyError, match="differs only by case"):
+        passkey.check_scope({"engagement": "E1", "approvers": [mine]}, DOC, owner.assertion(DOC), passkey.Settings())
+
+
+def test_check_scope_and_document_hold_the_administrators_list():
+    owner = SoftAuthenticator()
+    mine = owner.approver("owner")
+    allowed = passkey.Settings("enterprise", True, True, approvers=(mine["credential_id"],))
+    assert passkey.check_scope(_scope([mine]), DOC, owner.assertion(DOC), allowed) is not None
+    # The scope's own list passes the check only when the signing passkey is on the administrator's list too.
+    other = SoftAuthenticator()
+    theirs = other.approver("other")
+    narrow = passkey.Settings("enterprise", True, True, approvers=(mine["credential_id"], theirs["credential_id"]))
+    passkey.write_pin("e1", [mine, theirs], hashlib.sha256(DOC).hexdigest())
+    only_mine = passkey.Settings("enterprise", True, True, approvers=(mine["credential_id"],))
+    with pytest.raises(passkey.PasskeyError, match="'other' is not on the administrator's approver list"):
+        passkey.check_scope(_scope([mine, theirs]), DOC, other.assertion(DOC), only_mine)
+    # A pinned passkey the administrator has since dropped cannot sign even a scope that lists only allowed ones.
+    with pytest.raises(passkey.PasskeyError, match="passkey 'other' is not on the administrator's approver list"):
+        passkey.check_scope(_scope([mine]), DOC, other.assertion(DOC), only_mine, moving=True)
+    assert passkey.check_scope(_scope([mine, theirs]), DOC, other.assertion(DOC), narrow) is not None
+
+
+def test_check_document_refuses_a_passkey_off_the_administrators_list(admin, tmp_path):
+    auth = SoftAuthenticator()
+    approver = auth.approver()
+    admin.write_text('mode = "enterprise"\n[passkeys]\napprovers = ["someone-else"]\n')
+    doc = {"signature": "abc", "passkey": auth.assertion(DOC)}
+    with pytest.raises(passkey.PasskeyError, match="administrator's approver list"):
+        passkey.check_document(doc, DOC, {"approvers": [approver]})
+    synced = SoftAuthenticator(backup=True)
+    admin.write_text('mode = "enterprise"\n')
+    with pytest.raises(passkey.PasskeyError, match="device-bound passkeys only"):
+        passkey.check_document({"signature": "abc", "passkey": synced.assertion(DOC)}, DOC, {"approvers": [synced.approver()]})
+
+
+def test_policy_is_recorded_and_every_change_is_recorded_again():
+    from knight import audit
+
+    passkey.record_policy("e9", passkey.Settings())
+    assert audit.read_text("e9") is None
+    passkey.record_policy("e9", passkey.Settings(), force=True)
+    passkey.record_policy("e9", passkey.Settings(), force=True)
+    passkey.record_policy("e9", passkey.Settings("enterprise", True, True))
+    passkey.record_policy("e9", passkey.Settings("enterprise", True, True))
+    passkey.record_policy("e9", passkey.Settings(), force=True)
+    kinds = [(e["kind"], e["data"]["settings"]["mode"]) for e in audit.read("e9")]
+    assert kinds == [("passkey_policy", "solo"), ("passkey_policy_changed", "enterprise"), ("passkey_policy_changed", "solo")]
+    entries = audit.read("e9")
+    assert entries[1]["data"]["previous"] == entries[0]["data"]["sha256"]
+
+
+def test_approver_diff_names_what_changes():
+    a, b, c = (SoftAuthenticator().approver(n) for n in ("a", "b", "c"))
+    pin = {"engagement": "e", "approvers": passkey.pinned_form([a, b]), "scope_sha256": ""}
+    added, removed = passkey.approver_diff([a, c], pin)
+    assert added == [f"c ({c['credential_id'][:12]})"] and removed == [f"b ({b['credential_id'][:12]})"]
+    assert passkey.approver_diff([a], None) == ([], [])

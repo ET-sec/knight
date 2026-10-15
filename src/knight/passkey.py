@@ -16,15 +16,18 @@ is bound to that one document and carries no authority of its own.
 
 This module only verifies, offline, with `cryptography`. The authenticator is
 reached by `knight.authenticator`, which the gate and the harness never
-import. Nothing here touches the network, and nothing about the person (the
-fingerprint, the face, the PIN) ever reaches Knight: only a public key and a
-credential identifier (ID) are stored, in the local scope.
+import. Nothing here touches the network. Fingerprints and faces never reach
+Knight; a security key's PIN, on the USB path, is typed into Knight and passed
+to the key, never stored. What Knight keeps stays on this machine: each
+passkey's public key, credential identifier (ID), model identifier and
+attestation result in the scope, the pin, the counters and the audit chain.
 
 The approver pin. The scope's `approvers` list is signed, but a copied key
 file could sign a scope that lists the attacker's own credential. So the
 first verified scope with approvers pins them in `$KNIGHT_HOME/approvers.pin`
-for its engagement, and from then on a scope is accepted only with an
-assertion from a pinned approver and only while its approvers match the pin.
+for its engagement, with the hash of that scope. From then on a scope is
+accepted only with an assertion from a pinned approver, only while its
+approvers match the pin, and only if it is the latest scope a passkey signed.
 `knight scope sign` moves the pin after a pinned approver confirms a change.
 """
 
@@ -38,6 +41,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +49,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from cryptography.x509.oid import NameOID
 
 # Signer kinds a scope may name in `approval_signers`.
 WEBAUTHN, ED25519 = "webauthn", "ed25519"
@@ -109,6 +114,9 @@ def _cbor_item(data: bytes, pos: int, depth: int) -> tuple[Any, int]:
             raise PasskeyError("CBOR ends early")
         arg = int.from_bytes(data[pos : pos + size], "big")
         pos += size
+        # Each value has one encoding: the shortest head that holds it.
+        if arg < (24 if size == 1 else 1 << (4 * size)):
+            raise PasskeyError("CBOR uses a longer head than its value needs")
     else:
         raise PasskeyError("CBOR indefinite or reserved length is refused")
     if major == 0:
@@ -139,7 +147,7 @@ def _cbor_item(data: bytes, pos: int, depth: int) -> tuple[Any, int]:
         out: dict[Any, Any] = {}
         for _ in range(arg):
             key, pos = _cbor_item(data, pos, depth + 1)
-            if not isinstance(key, (int, str)):
+            if type(key) not in (int, str):
                 raise PasskeyError("CBOR map key is not a number or text")
             if key in out:
                 raise PasskeyError(f"CBOR map repeats key {key!r}")
@@ -174,25 +182,57 @@ def cose_key(raw: bytes) -> tuple[int, Any]:
     if not isinstance(key, dict):
         raise PasskeyError("public key is not a COSE key")
     kty, alg = key.get(1), key.get(3)
-    if alg not in ALGORITHMS or type(alg) is not int:
+    if type(alg) is not int or alg not in ALGORITHMS:
         raise PasskeyError(f"algorithm {alg!r} is not ES256, RS256 or EdDSA")
     try:
         if alg == ES256:
             x, y = key.get(-2), key.get(-3)
-            if kty != 2 or key.get(-1) != 1 or not isinstance(x, bytes) or not isinstance(y, bytes) or len(x) != 32 or len(y) != 32:
+            if not _is(kty, 2) or not _is(key.get(-1), 1) or not isinstance(x, bytes) or not isinstance(y, bytes) or len(x) != 32 or len(y) != 32:
                 raise PasskeyError("ES256 key is not an uncompressed P-256 point")
             return alg, ec.EllipticCurvePublicNumbers(int.from_bytes(x, "big"), int.from_bytes(y, "big"), ec.SECP256R1()).public_key()
         if alg == RS256:
             n, e = key.get(-1), key.get(-2)
-            if kty != 3 or not isinstance(n, bytes) or not isinstance(e, bytes) or len(n) < 256:
+            if not _is(kty, 3) or not isinstance(n, bytes) or not isinstance(e, bytes) or not n or n[0] == 0 or int.from_bytes(n, "big").bit_length() < 2048:
                 raise PasskeyError("RS256 key is not an RSA key of 2048 bits or more")
-            return alg, rsa.RSAPublicNumbers(int.from_bytes(e, "big"), int.from_bytes(n, "big")).public_key()
+            if int.from_bytes(e, "big") != 65537 or e[0] == 0:
+                raise PasskeyError("RS256 key exponent is not 65537")
+            return alg, rsa.RSAPublicNumbers(65537, int.from_bytes(n, "big")).public_key()
         x = key.get(-2)
-        if kty != 1 or key.get(-1) != 6 or not isinstance(x, bytes) or len(x) != 32:
+        if not _is(kty, 1) or not _is(key.get(-1), 6) or not isinstance(x, bytes) or len(x) != 32:
             raise PasskeyError("EdDSA key is not an Ed25519 key")
+        if small_order(x):
+            raise PasskeyError("EdDSA key is a small-order point, which verifies forged signatures")
         return alg, ed25519.Ed25519PublicKey.from_public_bytes(x)
     except ValueError as exc:
         raise PasskeyError(f"public key is not valid: {exc}") from exc
+
+
+def _is(value: Any, want: int) -> bool:
+    """An exact integer match: CBOR true is not 1."""
+    return type(value) is int and value == want
+
+
+# The field prime of Curve25519, and the y-coordinates of the eight points of
+# order dividing 8 on Ed25519 (tests/test_passkey.py recomputes them). A public
+# key at one of them lets a constant signature verify over any message, so the
+# check ignores the sign bit and also refuses the non-canonical encodings p and
+# p + 1 of y = 0 and y = 1. libsodium refuses the same list.
+P25519 = 2**255 - 19
+SMALL_ORDER_Y = frozenset(
+    {
+        0,
+        1,
+        P25519 - 1,
+        P25519,
+        P25519 + 1,
+        int.from_bytes(bytes.fromhex("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"), "little"),
+        int.from_bytes(bytes.fromhex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"), "little"),
+    }
+)
+
+
+def small_order(x: bytes) -> bool:
+    return int.from_bytes(x, "little") & ((1 << 255) - 1) in SMALL_ORDER_Y
 
 
 def _check_signature(alg: int, public: Any, signature: bytes, signed: bytes) -> None:
@@ -203,7 +243,7 @@ def _check_signature(alg: int, public: Any, signature: bytes, signed: bytes) -> 
             public.verify(signature, signed, padding.PKCS1v15(), hashes.SHA256())
         else:
             public.verify(signature, signed)
-    except InvalidSignature as exc:
+    except (InvalidSignature, TypeError) as exc:
         raise PasskeyError("passkey signature does not match") from exc
 
 
@@ -224,6 +264,8 @@ def auth_data(raw: bytes) -> AuthData:
     if len(raw) < 37:
         raise PasskeyError("authenticator data is shorter than 37 bytes")
     flags = raw[32]
+    if flags & BS and not flags & BE:
+        raise PasskeyError("authenticator says the passkey is backed up but cannot be (BS set, BE clear)")
     counter = int.from_bytes(raw[33:37], "big")
     pos = 37
     aaguid = cred_id = pub = None
@@ -262,7 +304,7 @@ def _client_data(raw: bytes, kind: str, challenge: bytes) -> dict[str, Any]:
     origin = client.get("origin")
     if not isinstance(origin, str) or not ORIGIN.fullmatch(origin) or (":" in origin[7:] and int(origin.rsplit(":", 1)[1]) > 65535):
         raise PasskeyError(f"passkey origin {origin!r} is not http://localhost")
-    if client.get("crossOrigin") not in (None, False):
+    if "crossOrigin" in client and client["crossOrigin"] is not False:
         raise PasskeyError("passkey came from a cross-origin frame")
     return client
 
@@ -291,8 +333,17 @@ class Verified:
 ASSERTION_FIELDS = ("credential_id", "authenticator_data", "client_data_json", "signature")
 
 
-def verify_assertion(assertion: Any, document: bytes, approvers: list[dict[str, Any]]) -> Verified:
-    """Verify one stored assertion over `document` from one of `approvers`. Raises PasskeyError otherwise."""
+def _same_alg(a: Any, b: Any) -> bool:
+    return a == b or {a, b} == {EDDSA, ED25519_ALG}
+
+
+def verify_assertion(assertion: Any, document: bytes, approvers: list[dict[str, Any]], device_bound: bool = False) -> Verified:
+    """Verify one stored assertion over `document` from one of `approvers`. Raises PasskeyError otherwise.
+
+    The authenticator's backup eligible flag must say what the approver entry
+    says about syncing, so a scope cannot call a synced passkey device-bound;
+    with `device_bound`, a passkey that can sync is refused outright.
+    """
     if not isinstance(assertion, dict) or set(assertion) != set(ASSERTION_FIELDS):
         raise PasskeyError(f"passkey assertion must have exactly {', '.join(ASSERTION_FIELDS)}")
     cred = assertion["credential_id"]
@@ -304,12 +355,17 @@ def verify_assertion(assertion: Any, document: bytes, approvers: list[dict[str, 
     raw_client = unb64url(assertion["client_data_json"], "clientDataJSON")
     signature = unb64url(assertion["signature"], "passkey signature")
     alg, public = cose_key(unb64url(approver.get("public_key"), "approver public key"))
-    if approver.get("alg") != alg and {approver.get("alg"), alg} != {EDDSA, ED25519_ALG}:
+    if not _same_alg(approver.get("alg"), alg):
         raise PasskeyError(f"approver {approver.get('name')!r} lists algorithm {approver.get('alg')!r}, its key is {alg}")
     _check_signature(alg, public, signature, raw_auth + hashlib.sha256(raw_client).digest())
     _client_data(raw_client, "webauthn.get", challenge_for(document))
     data = auth_data(raw_auth)
     _check_flags(data, approver.get("rp_id", RP_ID))
+    synced = bool(data.flags & BE)
+    if synced != (approver.get("synced") is True):
+        raise PasskeyError(f"approver {approver.get('name')!r} is recorded as {'synced' if approver.get('synced') else 'device-bound'}, but its authenticator says otherwise")
+    if device_bound and synced:
+        raise PasskeyError(f"approver {approver.get('name')!r} is a synced passkey; this mode takes device-bound passkeys only")
     return Verified(cred, str(approver.get("name")), bool(data.flags & BE), data.counter, digest_json(assertion))
 
 
@@ -346,7 +402,7 @@ def _attestation(fmt: Any, stmt: Any, data: AuthData, raw_auth: bytes, client_ha
     if x5c is None:
         # Self attestation: the credential signs its own registration, which proves nothing about the model.
         key_alg, key = cose_key(data.public_key or b"")
-        if key_alg != alg:
+        if not _same_alg(key_alg, alg):
             raise PasskeyError("self attestation algorithm differs from the credential's")
         _check_signature(alg, key, sig, signed)
         return {"format": "packed", "self": True, "chain_verified": False}
@@ -357,34 +413,84 @@ def _attestation(fmt: Any, stmt: Any, data: AuthData, raw_auth: bytes, client_ha
     except ValueError as exc:
         raise PasskeyError("packed attestation certificate is not DER") from exc
     leaf = chain[0]
+    _check_leaf(leaf, alg, data)
     _check_signature(alg, leaf.public_key(), sig, signed)
-    try:
-        ext = leaf.extensions.get_extension_for_oid(AAGUID_OID).value
-        # The extension value is a DER OCTET STRING around the 16-byte AAGUID.
-        if ext.value[-16:] != data.aaguid:
-            raise PasskeyError("attestation certificate names another authenticator model")
-    except x509.ExtensionNotFound:
-        pass
     return {"format": "packed", "self": False, "chain_verified": _chains(chain, roots), "issuer": leaf.issuer.rfc4514_string()}
 
 
-def _chains(chain: list[x509.Certificate], roots: list[x509.Certificate]) -> bool:
-    """True when the chain leads to one of the vendor roots the operator installed."""
-    for cert, issuer in zip(chain, chain[1:]):
-        try:
-            cert.verify_directly_issued_by(issuer)
-        except (ValueError, TypeError, InvalidSignature):
+def _key_fits(alg: int, key: Any) -> bool:
+    if alg == ES256:
+        return isinstance(key, ec.EllipticCurvePublicKey) and isinstance(key.curve, ec.SECP256R1)
+    if alg == RS256:
+        return isinstance(key, rsa.RSAPublicKey) and key.key_size >= 2048
+    return isinstance(key, ed25519.Ed25519PublicKey)
+
+
+def _in_date(cert: x509.Certificate) -> bool:
+    now = datetime.now(UTC)
+    return cert.not_valid_before_utc <= now <= cert.not_valid_after_utc
+
+
+def _check_leaf(leaf: x509.Certificate, alg: int, data: AuthData) -> None:
+    """The packed attestation certificate rules of WebAuthn section 8.2.1."""
+    if not _key_fits(alg, leaf.public_key()):
+        raise PasskeyError(f"attestation certificate key does not fit algorithm {alg}")
+    if leaf.version != x509.Version.v3:
+        raise PasskeyError("attestation certificate is not version 3")
+    units = [a.value for a in leaf.subject.get_attributes_for_oid(NameOID.ORGANIZATIONAL_UNIT_NAME)]
+    if units != ["Authenticator Attestation"]:
+        raise PasskeyError("attestation certificate subject OU is not Authenticator Attestation")
+    try:
+        if leaf.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+            raise PasskeyError("attestation certificate is a certificate authority")
+    except x509.ExtensionNotFound as exc:
+        raise PasskeyError("attestation certificate has no basic constraints") from exc
+    if not _in_date(leaf):
+        raise PasskeyError("attestation certificate is outside its validity window")
+    try:
+        ext = leaf.extensions.get_extension_for_oid(AAGUID_OID)
+    except x509.ExtensionNotFound:
+        return
+    # The value is a DER OCTET STRING of exactly the 16-byte AAGUID, and the extension is not critical.
+    if ext.critical or ext.value.value != b"\x04\x10" + (data.aaguid or b""):
+        raise PasskeyError("attestation certificate names another authenticator model, or marks the model critical")
+
+
+def _can_issue(cert: x509.Certificate) -> bool:
+    try:
+        if not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
             return False
+    except x509.ExtensionNotFound:
+        return False
+    try:
+        if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+            return False
+    except x509.ExtensionNotFound:
+        pass
+    return _in_date(cert)
+
+
+def _issued_by(cert: x509.Certificate, issuer: x509.Certificate) -> bool:
+    if not _can_issue(issuer):
+        return False
+    try:
+        cert.verify_directly_issued_by(issuer)
+    except (ValueError, TypeError, InvalidSignature):
+        return False
+    return True
+
+
+def _chains(chain: list[x509.Certificate], roots: list[x509.Certificate]) -> bool:
+    """True when the chain leads to one of the vendor roots the operator installed.
+
+    Every issuer must be a certificate authority (with keyCertSign when it
+    states key usage) inside its validity window, and so must the root.
+    """
+    if not all(_issued_by(cert, issuer) for cert, issuer in zip(chain, chain[1:])):
+        return False
     last = chain[-1]
-    for root in roots:
-        if last == root:
-            return True
-        try:
-            last.verify_directly_issued_by(root)
-            return True
-        except (ValueError, TypeError, InvalidSignature):
-            continue
-    return False
+    # An installed certificate equal to the top of the chain counts: a vendor root sent in x5c, or one leaf pinned on purpose.
+    return any((last == root and (len(chain) == 1 or _can_issue(root))) or _issued_by(last, root) for root in roots)
 
 
 def attestation_roots() -> list[x509.Certificate]:
@@ -435,46 +541,151 @@ def home() -> Path:
     return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
 
 
+def admin_path() -> Path:
+    """The administrator's settings file, which the operator cannot write when the system enforces ownership."""
+    if os.name == "nt":  # pragma: no cover - the path only; Windows runs are manual
+        return Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Knight" / "knight.toml"
+    return Path("/etc/knight/knight.toml")
+
+
+# Who must own the administrator's file and its folder. A module constant so tests can stand in for root.
+ROOT_UID = 0
+
+
+def _admin_secure(path: Path) -> str | None:
+    """Why the administrator's file cannot be trusted, or None. On Windows ownership is not checked (documented)."""
+    if os.name == "nt":  # pragma: no cover - Windows runs are manual
+        return None
+    for level in (path, path.parent):
+        st = level.stat()
+        if st.st_uid != ROOT_UID:
+            return f"{level} is not owned by root"
+        if st.st_mode & 0o022:
+            return f"{level} is writable by its group or by everyone"
+    return None
+
+
 @dataclass(frozen=True)
 class Settings:
-    """The setup mode and passkey policy from `$KNIGHT_HOME/knight.toml` (decision 0011 records `mode` there)."""
+    """The setup mode and passkey policy (decision 0011 records `mode` in knight.toml).
+
+    `admin` is true when the mode came from the administrator's file, and
+    `approvers` lists the credential IDs that file allows, if it lists any.
+    """
 
     mode: str = "solo"
     required: bool = False
     device_bound: bool = False
     allow_synced: bool = False
     allow_key_file: bool = False
+    admin: bool = False
+    approvers: tuple[str, ...] = ()
 
     def summary(self) -> dict[str, Any]:
-        return {"mode": self.mode, "required": self.required, "device_bound": self.device_bound, "allow_synced": self.allow_synced, "allow_key_file": self.allow_key_file}
+        return {
+            "mode": self.mode,
+            "required": self.required,
+            "device_bound": self.device_bound,
+            "allow_synced": self.allow_synced,
+            "allow_key_file": self.allow_key_file,
+            "from_admin_file": self.admin,
+            "admin_approvers": list(self.approvers),
+        }
 
 
-def settings() -> Settings:
-    """Read the setup mode. No file means solo with no passkey requirement. Enterprise requires device-bound passkeys unless relaxed."""
-    path = home() / "knight.toml"
+def _read_toml(path: Path) -> dict[str, Any] | None:
     if not path.exists():
-        return Settings()
+        return None
     try:
-        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise PasskeyError(f"cannot read {path}: {exc}") from exc
+
+
+def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str, Any]]:
     mode = doc.get("mode", "solo")
     if mode not in MODES:
         raise PasskeyError(f"{path}: mode {mode!r} is not solo, team or enterprise")
     table = doc.get("passkeys", {})
-    known = {"required", "device_bound", "allow_synced", "allow_key_file"}
-    if not isinstance(table, dict) or set(table) - known or not all(isinstance(v, bool) for v in table.values()):
-        raise PasskeyError(f"{path}: [passkeys] takes only true or false for {', '.join(sorted(known))}")
-    if mode != "enterprise" and (table.get("allow_synced") or table.get("allow_key_file")):
-        raise PasskeyError(f"{path}: allow_synced and allow_key_file relax enterprise mode only")
-    enterprise = mode == "enterprise"
+    flags = {"required", "device_bound", "allow_synced", "allow_key_file"}
+    if not isinstance(table, dict) or set(table) - flags - ({"approvers"} if admin else set()) or not all(isinstance(table[k], bool) for k in set(table) & flags):
+        raise PasskeyError(f"{path}: [passkeys] takes only true or false for {', '.join(sorted(flags))}" + (" and an approvers list" if admin else ""))
+    if "approvers" in table and (not isinstance(table["approvers"], list) or not all(isinstance(c, str) and c for c in table["approvers"])):
+        raise PasskeyError(f"{path}: [passkeys] approvers is a list of credential IDs")
+    if (table.get("allow_synced") or table.get("allow_key_file")) and not (admin and mode == "enterprise"):
+        raise PasskeyError(f"{path}: allow_synced and allow_key_file relax enterprise mode, and only in the administrator's file {admin_path()}")
+    return mode, table
+
+
+def settings() -> Settings:
+    """Read the setup mode.
+
+    The administrator's file wins: when it says enterprise, nothing in the
+    operator's `$KNIGHT_HOME/knight.toml` changes that, and only it may relax
+    enterprise rules or list the allowed approvers. Without it, the operator's
+    file sets the mode and may only tighten. No file at all means solo with
+    no passkey requirement.
+    """
+    path = admin_path()
+    admin_doc = _read_toml(path)
+    if admin_doc is not None:
+        why = _admin_secure(path)
+        if why:
+            raise PasskeyError(f"refusing the administrator's settings: {why}")
+        mode, table = _table(path, admin_doc, admin=True)
+        if mode == "enterprise":
+            return Settings(
+                mode,
+                required=True,
+                device_bound=not table.get("allow_synced", False),
+                allow_synced=table.get("allow_synced", False),
+                allow_key_file=table.get("allow_key_file", False),
+                admin=True,
+                approvers=tuple(table.get("approvers", [])),
+            )
+    user_path = home() / "knight.toml"
+    user_doc = _read_toml(user_path) or {}
+    user_mode, user_table = _table(user_path, user_doc, admin=False)
+    if admin_doc is not None:
+        # A solo or team administrator file sets the mode and its floor; the operator may only tighten it.
+        return Settings(
+            mode,
+            required=table.get("required", False) or user_table.get("required", False),
+            device_bound=table.get("device_bound", False) or user_table.get("device_bound", False),
+            admin=True,
+            approvers=tuple(table.get("approvers", [])),
+        )
+    enterprise = user_mode == "enterprise"
     return Settings(
-        mode,
-        required=enterprise or table.get("required", False),
-        device_bound=(enterprise and not table.get("allow_synced", False)) or table.get("device_bound", False),
-        allow_synced=table.get("allow_synced", False),
-        allow_key_file=table.get("allow_key_file", False),
+        user_mode,
+        required=enterprise or user_table.get("required", False),
+        device_bound=enterprise or user_table.get("device_bound", False),
     )
+
+
+def record_policy(engagement: str, current: Settings, force: bool = False) -> None:
+    """Write the settings in force into the engagement's audit chain when they differ from the last ones recorded.
+
+    Recorded once passkeys are in play for the engagement (`force`) or the
+    settings are not the defaults. The first record is `passkey_policy`;
+    every later change is `passkey_policy_changed`, so a relaxed setting
+    leaves a trace in any engagement that uses passkeys.
+    """
+    # Imported here: audit imports approval, which imports this module.
+    from knight import audit
+
+    if not force and current == Settings():
+        # Nothing to protect and nothing relaxed: an engagement with no passkey under default settings writes nothing.
+        return
+    summary = current.summary()
+    digest = digest_json(summary)
+    text = audit.read_text(engagement)
+    entries = audit.verified_entries(text) if text else []
+    last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
+    if last is not None and last["data"].get("sha256") == digest:
+        return
+    kind = "passkey_policy" if last is None else "passkey_policy_changed"
+    audit.append(engagement, kind, {"settings": summary, "sha256": digest, "previous": last["data"].get("sha256") if last else None})
 
 
 # --- scope policy --------------------------------------------------------------
@@ -505,15 +716,20 @@ def scope_problems(scope: dict[str, Any], current: Settings) -> list[str]:
     if current.required and not listed:
         problems.append(f"{current.mode} mode requires a passkey: add one with knight approver add")
     if current.mode == "enterprise" and ED25519 in signers and listed and not current.allow_key_file:
-        problems.append("enterprise mode does not accept key file approvals; remove ed25519 from approval_signers or relax it with [passkeys] allow_key_file in knight.toml")
+        problems.append(f"enterprise mode does not accept key file approvals; remove ed25519 from approval_signers, or an administrator sets allow_key_file in {admin_path()}")
     for a in listed:
         if current.device_bound and a.get("synced"):
             problems.append(f"approver {a.get('name')!r} is a synced passkey; {current.mode} mode here takes device-bound passkeys only")
         if scope.get("require_attestation") and not (a.get("attestation") or {}).get("chain_verified"):
             problems.append(f"approver {a.get('name')!r} has no attestation chained to a vendor root, and the scope requires one")
+        if current.approvers and a.get("credential_id") not in current.approvers:
+            problems.append(f"approver {a.get('name')!r} is not on the administrator's approver list")
     ids = [a.get("credential_id") for a in listed]
     if len(set(ids)) != len(ids):
         problems.append("an approver credential is listed twice")
+    names = [str(a.get("name")).casefold() for a in listed]
+    if len(set(names)) != len(names):
+        problems.append("two approvers share a name; give each passkey its own name so a summary cannot hide one behind another")
     return problems
 
 
@@ -524,9 +740,14 @@ def pin_path() -> Path:
     return home() / "approvers.pin"
 
 
-def _pinned_form(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def pin_key(engagement: str) -> str:
+    """Engagement IDs are compared without case: on macOS and Windows, LAB-001 and lab-001 name the same files."""
+    return engagement.casefold()
+
+
+def pinned_form(listed: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """What the pin keeps of each approver: enough to verify its signature and nothing about the person."""
-    return sorted(({k: a.get(k) for k in ("name", "credential_id", "public_key", "alg", "rp_id")} for a in listed), key=lambda a: str(a["credential_id"]))
+    return sorted(({k: a.get(k) for k in ("name", "credential_id", "public_key", "alg", "rp_id", "synced")} for a in listed), key=lambda a: str(a["credential_id"]))
 
 
 def read_pins() -> dict[str, Any]:
@@ -537,22 +758,24 @@ def read_pins() -> dict[str, Any]:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise PasskeyError(f"cannot read {path}: {exc}; Knight never guesses a pin, start a new engagement ID if it is lost") from exc
-    if not isinstance(doc, dict) or not all(isinstance(v, list) for v in doc.values()):
+    shape = ("engagement", "approvers", "scope_sha256")
+    if not isinstance(doc, dict) or not all(isinstance(v, dict) and set(v) == set(shape) and isinstance(v["approvers"], list) for v in doc.values()):
         raise PasskeyError(f"{path} is not a pin file")
     return doc
 
 
-def pinned(engagement: str) -> list[dict[str, Any]] | None:
-    return read_pins().get(engagement)
+def pinned(engagement: str) -> dict[str, Any] | None:
+    """The pin for an engagement: its exact ID, approvers, and the SHA-256 of the latest scope a passkey signed."""
+    return read_pins().get(pin_key(engagement))
 
 
-def write_pin(engagement: str, listed: list[dict[str, Any]]) -> None:
-    """Pin an engagement's approvers, or drop the pin when the list is empty. The file is readable by its owner only."""
+def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str = "") -> None:
+    """Pin an engagement's approvers and latest scope, or drop the pin when the list is empty. Readable by its owner only."""
     pins = read_pins()
     if listed:
-        pins[engagement] = _pinned_form(listed)
+        pins[pin_key(engagement)] = {"engagement": engagement, "approvers": pinned_form(listed), "scope_sha256": scope_sha256}
     else:
-        pins.pop(engagement, None)
+        pins.pop(pin_key(engagement), None)
     path = pin_path()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -563,13 +786,25 @@ def write_pin(engagement: str, listed: list[dict[str, Any]]) -> None:
     os.replace(tmp, path)
 
 
+def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+    """Approvers a scope adds to and removes from its pin, as name and credential ID prefix."""
+    if pin is None:
+        return [], []
+    now = {a.get("credential_id"): a for a in listed}
+    before = {a.get("credential_id"): a for a in pin["approvers"]}
+    show = lambda a: f"{a.get('name')} ({str(a.get('credential_id'))[:12]})"  # noqa: E731
+    return [show(now[c]) for c in sorted(set(now) - set(before), key=str)], [show(before[c]) for c in sorted(set(before) - set(now), key=str)]
+
+
 def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current: Settings | None = None, moving: bool = False) -> Verified | None:
     """Check a scope's passkey signature against its approvers and the pin.
 
     Returns what verified, or None for a scope with no approvers and no pin,
     which keeps the key file alone. `moving` is for `knight scope sign`,
-    which may change the approvers once a pinned approver signs; verify
-    accepts a scope only while its approvers match the pin.
+    which may change the approvers once a pinned approver signs. Verify
+    accepts a pinned engagement's scope only while its approvers match the
+    pin and it is the latest scope a passkey signed, so an older copy put
+    back on disk is refused.
     """
     current = current or settings()
     problems = scope_problems(scope, current)
@@ -578,17 +813,22 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
     engagement = str(scope.get("engagement"))
     listed = approvers(scope)
     pin = pinned(engagement)
+    if pin is not None and pin["engagement"] != engagement:
+        raise PasskeyError(f"engagement ID {engagement!r} differs only by case from the pinned {pin['engagement']!r}")
     if not listed and pin is None:
         return None
     if assertion is None:
         raise PasskeyError("the scope lists approvers (or had them pinned) but carries no passkey signature; sign it with knight scope sign")
-    if pin is not None:
-        # Only a pinned approver speaks for the engagement, whatever the new list says.
-        verified = verify_assertion(assertion, document, pin)
-        if _pinned_form(listed) != pin and not moving:
-            raise PasskeyError("the scope's approvers differ from the ones pinned for this engagement; a pinned approver must confirm the change with knight scope sign")
-        return verified
-    return verify_assertion(assertion, document, listed)
+    signers = pin["approvers"] if pin is not None else listed
+    verified = verify_assertion(assertion, document, signers, current.device_bound)
+    if current.approvers and verified.credential_id not in current.approvers:
+        raise PasskeyError(f"passkey {verified.name!r} is not on the administrator's approver list")
+    if pin is not None and not moving:
+        if pinned_form(listed) != pin["approvers"]:
+            raise PasskeyError("the scope's approvers differ from the ones pinned for this engagement; a pinned approver must confirm the change with knight scope sign --change-approvers")
+        if hashlib.sha256(document).hexdigest() != pin["scope_sha256"]:
+            raise PasskeyError("this is not the latest scope a passkey signed for this engagement; an older or edited copy is refused, sign the one you mean with knight scope sign")
+    return verified
 
 
 # --- approvals and batches -----------------------------------------------------
@@ -611,7 +851,10 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
         return {"kind": ED25519, "signature_sha256": digest_json({"ed25519": doc.get("signature")})}
     if WEBAUTHN not in signers:
         raise PasskeyError("this scope does not take passkey signatures on approvals")
-    checked = verify_assertion(assertion, document, listed)
+    current = settings()
+    checked = verify_assertion(assertion, document, listed, current.device_bound)
+    if current.approvers and checked.credential_id not in current.approvers:
+        raise PasskeyError(f"passkey {checked.name!r} is not on the administrator's approver list")
     return {
         "kind": WEBAUTHN,
         "credential_id": checked.credential_id,

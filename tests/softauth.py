@@ -137,20 +137,43 @@ class SoftAuthenticator:
         return lambda document, approvers, summary: self.assertion(document)
 
 
-def certificate(subject: str, key: Any, issuer: tuple[str, Any] | None = None, aaguid: bytes | None = None, ca: bool = False) -> x509.Certificate:
-    """A certificate for attestation tests, self-signed unless an issuer name and key are given."""
+def certificate(
+    subject: str,
+    key: Any,
+    issuer: tuple[str, Any] | None = None,
+    aaguid: bytes | None = None,
+    ca: bool = False,
+    ou: str | None = "auto",
+    days: tuple[int, int] = (-1, 30),
+    critical_aaguid: bool = False,
+    key_usage: bool | None = None,
+    basic: bool = True,
+) -> x509.Certificate:
+    """A certificate for attestation tests, self-signed unless an issuer name and key are given.
+
+    A leaf gets the subject OU WebAuthn requires and a certificate authority
+    gets none, unless `ou` says otherwise (None for no OU).
+    """
+    if ou == "auto":
+        ou = None if ca else "Authenticator Attestation"
     issuer_name, issuer_key = issuer or (subject, key)
     now = datetime.datetime.now(datetime.UTC)
     builder = (
         x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)] + ([] if ou is None else [x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou)])))
         .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)]))
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=30))
-        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        .not_valid_before(now + datetime.timedelta(days=days[0]))
+        .not_valid_after(now + datetime.timedelta(days=days[1]))
     )
+    if basic:
+        builder = builder.add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+    if key_usage is not None:
+        builder = builder.add_extension(
+            x509.KeyUsage(digital_signature=True, content_commitment=False, key_encipherment=False, data_encipherment=False, key_agreement=False, key_cert_sign=key_usage, crl_sign=key_usage, encipher_only=False, decipher_only=False),
+            critical=True,
+        )
     if aaguid is not None:
-        builder = builder.add_extension(x509.UnrecognizedExtension(passkey.AAGUID_OID, b"\x04\x10" + aaguid), critical=False)
+        builder = builder.add_extension(x509.UnrecognizedExtension(passkey.AAGUID_OID, b"\x04\x10" + aaguid), critical=critical_aaguid)
     return builder.sign(issuer_key, hashes.SHA256())
