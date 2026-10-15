@@ -40,30 +40,32 @@ def tiers(**fills):
 
 
 OLLAMA = f'''description = "a laptop"
+status = "to be filled by the benchmark"
 [[tier.cpu_laptop.models]]
 name = "Small Model"
 license = "Apache-2.0"
 gated = false
 parameters = "8B"
 download_gb = 5.2
-runners = ["ollama", "lm_studio"]
+runners = ["ollama"]
 benchmark = "not yet benchmarked"
 [tier.cpu_laptop.models.source]
 ollama = "small-model:8b@sha256:{DIGEST}"
 '''
 
 
-def hf(files=None, gated="true", rev=REV, repo="org/model"):
+def hf(files=None, gated="true", rev=REV, repo="org/model", runners='["vllm", "sglang"]'):
     files = files or {"model.safetensors": DIGEST}
     listed = ", ".join(f'"{k}" = "{v}"' for k, v in files.items())
     return f'''description = "a server"
+status = "to be filled by the benchmark"
 [[tier.single_gpu.models]]
 name = "Big Model"
 license = "Llama Community License"
 gated = {gated}
 parameters = "70B"
 download_gb = 40
-runners = ["vllm", "sglang"]
+runners = {runners}
 benchmark = "not yet benchmarked"
 [tier.single_gpu.models.source]
 huggingface = "{repo}"
@@ -78,7 +80,9 @@ def test_the_shipped_list_passes(check):
 
 def test_pinned_ollama_and_hugging_face_entries_pass(check):
     assert check(tiers(cpu_laptop=OLLAMA, single_gpu=hf())) == []
-    assert check(tiers(single_gpu=hf(files={"model-q4.gguf": DIGEST}, gated="false"))) == []
+    assert check(tiers(single_gpu=hf(files={"Q4_K_M/model-00001-of-00002.gguf": DIGEST, "Q4_K_M/model-00002-of-00002.gguf": DIGEST}, gated="false", runners='["ollama", "lm_studio"]'))) == []
+    side = {"model-00001-of-00002.safetensors": DIGEST, "model-00002-of-00002.safetensors": DIGEST, "model.safetensors.index.json": DIGEST, "config.json": DIGEST, "tokenizer.model": DIGEST}
+    assert check(tiers(single_gpu=hf(files=side))) == []
 
 
 @pytest.mark.parametrize(
@@ -86,6 +90,8 @@ def test_pinned_ollama_and_hugging_face_entries_pass(check):
     [
         ("format = 1\n[tier.cpu_laptop\n", "config/models.toml: cannot be read"),
         ("format = 2\n[tier.cpu_laptop]\n", "must hold exactly format = 1 and the [tier] tables"),
+        ("format = true\n[tier.cpu_laptop]\n", "must hold exactly format = 1 and the [tier] tables"),
+        ("format = 1.0\n[tier.cpu_laptop]\n", "must hold exactly format = 1 and the [tier] tables"),
         ("format = 1\nextra = 1\n[tier.cpu_laptop]\n", "must hold exactly format = 1 and the [tier] tables"),
         ("format = 1\n[tier.cpu_laptop]\ndescription = \"x\"\n", "tiers must be exactly cpu_laptop, apple_silicon, single_gpu, multi_gpu"),
         ("format = 1\ntier = 3\n", "tiers must be exactly"),
@@ -100,7 +106,8 @@ def test_the_file_shape_is_checked(check, text, expected):
     [
         ('description = "x"\nstatus = "to be filled by the benchmark"\ncolour = "red"', "may hold only description, status and models"),
         ('status = "to be filled by the benchmark"', "[tier.cpu_laptop] needs a description"),
-        ('description = "x"', 'lists no model, so its status must say "to be filled by the benchmark"'),
+        ('description = "x"', 'has no benchmarked model, so its status must say "to be filled by the benchmark"'),
+        ('description = "x"\nstatus = 3', "status must be text"),
         ('description = "x"\nmodels = 3', "models must be a list of tables"),
     ],
 )
@@ -115,20 +122,28 @@ def test_a_tier_that_is_not_a_table_is_refused(check):
 
 
 def test_a_model_listed_twice_is_refused(check):
-    twice = OLLAMA + OLLAMA.split("\n", 1)[1]
+    twice = OLLAMA + OLLAMA[OLLAMA.index("[[tier"):]
     assert check(tiers(cpu_laptop=twice)) == ["config/models.toml: [tier.cpu_laptop] lists Small Model twice"]
 
 
 @pytest.mark.parametrize(
     "change, expected",
     [
-        (("gated = false\n", ""), "must hold exactly benchmark, download_gb, gated, license, name, parameters, runners, source"),
+        (("gated = false\n", ""), "fields: missing gated"),
+        (("gated = false\n", "gated = false\ncolour = 1\n"), "fields: unknown colour"),
+        (('parameters = "8B"', 'parameters = "lots"'), "parameters must give a size"),
+        (("download_gb = 5.2", "download_gb = nan"), "download_gb must be a positive number"),
+        (("download_gb = 5.2", "download_gb = inf"), "download_gb must be a positive number"),
+        (('runners = ["ollama"]', 'runners = [["ollama"]]'), "runners must list some of"),
+        (('runners = ["ollama"]', 'runners = ["ollama", "ollama"]'), "each once"),
+        (('runners = ["ollama"]', 'runners = ["vllm"]'), "runners vllm cannot all load ollama tag weights; use ollama"),
+        ((f"small-model:8b@sha256:{DIGEST}", f"user/model:8b@sha256:{DIGEST}"), "source ollama must be a library tag pinned by digest"),
         (('license = "Apache-2.0"', 'license = ""'), "license must be text"),
         (("gated = false", 'gated = "no"'), "gated must be true or false"),
         (("download_gb = 5.2", "download_gb = 0"), "download_gb must be a positive number"),
         (("download_gb = 5.2", "download_gb = true"), "download_gb must be a positive number"),
-        (('runners = ["ollama", "lm_studio"]', 'runners = ["llamafile"]'), "runners must list some of lm_studio, ollama, sglang, vllm"),
-        (('runners = ["ollama", "lm_studio"]', "runners = []"), "runners must list some of"),
+        (('runners = ["ollama"]', 'runners = ["llamafile"]'), "runners must list some of lm_studio, ollama, sglang, vllm"),
+        (('runners = ["ollama"]', "runners = []"), "runners must list some of"),
         ((f"@sha256:{DIGEST}", ":latest"), "source ollama must be a library tag pinned by digest"),
         (("gated = false", "gated = true"), "is gated, which only a Hugging Face model can be"),
         ((f'ollama = "small-model:8b@sha256:{DIGEST}"', 'url = "https://example.com"'), "source must be either ollama alone, or huggingface with revision and files"),
@@ -146,7 +161,7 @@ def test_each_model_field_is_checked(check, change, expected):
 
 def test_a_model_that_is_not_a_table_is_refused(check):
     body = 'description = "x"\nmodels = ["one"]'
-    assert "model 1 must hold exactly" in check(tiers(cpu_laptop=body))[0]
+    assert "model 1 must be a table" in " ".join(check(tiers(cpu_laptop=body)))
 
 
 @pytest.mark.parametrize(
@@ -154,7 +169,18 @@ def test_a_model_that_is_not_a_table_is_refused(check):
     [
         ({"files": {"pytorch_model.bin": DIGEST}}, "lists pytorch_model.bin, a pickle format that can run code when loaded"),
         ({"files": {"model.ckpt": DIGEST}}, "a pickle format"),
-        ({"files": {"config.json": DIGEST}}, "lists config.json; only safetensors and GGUF weights are listed"),
+        ({"files": {"config.json": DIGEST}}, "must list weights in exactly one format"),
+        ({"files": {"a.safetensors": DIGEST, "b.gguf": DIGEST}}, "must list weights in exactly one format"),
+        ({"files": {"model.safetensors": DIGEST, "run.py": DIGEST}}, "lists run.py; list safetensors or GGUF weights and the JSON, text or tokenizer files"),
+        ({"files": {"model.PT": DIGEST}}, "a pickle format"),
+        ({"files": {"../../etc/model.safetensors": DIGEST}}, "must be a relative path of plain names"),
+        ({"files": {"/etc/model.gguf": DIGEST}}, "must be a relative path of plain names"),
+        ({"files": {"..gguf": DIGEST}}, "must be a relative path of plain names"),
+        ({"files": {".gguf": DIGEST}}, "must be a relative path of plain names"),
+        ({"files": {"x\\\\y.gguf": DIGEST}}, "must be a relative path of plain names"),
+        ({"files": {"model.gguf": DIGEST}}, "runners vllm, sglang cannot all load gguf weights; use lm_studio, ollama"),
+        ({"repo": "org/model."}, "source huggingface must name <org>/<repo>"),
+        ({"repo": "org/model--x"}, "source huggingface must name <org>/<repo>"),
         ({"files": {"model.safetensors": "abc"}}, "file model.safetensors needs its SHA-256"),
         ({"rev": "main"}, "source revision must be a 40-character commit hash"),
         ({"repo": "just-a-name"}, "source huggingface must name <org>/<repo>"),
@@ -168,3 +194,10 @@ def test_hugging_face_sources_are_pinned_and_free_of_pickle(check, kwargs, expec
 def test_a_hugging_face_source_with_no_files_is_refused(check):
     body = hf().replace('files = { "model.safetensors" = "' + DIGEST + '" }', "files = {}")
     assert any("source files must map each file name to its SHA-256" in e for e in check(tiers(single_gpu=body)))
+
+
+def test_a_tier_with_unmeasured_models_keeps_the_unfilled_status(check):
+    unfilled = 'status = "to be filled by the benchmark"\n'
+    assert check(tiers(cpu_laptop=OLLAMA.replace(unfilled, ""))) == ['config/models.toml: [tier.cpu_laptop] has no benchmarked model, so its status must say "to be filled by the benchmark"']
+    measured = OLLAMA.replace(unfilled, "").replace('benchmark = "not yet benchmarked"', 'benchmark = "promptfoo 2026-11: 48 of 50 assertions"')
+    assert check(tiers(cpu_laptop=measured)) == []

@@ -13,6 +13,7 @@ import datetime as dt
 import hashlib
 import html
 import json
+import math
 import re
 import subprocess
 import sys
@@ -330,13 +331,26 @@ def check_authorization_data(errors: list[str], warnings: list[str], strict: boo
 
 MODEL_TIERS = ("cpu_laptop", "apple_silicon", "single_gpu", "multi_gpu")
 UNFILLED = "to be filled by the benchmark"
+UNMEASURED = "not yet benchmarked"
 MODEL_KEYS = {"name", "license", "gated", "parameters", "download_gb", "runners", "benchmark", "source"}
 RUNNERS = {"ollama", "lm_studio", "vllm", "sglang"}
+# Which runners load which weights: Ollama pulls its own library tags, GGUF suits Ollama and LM Studio,
+# safetensors suits vLLM and SGLang.
+SERVES = {"ollama_tag": {"ollama"}, ".gguf": {"ollama", "lm_studio"}, ".safetensors": {"vllm", "sglang"}}
 WEIGHTS = (".safetensors", ".gguf")
+# The small files a runner reads beside the weights; none of them runs code when loaded.
+SIDE_FILES = (".json", ".txt", ".model")
 # Loading these can run code, and scanners have been bypassed (decision 0017).
-PICKLE = (".bin", ".pt", ".pth", ".ckpt", ".pkl")
-OLLAMA_PIN = re.compile(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
-HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+PICKLE = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle")
+OLLAMA_PIN = re.compile(r"[a-z0-9][a-z0-9._-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
+HF_PART = r"[A-Za-z0-9](?:[A-Za-z0-9_]|[.-](?![.-])){0,94}[A-Za-z0-9]"
+HF_REPO = re.compile(rf"{HF_PART}/{HF_PART}")
+FILE_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _difference(have: set, want: set) -> str:
+    missing, extra = sorted(want - have), sorted(have - want)
+    return "; ".join(x for x in (f"missing {', '.join(missing)}" if missing else "", f"unknown {', '.join(extra)}" if extra else "") if x)
 
 
 def check_models(errors: list[str]) -> None:
@@ -347,7 +361,7 @@ def check_models(errors: list[str]) -> None:
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         errors.append(f"{where}: cannot be read: {exc}")
         return
-    if set(doc) != {"format", "tier"} or doc["format"] != 1:
+    if set(doc) != {"format", "tier"} or type(doc["format"]) is not int or doc["format"] != 1:
         errors.append(f"{where}: must hold exactly format = 1 and the [tier] tables")
         return
     tiers = doc["tier"]
@@ -362,12 +376,15 @@ def check_models(errors: list[str]) -> None:
             continue
         if not isinstance(tier.get("description"), str) or not tier["description"].strip():
             errors.append(f"{at} needs a description")
+        if "status" in tier and (not isinstance(tier["status"], str) or not tier["status"].strip()):
+            errors.append(f"{at} status must be text")
         models = tier.get("models", [])
         if not isinstance(models, list):
             errors.append(f"{at} models must be a list of tables")
             continue
-        if not models and tier.get("status") != UNFILLED:
-            errors.append(f"{at} lists no model, so its status must say \"{UNFILLED}\"")
+        measured = [m for m in models if isinstance(m, dict) and isinstance(m.get("benchmark"), str) and m["benchmark"].strip() and m["benchmark"] != UNMEASURED]
+        if not measured and tier.get("status") != UNFILLED:
+            errors.append(f"{at} has no benchmarked model, so its status must say \"{UNFILLED}\"")
         names = [m.get("name") for m in models if isinstance(m, dict)]
         for dup in sorted({n for n in names if isinstance(n, str) and names.count(n) > 1}):
             errors.append(f"{at} lists {dup} twice")
@@ -376,44 +393,73 @@ def check_models(errors: list[str]) -> None:
 
 
 def check_model(errors: list[str], at: str, m: object) -> None:
-    if not isinstance(m, dict) or set(m) != MODEL_KEYS:
-        errors.append(f"{at} must hold exactly {', '.join(sorted(MODEL_KEYS))}")
+    if not isinstance(m, dict):
+        errors.append(f"{at} must be a table")
         return
-    for key in ("name", "license", "parameters", "benchmark"):
+    if set(m) != MODEL_KEYS:
+        errors.append(f"{at} fields: {_difference(set(m), MODEL_KEYS)}")
+        return
+    for key in ("name", "license", "benchmark"):
         if not isinstance(m[key], str) or not m[key].strip():
             errors.append(f"{at} {key} must be text")
+    if not isinstance(m["parameters"], str) or not re.search(r"[0-9]", m["parameters"]):
+        errors.append(f"{at} parameters must give a size, such as 8B")
     if not isinstance(m["gated"], bool):
         errors.append(f"{at} gated must be true or false")
-    if isinstance(m["download_gb"], bool) or not isinstance(m["download_gb"], (int, float)) or m["download_gb"] <= 0:
+    size = m["download_gb"]
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or not math.isfinite(size) or size <= 0:
         errors.append(f"{at} download_gb must be a positive number")
-    if not isinstance(m["runners"], list) or not m["runners"] or not set(m["runners"]) <= RUNNERS:
-        errors.append(f"{at} runners must list some of {', '.join(sorted(RUNNERS))}")
+    runners = m["runners"]
+    if not isinstance(runners, list) or not runners or not all(isinstance(r, str) for r in runners) or not set(runners) <= RUNNERS or len(set(runners)) != len(runners):
+        errors.append(f"{at} runners must list some of {', '.join(sorted(RUNNERS))}, each once")
+        runners = None
     src = m["source"]
     if not isinstance(src, dict):
         errors.append(f"{at} source must be a table")
-    elif set(src) == {"ollama"}:
+        return
+    if set(src) == {"ollama"}:
         if not isinstance(src["ollama"], str) or not OLLAMA_PIN.fullmatch(src["ollama"]):
             errors.append(f"{at} source ollama must be a library tag pinned by digest, <name>:<tag>@sha256:<64 hex>")
         if m["gated"] is True:
             errors.append(f"{at} is gated, which only a Hugging Face model can be")
+        kind = "ollama_tag"
     elif set(src) == {"huggingface", "revision", "files"}:
         if not isinstance(src["huggingface"], str) or not HF_REPO.fullmatch(src["huggingface"]):
-            errors.append(f"{at} source huggingface must name <org>/<repo>")
+            errors.append(f"{at} source huggingface must name <org>/<repo> as Hugging Face spells them")
         if not isinstance(src["revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", src["revision"]):
             errors.append(f"{at} source revision must be a 40-character commit hash")
-        files = src["files"]
-        if not isinstance(files, dict) or not files:
-            errors.append(f"{at} source files must map each file name to its SHA-256")
-            return
-        for fname, digest in files.items():
-            if fname.lower().endswith(PICKLE):
-                errors.append(f"{at} lists {fname}, a pickle format that can run code when loaded; list safetensors or GGUF only")
-            elif not fname.lower().endswith(WEIGHTS):
-                errors.append(f"{at} lists {fname}; only safetensors and GGUF weights are listed")
-            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-                errors.append(f"{at} file {fname} needs its SHA-256, 64 lower-case hex characters")
+        kind = check_files(errors, at, src["files"])
     else:
         errors.append(f"{at} source must be either ollama alone, or huggingface with revision and files")
+        return
+    if runners and kind and not set(runners) <= SERVES[kind]:
+        errors.append(f"{at} runners {', '.join(runners)} cannot all load {kind.lstrip('.').replace('_', ' ')} weights; use {', '.join(sorted(SERVES[kind]))}")
+
+
+def check_files(errors: list[str], at: str, files: object) -> str | None:
+    """Each file a relative path inside the repository with its SHA-256; one weight format per entry. Returns that format."""
+    if not isinstance(files, dict) or not files:
+        errors.append(f"{at} source files must map each file name to its SHA-256")
+        return None
+    formats = set()
+    for fname, digest in files.items():
+        parts = fname.split("/")
+        if "\\" in fname or not all(FILE_PART.fullmatch(p) and not set(p) <= {"."} for p in parts) or any(".." in p for p in parts):
+            errors.append(f"{at} file {fname!r} must be a relative path of plain names, with no .. and no backslash")
+            continue
+        low = fname.lower()
+        if low.endswith(PICKLE):
+            errors.append(f"{at} lists {fname}, a pickle format that can run code when loaded; list safetensors or GGUF weights")
+        elif low.endswith(WEIGHTS):
+            formats.add(next(w for w in WEIGHTS if low.endswith(w)))
+        elif not low.endswith(SIDE_FILES):
+            errors.append(f"{at} lists {fname}; list safetensors or GGUF weights and the JSON, text or tokenizer files beside them")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            errors.append(f"{at} file {fname} needs its SHA-256, 64 lower-case hex characters")
+    if len(formats) != 1:
+        errors.append(f"{at} must list weights in exactly one format, safetensors or GGUF")
+        return None
+    return formats.pop()
 
 
 def check_workflows(errors: list[str]) -> None:
