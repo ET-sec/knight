@@ -425,16 +425,27 @@ def test_an_answer_that_does_not_verify_is_never_taken():
 
 def test_the_reply_is_sent_before_the_command_is_told(monkeypatch):
     """Lesson K5: when the command learns of the answer, the browser's reply is already written."""
+    events = []
+    made = relay.Relay._handler
+
+    def recording(self):
+        handler = made(self)
+
+        class Recorded(handler):
+            def _send(self, *args, **kwargs):
+                super()._send(*args, **kwargs)
+                events.append("reply written")
+
+        return Recorded
+
+    # The order is taken on the server side, so a slow loopback cannot make the test fail or pass by luck.
+    monkeypatch.setattr(relay.Relay, "_handler", recording)
     r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
     client = relay.socket.create_connection(("127.0.0.1", r.port))
-    seen = {}
 
     class Spy(threading.Event):
         def set(self):
-            try:
-                seen["reply"] = client.recv(4096, relay.socket.MSG_PEEK | relay.socket.MSG_DONTWAIT)
-            except BlockingIOError:
-                seen["reply"] = b""
+            events.append("command told")
             super().set()
 
     r.done = Spy()
@@ -444,8 +455,11 @@ def test_the_reply_is_sent_before_the_command_is_told(monkeypatch):
         client.sendall(f"POST /{r.token}/result HTTP/1.1\r\nHost: localhost:{r.port}\r\nOrigin: {r.origin}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
 
     assert r.wait(open_browser) == {"credential_id": "a"}
+    client.settimeout(5)
+    reply = client.recv(4096)
     client.close()
-    assert seen["reply"].startswith(b"HTTP/1.0 200")
+    assert events == ["reply written", "command told"]
+    assert reply.startswith(b"HTTP/1.0 200")
 
 
 def test_summaries_are_shown_with_control_characters_escaped(monkeypatch, capsys):

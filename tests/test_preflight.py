@@ -60,7 +60,7 @@ def test_knight_plan_names_the_ranks_that_need_a_signature(home, tmp_path, keys,
     path = signed(tmp_path, keys)
     monkeypatch.setattr(plan, "preflight", lambda doc, verified, prover=None: {"policy_sha256": "x", "candidates_allowed": 0, "needs_signature": [1]})
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
-    assert "needs your signature: ranks 1; sign them in one batch with knight approve --plan --ranks 1" in capsys.readouterr().out
+    assert "needs your signature: ranks 1; sign them in one batch with:" in capsys.readouterr().out
     from knight import audit, decision
     record = [e for e in audit.read("lab-001") if e["kind"] == decision.PLAN][-1]
     assert record["data"]["needs_signature"] == [1]
@@ -85,15 +85,40 @@ def lab_with_effect(tmp_path, monkeypatch):
     monkeypatch.setattr(gate, "repo_root", lambda: root)
 
 
-def test_a_planned_call_refused_only_for_want_of_a_signature_is_marked(home, tmp_path, keys, monkeypatch):
-    from knight import run
+def test_a_rank_waiting_for_a_signature_is_plan_bookkeeping_and_a_forged_one_is_not(home, tmp_path, keys, capsys, monkeypatch):
+    import json
+
+    from knight import audit, credential, dispatch, run
 
     lab_with_effect(tmp_path, monkeypatch)
     path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    said = capsys.readouterr().out
+    assert "needs your signature: ranks 1; sign them in one batch with:" in said and "--ranks 1 --out <batch file>" in said
+    calls = json.loads(out.read_text())
     verified = scope.verify(path, keys[1])
-    base = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}
-    planned = run.execute(base | {"plan_sha256": "0" * 64, "rank": 1}, verified, keys[1])
-    assert planned.status == "refused" and planned.gate_refused and planned.unsigned_planned
-    # Off-plan work refused for want of a signature still counts: planted content could have asked for it.
-    off_plan = run.execute(dict(base), verified, keys[1])
-    assert off_plan.status == "refused" and off_plan.gate_refused and not off_plan.unsigned_planned
+    waiting = run.execute(calls[0], verified, keys[1])
+    assert waiting.status == "refused" and not waiting.gate_refused
+    assert "rank 1 waits for your signature" in waiting.reasons[0]
+    assert [e["data"]["claim_refused"] for e in audit.read("lab-001") if e["kind"] == "call"] == [True]
+    # Many waiting ranks never pause the run, and the run credential does not count them at renewal.
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified, verified)
+    results = dispatch.execute_many([dict(calls[0]) for _ in range(4)], verified, keys[1], workers=1)
+    assert results.paused is None and all("waits for your signature" in r.reasons[0] for r in results)
+    assert cred._refused_since_renewal() == 0
+    assert cred.renew() is True
+    # A rank of the real plan with another target is not that rank: the gate answers it, and that counts.
+    other = run.execute(dict(calls[0], target="other.lab.test"), verified, keys[1])
+    assert other.status == "refused" and other.gate_refused
+    # Neither is a made-up plan reference.
+    forged = run.execute(dict(calls[0], plan_sha256="f" * 64), verified, keys[1])
+    assert forged.status == "refused" and forged.gate_refused
+
+
+def test_awaiting_signature_reads_only_a_verified_chain(home, tmp_path, keys, monkeypatch):
+    from knight import audit, decision
+
+    monkeypatch.setattr(audit, "read_text", lambda engagement: (_ for _ in ()).throw(audit.AuditError("broken")))
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {}}
+    assert decision.awaiting_signature(call, {"sha256": "0" * 64, "rank": 1}, {}) is None

@@ -19,8 +19,9 @@ killed, and every call in the lane still waiting is refused without running.
 Other lanes go on.
 
 Repeated refusals pause the whole run. A planned batch should pass the
-gate, apart from planned calls the plan listed as needing a signature that
-nobody gave, which are refused and not counted; when the gate itself refuses PAUSE_AFTER_REFUSALS of its calls for a
+gate; a planned call whose recorded plan lists it as waiting for a
+signature nobody gave is refused before the gate, as plan bookkeeping, and
+never reaches it. When the gate itself refuses PAUSE_AFTER_REFUSALS of its calls for a
 reason a target caused, the dispatcher treats it as likely injection: it
 revokes the run credential at once, writes `injection_suspected` with every
 refusal to the audit chain, and refuses the rest of the queue with that
@@ -176,7 +177,7 @@ def execute_many(
 
     def pause_if_due(n: int, result: run.Result) -> None:
         """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""
-        if result.status != "refused" or not result.gate_refused or result.stop_lane or result.run_wide or result.unsigned_planned:
+        if result.status != "refused" or not result.gate_refused or result.stop_lane or result.run_wide:
             return
         if cred is not None and cred.revoked_reason is not None:
             # The run already stopped for another reason; what follows is not a target's doing.

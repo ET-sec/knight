@@ -652,7 +652,8 @@ def _plan(args: argparse.Namespace) -> int:
         needs = doc["recorded"]["gate_preflight"]["needs_signature"]
         if needs:
             listed = ",".join(str(r) for r in needs)
-            print(f"needs your signature: ranks {listed}; sign them in one batch with knight approve --plan --ranks {listed}")
+            print(f"needs your signature: ranks {listed}; sign them in one batch with:")
+            print(f"  knight approve --scope {t(args.scope)} --key <your key> --pub {t(args.pub)} --plan {t(path)} --run-id <run id> --ranks {listed} --out <batch file>")
         print(f"decision record: audit chain entry {entry['seq']}")
         print(f"record: {path}")
         if args.calls_out:
