@@ -33,6 +33,7 @@ import json
 import secrets
 import socket
 import socketserver
+import sys
 import threading
 import webbrowser
 from collections.abc import Callable
@@ -66,9 +67,15 @@ document.getElementById("summary").textContent = req.summary;
 const status = document.getElementById("status");
 const enc = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
 const dec = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
-async function send(body) {{
-  const r = await fetch("result", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(body) }});
-  status.textContent = r.ok ? "Done. You can close this tab and go back to the terminal." : "Knight refused the answer; see the terminal.";
+async function send(body, done) {{
+  let ok = false;
+  try {{
+    const r = await fetch("result", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify(body) }});
+    ok = r.ok;
+  }} catch (e) {{
+    ok = false;
+  }}
+  status.textContent = ok ? done : "Knight did not take this answer. If the terminal asks whether this is your passkey, say no.";
 }}
 document.getElementById("go").addEventListener("click", async () => {{
   document.getElementById("go").disabled = true;
@@ -79,20 +86,26 @@ document.getElementById("go").addEventListener("click", async () => {{
         challenge: dec(o.challenge), rp: o.rp, user: {{ id: dec(o.user.id), name: o.user.name, displayName: o.user.displayName }},
         pubKeyCredParams: o.pubKeyCredParams, authenticatorSelection: o.authenticatorSelection,
         attestation: o.attestation, hints: o.hints, timeout: o.timeout }} }});
-      await send({{ attestation_object: enc(c.response.attestationObject), client_data_json: enc(c.response.clientDataJSON) }});
+      await send({{ attestation_object: enc(c.response.attestationObject), client_data_json: enc(c.response.clientDataJSON) }},
+        "Done. Your new passkey's ID starts with " + enc(c.rawId).slice(0, 12) + ". Check that the terminal shows the same, then go back to it.");
     }} else {{
       const a = await navigator.credentials.get({{ publicKey: {{
         challenge: dec(o.challenge), rpId: o.rpId, userVerification: o.userVerification, timeout: o.timeout,
         allowCredentials: o.allowCredentials.map(id => ({{ type: "public-key", id: dec(id) }})) }} }});
       await send({{ credential_id: enc(a.rawId), authenticator_data: enc(a.response.authenticatorData),
-        client_data_json: enc(a.response.clientDataJSON), signature: enc(a.response.signature) }});
+        client_data_json: enc(a.response.clientDataJSON), signature: enc(a.response.signature) }},
+        "Done. You can close this tab and go back to the terminal.");
     }}
   }} catch (e) {{
-    await send({{ error: String(e && e.name || e) }});
+    await send({{ error: String(e && e.name || e), page: req.page }}, "Not signed. Go back to the terminal.");
   }}
 }});
 </script></body></html>
 """
+
+
+# Windows lets another program bind a port already in use unless the first one asks for it exclusively.
+EXCLUSIVE = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
 
 
 class _Loopback(ThreadingHTTPServer):
@@ -101,6 +114,8 @@ class _Loopback(ThreadingHTTPServer):
     allow_reuse_address = False
 
     def server_bind(self) -> None:
+        if sys.platform == "win32":  # untested on a real Windows host; see docs/passkeys.md
+            self.socket.setsockopt(socket.SOL_SOCKET, EXCLUSIVE if EXCLUSIVE is not None else ~socket.SO_REUSEADDR, 1)
         socketserver.TCPServer.server_bind(self)
         self.server_name = "localhost"
         self.server_port = self.server_address[1]
@@ -146,9 +161,12 @@ class Relay:
     """One page, one answer. `url` is what the browser opens; `wait` returns the posted answer.
 
     `validate`, when given, checks an answer before it is taken, so only an
-    answer that verifies against the command's own challenge can win. The
-    first answer taken is the only one: a later one gets 409, even one that
-    was sent earlier and arrives slowly.
+    answer that verifies against the command's own challenge can win. A
+    browser refusal (`{"error": ...}`) is not a signature and is not
+    validated; it must carry the second token written only inside the
+    served page, and it ends the wait with nothing signed. The first answer
+    taken is the only one: a later one gets 409, even one that was sent
+    earlier and arrives slowly.
     """
 
     def __init__(self, kind: str, options: dict[str, Any], summary: str, timeout: int = TIMEOUT_SECONDS, validate: Callable[[dict[str, Any]], Any] | None = None) -> None:
@@ -162,7 +180,9 @@ class Relay:
         self.claimed = False
         self.lock = threading.Lock()
         self.done = threading.Event()
-        request = json.dumps({"kind": kind, "options": {**options, "timeout": timeout * 1000}, "summary": summary})
+        # A second token, written only inside the page, that a browser refusal must carry; see do_POST.
+        self.page_token = secrets.token_urlsafe(24)
+        request = json.dumps({"kind": kind, "options": {**options, "timeout": timeout * 1000}, "summary": summary, "page": self.page_token})
         nonce = secrets.token_urlsafe(16)
         title, button, note = (
             ("Add a passkey to Knight", "Create passkey", "Knight keeps the new passkey's public key, credential ID and model identifier in your scope file on this machine. Your fingerprint or face stays on your device.")
@@ -222,10 +242,16 @@ class Relay:
                     return self._send(400)
                 if not isinstance(body, dict):
                     return self._send(400)
-                if "error" not in body and relay.validate is not None:
+                if "error" in body:
+                    # A refusal ends the wait without a signature, so it must come from the page itself:
+                    # it carries the token only the served page holds.
+                    if not secrets.compare_digest(str(body.get("page", "")), relay.page_token):
+                        return self._send(400)
+                elif relay.validate is not None:
                     try:
                         relay.validate(body)
-                    except PasskeyError:
+                    except Exception:
+                        # Any failure to verify, even a crash inside a malformed certificate, is a refusal.
                         return self._send(400)
                 with relay.lock:
                     if relay.claimed:
@@ -263,6 +289,9 @@ class Relay:
             print(f"opening {self.url} in your browser; open it yourself if nothing appears", flush=True)
             (open_browser or webbrowser.open)(self.url)
             if not self.done.wait(self.timeout):
+                # Close the door before the servers stop, so an answer still being checked cannot land afterwards.
+                with self.lock:
+                    self.claimed = True
                 raise PasskeyError(f"no answer from the browser within {self.timeout} seconds; nothing was signed")
         finally:
             self.stop()

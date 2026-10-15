@@ -107,7 +107,7 @@ def test_relay_refuses_strangers_and_takes_one_answer():
 
 def test_relay_reports_a_browser_refusal_and_a_timeout(capsys):
     r = relay.Relay("get", {"challenge": "x"}, "s")
-    opener = browse(lambda req: {"error": "NotAllowedError"})
+    opener = browse(lambda req: {"error": "NotAllowedError", "page": req["page"]})
     opener.relay = r
     with pytest.raises(passkey.PasskeyError, match="did not sign: NotAllowedError"):
         r.wait(opener)
@@ -510,3 +510,101 @@ def test_fido2_client_errors_become_refusals(fake_fido2, monkeypatch):
 def test_creation_options_for_a_device_bound_passkey():
     o = authenticator.creation_options("k", b"\x01" * 32, True, False)
     assert "authenticatorAttachment" not in o["authenticatorSelection"] and o["hints"] == ["security-key"]
+
+
+# --- And more -------------------------------------------------------------------------
+
+
+def test_a_refusal_must_come_from_the_page():
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
+    r.start()
+    try:
+        good = f"/{r.token}/result"
+        assert request(r, "POST", good, {"error": "NotAllowedError"})[0] == 400
+        assert request(r, "POST", good, {"error": "NotAllowedError", "page": "guess"})[0] == 400
+        assert not r.claimed
+        assert request(r, "POST", good, {"error": "NotAllowedError", "page": r.page_token})[0] == 200
+        assert r.claimed
+    finally:
+        r.stop()
+
+
+def test_a_validator_that_crashes_is_a_refusal():
+    def boom(answer):
+        raise TypeError("a certificate library bug")
+
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5, validate=boom)
+    r.start()
+    try:
+        assert request(r, "POST", f"/{r.token}/result", {"credential_id": "a"})[0] == 400
+        assert not r.claimed
+    finally:
+        r.stop()
+
+
+def test_an_answer_still_being_checked_at_the_timeout_never_lands():
+    release = threading.Event()
+    entered = threading.Event()
+
+    def slow(answer):
+        entered.set()
+        release.wait(5)
+
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=1, validate=slow)
+    result = {}
+
+    def open_browser(url):
+        def go():
+            result["status"] = request(r, "POST", f"/{r.token}/result", {"credential_id": "late"})[0]
+        threading.Thread(target=go, daemon=True).start()
+
+    worker = threading.Thread(target=lambda: result.setdefault("error", pytest.raises(passkey.PasskeyError, r.wait, open_browser)), daemon=True)
+    worker.start()
+    assert entered.wait(5)
+    worker.join(5)
+    release.set()
+    for _ in range(100):
+        if "status" in result:
+            break
+        threading.Event().wait(0.05)
+    assert result["status"] == 409 and r.answer is None
+
+
+def test_the_page_says_when_its_answer_was_not_taken():
+    page = relay.Relay("create", {"challenge": "x"}, "s").page
+    assert b"Knight did not take this answer" in page and b"} catch (e) {" in page
+    assert b"Your new passkey's ID starts with" in page
+
+
+def test_windows_binds_exclusively(monkeypatch):
+    monkeypatch.setattr(relay.sys, "platform", "win32")
+    # SO_REUSEADDR stands in for SO_EXCLUSIVEADDRUSE, which only Windows has; the call is what is tested.
+    monkeypatch.setattr(relay, "EXCLUSIVE", relay.socket.SO_REUSEADDR)
+    r = relay.Relay("get", {"challenge": "x"}, "s")
+    try:
+        assert all(s.socket.getsockopt(relay.socket.SOL_SOCKET, relay.socket.SO_REUSEADDR) for s in r.servers)
+    finally:
+        r.stop()
+
+
+def test_wsl_is_warned(monkeypatch, tmp_path, capsys):
+    version = tmp_path / "version"
+    version.write_text("Linux version 6.6-microsoft-standard-WSL2")
+    monkeypatch.setattr(authenticator, "PROC_VERSION", str(version))
+    auth = SoftAuthenticator()
+
+    class FakeRelay:
+        def __init__(self, kind, options, summary, validate=None):
+            pass
+
+        def wait(self):
+            return auth.assertion(DOC)
+
+    monkeypatch.setattr(authenticator, "Relay", FakeRelay)
+    authenticator.sign("browser", DOC, [auth.approver()], "s")
+    assert "looks like WSL" in capsys.readouterr().err
+    version.write_text("Linux version 6.8.0-generic")
+    authenticator.sign("browser", DOC, [auth.approver()], "s")
+    assert "WSL" not in capsys.readouterr().err
+    monkeypatch.setattr(authenticator, "PROC_VERSION", str(tmp_path / "missing"))
+    authenticator.sign("browser", DOC, [auth.approver()], "s")

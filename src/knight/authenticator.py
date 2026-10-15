@@ -61,6 +61,23 @@ def _fido2() -> Any:
     return fido2
 
 
+PROC_VERSION = "/proc/version"
+
+
+def _warn_wsl() -> None:
+    """Under WSL2 the browser runs on Windows and reaches the page through Windows' own localhost, which Knight does not hold."""
+    try:
+        text = open(PROC_VERSION, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return
+    if "microsoft" in text.lower():
+        print(
+            "warning: this looks like WSL; the browser page is reached through Windows, where another program could answer for "
+            "localhost first. Prefer --authenticator usb with the key passed through to WSL, or run Knight on Windows itself",
+            file=sys.stderr,
+        )
+
+
 def pick(method: str) -> str:
     """`auto` means Windows Hello on Windows, a plugged-in security key if one answers, and the browser otherwise."""
     if method not in METHODS:
@@ -147,6 +164,7 @@ def register(method: str, name: str, challenge: bytes, device_bound: bool = Fals
     options = creation_options(terminal(name), challenge, device_bound, attestation)
     method = pick(method)
     if method == "browser":
+        _warn_wsl()
         return Relay("create", options, summary, validate=lambda answer: passkey.verify_registration(answer, challenge, name)).wait()
     _fido2()
     from fido2.webauthn import PublicKeyCredentialCreationOptions
@@ -168,6 +186,7 @@ def sign(method: str, document: bytes, approvers: list[dict[str, Any]], summary:
     options = passkey.assertion_options(document, approvers)
     method = pick(method)
     if method == "browser":
+        _warn_wsl()
         answer = Relay("get", options, summary, validate=lambda a: passkey.verify_assertion(a, document, approvers)).wait()
     else:
         _fido2()
