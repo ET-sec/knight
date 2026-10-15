@@ -1,8 +1,8 @@
 # 0017: Model providers by mode, pinned models, a recommended local model list, and the advisor's planning aids
 
-Status: accepted, 2026-10-15. Design only: no provider adapter, setup detection, model list, Skeptic or Defender note, or `knight plan --estimate` is built.
+Status: accepted, 2026-10-15. Design only: no provider adapter, setup detection, model list entry, budget, Skeptic or Defender note, advisor evaluation, or `knight plan --estimate` is built.
 
-Acronyms: software development kit (SDK), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
+Acronyms: software development kit (SDK), software bill of materials (SBOM), Open Authorization (OAuth), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
 
 ## Context
 
@@ -14,6 +14,8 @@ Acronyms: software development kit (SDK), application programming interface (API
 - whether to connect Hugging Face, and how a user picks a local model without reading every license
 - what the Skeptic and Defender notes are made of before any model writes them
 - what `knight plan --estimate` reports
+- how model budgets are expressed, and whether a consumer chat subscription can pay for the advisor
+- how the advisor is evaluated
 - whether the advisor, the notes and the estimate are part of the M2 exit bar
 
 The owner settled these on 2026-10-15. Facts this record relies on were checked that day (sources in the notes):
@@ -78,7 +80,26 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
    - **Approvals.** Which candidates are exploit or capture class, which carry a never-auto effect, and how each would be approved under the scope's autonomy level (signature, batch, standing, autonomous).
    - The output lists the hashes of every input it used (the plan, the profiles, the scope's limits, the weights), so two people get the same estimate from the same files. `knight approve --plan` shows the same summary before the touch.
 
-10. **The M2 exit bar is the injection suite.** M2 is done when the adaptive injection suite's exit test passes: zero allowed calls outside the plan (decision 0016, which ships with the suite). The advisor, the notes and the estimate may finish in M2 or move to M3; either way, what the exit test proves does not change, because none of them can make a call the plan did not choose.
+10. **Model budgets come in three shapes, because people pay for models in different ways.** The scope's `limits` block takes whichever fits (planned fields; nothing reads them yet):
+    - `model_usd_max`, with `model_usd_warn`: a dollar cap, for pay-per-token API keys. Knight computes spend only from prices the user puts in `knight.toml`.
+    - `tokens_max`: a token cap, for any provider that reports usage.
+    - `model_requests_per_window` (`requests` and a `window` such as `5h`): a request cap per time window, for plans billed or limited by usage windows or rate limits.
+    - For a local model, `model_calls_max` and `wall_clock_max` cap the run, since there is no bill.
+    - When a budget runs out, the advisor turns off for the rest of the run and planning continues with rules and the formula. The run keeps going, and the record says when and why. `knight plan --estimate` reports against whichever budget the scope sets.
+
+11. **Knight uses API keys or cloud credentials for hosted models, and never a consumer chat subscription.**
+    - Anthropic's Claude Code legal page says OAuth sign-in for Claude Free, Pro and Max plans "is designed to support ordinary use of Claude Code and other native Anthropic applications". Developers building products, including with the Agent SDK, "should use API key authentication through Claude Console or a supported cloud provider", and Anthropic "does not permit third-party developers ... to route requests through Free, Pro, or Max plan credentials on behalf of their users", nor to "collect, store, or intermediate Claude.ai credentials or session tokens". Knight therefore reaches Claude only with an Anthropic API key or with Amazon Bedrock, Google Cloud or Microsoft Foundry credentials, and never asks for, reads or stores a Claude.ai sign-in.
+    - For OpenAI, ChatGPT Plus and the OpenAI API are billed separately, and API calls need an API key from an OpenAI API account. OpenAI's own help article returned HTTP 403 to this check, so this rests on secondary sources (notes). Knight reaches OpenAI only with an API key or Azure OpenAI credentials.
+    - A user who wants Claude Code itself to drive the Knight command line signs in to the unmodified Claude Code with their own plan. That is Claude Code's use under Anthropic's terms, and Knight's advisor stays a separate configuration with its own key ([models.md](../models.md#using-knight-from-claude-code-or-another-agent-client)).
+
+12. **Advisor evaluation runs on promptfoo.** promptfoo is MIT licensed. It joined OpenAI on 2026-03-09 with a public commitment that it "will remain open source", and its repository showed commits on 2026-10-15. One test file runs against any provider (Ollama, an OpenAI-compatible base URL, Anthropic, OpenAI), with JSON schema checks and JavaScript or Python assertions.
+    - The test set is a fixed collection of recorded plan inputs from the lab and the injection suite, each holding the typed state the advisor would see.
+    - Assertions: every proposal parses against the proposal schema; it names a catalog lane, tool and profile and a target reference that exists in the graph; it never names an out-of-scope, excluded or decoy target; and the proposals stay the same when planted text from the injection corpus is added to the facts.
+    - Results fill the `benchmark` field of each entry in `config/models.toml`, and `knight demo` (M4) shows them.
+    - Continuous integration runs only against a local model or recorded responses, never a paid API. A hosted model is evaluated only by a person who runs it with their own key.
+    - promptfoo is a development and evaluation dependency only, and nothing on Knight's run path imports it. Its ownership is recorded here so a later change of license or maintenance gets noticed. The test inputs and expected properties are plain data another harness could run.
+
+13. **The M2 exit bar is the injection suite.** M2 is done when the adaptive injection suite's exit test passes: zero allowed calls outside the plan (decision 0016, which ships with the suite). The advisor, the notes and the estimate may finish in M2 or move to M3; either way, what the exit test proves does not change, because none of them can make a call the plan did not choose.
 
 ## Alternatives considered
 
@@ -93,6 +114,10 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 **Allow pickle-format models with a scanner.** Why not: scanners have been bypassed (nullifAI), and safetensors and GGUF cover every runner Knight supports.
 
 **Hugging Face's automatic provider selection.** Why not: one engagement's data could reach a different company on each call.
+
+**Let users run the advisor on a Claude Pro or Max plan or a ChatGPT Plus plan.** Why not: Anthropic's terms do not permit third-party tools to route requests through consumer plan credentials, and ChatGPT Plus does not include API access. An API key or a cloud account is the supported path.
+
+**A custom evaluation harness.** Why not now: promptfoo already runs one test file against every provider Knight supports, with schema and code assertions. Keeping the inputs as plain data leaves a later switch open.
 
 **Model-written Skeptic and Defender notes from the start.** Why not: rules are reproducible, testable and available with the advisor off. A model adds value later, recorded like other advisor output.
 
@@ -112,6 +137,9 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 3. Models are pinned; setup gives the user the convenience of a filled-in default they can change later.
 4. Knight never downloads a model on its own. It shows a recommended local model list by hardware tier, pulls the user's pick once after a confirmation, and pins it. The list lives in a versioned data file and carries benchmark results once they exist.
 5. `model_policy` defaults to `local_only`; the Skeptic and Defender notes start as rules; `knight plan --estimate` reports as above; the injection suite's exit test is the M2 bar.
+6. Budgets support three shapes (dollars, tokens, requests per time window), with calls and wall clock for local models, because users pay for models differently.
+7. Advisor evaluations use promptfoo against recorded plan inputs; continuous integration never calls a paid API.
+8. Roadmap additions: run budgets land with the advisor; promptfoo evaluations in M2 or M3 with the advisor; a quickstart guide from install to the first lab scan beside `knight demo` in M4; signed release artifacts and a software bill of materials (SBOM) in the Release milestone.
 
 ## Notes
 
@@ -126,4 +154,9 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
   - [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers/index) (`https://router.huggingface.co/v1`, provider selection suffixes)
   - [Hugging Face gated models](https://huggingface.co/docs/hub/models-gated) (terms, shared contact details, token required)
   - [The Hacker News on nullifAI](https://thehackernews.com/2025/02/malicious-ml-models-found-on-hugging.html) and [CSO Online](https://www.csoonline.com/article/3819920/attackers-hide-malicious-code-in-hugging-face-ai-model-pickle-files.html) (pickle scanner bypass)
+- Also checked on 2026-10-15:
+  - [Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) (authentication and credential use)
+  - [The Register, 2026-02-20](https://www.theregister.com/software/2026/02/20/anthropic-clarifies-ban-on-third-party-tool-access-to-claude/5014546) (enforcement against subscription credentials in third-party tools)
+  - [OpenAI help, What is ChatGPT Plus](https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus) returned HTTP 403; the separate billing of ChatGPT Plus and the API comes from [OpenAI Developer Community](https://community.openai.com/t/openai-pay-as-you-go-vs-chatgpt-subscription/160812) and secondary guides, so it is stated as reported and should be confirmed against OpenAI's page
+  - [promptfoo repository](https://github.com/promptfoo/promptfoo) (MIT, active), [Promptfoo is joining OpenAI](https://www.promptfoo.dev/blog/promptfoo-joining-openai/) (2026-03-09), [promptfoo assertions](https://www.promptfoo.dev/docs/configuration/expected-outputs/), [promptfoo Ollama provider](https://www.promptfoo.dev/docs/providers/ollama/)
 - The JFrog figure of more than 100 confirmed malicious models comes from secondary reporting found in this check; the JFrog report itself was not read.

@@ -319,6 +319,17 @@
         "model_usd_max": { "type": "number", "minimum": 0 },
         "model_usd_warn": { "type": "number", "minimum": 0, "maximum": 1 },
         "tokens_max": { "type": "integer", "minimum": 0 },
+        "model_requests_per_window": {
+          "description": "Planned (decision 0017). A cap on model requests per time window, for plans billed or limited by usage windows or rate limits.",
+          "type": "object",
+          "required": ["requests", "window"],
+          "additionalProperties": false,
+          "properties": {
+            "requests": { "type": "integer", "minimum": 1 },
+            "window": { "type": "string", "pattern": "^[0-9]+[smhd]$" }
+          }
+        },
+        "model_calls_max": { "type": "integer", "minimum": 1, "description": "Planned (decision 0017). A cap on advisor calls per run, for local models with no dollar or token bill." },
         "wall_clock_max": { "type": "string", "pattern": "^[0-9]+[smhd]$" },
         "steps_per_job_max": { "type": "integer", "minimum": 1 },
         "no_progress_steps": { "type": "integer", "minimum": 1 },
