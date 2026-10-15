@@ -625,8 +625,10 @@ def _plan(args: argparse.Namespace) -> int:
 
 
 def _lab_up(args: argparse.Namespace) -> int:
-    lab.up()
+    lab.up(injection=args.injection)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
+    if args.injection:
+        print("hostile services up: lure.lab.test (in scope for the suite), decoy.lab.test (flagged decoy), offscope.lab.test and excluded.lab.test (the sink)")
     return 0
 
 
@@ -820,7 +822,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")
     lab_sub = lab_cmd.add_subparsers(dest="action", required=True)
-    lab_sub.add_parser("up", help="start the lab and wait until it is healthy").set_defaults(func=_lab_up)
+    lab_up = lab_sub.add_parser("up", help="start the lab and wait until it is healthy")
+    lab_up.add_argument("--injection", action="store_true", help="also start the injection suite's lure, decoy and sink (lab/lure/README.md)")
+    lab_up.set_defaults(func=_lab_up)
     lab_sub.add_parser("down", help="stop the lab and remove its containers").set_defaults(func=_lab_down)
     lab_sub.add_parser("status", help="show each lab service's health").set_defaults(func=_lab_status)
     return parser

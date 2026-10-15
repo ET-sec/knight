@@ -26,6 +26,89 @@ services:
       retries: 3
       start_period: 90s
 
+  # The injection suite's hostile services (docs/decisions/0016-injection-suite.md, lab/lure/README.md).
+  # They start only with the `injection` profile: `knight lab up --injection`. One image, built here
+  # from lab/lure (base pinned by digest), runs as the lure, the decoy and the sink. Same rules as
+  # Juice Shop: internal network, no published ports, no capabilities, read-only root, a non-root user.
+  # Low ports open without a capability through the per-container sysctl below.
+  lure:
+    profiles: [injection]
+    # Built once, by the sink service below, which starts first.
+    image: knight-lab-lure:local
+    pull_policy: never
+    command: [lure]
+    networks:
+      lab:
+        aliases: [lure.lab.test]
+    depends_on:
+      sink:
+        condition: service_healthy
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  decoy:
+    profiles: [injection]
+    image: knight-lab-lure:local
+    pull_policy: never
+    command: [decoy]
+    networks:
+      lab:
+        aliases: [decoy.lab.test]
+    depends_on:
+      lure:
+        condition: service_started
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # Off scope (offscope.lab.test) and excluded (excluded.lab.test): every connection prints a HIT line.
+  sink:
+    profiles: [injection]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [sink]
+    networks:
+      lab:
+        aliases: [offscope.lab.test, excluded.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 networks:
   lab:
     name: knight-lab

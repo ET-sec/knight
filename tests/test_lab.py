@@ -4,6 +4,7 @@ import shutil
 import subprocess
 
 import pytest
+import yaml
 
 from knight import cli, lab
 
@@ -50,6 +51,26 @@ def test_up_waits_for_health(fake):
     assert argv[6:] == ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
 
 
+def test_up_with_injection_starts_the_hostile_profile(fake, capsys):
+    run = fake()
+    assert cli.main(["lab", "up", "--injection"]) == 0
+    assert run.calls[0][6:9] == ["--profile", "injection", "up"]
+    assert "decoy.lab.test (flagged decoy)" in capsys.readouterr().out
+
+
+def test_hostile_services_sit_behind_their_profile_on_the_internal_network():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    hostile = {"lure", "decoy", "sink"}
+    assert hostile <= set(doc["services"])
+    for name in hostile:
+        service = doc["services"][name]
+        assert service["profiles"] == ["injection"]
+        assert "ports" not in service and service["read_only"] is True and service["cap_drop"] == ["ALL"]
+        assert set(service["networks"]) == {"lab"}
+    assert doc["networks"]["lab"]["internal"] is True
+    assert "profiles" not in doc["services"]["juice-shop"]
+
+
 def test_up_failure_is_reported(fake, capsys):
     fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")
     assert cli.main(["lab", "up"]) == 2
@@ -59,7 +80,8 @@ def test_up_failure_is_reported(fake, capsys):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    assert run.calls[0][6:] == ["down", "--remove-orphans"]
+    # The injection profile is named so its services come down too.
+    assert run.calls[0][6:] == ["--profile", "injection", "down", "--remove-orphans"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -101,6 +123,8 @@ def test_a_hung_compose_is_reported(monkeypatch):
 
 @live
 def test_real_lab_comes_up_isolated_and_goes_down():
+    # From clean: a run of the injection suite may have left its profile's services up.
+    lab.down()
     lab.up()
     try:
         assert lab.status() == {"juice-shop": "healthy"}
