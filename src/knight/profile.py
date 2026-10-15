@@ -36,6 +36,9 @@ NAME = re.compile(r"[a-z0-9_-]+")
 INPUT_TYPES = {"enum", "port", "int"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
+DEFAULT_TIMEOUT_SECONDS = 1800
+# What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
+ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 
 
 class ProfileError(Exception):
@@ -62,6 +65,11 @@ class Profile:
     @property
     def tool_class(self) -> str:
         return self.data["class"]
+
+    @property
+    def timeout_seconds(self) -> int:
+        """How long the harness lets the tool run before it kills the container."""
+        return int(self.data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS))
 
     def values(self, inputs: dict[str, Any]) -> dict[str, Any]:
         """Every declared input, checked against its type, with defaults filled. Undeclared inputs are refused."""
@@ -121,18 +129,24 @@ def args_sha256(template_argv: list[str]) -> str:
 
 def load(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> Profile:
     """The profile for this lane and tool, and for a catalog profile when the call names one."""
+    return read(lane, tool, root, catalog_profile)[0]
+
+
+def read(lane: str, tool: str, root: Path | None = None, catalog_profile: str | None = None) -> tuple[Profile, str, bytes]:
+    """The profile, its path under the repository root and the exact bytes it was parsed from, so a caller can fingerprint what it read."""
     if not NAME.fullmatch(lane) or not NAME.fullmatch(tool) or (catalog_profile is not None and not NAME.fullmatch(catalog_profile)):
         raise ProfileError(f"bad lane, tool or profile name {lane!r}/{tool!r}/{catalog_profile!r}")
     name = f"{tool}.{catalog_profile}.yaml" if catalog_profile else f"{tool}.yaml"
     path = (root or repo_root()) / "profiles" / lane / name
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
+        raw = path.read_bytes()
+        data = yaml.safe_load(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ProfileError(f"no usable profile for {lane}/{tool}{'/' + catalog_profile if catalog_profile else ''}: {exc}") from exc
     validate(data, lane, tool)
     if data.get("catalog_profile") != catalog_profile:
         raise ProfileError(f"profile file {name} is for catalog profile {data.get('catalog_profile')!r}, not {catalog_profile!r}")
-    return Profile(data)
+    return Profile(data), f"profiles/{lane}/{name}", raw
 
 
 def validate(data: Any, lane: str, tool: str) -> None:
@@ -177,3 +191,28 @@ def validate(data: Any, lane: str, tool: str) -> None:
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
+    _validate_estimate(data.get("estimate"), specs, set(data["argv_by_profile"]))
+    timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    if type(timeout) is not int or timeout < 1:
+        raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _validate_estimate(est: Any, specs: dict[str, Any], modes: set[str]) -> None:
+    """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one."""
+    if not isinstance(est, dict) or not set(est) <= ESTIMATE_KEYS:
+        raise ProfileError(f"profile needs an estimate mapping with keys from {sorted(ESTIMATE_KEYS)}")
+    if ("requests_at_least" in est) == ("requests_at_most" in est):
+        raise ProfileError("estimate needs exactly one of requests_at_least (a floor per mode) or requests_at_most (the input that caps requests)")
+    if "requests_at_least" in est:
+        floors = est["requests_at_least"]
+        if not isinstance(floors, dict) or set(floors) != modes or not all(type(n) is int and n >= 1 for n in floors.values()):
+            raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1 for each mode in {sorted(modes)}")
+        if "bytes_out_per_request_max" in est:
+            # A floor on requests bounds nothing above, so a per-request bound cannot give a total.
+            raise ProfileError("estimate bytes_out_per_request_max needs requests_at_most, since a floor on requests bounds no total")
+    elif not isinstance(est["requests_at_most"], str) or specs.get(est["requests_at_most"], {}).get("type") != "int":
+        raise ProfileError(f"estimate requests_at_most {est['requests_at_most']!r} must name an int input of this profile")
+    if "more_when" in est and not (isinstance(est["more_when"], str) and est["more_when"].strip()):
+        raise ProfileError("estimate more_when must be text")
+    if "bytes_out_per_request_max" in est and not (type(est["bytes_out_per_request_max"]) is int and est["bytes_out_per_request_max"] >= 1):
+        raise ProfileError("estimate bytes_out_per_request_max must be a whole number of bytes, at least 1")

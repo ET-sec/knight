@@ -524,7 +524,7 @@ def execute(
         proc = _container(
             container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], call["lane"], image),
             name,
-            int(prof.data.get("timeout_seconds", 1800)),
+            prof.timeout_seconds,
         )
     except RunError as exc:
         result = Result("failed", call, reasons=[str(exc)], argv=argv)

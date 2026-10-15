@@ -28,6 +28,11 @@ argv_by_profile:
 forbidden_flags: []
 capabilities: []
 timeout_seconds: 900
+# What `knight plan --estimate` counts (decision 0017): every request, the
+# discovery files and the home page included, counts against max_pages, and a
+# blocked request is never retried, so the crawl sends at most that many.
+estimate:
+  requests_at_most: max_pages
 memory: 512m
 pids: 128
 parser: scrapling_crawl_v1

@@ -1,6 +1,6 @@
 # 0017: Model providers by mode, pinned models, a recommended local model list, and the advisor's planning aids
 
-Status: accepted, 2026-10-15. Design only: no provider adapter, setup detection, model list entry, budget, Skeptic or Defender note, advisor evaluation, or `knight plan --estimate` is built.
+Status: accepted, 2026-10-15. `knight plan --estimate` (point 9) is built: it reports the budgets of point 10 against its figures and enforces none of them. No provider adapter, setup detection, model list entry, budget enforcement, Skeptic or Defender note, or advisor evaluation is built.
 
 Acronyms: software development kit (SDK), uniform resource locator (URL), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), software bill of materials (SBOM), Open Authorization (OAuth), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
 

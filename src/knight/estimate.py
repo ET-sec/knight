@@ -1,0 +1,320 @@
+"""What a recorded plan would cost, worked out before anything runs (decision 0017, point 9).
+
+`knight plan --estimate <plan>` reads a plan that reproduces from its own
+recorded inputs and is current, the tool profile of each candidate and the
+tool catalog. It runs nothing: no network, no clock and no model call. The
+same files give the same estimate, byte for byte, and the estimate lists the
+hash of every input it read so two people can show they had the same files.
+
+For each candidate and for the plan it reports:
+
+- requests per target, from what the profile declares under `estimate`: a
+  floor per mode (nmap `top100` sends at least 100 connection attempts) or
+  the input that caps the requests (a crawl sends at most `max_pages`)
+- wall time: the requests at the scope's `requests_per_second_per_target`,
+  rounded up to whole seconds and capped by the profile's timeout, then laid
+  out on the worker pool the way the dispatcher starts calls (rank order, one
+  worker per call, `per_target` calls at once against one target)
+- bytes out, only when the profile bounds both the requests and the bytes of
+  each request
+- model use: none while the advisor is off, which is the only state a plan
+  can hold until the advisor is built
+- approvals: each candidate's class and never-auto effects from the catalog,
+  and how the scope's autonomy level would approve it
+- every budget the scope's `limits` set, against the figures above
+
+The approval basis is the planner's reading of the gate's rules
+(policy/gate.rego), like the ranking in plan.py: it tells the operator what
+to expect, and the gate still decides every call when it runs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import heapq
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from knight import dispatch, plan, profile
+from knight.gate import repo_root
+
+FORMAT = "knight-estimate/1"
+FREE_CLASSES = ("recon", "scan", "analyze", "verify")
+GATED_CLASSES = ("exploit", "capture")
+DURATION = re.compile(r"([0-9]+)([smhd])")
+SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+SIZE = re.compile(r"([0-9]+)(B|KB|MB|GB|KiB|MiB|GiB)")
+BYTES = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+MODEL_BUDGETS = ("model_usd_max", "tokens_max", "model_requests_per_window", "model_calls_max")
+
+
+class EstimateError(Exception):
+    """The plan cannot be estimated: it does not reproduce, it is stale, or a file it needs is unusable."""
+
+
+def _sha256(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _hash(value: Any) -> str:
+    return _sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+
+def estimate(doc: Any, pub: Path, workers: int = 4, per_target: int = 1, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
+    """The estimate for a recorded plan, after checking that it reproduces and is current."""
+    problems = plan.check(doc, pub)
+    if problems:
+        raise EstimateError(f"the plan does not reproduce, so there is nothing to estimate: {problems[0]}")
+    chained = plan.against_chain(doc)
+    if chained is not None:
+        if chained["problems"]:
+            raise EstimateError(f"the plan does not match the audit chain: {chained['problems'][0]}")
+        if chained["behind"]:
+            raise EstimateError(f"the plan is stale: the audit chain has {chained['behind']} entries newer than it; run knight plan again")
+    return summarize(doc, workers, per_target, ranks, root)
+
+
+def summarize(doc: dict[str, Any], workers: int = 4, per_target: int = 1, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
+    """The estimate for a plan already checked. A pure function of the plan, the profiles and the catalog."""
+    if not 1 <= workers <= dispatch.MAX_WORKERS:
+        raise EstimateError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
+    if not 1 <= per_target <= workers:
+        raise EstimateError("per_target must be at least 1 and no more than workers")
+    root = root or repo_root()
+    sc = doc["recorded"]["scope"]
+    limits = sc.get("limits") or {}
+    rate = limits.get("requests_per_second_per_target", profile.DEFAULT_RATE)
+    if type(rate) is not int or not 1 <= rate <= 10000:
+        raise EstimateError(f"scope limits.requests_per_second_per_target {rate!r} is not a whole number from 1 to 10000")
+    try:
+        catalog_raw = (root / "catalog" / "tools.yaml").read_bytes()
+        catalog = yaml.safe_load(catalog_raw.decode("utf-8"))["catalog"]["tools"]
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
+        raise EstimateError(f"cannot read the tool catalog: {exc}") from exc
+    chosen = [c for c in doc["candidates"] if ranks is None or c["rank"] in ranks]
+    files = {"catalog/tools.yaml": _sha256(catalog_raw)}
+    jobs = []
+    for c in chosen:
+        try:
+            prof, path, raw = profile.read(c["lane"], c["tool"], root, c.get("profile"))
+            values = prof.values(c["inputs"])
+        except profile.ProfileError as exc:
+            raise EstimateError(f"rank {c['rank']} {c['key']}: {exc}") from exc
+        files[path] = _sha256(raw)
+        jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog)})
+    batch = _batch(jobs, workers, per_target)
+    body = {
+        "format": FORMAT,
+        "engagement": doc["engagement"],
+        "plan_sha256": doc["sha256"],
+        "ranks": [c["rank"] for c in chosen],
+        "rate": rate,
+        "workers": workers,
+        "per_target": per_target,
+        "jobs": jobs,
+        "batch": batch,
+        "model": {"advisor": doc["advisor"], "calls": 0, "input_tokens": 0, "spend": "none: the advisor is off"},
+        "budgets": _budgets(limits, jobs, batch),
+        "inputs": {
+            "plan_sha256": doc["sha256"],
+            "scope_sha256": doc["inputs"]["scope_sha256"],
+            "scope_limits_sha256": _hash({k: sc.get(k) for k in ("limits", "autonomy", "standing_approvals", "capture")}),
+            "weights_sha256": doc["inputs"]["weights_sha256"],
+            "files": dict(sorted(files.items())),
+        },
+    }
+    return {**body, "sha256": _hash(body)}
+
+
+def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate: int) -> dict[str, Any]:
+    est = prof.data["estimate"]
+    if "requests_at_least" in est:
+        requests, bound = est["requests_at_least"][prof.mode(c["inputs"])], "at_least"
+    else:
+        requests, bound = values[est["requests_at_most"]], "at_most"
+    timeout = prof.timeout_seconds
+    paced = -(-requests // rate)
+    per_request = est.get("bytes_out_per_request_max")
+    return {
+        "rank": c["rank"],
+        "key": c["key"],
+        "target": c["target"],
+        "requests": requests,
+        "requests_bound": bound,
+        "more_when": est.get("more_when"),
+        "seconds": min(paced, timeout),
+        "timeout_seconds": timeout,
+        "capped_by_timeout": paced > timeout,
+        # Only a cap on requests times a cap on each request bounds the total.
+        "bytes_out_max": requests * per_request if per_request is not None and bound == "at_most" else None,
+    }
+
+
+def _layout(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
+    """Seconds until the last job ends, started the way dispatch.execute_many starts them.
+
+    The jobs come in rank order. The worker free soonest takes the next job
+    and holds it, waiting if needed, until one of its target's `per_target`
+    slots is free, so a later job never overtakes an earlier one on the same
+    target. Equal times go to the lower worker number, so the answer never
+    depends on anything but the inputs.
+    """
+    free = [(0, w) for w in range(min(workers, len(jobs)))]
+    slots: dict[str, list[int]] = {}
+    end = 0
+    for target, seconds in jobs:
+        ready, w = heapq.heappop(free)
+        heap = slots.setdefault(target, [0] * per_target)
+        finish = max(ready, heapq.heappop(heap)) + seconds
+        heapq.heappush(heap, finish)
+        heapq.heappush(free, (finish, w))
+        end = max(end, finish)
+    return end
+
+
+def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[str, Any]:
+    per: dict[str, dict[str, Any]] = {}
+    for j in jobs:
+        row = per.setdefault(j["target"], {"requests": 0, "bounds": set(), "bytes_out_max": 0})
+        row["requests"] += j["requests"]
+        row["bounds"].add(j["requests_bound"])
+        # A target's bytes are bounded only when every job against it is.
+        row["bytes_out_max"] = None if row["bytes_out_max"] is None or j["bytes_out_max"] is None else row["bytes_out_max"] + j["bytes_out_max"]
+    targets = {
+        # Floors and caps added together give a total that is neither.
+        t: {"requests": r["requests"], "bound": r["bounds"].pop() if len(r["bounds"]) == 1 else "mixed", "bytes_out_max": r["bytes_out_max"]}
+        for t, r in sorted(per.items())
+    }
+    bounds = {j["requests_bound"] for j in jobs}
+    return {
+        "targets": targets,
+        "seconds": _layout([(j["target"], j["seconds"]) for j in jobs], workers, per_target),
+        # A floor only when every job's count is one; a capped crawl can finish sooner than its pace.
+        "seconds_bound": "at_least" if bounds <= {"at_least"} else "about",
+        "seconds_if_every_job_times_out": _layout([(j["target"], j["timeout_seconds"]) for j in jobs], workers, per_target),
+        "approvals_needed": [j["rank"] for j in jobs if j["approval"]["basis"] == "signature"],
+    }
+
+
+def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    """The candidate's class, its never-auto effects and how the gate would approve it under this scope."""
+    tool = catalog.get(c["tool"]) if isinstance(catalog.get(c["tool"]), dict) else {}
+    name = c.get("profile")
+    # As the gate reads it: a tool with profiles takes its class from the profile named.
+    cls = (tool.get("profiles") or {}).get(name) if tool.get("profiles") else (tool.get("class") if not name else None)
+    effects = sorted({*(tool.get("never_auto") or []), *((tool.get("profile_never_auto") or {}).get(name or "") or [])})
+    autonomy = sc.get("autonomy") if isinstance(sc.get("autonomy"), dict) else {}
+    level = autonomy.get("level", "ask")
+    uncovered = [e for e in effects if e not in (autonomy.get("allow_never_auto") or [])]
+    out = {"class": cls, "never_auto": effects, "uncovered": uncovered, "level": level}
+    if cls not in FREE_CLASSES + GATED_CLASSES:
+        return out | {"basis": "refused", "why": "the catalog gives this candidate no class, so the gate refuses it"}
+    # The gate's `matches`: a segment names the target by spelling or holds its address, with no lookup in `resolved`.
+    if cls == "capture" and not any(isinstance(s, str) and plan._matches(c["target"], [s]) for s in sc.get("capture") or []):
+        return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
+    if uncovered:
+        return out | {"basis": "signature", "why": f"never-auto effects the scope does not lift: {', '.join(uncovered)}"}
+    if cls in FREE_CLASSES:
+        return out | {"basis": "none", "why": f"{cls} class runs without asking"}
+    if level == "autonomous":
+        return out | {"basis": "autonomous", "why": f"{cls} class, planned, and the scope's autonomy level is autonomous"}
+    if level == "standing" and any(_standing(s, c, sc) for s in sc.get("standing_approvals") or []):
+        return out | {"basis": "standing", "why": "a standing approval in the signed scope names this lane, tool, profile and target"}
+    return out | {"basis": "signature", "why": f"{cls} class under autonomy level {level}"}
+
+
+def _standing(s: Any, c: dict[str, Any], sc: dict[str, Any]) -> bool:
+    return (
+        isinstance(s, dict)
+        and s.get("lane") == c["lane"]
+        and s.get("tool") == c["tool"]
+        and s.get("profile", "") == (c.get("profile") or "")
+        and isinstance(s.get("target"), str)
+        and plan._matches(c["target"], [s["target"]])
+    )
+
+
+def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every budget the scope sets, against the estimate. Planned budgets are reported here before anything enforces them."""
+    out = [{"budget": k, "limit": limits[k], "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it"} for k in MODEL_BUDGETS if k in limits]
+    if "wall_clock_max" in limits:
+        cap = _duration(limits["wall_clock_max"])
+        floor, longest = batch["seconds"], batch["seconds_if_every_job_times_out"]
+        if floor > cap:
+            verdict = "the estimate alone is over it"
+        elif longest <= cap:
+            verdict = "fits even if every job runs to its timeout"
+        else:
+            verdict = "the estimate fits; jobs that run to their timeout could pass it"
+        out.append({"budget": "wall_clock_max", "limit": limits["wall_clock_max"], "estimate": floor, "verdict": verdict})
+    if "bytes_out_per_target_max" in limits:
+        cap = _size(limits["bytes_out_per_target_max"])
+        rows = batch["targets"]
+        if not jobs:
+            verdict, most = "no jobs, so nothing is sent", 0
+        elif any(r["bytes_out_max"] is None for r in rows.values()):
+            verdict, most = "not estimated: a profile in this plan declares no per-request bound", None
+        else:
+            most = max(r["bytes_out_max"] for r in rows.values())
+            verdict = "fits for every target" if most <= cap else "a target's bound is over it"
+        out.append({"budget": "bytes_out_per_target_max", "limit": limits["bytes_out_per_target_max"], "estimate": most, "verdict": verdict})
+    return out
+
+
+def _duration(text: Any) -> int:
+    m = DURATION.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        raise EstimateError(f"scope limits.wall_clock_max {text!r} is not a whole number and s, m, h or d")
+    return int(m.group(1)) * SECONDS[m.group(2)]
+
+
+def _size(text: Any) -> int:
+    m = SIZE.fullmatch(text) if isinstance(text, str) else None
+    if m is None:
+        raise EstimateError(f"scope limits.bytes_out_per_target_max {text!r} is not a whole number and a unit")
+    return int(m.group(1)) * BYTES[m.group(2)]
+
+
+def lines(est: dict[str, Any]) -> list[str]:
+    """The estimate as text. Callers pass each line through the output layer."""
+    out = [f"estimate {est['sha256'][:12]} for plan {est['plan_sha256'][:12]} ({est['engagement']}): runs nothing, sends nothing"]
+    for j in est["jobs"]:
+        a = j["approval"]
+        more = f"; {j['more_when']}" if j["more_when"] else ""
+        cap = f", the {j['timeout_seconds']} s timeout" if j["capped_by_timeout"] else f" (timeout {j['timeout_seconds']} s)"
+        out.append(f"  rank {j['rank']}  {j['key']}")
+        out.append(f"    requests   {_bound(j['requests_bound'])} {j['requests']}{more}")
+        # A capped crawl can finish sooner than its pace, or take longer on a slow site, up to its timeout.
+        out.append(f"    wall time  {'at least' if j['requests_bound'] == 'at_least' else 'about'} {j['seconds']} s at {est['rate']} requests per second{cap}")
+        out.append(f"    bytes out  {_bytes(j['bytes_out_max'])}")
+        out.append(f"    approval   {a['basis']}: {a['why']}")
+    b = est["batch"]
+    out.append(f"batch of {len(est['jobs'])} on {est['workers']} workers, {est['per_target']} per target")
+    out.append(f"  wall time  {'at least' if b['seconds_bound'] == 'at_least' else 'about'} {b['seconds']} s; {b['seconds_if_every_job_times_out']} s if every job runs to its timeout")
+    for target, row in b["targets"].items():
+        out.append(f"  {target}  {_bound(row['bound'])} {row['requests']} requests; bytes out {_bytes(row['bytes_out_max'])}")
+    needed = ", ".join(str(r) for r in b["approvals_needed"])
+    out.append(f"  approvals  {'ranks ' + needed + ' need a signature (knight approve --plan signs them in one batch)' if needed else 'none needed'}")
+    m = est["model"]
+    out.append(f"model use  advisor {m['advisor']}: {m['calls']} calls, {m['input_tokens']} input tokens, spend {m['spend']}")
+    for row in est["budgets"]:
+        out.append(f"budget     {row['budget']} {row['limit']}: {row['verdict']}")
+    i = est["inputs"]
+    out.append("inputs")
+    for name in ("plan_sha256", "scope_sha256", "scope_limits_sha256", "weights_sha256"):
+        out.append(f"  {name[:-7]:<13} {i[name]}")
+    for path, digest in i["files"].items():
+        out.append(f"  {path}  {digest}")
+    return out
+
+
+def _bound(bound: str) -> str:
+    return {"at_least": "at least", "at_most": "at most", "mixed": "about"}[bound]
+
+
+def _bytes(value: int | None) -> str:
+    return "not estimated: the profile declares no per-request bound" if value is None else f"at most {value} bytes"

@@ -179,8 +179,10 @@ Files you will touch:
    - `mode_input` names the enum input whose value picks the argument template from `argv_by_profile`; its values must match the template names exactly. It defaults to `port_profile`, the name nmap uses.
    - Templates use whole-argument slots only: `{resolved_ip}`, `{target}`, `{limits.requests_per_second_per_target}` and `{inputs.<name>}` for a declared input. List flags that must never appear under `forbidden_flags`.
    - `resolve_argv` is optional. Without it, the harness resolves a hostname with the scout lane's nmap list scan, which sends nothing to the target.
+   - `estimate` says what `knight plan --estimate` counts ([decision 0017](decisions/0017-model-providers-and-advisor.md)). Give exactly one of `requests_at_least`, a whole number per mode for a tool whose request count has a floor (nmap's `top100` sends at least 100 connection attempts), or `requests_at_most`, the name of an `int` input that caps the requests (Scrapling's `max_pages`). `more_when` is optional text naming what can add requests, and `bytes_out_per_request_max` is optional and allowed only with `requests_at_most`, since only a cap on requests times a cap on each request bounds the total. A profile without `estimate` is refused.
+   - `timeout_seconds` is how long the harness lets the tool run before it kills the container, a whole number of seconds (default 1800). The estimate caps each job's wall time with it.
 
-   [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 5 to 500, so the four discovery files and the home page always fit), and has no `resolve_argv`.
+   [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 5 to 500, so the four discovery files and the home page always fit), has no `resolve_argv`, and declares `estimate: {requests_at_most: max_pages}`, because every request, the seeds included, counts against `max_pages` and a blocked request is never retried.
 
 3. **Image.**
    - Pick one: a profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest, as nmap uses. `build` names one folder at the top of this repository holding a Dockerfile.

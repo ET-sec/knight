@@ -379,7 +379,7 @@ limits:
 
 ### Estimate before the run
 
-`knight plan --estimate` builds the plan without running anything and prints, per lane and in total: expected model calls, tokens and dollars at current provider prices, tool runtime, request count per target, and a low, likely and high range. The estimate is saved in `run.json` and compared with actual spend afterward, so estimates improve with each release.
+`knight plan --estimate <plan>` reads a recorded plan and runs nothing: no network, no clock and no model call ([decision 0017](decisions/0017-model-providers-and-advisor.md)). It refuses a plan that does not reproduce or is stale. Per candidate and for the batch it prints the requests per target (a floor, such as nmap's `top100` at 100 connection attempts, or a cap, such as a crawl's `max_pages`, as each tool profile declares under `estimate`), the wall time at the scope's request rate capped by the profile's timeout and laid out on the worker pool, bytes out when a profile bounds them, model calls and tokens, which candidates need approval and on what basis under the scope's autonomy level, every budget the scope sets against those figures, and the hash of every input it read. Model calls are zero until the advisor is built; once it is, spend is computed only from prices the user puts in `knight.toml`, since Knight ships none. Recording the estimate beside the run and comparing it with what the run used is planned.
 
 ### Reducing cost
 

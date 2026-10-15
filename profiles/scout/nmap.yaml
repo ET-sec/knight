@@ -25,6 +25,12 @@ resolve_argv: [nmap, -sL, -oX, "-", "{target}"]
 forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
 capabilities: []
 timeout_seconds: 1800
+# What `knight plan --estimate` counts (decision 0017). -sT opens one connection
+# per port, so the --top-ports count is the least each scan sends; -sV then
+# probes every open port it finds, which no one can know before the scan.
+estimate:
+  requests_at_least: {top100: 100, top1000: 1000}
+  more_when: version detection sends more probes to each open port it finds
 memory: 512m
 pids: 128
 parser: nmap_xml_v1

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -153,7 +153,13 @@ def _approve(args: argparse.Namespace) -> int:
         if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
             raise batch.BatchError("this scope does not accept the key file alone; drop --no-passkey")
         signer = None if args.no_passkey else _signer(args)
-        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer)
+
+        def show(ranks: list[int]) -> None:
+            # What the batch would cost, shown once the plan checks out and before anything is signed (decision 0017).
+            for line in estimate.lines(estimate.summarize(doc, ranks=ranks)):
+                print(t(line))
+
+        signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show)
         out = Path(args.out)
         out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
         ranks = ", ".join(str(i["rank"]) for i in signed["items"])
@@ -556,16 +562,32 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_plan(path: str) -> dict:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise plan.PlanError(f"cannot read plan {path}: {exc}") from exc
+
+
 def _plan(args: argparse.Namespace) -> int:
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
+    if args.estimate:
+        if args.check or args.engagement or args.scope or args.config or args.calls_out or args.run_id:
+            raise plan.PlanError("--estimate reads everything from the plan file; give only --pub, --workers, --per-target and --json with it")
+        est = estimate.estimate(_read_plan(args.estimate), Path(args.pub), 4 if args.workers is None else args.workers, 1 if args.per_target is None else args.per_target)
+        if args.json:
+            print(json.dumps(est, indent=2, sort_keys=True))
+        else:
+            for line in estimate.lines(est):
+                print(t(line))
+        return 0
+    if args.workers is not None or args.per_target is not None:
+        raise plan.PlanError("--workers and --per-target go with --estimate")
     if args.check:
         if args.engagement or args.scope or args.config or args.calls_out or args.run_id:
             raise plan.PlanError("--check reads everything from the plan file; give only --pub with it")
-        try:
-            doc = json.loads(Path(args.check).read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise plan.PlanError(f"cannot read plan {args.check}: {exc}") from exc
+        doc = _read_plan(args.check)
         problems = plan.check(doc, Path(args.pub))
         chained = None if problems else plan.against_chain(doc)
         problems += chained["problems"] if chained else []
@@ -775,6 +797,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference; exit 3 when it is stale")
     plan_cmd.add_argument("--calls-out", metavar="FILE", help="also write the ranked candidates as calls for knight run --calls")
     plan_cmd.add_argument("--run-id", help="the run id the written calls carry")
+    plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
+    plan_cmd.add_argument("--workers", type=int, help="with --estimate: the workers knight run --calls would use (default 4)")
+    plan_cmd.add_argument("--per-target", type=int, help="with --estimate: the calls at once against one target knight run would allow (default 1)")
     plan_cmd.set_defaults(func=_plan)
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
@@ -837,7 +862,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

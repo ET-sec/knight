@@ -35,6 +35,7 @@ import base64
 import copy
 import json
 import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -84,10 +85,12 @@ def sign(
     ranks: list[int] | None = None,
     ttl_minutes: int = approval.TTL_DEFAULT_MINUTES,
     passkey_signer: PasskeySigner | None = None,
+    before_signing: Callable[[list[int]], None] | None = None,
 ) -> dict[str, Any]:
     """Return a signed batch approval for these ranks of a current, recorded plan.
 
     With passkey approvers in the scope, `passkey_signer` is asked once for the whole batch.
+    `before_signing` is given the ranks once every check has passed and before anything is signed.
     """
     # Imported here: run imports this module.
     from knight import run
@@ -132,6 +135,8 @@ def sign(
             raise BatchError(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
         item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
         items.append(item)
+    if before_signing is not None:
+        before_signing([i["rank"] for i in items])
     batch = {
         "format": FORMAT,
         "engagement": engagement,
