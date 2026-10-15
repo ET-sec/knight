@@ -41,7 +41,7 @@ from typing import Any
 
 import yaml
 
-from knight import __version__, dispatch, plan, profile
+from knight import __version__, dispatch, graph, plan, profile
 from knight.gate import repo_root
 
 FORMAT = "knight-estimate/1"
@@ -98,6 +98,8 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         catalog = yaml.safe_load(catalog_raw.decode("utf-8"))["catalog"]["tools"]
     except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError) as exc:
         raise EstimateError(f"cannot read the tool catalog: {exc}") from exc
+    if not isinstance(catalog, dict):
+        raise EstimateError("the tool catalog holds no mapping of tools")
     chosen = [c for c in doc["candidates"] if ranks is None or c["rank"] in ranks]
     files = {"catalog/tools.yaml": _sha256(catalog_raw)}
     jobs = []
@@ -144,7 +146,7 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
         requests, bound = values[est["requests_at_most"]], "at_most"
     timeout = prof.timeout_seconds
     # N requests at R a second span (N - 1) / R seconds from the first to the last, so a floor rounds that down.
-    # A cap is a pace, not a bound, so it rounds up.
+    # A cap only sets the pace of a crawl that runs to its limit, so it rounds up.
     paced = (requests - 1) // rate if bound == "at_least" else -(-requests // rate)
     per_request = est.get("bytes_out_per_request_max")
     return {
@@ -198,9 +200,12 @@ def _floor(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
 
 
 def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[str, Any]:
+    """The batch figures for the jobs the gate would let through; a refused job sends nothing and takes no time."""
+    runs = [j for j in jobs if j["approval"]["basis"] != "refused"]
     per: dict[str, dict[str, Any]] = {}
-    for j in jobs:
-        row = per.setdefault(j["target"], {"requests": 0, "bounds": set(), "bytes_out_max": 0})
+    for j in runs:
+        # Keyed as the dispatcher keys a host, so two spellings of one target are one row.
+        row = per.setdefault(dispatch._key({"target": j["target"]}), {"requests": 0, "bounds": set(), "bytes_out_max": 0})
         row["requests"] += j["requests"]
         row["bounds"].add(j["requests_bound"])
         # A target's bytes are bounded only when every job against it is.
@@ -212,55 +217,83 @@ def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[st
     }
     return {
         "targets": targets,
-        # Only floors give a floor: a capped crawl can stop after one request.
-        "seconds_at_least": _floor([(j["target"], j["seconds"]) for j in jobs if j["requests_bound"] == "at_least"], workers, per_target),
-        "seconds_likely": _layout([(j["target"], j["seconds"]) for j in jobs], workers, per_target),
-        # The tool timeouts only: resolving a name, building or pulling an image and starting the guard come on top.
-        "seconds_if_every_tool_times_out": _layout([(j["target"], j["timeout_seconds"]) for j in jobs], workers, per_target),
-        "approvals_needed": [j["rank"] for j in jobs if j["approval"]["basis"] == "signature"],
+        # Only floors give a floor: a capped crawl can stop after one request. It assumes every call runs;
+        # a refusal, a halt or a paused run at run time ends a call sooner.
+        "seconds_at_least": _floor([(j["target"], j["seconds"]) for j in runs if j["requests_bound"] == "at_least"], workers, per_target),
+        "seconds_likely": _layout([(j["target"], j["seconds"]) for j in runs], workers, per_target),
+        # A worker only waits on a slot a running job holds, so some job always runs: the sum is a ceiling in any order.
+        # Tool time only: resolving a name, building or pulling an image and starting the guard come on top.
+        "seconds_at_most_if_every_tool_times_out": sum(j["timeout_seconds"] for j in runs),
+        "approvals_needed": [j["rank"] for j in runs if j["approval"]["basis"] == "signature"],
+        "refused": [j["rank"] for j in jobs if j["approval"]["basis"] == "refused"],
     }
+
+
+def _names(value: Any) -> list[str]:
+    """A catalog list of names, or EstimateError: the gate would not read a list of anything else."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise EstimateError(f"the tool catalog holds {value!r} where a list of names belongs")
+    return value
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise EstimateError(f"the tool catalog holds {value!r} where a mapping belongs")
+    return value
 
 
 def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
     """The candidate's class, its never-auto effects and how the gate would approve it under this scope."""
-    tool = catalog.get(c["tool"]) if isinstance(catalog.get(c["tool"]), dict) else {}
+    tool = _mapping(catalog.get(c["tool"]))
     name = c.get("profile")
+    profiles = _mapping(tool.get("profiles"))
     # As the gate reads it: a tool with profiles takes its class from the profile named.
-    cls = (tool.get("profiles") or {}).get(name) if tool.get("profiles") else (tool.get("class") if not name else None)
-    effects = sorted({*(tool.get("never_auto") or []), *((tool.get("profile_never_auto") or {}).get(name or "") or [])})
+    cls = profiles.get(name) if profiles else (tool.get("class") if not name else None)
+    effects = sorted({*_names(tool.get("never_auto")), *_names(_mapping(tool.get("profile_never_auto")).get(name or ""))})
     autonomy = sc.get("autonomy") if isinstance(sc.get("autonomy"), dict) else {}
     level = autonomy.get("level", "ask")
     uncovered = [e for e in effects if e not in (autonomy.get("allow_never_auto") or [])]
     out = {"class": cls, "never_auto": effects, "uncovered": uncovered, "level": level}
     # The gate's tool_runnable and lane_may_use_tool come first: a proposed or retired tool, or a lane it does not serve, is refused.
-    if tool.get("status") not in RUNNABLE or c["lane"] not in (tool.get("lanes") or []):
+    if tool.get("status") not in RUNNABLE or c["lane"] not in _names(tool.get("lanes")):
         return out | {"basis": "refused", "why": f"the catalog does not let lane {c['lane']} run {c['tool']} (status {tool.get('status')})"}
     if cls not in FREE_CLASSES + GATED_CLASSES:
         return out | {"basis": "refused", "why": "the catalog gives this candidate no class, so the gate refuses it"}
-    # The gate's `matches`: a segment names the target by spelling or holds its address, with no lookup in `resolved`.
-    if cls == "capture" and not any(isinstance(s, str) and s.isascii() and plan._matches(c["target"], [s]) for s in sc.get("capture") or []):
+    if cls == "capture" and not any(_matches(c["target"], s) for s in sc.get("capture") or []):
         return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
     if uncovered:
         return out | {"basis": "signature", "why": f"never-auto effects the scope does not lift: {', '.join(uncovered)}"}
     if cls in FREE_CLASSES:
         return out | {"basis": "none", "why": f"{cls} class runs without asking"}
+    # The gate names a standing approval first, at either level that reads them.
+    if level in ("standing", "autonomous") and any(_standing(s, c) for s in sc.get("standing_approvals") or []):
+        return out | {"basis": "standing", "why": "a standing approval in the signed scope names this lane, tool, profile and target"}
     if level == "autonomous":
         return out | {"basis": "autonomous", "why": f"{cls} class, planned, and the scope's autonomy level is autonomous"}
-    if level == "standing" and any(_standing(s, c, sc) for s in sc.get("standing_approvals") or []):
-        return out | {"basis": "standing", "why": "a standing approval in the signed scope names this lane, tool, profile and target"}
     return out | {"basis": "signature", "why": f"{cls} class under autonomy level {level}"}
 
 
-def _standing(s: Any, c: dict[str, Any], sc: dict[str, Any]) -> bool:
+def _matches(target: str, entry: Any) -> bool:
+    """The gate's `matches`: by spelling or by a range holding the address, with no lookup in `resolved`; an entry it cannot read is no match."""
+    if not isinstance(entry, str) or not entry.isascii():
+        return False
+    try:
+        return plan._matches(target, [entry])
+    except graph.GraphError:
+        return False
+
+
+def _standing(s: Any, c: dict[str, Any]) -> bool:
     return (
         isinstance(s, dict)
         and s.get("lane") == c["lane"]
         and s.get("tool") == c["tool"]
         and s.get("profile", "") == (c.get("profile") or "")
-        and isinstance(s.get("target"), str)
-        # The gate's `matches` skips an entry that is not ASCII.
-        and s["target"].isascii()
-        and plan._matches(c["target"], [s["target"]])
+        and _matches(c["target"], s.get("target"))
     )
 
 
@@ -273,7 +306,7 @@ def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str
     out = [{"budget": k, "limit": limits[k], "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it"} for k in MODEL_BUDGETS if k in limits]
     if "wall_clock_max" in limits:
         cap = _parse(DURATION, SECONDS, limits["wall_clock_max"])
-        floor, longest = batch["seconds_at_least"], batch["seconds_if_every_tool_times_out"]
+        floor, longest = batch["seconds_at_least"], batch["seconds_at_most_if_every_tool_times_out"]
         if cap is None:
             verdict = "cannot read this value: a whole number and s, m, h or d"
         elif floor > cap:
@@ -319,10 +352,12 @@ def lines(est: dict[str, Any]) -> list[str]:
         out.append(f"    bytes out  {_bytes(j['bytes_out_max'])}")
         out.append(f"    approval   {a['basis']}: {a['why']}")
     b = est["batch"]
-    out.append(f"batch of {len(est['jobs'])} on {est['workers']} workers, {est['per_target']} per target")
-    out.append(f"  wall time  at least {b['seconds_at_least']} s in any order, likely {b['seconds_likely']} s; about {b['seconds_if_every_tool_times_out']} s if every tool runs to its timeout, plus resolving, image and guard setup")
+    out.append(f"batch of {len(est['jobs']) - len(est['batch']['refused'])} on {est['workers']} workers, {est['per_target']} per target")
+    out.append(f"  wall time  at least {b['seconds_at_least']} s in any order, likely {b['seconds_likely']} s; at most {b['seconds_at_most_if_every_tool_times_out']} s if every tool runs to its timeout, plus resolving, image and guard setup")
     for target, row in b["targets"].items():
         out.append(f"  {target}  {_bound(row['bound'])} {row['requests']} requests; bytes out {_bytes(row['bytes_out_max'])}")
+    if b["refused"]:
+        out.append(f"  refused    ranks {', '.join(str(r) for r in b['refused'])}: the gate would refuse them, so they count for nothing above")
     needed = ", ".join(str(r) for r in b["approvals_needed"])
     out.append(f"  approvals  {'ranks ' + needed + ' need a signature (knight approve --plan signs them in one batch)' if needed else 'none needed'}")
     m = est["model"]

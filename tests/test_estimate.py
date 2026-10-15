@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "e1ca49777ea486d3b84c4234cf1db10a3242b8b837527c102adeeda00de75b54"
+PINNED_LAB_FIGURES = "368058ced3a7901ba8552fc7b57fd2a3c9da2d378f5359e61cd3e6cc9fa88dcc"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -47,7 +47,7 @@ def test_the_lab_plan_estimate_runs_nothing_and_says_what_it_would_send(home, tm
     assert "bytes out  not estimated: the profile declares no per-request bound" in text
     assert "approval   none: recon class runs without asking" in text
     assert "batch of 1 on 4 workers, 1 per target" in text
-    assert "wall time  at least 1 s in any order, likely 1 s; about 1800 s if every tool runs to its timeout, plus resolving, image and guard setup" in text
+    assert "wall time  at least 1 s in any order, likely 1 s; at most 1800 s if every tool runs to its timeout, plus resolving, image and guard setup" in text
     assert f"{TARGET}  at least 100 requests" in text
     assert "approvals  none needed" in text
     assert "model use  advisor off: 0 calls, 0 input tokens, spend none: the advisor is off" in text
@@ -117,7 +117,7 @@ def test_an_empty_plan_estimates_nothing(home, tmp_path, keys, capsys):
     out.write_text(capsys.readouterr().out)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
     assert est["jobs"] == [] and est["batch"]["targets"] == {}
-    assert est["batch"]["seconds_at_least"] == est["batch"]["seconds_likely"] == est["batch"]["seconds_if_every_tool_times_out"] == 0
+    assert est["batch"]["seconds_at_least"] == est["batch"]["seconds_likely"] == est["batch"]["seconds_at_most_if_every_tool_times_out"] == 0
 
 
 # --- refusals --------------------------------------------------------------------
@@ -210,6 +210,51 @@ def test_jobs_are_laid_out_the_way_the_dispatcher_starts_them(jobs, workers, per
     assert estimate._layout(jobs, workers, per_target) == seconds
 
 
+def every_finish(jobs, workers, per_target):
+    """Every finish time the dispatcher's threads allow: workers take jobs in rank order and hold them,
+    and a freed slot of a target may go to any job waiting for it, a new one included."""
+    from itertools import combinations
+
+    seen = set()
+
+    def step(t, running, waiting, nxt, free):
+        while free and nxt < len(jobs):
+            waiting, nxt, free = waiting + (nxt,), nxt + 1, free - 1
+        targets = sorted({jobs[i][0] for i in waiting})
+        def grant(k, waiting, running):
+            if k == len(targets):
+                if not running:
+                    seen.add(t)
+                    return
+                end = min(e for e, _, _ in running)
+                done = [r for r in running if r[0] == end]
+                step(end, tuple(r for r in running if r[0] != end), waiting, nxt, free + len(done))
+                return
+            tgt = targets[k]
+            busy = sum(1 for _, g, _ in running if g == tgt)
+            wait = [i for i in waiting if jobs[i][0] == tgt]
+            room = min(per_target - busy, len(wait))
+            for chosen in combinations(wait, room):
+                grant(k + 1, tuple(i for i in waiting if i not in chosen), running + tuple((t + jobs[i][1], tgt, i) for i in chosen))
+        grant(0, waiting, running)
+
+    step(0, (), (), 0, min(workers, len(jobs)))
+    return seen
+
+
+def test_the_floor_likely_and_ceiling_hold_against_every_start_order():
+    rng = __import__("random").Random(23)
+    for _ in range(400):
+        jobs = [(rng.choice("ab"), rng.randint(0, 9)) for _ in range(rng.randint(1, 5))]
+        w = rng.randint(1, 3)
+        p = rng.randint(1, w)
+        finishes = every_finish(jobs, w, p)
+        assert estimate._floor(jobs, w, p) <= min(finishes)
+        assert max(finishes) <= sum(s for _, s in jobs)
+        # The likely figure is one order the threads really allow: waiting jobs served first come, first served.
+        assert estimate._layout(jobs, w, p) in finishes
+
+
 def test_the_floor_holds_for_any_start_order():
     # The dispatcher's semaphore promises no order: if the third job wins target a's slot at 1, the run ends at 12.
     jobs = [("a", 1), ("a", 10), ("a", 1), ("c", 10), ("d", 10)]
@@ -288,6 +333,21 @@ def approval_of(c, **scope_fields):
             "exploit class under autonomy level standing",
         ),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}}, "autonomous", "autonomous"),
+        # The gate names a standing approval before the autonomous level.
+        (
+            JWT_LIVE,
+            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]},
+            "standing",
+            "a standing approval in the signed scope",
+        ),
+        # An address with a zone is an entry the gate cannot read, so it matches nothing.
+        (TSHARK, {"capture": ["fe80::1%eth0"]}, "refused", "capture needs a segment"),
+        (
+            JWT_LIVE,
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0"}]},
+            "signature",
+            "exploit class under autonomy level standing",
+        ),
         (TSHARK, {}, "refused", "capture needs a segment listed under capture"),
         (TSHARK, {"capture": [TARGET]}, "signature", "capture class under autonomy level ask"),
         # A range holds an address target; the gate never looks a name up in `resolved` for a segment.
@@ -324,6 +384,7 @@ def test_standing_approvals_that_are_not_mappings_are_ignored():
         (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous"}}),
         (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}),
+        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}),
         (JWT_OFFLINE, {}),
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),
@@ -363,7 +424,7 @@ def test_a_crawl_is_capped_by_max_pages_and_its_time_is_not_a_floor():
     assert f"{TARGET}  about 150 requests" in text
     assert "batch of 2 on 4 workers" in text
     # The crawl can stop after one request, so only the scan counts toward the floor.
-    assert "wall time  at least 1 s in any order, likely 2 s; about 2700 s if every tool runs to its timeout" in text
+    assert "wall time  at least 1 s in any order, likely 2 s; at most 2700 s if every tool runs to its timeout" in text
 
 
 def test_two_crawls_of_one_target_stay_a_cap():
@@ -393,6 +454,39 @@ def test_approvals_needed_are_listed_once_for_the_batch(tmp_path):
     text = "\n".join(estimate.lines(est))
     assert "approvals  ranks 3, 5 need a signature (knight approve --plan signs them in one batch)" in text
     assert "approval   signature: never-auto effects the scope does not lift: credential_use" in text
+
+
+def test_refused_jobs_count_for_nothing(tmp_path):
+    root = a_repo(tmp_path, {"catalog/tools.yaml": lambda d: d["catalog"]["tools"]["nmap"].update(status="retired")})
+    wider = candidate(2, "scout", "nmap", {"port_profile": "top1000"})
+    est = estimate.summarize(doc_with([NMAP, wider], limits={"wall_clock_max": "10s"}), root=root)
+    b = est["batch"]
+    assert b["refused"] == [1, 2] and b["targets"] == {} and b["approvals_needed"] == []
+    assert b["seconds_at_least"] == b["seconds_likely"] == b["seconds_at_most_if_every_tool_times_out"] == 0
+    assert est["budgets"][0]["verdict"] == "fits even if every tool runs to its timeout, before setup time"
+    text = "\n".join(estimate.lines(est))
+    assert "batch of 0 on 4 workers" in text and "refused    ranks 1, 2: the gate would refuse them" in text
+
+
+def test_spellings_of_one_host_share_a_row():
+    est = estimate.summarize(doc_with([NMAP, candidate(2, "scout", "nmap", {"port_profile": "top1000"}, target="Juice-Shop.lab.test.")]))
+    assert list(est["batch"]["targets"]) == [TARGET] and est["batch"]["targets"][TARGET]["requests"] == 1100
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (lambda d: d["catalog"]["tools"]["nmap"].update(lanes="scout"), "where a list of names belongs"),
+        (lambda d: d["catalog"]["tools"]["nmap"].update(never_auto=[["a"]]), "where a list of names belongs"),
+        (lambda d: d["catalog"]["tools"]["nmap"].update(profile_never_auto=["x"]), "where a mapping belongs"),
+        (lambda d: d["catalog"]["tools"].update(nmap="nmap"), "where a mapping belongs"),
+        (lambda d: d["catalog"].update(tools=None), "holds no mapping of tools"),
+    ],
+)
+def test_a_catalog_of_the_wrong_shape_is_refused(tmp_path, change, expected):
+    root = a_repo(tmp_path, {"catalog/tools.yaml": change})
+    with pytest.raises(estimate.EstimateError, match=expected):
+        estimate.summarize(doc_with([NMAP]), root=root)
 
 
 def test_ranks_narrow_the_estimate():

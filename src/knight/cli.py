@@ -158,8 +158,8 @@ def _approve(args: argparse.Namespace) -> int:
             # What the batch would cost, shown once the plan checks out and before anything is signed (decision 0017).
             try:
                 shown = estimate.lines(estimate.summarize(doc, ranks=ranks))
-            except estimate.EstimateError as exc:
-                # The estimate informs the signature and never stops one the checks allowed.
+            except Exception as exc:  # noqa: BLE001 - the estimate informs the signature and never stops one the checks allowed
+                # A catalog edited by hand can hold any shape; the batch checks already passed.
                 shown = [f"estimate unavailable: {exc}"]
             for line in shown:
                 print(t(line))
@@ -803,8 +803,8 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--calls-out", metavar="FILE", help="also write the ranked candidates as calls for knight run --calls")
     plan_cmd.add_argument("--run-id", help="the run id the written calls carry")
     plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
-    plan_cmd.add_argument("--workers", type=int, help="with --estimate: the workers knight run --calls would use (default 4)")
-    plan_cmd.add_argument("--per-target", type=int, help="with --estimate: the calls at once against one target knight run would allow (default 1)")
+    plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
+    plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
     plan_cmd.set_defaults(func=_plan)
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
