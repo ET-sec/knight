@@ -258,10 +258,31 @@ def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_pa
     s["targets"] = ["10.20.0.5"]
     s.pop("knowledge", None)
     s["authorization"].update({"signature_verified": True, "owned": [{"range": "10.20.0.5", "statement": "mine"}]})
+    docker.stdout = NMAP_XML.replace(b"172.18.0.2", b"10.20.0.5")
     result = run.execute(dict(SCAN, target="10.20.0.5"), s, tmp_path / "unused.pub")
     assert result.status == "done", result.reasons
     assert docker.guards[0][:2] == ("10.20.0.5", "knight-egress")
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5"}
+
+
+@needs_opa
+@pytest.mark.parametrize("reported", [b"172.18.0.9", b"10.0.0.1"])
+def test_output_that_names_another_address_is_not_used(verified, home, docker, reported):
+    # The gate approved 172.18.0.2; scan output about any other address is the target's word, not an observation.
+    docker.stdout = NMAP_XML.replace(b"172.18.0.2", reported)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed"
+    assert result.assets is None
+    assert f"names {reported.decode()}, an address the gate did not approve" in result.reasons[0]
+    assert json.loads(result.record.read_text())["assets"] is None
+
+
+def test_same_address_reads_mapped_and_written_forms():
+    assert run.same_address("172.18.0.2", "::ffff:172.18.0.2")
+    assert run.same_address("2001:db8::1", "2001:DB8:0::1")
+    assert not run.same_address("172.18.0.2", "172.18.0.3")
+    assert not run.same_address("not an address", "172.18.0.2")
+    assert not run.same_address(None, "172.18.0.2")
 
 
 def test_network_choice(monkeypatch):

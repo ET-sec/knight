@@ -152,6 +152,22 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
     return path
 
 
+def same_address(a: Any, b: Any) -> bool:
+    """True when both are the same IP address, an IPv4-mapped IPv6 address counting as its IPv4 address."""
+    try:
+        x, y = ipaddress.ip_address(str(a)), ipaddress.ip_address(str(b))
+    except ValueError:
+        return False
+    x = getattr(x, "ipv4_mapped", None) or x
+    y = getattr(y, "ipv4_mapped", None) or y
+    return x == y
+
+
+def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]:
+    """Addresses parsed records name other than the one the gate approved, sorted; empty when all match."""
+    return sorted({str(r.get("address")) for r in records if "address" in r and not same_address(r.get("address"), approved)})
+
+
 def lab_subnets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     docker = shutil.which("docker")
     if docker is None:
@@ -494,8 +510,13 @@ def execute(
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
+            foreign = foreign_addresses(records, address)
             if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
                 result.pages = named
+            elif foreign:
+                # Output that speaks for another address is the target's word, not an observation of this call.
+                result.status = "failed"
+                result.reasons = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
             else:
                 result.assets = named
     result.record = write_record(result, extra)

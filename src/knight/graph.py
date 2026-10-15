@@ -142,8 +142,9 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
     lane, tool, inputs = call.get("lane"), call.get("tool"), call.get("inputs") or {}
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
-    if not isinstance(inputs, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in inputs.items()):
-        raise GraphError(f"record {name} holds inputs that are not plain text")
+    # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
+    if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int) for k, v in inputs.items()):
+        raise GraphError(f"record {name} holds inputs that are not plain text or whole numbers")
     return {"lane": lane, "tool": tool, "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
 
 
@@ -196,8 +197,12 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
         evidence = _evidence(body.get("evidence_sha256"), name)
         sources.append(data["record_sha256"])
         target = canonical_target(body["call"]["target"])
+        approved = body["call"].get("resolved_address")
         for asset in assets:
             address, port, protocol = _asset(asset, name)
+            # A fact is about the address the gate approved for this call, never one the output names.
+            if not isinstance(approved, str) or _ip(approved) != address:
+                raise GraphError(f"record {name} holds an asset for {address}, an address the gate did not approve for this call")
             if not isinstance(asset.get("target"), str) or canonical_target(asset["target"]) != target:
                 raise GraphError(f"record {name} holds an asset for another target")
             host_id = f"host:{target}"

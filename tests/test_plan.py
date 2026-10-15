@@ -46,10 +46,13 @@ def scan(port_profile: str | None = "top100", target: str = TARGET, output: byte
     call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "nmap", "target": target}
     if port_profile is not None:
         call["inputs"] = {"port_profile": port_profile}
-    result = run.Result(status="done", call=call)
     data = output if output is not None else FIXTURE.read_bytes()
+    reported = parse.parse("nmap_xml_v1", data)
+    # The address the gate approved is the one the scan reports, as in a real run.
+    call["resolved_address"] = reported[0]["address"] if reported else "172.18.0.2"
+    result = run.Result(status="done", call=call)
     result.evidence_sha256 = run.store_evidence(data)
-    result.assets = [{"target": target, **a} for a in parse.parse("nmap_xml_v1", data)]
+    result.assets = [{"target": target, **a} for a in reported]
     run.write_record(result, {})
 
 

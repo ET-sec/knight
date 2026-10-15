@@ -38,9 +38,15 @@ def port(n: int, state: str = "open", extra: str = "") -> str:
     return f'<port protocol="tcp" portid="{n}"><state state="{state}" reason="syn-ack"/>{extra}</port>'
 
 
-def record(output: bytes, status: str = "done", target: str = TARGET, engagement: str = "lab-001", run_id: str = "r1") -> Path:
-    """Write a run record the way `knight run` does, with its audit chain entry."""
-    call = {"engagement": engagement, "run_id": run_id, "lane": "scout", "tool": "nmap", "profile": "service-scan", "target": target}
+def record(output: bytes, status: str = "done", target: str = TARGET, engagement: str = "lab-001", run_id: str = "r1", resolved: str | None = None) -> Path:
+    """Write a run record the way `knight run` does, with its audit chain entry.
+
+    `knight run` resolves the target and the gate approves the address before the tool starts;
+    unless a test says otherwise, that is the address the scan output reports.
+    """
+    reported = parse.parse("nmap_xml_v1", output) if status == "done" else []
+    approved = resolved or (reported[0]["address"] if reported else "172.18.0.2")
+    call = {"engagement": engagement, "run_id": run_id, "lane": "scout", "tool": "nmap", "profile": "service-scan", "target": target, "resolved_address": approved}
     result = run.Result(status=status, call=call)
     if status == "done":
         result.evidence_sha256 = run.store_evidence(output)
@@ -478,13 +484,45 @@ def test_a_real_lab_scan_builds_a_graph(tmp_path, monkeypatch):
     assert graph.build("lab-001")["sha256"] == g["sha256"]
 
 
+def test_a_finished_crawl_with_whole_number_inputs_counts_as_done(home):
+    # The crawl profile types its port and page budget as whole numbers; a finished crawl once stopped every later plan.
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
+    result = run.Result(status="done", call=call)
+    result.pages = [{"target": TARGET, "path": "/", "status": 200}]
+    run.write_record(result, {})
+    g = graph.build("lab-001")
+    assert g["done"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 80, "scheme": "http"}}]
+    assert g["nodes"] == [] and g["edges"] == []
+
+
+def test_an_asset_for_an_address_the_gate_did_not_approve_stops_the_build(home):
+    record(nmap(port(80)), resolved="172.18.0.9")
+    with pytest.raises(graph.GraphError, match="holds an asset for 172.18.0.2, an address the gate did not approve"):
+        graph.build("lab-001")
+
+
+def test_an_asset_record_with_no_approved_address_stops_the_build(home):
+    path = record(nmap(port(80)))
+    body = body_from(path)
+    del body["call"]["resolved_address"]
+    plant(body, name="no-address.json", evidence_sha256=body["evidence_sha256"])
+    with pytest.raises(graph.GraphError, match="an address the gate did not approve"):
+        graph.build("lab-001")
+
+
+def test_a_mapped_approved_address_matches_its_ipv4_asset(home):
+    record(nmap(port(80)), resolved="::ffff:172.18.0.2")
+    assert graph.build("lab-001")["nodes"][2]["address"] == "172.18.0.2"
+
+
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
         ({"lane": "Scout Lane"}, "names a lane or tool that is not a plain name"),
         ({"tool": None}, "names a lane or tool that is not a plain name"),
-        ({"inputs": {"port_profile": 100}}, "holds inputs that are not plain text"),
-        ({"inputs": ["top100"]}, "holds inputs that are not plain text"),
+        ({"inputs": {"port_profile": True}}, "holds inputs that are not plain text or whole numbers"),
+        ({"inputs": {"max_pages": 1.5}}, "holds inputs that are not plain text or whole numbers"),
+        ({"inputs": ["top100"]}, "holds inputs that are not plain text or whole numbers"),
     ],
 )
 def test_a_done_job_that_is_not_plain_names_stops_the_build(home, change, expected):
