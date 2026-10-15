@@ -47,7 +47,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Check | Status | How verified |
 |-------|--------|--------------|
 | The gate refuses a scope unless the harness marked its signature verified and the authorization mode carries its proof (letter hash, approver and ticket, or ownership statement) | auto | `policy` job |
-| In `letter` mode the gate refuses a target without the owner's verified proof, which only the harness writes (DNS record checked through at least two resolvers with DNSSEC validated by Knight, a well-known file, or an attested address checked against RDAP) | auto | `policy` job (`policy/gate_owner_test.rego`) and `tests/test_authorize.py`, `tests/test_doh.py` |
+| In `letter` mode the gate refuses a target without the owner's verified proof, which only the harness writes (DNS record checked through at least 2<!--fact:proof_min_resolvers--> resolvers with DNSSEC validated by Knight, a well-known file, or an attested address checked against RDAP), and the address a hostname resolves to sits in an attested range | auto | `policy` job (`policy/gate_owner_test.rego`) and `tests/test_authorize.py`, `tests/test_doh.py` |
 | The harness verifies the operator's signature over the scope file | auto | `tests/test_scope.py` and `tests/test_run.py`: `knight gate check` and `knight run` verify the scope before the gate sees it |
 | Self-owned mode is limited to loopback, the bundled lab and individually attested private ranges of at most a /24 (IPv4) or /120 (IPv6) | auto | `policy` job |
 | Each call names one host; a range or a prefixed address in a call is refused | auto | `policy` job |

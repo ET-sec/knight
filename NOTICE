@@ -9,5 +9,6 @@ It bundles third-party data in config/authorization/, listed with sources in
 config/authorization/sources.toml:
 - The Public Suffix List (public_suffix_list.dat), from publicsuffix.org,
   under the Mozilla Public License 2.0; the file keeps its license header.
-- The DNS root zone trust anchors and the RDAP bootstrap files for IP
-  addresses, published by IANA.
+- The Domain Name System (DNS) root zone trust anchors and the Registration
+  Data Access Protocol (RDAP) bootstrap files for Internet Protocol (IP)
+  addresses, published by the Internet Assigned Numbers Authority (IANA).

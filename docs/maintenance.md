@@ -2,7 +2,7 @@
 
 Tool versions and standards change. This page explains where every changeable fact lives, how it is checked, and how to swap a tool without breaking least privilege or the audit trail.
 
-Acronyms used in this file: Domain Name System (DNS), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), HyperText Markup Language (HTML), YAML Ain't Markup Language (YAML), Tom's Obvious Minimal Language (TOML), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
+Acronyms used in this file: Domain Name System (DNS), Registration Data Access Protocol (RDAP), Hypertext Transfer Protocol Secure (HTTPS), Open Policy Agent (OPA), HyperText Markup Language (HTML), YAML Ain't Markup Language (YAML), Tom's Obvious Minimal Language (TOML), continuous integration (CI), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Known Exploited Vulnerabilities (KEV), Exploit Prediction Scoring System (EPSS), National Vulnerability Database (NVD), JavaScript Object Notation (JSON), Portable Network Graphics (PNG), Portable Document Format (PDF), Secure Hash Algorithm 256 (SHA-256), Hypertext Transfer Protocol (HTTP), Model Context Protocol (MCP).
 
 ## Where facts live
 
@@ -45,6 +45,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `credential_renew_minutes` | 10 | `src/knight/credential.py` `RENEW_EVERY` |
 | `passkey_page_seconds` | 180 | `src/knight/relay.py` `TIMEOUT_SECONDS` |
 | `proof_recheck_minutes` | 60 | `src/knight/authorize.py` `RECHECK_MINUTES` |
+| `attest_min_prefix_v4` | 16 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V4` |
+| `attest_min_prefix_v6` | 48 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V6` |
 | `proof_min_resolvers` | 2 | `src/knight/authorize.py` `MIN_RESOLVERS` |
 | `harness_output_cap_mb` | 64 | `src/knight/run.py` `MAX_OUTPUT` |
 | `harness_stderr_cap_mb` | 1 | `src/knight/run.py` `MAX_STDERR` |
@@ -76,7 +78,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 205 | count of policy_tests |
+| `policy_tests` | 213 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 32 | count of catalog_tools |
 | `catalog_current` | 14 | count of catalog_status:current |
