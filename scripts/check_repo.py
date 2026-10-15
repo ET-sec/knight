@@ -326,6 +326,96 @@ def check_authorization_data(errors: list[str], warnings: list[str], strict: boo
             errors.append(f"{rel(path)}: not listed in config/authorization/sources.toml")
 
 
+# --- recommended local models (decision 0017, point 5) ----------------------
+
+MODEL_TIERS = ("cpu_laptop", "apple_silicon", "single_gpu", "multi_gpu")
+UNFILLED = "to be filled by the benchmark"
+MODEL_KEYS = {"name", "license", "gated", "parameters", "download_gb", "runners", "benchmark", "source"}
+RUNNERS = {"ollama", "lm_studio", "vllm", "sglang"}
+WEIGHTS = (".safetensors", ".gguf")
+# Loading these can run code, and scanners have been bypassed (decision 0017).
+PICKLE = (".bin", ".pt", ".pth", ".ckpt", ".pkl")
+OLLAMA_PIN = re.compile(r"[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
+HF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def check_models(errors: list[str]) -> None:
+    """config/models.toml: the four hardware tiers, and every listed model pinned, licensed and free of pickle files."""
+    where = "config/models.toml"
+    try:
+        doc = tomllib.loads((ROOT / "config" / "models.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"{where}: cannot be read: {exc}")
+        return
+    if set(doc) != {"format", "tier"} or doc["format"] != 1:
+        errors.append(f"{where}: must hold exactly format = 1 and the [tier] tables")
+        return
+    tiers = doc["tier"]
+    if not isinstance(tiers, dict) or set(tiers) != set(MODEL_TIERS):
+        errors.append(f"{where}: tiers must be exactly {', '.join(MODEL_TIERS)}")
+        return
+    for name in MODEL_TIERS:
+        tier = tiers[name]
+        at = f"{where}: [tier.{name}]"
+        if not isinstance(tier, dict) or not set(tier) <= {"description", "status", "models"}:
+            errors.append(f"{at} may hold only description, status and models")
+            continue
+        if not isinstance(tier.get("description"), str) or not tier["description"].strip():
+            errors.append(f"{at} needs a description")
+        models = tier.get("models", [])
+        if not isinstance(models, list):
+            errors.append(f"{at} models must be a list of tables")
+            continue
+        if not models and tier.get("status") != UNFILLED:
+            errors.append(f"{at} lists no model, so its status must say \"{UNFILLED}\"")
+        names = [m.get("name") for m in models if isinstance(m, dict)]
+        for dup in sorted({n for n in names if isinstance(n, str) and names.count(n) > 1}):
+            errors.append(f"{at} lists {dup} twice")
+        for i, m in enumerate(models):
+            check_model(errors, f"{at} model {i + 1}", m)
+
+
+def check_model(errors: list[str], at: str, m: object) -> None:
+    if not isinstance(m, dict) or set(m) != MODEL_KEYS:
+        errors.append(f"{at} must hold exactly {', '.join(sorted(MODEL_KEYS))}")
+        return
+    for key in ("name", "license", "parameters", "benchmark"):
+        if not isinstance(m[key], str) or not m[key].strip():
+            errors.append(f"{at} {key} must be text")
+    if not isinstance(m["gated"], bool):
+        errors.append(f"{at} gated must be true or false")
+    if isinstance(m["download_gb"], bool) or not isinstance(m["download_gb"], (int, float)) or m["download_gb"] <= 0:
+        errors.append(f"{at} download_gb must be a positive number")
+    if not isinstance(m["runners"], list) or not m["runners"] or not set(m["runners"]) <= RUNNERS:
+        errors.append(f"{at} runners must list some of {', '.join(sorted(RUNNERS))}")
+    src = m["source"]
+    if not isinstance(src, dict):
+        errors.append(f"{at} source must be a table")
+    elif set(src) == {"ollama"}:
+        if not isinstance(src["ollama"], str) or not OLLAMA_PIN.fullmatch(src["ollama"]):
+            errors.append(f"{at} source ollama must be a library tag pinned by digest, <name>:<tag>@sha256:<64 hex>")
+        if m["gated"] is True:
+            errors.append(f"{at} is gated, which only a Hugging Face model can be")
+    elif set(src) == {"huggingface", "revision", "files"}:
+        if not isinstance(src["huggingface"], str) or not HF_REPO.fullmatch(src["huggingface"]):
+            errors.append(f"{at} source huggingface must name <org>/<repo>")
+        if not isinstance(src["revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", src["revision"]):
+            errors.append(f"{at} source revision must be a 40-character commit hash")
+        files = src["files"]
+        if not isinstance(files, dict) or not files:
+            errors.append(f"{at} source files must map each file name to its SHA-256")
+            return
+        for fname, digest in files.items():
+            if fname.lower().endswith(PICKLE):
+                errors.append(f"{at} lists {fname}, a pickle format that can run code when loaded; list safetensors or GGUF only")
+            elif not fname.lower().endswith(WEIGHTS):
+                errors.append(f"{at} lists {fname}; only safetensors and GGUF weights are listed")
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                errors.append(f"{at} file {fname} needs its SHA-256, 64 lower-case hex characters")
+    else:
+        errors.append(f"{at} source must be either ollama alone, or huggingface with revision and files")
+
+
 def check_workflows(errors: list[str]) -> None:
     """Every action a workflow uses is pinned to a full commit SHA."""
     for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
@@ -358,6 +448,7 @@ def main() -> int:
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)
+    check_models(errors)
     check_workflows(errors)
     for w in warnings:
         print("warning:", w)

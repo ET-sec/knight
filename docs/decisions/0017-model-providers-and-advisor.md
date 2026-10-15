@@ -1,6 +1,6 @@
 # 0017: Model providers by mode, pinned models, a recommended local model list, and the advisor's planning aids
 
-Status: accepted, 2026-10-15. `knight plan --estimate` (point 9) is built: it reports the budgets of point 10 against its figures and enforces none of them. No provider adapter, setup detection, model list entry, budget enforcement, Skeptic or Defender note, or advisor evaluation is built.
+Status: accepted, 2026-10-15. `knight plan --estimate` (point 9) is built: it reports the budgets of point 10 against its figures and enforces none of them. The repository checker validates `config/models.toml` (point 5). No provider adapter, setup detection, model list entry, budget enforcement, Skeptic or Defender note, or advisor evaluation is built.
 
 Acronyms: software development kit (SDK), uniform resource locator (URL), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), software bill of materials (SBOM), Open Authorization (OAuth), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
 
@@ -125,7 +125,7 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 
 - A user with Ollama running gets a working advisor after one confirmation; a user with nothing gets a working Knight with the advisor off.
 - Knight maintains the OpenAI-compatible adapter and three provider SDK adapters (Anthropic, OpenAI, Google). The cloud paths (Bedrock, Google Cloud, Foundry, Azure) come from those SDKs, so each adds contract tests and no new adapter.
-- `config/models.toml` becomes a data file with license, size and hash fields; the repository checker will validate it.
+- `config/models.toml` becomes a data file with license, size and hash fields; the repository checker validates it (`check_models` in `scripts/check_repo.py`): the four tiers, every field of every entry, sources pinned by digest or by revision and file hash, and no pickle files.
 - Every plan and run states the model by exact ID, and `knight plan --check` stays a byte-for-byte check with the advisor on.
 - The estimate gives a floor for scans. Version detection and real network delay make runs longer.
 - Limit: a local runner's own telemetry or update checks are outside Knight's control; `knight doctor` reports what it can see, and [models.md](../models.md) tells users to check their runner's settings.

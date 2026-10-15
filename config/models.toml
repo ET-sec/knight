@@ -17,7 +17,9 @@
 #   Until then it says "not yet benchmarked".
 #
 # The tiers ship empty on purpose: the advisor benchmark fills them with
-# measured results. Changes to this file go through a pull request.
+# measured results. Changes to this file go through a pull request, and
+# scripts/check_repo.py refuses an entry with a missing or unknown field, an
+# unpinned source, or any file that is not safetensors or GGUF.
 #
 # Entry format, one [[tier.<name>.models]] table per model:
 #
