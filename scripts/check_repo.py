@@ -337,14 +337,18 @@ RUNNERS = {"ollama", "lm_studio", "vllm", "sglang"}
 # Which runners load which weights: Ollama pulls its own library tags, GGUF suits Ollama and LM Studio,
 # safetensors suits vLLM and SGLang.
 SERVES = {"ollama_tag": {"ollama"}, ".gguf": {"ollama", "lm_studio"}, ".safetensors": {"vllm", "sglang"}}
+KIND_NAMES = {"ollama_tag": "an Ollama library tag", ".gguf": "GGUF weights", ".safetensors": "safetensors weights"}
+MAX_GB = 10_000
 WEIGHTS = (".safetensors", ".gguf")
-# The small files a runner reads beside the weights; none of them runs code when loaded.
-SIDE_FILES = (".json", ".txt", ".model")
+# The small files vLLM and SGLang read beside safetensors weights; none runs code while setup keeps
+# trust_remote_code off. A .model file must be a SentencePiece tokenizer by name.
+SIDE_FILES = (".json", ".txt")
+TOKENIZER = re.compile(r"(tokenizer[A-Za-z0-9._-]*|[A-Za-z0-9._-]+\.spm)\.model")
 # Loading these can run code, and scanners have been bypassed (decision 0017).
 PICKLE = (".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle")
 OLLAMA_PIN = re.compile(r"[a-z0-9][a-z0-9._-]*:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}")
-HF_PART = r"[A-Za-z0-9](?:[A-Za-z0-9_]|[.-](?![.-])){0,94}[A-Za-z0-9]"
-HF_REPO = re.compile(rf"{HF_PART}/{HF_PART}")
+# huggingface_hub's validate_repo_id: word characters, dots and dashes, no -- or .., no .git ending.
+HF_REPO = re.compile(r"\b[\w.-]{1,96}\b/\b[\w.-]{1,96}\b", re.ASCII)
 FILE_PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -382,9 +386,11 @@ def check_models(errors: list[str]) -> None:
         if not isinstance(models, list):
             errors.append(f"{at} models must be a list of tables")
             continue
-        measured = [m for m in models if isinstance(m, dict) and isinstance(m.get("benchmark"), str) and m["benchmark"].strip() and m["benchmark"] != UNMEASURED]
+        measured = [m for m in models if isinstance(m, dict) and isinstance(m.get("benchmark"), str) and m["benchmark"].strip() and m["benchmark"].strip().lower() != UNMEASURED]
         if not measured and tier.get("status") != UNFILLED:
             errors.append(f"{at} has no benchmarked model, so its status must say \"{UNFILLED}\"")
+        if measured and tier.get("status") == UNFILLED:
+            errors.append(f"{at} has a benchmarked model, so its status can no longer say \"{UNFILLED}\"")
         names = [m.get("name") for m in models if isinstance(m, dict)]
         for dup in sorted({n for n in names if isinstance(n, str) and names.count(n) > 1}):
             errors.append(f"{at} lists {dup} twice")
@@ -407,8 +413,8 @@ def check_model(errors: list[str], at: str, m: object) -> None:
     if not isinstance(m["gated"], bool):
         errors.append(f"{at} gated must be true or false")
     size = m["download_gb"]
-    if isinstance(size, bool) or not isinstance(size, (int, float)) or not math.isfinite(size) or size <= 0:
-        errors.append(f"{at} download_gb must be a positive number")
+    if isinstance(size, bool) or not isinstance(size, (int, float)) or (isinstance(size, float) and not math.isfinite(size)) or not 0 < size <= MAX_GB:
+        errors.append(f"{at} download_gb must be a positive number of at most {MAX_GB}")
     runners = m["runners"]
     if not isinstance(runners, list) or not runners or not all(isinstance(r, str) for r in runners) or not set(runners) <= RUNNERS or len(set(runners)) != len(runners):
         errors.append(f"{at} runners must list some of {', '.join(sorted(RUNNERS))}, each once")
@@ -424,7 +430,8 @@ def check_model(errors: list[str], at: str, m: object) -> None:
             errors.append(f"{at} is gated, which only a Hugging Face model can be")
         kind = "ollama_tag"
     elif set(src) == {"huggingface", "revision", "files"}:
-        if not isinstance(src["huggingface"], str) or not HF_REPO.fullmatch(src["huggingface"]):
+        repo = src["huggingface"]
+        if not isinstance(repo, str) or not HF_REPO.fullmatch(repo) or "--" in repo or ".." in repo or repo.endswith(".git"):
             errors.append(f"{at} source huggingface must name <org>/<repo> as Hugging Face spells them")
         if not isinstance(src["revision"], str) or not re.fullmatch(r"[0-9a-f]{40}", src["revision"]):
             errors.append(f"{at} source revision must be a 40-character commit hash")
@@ -433,7 +440,7 @@ def check_model(errors: list[str], at: str, m: object) -> None:
         errors.append(f"{at} source must be either ollama alone, or huggingface with revision and files")
         return
     if runners and kind and not set(runners) <= SERVES[kind]:
-        errors.append(f"{at} runners {', '.join(runners)} cannot all load {kind.lstrip('.').replace('_', ' ')} weights; use {', '.join(sorted(SERVES[kind]))}")
+        errors.append(f"{at} runners {', '.join(runners)} cannot all load {KIND_NAMES[kind]}; use {', '.join(sorted(SERVES[kind]))}")
 
 
 def check_files(errors: list[str], at: str, files: object) -> str | None:
@@ -441,25 +448,43 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
     if not isinstance(files, dict) or not files:
         errors.append(f"{at} source files must map each file name to its SHA-256")
         return None
-    formats = set()
+    formats, sides, bad = set(), [], False
+    seen: dict[str, str] = {}
     for fname, digest in files.items():
         parts = fname.split("/")
         if "\\" in fname or not all(FILE_PART.fullmatch(p) and not set(p) <= {"."} for p in parts) or any(".." in p for p in parts):
             errors.append(f"{at} file {fname!r} must be a relative path of plain names, with no .. and no backslash")
+            bad = True
             continue
         low = fname.lower()
+        # One file on a case-insensitive disk, or a file and a folder of the same name, would be two hashes for one path.
+        clash = seen.get(low) or next((o for o in seen.values() if low.startswith(o.lower() + "/") or o.lower().startswith(low + "/")), None)
+        if clash:
+            errors.append(f"{at} files {clash} and {fname} would land on the same path")
+            bad = True
+        seen[low] = fname
         if low.endswith(PICKLE):
             errors.append(f"{at} lists {fname}, a pickle format that can run code when loaded; list safetensors or GGUF weights")
+            bad = True
         elif low.endswith(WEIGHTS):
             formats.add(next(w for w in WEIGHTS if low.endswith(w)))
-        elif not low.endswith(SIDE_FILES):
-            errors.append(f"{at} lists {fname}; list safetensors or GGUF weights and the JSON, text or tokenizer files beside them")
+        elif low.endswith(SIDE_FILES) or (low.endswith(".model") and TOKENIZER.fullmatch(parts[-1])):
+            sides.append(fname)
+        else:
+            errors.append(f"{at} lists {fname}; list safetensors or GGUF weights and the JSON, text or SentencePiece tokenizer files beside safetensors")
+            bad = True
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             errors.append(f"{at} file {fname} needs its SHA-256, 64 lower-case hex characters")
+    if bad:
+        return None
     if len(formats) != 1:
         errors.append(f"{at} must list weights in exactly one format, safetensors or GGUF")
         return None
-    return formats.pop()
+    kind = formats.pop()
+    if sides and kind != ".safetensors":
+        errors.append(f"{at} lists {', '.join(sides)} beside GGUF weights; a GGUF file carries its own configuration and tokenizer")
+        return None
+    return kind
 
 
 def check_workflows(errors: list[str]) -> None:

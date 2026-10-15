@@ -8,8 +8,9 @@
 #   asks before pulling it once, checks every file hash, and pins the choice
 #   in knight.toml.
 # - Only safetensors and GGUF weights may be listed, with the JSON, text and
-#   tokenizer files a runner reads beside them. Pickle formats (.bin, .pt,
-#   .pth, .ckpt, .pkl) can run code when loaded and are never listed.
+#   tokenizer files a runner reads beside safetensors weights. Pickle formats
+#   (.bin, .pt, .pth, .ckpt, .pkl, .pickle) can run code when loaded and are
+#   never listed.
 # - Every source is pinned: an Ollama library tag with its digest, or a Hugging
 #   Face repository with a revision hash and the SHA-256 of each file.
 # - A gated model needs the user's own Hugging Face token, and accepting its

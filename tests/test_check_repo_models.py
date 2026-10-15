@@ -81,8 +81,10 @@ def test_the_shipped_list_passes(check):
 def test_pinned_ollama_and_hugging_face_entries_pass(check):
     assert check(tiers(cpu_laptop=OLLAMA, single_gpu=hf())) == []
     assert check(tiers(single_gpu=hf(files={"Q4_K_M/model-00001-of-00002.gguf": DIGEST, "Q4_K_M/model-00002-of-00002.gguf": DIGEST}, gated="false", runners='["ollama", "lm_studio"]'))) == []
-    side = {"model-00001-of-00002.safetensors": DIGEST, "model-00002-of-00002.safetensors": DIGEST, "model.safetensors.index.json": DIGEST, "config.json": DIGEST, "tokenizer.model": DIGEST}
+    side = {"model-00001-of-00002.safetensors": DIGEST, "model-00002-of-00002.safetensors": DIGEST, "model.safetensors.index.json": DIGEST, "Config.JSON": DIGEST, "tokenizer.model": DIGEST, "spiece.spm.model": DIGEST}
     assert check(tiers(single_gpu=hf(files=side))) == []
+    for repo in ("o/mm", "org/m_", "Org_/m", "Qwen/Qwen3-8B"):
+        assert check(tiers(single_gpu=hf(repo=repo))) == [], repo
 
 
 @pytest.mark.parametrize(
@@ -134,9 +136,10 @@ def test_a_model_listed_twice_is_refused(check):
         (('parameters = "8B"', 'parameters = "lots"'), "parameters must give a size"),
         (("download_gb = 5.2", "download_gb = nan"), "download_gb must be a positive number"),
         (("download_gb = 5.2", "download_gb = inf"), "download_gb must be a positive number"),
+        (("download_gb = 5.2", "download_gb = " + "9" * 400), "download_gb must be a positive number of at most 10000"),
         (('runners = ["ollama"]', 'runners = [["ollama"]]'), "runners must list some of"),
         (('runners = ["ollama"]', 'runners = ["ollama", "ollama"]'), "each once"),
-        (('runners = ["ollama"]', 'runners = ["vllm"]'), "runners vllm cannot all load ollama tag weights; use ollama"),
+        (('runners = ["ollama"]', 'runners = ["vllm"]'), "runners vllm cannot all load an Ollama library tag; use ollama"),
         ((f"small-model:8b@sha256:{DIGEST}", f"user/model:8b@sha256:{DIGEST}"), "source ollama must be a library tag pinned by digest"),
         (('license = "Apache-2.0"', 'license = ""'), "license must be text"),
         (("gated = false", 'gated = "no"'), "gated must be true or false"),
@@ -171,14 +174,19 @@ def test_a_model_that_is_not_a_table_is_refused(check):
         ({"files": {"model.ckpt": DIGEST}}, "a pickle format"),
         ({"files": {"config.json": DIGEST}}, "must list weights in exactly one format"),
         ({"files": {"a.safetensors": DIGEST, "b.gguf": DIGEST}}, "must list weights in exactly one format"),
-        ({"files": {"model.safetensors": DIGEST, "run.py": DIGEST}}, "lists run.py; list safetensors or GGUF weights and the JSON, text or tokenizer files"),
+        ({"files": {"model.safetensors": DIGEST, "run.py": DIGEST}}, "lists run.py; list safetensors or GGUF weights and the JSON, text or SentencePiece tokenizer files"),
         ({"files": {"model.PT": DIGEST}}, "a pickle format"),
         ({"files": {"../../etc/model.safetensors": DIGEST}}, "must be a relative path of plain names"),
         ({"files": {"/etc/model.gguf": DIGEST}}, "must be a relative path of plain names"),
         ({"files": {"..gguf": DIGEST}}, "must be a relative path of plain names"),
         ({"files": {".gguf": DIGEST}}, "must be a relative path of plain names"),
         ({"files": {"x\\\\y.gguf": DIGEST}}, "must be a relative path of plain names"),
-        ({"files": {"model.gguf": DIGEST}}, "runners vllm, sglang cannot all load gguf weights; use lm_studio, ollama"),
+        ({"files": {"model.gguf": DIGEST}}, "runners vllm, sglang cannot all load GGUF weights; use lm_studio, ollama"),
+        ({"files": {"model.safetensors": DIGEST, "run.model": DIGEST}}, "lists run.model;"),
+        ({"files": {"model.gguf": DIGEST, "config.json": DIGEST}, "runners": '["ollama"]'}, "lists config.json beside GGUF weights"),
+        ({"files": {"model.safetensors": DIGEST, "MODEL.safetensors": DIGEST}}, "would land on the same path"),
+        ({"files": {"model.safetensors": DIGEST, "a.json": DIGEST, "a.json/b.json": DIGEST}}, "would land on the same path"),
+        ({"repo": "org/m.git"}, "source huggingface must name <org>/<repo>"),
         ({"repo": "org/model."}, "source huggingface must name <org>/<repo>"),
         ({"repo": "org/model--x"}, "source huggingface must name <org>/<repo>"),
         ({"files": {"model.safetensors": "abc"}}, "file model.safetensors needs its SHA-256"),
@@ -201,3 +209,13 @@ def test_a_tier_with_unmeasured_models_keeps_the_unfilled_status(check):
     assert check(tiers(cpu_laptop=OLLAMA.replace(unfilled, ""))) == ['config/models.toml: [tier.cpu_laptop] has no benchmarked model, so its status must say "to be filled by the benchmark"']
     measured = OLLAMA.replace(unfilled, "").replace('benchmark = "not yet benchmarked"', 'benchmark = "promptfoo 2026-11: 48 of 50 assertions"')
     assert check(tiers(cpu_laptop=measured)) == []
+    assert check(tiers(cpu_laptop=measured + "")) == []
+    still = OLLAMA.replace('benchmark = "not yet benchmarked"', 'benchmark = "promptfoo 2026-11: 48 of 50 assertions"')
+    assert check(tiers(cpu_laptop=still)) == ['config/models.toml: [tier.cpu_laptop] has a benchmarked model, so its status can no longer say "to be filled by the benchmark"']
+    shouted = OLLAMA.replace(unfilled, "").replace('benchmark = "not yet benchmarked"', 'benchmark = "Not yet benchmarked"')
+    assert "has no benchmarked model" in check(tiers(cpu_laptop=shouted))[0]
+
+
+def test_a_refused_path_is_not_also_blamed_on_the_format(check):
+    errors = check(tiers(single_gpu=hf(files={"../x.safetensors": DIGEST})))
+    assert len(errors) == 1 and "relative path" in errors[0]
