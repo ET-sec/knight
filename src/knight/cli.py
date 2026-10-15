@@ -20,6 +20,7 @@ import json
 import secrets
 import sys
 from pathlib import Path
+from typing import Any
 
 import getpass
 
@@ -538,6 +539,12 @@ def _tools_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _basis_label(basis: Any) -> str:
+    """How a port's service is known; a port sweep alone leaves it for a service scan."""
+    known = basis.get("service") if isinstance(basis, dict) else None
+    return f"service {t(known)}" if known else "service not identified yet"
+
+
 def _assets(args: argparse.Namespace) -> int:
     rows = run.assets(args.run_id)
     if args.json:
@@ -548,8 +555,9 @@ def _assets(args: argparse.Namespace) -> int:
         return 1
     for a in rows:
         name = f"{t(a['target'])} ({t(a['address'])})"
-        service = " ".join(t(x) for x in (a["service"], a["product"], a["version"]) if x)
-        print(f"{name:<36} {a['port']}/{t(a['protocol']):<5} {t(a['state']):<9} {service}  [service {a['basis']['service']}]")
+        # A port sweep records the port only; a service scan adds what runs there.
+        service = " ".join(t(x) for x in (a.get("service"), a.get("product"), a.get("version")) if x)
+        print(f"{name:<36} {a['port']}/{t(a['protocol']):<5} {t(a['state']):<9} {service}  [{_basis_label(a.get('basis'))}]")
     return 0
 
 
@@ -565,7 +573,7 @@ def _graph(args: argparse.Namespace) -> int:
     for n in g["nodes"]:
         if n["kind"] == "service":
             what = " ".join(t(x) for x in (n["service"], n["product"], n["version"]) if x)
-            print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [service {t(n['basis'].get('service') if isinstance(n['basis'], dict) else None)}]")
+            print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [{_basis_label(n['basis'])}]")
         elif n["kind"] == "host":
             print(f"  {t(n['id']):<48} {', '.join(t(a) for a in n['addresses'])}")
     for e in g["edges"]:

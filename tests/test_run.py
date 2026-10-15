@@ -681,3 +681,10 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     (spent,) = [e for e in entries if e["kind"] == "approval_spent"]
     assert spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     assert decision._moved(entries, None, entries[0]) == []
+
+
+def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker, capsys):
+    run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
+    assert cli.main(["assets", "r1"]) == 0
+    out = capsys.readouterr().out
+    assert "3000/tcp" in out and "open" in out and "[service not identified yet]" in out
