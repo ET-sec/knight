@@ -93,7 +93,7 @@
           }
         },
         "approvers": {
-          "description": "Passkeys that may sign this scope, its approvals and its plan batches (decision 0013). Written by knight approver add. Holds public keys and credential IDs only. Once listed, the engagement pins them, and a change needs a passkey signature from a pinned approver.",
+          "description": "Passkeys that may sign this scope, its approvals and its plan batches (decision 0013). Written by knight approver add. Each entry holds a passkey's name, public key, credential ID, model identifier (AAGUID), sync flag and attestation result, nothing about the person. Once listed, the engagement pins them, and a change needs a passkey signature from a pinned approver.",
           "type": "array",
           "items": { "$ref": "#/$defs/approver" }
         },

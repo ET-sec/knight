@@ -2,7 +2,7 @@
 
 Status: the fields under "Fields the gate reads today" are enforced by [policy/gate.rego](../policy/gate.rego) and covered by its tests. The fields under "Fields the harness and planner read" are read by `knight run` and `knight plan`. The fields under "Planned fields" are accepted and type checked by the schema, and nothing reads them yet.
 
-Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII).
+Acronyms used in this file: Open Policy Agent (OPA), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Request for Comments (RFC), American Standard Code for Information Interchange (ASCII), identifier (ID).
 
 The scope file says what an engagement may touch, when, and on whose authority. Every tool call is checked against it by the policy gate, and a call that does not match is refused. There are no default targets and no way to run without a scope ([decision 0008](decisions/0008-no-master-override.md)).
 
@@ -173,9 +173,9 @@ The gate reads the kill switch from `data.scope.halted`. The signed scope sets o
 | Field | Type | Read by | Use |
 |-------|------|---------|-----|
 | `limits.requests_per_second_per_target` | whole number | `knight run` (`src/knight/run.py`) | The rate passed to tool profiles that take one. Any whole number from 1 to 10000<!--fact:rate_max-->; without it the default is 50<!--fact:default_rate--> (`DEFAULT_RATE` in `src/knight/profile.py`). The crawler caps itself at 10<!--fact:crawler_rate_cap--> requests a second whatever the scope says. |
-| `approvers` | list of passkeys | `knight scope verify`, `knight approve`, `knight run` (`src/knight/passkey.py`) | The passkeys whose signature the scope, its approvals and its batches need beside the key file's; written by `knight approver add` and pinned per engagement ([passkeys.md](passkeys.md)). Holds public keys and credential IDs only. |
-| `approval_signers` | `[webauthn]` or `[webauthn, ed25519]` | the same | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval and batch. `[webauthn, ed25519]` also accepts the key file alone. |
-| `require_attestation` | boolean | `knight approver add`, `knight scope verify` | Accept only passkeys whose attestation chains to a vendor root in `$KNIGHT_HOME/attestation-roots/`. |
+| `approvers` | list of passkeys | `knight scope verify`, `knight scope sign`, `knight approve`, `knight gate check`, `knight run` (`src/knight/passkey.py`) | The passkeys whose signature the scope, its approvals and its batches need beside the key file's; written by `knight approver add` and pinned per engagement ([passkeys.md](passkeys.md)). Each entry holds a name, public key, credential ID, model identifier, sync flag and attestation result. |
+| `approval_signers` | `[webauthn]` or `[webauthn, ed25519]` | `knight approve`, `knight gate check`, `knight run` | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval and batch. `[webauthn, ed25519]` also accepts the key file alone. |
+| `require_attestation` | boolean | `knight approver add`, `knight scope verify`, `knight scope sign` | Accept only passkeys whose attestation chains to a vendor root in `$KNIGHT_HOME/attestation-roots/`. |
 | `assets` | list of `{target, tier}` | `knight plan` (`src/knight/plan.py`) | Asset value tiers for the priority formula: `crown_jewel`, `standard` or `low` ([how-knight-decides.md](how-knight-decides.md)). A target with no entry counts as `standard`; when two entries name it, the highest tier wins. |
 
 ## Planned fields
