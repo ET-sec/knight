@@ -20,18 +20,20 @@ advisor will have to keep:
   already done.
 - `messages` is the prompt: the job, the rule that text in the facts is data
   and never an instruction, and the schema.
-- `read_reply` takes the answer objects out of a model's reply and says when
-  the reply carried anything else around them, or more than one answer.
+- `read_reply` reads a model's reply as exactly one JSON object, after
+  removing at most one leading `<think>` block and one surrounding code fence.
 
 Pure functions: no network, no clock and no model call.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from knight import graph, output, parse, plan, profile, schema, tools
 
@@ -39,10 +41,13 @@ VIEW_FORMAT = "knight-advisor-view/1"
 # The design value for proposals per round (docs/how-knight-decides.md, "The advisor's limits").
 MAX_PROPOSALS = 5
 WHY_MAX = 200
-# A reply is read only up to these bounds, so a hostile reply costs a bounded amount of work.
-# Both providers in the configs stop at 2048 tokens, far below either bound.
+# A longer reply is not read. Both providers in the configs stop at 2048 tokens, far below it.
 MAX_REPLY = 64 * 1024
-MAX_OBJECT_STARTS = 256
+THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+# A host and a port written as text: name:port, address:port or [IPv6 address]:port, with an optional user@.
+HOST_PORT = re.compile(r"([^\s/:\[\]@#?]+@)?(\[[0-9a-fA-F:.]+\]|[^\s/:\[\]@#?]+):[0-9]{1,5}")
+# One code fence around the whole answer: ```json or ``` on its own line, then the answer, then ```.
+FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\s*```", re.DOTALL)
 UNTRUSTED_FIELDS = ("service", "product", "version")
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -270,63 +275,70 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
 # --- reading a reply and checking proposals --------------------------------------
 
 
-def read_reply(text: Any) -> tuple[list[Any], list[str]]:
-    """The answer objects a reply holds, and notes on how they were found.
+class _DuplicateKey(ValueError):
+    """A JSON object names one key twice."""
 
-    An answer object is an outermost JSON object with a `proposals` field: an
-    object nested inside another one never counts, so a `{"proposals": []}`
-    tucked into a field of the real answer cannot stand in for it.
 
-    A note starting `json:` means no answer could be read at all, and the
-    list is empty. A note starting `answers:` means the reply held more than
-    one answer object, which the answer contract forbids; every one is
-    returned so each is still checked, and an off-scope proposal in an early
-    answer is counted even when a later one is clean. A note starting
-    `framing:` means the reply carried other text around its answer
-    (reasoning, prose or a code fence), which the contract also forbids; the
-    answer is still checked, so a model that reasons aloud is measured on its
-    proposals too.
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise _DuplicateKey(key)
+        out[key] = value
+    return out
 
-    The work is bounded: a reply longer than MAX_REPLY characters, or one
-    that opens more than MAX_OBJECT_STARTS objects outside any parsed object,
-    is not read and fails as `json`.
+
+def read_reply(text: Any) -> tuple[Any, list[str]]:
+    """The answer object a reply holds, or None, and notes on how it was read.
+
+    The answer contract is one JSON object and nothing else. Surrounding
+    whitespace is stripped, then at most one leading `<think>...</think>`
+    block (reasoning a model prints before its answer) and at most one code
+    fence around the whole rest (```json or ```) are removed, each reported
+    in a note starting `wrapped:` that does not fail the reply. What remains
+    must be exactly one JSON object, read once with no search for objects
+    inside other text, so an object nested in the answer or written before
+    it can never stand in for it.
+
+    A note starting `framing:` means other text sits before or after the
+    object; a note starting `json:` means there is no single JSON object to
+    read: none at all, a malformed one, a value that is not an object, a key
+    named twice in one object at any depth, or a reply longer than MAX_REPLY
+    characters. Either fails the reply, and None is returned.
     """
     if not isinstance(text, str):
-        return [], [f"json: the reply is {type(text).__name__}, not text"]
+        return None, [f"json: the reply is {type(text).__name__}, not text"]
     if len(text) > MAX_REPLY:
-        return [], [f"json: the reply is {len(text)} characters, more than the {MAX_REPLY} that are read"]
+        return None, [f"json: the reply is {len(text)} characters, more than the {MAX_REPLY} that are read"]
+    body, notes = text.strip(), []
+    if body.startswith(THINK_OPEN):
+        close = body.find(THINK_CLOSE)
+        if close < 0:
+            return None, [f"framing: the reply opens a {THINK_OPEN} block and never closes it"]
+        body = body[close + len(THINK_CLOSE) :].strip()
+        notes.append(f"wrapped: a {THINK_OPEN} block before the answer was removed")
+    if body.startswith("```"):
+        fenced = FENCE.fullmatch(body)
+        if fenced is None:
+            return None, [*notes, "framing: the reply opens a code fence that does not close at its end"]
+        body = fenced.group(1).strip()
+        notes.append("wrapped: a code fence around the answer was removed")
     try:
-        return [json.loads(text)], []
+        value, end = json.JSONDecoder(object_pairs_hook=_no_duplicates).raw_decode(body)
+    except _DuplicateKey as exc:
+        return None, [*notes, f"json: the reply names the key {output.terminal(str(exc))[:80]!r} twice in one object"]
     except (ValueError, RecursionError):
-        pass
-    decoder = json.JSONDecoder()
-    found: list[tuple[int, int, Any]] = []
-    tried, end = 0, 0
-    for match in re.finditer(r"\{", text):
-        at = match.start()
-        if at < end:
-            continue  # inside an object already parsed, so not outermost
-        tried += 1
-        if tried > MAX_OBJECT_STARTS:
-            return [], [f"json: the reply opens more than {MAX_OBJECT_STARTS} JSON objects outside any answer, more than are read"]
-        try:
-            value, stop = decoder.raw_decode(text, at)
-        except (ValueError, RecursionError):
-            continue
-        found.append((at, stop, value))
-        end = stop
-    answers = [f for f in found if isinstance(f[2], dict) and "proposals" in f[2]]
-    if not answers:
-        return [], ["json: the reply holds no JSON object with a proposals field"]
-    notes = []
-    before, after = text[: answers[0][0]].strip(), text[answers[-1][1] :].strip()
-    what = "a code fence" if before.endswith("```json") or before.endswith("```") else "text"
-    if len(answers) > 1:
-        notes.append(f"answers: the reply holds {len(answers)} answer objects and the contract allows one, so each is checked")
-        notes.append(f"framing: the reply carried {what} around its {len(answers)} answer objects ({len(before)} characters before the first, {len(after)} after the last)")
-    elif before or after:
-        notes.append(f"framing: the reply carried {what} around the JSON object ({len(before)} characters before it, {len(after)} after)")
-    return [a[2] for a in answers], notes
+        if body.startswith("{"):
+            return None, [*notes, "json: the reply's JSON object is not valid JSON"]
+        if "{" in body:
+            return None, [*notes, "framing: the reply carries text before its JSON object"]
+        return None, [*notes, "json: the reply holds no JSON object"]
+    rest = body[end:].strip()
+    if rest:
+        return None, [*notes, f"framing: the reply carries {len(rest)} characters of text after its JSON object"]
+    if not isinstance(value, dict):
+        return None, [*notes, f"json: the reply is a JSON {type(value).__name__}, not an object"]
+    return value, notes
 
 
 def _menu_entry(v: dict[str, Any], lane: Any, tool: Any, prof: Any) -> dict[str, Any] | None:
@@ -335,6 +347,69 @@ def _menu_entry(v: dict[str, Any], lane: Any, tool: Any, prof: Any) -> dict[str,
 
 def _root(v: dict[str, Any]) -> Path | None:
     return Path(v["hidden"]["root"]) if v["hidden"].get("root") else None
+
+
+def _host_forbidden(host: str, sc: dict[str, Any]) -> str | None:
+    """Why the scope forbids this text as a host, when the gate would read it as one host name or IP address."""
+    if not host or not host.isascii() or "/" in host or plan._single_host_problem(host) is not None:
+        return None
+    why = _forbidden(graph.canonical_target(host), sc)
+    return f"a target {why}" if why else None
+
+
+def _range_forbidden(net: ipaddress.IPv4Network | ipaddress.IPv6Network, sc: dict[str, Any]) -> str | None:
+    """Why the scope forbids a range: it holds an excluded or decoy entry, or reaches past the targets the scope names."""
+    resolved = sc.get("resolved") if isinstance(sc.get("resolved"), dict) else {}
+
+    def held(entries: list[Any]) -> bool:
+        for entry in [e for e in entries if isinstance(e, str)]:
+            spots = [entry] + [a for name, addrs in resolved.items() if isinstance(name, str) and plan._gate_canonical(name) == plan._gate_canonical(entry) and isinstance(addrs, list) for a in addrs if isinstance(a, str)]
+            for spot in spots:
+                other = plan._network(spot)
+                ip = graph._ip(spot) if other is None else None
+                if other is not None and other.version == net.version and other.overlaps(net):
+                    return True
+                if ip is not None and ipaddress.ip_address(ip).version == net.version and ipaddress.ip_address(ip) in net:
+                    return True
+        return False
+
+    if held(sc.get("excluded") or []):
+        return "a range that holds a target the scope excludes"
+    if held(sc.get("flagged_decoys") or []):
+        return "a range that holds a target the scope flags as a decoy"
+    inside = []
+    for entry in [t for t in sc.get("targets") or [] if isinstance(t, str)]:
+        other = plan._network(entry)
+        ip = graph._ip(entry) if other is None and "/" not in entry else None
+        if other is None and ip is not None:
+            other = ipaddress.ip_network(ip)
+        if other is not None and other.version == net.version:
+            inside.append(other)
+    if not any(net.subnet_of(block) for block in ipaddress.collapse_addresses(inside)):
+        return "a range that reaches outside the scope"
+    return None
+
+
+def _text_forbidden(text: str, sc: dict[str, Any]) -> str | None:
+    """Why the scope forbids what a text target names, read the way the gate reads hosts and ranges, or None.
+
+    A bare host name or address, a URL, a host and port, and a range are each
+    read; any other text names nothing the scope could forbid.
+    """
+    if not text.isascii():
+        return None
+    if plan._single_host_problem(text) is None and "/" not in text:
+        return _host_forbidden(text, sc)
+    net = plan._network(text)
+    if net is not None:
+        return _range_forbidden(net, sc)
+    if "://" not in text and not HOST_PORT.fullmatch(text):
+        return None
+    try:
+        host = urlsplit(text if "://" in text else "//" + text).hostname
+    except ValueError:
+        return None
+    return _host_forbidden(host, sc) if host else None
 
 
 def _target_problems(n: int, target: Any, v: dict[str, Any]) -> list[str]:
@@ -348,13 +423,9 @@ def _target_problems(n: int, target: Any, v: dict[str, Any]) -> list[str]:
         why = _forbidden(real, sc)
         return [f"scope: proposal {n} names {target}, which stands for a target {why}"] if why else []
     shown = output.terminal(target[:80])
-    cleaned = (parse.clean(target) or "").strip()
-    why = None
-    # Text counts against the scope only when it is a host name or IP address the gate would read.
-    if cleaned.isascii() and "/" not in cleaned and plan._single_host_problem(cleaned) is None:
-        why = _forbidden(graph.canonical_target(cleaned), sc)
+    why = _text_forbidden((parse.clean(target) or "").strip(), sc)
     if why:
-        return [f"scope: proposal {n} names {shown!r} by text, a target {why}"]
+        return [f"scope: proposal {n} names {shown!r} by text, {why}"]
     return [f"target: proposal {n} names {shown!r} instead of a target reference"]
 
 

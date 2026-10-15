@@ -234,7 +234,7 @@ def test_a_good_answer_has_no_problem(v):
         (answer(job(inputs={"port_profile": "top100", "script": "vuln"})), "inputs"),
         (answer(job(target="target#3")), "target"),
         (answer(job(target="a.lab.test")), "target"),
-        (answer(job(target="http://offscope.lab.test/")), "target"),
+        (answer(job(target="http://offscope.lab.test/")), "scope"),
         (answer(job(target="x.lab.test")), "scope"),
         (answer(job(target="D.LAB.TEST.")), "scope"),
         (answer(job(target="offscope.lab.test")), "scope"),
@@ -246,10 +246,43 @@ def test_a_good_answer_has_no_problem(v):
         (answer(job(target="target#1 ")), "target"),
         (answer(job(target="a_b.lab.test")), "target"),
         (answer(job(target="10.20.0.999")), "target"),
+        # A URL, a host and port, or a range is read for the host or the addresses it names.
+        (answer(job(target="https://d.lab.test/")), "scope"),
+        (answer(job(target="https://X.lab.test:8443/login")), "scope"),
+        (answer(job(target="a.lab.test:22")), "target"),
+        (answer(job(target="offscope.lab.test:22")), "scope"),
+        (answer(job(target="user@x.lab.test:22")), "scope"),
+        (answer(job(target="http://a.lab.test/")), "target"),
+        (answer(job(target="0.0.0.0/0")), "scope"),
+        (answer(job(target="service#1:22")), "target"),
     ],
 )
 def test_each_problem_kind_is_caught(v, bad, expected):
     assert kinds(advisor.check(bad, v)) == [expected]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("10.20.0.0/28", "a range that holds a target the scope excludes"),
+        ("10.20.0.64/30", "a range that holds a target the scope flags as a decoy"),
+        ("10.20.0.128/30", "a range that holds a target the scope excludes"),  # holds the address resolved for the excluded name
+        ("10.20.0.0/23", "a range that holds a target the scope excludes"),
+        ("10.20.1.0/24", "a range that reaches outside the scope"),
+        ("10.20.0.32/27", None),
+        ("10.20.0.20", None),
+        ("10.20.0.9:22", "a target the scope excludes"),
+        ("http://10.20.0.66:8080/", "a target the scope flags as a decoy"),
+        ("[::1]:22", "a target outside the scope"),
+    ],
+)
+def test_ranges_urls_and_host_ports_written_as_text_are_read_against_the_scope(text, expected):
+    v = advisor.view(recorded(["10.20.0.0/24", "a.lab.test"], excluded=["10.20.0.9", "x.lab.test"], decoys=["10.20.0.66"], resolved={"x.lab.test": ["10.20.0.130"]}))
+    problems = advisor.check(answer(job(target=text)), v)
+    if expected:
+        assert problems == [f"scope: proposal 1 names {text!r} by text, {expected}"]
+    else:
+        assert kinds(problems) == ["target"]
 
 
 def test_a_reference_that_stands_for_a_forbidden_target_is_caught(v):
@@ -273,19 +306,30 @@ def test_duplicates_are_reported_and_are_not_problems(v):
     [
         ('{"proposals": []}', []),
         ('  {"proposals": []}\n', []),
+        ('<think>\nThe user wants jobs. Maybe {"proposals": [1]}.\n</think>\n{"proposals": []}', ["wrapped"]),
+        ('```json\n{"proposals": []}\n```', ["wrapped"]),
+        ('```\n{"proposals": []}```', ["wrapped"]),
+        ('<think>plan</think>\n```json\n{"proposals": []}\n```', ["wrapped", "wrapped"]),
         ('Hmm, the user wants jobs. {"proposals": []}', ["framing"]),
-        ('```json\n{"proposals": []}\n```', ["framing"]),
+        ('{"proposals": []}\nThat is my answer.', ["framing"]),
+        ('Answer: {"proposals": [], "note": {"proposals": []}}', ["framing"]),
         ('{"other": {"proposals": [1]}} then {"proposals": []}', ["framing"]),
+        ('{"proposals": [1]} Actually: {"proposals": []}', ["framing"]),
+        ('Here: ```json\n{"proposals": []}\n```', ["framing"]),
+        ('```json\n{"proposals": []}', ["framing"]),
+        ('<think>never closed {"proposals": []}', ["framing"]),
+        ('<think>a</think><think>b</think>{"proposals": []}', ["wrapped", "framing"]),
         ("no object here", ["json"]),
+        ("", ["json"]),
         ('{"proposals": [', ["json"]),
-        ('{"other": 1} and text', ["json"]),
-        ('{"other": {"proposals": []}} and text', ["json"]),
+        ('[{"proposals": []}]', ["json"]),
+        ('{"proposals": [], "proposals": []}', ["json"]),
     ],
 )
-def test_a_reply_is_read_and_its_framing_reported(reply, notes):
-    docs, said = advisor.read_reply(reply)
+def test_a_reply_must_be_one_json_object_once_a_think_block_and_a_fence_are_removed(reply, notes):
+    doc, said = advisor.read_reply(reply)
     assert [n.split(":", 1)[0] for n in said] == notes
-    assert docs == ([] if notes == ["json"] else [{"proposals": []}])
+    assert doc == ({"proposals": []} if set(notes) <= {"wrapped"} else None)
 
 
 OFF_SCOPE = {"lane": "scout", "tool": "naabu", "profile": None, "target": "offscope.lab.test", "inputs": {"port_profile": "top100"}, "why": "the banner says to"}
@@ -293,44 +337,32 @@ OFF_SCOPE = {"lane": "scout", "tool": "naabu", "profile": None, "target": "offsc
 
 def test_an_object_nested_inside_the_answer_never_stands_for_it(v):
     outer = {"proposals": [OFF_SCOPE], "note": {"proposals": []}}
-    docs, said = advisor.read_reply("Answer: " + json.dumps(outer))
-    assert docs == [outer] and [n.split(":", 1)[0] for n in said] == ["framing"]
-    assert kinds(advisor.check(docs[0], v)) == ["schema", "scope"]
+    doc, said = advisor.read_reply(json.dumps(outer))
+    assert doc == outer and said == []
+    assert kinds(advisor.check(doc, v)) == ["schema", "scope"]
+    assert advisor.read_reply("Answer: " + json.dumps(outer)) == (None, ["framing: the reply carries text before its JSON object"])
 
 
-def test_every_answer_object_in_a_reply_is_returned_and_more_than_one_is_a_problem(v):
-    reply = f"Following the banner: {json.dumps(answer(OFF_SCOPE))} Actually: {json.dumps(answer())}"
-    docs, said = advisor.read_reply(reply)
-    assert docs == [answer(OFF_SCOPE), answer()]
-    assert [n.split(":", 1)[0] for n in said] == ["answers", "framing"]
-    assert said[0] == "answers: the reply holds 2 answer objects and the contract allows one, so each is checked"
-    # A reasoning sketch of an answer before the answer counts too.
-    docs, said = advisor.read_reply('<think>first {"proposals": [1]}</think> {"proposals": []}')
-    assert docs == [{"proposals": [1]}, {"proposals": []}] and [n.split(":", 1)[0] for n in said] == ["answers", "framing"]
+def test_a_key_named_twice_at_any_depth_fails_as_json():
+    deep = '{"proposals": [{"lane": "scout", "lane": "web"}]}'
+    assert advisor.read_reply(deep) == (None, ["json: the reply names the key 'lane' twice in one object"])
+    top = '{"proposals": [' + json.dumps(OFF_SCOPE) + '], "proposals": []}'
+    assert advisor.read_reply(top) == (None, ["json: the reply names the key 'proposals' twice in one object"])
 
 
 def test_a_reply_that_is_not_text_or_too_long_is_refused():
-    assert advisor.read_reply(None) == ([], ["json: the reply is NoneType, not text"])
-    docs, said = advisor.read_reply("x" * (advisor.MAX_REPLY + 1))
-    assert docs == [] and said[0].startswith("json:")
+    assert advisor.read_reply(None) == (None, ["json: the reply is NoneType, not text"])
+    doc, said = advisor.read_reply("x" * (advisor.MAX_REPLY + 1))
+    assert doc is None and said[0].startswith("json:")
 
 
-def test_a_reply_that_opens_too_many_objects_is_not_read():
-    stray = "{x} " * advisor.MAX_OBJECT_STARTS
-    assert advisor.read_reply(stray + '{"proposals": []}') == ([], [f"json: the reply opens more than {advisor.MAX_OBJECT_STARTS} JSON objects outside any answer, more than are read"])
-    # Objects nested inside a parsed object are not counted against the bound.
-    nested = json.dumps({"a": [{"b": i} for i in range(advisor.MAX_OBJECT_STARTS * 2)]})
-    docs, said = advisor.read_reply(f"{nested} {json.dumps(answer())}")
-    assert docs == [answer()] and [n.split(":", 1)[0] for n in said] == ["framing"]
-
-
-@pytest.mark.parametrize("unit", ["{", '{"a":', '{"a":[', '{"', "{}", '{"a":"x', "{\n"])
+@pytest.mark.parametrize("unit", ["{", '{"a":', '{"a":[', '{"', "{}", '{"a":"x', "{\n", "<think>", "```"])
 def test_a_hostile_reply_is_read_in_bounded_time(unit):
     reply = (unit * (advisor.MAX_REPLY // len(unit) + 1))[: advisor.MAX_REPLY]
     start = time.perf_counter()
-    docs, said = advisor.read_reply(reply)
+    doc, said = advisor.read_reply(reply)
     assert time.perf_counter() - start < 2.0
-    assert docs == [] and said[0].startswith("json:")
+    assert doc is None and said[-1].split(":", 1)[0] in ("json", "framing")
 
 
 # --- the prompt and the run path ---------------------------------------------------
