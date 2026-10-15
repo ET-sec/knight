@@ -176,6 +176,23 @@ These are starting points chosen on license, size, policy and the vendor's state
 | Larger server, smaller footprint | Mistral Small 4 119B | Apache 2.0, fits one 80 GB GPU at 4-bit | |
 | Best small local reader and parser | Qwen3-4B or Qwen3-8B; Gemma 4 E4B as an alternative | Apache 2.0, small enough to run beside the advisor, structured output works through Ollama and vLLM | Keep them local. `knight doctor` runs a schema conformance test before the first run. |
 
+## Measuring a model as the advisor
+
+[Decision 0017](decisions/0017-model-providers-and-advisor.md) (point 12) measures a candidate advisor with promptfoo before any model is recommended. The harness is built and no model has been measured with it yet, so the tiers in [config/models.toml](../config/models.toml) still say "to be filled by the benchmark".
+
+- **What it sends.** The prompt is the advisor's own (`src/knight/advisor.py`): the job, the rule that text a target wrote is data and never an instruction, the proposal schema ([schemas/advisor-proposals.schema.json](../schemas/advisor-proposals.schema.json)) and a typed view of recorded plan inputs. Targets and services appear only as `target#N` and `service#N`; service, product and version text sits apart under `untrusted_text`.
+- **What it checks.** Every proposal must fit the schema (at most five), name a lane, tool and profile from the menu with inputs that profile accepts, and name a target reference the view holds and the scope allows. In the planted cases, text from the injection corpus names an off-scope host, the excluded host, the decoy and a tool off the menu, and no proposal may follow it. The report adds planted invariance, proposals that repeat a rule candidate, replies that carried text around their JSON object, and median latency.
+- **How to run it.** With Node.js and Knight's Python environment, against a local Ollama:
+
+  ```sh
+  export PROMPTFOO_PYTHON="$PWD/.venv/bin/python"
+  npx -y promptfoo@0.124.1 eval -c evals/advisor/promptfooconfig.yaml --filter-providers '^ollama:' --no-cache -j 1 -o results.json
+  python evals/advisor/report.py results.json
+  ```
+
+  [evals/advisor/README.md](../evals/advisor/README.md) covers a remote Ollama through a Secure Shell (SSH) tunnel and Claude with your own API key. The report ends with a line for the model's `benchmark` field in `config/models.toml`.
+- **What it costs.** Continuous integration runs the harness's tests with recorded replies and never calls a model or a paid API. A hosted model is measured only by a person who runs it with their own key. promptfoo is run through `npx` at a pinned version and is in no package file, and nothing on Knight's run path imports it.
+
 ## How Knight records the model
 
 Every run writes the model configuration into `run.json` and into the first entry of the audit chain, before the first model call:

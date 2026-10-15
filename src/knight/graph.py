@@ -13,9 +13,11 @@ truncate the chain can, until the chain head is anchored outside the machine
 Node IDs are made only from the call's target as the gate approved it, in the
 gate's canonical form (ASCII only), a canonical IP address (no IPv6 zone), the
 port number and a protocol from a fixed set, never from free text a target
-supplied, so no target can shape an ID. The advisor sees `asset#N` references
-that map to these IDs. Product, version and other tool-reported strings are
-attributes: already cleaned and capped by the parser, never parsed again here.
+supplied, so no target can shape an ID. The advisor's view (advisor.py) names
+hosts and services only as `target#N` and `service#N` references, mapped back
+to targets by code the model never sees. Product, version and other
+tool-reported strings are attributes: already cleaned and capped by the
+parser, never parsed again here.
 
 Facts merge in chain order, so a later observation of the same service on the
 same address replaces the earlier one, and every host, service and edge keeps

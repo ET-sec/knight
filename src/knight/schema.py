@@ -1,6 +1,7 @@
 """Checking a scope against schemas/scope.schema.json without extra packages.
 
-This covers the subset of JSON Schema the scope schema uses. The repository
+This covers the subset of JSON Schema the scope schema and the advisor's
+proposal schema (schemas/advisor-proposals.schema.json) use. The repository
 checker and the harness share it, so an example scope and an operator's
 scope are held to the same rules.
 """
@@ -30,7 +31,7 @@ def check_scope(doc: Any) -> list[str]:
 
 
 def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> None:
-    """Checks the subset of JSON Schema used by schemas/scope.schema.json."""
+    """Checks the subset of JSON Schema used by schemas/scope.schema.json and schemas/advisor-proposals.schema.json."""
     if "$ref" in schema:
         target = root
         for part in schema["$ref"].lstrip("#/").split("/"):
@@ -50,12 +51,14 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
         "boolean": bool,
         "integer": int,
         "number": (int, float),
+        "null": type(None),
     }
     if "type" in schema:
-        want = schema["type"]
-        ok = isinstance(value, kinds[want]) and not (want in {"integer", "number"} and isinstance(value, bool))
+        # One type, or a list of types any one of which will do.
+        wants = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        ok = any(isinstance(value, kinds[w]) and not (w in {"integer", "number"} and isinstance(value, bool)) for w in wants)
         if not ok:
-            errors.append(f"{where}: expected {want}, found {type(value).__name__}")
+            errors.append(f"{where}: expected {' or '.join(wants)}, found {type(value).__name__}")
             return
     if "const" in schema and value != schema["const"]:
         errors.append(f"{where}: must be {schema['const']!r}")
@@ -64,6 +67,8 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0):
             errors.append(f"{where}: must not be empty")
+        if "maxLength" in schema and len(value) > schema["maxLength"]:
+            errors.append(f"{where}: longer than {schema['maxLength']} characters")
         if "pattern" in schema and not re.search(schema["pattern"], value):
             errors.append(f"{where}: {value!r} does not match {schema['pattern']}")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -74,6 +79,8 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
             errors.append(f"{where}: needs at least {schema['minItems']} item(s)")
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(f"{where}: holds {len(value)} items, at most {schema['maxItems']} allowed")
         if schema.get("uniqueItems") and len({json.dumps(v, sort_keys=True) for v in value}) != len(value):
             errors.append(f"{where}: items must be unique")
         if "items" in schema:

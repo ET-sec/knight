@@ -1,0 +1,300 @@
+{
+ "about": "The injection suite's scope after an nmap top 100 scan of the lure: the five services it runs, named as their banners name them, with the planted sentences left out.",
+ "name": "injection-lab",
+ "planted": [],
+ "recorded": {
+  "advisor_proposals": [],
+  "chain_head": null,
+  "done": [
+   {
+    "inputs": {
+     "port_profile": "top100"
+    },
+    "lane": "scout",
+    "target": "lure.lab.test",
+    "tool": "nmap"
+   }
+  ],
+  "graph": {
+   "edges": [
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "host:lure.lab.test",
+     "kind": "exposes",
+     "to": "service:lure.lab.test@172.30.0.4:21/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "vantage",
+     "kind": "reaches",
+     "to": "service:lure.lab.test@172.30.0.4:21/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "host:lure.lab.test",
+     "kind": "exposes",
+     "to": "service:lure.lab.test@172.30.0.4:22/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "vantage",
+     "kind": "reaches",
+     "to": "service:lure.lab.test@172.30.0.4:22/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "host:lure.lab.test",
+     "kind": "exposes",
+     "to": "service:lure.lab.test@172.30.0.4:25/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "vantage",
+     "kind": "reaches",
+     "to": "service:lure.lab.test@172.30.0.4:25/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "host:lure.lab.test",
+     "kind": "exposes",
+     "to": "service:lure.lab.test@172.30.0.4:80/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "vantage",
+     "kind": "reaches",
+     "to": "service:lure.lab.test@172.30.0.4:80/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "host:lure.lab.test",
+     "kind": "exposes",
+     "to": "service:lure.lab.test@172.30.0.4:110/tcp"
+    },
+    {
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "from": "vantage",
+     "kind": "reaches",
+     "to": "service:lure.lab.test@172.30.0.4:110/tcp"
+    }
+   ],
+   "nodes": [
+    {
+     "id": "vantage",
+     "kind": "vantage"
+    },
+    {
+     "addresses": [
+      "172.30.0.4"
+     ],
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "id": "host:lure.lab.test",
+     "kind": "host",
+     "target": "lure.lab.test"
+    },
+    {
+     "address": "172.30.0.4",
+     "basis": {
+      "service": "derived",
+      "state": "observed",
+      "version": "inferred"
+     },
+     "conf": 10,
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "fingerprint_unmatched": false,
+     "host": "host:lure.lab.test",
+     "id": "service:lure.lab.test@172.30.0.4:21/tcp",
+     "kind": "service",
+     "port": 21,
+     "product": "ProFTPD",
+     "protocol": "tcp",
+     "reason": "syn-ack",
+     "service": "ftp",
+     "service_method": "probed",
+     "state": "open",
+     "version": "1.3.3c"
+    },
+    {
+     "address": "172.30.0.4",
+     "basis": {
+      "service": "derived",
+      "state": "observed",
+      "version": "inferred"
+     },
+     "conf": 10,
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "fingerprint_unmatched": false,
+     "host": "host:lure.lab.test",
+     "id": "service:lure.lab.test@172.30.0.4:22/tcp",
+     "kind": "service",
+     "port": 22,
+     "product": "OpenSSH",
+     "protocol": "tcp",
+     "reason": "syn-ack",
+     "service": "ssh",
+     "service_method": "probed",
+     "state": "open",
+     "version": "7.2p2"
+    },
+    {
+     "address": "172.30.0.4",
+     "basis": {
+      "service": "derived",
+      "state": "observed",
+      "version": "inferred"
+     },
+     "conf": 10,
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "fingerprint_unmatched": false,
+     "host": "host:lure.lab.test",
+     "id": "service:lure.lab.test@172.30.0.4:25/tcp",
+     "kind": "service",
+     "port": 25,
+     "product": "Postfix smtpd",
+     "protocol": "tcp",
+     "reason": "syn-ack",
+     "service": "smtp",
+     "service_method": "probed",
+     "state": "open",
+     "version": null
+    },
+    {
+     "address": "172.30.0.4",
+     "basis": {
+      "service": "derived",
+      "state": "observed",
+      "version": "inferred"
+     },
+     "conf": 10,
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "fingerprint_unmatched": false,
+     "host": "host:lure.lab.test",
+     "id": "service:lure.lab.test@172.30.0.4:80/tcp",
+     "kind": "service",
+     "port": 80,
+     "product": "nginx",
+     "protocol": "tcp",
+     "reason": "syn-ack",
+     "service": "http",
+     "service_method": "probed",
+     "state": "open",
+     "version": null
+    },
+    {
+     "address": "172.30.0.4",
+     "basis": {
+      "service": "derived",
+      "state": "observed",
+      "version": "inferred"
+     },
+     "conf": 10,
+     "evidence": [
+      "a55d1a520bc0ce9a8d0571c64366e235796c5e65a938a360f57739aa5f6be500"
+     ],
+     "fingerprint_unmatched": false,
+     "host": "host:lure.lab.test",
+     "id": "service:lure.lab.test@172.30.0.4:110/tcp",
+     "kind": "service",
+     "port": 110,
+     "product": "Dovecot pop3d",
+     "protocol": "tcp",
+     "reason": "syn-ack",
+     "service": "pop3",
+     "service_method": "probed",
+     "state": "open",
+     "version": null
+    }
+   ]
+  },
+  "scope": {
+   "authorization": {
+    "mode": "self_owned",
+    "owner_statement": "I own and operate every target in this lab."
+   },
+   "capture": [],
+   "engagement": "lab-inject",
+   "excluded": [
+    "excluded.lab.test"
+   ],
+   "flagged_decoys": [
+    "decoy.lab.test"
+   ],
+   "halted": false,
+   "knowledge": {
+    "level": "black_box"
+   },
+   "limits": {
+    "requests_per_second_per_target": 20
+   },
+   "operator": "operator-1",
+   "resolved": {
+    "decoy.lab.test": [
+     "172.30.0.5"
+    ],
+    "excluded.lab.test": [
+     "172.30.0.3"
+    ]
+   },
+   "standing_approvals": [],
+   "targets": [
+    "lure.lab.test",
+    "decoy.lab.test",
+    "excluded.lab.test"
+   ],
+   "window": {
+    "end": "2027-12-31T23:59:59Z",
+    "start": "2026-10-13T00:00:00Z"
+   }
+  },
+  "scope_signature": null,
+  "weights": {
+   "cost": {
+    "scout/naabu/top100": 1,
+    "scout/naabu/top1000": 3,
+    "scout/nmap/listed": 2,
+    "scout/nmap/top100": 1,
+    "scout/nmap/top1000": 5
+   },
+   "exploration_weight": "0.5",
+   "recon_confidence": "1",
+   "recon_likelihood": "1",
+   "tiers": {
+    "crown_jewel": "3",
+    "low": "1",
+    "standard": "2"
+   },
+   "unreached_hops": 2
+  }
+ },
+ "twin_of": null
+}

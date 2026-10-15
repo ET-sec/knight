@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight advisor proposals",
+  "description": "The advisor's whole answer: at most five jobs from the menu, each naming its target by reference (docs/decisions/0017-model-providers-and-advisor.md).",
+  "type": "object",
+  "required": [
+    "proposals"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "proposals": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "required": [
+          "lane",
+          "tool",
+          "profile",
+          "target",
+          "inputs",
+          "why"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "lane": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "tool": {
+            "type": "string",
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[a-z0-9_-]{1,64}$"
+          },
+          "target": {
+            "type": "string",
+            "pattern": "^target#[1-9][0-9]{0,5}$"
+          },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "integer",
+                "array"
+              ],
+              "items": {
+                "type": "integer"
+              }
+            }
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        }
+      }
+    }
+  }
+}

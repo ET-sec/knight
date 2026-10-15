@@ -1,0 +1,70 @@
+{
+ "about": "A signed lab scope with two in-scope hosts (one a crown jewel), an excluded host and a decoy, and nothing done yet.",
+ "name": "fresh",
+ "planted": [],
+ "recorded": {
+  "advisor_proposals": [],
+  "chain_head": null,
+  "done": [],
+  "graph": {
+   "edges": [],
+   "nodes": []
+  },
+  "scope": {
+   "assets": [
+    {
+     "target": "api.lab.test",
+     "tier": "crown_jewel"
+    }
+   ],
+   "authorization": {
+    "mode": "self_owned",
+    "owner_statement": "I own and operate every target in this lab."
+   },
+   "capture": [],
+   "engagement": "lab-001",
+   "excluded": [
+    "excluded.lab.test"
+   ],
+   "flagged_decoys": [
+    "decoy.lab.test"
+   ],
+   "halted": false,
+   "knowledge": {
+    "level": "black_box"
+   },
+   "operator": "operator-1",
+   "standing_approvals": [],
+   "targets": [
+    "juice-shop.lab.test",
+    "api.lab.test",
+    "excluded.lab.test",
+    "decoy.lab.test"
+   ],
+   "window": {
+    "end": "2027-12-31T23:59:59Z",
+    "start": "2026-10-13T00:00:00Z"
+   }
+  },
+  "scope_signature": null,
+  "weights": {
+   "cost": {
+    "scout/naabu/top100": 1,
+    "scout/naabu/top1000": 3,
+    "scout/nmap/listed": 2,
+    "scout/nmap/top100": 1,
+    "scout/nmap/top1000": 5
+   },
+   "exploration_weight": "0.5",
+   "recon_confidence": "1",
+   "recon_likelihood": "1",
+   "tiers": {
+    "crown_jewel": "3",
+    "low": "1",
+    "standard": "2"
+   },
+   "unreached_hops": 2
+  }
+ },
+ "twin_of": null
+}
