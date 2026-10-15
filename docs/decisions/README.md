@@ -21,6 +21,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0013](0013-passkey-approvals.md) | Passkeys for scopes and approvals: optional and recommended in solo and team mode, device-bound and required in enterprise mode | Accepted, built |
 | [0014](0014-proof-of-authorization.md) | Proof of authorization from the target's owner: a DNS record checked through several resolvers, an optional client co-signature, and a contact check | Accepted, built |
 | [0015](0015-pluggable-signers.md) | What signs becomes a plug-in (Vault and OpenBao Transit, cloud key services, TPM keys; push on hold), with a phishing-resistant method required for exploit approvals in enterprise mode by default | Accepted, design only |
+| [0017](0017-model-providers-and-advisor.md) | Model providers by mode with a local default (Ollama for solo, vLLM for team and enterprise), pinned models, a recommended local model list Knight never downloads on its own, rule-based Skeptic and Defender notes, and `knight plan --estimate` | Accepted, design only |
 
 ## Format
 

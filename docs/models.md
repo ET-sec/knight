@@ -11,6 +11,22 @@ Two things in this file are not Knight's call and never will be:
 1. Whether a provider lets you use its model for your engagement. That is between you and the provider.
 2. Whether a provider's refusal was correct. Knight treats every refusal as final for that step (see [What happens when a provider refuses](#what-happens-when-a-provider-refuses)).
 
+## Providers by mode and what setup fills in
+
+[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults (designed, not built). Each one is a single setting you can change in `knight.toml`.
+
+| Mode | Filled in by default | Offered at setup | Also works |
+|------|----------------------|------------------|------------|
+| Solo | Ollama | LM Studio, vLLM; Claude and OpenAI as opt-in hosted providers | Amazon Bedrock, Azure OpenAI, Google Cloud, Hugging Face Inference Providers, SGLang |
+| Team | vLLM on your own server | SGLang, Ollama; every hosted provider as opt-in | |
+| Enterprise | vLLM in house | SGLang; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude, OpenAI as opt-in hosted providers | Hugging Face Inference Providers |
+
+- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you choose a provider and name it under `model_policy: allowlist` in the signed scope.
+- Setup looks for a runner already on your machine (Ollama, LM Studio, vLLM, SGLang), confirms what it finds by asking the server for its models, and asks you before writing anything. If none is found the advisor stays off, and Knight plans with rules and the formula alone.
+- Models are pinned by exact ID or weights hash. `knight doctor` tells you when a newer recommended model exists; Knight never switches on its own.
+- Knight never downloads a model on its own. Setup offers the recommended list in [config/models.toml](../config/models.toml), grouped by hardware tier, pulls the one you pick once after you confirm, and checks its file hashes. Only safetensors and GGUF (GPT-Generated Unified Format) files are listed; pickle formats can run code when loaded. The tiers fill in as the advisor benchmark produces results.
+- Hugging Face Inference Providers works through the OpenAI-compatible adapter. Name one provider in the model ID (`model:provider`), since Hugging Face otherwise picks a provider per request.
+
 ## Roles and what each one needs
 
 | Role | What it does | What it needs | What it never gets |

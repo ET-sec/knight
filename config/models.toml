@@ -1,0 +1,53 @@
+# Recommended local models for Knight's advisor, by hardware tier.
+#
+# Decision 0017 (docs/decisions/0017-model-providers-and-advisor.md) sets the
+# rules for this file:
+#
+# - Knight never downloads a model on its own. Setup shows the entries for the
+#   machine's tier, the user picks one, setup shows its license and size and
+#   asks before pulling it once, checks every file hash, and pins the choice
+#   in knight.toml.
+# - Only safetensors and GGUF files may be listed. Pickle formats (.bin, .pt,
+#   .pth, .ckpt, .pkl) can run code when loaded and are never listed.
+# - Every source is pinned: an Ollama library tag with its digest, or a Hugging
+#   Face repository with a revision hash and the SHA-256 of each file.
+# - A gated model needs the user's own Hugging Face token, and accepting its
+#   terms shares the user's Hugging Face username and email with the author.
+# - An entry carries its advisor benchmark result once the benchmark exists.
+#   Until then it says "not yet benchmarked".
+#
+# The tiers ship empty on purpose: the advisor benchmark fills them with
+# measured results. Changes to this file go through a pull request.
+#
+# Entry format, one [[tier.<name>.models]] table per model:
+#
+#   name = "<display name>"
+#   license = "<SPDX id or license name>"
+#   gated = false
+#   parameters = "<for example 8B>"
+#   download_gb = <approximate size of the pinned files>
+#   runners = ["ollama", "lm_studio", "vllm", "sglang"]
+#   benchmark = "not yet benchmarked"
+#   [tier.<name>.models.source]
+#   ollama = "<library tag>@sha256:<digest>"          # or:
+#   huggingface = "<org>/<repo>"
+#   revision = "<40-character commit hash>"
+#   files = { "<file name>" = "<sha256>" }
+
+format = 1
+
+[tier.cpu_laptop]
+description = "A laptop or desktop with no discrete GPU and 8 to 16 GB of memory"
+status = "to be filled by the benchmark"
+
+[tier.apple_silicon]
+description = "An Apple Silicon Mac with 32 GB or more of unified memory"
+status = "to be filled by the benchmark"
+
+[tier.single_gpu]
+description = "A server or workstation with one GPU"
+status = "to be filled by the benchmark"
+
+[tier.multi_gpu]
+description = "A team server with several GPUs"
+status = "to be filled by the benchmark"

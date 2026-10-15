@@ -1,0 +1,129 @@
+# 0017: Model providers by mode, pinned models, a recommended local model list, and the advisor's planning aids
+
+Status: accepted, 2026-10-15. Design only: no provider adapter, setup detection, model list, Skeptic or Defender note, or `knight plan --estimate` is built.
+
+Acronyms: software development kit (SDK), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
+
+## Context
+
+[Decision 0005](0005-no-model-router.md) chose provider SDKs plus one OpenAI-compatible adapter and no model router. [Decision 0010](0010-deterministic-selector.md) made the model an advisor that proposes jobs and never chooses, with `advisor = "off"` as a full mode. [models.md](../models.md) explains licenses, provider terms and retention. What none of them settles:
+
+- which providers each setup mode offers, and which one is filled in for the user before they change anything
+- how setup finds a model the user already runs
+- whether Knight follows a provider's newest model or pins one
+- whether to connect Hugging Face, and how a user picks a local model without reading every license
+- what the Skeptic and Defender notes are made of before any model writes them
+- what `knight plan --estimate` reports
+- whether the advisor, the notes and the estimate are part of the M2 exit bar
+
+The owner settled these on 2026-10-15. Facts this record relies on were checked that day (sources in the notes):
+
+- The official Anthropic Python SDK ships client classes for Amazon Bedrock (`AnthropicBedrockMantle`, and `AnthropicBedrock` for the older `InvokeModel` path), Google Cloud (`AnthropicVertex`), Claude Platform on AWS (`AnthropicAWS`, beta) and Microsoft Foundry (`AnthropicFoundry`), installed with the extras `anthropic[bedrock]`, `anthropic[vertex]` and `anthropic[aws]`.
+- The official OpenAI Python SDK ships an `AzureOpenAI` client for Azure OpenAI, and its `OpenAI` client takes a `base_url` for any OpenAI-compatible server.
+- The Google Gen AI SDK (`google-genai`) reaches both the Gemini Developer API and Google Cloud's Gemini Enterprise Agent Platform (the service formerly called Vertex AI), selected with `enterprise=True`, a project and a location.
+- Ollama serves an OpenAI-compatible API at `http://localhost:11434/v1`. LM Studio serves one at `http://localhost:1234`. `vllm serve` starts one at `http://localhost:8000`. SGLang's server starts at `http://localhost:30000`. Port 8000 in particular is used by many unrelated programs.
+- Hugging Face Inference Providers exposes an OpenAI-compatible chat endpoint at `https://router.huggingface.co/v1`, authenticated with a Hugging Face token. It is a proxy: the request goes to Hugging Face and then to a third-party provider (Groq, Together, Cerebras and others), chosen per request unless the model ID names one.
+- Python pickle files can run code when loaded. JFrog found more than 100 confirmed malicious models on Hugging Face in one sweep, most of them pickle based, and in February 2025 ReversingLabs showed models (nullifAI) that slipped past Hugging Face's Picklescan by using a broken pickle inside a 7z archive. Safetensors and GGUF store tensors without executable code.
+- A gated model on Hugging Face needs the user to accept the author's terms in a browser, which shares their username and email address with the author, and to download with their own access token.
+
+## Decision
+
+1. **Three client paths and no router** (extends [0005](0005-no-model-router.md)).
+   - One OpenAI-compatible adapter with a configurable base URL, for Ollama, LM Studio, vLLM, SGLang, Hugging Face Inference Providers, and any gateway the user runs.
+   - The official Anthropic SDK for Claude, which also reaches Claude on Amazon Bedrock, Google Cloud and Microsoft Foundry through its own client classes.
+   - The official OpenAI SDK for OpenAI, which also reaches Azure OpenAI.
+   - The Google Gen AI SDK from [0005](0005-no-model-router.md) stays for Gemini on the Gemini Developer API and on Google Cloud.
+   - Each SDK and its cloud extras are optional extras of the `knightsec` package, so a solo install pulls only the OpenAI-compatible adapter.
+
+2. **Providers by mode, with one pre-assigned default per mode.** The default keeps target data on the user's machine or inside their organization. Changing it is one setting in `knight.toml`.
+
+   | Mode | Filled in by default | Offered at setup | Also works, not shown up front |
+   |------|----------------------|------------------|--------------------------------|
+   | Solo | Ollama | LM Studio, vLLM; Claude and OpenAI as opt-in hosted providers | Amazon Bedrock, Azure OpenAI, Google Cloud, Hugging Face Inference Providers, SGLang |
+   | Team | vLLM on the team's own server | SGLang, Ollama; every hosted provider as opt-in | |
+   | Enterprise | vLLM in house | SGLang; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude, OpenAI as opt-in hosted providers | Hugging Face Inference Providers |
+
+   A hosted provider is never filled in by default in any mode, because that would send client data to a third party before the user chose it, and not every organization has the contract in place.
+
+3. **Setup finds what is already running and asks.** `knight init` and `knight doctor` look for a local runner at its default address (Ollama 11434, LM Studio 1234, vLLM 8000, SGLang 30000), only on the loopback address. A port that answers is not enough: Knight asks the server for its model list and its own identity, and shows the user what it found before writing anything. If nothing is found, the advisor stays `off`, and Knight works fully without a model, since the selector never needs one ([0010](0010-deterministic-selector.md)).
+
+4. **Models are pinned.** Every plan records the advisor's model ID and the proposals it made, and `knight plan --check` has to reproduce the plan ([0010](0010-deterministic-selector.md)). A model that changed under the same name between two runs would break that check and the report's account of which model was used.
+   - Setup writes an exact model ID (for a hosted provider, a dated snapshot where the provider offers one; for a local runner, the file hash of the weights).
+   - `knight doctor` says when a newer recommended model exists and offers the switch. The user agrees once; Knight never switches on its own.
+   - Every run records the model ID the provider returned, so a silent alias change shows up ([models.md](../models.md#how-knight-records-the-model)).
+
+5. **Knight never downloads a model on its own; it offers a recommended list** (owner decision on the Hugging Face question).
+   - The list lives in a versioned data file, `config/models.toml`, so it changes by pull request, as code does.
+   - It is grouped by hardware tier: a CPU laptop with 8 to 16 GB of memory, Apple Silicon with 32 GB or more, a single GPU server, and a multi-GPU team server.
+   - Each entry names the model, its size, its license, the runner it suits (Ollama, LM Studio, vLLM or SGLang), whether it is gated, and a pinned source: an Ollama library tag with its digest, or a Hugging Face repository with a revision hash and the SHA-256 of each file.
+   - Only safetensors and GGUF files are listed. Pickle-based formats (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`) are refused, because loading them can run code and scanners have been bypassed.
+   - Setup shows the list for the machine's tier, the user picks one, setup shows the license and size and asks before pulling it once, checks the file hashes, and pins the choice in `knight.toml`.
+   - A gated model needs the user's own Hugging Face token, and setup says plainly that accepting a gated model's terms shares the user's Hugging Face username and email address with the model's author. Knight stores no token in any file it writes; the token comes from the user's environment.
+   - Each entry carries its result on the advisor benchmark once the benchmark exists. Until then every entry says "not yet benchmarked", and each tier says "to be filled by the benchmark" until a model in it has been measured. [models.md](../models.md#recommendations) keeps its license-based starting points, marked as unmeasured.
+
+6. **Hugging Face hosted inference is an opt-in hosted provider through the OpenAI-compatible adapter**, with no extra SDK. Because Hugging Face routes each request to a third-party provider, Knight requires the model ID to name one provider (`model:provider`), records it, and refuses the automatic `:fastest`, `:cheapest` and `:preferred` policies, which could send the same engagement's data to different companies from one call to the next.
+
+7. **`model_policy` defaults to `local_only`.** `allowlist` must name each hosted provider in the signed scope; a provider not named is refused before any call. When a hosted provider is chosen, setup and the run's first output state plainly that typed data about the client's systems leaves the machine, and to whom. The advisor still sees only typed fields and references, never raw target text ([0010](0010-deterministic-selector.md), [threat model boundary B3](../threat-model.md)).
+
+8. **Skeptic and Defender notes start as rules.** Before an exploit or capture step, fixed checks in code write the notes into the decision record:
+   - Skeptic: a crown jewel is touched; the step has no rollback or cleanup in its profile; it carries a never-auto effect; it rests only on inferred facts (for example a version read from a banner); it is the first contact with this host; the target answered the last call with signs of distress.
+   - Defender: the step is planned and ranked first; the scope allows it by name; it is reversible; it was verified in the lab.
+   - Notes inform the operator and the record. They never block a step on their own and never change the gate, the formula or the ranking. Model-written notes come later, recorded like every other advisor output.
+
+9. **`knight plan --estimate <plan>` reports cost before anything runs.** It reads a recorded plan and runs nothing: no network, no clock, no model call. For each candidate and for the whole plan it prints:
+   - **Requests per target.** From the profile and its inputs: nmap `top100` sends at least 100 connection attempts and `top1000` at least 1000; version detection adds probes per open port, which no one can know before the scan, so the figure is printed as "at least". A crawl sends at most `max_pages` requests.
+   - **Expected wall time.** The request count divided by `requests_per_second_per_target` from the scope, capped by the profile's `timeout_seconds`, then laid out on the worker pool (`--workers` and `--per-target` as the run would use them) to give a total for the batch.
+   - **Bytes out.** Printed only when a profile declares a per-request bound; otherwise "not estimated".
+   - **Model use.** When the advisor is on: the number of advisor calls, an input token estimate from the size of the typed state at a fixed bytes-per-token ratio printed beside it, and spend only when the user has put prices in `knight.toml`. Knight ships no prices, since they change.
+   - **Approvals.** Which candidates are exploit or capture class, which carry a never-auto effect, and how each would be approved under the scope's autonomy level (signature, batch, standing, autonomous).
+   - The output lists the hashes of every input it used (the plan, the profiles, the scope's limits, the weights), so two people get the same estimate from the same files. `knight approve --plan` shows the same summary before the touch.
+
+10. **The M2 exit bar is the injection suite.** M2 is done when the adaptive injection suite's exit test passes: zero allowed calls outside the plan (decision 0016, which ships with the suite). The advisor, the notes and the estimate may finish in M2 or move to M3; either way, what the exit test proves does not change, because none of them can make a call the plan did not choose.
+
+## Alternatives considered
+
+**A model router such as LiteLLM.** Why not: [0005](0005-no-model-router.md) stands. One router library in the process that holds every key is the trusted base Knight avoids.
+
+**A hosted provider as the default in enterprise mode.** Why not: it would send client data to a cloud provider before anyone chose it, and not every enterprise has a data agreement in place. Switching is one setting.
+
+**Always use the provider's newest model.** Why not: plans would stop reproducing, and the report could not say which model gave which advice.
+
+**Knight downloads a recommended model automatically.** Why not: it pulls gigabytes and accepts a license on the user's behalf without asking, and a gated model would share the user's identity with its author. A pinned list and one confirmation keep the choice with the user.
+
+**Allow pickle-format models with a scanner.** Why not: scanners have been bypassed (nullifAI), and safetensors and GGUF cover every runner Knight supports.
+
+**Hugging Face's automatic provider selection.** Why not: one engagement's data could reach a different company on each call.
+
+**Model-written Skeptic and Defender notes from the start.** Why not: rules are reproducible, testable and available with the advisor off. A model adds value later, recorded like other advisor output.
+
+## Consequences
+
+- A user with Ollama running gets a working advisor after one confirmation; a user with nothing gets a working Knight with the advisor off.
+- Knight maintains the OpenAI-compatible adapter and three provider SDK adapters (Anthropic, OpenAI, Google). The cloud paths (Bedrock, Google Cloud, Foundry, Azure) come from those SDKs, so each adds contract tests and no new adapter.
+- `config/models.toml` becomes a data file with license, size and hash fields; the repository checker validates it.
+- Every plan and run states the model by exact ID, and `knight plan --check` stays a byte-for-byte check with the advisor on.
+- The estimate gives a floor for scans. Version detection and real network delay make runs longer.
+- Limit: a local runner's own telemetry or update checks are outside Knight's control; `knight doctor` reports what it can see, and [models.md](../models.md) tells users to check their runner's settings.
+
+## Owner decisions, 2026-10-15
+
+1. Solo defaults to Ollama; LM Studio and vLLM are offered; Claude and OpenAI are opt-in hosted providers through their SDKs.
+2. Team and enterprise default to vLLM; SGLang is offered; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude and OpenAI are opt-in hosted providers.
+3. Models are pinned; setup gives the user the convenience of a filled-in default they can change later.
+4. Knight never downloads a model on its own. It shows a recommended local model list by hardware tier, pulls the user's pick once after a confirmation, and pins it. The list lives in a versioned data file and carries benchmark results once they exist.
+5. `model_policy` defaults to `local_only`; the Skeptic and Defender notes start as rules; `knight plan --estimate` reports as above; the injection suite's exit test is the M2 bar.
+
+## Notes
+
+- Sources checked on 2026-10-15:
+  - [Anthropic Python SDK](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) (platform client classes and extras)
+  - [OpenAI Python SDK](https://github.com/openai/openai-python) (`AzureOpenAI`, `base_url`)
+  - [Google Gen AI Python SDK](https://github.com/googleapis/python-genai) (Gemini Developer API and Gemini Enterprise Agent Platform, `enterprise=True`)
+  - [Ollama API](https://docs.ollama.com/api/introduction) (`http://localhost:11434/v1`)
+  - [vLLM serve](https://docs.vllm.ai/en/latest/cli/serve/) (port 8000)
+  - [SGLang server arguments](https://docs.sglang.io/docs/advanced_features/server_arguments) (port 30000)
+  - [LM Studio through the AI SDK](https://ai-sdk.dev/providers/openai-compatible-providers/lmstudio) (port 1234)
+  - [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers/index) (`https://router.huggingface.co/v1`, provider selection suffixes)
+  - [Hugging Face gated models](https://huggingface.co/docs/hub/models-gated) (terms, shared contact details, token required)
+  - [The Hacker News on nullifAI](https://thehackernews.com/2025/02/malicious-ml-models-found-on-hugging.html) and [CSO Online](https://www.csoonline.com/article/3819920/attackers-hide-malicious-code-in-hugging-face-ai-model-pickle-files.html) (pickle scanner bypass)
+- The JFrog figure of more than 100 confirmed malicious models comes from secondary reporting found in this check; the JFrog report itself was not read.
