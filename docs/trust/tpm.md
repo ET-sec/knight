@@ -1,6 +1,6 @@
 # Keys held by the Trusted Platform Module
 
-Status: planned, third in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (proposed). Nothing on this page is built.
+Status: planned, second in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (accepted). Nothing on this page is built.
 
 Acronyms: Trusted Platform Module (TPM), Trusted Computing Group (TCG), Cryptography API: Next Generation (CNG), key storage provider (KSP), Public-Key Cryptography Standards (PKCS), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), Fast Identity Online (FIDO), Web Authentication (WebAuthn), personal identification number (PIN).
 

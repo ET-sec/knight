@@ -1,6 +1,6 @@
 # Trust: who approves, who is signed in, and whether the owner agreed
 
-Status: partly built. The key file and passkeys sign today, and the owner's proof checks a target's owner today. Every other method on these pages is a design in [decision 0015](../decisions/0015-pluggable-signers.md), which is proposed and not yet accepted. Each page says which.
+Status: partly built. The key file and passkeys sign today, and the owner's proof checks a target's owner today. Every other method on these pages is a design in [decision 0015](../decisions/0015-pluggable-signers.md), accepted and not yet built, or a method considered and not planned. Each page says which.
 
 Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), architecture decision record (ADR).
 
@@ -8,7 +8,7 @@ Before Knight runs anything against a target, it needs an answer to three questi
 
 | # | Question | What answers it | Pages |
 |---|----------|-----------------|-------|
-| 1 | **Who may approve this work, and did they sign this exact document?** | An approval signer: a key file, a passkey, a cloud key service, a push to a phone or a hardware-bound key | [Approval signers](#1-approval-signers) |
+| 1 | **Who may approve this work, and did they sign this exact document?** | An approval signer: a key file, a passkey, a key service or a hardware-bound key | [Approval signers](#1-approval-signers) |
 | 2 | **Who is the person or machine asking?** | Sign-in for team and enterprise mode: single sign-on and short-lived machine certificates | [operator-sign-in.md](operator-sign-in.md) |
 | 3 | **Did the target's owner agree to this test?** | The owner's proof: a DNS record, a file on the owner's web server, an optional co-signature, a registry check for bare addresses, a contact check | [The owner's proof](#3-the-owners-proof) |
 
@@ -26,10 +26,10 @@ Every signer, whatever its kind, signs the same thing: the SHA-256 hash of the d
 |--------|-------------|--------|-------|--------------------|--------------------|
 | [Key file](key-file.md) | An Ed25519 key in a file under `$KNIGHT_HOME` | Built | All | No; not MFA | Nothing |
 | [Passkeys](passkeys.md) | Touch ID, Windows Hello or a security key signs | Built | All; required and device-bound in enterprise | Yes | Nothing |
-| [Cloud key services and HSMs](kms-and-hsm.md) | Vault Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
-| [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | Planned, second | Team, enterprise, off by default | No, even with number matching | The approval summary and the approver's identity, sent to the IdP |
-| [TPM keys](tpm.md) | The laptop's built-in security chip holds the key | Planned, third | All | No by default | Nothing |
-| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Planned, fourth | All | No by default | Nothing |
+| [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
+| [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |
+| [TPM keys](tpm.md) | The laptop's built-in security chip holds the key | Planned, second | All | No by default | Nothing |
+| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Planned, third | All | No by default | Nothing |
 | [Smart cards](smart-cards.md) | A PIV or CAC card in a reader, with a PIN | Considered, not planned | None | Yes | Not applicable |
 | [Secure Enclave keys](secure-enclave.md) | A Mac's Secure Enclave holds a key that never syncs | Considered, not planned | None | No by default | Not applicable |
 | [Sigstore keyless](sigstore.md) | A short-lived certificate tied to a sign-in, logged publicly | Rejected | None | Depends on the sign-in | The signer's identity, to a public log |
@@ -58,8 +58,8 @@ Two more rules follow from what each method proves:
 |------------|-----------|
 | One tester on a laptop | The key file plus a passkey ([passkeys.md](../passkeys.md)) |
 | A government or defense contractor | Device-bound passkeys on FIDO2 security keys, which the same federal rules name as phishing resistant ([smart-cards.md](smart-cards.md) says why Knight plans no card reader path) |
-| A team that runs Knight on shared machines | Passkeys for people, a cloud key service for the organization's scope-signing key |
-| An enterprise with Okta, Duo or Microsoft Entra | A phishing-resistant signer for exploit and capture approvals, with push approval for lower-risk work or as an added factor |
+| A team that runs Knight on shared machines | Passkeys for people, Vault, OpenBao or a cloud key service for the organization's scope-signing key |
+| An enterprise with Okta, Duo or Microsoft Entra | Device-bound passkeys or security keys for approvals; push approval is on hold ([push-approval.md](push-approval.md) says why) |
 | A Mac-only team that wants device-bound approvals | A FIDO2 security key; Touch ID passkeys are synced through iCloud Keychain |
 
 ## 2. Who the operator is

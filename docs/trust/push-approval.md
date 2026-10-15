@@ -1,6 +1,6 @@
 # Push approval through the organization's identity provider
 
-Status: planned, second in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (proposed). Nothing on this page is built.
+Status: on hold, owner decision on 2026-10-15 in [decision 0015](../decisions/0015-pluggable-signers.md) item 8. Not in the build order. Reason: the vendor check below found no CIBA support in Microsoft Entra ID or Duo, CIBA in Okta only through a custom app built on the Okta Devices SDK, and no provider that confirmed binding its signed token to one exact approval. The findings and the design are kept here for when that changes.
 
 Acronyms: identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), JSON Web Token (JWT), JavaScript Object Notation (JSON), JSON Web Key Set (JWKS), application programming interface (API), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), software development kit (SDK).
 
@@ -22,23 +22,17 @@ Most enterprises use push for sign-in already. Support for the CIBA flow Knight 
 | Duo | No CIBA found. The Duo Auth API sends a push with `pushinfo` key and value pairs that Duo Mobile displays, and Verified Duo Push makes the person type a code. Its answer is a plain HTTPS response with no signed token Knight can keep. A Duo path would sit behind Keycloak or another IdP that speaks CIBA. Unverified beyond the public docs. |
 | Microsoft Entra ID | No CIBA support found in Microsoft's documentation. Microsoft Authenticator enforces number matching on every push since May 2023. An Entra path would sit behind Keycloak federation. Unverified beyond the public docs. |
 
-## How Knight would verify it
+## How Knight would verify it, if taken off hold
 
 Knight checks the IdP's ID token offline against the IdP's signing keys (JWKS), fetched and pinned when the IdP is enrolled: issuer, audience, expiry, the approver's subject, and a claim that ties the token to this request. Knight records the token and the request ID in the audit chain. The binding message is short (Auth0 allows 64 characters from a small character set), so it carries a brief summary and the first characters of the approval's SHA-256 for the person to compare, and the request binds the full hash where the IdP accepts extra request data. Which IdPs return that binding inside the signed token is unverified, so each IdP path needs a test showing a token issued for one approval cannot be used for another before it ships. What the IdP checked on the phone is the IdP's word: Knight cannot see it.
 
 ## Phishing resistant
 
-No, even with number matching. NIST SP 800-63B-4 says out-of-band authenticators are not phishing resistant. CISA calls number matching an interim step for organizations that cannot yet use phishing-resistant MFA. So in enterprise mode push approves lower-risk work, or acts as an added factor beside a passkey, unless an administrator relaxes the rule; see [decision 0015](../decisions/0015-pluggable-signers.md).
+No, even with number matching. NIST SP 800-63B-4 says out-of-band authenticators are not phishing resistant. CISA calls number matching an interim step for organizations that cannot yet use phishing-resistant MFA. So even off hold it could not meet the enterprise default for exploit approvals; see [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## Modes and default
 
-| Mode | Default |
-|------|---------|
-| Solo | Not offered. It sends data off the machine. |
-| Team | Off; an administrator turns it on |
-| Enterprise | Off; an administrator turns it on. Exploit and capture approvals and never-auto effects still need a phishing-resistant method unless the administrator relaxes that, and the relaxation is recorded in the audit chain |
-
-Required when turned on: number matching (or a typed code) on the phone, and the approval summary shown in the push.
+None while on hold. The design, if it is taken off hold: solo mode never (it sends data off the machine); team and enterprise off until an administrator turns it on; number matching (or a typed code) and the approval summary required in every push; never the only approval for exploit, capture or never-auto work in enterprise mode.
 
 ## What leaves the machine
 

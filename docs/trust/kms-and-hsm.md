@@ -1,8 +1,8 @@
-# Cloud key services and hardware security modules
+# Key services and hardware security modules
 
-Status: planned, first in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (proposed). Nothing on this page is built.
+Status: planned, first in the build order of [decision 0015](../decisions/0015-pluggable-signers.md) (accepted). Nothing on this page is built.
 
-Acronyms: key management service (KMS), hardware security module (HSM), Amazon Web Services (AWS), identity and access management (IAM), application programming interface (API), Elliptic Curve Digital Signature Algorithm (ECDSA), Edwards-curve Digital Signature Algorithm (EdDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Public-Key Cryptography Standards (PKCS), Federal Information Processing Standards (FIPS), Business Source License (BSL), Mozilla Public License (MPL), multi-factor authentication (MFA), Organization for the Advancement of Structured Information Standards (OASIS).
+Acronyms: Open Source Security Foundation (OpenSSF), key management service (KMS), hardware security module (HSM), Amazon Web Services (AWS), identity and access management (IAM), application programming interface (API), Elliptic Curve Digital Signature Algorithm (ECDSA), Edwards-curve Digital Signature Algorithm (EdDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Public-Key Cryptography Standards (PKCS), Federal Information Processing Standards (FIPS), Business Source License (BSL), Mozilla Public License (MPL), multi-factor authentication (MFA), Organization for the Advancement of Structured Information Standards (OASIS).
 
 ## What it is
 
@@ -10,7 +10,7 @@ A service holds the private key inside managed hardware and signs on request. Kn
 
 | Service | Signing key types that fit Knight | Notes |
 |---------|-----------------------------------|-------|
-| HashiCorp Vault Transit, or its open fork OpenBao | `ed25519`, `ecdsa-p256`, `rsa-2048` and larger | The `sign` endpoint takes a hash with `prehashed=true` and returns `vault:v1:<signature>`. Vault moved to the BSL 1.1 in August 2023; OpenBao is the MPL 2.0 fork and keeps the same transit API. Managed keys backed by an HSM are a Vault Enterprise feature. |
+| HashiCorp Vault Transit and OpenBao Transit, through one `transit` signer | `ed25519`, `ecdsa-p256`, `rsa-2048` and larger | The `sign` endpoint takes a hash with `prehashed=true` and returns `vault:v1:<signature>`. Vault moved to the BSL 1.1 in August 2023; OpenBao is the MPL 2.0 fork, stewarded by the Open Source Security Foundation (OpenSSF) under the Linux Foundation, and keeps the same Transit API, so continuous integration tests the one signer against both images. OpenBao users include NVIDIA, SAP's ApeiroRA, Broadcom (VMware Cloud Foundation 9.0 vSphere Supervisor's Secret Store service), GitLab (its native secrets manager) and Fermilab. Managed keys backed by an HSM are a Vault Enterprise feature. |
 | AWS KMS | `ECC_NIST_P256` (ECDSA with SHA-256), RSA 2048 and larger, `ECC_NIST_EDWARDS25519` | `Sign` takes a digest with `MessageType: DIGEST`. Every call is recorded in AWS CloudTrail. AWS states its KMS HSMs hold a FIPS 140-3 Security Level 3 certificate. |
 | Azure Key Vault Managed HSM | `EC-HSM` P-256 with `ES256`, `RSA-HSM` | The sign operation is "sign hash" only, so Knight hashes locally. Microsoft states new keys are created on FIPS 140-3 Level 3 HSMs. |
 | Google Cloud KMS | `EC_SIGN_P256_SHA256`, `RSA_SIGN_PKCS1_2048_SHA256` and larger | P-256 and RSA keys can use the `HSM` protection level. `EC_SIGN_ED25519` exists at the `SOFTWARE` level only. |
@@ -36,7 +36,7 @@ No, and it is not multi-factor authentication. A key service proves that a calle
 | Team | Off; an administrator turns it on |
 | Enterprise | Off; an administrator turns it on |
 
-Best use: the organization's scope-signing key and the control plane's keys. For exploit and capture approvals it is paired with a human factor (a passkey or a push), because the key service alone does not prove a person approved.
+Best use: the organization's scope-signing key and the control plane's keys. For exploit and capture approvals it is paired with a human factor (a passkey), because the key service alone does not prove a person approved.
 
 ## What leaves the machine
 
@@ -59,7 +59,11 @@ RSA at least 2048 bits with exponent 65537, ECDSA on P-256, and Ed25519 with sma
 Checked 2026-10-15.
 
 - HashiCorp, Vault Transit secrets engine and Transit API (sign endpoint, `prehashed`, key types): https://developer.hashicorp.com/vault/docs/secrets/transit and https://developer.hashicorp.com/vault/api-docs/secret/transit
-- OpenBao project and license history, several third-party summaries; the MPL 2.0 fork of Vault 1.14 is stated consistently.
+- OpenBao: https://github.com/openbao/openbao and the ecosystem page https://openbao.org/ecosystem/ (Fermilab, Adfinis and others)
+- TechTarget, "Nvidia adopts OpenBao, open source fork of HashiCorp's Vault": https://www.techtarget.com/it-infrastructure/news/366644831/Nvidia-adopts-OpenBao-open-source-fork-of-HashiCorps-Vault
+- Broadcom TechDocs, Secret Store service with vSphere Supervisor (VCF 9.0), which uses OpenBao: https://techdocs.broadcom.com/us/en/vmware-cis/vcf/vcf-service-administration-and-development/9-0/using-supervisor-services/using-secret-store-service-with-vsphere-supervisor.html
+- GitLab Secrets Manager, built on OpenBao: https://about.gitlab.com/gitlab-secrets-manager/
+- iTWire on NVIDIA, SAP (ApeiroRA) and GitLab backing OpenBao: https://itwire.com/guest-articles/company-news/openbao-gains-enterprise-traction-as-nvidia-sap-and-gitlab-back-open-source-secrets-management
 - AWS KMS key spec reference (`ECC_NIST_P256`, `ECC_NIST_EDWARDS25519`, `MessageType`): https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html
 - AWS Security Blog, "AWS KMS is now FIPS 140-3 Security Level 3": https://aws.amazon.com/blogs/security/aws-kms-now-fips-140-2-level-3-what-does-this-mean-for-you/
 - Microsoft, Azure Key Vault key types, algorithms and operations: https://learn.microsoft.com/en-us/azure/key-vault/keys/about-keys-details
