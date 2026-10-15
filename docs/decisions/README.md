@@ -20,6 +20,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0012](0012-team-queue-and-runner-transport.md) | Team mode job queue in Postgres, runners that only pull, mutual TLS on every hop | Accepted, design only |
 | [0013](0013-passkey-approvals.md) | Passkeys for scopes and approvals: optional and recommended in solo and team mode, device-bound and required in enterprise mode | Accepted, built |
 | [0014](0014-proof-of-authorization.md) | Proof of authorization from the target's owner: a DNS record checked through several resolvers, an optional client co-signature, and a contact check | Accepted, built |
+| [0015](0015-pluggable-signers.md) | What signs becomes a plug-in (key services, identity provider push, TPM keys, SSH security keys), with a phishing-resistant method required for exploit approvals in enterprise mode by default | Proposed |
 
 ## Format
 
