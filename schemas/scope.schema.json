@@ -156,6 +156,12 @@
           "type": "string",
           "enum": ["local_only", "allowlist"]
         },
+        "model_providers": {
+          "description": "Planned (decision 0017). Hosted model providers this engagement may send typed data to, each named exactly. Read only when model_policy is allowlist.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonempty" }
+        },
         "ai_endpoints": {
           "description": "Planned. Chat endpoints in scope and the model provider behind each.",
           "type": "array",

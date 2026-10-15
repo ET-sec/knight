@@ -36,7 +36,7 @@ The lane also changes the egress model. Every call today goes to a target the ga
 
 11. **Cloud storage name guessing is active and off by default.** Tools such as cloud_enum, S3Scanner and GCPBucketBrute send requests to cloud providers about bucket names that may belong to someone else. It runs only when the scope names the client's cloud account under `cloud_accounts` and the call passes the gate as an active call.
 
-12. **Look-alike domains are out of the lane.** dnstwist and similar tools are considered, not planned: the organization's own sites give the lane enough, and look-alike hosts belong to third parties.
+12. **Look-alike domains are out of the lane.** dnstwist and similar tools are not planned (considered): the organization's own sites give the lane enough, and look-alike hosts belong to third parties.
 
 ## Alternatives considered
 
@@ -65,7 +65,7 @@ The lane also changes the egress model. Every call today goes to a target the ga
 2. **Outside lookups.** `disclose_to_providers` is renamed `third_party_lookups` (`allowed` or `offline_only`). The docs say plainly that any outside source sees the domain asked about, the operator's IP address and any API key, and that Knight announces nothing. Default `allowed`; setup switches to `offline_only` for covert engagements.
 3. **Raw responses.** Off by default, opt in for evidence, purged at engagement close. A raw response is the source's full original reply before redaction.
 4. **Cloud storage name guessing.** Off by default. It is an active technique that can touch buckets the client does not own, allowed only when the scope names the client's cloud account and the call passes the gate as active.
-5. **Look-alike domains.** Removed from the lane; dnstwist is considered, not planned.
+5. **Look-alike domains.** Removed from the lane; dnstwist is not planned (considered).
 6. **Accepted as proposed.** No breach data, with an optional client-supplied HIBP domain search summary as counts only; Shodan (Freelancer or higher) and Censys allowed with the operator's own key, off by default; passive lookups in `letter` mode do not need the owner's DNS record, and every active call does.
 
 ## Notes

@@ -2,7 +2,7 @@
 
 Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 4.
 
-Acronyms: Domain Name System (DNS), text record (TXT), Hypertext Transfer Protocol Secure (HTTPS), Hypertext Transfer Protocol (HTTP), Automatic Certificate Management Environment (ACME).
+Acronyms: Domain Name System (DNS), text record (TXT), Hypertext Transfer Protocol Secure (HTTPS), Hypertext Transfer Protocol (HTTP), Automatic Certificate Management Environment (ACME), information technology (IT).
 
 ## What it is
 

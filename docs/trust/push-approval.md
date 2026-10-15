@@ -2,7 +2,7 @@
 
 Status: on hold, owner decision on 2026-10-15 in [decision 0015](../decisions/0015-pluggable-signers.md) item 8. Not in the build order. Reason: the vendor check below found no CIBA support in Microsoft Entra ID or Duo, CIBA in Okta only through a custom app built on the Okta Devices SDK, and no provider that confirmed binding its signed token to one exact approval. The findings and the design are kept here for when that changes.
 
-Acronyms: identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), JSON Web Token (JWT), JavaScript Object Notation (JSON), JSON Web Key Set (JWKS), application programming interface (API), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), software development kit (SDK).
+Acronyms: identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), JSON Web Token (JWT), JavaScript Object Notation (JSON), JSON Web Key Set (JWKS), application programming interface (API), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), software development kit (SDK), identity token (ID token), Hypertext Transfer Protocol Secure (HTTPS), Secure Hash Algorithm 256 (SHA-256).
 
 ## What it is
 
@@ -28,7 +28,7 @@ Knight checks the IdP's ID token offline against the IdP's signing keys (JWKS), 
 
 ## Phishing resistant
 
-No, even with number matching. NIST SP 800-63B-4 says out-of-band authenticators are not phishing resistant. CISA calls number matching an interim step for organizations that cannot yet use phishing-resistant MFA. So even off hold it could not meet the enterprise default for exploit approvals; see [decision 0015](../decisions/0015-pluggable-signers.md).
+No, even with number matching. NIST SP 800-63B-4 says authenticators that involve manual entry of an output, such as out-of-band and one-time code authenticators, shall not be considered phishing resistant. CISA ranks push with number matching as an interim step for organizations that cannot yet use phishing-resistant MFA. So even off hold it could not meet the enterprise default for exploit approvals; see [decision 0015](../decisions/0015-pluggable-signers.md).
 
 ## Modes and default
 

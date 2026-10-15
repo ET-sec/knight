@@ -2,7 +2,7 @@
 
 Status: built, [decision 0013](../decisions/0013-passkey-approvals.md). The full guide to setting one up is [passkeys.md](../passkeys.md); this page places passkeys beside the other options.
 
-Acronyms: Web Authentication (WebAuthn), Fast Identity Online 2 (FIDO2), Universal Serial Bus (USB), backup eligible (BE), multi-factor authentication (MFA), authenticator assurance level (AAL), National Institute of Standards and Technology (NIST), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors).
+Acronyms: Web Authentication (WebAuthn), Fast Identity Online 2 (FIDO2), Universal Serial Bus (USB), backup eligible (BE), multi-factor authentication (MFA), authenticator assurance level (AAL), National Institute of Standards and Technology (NIST), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), Elliptic Curve Digital Signature Algorithm (ECDSA), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Secure Hash Algorithm 256 (SHA-256), personal identification number (PIN), identifier (ID).
 
 ## What it is
 

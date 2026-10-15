@@ -53,7 +53,7 @@ Version from a banner is `inferred`, which sets confidence to 0.5 in the priorit
 
 **Typed action and parsed fields.** In: `target_ref`, `port_profile` (same enum as nmap). Out per record: `host`, `address`, `port`, `protocol`, `basis: observed`. Found ports become the port list of a follow-up nmap service scan.
 
-**Considered, not planned.** RustScan (GNU General Public License v3) finds open ports quickly but still calls nmap for service detection, so it removes nothing from the nmap dependency [26]. masscan (GNU Affero General Public License v3) scans at internet scale, which Knight does not need for one host per call [27].
+**Not planned (considered).** RustScan (GNU General Public License v3) finds open ports quickly but still calls nmap for service detection, so it removes nothing from the nmap dependency [26]. masscan (GNU Affero General Public License v3) scans at internet scale, which Knight does not need for one host per call [27].
 
 ### subfinder
 

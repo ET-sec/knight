@@ -1,8 +1,8 @@
 # Secure Enclave keys on macOS
 
-Status: considered, not planned. Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
+Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
 
-Acronyms: Secure Shell (SSH), Elliptic Curve Digital Signature Algorithm (ECDSA), Web Authentication (WebAuthn), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST).
+Acronyms: Secure Shell (SSH), Elliptic Curve Digital Signature Algorithm (ECDSA), Web Authentication (WebAuthn), Cybersecurity and Infrastructure Security Agency (CISA), National Institute of Standards and Technology (NIST), RSA (Rivest, Shamir and Adleman, the algorithm's authors), Fast Identity Online 2 (FIDO2).
 
 ## What it is
 

@@ -1,8 +1,8 @@
 # OpenSSH security keys
 
-Status: considered, not planned. Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md): passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval. The findings below are kept for reference.
+Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md): passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval. The findings below are kept for reference.
 
-Acronyms: Secure Shell (SSH), Fast Identity Online (FIDO), Universal 2nd Factor (U2F), Elliptic Curve Digital Signature Algorithm (ECDSA), personal identification number (PIN), Web Authentication (WebAuthn), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), National Institute of Standards and Technology (NIST), authenticator assurance level (AAL).
+Acronyms: Secure Shell (SSH), Fast Identity Online (FIDO), Universal 2nd Factor (U2F), Elliptic Curve Digital Signature Algorithm (ECDSA), personal identification number (PIN), Web Authentication (WebAuthn), multi-factor authentication (MFA), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), National Institute of Standards and Technology (NIST), authenticator assurance level (AAL), RSA (Rivest, Shamir and Adleman, the algorithm's authors).
 
 ## What it is
 

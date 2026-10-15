@@ -2,7 +2,7 @@
 
 Status: partly built. The key file and passkeys sign today, and the owner's proof checks a target's owner today. Every other method on these pages is a design in [decision 0015](../decisions/0015-pluggable-signers.md), accepted and not yet built, or a method considered and not planned. Each page says which.
 
-Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), architecture decision record (ADR).
+Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), architecture decision record (ADR), Amazon Web Services (AWS), Public-Key Cryptography Standards (PKCS), Secure Shell (SSH), personal identification number (PIN), Fast Identity Online 2 (FIDO2).
 
 Before Knight runs anything against a target, it needs an answer to three questions. Different organizations answer them with different tools, so these pages describe every option Knight supports or plans to support, what each one proves, and what it does not.
 
@@ -12,13 +12,13 @@ Before Knight runs anything against a target, it needs an answer to three questi
 | 2 | **Who is the person or machine asking?** | Sign-in for team and enterprise mode: single sign-on and short-lived machine certificates | [operator-sign-in.md](operator-sign-in.md) |
 | 3 | **Did the target's owner agree to this test?** | The owner's proof: a DNS record, a file on the owner's web server, an optional co-signature, a registry check for bare addresses, a contact check | [The owner's proof](#3-the-owners-proof) |
 
-The first two are about the tester's side. The third is about the client's side. A scope needs all three before the gate allows a call, in `letter` mode at least; see [scope.md](../scope.md) for which authorization mode needs which proof.
+The first two are about the tester's side. The third is about the client's side. Today Knight checks questions 1 and 3; question 2 applies in team and enterprise mode, which are designed and not built yet. See [scope.md](../scope.md) for which authorization mode needs which owner's proof.
 
 ## How the pieces fit
 
 The policy gate never checks a signature, a token or a DNS record itself. The harness checks them, and only after a check passes does it set a flag such as `signature_verified` or write a proof such as `authorization.domain_proofs`. Any value for those fields written in a file is thrown away first. The gate reads the flags and the bound fields and nothing else. So adding a new way to sign changes the harness and leaves the gate's rules alone, which is the point of [decision 0015](../decisions/0015-pluggable-signers.md).
 
-Every signer, whatever its kind, signs the same thing: the SHA-256 hash of the document's canonical bytes. The approval itself carries its nonce, expiry and the exact call it is for, so a signature is only ever as strong as the document it covers, and a replayed signature is a replayed approval that the nonce ledger refuses.
+Every signer covers the same document. The key file signs the document's canonical bytes themselves; passkeys and every other kind sign, or carry a claim over, the SHA-256 (Secure Hash Algorithm 256) hash of those bytes. The approval itself carries its nonce, expiry and the exact call it is for, so a signature is only ever as strong as the document it covers, and a replayed signature is a replayed approval that the nonce ledger refuses.
 
 ## 1. Approval signers
 
@@ -29,9 +29,9 @@ Every signer, whatever its kind, signs the same thing: the SHA-256 hash of the d
 | [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
 | [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |
 | [TPM keys](tpm.md) | The laptop's built-in security chip holds the key | Planned, second | All | No by default | Nothing |
-| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Considered, not planned | None | No by default | Not applicable |
-| [Smart cards](smart-cards.md) | A PIV or CAC card in a reader, with a PIN | Considered, not planned | None | Yes | Not applicable |
-| [Secure Enclave keys](secure-enclave.md) | A Mac's Secure Enclave holds a key that never syncs | Considered, not planned | None | No by default | Not applicable |
+| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Not planned (considered) | None | No by default | Not applicable |
+| [Smart cards](smart-cards.md) | A PIV or CAC card in a reader, with a PIN | Not planned (considered) | None | Yes | Not applicable |
+| [Secure Enclave keys](secure-enclave.md) | A Mac's Secure Enclave holds a key that never syncs | Not planned (considered) | None | No by default | Not applicable |
 | [Sigstore keyless](sigstore.md) | A short-lived certificate tied to a sign-in, logged publicly | Rejected | None | Depends on the sign-in | The signer's identity, to a public log |
 | One-time codes | A six digit code from an app or a text message | Not supported | None | No | Not applicable |
 

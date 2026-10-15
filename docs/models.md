@@ -13,7 +13,7 @@ Two things in this file are not Knight's call and never will be:
 
 ## Providers by mode and what setup fills in
 
-[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults (designed, not built). Each one is a single setting you can change in `knight.toml`.
+[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults (design only). Each one is a single setting you can change in `knight.toml`.
 
 | Mode | Filled in by default | Offered at setup | Also works |
 |------|----------------------|------------------|------------|
@@ -21,7 +21,7 @@ Two things in this file are not Knight's call and never will be:
 | Team | vLLM on your own server | SGLang, Ollama; every hosted provider as opt-in | |
 | Enterprise | vLLM in house | SGLang; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude, OpenAI as opt-in hosted providers | Hugging Face Inference Providers |
 
-- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you choose a provider and name it under `model_policy: allowlist` in the signed scope.
+- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you set `model_policy: allowlist` and name the provider in `model_providers` in the signed scope (a planned field).
 - Setup looks for a runner already on your machine (Ollama, LM Studio, vLLM, SGLang), confirms what it finds by asking the server for its models, and asks you before writing anything. If none is found the advisor stays off, and Knight plans with rules and the formula alone.
 - Models are pinned by exact ID or weights hash. `knight doctor` tells you when a newer recommended model exists; Knight never switches on its own.
 - Knight never downloads a model on its own. Setup offers the recommended list in [config/models.toml](../config/models.toml), grouped by hardware tier, pulls the one you pick once after you confirm, and checks its file hashes. Only safetensors and GGUF (GPT-Generated Unified Format) files are listed; pickle formats can run code when loaded. The tiers fill in as the advisor benchmark produces results.

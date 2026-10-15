@@ -2,7 +2,7 @@
 
 Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md). The exact record format, check timing and revocation are in [scope.md](../scope.md) and the decision's as-built section; this page explains the idea.
 
-Acronyms: Domain Name System (DNS), text record (TXT), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), Automatic Certificate Management Environment (ACME), Secure Hash Algorithm 256 (SHA-256).
+Acronyms: Domain Name System (DNS), text record (TXT), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), Automatic Certificate Management Environment (ACME), Secure Hash Algorithm 256 (SHA-256), certificate authority (CA).
 
 ## What it is
 

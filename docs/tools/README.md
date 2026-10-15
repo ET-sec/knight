@@ -21,7 +21,6 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 | cicd and cloud-audit | zizmor, poutine, Gato-X (enumeration only), Prowler, kubescape | Pipeline workflows, runners, cloud accounts and Kubernetes configuration, read-only | [cicd-and-cloud.md](cicd-and-cloud.md) |
 | capture | tshark, Zeek | Traffic on segments the scope lists under `capture:` | [capture.md](capture.md) |
 
-
 A planned `osint` lane for organization-level open source intelligence (OSINT) is designed in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md). It joins this table when its first tool enters the catalog.
 
 ## Risk classes

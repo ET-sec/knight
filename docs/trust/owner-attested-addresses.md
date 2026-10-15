@@ -2,7 +2,7 @@
 
 Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md) item 9 and its as-built section.
 
-Acronyms: Internet Protocol (IP), Registration Data Access Protocol (RDAP), Domain Name System (DNS), Network Address Translation between IPv6 and IPv4 (NAT64).
+Acronyms: Internet Protocol (IP), Registration Data Access Protocol (RDAP), Domain Name System (DNS), Network Address Translation between IPv6 and IPv4 (NAT64), Request for Comments (RFC).
 
 ## What it is
 

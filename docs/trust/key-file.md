@@ -24,7 +24,7 @@ No, and it is not multi-factor authentication (MFA) at all. A key file proves th
 
 ## Modes and default
 
-All modes. In solo mode it can be the only signer. Once a scope lists passkey approvers, `approval_signers` defaults to passkeys only, so the key file alone no longer approves unless the scope says `[webauthn, ed25519]`; see [passkeys.md](../passkeys.md).
+All modes. In solo mode it can be the only signer. Once a scope lists passkey approvers, `approval_signers` defaults to `[webauthn]`, which means a passkey signature is required beside the key file's signature. With `[webauthn, ed25519]` the key file alone may approve; see [passkeys.md](../passkeys.md).
 
 ## What leaves the machine
 

@@ -1,6 +1,6 @@
 # Smart cards (PIV and CAC)
 
-Status: considered, not planned. Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
+Status: not planned (considered). Owner decision on 2026-10-15, recorded in [decision 0015](../decisions/0015-pluggable-signers.md).
 
 Acronyms: Personal Identity Verification (PIV), Common Access Card (CAC), Federal Information Processing Standards (FIPS), National Institute of Standards and Technology (NIST), Public-Key Cryptography Standards (PKCS), Fast Identity Online 2 (FIDO2), Web Authentication (WebAuthn), Cybersecurity and Infrastructure Security Agency (CISA), Office of Management and Budget (OMB), multi-factor authentication (MFA), personal identification number (PIN).
 

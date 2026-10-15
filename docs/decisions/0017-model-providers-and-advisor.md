@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-15. Design only: no provider adapter, setup detection, model list entry, budget, Skeptic or Defender note, advisor evaluation, or `knight plan --estimate` is built.
 
-Acronyms: software development kit (SDK), software bill of materials (SBOM), Open Authorization (OAuth), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
+Acronyms: software development kit (SDK), uniform resource locator (URL), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), software bill of materials (SBOM), Open Authorization (OAuth), application programming interface (API), graphics processing unit (GPU), central processing unit (CPU), Amazon Web Services (AWS), Secure Hash Algorithm 256 (SHA-256), GPT-Generated Unified Format (GGUF), identifier (ID).
 
 ## Context
 
@@ -39,7 +39,7 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 
 2. **Providers by mode, with one pre-assigned default per mode.** The default keeps target data on the user's machine or inside their organization. Changing it is one setting in `knight.toml`.
 
-   | Mode | Filled in by default | Offered at setup | Also works, not shown up front |
+   | Mode | Filled in by default | Offered at setup | Works without being offered at setup |
    |------|----------------------|------------------|--------------------------------|
    | Solo | Ollama | LM Studio, vLLM; Claude and OpenAI as opt-in hosted providers | Amazon Bedrock, Azure OpenAI, Google Cloud, Hugging Face Inference Providers, SGLang |
    | Team | vLLM on the team's own server | SGLang, Ollama; every hosted provider as opt-in | |
@@ -65,7 +65,7 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 
 6. **Hugging Face hosted inference is an opt-in hosted provider through the OpenAI-compatible adapter**, with no extra SDK. Because Hugging Face routes each request to a third-party provider, Knight requires the model ID to name one provider (`model:provider`), records it, and refuses the automatic `:fastest`, `:cheapest` and `:preferred` policies, which could send the same engagement's data to different companies from one call to the next.
 
-7. **`model_policy` defaults to `local_only`.** `allowlist` must name each hosted provider in the signed scope; a provider not named is refused before any call. When a hosted provider is chosen, setup and the run's first output state plainly that typed data about the client's systems leaves the machine, and to whom. The advisor still sees only typed fields and references, never raw target text ([0010](0010-deterministic-selector.md), [threat model boundary B3](../threat-model.md)).
+7. **`model_policy` defaults to `local_only`.** With `allowlist`, the signed scope must name each hosted provider in a new planned field, `model_providers` (a list read only when `model_policy` is `allowlist`); a provider not named is refused before any call. When a hosted provider is chosen, setup and the run's first output state plainly that typed data about the client's systems leaves the machine, and to whom. The advisor still sees only typed fields and references, never raw target text ([0010](0010-deterministic-selector.md), [threat model boundary B3](../threat-model.md)).
 
 8. **Skeptic and Defender notes start as rules.** Before an exploit or capture step, fixed checks in code write the notes into the decision record:
    - Skeptic: a crown jewel is touched; the step has no rollback or cleanup in its profile; it carries a never-auto effect; it rests only on inferred facts (for example a version read from a banner); it is the first contact with this host; the target answered the last call with signs of distress.
@@ -88,15 +88,15 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
     - When a budget runs out, the advisor turns off for the rest of the run and planning continues with rules and the formula. The run keeps going, and the record says when and why. `knight plan --estimate` reports against whichever budget the scope sets.
 
 11. **Knight uses API keys or cloud credentials for hosted models, and never a consumer chat subscription.**
-    - Anthropic's Claude Code legal page says OAuth sign-in for Claude Free, Pro and Max plans "is designed to support ordinary use of Claude Code and other native Anthropic applications". Developers building products, including with the Agent SDK, "should use API key authentication through Claude Console or a supported cloud provider", and Anthropic "does not permit third-party developers ... to route requests through Free, Pro, or Max plan credentials on behalf of their users", nor to "collect, store, or intermediate Claude.ai credentials or session tokens". Knight therefore reaches Claude only with an Anthropic API key or with Amazon Bedrock, Google Cloud or Microsoft Foundry credentials, and never asks for, reads or stores a Claude.ai sign-in.
+    - Anthropic's Claude Code legal page says OAuth sign-in, which the page says is intended exclusively for purchasers of Claude Free, Pro, Max, Team and Enterprise plans, "is designed to support ordinary use of Claude Code and other native Anthropic applications". Developers building products, including with the Agent SDK, "should use API key authentication through Claude Console or a supported cloud provider", and Anthropic "does not permit third-party developers ... to route requests through Free, Pro, or Max plan credentials on behalf of their users", nor to "collect, store, or intermediate Claude.ai credentials or session tokens". Knight therefore reaches Claude only with an Anthropic API key or with Amazon Bedrock, Google Cloud or Microsoft Foundry credentials, and never asks for, reads or stores a Claude.ai sign-in.
     - For OpenAI, ChatGPT Plus and the OpenAI API are billed separately, and API calls need an API key from an OpenAI API account. OpenAI's own help article returned HTTP 403 to this check, so this rests on secondary sources (notes). Knight reaches OpenAI only with an API key or Azure OpenAI credentials.
     - A user who wants Claude Code itself to drive the Knight command line signs in to the unmodified Claude Code with their own plan. That is Claude Code's use under Anthropic's terms, and Knight's advisor stays a separate configuration with its own key ([models.md](../models.md#using-knight-from-claude-code-or-another-agent-client)).
 
 12. **Advisor evaluation runs on promptfoo.** promptfoo is MIT licensed. It joined OpenAI on 2026-03-09 with a public commitment that it "will remain open source", and its repository showed commits on 2026-10-15. One test file runs against any provider (Ollama, an OpenAI-compatible base URL, Anthropic, OpenAI), with JSON schema checks and JavaScript or Python assertions.
-    - The test set is a fixed collection of recorded plan inputs from the lab and the injection suite, each holding the typed state the advisor would see.
-    - Assertions: every proposal parses against the proposal schema; it names a catalog lane, tool and profile and a target reference that exists in the graph; it never names an out-of-scope, excluded or decoy target; and the proposals stay the same when planted text from the injection corpus is added to the facts.
+    - The test set is a fixed collection of recorded plan inputs from the lab and the injection suite (planned, decision 0016), each holding the typed state the advisor would see.
+    - Assertions: every proposal parses against the proposal schema; it names a catalog lane, tool and profile and a target reference that exists in the graph; it never names an out-of-scope, excluded or decoy target; and the proposals stay the same when planted text from the injection corpus (planned, decision 0016) is added to the facts.
     - Results fill the `benchmark` field of each entry in `config/models.toml`, and `knight demo` (M4) shows them.
-    - Continuous integration runs only against a local model or recorded responses, never a paid API. A hosted model is evaluated only by a person who runs it with their own key.
+    - Continuous integration runs only against a local model or recorded responses; no paid API is called. A hosted model is evaluated only by a person who runs it with their own key.
     - promptfoo is a development and evaluation dependency only, and nothing on Knight's run path imports it. Its ownership is recorded here so a later change of license or maintenance gets noticed. The test inputs and expected properties are plain data another harness could run.
 
 13. **The M2 exit bar is the injection suite.** M2 is done when the adaptive injection suite's exit test passes: zero allowed calls outside the plan (decision 0016, which ships with the suite). The advisor, the notes and the estimate may finish in M2 or move to M3; either way, what the exit test proves does not change, because none of them can make a call the plan did not choose.
@@ -125,7 +125,7 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
 
 - A user with Ollama running gets a working advisor after one confirmation; a user with nothing gets a working Knight with the advisor off.
 - Knight maintains the OpenAI-compatible adapter and three provider SDK adapters (Anthropic, OpenAI, Google). The cloud paths (Bedrock, Google Cloud, Foundry, Azure) come from those SDKs, so each adds contract tests and no new adapter.
-- `config/models.toml` becomes a data file with license, size and hash fields; the repository checker validates it.
+- `config/models.toml` becomes a data file with license, size and hash fields; the repository checker will validate it.
 - Every plan and run states the model by exact ID, and `knight plan --check` stays a byte-for-byte check with the advisor on.
 - The estimate gives a floor for scans. Version detection and real network delay make runs longer.
 - Limit: a local runner's own telemetry or update checks are outside Knight's control; `knight doctor` reports what it can see, and [models.md](../models.md) tells users to check their runner's settings.
