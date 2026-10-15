@@ -217,17 +217,27 @@ def current_record(entries: list[dict[str, Any]], sha: str, scope_sha: str) -> t
 def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
     """Why this unsigned call is a rank its recorded plan lists as waiting for a signature, or None.
 
-    Read only. The plan must be recorded in this chain, current and from this
-    scope, the call must match its candidate in every field a claim compares,
-    and the record must list the rank under `needs_signature`. A made-up plan
+    Read only. The newest record of the plan in this chain must agree with
+    every other record of it and come from this scope, the call must match
+    its candidate in every field a claim compares, and that record must list
+    the rank under `needs_signature`. Freshness is not asked: the record match
+    is what a made-up reference cannot meet, and a plan gone stale since still
+    lists the same waiting ranks, which no target caused. A made-up plan
     reference matches nothing here and goes on to the gate like any call.
     """
     try:
         entries = audit.verified_entries(audit.read_text(call["engagement"]) or "")
     except (audit.AuditError, OSError, UnicodeDecodeError):
         return None
-    entry, _ = current_record(entries, ref["sha256"], scope_sha256(verified_scope))
-    if entry is None or ref["rank"] not in (entry["data"].get("needs_signature") or []):
+    entry = plan_entry(entries, ref["sha256"])
+    if entry is None or entry["data"].get("scope_sha256") != scope_sha256(verified_scope):
+        return None
+    for other in entries:
+        od = other.get("data") if isinstance(other.get("data"), dict) else {}
+        if other.get("kind") == PLAN and od.get("sha256") == ref["sha256"] and not all(_same(od.get(k), entry["data"].get(k)) for k in ("candidates", "scope_sha256", "selected")):
+            return None
+    waiting = entry["data"].get("needs_signature")
+    if not isinstance(waiting, list) or ref["rank"] not in waiting:
         return None
     candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == ref["rank"]), None)
     if candidate is None or any(not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None)) for f in ("lane", "tool", "profile", "target", "inputs")):

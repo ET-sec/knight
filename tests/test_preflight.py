@@ -111,9 +111,53 @@ def test_a_rank_waiting_for_a_signature_is_plan_bookkeeping_and_a_forged_one_is_
     # A rank of the real plan with another target is not that rank: the gate answers it, and that counts.
     other = run.execute(dict(calls[0], target="other.lab.test"), verified, keys[1])
     assert other.status == "refused" and other.gate_refused
-    # Neither is a made-up plan reference.
-    forged = run.execute(dict(calls[0], plan_sha256="f" * 64), verified, keys[1])
-    assert forged.status == "refused" and forged.gate_refused
+    # A plan gone stale since (that refusal moved the chain) still lists the same waiting rank.
+    again = run.execute(dict(calls[0]), verified, keys[1])
+    assert "waits for your signature" in again.reasons[0] and not again.gate_refused
+    # A made-up plan reference reaches the gate and counts: three of them pause the run.
+    forged = dispatch.execute_many([dict(calls[0], plan_sha256=f"{n:064x}") for n in range(3)], verified, keys[1], workers=1)
+    assert forged.paused is not None and all(r.gate_refused for r in forged)
+
+
+def test_a_waiting_list_that_is_not_a_list_matches_nothing(home, tmp_path, keys, capsys, monkeypatch):
+    import json
+
+    from knight import audit, decision
+
+    lab_with_effect(tmp_path, monkeypatch)
+    path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    call = json.loads(out.read_text())[0]
+    entries = audit.read("lab-001")
+    plan_entry = next(e for e in entries if e["kind"] == decision.PLAN)
+    plan_entry["data"]["needs_signature"] = "1"
+    monkeypatch.setattr(audit, "verified_entries", lambda text: entries)
+    ref = {"sha256": call["plan_sha256"], "rank": call["rank"]}
+    assert decision.awaiting_signature(call, ref, scope.verify(path, keys[1])) is None
+    # Another scope's record matches nothing either.
+    other = signed(tmp_path, keys, targets=["juice-shop.lab.test", "other.lab.test"])
+    assert decision.awaiting_signature(call, ref, scope.verify(other, keys[1])) is None
+
+
+def test_records_of_one_plan_that_disagree_match_nothing(home, tmp_path, keys, capsys, monkeypatch):
+    import copy
+    import json
+
+    from knight import audit, decision
+
+    lab_with_effect(tmp_path, monkeypatch)
+    path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    call = json.loads(out.read_text())[0]
+    entries = audit.read("lab-001")
+    first = next(e for e in entries if e["kind"] == decision.PLAN)
+    forged = copy.deepcopy(first)
+    forged["seq"] = first["seq"] + 100
+    forged["data"]["selected"] = "something else"
+    monkeypatch.setattr(audit, "verified_entries", lambda text: [*entries, forged])
+    assert decision.awaiting_signature(call, {"sha256": call["plan_sha256"], "rank": call["rank"]}, scope.verify(path, keys[1])) is None
 
 
 def test_awaiting_signature_reads_only_a_verified_chain(home, tmp_path, keys, monkeypatch):

@@ -19,9 +19,9 @@ killed, and every call in the lane still waiting is refused without running.
 Other lanes go on.
 
 Repeated refusals pause the whole run. A planned batch should pass the
-gate; a planned call whose recorded plan lists it as waiting for a
-signature nobody gave is refused before the gate, as plan bookkeeping, and
-never reaches it. When the gate itself refuses PAUSE_AFTER_REFUSALS of its calls for a
+gate; a planned call that matches its plan's newest record, from this
+scope, where that record lists the rank as waiting for a signature nobody
+gave, is refused before the gate as plan bookkeeping and never reaches it. When the gate itself refuses PAUSE_AFTER_REFUSALS of its calls for a
 reason a target caused, the dispatcher treats it as likely injection: it
 revokes the run credential at once, writes `injection_suspected` with every
 refusal to the audit chain, and refuses the rest of the queue with that
