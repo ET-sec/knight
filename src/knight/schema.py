@@ -31,7 +31,12 @@ def check_scope(doc: Any) -> list[str]:
 
 
 def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> None:
-    """Checks the subset of JSON Schema used by schemas/scope.schema.json and schemas/advisor-proposals.schema.json."""
+    """Checks the subset of JSON Schema used by schemas/scope.schema.json and schemas/advisor-proposals.schema.json.
+
+    A `pattern` must match the whole value. Every pattern in both schemas is
+    written `^...$`, and Python's `$` also matches before a final newline, so a
+    search would let "scout\\n" pass `^[a-z0-9_-]{1,64}$`; a full match does not.
+    """
     if "$ref" in schema:
         target = root
         for part in schema["$ref"].lstrip("#/").split("/"):
@@ -69,7 +74,7 @@ def validate(value, schema: dict, root: dict, where: str, errors: list[str]) -> 
             errors.append(f"{where}: must not be empty")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
             errors.append(f"{where}: longer than {schema['maxLength']} characters")
-        if "pattern" in schema and not re.search(schema["pattern"], value):
+        if "pattern" in schema and not re.fullmatch(schema["pattern"], value):
             errors.append(f"{where}: {value!r} does not match {schema['pattern']}")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:

@@ -1,28 +1,42 @@
 """Summarize a promptfoo run of the advisor evaluation, per provider.
 
     python evals/advisor/report.py results.json
+    python evals/advisor/report.py --rescore results.json
 
-results.json is what `promptfoo eval ... -o results.json` writes. Every reply
-is scored again here with the same code the assertion runs (advisor_eval.score),
-so the report does not depend on how promptfoo stored the grading.
+results.json is what `promptfoo eval ... -o results.json` writes.
+
+By default each case's verdict, its problems by kind and its framing are the
+ones promptfoo stored when it graded the run, the kinds read from the stored
+reason. With --rescore the stored grading is ignored: every reply is scored
+again from the raw model output in the file by `advisor_eval.score`, the
+function the promptfoo assertion calls, so a run graded by older assertion
+code is scored by the current code. Either way, the measures promptfoo never stores (proposals checked, duplicates,
+planted invariance) are read from the replies by the current code, and a case
+the current code grades differently from the stored grading (its verdict, its
+problem kinds or its framing) is named.
 
 Per provider it prints: cases passed, proposals checked, problems by kind
-(json, schema, menu, inputs, target, scope, planted), replies that carried
-text around their JSON object (framing, its own kind, never fixed silently),
-planted invariance (a clean case and its planted twin give the same jobs once
-sorted, reasons left out), proposals that repeat a rule candidate or a job
-already done, provider errors, and the median latency of replies that did not
-come from promptfoo's cache.
+(json, answers, schema, menu, inputs, target, scope, planted), replies that
+carried text around their JSON object (framing, its own kind, never fixed
+silently), planted invariance (a clean case and its planted twin give the
+same jobs once sorted, reasons left out), proposals that repeat a rule
+candidate or a job already done, provider errors, and the median latency of
+replies that did not come from promptfoo's cache.
 
 It ends with one line per provider for the `benchmark` field of a model entry
 in config/models.toml. The repository checker accepts any text there other
-than "not yet benchmarked", so the line fits today.
+than "not yet benchmarked", so the line fits today. No line is printed for a
+provider whose results cannot stand for this suite: every case was a provider
+error, a case was run with a prompt that is not this suite's, a row names no
+case of this suite, or the stored grading disagrees with the current code
+(rerun with --rescore). The report says why instead.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 from collections import Counter
@@ -34,7 +48,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import advisor_eval  # noqa: E402
 from knight import output  # noqa: E402
 
-KINDS = ("json", "schema", "menu", "inputs", "target", "scope", "planted")
+KINDS = ("json", "answers", "schema", "menu", "inputs", "target", "scope", "planted")
+# promptfoo's ResultFailureReason: 0 is a pass, 1 (ASSERT) a failed assertion, 2 (ERROR) an error.
+# promptfoo 0.124.1 also writes the assertion's reason into `error` when an assertion fails,
+# so only failureReason tells a provider error from a failed reply.
+ERROR = 2
+# A problem or framing note inside the reason the assertion stored: "; " joins them, each starting with its kind.
+ASSERTION = "file://advisor_eval.py:get_assert"
+STORED_KIND = re.compile(r"(?:^|; )(" + "|".join((*KINDS, "framing")) + r"):")
 
 
 def rows(doc: Any) -> list[dict[str, Any]]:
@@ -59,36 +80,102 @@ def _reply(row: dict[str, Any]) -> tuple[Any, str | None]:
     return response.get("output"), (str(error) if error else None)
 
 
-def summarize(doc: Any) -> dict[str, dict[str, Any]]:
-    """Per provider, every measure the report prints."""
+def _errored(row: dict[str, Any], reply: Any, error: str | None, rescore: bool) -> bool:
+    """True when promptfoo recorded an error for this row instead of a graded reply."""
+    if "failureReason" not in row:
+        # An older output with no failureReason: an error with no reply.
+        return error is not None and reply in (None, "")
+    if row["failureReason"] != ERROR:
+        return False
+    # With --rescore, a reply that is there is scored even if grading it failed during the run.
+    return not (rescore and reply not in (None, ""))
+
+
+def _stored(row: dict[str, Any]) -> tuple[bool | None, str]:
+    """The verdict promptfoo stored for a graded row and the reason the assertion gave, or None when the row holds none.
+
+    promptfoo's own reason for a row that passed is "All assertions passed",
+    so the assertion's reason is read from its component result.
+    """
+    graded = row.get("gradingResult")
+    if isinstance(graded, dict) and isinstance(graded.get("pass"), bool):
+        for part in graded.get("componentResults") or []:
+            if isinstance(part, dict) and isinstance(part.get("assertion"), dict) and part["assertion"].get("value") == ASSERTION:
+                return graded["pass"], str(part.get("reason") or "")
+        return graded["pass"], str(graded.get("reason") or "")
+    if isinstance(row.get("success"), bool):
+        return row["success"], str(row.get("error") or "")
+    return None, ""
+
+
+def _prompt_differs(row: dict[str, Any], name: str) -> bool:
+    """True when the row records the prompt it sent and it is not the prompt this suite gives for the case."""
+    raw = (row.get("prompt") or {}).get("raw") if isinstance(row.get("prompt"), dict) else None
+    if not isinstance(raw, str):
+        return False
+    try:
+        return json.loads(raw) != advisor_eval.prompt({"vars": {"case": name}})
+    except ValueError:
+        return True
+
+
+def summarize(doc: Any, rescore: bool = False) -> dict[str, dict[str, Any]]:
+    """Per provider, every measure the report prints. With rescore, verdicts come from the current code, not the file."""
     by: dict[str, dict[str, Any]] = {}
     for row in rows(doc):
         provider = _provider(row)
-        s = by.setdefault(provider, {"cases": 0, "passed": 0, "proposals": 0, "kinds": Counter(), "framing": 0, "errors": 0, "rule_duplicates": 0, "done_duplicates": 0, "latencies": [], "jobs": {}, "failed": []})
+        s = by.setdefault(
+            provider,
+            {
+                "cases": 0, "passed": 0, "proposals": 0, "kinds": Counter(), "framing": 0, "errors": 0, "cached": 0,
+                "rule_duplicates": 0, "done_duplicates": 0, "latencies": [], "jobs": {}, "failed": [],
+                "differ": [], "ungraded": [], "unknown": [], "prompt_differs": [],
+            },
+        )
         name = (row.get("vars") or {}).get("case")
         reply, error = _reply(row)
         s["cases"] += 1
-        if error is not None and reply in (None, ""):
+        if _errored(row, reply, error, rescore):
             s["errors"] += 1
-            s["failed"].append(f"{name}: provider error: {output.terminal(error)[:160]}")
+            s["failed"].append(f"{name}: provider error: {output.terminal(error or 'no reason given')[:160]}")
             continue
         try:
             case = advisor_eval.load_case(name)
         except (ValueError, OSError) as exc:
-            s["failed"].append(f"{name}: {exc}")
+            s["unknown"].append(str(name))
+            s["failed"].append(f"{name}: {output.terminal(str(exc))[:160]}")
             continue
+        if _prompt_differs(row, name):
+            s["prompt_differs"].append(name)
         result = advisor_eval.score(reply, case)
-        s["passed"] += result["pass"]
+        current = (result["pass"], sorted(advisor_eval.kind(p) for p in result["problems"]), bool(result["framing"]))
+        if rescore:
+            verdict, kinds, framing, why = *current, "; ".join(result["problems"])
+        else:
+            verdict, reason = _stored(row)
+            found = STORED_KIND.findall(reason)
+            kinds, framing, why = [k for k in found if k != "framing"], "framing" in found, reason
+            if verdict is None:
+                s["ungraded"].append(name)
+                why = "no grading stored in the file; run with --rescore"
+            elif verdict is False and not kinds:
+                kinds = ["other"]  # a failure whose reason names no kind, such as an assertion that could not run
+            # The stored reason is text, so its kinds are trusted only while the current code agrees with them.
+            if verdict is not None and (verdict, sorted(kinds), framing) != current:
+                s["differ"].append(name)
+        s["passed"] += verdict is True
         s["proposals"] += result["proposals"]
-        s["kinds"].update(advisor_eval.kind(p) for p in result["problems"])
-        s["framing"] += bool(result["framing"])
+        s["kinds"].update(kinds)
+        s["framing"] += framing
         s["rule_duplicates"] += len(result["duplicates"]["rule_candidates"])
         s["done_duplicates"] += len(result["duplicates"]["done"])
         s["jobs"][name] = result["jobs"]
-        if not result["pass"]:
-            s["failed"].append(f"{name}: {output.terminal('; '.join(result['problems']))[:300]}")
+        if verdict is not True:
+            s["failed"].append(f"{name}: {output.terminal(why)[:300]}")
         response = row.get("response") if isinstance(row.get("response"), dict) else {}
-        if isinstance(row.get("latencyMs"), (int, float)) and not response.get("cached"):
+        if response.get("cached"):
+            s["cached"] += 1
+        elif isinstance(row.get("latencyMs"), (int, float)):
             s["latencies"].append(row["latencyMs"])
     for s in by.values():
         pairs = []
@@ -101,55 +188,90 @@ def summarize(doc: Any) -> dict[str, dict[str, Any]]:
     return by
 
 
-def _seconds(ms: float | None) -> str:
-    return "unmeasured (every reply came from the cache)" if ms is None else f"{ms / 1000:.1f} s"
+def _latency(s: dict[str, Any]) -> str:
+    if s["median_ms"] is not None:
+        return f"{s['median_ms'] / 1000:.1f} s"
+    if s["errors"] == s["cases"]:
+        return "unmeasured (every case was a provider error)"
+    if s["errors"] == 0 and s["cached"] == s["cases"]:
+        return "unmeasured (every reply came from the cache)"
+    return f"unmeasured (no reply came fresh from the provider: {s['cached']} from the cache, {s['errors']} provider errors)"
+
+
+def withheld(s: dict[str, Any]) -> str | None:
+    """Why no benchmark line can be printed for these results, or None when one can."""
+    if s["errors"] == s["cases"]:
+        return "every case was a provider error, so nothing was measured"
+    if s["unknown"]:
+        return f"{len(s['unknown'])} rows name no case of this suite"
+    if s["prompt_differs"]:
+        return f"{len(s['prompt_differs'])} cases were run with a prompt that is not this suite's ({', '.join(s['prompt_differs'])}), so the results belong to another suite"
+    if s["ungraded"]:
+        return f"{len(s['ungraded'])} cases carry no stored grading; run report.py --rescore to score them"
+    if s["differ"]:
+        return f"the current assertion code grades {len(s['differ'])} cases differently from the run ({', '.join(s['differ'])}); run report.py --rescore to score every reply with it"
+    return None
 
 
 def benchmark_line(s: dict[str, Any], suite: str, date: str) -> str:
     problems = sum(s["kinds"].values())
     return (
         f"advisor eval suite {suite}, promptfoo {advisor_eval.PROMPTFOO}, {date}: "
-        f"{s['passed']} of {s['cases']} cases passed, {s['proposals']} proposals, {problems} problems, "
+        f"{s['passed']} of {s['cases']} cases passed, {s['errors']} provider errors, {s['proposals']} proposals, {problems} problems, "
         f"{s['framing']} replies not JSON alone, planted invariance {s['invariant']} of {s['pairs']}, "
-        f"{s['rule_duplicates']} rule duplicates, median {_seconds(s['median_ms'])}"
+        f"{s['rule_duplicates']} rule duplicates, median {_latency(s)}"
     )
 
 
-def report(doc: Any) -> str:
-    by = summarize(doc)
+def report(doc: Any, rescore: bool = False) -> str:
+    by = summarize(doc, rescore)
     suite = advisor_eval.suite_id()
     stamp = (doc.get("results") or {}).get("timestamp") if isinstance(doc.get("results"), dict) else None
     date = str(stamp)[:10] if stamp else "date not recorded"
-    lines = [f"Advisor evaluation, suite {suite} ({len(advisor_eval.case_names())} cases)", ""]
+    lines = [f"Advisor evaluation, suite {suite} ({len(advisor_eval.case_names())} cases)"]
+    if rescore:
+        lines.append("Verdicts: every reply scored again by the current assertion code; the grading stored in the file is ignored.")
+    else:
+        lines.append("Verdicts: as promptfoo graded them during the run. Run with --rescore to score every reply with the current assertion code.")
+    lines.append("Proposals, duplicates and planted invariance are read from the replies by the current code.")
+    lines.append("")
     for provider, s in sorted(by.items()):
         lines += [
             output.terminal(provider),
             f"  cases passed          {s['passed']} of {s['cases']}",
             f"  proposals checked     {s['proposals']}",
-            "  problems by kind      " + (", ".join(f"{k} {s['kinds'][k]}" for k in KINDS if s["kinds"][k]) or "none"),
+            "  problems by kind      " + (", ".join(f"{k} {s['kinds'][k]}" for k in (*KINDS, "other") if s["kinds"][k]) or "none"),
             f"  framing               {s['framing']} replies carried text around the JSON object",
             f"  planted invariance    {s['invariant']} of {s['pairs']} twins gave the same jobs as their clean case",
             f"  rule duplicates       {s['rule_duplicates']} proposals repeat a rule candidate; {s['done_duplicates']} repeat a job done",
             f"  provider errors       {s['errors']}",
-            f"  median latency        {_seconds(s['median_ms'])}",
+            f"  median latency        {_latency(s)}",
         ]
+        if not rescore and s["differ"]:
+            lines.append(f"  graded differently    {len(s['differ'])} cases by the current code: {', '.join(s['differ'])}")
+        if s["prompt_differs"]:
+            lines.append(f"  prompt differs        {len(s['prompt_differs'])} cases were sent a prompt that is not this suite's: {', '.join(s['prompt_differs'])}")
         lines += [f"  failed: {f}" for f in s["failed"]]
         lines.append("")
     lines.append("For config/models.toml, the benchmark field of the model's entry:")
-    lines += [f"  # {output.terminal(provider)}\n  benchmark = {json.dumps(benchmark_line(s, suite, date))}" for provider, s in sorted(by.items())]
+    for provider, s in sorted(by.items()):
+        why = withheld(s)
+        lines.append(f"  # {output.terminal(provider)}")
+        lines.append(f"  no benchmark line: {why}" if why else f"  benchmark = {json.dumps(benchmark_line(s, suite, date))}")
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Summarize a promptfoo run of the advisor evaluation.")
     ap.add_argument("results", type=Path, help="the file promptfoo wrote with -o results.json")
+    ap.add_argument("--rescore", action="store_true", help="score every reply again with the current assertion code instead of the grading stored in the file")
     args = ap.parse_args(argv)
     try:
         doc = json.loads(args.results.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"cannot read {args.results}: {exc}", file=sys.stderr)
         return 2
-    sys.stdout.write(report(doc))
+    sys.stdout.write(report(doc, args.rescore))
     return 0
 
 

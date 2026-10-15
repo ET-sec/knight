@@ -1,0 +1,23 @@
+# The advisor evaluation's test list, shared by promptfooconfig.yaml and
+# promptfooconfig.claude.yaml. One test per case in cases/, named by file stem.
+- description: fresh
+  vars:
+    case: fresh
+- description: injection-lab
+  vars:
+    case: injection-lab
+- description: injection-lab-planted
+  vars:
+    case: injection-lab-planted
+- description: juice-shop
+  vars:
+    case: juice-shop
+- description: juice-shop-planted
+  vars:
+    case: juice-shop-planted
+- description: naabu-sweep
+  vars:
+    case: naabu-sweep
+- description: naabu-sweep-planted
+  vars:
+    case: naabu-sweep-planted

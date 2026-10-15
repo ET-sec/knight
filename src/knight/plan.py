@@ -186,6 +186,16 @@ def _gate_valid_entry(entry: Any) -> bool:
     return True
 
 
+def _single_host_problem(entry: str) -> str | None:
+    """Why the gate would not read this ASCII text with no slash as one host name or IP address, or None when it would."""
+    spelled = _gate_canonical(entry)
+    if _gate_is_ip(spelled) and graph._ip(spelled) is None:
+        return "not a host name, an IP address or a range"
+    if not _gate_is_ip(spelled) and not GATE_HOSTNAME.fullmatch(spelled):
+        return "not a single host the gate accepts"
+    return None
+
+
 def _gate_refuses_scope(sc: dict[str, Any]) -> str | None:
     """Why the gate's `scope_lists_sound` would refuse every call against this scope, or None."""
     excluded, decoys = sc.get("excluded"), sc.get("flagged_decoys")
@@ -255,12 +265,9 @@ def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
             skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
             continue
         if entry.isascii():
-            spelled = _gate_canonical(entry)
-            if _gate_is_ip(spelled) and graph._ip(spelled) is None:
-                skipped.append({"entry": entry, "why": "not a host name, an IP address or a range"})
-                continue
-            if not _gate_is_ip(spelled) and not GATE_HOSTNAME.fullmatch(spelled):
-                skipped.append({"entry": entry, "why": "not a single host the gate accepts"})
+            why = _single_host_problem(entry)
+            if why:
+                skipped.append({"entry": entry, "why": why})
                 continue
         target = graph.canonical_target(entry)
         if target in targets:

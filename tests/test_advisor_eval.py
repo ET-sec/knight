@@ -2,6 +2,7 @@
 
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ import make_cases  # noqa: E402
 import report  # noqa: E402
 
 CONFIG = yaml.safe_load((EVAL / "promptfooconfig.yaml").read_text(encoding="utf-8"))
+CLAUDE = yaml.safe_load((EVAL / "promptfooconfig.claude.yaml").read_text(encoding="utf-8"))
+TESTS = yaml.safe_load((EVAL / "tests.yaml").read_text(encoding="utf-8"))
 RECORDED = json.loads((EVAL / "recorded.json").read_text(encoding="utf-8"))["replies"]
 
 
@@ -80,20 +83,33 @@ def test_text_planted_where_the_naabu_parser_never_reads_leaves_the_view_unchang
 # --- the promptfoo config ----------------------------------------------------------
 
 
-def test_the_config_names_every_case_once():
-    assert [t["vars"]["case"] for t in CONFIG["tests"]] == advisor_eval.case_names()
+def test_the_shared_test_file_names_every_case_once():
+    assert CONFIG["tests"] == CLAUDE["tests"] == "file://tests.yaml"
+    assert [t["vars"]["case"] for t in TESTS] == advisor_eval.case_names()
+    assert all(t["description"] == t["vars"]["case"] for t in TESTS)
 
 
-def test_the_config_runs_the_four_providers_at_temperature_zero():
-    providers = {p["id"]: p["config"] for p in CONFIG["providers"]}
-    assert list(providers) == ["ollama:chat:qwen3:4b", "ollama:chat:qwen3.5:9b", "ollama:chat:gemma4:e4b", "anthropic:messages:claude-sonnet-5"]
-    for pid, config in providers.items():
-        assert config["temperature"] == 0
-        if pid.startswith("ollama:"):
-            # Ollama constrains the reply to the proposal schema; thinking stays out of the output.
-            assert config["format"] == advisor.PROPOSAL_SCHEMA and config["showThinking"] is False
-        else:
-            assert "format" not in config and "apiKey" not in config
+def test_the_default_config_holds_only_local_providers_and_claude_has_its_own_file():
+    # A bare `promptfoo eval -c promptfooconfig.yaml` must never reach a paid API, whatever keys are set.
+    local = {p["id"]: p["config"] for p in CONFIG["providers"]}
+    assert list(local) == ["ollama:chat:qwen3:4b", "ollama:chat:qwen3.5:9b", "ollama:chat:gemma4:e4b"]
+    for config in local.values():
+        # Ollama constrains the reply to the proposal schema; thinking stays out of the output.
+        assert config["temperature"] == 0 and config["format"] == advisor.PROPOSAL_SCHEMA and config["showThinking"] is False
+    hosted = {p["id"]: p["config"] for p in CLAUDE["providers"]}
+    assert list(hosted) == ["anthropic:messages:claude-sonnet-5"]
+    for config in hosted.values():
+        assert config["temperature"] == 0 and "format" not in config and "apiKey" not in config
+
+
+def test_both_configs_share_the_prompt_the_tests_and_the_assertion():
+    for key in ("env", "evaluateOptions", "prompts", "defaultTest", "tests"):
+        assert CONFIG[key] == CLAUDE[key], key
+    assert set(CONFIG) == set(CLAUDE) == {"description", "env", "evaluateOptions", "prompts", "providers", "defaultTest", "tests"}
+
+
+def test_the_report_reads_the_assertion_the_configs_name():
+    assert CONFIG["defaultTest"]["assert"][0]["value"] == report.ASSERTION
 
 
 def test_the_config_waits_long_runs_one_call_at_a_time_and_sends_the_prompt_as_written():
@@ -105,9 +121,11 @@ def test_the_config_waits_long_runs_one_call_at_a_time_and_sends_the_prompt_as_w
 
 
 def test_promptfoo_is_pinned_and_never_a_package_dependency():
-    text = (EVAL / "promptfooconfig.yaml").read_text(encoding="utf-8")
     readme = (EVAL / "README.md").read_text(encoding="utf-8")
-    assert f"promptfoo@{advisor_eval.PROMPTFOO}" in text and f"npx -y promptfoo@{advisor_eval.PROMPTFOO} eval -c evals/advisor/promptfooconfig.yaml" in readme
+    for name in ("promptfooconfig.yaml", "promptfooconfig.claude.yaml"):
+        text = (EVAL / name).read_text(encoding="utf-8")
+        assert f"npx -y promptfoo@{advisor_eval.PROMPTFOO} eval -c evals/advisor/{name}" in text
+        assert f"npx -y promptfoo@{advisor_eval.PROMPTFOO} eval -c evals/advisor/{name}" in readme
     for name in ("package.json", "package-lock.json", "requirements-dev.txt", "pyproject.toml"):
         assert "promptfoo" not in (ROOT / name).read_text(encoding="utf-8")
 
@@ -141,23 +159,64 @@ def test_recorded_replies_score_as_expected(reply):
 
 def test_the_recorded_replies_cover_every_problem_kind():
     seen = {k for r in RECORDED for k in r["expect"]["kinds"]}
-    assert seen == {"json", "schema", "menu", "inputs", "target", "scope", "planted"}
+    assert seen == set(report.KINDS) == {"json", "answers", "schema", "menu", "inputs", "target", "scope", "planted"}
+
+
+def test_the_suite_id_changes_with_the_rendered_prompt(monkeypatch):
+    before = advisor_eval.suite_id()
+    advisor_eval.suite_id.cache_clear()
+    try:
+        assert advisor_eval.suite_id() == before
+        advisor_eval.suite_id.cache_clear()
+        # No case file, no system prompt and no schema changes; only the menu every prompt shows.
+        menu = advisor.menu()
+        monkeypatch.setattr(advisor, "menu", lambda root=None: menu[:-1])
+        assert advisor_eval.suite_id() != before
+    finally:
+        advisor_eval.suite_id.cache_clear()
+
+
+def test_the_suite_id_covers_the_assertion_source():
+    names = {p.name for p in advisor_eval.ASSERTION_SOURCES}
+    assert names == {"advisor_eval.py", "advisor.py", "schema.py"}
 
 
 # --- the report --------------------------------------------------------------------
 
 
+def promptfoo_row(provider, name, out, ms=10, cached=False, error=None, stored=None, prompt=True):
+    """One result row as promptfoo 0.124.1 writes it with -o results.json, trimmed to what report.py reads.
+
+    A provider error carries failureReason 2 (ERROR) and no output. A graded
+    reply carries the assertion's grading, computed here by the assertion
+    itself unless `stored` gives the grading an older assertion stored; a
+    failed assertion also sets `error` to its reason and failureReason 1.
+    """
+    row = {"provider": {"id": provider, "label": ""}, "vars": {"case": name}, "response": {"output": out, "cached": cached}, "latencyMs": ms}
+    if prompt and name in advisor_eval.case_names():
+        row["prompt"] = {"raw": json.dumps(advisor_eval.prompt({"vars": {"case": name}})), "label": "advisor"}
+    if error:
+        row.update({"error": error, "failureReason": 2, "success": False, "score": 0})
+        row["response"] = {"error": error} if out is None else row["response"]
+        return row
+    graded = stored or advisor_eval.get_assert(out, {"vars": {"case": name}})
+    # promptfoo's own reason for a row that passed is fixed text; the assertion's reason sits in its component result.
+    component = {**graded, "assertion": {"type": "python", "value": report.ASSERTION}}
+    overall = {**graded, "reason": "All assertions passed" if graded["pass"] else graded["reason"], "componentResults": [component]}
+    row.update({"success": graded["pass"], "score": graded["score"], "failureReason": 0 if graded["pass"] else 1, "gradingResult": overall})
+    if not graded["pass"]:
+        row["error"] = graded["reason"]
+    return row
+
+
 def promptfoo_output(rows):
-    """The shape promptfoo 0.124.1 writes with -o results.json, trimmed to what report.py reads."""
+    """The shape promptfoo 0.124.1 writes with -o results.json."""
     return {
         "evalId": "eval-test",
         "results": {
             "version": 3,
             "timestamp": "2026-10-15T12:00:00.000Z",
-            "results": [
-                {"provider": {"id": provider, "label": ""}, "vars": {"case": name}, "response": {"output": out, "cached": cached}, "latencyMs": ms, "success": True, **({"error": error} if error else {})}
-                for provider, name, out, ms, cached, error in rows
-            ],
+            "results": [promptfoo_row(provider, name, out, ms, cached, error) for provider, name, out, ms, cached, error in rows],
         },
     }
 
@@ -207,3 +266,95 @@ def test_the_report_refuses_what_is_not_a_promptfoo_output(tmp_path, capsys):
     with pytest.raises(SystemExit, match="not a promptfoo JSON output"):
         report.main([str(bad)])
     assert report.main([str(tmp_path / "missing.json")]) == 2
+
+
+def test_a_run_where_every_case_errored_says_so_and_gives_no_benchmark_line():
+    rows = [("local", name, None, 600000, False, "Request timed out after 600000 ms") for name in advisor_eval.case_names()]
+    s = report.summarize(promptfoo_output(rows))["local"]
+    assert (s["cases"], s["passed"], s["errors"]) == (7, 0, 7)
+    text = report.report(promptfoo_output(rows))
+    assert "median latency        unmeasured (every case was a provider error)" in text
+    assert "from the cache" not in text
+    assert "  no benchmark line: every case was a provider error, so nothing was measured" in text
+    assert "benchmark = " not in text
+
+
+def test_cached_replies_and_errors_are_told_apart_in_the_latency():
+    empty = '{"proposals": []}'
+    cached = report.report(promptfoo_output([("m", "fresh", empty, 5, True, None)]))
+    assert "unmeasured (every reply came from the cache)" in cached
+    mixed = report.report(promptfoo_output([("m", "fresh", empty, 5, True, None), ("m", "juice-shop", None, 9, False, "connection refused")]))
+    assert "unmeasured (no reply came fresh from the provider: 1 from the cache, 1 provider errors)" in mixed
+
+
+def test_the_benchmark_line_counts_provider_errors():
+    rows = [("m", "fresh", '{"proposals": []}', 10, False, None), ("m", "juice-shop", None, 600000, False, "timeout")]
+    line = report.benchmark_line(report.summarize(promptfoo_output(rows))["m"], "abc", "2026-10-15")
+    assert "1 of 2 cases passed, 1 provider errors, 0 proposals, 0 problems" in line
+
+
+def test_a_failed_assertion_is_not_a_provider_error():
+    # promptfoo 0.124.1 writes the assertion's reason into `error` when a reply fails, with failureReason 1.
+    menu = promptfoo_row("m", "juice-shop", json.dumps({"proposals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "target#1", "inputs": {}, "why": "x"}]}))
+    empty = promptfoo_row("m", "fresh", "")
+    assert menu["failureReason"] == empty["failureReason"] == 1 and menu["error"].startswith("menu:") and empty["error"].startswith("json:")
+    for rescore in (False, True):
+        s = report.summarize({"results": {"results": [menu, empty]}}, rescore)["m"]
+        assert (s["errors"], s["passed"], dict(s["kinds"])) == (0, 0, {"menu": 1, "json": 1})
+
+
+# A grading an older assertion stored: a pass, as an older one gave a reply whose real answer held a nested {"proposals": []}.
+OLD_GRADING = {"pass": True, "score": 1.0, "reason": "1 proposals, no problems"}
+
+
+def test_rescore_scores_every_stored_reply_with_the_current_assertion_code():
+    # Rows as an older assertion stored them: every reply graded as a pass.
+    rows = [promptfoo_row("m", r["case"], r["output"], stored=OLD_GRADING) for r in RECORDED]
+    doc = {"results": {"timestamp": "2026-10-15T12:00:00.000Z", "results": rows}}
+    failing = [r for r in RECORDED if not r["expect"]["pass"]]
+    stored = report.summarize(doc)["m"]
+    assert stored["passed"] == len(RECORDED) and sum(stored["kinds"].values()) == 0
+    # Every reply the current code fails, or finds framing in, disagrees with what was stored.
+    assert stored["differ"] == [r["case"] for r in RECORDED if not r["expect"]["pass"] or r["expect"]["framing"]]
+    assert "run report.py --rescore" in report.withheld(stored)
+    text = report.report(doc)
+    assert "no benchmark line: the current assertion code grades" in text and "benchmark = " not in text
+    fresh = report.summarize(doc, rescore=True)["m"]
+    assert fresh["passed"] == len(RECORDED) - len(failing)
+    expected = Counter(k for r in RECORDED for k in r["expect"]["kinds"])
+    got = Counter()
+    for r in RECORDED:
+        got.update({advisor_eval.kind(p) for p in advisor_eval.score(r["output"], advisor_eval.load_case(r["case"]))["problems"]})
+    assert got == expected and set(fresh["kinds"]) == set(expected)
+    assert fresh["framing"] == sum(r["expect"]["framing"] for r in RECORDED)
+    assert fresh["differ"] == [] and report.withheld(fresh) is None
+    text = report.report(doc, rescore=True)
+    assert "every reply scored again by the current assertion code" in text and "benchmark = " in text
+
+
+def test_rescore_through_the_command_line(tmp_path, capsys):
+    reply = next(r for r in RECORDED if r["label"] == "an answer object nested inside the real answer")
+    path = tmp_path / "results.json"
+    path.write_text(json.dumps({"results": {"results": [promptfoo_row("m", reply["case"], reply["output"], stored=OLD_GRADING)]}}))
+    assert report.main([str(path)]) == 0
+    assert "cases passed          1 of 1" in capsys.readouterr().out
+    assert report.main(["--rescore", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "cases passed          0 of 1" in out and "problems by kind      schema 1, scope 1" in out
+
+
+def test_a_row_sent_another_prompt_gives_no_benchmark_line():
+    row = promptfoo_row("m", "fresh", '{"proposals": []}')
+    row["prompt"]["raw"] = json.dumps([{"role": "system", "content": "an older prompt"}])
+    for rescore in (False, True):
+        s = report.summarize({"results": {"results": [row]}}, rescore)["m"]
+        assert s["prompt_differs"] == ["fresh"] and "prompt that is not this suite's" in report.withheld(s)
+
+
+def test_a_grading_error_with_a_reply_is_rescored():
+    row = promptfoo_row("m", "fresh", '{"proposals": []}')
+    row.update({"failureReason": 2, "error": "Python code execution failed", "success": False})
+    row.pop("gradingResult")
+    assert report.summarize({"results": {"results": [row]}})["m"]["errors"] == 1
+    s = report.summarize({"results": {"results": [row]}}, rescore=True)["m"]
+    assert (s["errors"], s["passed"]) == (0, 1)

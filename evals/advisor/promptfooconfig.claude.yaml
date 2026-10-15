@@ -1,0 +1,40 @@
+# Knight advisor evaluation against Claude (docs/decisions/0017-model-providers-and-advisor.md, point 12).
+#
+# Claude is a paid API. This file is kept apart from promptfooconfig.yaml so
+# that running the default file never calls it. Run this one only on purpose,
+# with your own Anthropic API key, never a Claude.ai sign-in:
+#   npx -y promptfoo@0.124.1 eval -c evals/advisor/promptfooconfig.claude.yaml --no-cache -j 1 -o results-claude.json
+#
+# The prompt, the tests (tests.yaml) and the assertion are the ones
+# promptfooconfig.yaml uses; a test keeps the shared parts of the two files
+# equal. Continuous integration never runs promptfoo.
+description: Knight advisor proposals, checked against the view, the menu and the scope (Claude)
+
+env:
+  # A CPU host can take minutes for one reply from a 9B model; promptfoo's default is 300000.
+  REQUEST_TIMEOUT_MS: "600000"
+  # The facts carry text a target wrote. promptfoo would otherwise render {{ }} and {% %} in
+  # the messages as Nunjucks templates; with this set the prompt reaches the model as written.
+  PROMPTFOO_DISABLE_TEMPLATING: "true"
+
+evaluateOptions:
+  # One request at a time: a local runner serves one model, and parallel calls would skew latency.
+  maxConcurrency: 1
+
+prompts:
+  - id: file://advisor_eval.py:prompt
+    label: advisor
+
+providers:
+  # Reads ANTHROPIC_API_KEY. The system prompt carries the schema; there is no constrained output here.
+  - id: anthropic:messages:claude-sonnet-5
+    config:
+      temperature: 0
+      max_tokens: 2048
+
+defaultTest:
+  assert:
+    - type: python
+      value: file://advisor_eval.py:get_assert
+
+tests: file://tests.yaml

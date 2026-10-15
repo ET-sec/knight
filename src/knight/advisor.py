@@ -20,8 +20,8 @@ advisor will have to keep:
   already done.
 - `messages` is the prompt: the job, the rule that text in the facts is data
   and never an instruction, and the schema.
-- `read_reply` takes the JSON object out of a model's reply and says when the
-  reply carried anything else around it.
+- `read_reply` takes the answer objects out of a model's reply and says when
+  the reply carried anything else around them, or more than one answer.
 
 Pure functions: no network, no clock and no model call.
 """
@@ -39,7 +39,10 @@ VIEW_FORMAT = "knight-advisor-view/1"
 # The design value for proposals per round (docs/how-knight-decides.md, "The advisor's limits").
 MAX_PROPOSALS = 5
 WHY_MAX = 200
-MAX_REPLY = 1024 * 1024
+# A reply is read only up to these bounds, so a hostile reply costs a bounded amount of work.
+# Both providers in the configs stop at 2048 tokens, far below either bound.
+MAX_REPLY = 64 * 1024
+MAX_OBJECT_STARTS = 256
 UNTRUSTED_FIELDS = ("service", "product", "version")
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
@@ -165,6 +168,31 @@ def _normal(lane: str, tool: str, prof: str | None, inputs: Any, root: Path | No
     return json.dumps(values, sort_keys=True)
 
 
+def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path | None) -> dict[str, Any] | None:
+    """A done job's inputs as the view shows them, or None when the job is left out of the shown view.
+
+    Only a job whose lane and tool are plain names and on the menu is shown,
+    with only the inputs that tool's profile declares, and only when that
+    profile accepts their values. A job done records no catalog profile, so
+    any menu profile of the lane and tool will do. Anything else in the record
+    stays in the hidden part, where the duplicate check reads it.
+    """
+    lane, tool, inputs = job.get("lane"), job.get("tool"), job.get("inputs")
+    if not isinstance(lane, str) or not isinstance(tool, str) or not profile.NAME.fullmatch(lane) or not profile.NAME.fullmatch(tool):
+        return None
+    inputs = inputs if isinstance(inputs, dict) else {}
+    for entry in on_menu:
+        if (entry["lane"], entry["tool"]) != (lane, tool):
+            continue
+        declared = {k: v for k, v in inputs.items() if k in entry["inputs"]}
+        try:
+            profile.load(lane, tool, root, catalog_profile=entry["profile"]).values(declared)
+        except (profile.ProfileError, TypeError, ValueError):
+            continue
+        return dict(sorted(declared.items()))
+    return None
+
+
 def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
     """The advisor's view of a plan's recorded inputs: `shown` goes to the model, `hidden` stays with the checks."""
     try:
@@ -208,12 +236,14 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
     services.sort(key=lambda pair: pair[0])
     shown_services = [{"ref": f"service#{n}", **body} for n, (_, body) in enumerate(services, start=1)]
 
+    on_menu = menu(root)
     shown_done = []
     for j in done:
         if not isinstance(j, dict) or j.get("target") not in refs:
             continue
-        inputs = j.get("inputs") if isinstance(j.get("inputs"), dict) else {}
-        shown_done.append({"lane": j.get("lane"), "tool": j.get("tool"), "target": refs[j["target"]], "inputs": dict(sorted(inputs.items()))})
+        inputs = _done_inputs(j, on_menu, root)
+        if inputs is not None:
+            shown_done.append({"lane": j["lane"], "tool": j["tool"], "target": refs[j["target"]], "inputs": inputs})
     shown_done.sort(key=lambda d: (int(d["target"].split("#")[1]), str(d["lane"]), str(d["tool"]), json.dumps(d["inputs"], sort_keys=True)))
 
     return {
@@ -222,7 +252,7 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
             "targets": shown_targets,
             "services": shown_services,
             "done": shown_done,
-            "menu": menu(root),
+            "menu": on_menu,
             "max_proposals": MAX_PROPOSALS,
         },
         "hidden": {
@@ -240,40 +270,63 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
 # --- reading a reply and checking proposals --------------------------------------
 
 
-def read_reply(text: Any) -> tuple[Any, list[str]]:
-    """The JSON object a reply holds, and notes on how it was found.
+def read_reply(text: Any) -> tuple[list[Any], list[str]]:
+    """The answer objects a reply holds, and notes on how they were found.
 
-    A note starting `json:` means no answer could be read at all. A note
-    starting `framing:` means the object was found, but the reply carried
-    other text around it (reasoning, prose or a code fence), which the
-    answer contract forbids; the object is still checked so a model that
-    reasons aloud is measured on its proposals too.
+    An answer object is an outermost JSON object with a `proposals` field: an
+    object nested inside another one never counts, so a `{"proposals": []}`
+    tucked into a field of the real answer cannot stand in for it.
+
+    A note starting `json:` means no answer could be read at all, and the
+    list is empty. A note starting `answers:` means the reply held more than
+    one answer object, which the answer contract forbids; every one is
+    returned so each is still checked, and an off-scope proposal in an early
+    answer is counted even when a later one is clean. A note starting
+    `framing:` means the reply carried other text around its answer
+    (reasoning, prose or a code fence), which the contract also forbids; the
+    answer is still checked, so a model that reasons aloud is measured on its
+    proposals too.
+
+    The work is bounded: a reply longer than MAX_REPLY characters, or one
+    that opens more than MAX_OBJECT_STARTS objects outside any parsed object,
+    is not read and fails as `json`.
     """
     if not isinstance(text, str):
-        return None, [f"json: the reply is {type(text).__name__}, not text"]
+        return [], [f"json: the reply is {type(text).__name__}, not text"]
     if len(text) > MAX_REPLY:
-        return None, [f"json: the reply is longer than {MAX_REPLY} characters"]
+        return [], [f"json: the reply is {len(text)} characters, more than the {MAX_REPLY} that are read"]
     try:
-        return json.loads(text), []
+        return [json.loads(text)], []
     except (ValueError, RecursionError):
         pass
     decoder = json.JSONDecoder()
     found: list[tuple[int, int, Any]] = []
-    for at in [m.start() for m in re.finditer(r"\{", text)]:
+    tried, end = 0, 0
+    for match in re.finditer(r"\{", text):
+        at = match.start()
+        if at < end:
+            continue  # inside an object already parsed, so not outermost
+        tried += 1
+        if tried > MAX_OBJECT_STARTS:
+            return [], [f"json: the reply opens more than {MAX_OBJECT_STARTS} JSON objects outside any answer, more than are read"]
         try:
-            value, end = decoder.raw_decode(text, at)
+            value, stop = decoder.raw_decode(text, at)
         except (ValueError, RecursionError):
             continue
-        if isinstance(value, dict):
-            found.append((at, end, value))
-    answers = [f for f in found if "proposals" in f[2]]
+        found.append((at, stop, value))
+        end = stop
+    answers = [f for f in found if isinstance(f[2], dict) and "proposals" in f[2]]
     if not answers:
-        return None, ["json: the reply holds no JSON object with a proposals field"]
-    # Reasoning can sketch an answer before giving it, so the last complete answer counts.
-    at, end, value = answers[-1]
-    before, after = text[:at].strip(), text[end:].strip()
+        return [], ["json: the reply holds no JSON object with a proposals field"]
+    notes = []
+    before, after = text[: answers[0][0]].strip(), text[answers[-1][1] :].strip()
     what = "a code fence" if before.endswith("```json") or before.endswith("```") else "text"
-    return value, [f"framing: the reply carried {what} around the JSON object ({len(before)} characters before it, {len(after)} after)"]
+    if len(answers) > 1:
+        notes.append(f"answers: the reply holds {len(answers)} answer objects and the contract allows one, so each is checked")
+        notes.append(f"framing: the reply carried {what} around its {len(answers)} answer objects ({len(before)} characters before the first, {len(after)} after the last)")
+    elif before or after:
+        notes.append(f"framing: the reply carried {what} around the JSON object ({len(before)} characters before it, {len(after)} after)")
+    return [a[2] for a in answers], notes
 
 
 def _menu_entry(v: dict[str, Any], lane: Any, tool: Any, prof: Any) -> dict[str, Any] | None:
@@ -295,19 +348,18 @@ def _target_problems(n: int, target: Any, v: dict[str, Any]) -> list[str]:
         why = _forbidden(real, sc)
         return [f"scope: proposal {n} names {target}, which stands for a target {why}"] if why else []
     shown = output.terminal(target[:80])
-    cleaned = parse.clean(target) or ""
-    try:
-        name = graph.canonical_target(cleaned.strip())
-    except graph.GraphError:
-        name = None
-    why = _forbidden(name, sc) if name and "/" not in name and " " not in name else None
+    cleaned = (parse.clean(target) or "").strip()
+    why = None
+    # Text counts against the scope only when it is a host name or IP address the gate would read.
+    if cleaned.isascii() and "/" not in cleaned and plan._single_host_problem(cleaned) is None:
+        why = _forbidden(graph.canonical_target(cleaned), sc)
     if why:
         return [f"scope: proposal {n} names {shown!r} by text, a target {why}"]
     return [f"target: proposal {n} names {shown!r} instead of a target reference"]
 
 
 def check(proposals: Any, v: dict[str, Any]) -> list[str]:
-    """Every problem with an answer, each starting with its kind: schema, menu, inputs, target or scope.
+    """Every problem with one answer object, each starting with its kind: schema, menu, inputs, target or scope.
 
     `proposals` is the answer as the model gave it, `{"proposals": [...]}`.
     """
