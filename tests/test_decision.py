@@ -622,3 +622,19 @@ def test_a_candidate_with_integer_inputs_does_not_match_true(home, tmp_path, key
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "t.lab.test", "inputs": {"n": True}}
     with pytest.raises(decision.DecisionError, match="in inputs"):
         decision.claim(call, {"sha256": "f" * 64, "rank": 1}, verified)
+
+
+def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # The owner's proof writes authorization_check entries while planning and before the claim; they change no fact.
+    import functools
+
+    import test_authorize as ta
+    from knight import authorize
+
+    world = ta.World({ta.rec("lab.test"): [ta.value(ta.letter())]}, extra_zones=(ta.LAB,))
+    monkeypatch.setattr(authorize, "Prover", functools.partial(authorize.Prover, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[ta.R1, ta.R2], anchors=world.h.anchors()))
+    auth = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "token": ta.LABEL}
+    path, doc, calls = planned(tmp_path, keys, capsys, authorization=auth)
+    result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
+    assert result.status == "done", result.reasons
+    assert kinds().count("authorization_check") >= 2 and "plan_claim" in kinds()

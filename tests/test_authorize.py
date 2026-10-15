@@ -1077,3 +1077,22 @@ def test_planning_in_letter_mode_checks_the_owners_proof_first(lab):
     with pytest.raises(plan.PlanError, match="letter mode needs proof from the owner of \"juice-shop.lab.test\""):
         plan.preflight(doc, verified, World(extra_zones=(LAB,)).prover())
     assert plan.preflight(doc, verified, World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)).prover())["candidates_allowed"] == 1
+
+
+# --- living beside passkeys (decision 0013) -------------------------------------------------
+
+
+def test_the_passkey_summary_shows_how_the_owner_proves_authorization():
+    sc = letter(well_known=["www.example.test"], attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s", "cloud_account": "acct-1"}])
+    text = scope.summary(sc)
+    assert f"authorization letter, owner's record token {LABEL}, file proof for www.example.test, attested 10.20.0.0/24 (Client, account acct-1)" in text
+    assert "authorization none" in scope.summary({"window": {}})
+
+
+def test_harness_written_proofs_never_move_the_passkey_pins_scope_hash():
+    import hashlib
+
+    sc = letter()
+    base = hashlib.sha256(scope.canonical_bytes(sc)).hexdigest()
+    with_proofs = {**sc, "authorization": {**sc["authorization"], "domain_proofs": {"app.example.test": {"verified": True}}, "address_proofs": {"10.0.0.1": {"attested": True}}, "signature_verified": True}}
+    assert hashlib.sha256(scope.canonical_bytes(with_proofs)).hexdigest() == base

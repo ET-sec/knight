@@ -148,6 +148,17 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')}" for a in standing if isinstance(a, dict)) if standing else ""),
         f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
     ]
+    # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
+    auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
+    proof = f"authorization {auth.get('mode') or 'none'}"
+    if auth.get("token"):
+        proof += f", owner's record token {auth.get('token')}"
+    if auth.get("well_known"):
+        proof += f", file proof for {', '.join(str(h) for h in auth['well_known'])}"
+    attested = [a for a in auth.get("attested") or [] if isinstance(a, dict)]
+    if attested:
+        proof += ", attested " + ", ".join(f"{a.get('range')} ({a.get('owner')}{', account ' + str(a['cloud_account']) if a.get('cloud_account') else ''})" for a in attested)
+    parts.append(proof)
     added, removed = passkey.approver_diff(passkey.approvers(scope), pin)
     if added or removed:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
