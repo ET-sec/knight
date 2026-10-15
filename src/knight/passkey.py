@@ -39,6 +39,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -46,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
@@ -410,12 +411,18 @@ def _attestation(fmt: Any, stmt: Any, data: AuthData, raw_auth: bytes, client_ha
         raise PasskeyError("packed attestation certificate chain is malformed")
     try:
         chain = [x509.load_der_x509_certificate(c) for c in x5c]
-    except ValueError as exc:
-        raise PasskeyError("packed attestation certificate is not DER") from exc
+    except (ValueError, x509.InvalidVersion) as exc:
+        raise PasskeyError("packed attestation certificate is not DER, or not a version the format allows") from exc
     leaf = chain[0]
-    _check_leaf(leaf, alg, data)
-    _check_signature(alg, leaf.public_key(), sig, signed)
-    return {"format": "packed", "self": False, "chain_verified": _chains(chain, roots), "issuer": leaf.issuer.rfc4514_string()}
+    try:
+        _check_leaf(leaf, alg, data)
+        _check_signature(alg, leaf.public_key(), sig, signed)
+        return {"format": "packed", "self": False, "chain_verified": _chains(chain, roots), "issuer": leaf.issuer.rfc4514_string()}
+    except PasskeyError:
+        raise
+    except (ValueError, TypeError, x509.InvalidVersion, x509.DuplicateExtension, UnsupportedAlgorithm) as exc:
+        # A certificate the library parses lazily can still be malformed in a part read later; that is a refusal.
+        raise PasskeyError(f"packed attestation certificate is malformed: {exc}") from exc
 
 
 def _key_fits(alg: int, key: Any) -> bool:
@@ -456,11 +463,13 @@ def _check_leaf(leaf: x509.Certificate, alg: int, data: AuthData) -> None:
         raise PasskeyError("attestation certificate names another authenticator model, or marks the model critical")
 
 
-def _can_issue(cert: x509.Certificate) -> bool:
+def _can_issue(cert: x509.Certificate, below: int = 0) -> bool:
+    """Whether a certificate may issue, with `below` certificate authorities between it and the leaf (its path length)."""
     try:
-        if not cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
-            return False
+        basic = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
     except x509.ExtensionNotFound:
+        return False
+    if not basic.ca or (basic.path_length is not None and below > basic.path_length):
         return False
     try:
         if not cert.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
@@ -470,8 +479,8 @@ def _can_issue(cert: x509.Certificate) -> bool:
     return _in_date(cert)
 
 
-def _issued_by(cert: x509.Certificate, issuer: x509.Certificate) -> bool:
-    if not _can_issue(issuer):
+def _issued_by(cert: x509.Certificate, issuer: x509.Certificate, below: int) -> bool:
+    if not _can_issue(issuer, below):
         return False
     try:
         cert.verify_directly_issued_by(issuer)
@@ -486,11 +495,12 @@ def _chains(chain: list[x509.Certificate], roots: list[x509.Certificate]) -> boo
     Every issuer must be a certificate authority (with keyCertSign when it
     states key usage) inside its validity window, and so must the root.
     """
-    if not all(_issued_by(cert, issuer) for cert, issuer in zip(chain, chain[1:])):
+    # The issuer at position n has n - 1 certificate authorities beneath it, above the leaf.
+    if not all(_issued_by(cert, issuer, n) for n, (cert, issuer) in enumerate(zip(chain, chain[1:]))):
         return False
     last = chain[-1]
     # An installed certificate equal to the top of the chain counts: a vendor root sent in x5c, or one leaf pinned on purpose.
-    return any((last == root and (len(chain) == 1 or _can_issue(root))) or _issued_by(last, root) for root in roots)
+    return any((last == root and (len(chain) == 1 or _can_issue(root, len(chain) - 2))) or _issued_by(last, root, len(chain) - 1) for root in roots)
 
 
 def attestation_roots() -> list[x509.Certificate]:
@@ -666,20 +676,22 @@ def settings() -> Settings:
 def record_policy(engagement: str, current: Settings, force: bool = False) -> None:
     """Write the settings in force into the engagement's audit chain when they differ from the last ones recorded.
 
-    Recorded once passkeys are in play for the engagement (`force`) or the
-    settings are not the defaults. The first record is `passkey_policy`;
-    every later change is `passkey_policy_changed`, so a relaxed setting
-    leaves a trace in any engagement that uses passkeys.
+    Recorded once passkeys are in play for the engagement (`force`), the
+    settings are not the defaults, or the chain already holds a record. The
+    first record is `passkey_policy`; every later change is
+    `passkey_policy_changed`, so a relaxed setting leaves a trace in any
+    engagement that has used passkeys, even after its approvers are gone.
     """
     # Imported here: audit imports approval, which imports this module.
     from knight import audit
 
-    if not force and current == Settings():
-        # Nothing to protect and nothing relaxed: an engagement with no passkey under default settings writes nothing.
+    text = audit.read_text(engagement)
+    if not force and current == Settings() and (text is None or '"passkey_policy' not in text):
+        # Default settings, no passkey in play and never a record: nothing to protect and nothing relaxed.
+        # A chain that holds a record is read in full below, so a change back to the defaults is recorded too.
         return
     summary = current.summary()
     digest = digest_json(summary)
-    text = audit.read_text(engagement)
     entries = audit.verified_entries(text) if text else []
     last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
     if last is not None and last["data"].get("sha256") == digest:
@@ -769,9 +781,44 @@ def pinned(engagement: str) -> dict[str, Any] | None:
     return read_pins().get(pin_key(engagement))
 
 
+def note_fresh(engagement: str, others: list[str]) -> None:
+    """Record, once, that an engagement started without a pin while others on this machine have one, and say so then.
+
+    A new engagement ID is how a lost authenticator is recovered (decision
+    0008), and also the way around a pin with a copied key file, so it is
+    allowed and never silent. The warning comes with the record, once.
+    """
+    from knight import audit
+
+    text = audit.read_text(engagement)
+    if text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(text)):
+        return
+    audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
+    print(
+        f"warning: engagement {engagement} starts without the passkey pin that {', '.join(others)} on this machine have; "
+        "if you did not start this engagement on purpose, stop and check who signed its scope",
+        file=sys.stderr,
+    )
+
+
 def write_pin(engagement: str, listed: list[dict[str, Any]], scope_sha256: str = "") -> None:
-    """Pin an engagement's approvers and latest scope, or drop the pin when the list is empty. Readable by its owner only."""
+    """Pin an engagement's approvers and latest scope, or drop the pin when the list is empty. Readable by its owner only.
+
+    A pin created beside other engagements' pins is noted once in the audit
+    chain; a pin that moves to other approvers, or is dropped, is recorded.
+    """
+    from knight import audit
+
     pins = read_pins()
+    before = pins.get(pin_key(engagement))
+    others = sorted(p["engagement"] for k, p in pins.items() if k != pin_key(engagement))
+    if before is None and listed and others:
+        note_fresh(engagement, others)
+    if before is not None and not listed:
+        audit.append(engagement, "passkey_pin_dropped", {"removed": [a.get("credential_id") for a in before["approvers"]]})
+    elif before is not None and pinned_form(listed) != before["approvers"]:
+        added, removed = approver_diff(listed, before)
+        audit.append(engagement, "passkey_pin_moved", {"added": added, "removed": removed, "scope_sha256": scope_sha256})
     if listed:
         pins[pin_key(engagement)] = {"engagement": engagement, "approvers": pinned_form(listed), "scope_sha256": scope_sha256}
     else:
@@ -794,6 +841,32 @@ def approver_diff(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> t
     before = {a.get("credential_id"): a for a in pin["approvers"]}
     show = lambda a: f"{a.get('name')} ({str(a.get('credential_id'))[:12]})"  # noqa: E731
     return [show(now[c]) for c in sorted(set(now) - set(before), key=str)], [show(before[c]) for c in sorted(set(before) - set(now), key=str)]
+
+
+def key_changes(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> list[str]:
+    """Pinned approvers whose credential ID the scope keeps with a different key, algorithm, relying party or sync flag."""
+    if pin is None:
+        return []
+    before = {a.get("credential_id"): a for a in pin["approvers"]}
+    changed = []
+    for a in pinned_form(listed):
+        old = before.get(a["credential_id"])
+        if old is not None and {k: v for k, v in a.items() if k != "name"} != {k: v for k, v in old.items() if k != "name"}:
+            changed.append(f"REPLACES KEY of {old.get('name')} ({str(a['credential_id'])[:12]})")
+    return changed
+
+
+def scope_signers(listed: list[dict[str, Any]], pin: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Who may sign a scope: a listed approver, or once pinned, a pinned approver that stays on the list.
+
+    With the list emptied, any pinned approver may sign the removal.
+    """
+    if pin is None:
+        return listed
+    if not listed:
+        return pin["approvers"]
+    staying = {a.get("credential_id") for a in listed}
+    return [a for a in pin["approvers"] if a.get("credential_id") in staying]
 
 
 def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current: Settings | None = None, moving: bool = False) -> Verified | None:
@@ -819,10 +892,14 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
         return None
     if assertion is None:
         raise PasskeyError("the scope lists approvers (or had them pinned) but carries no passkey signature; sign it with knight scope sign")
-    signers = pin["approvers"] if pin is not None else listed
+    replaced = key_changes(listed, pin)
+    if replaced:
+        raise PasskeyError(f"{'; '.join(replaced)}: an authenticator never changes the key behind a credential ID, so this is refused; enroll the new passkey under its own ID")
+    signers = scope_signers(listed, pin)
+    if not signers:
+        raise PasskeyError("no pinned passkey stays on the new approver list, so none can sign the change; keep one, sign, then remove it in a second change")
+    # Every possible signer is on the scope's list, and scope_problems holds that list to the administrator's.
     verified = verify_assertion(assertion, document, signers, current.device_bound)
-    if current.approvers and verified.credential_id not in current.approvers:
-        raise PasskeyError(f"passkey {verified.name!r} is not on the administrator's approver list")
     if pin is not None and not moving:
         if pinned_form(listed) != pin["approvers"]:
             raise PasskeyError("the scope's approvers differ from the ones pinned for this engagement; a pinned approver must confirm the change with knight scope sign --change-approvers")

@@ -1043,9 +1043,10 @@ def test_check_scope_and_document_hold_the_administrators_list():
     only_mine = passkey.Settings("enterprise", True, True, approvers=(mine["credential_id"],))
     with pytest.raises(passkey.PasskeyError, match="'other' is not on the administrator's approver list"):
         passkey.check_scope(_scope([mine, theirs]), DOC, other.assertion(DOC), only_mine)
-    # A pinned passkey the administrator has since dropped cannot sign even a scope that lists only allowed ones.
-    with pytest.raises(passkey.PasskeyError, match="passkey 'other' is not on the administrator's approver list"):
+    # A pinned passkey that leaves the list cannot sign its own removal; one that stays must.
+    with pytest.raises(passkey.PasskeyError, match="not a listed approver"):
         passkey.check_scope(_scope([mine]), DOC, other.assertion(DOC), only_mine, moving=True)
+    assert passkey.check_scope(_scope([mine]), DOC, owner.assertion(DOC), only_mine, moving=True).name == "owner"
     assert passkey.check_scope(_scope([mine, theirs]), DOC, other.assertion(DOC), narrow) is not None
 
 
@@ -1084,3 +1085,170 @@ def test_approver_diff_names_what_changes():
     added, removed = passkey.approver_diff([a, c], pin)
     assert added == [f"c ({c['credential_id'][:12]})"] and removed == [f"b ({b['credential_id'][:12]})"]
     assert passkey.approver_diff([a], None) == ([], [])
+
+
+# --- And more -------------------------------------------------------------------------
+
+
+def _x5c_reg(auth, x5c, sign_key, challenge):
+    raw = auth.auth_data(auth.flags(attested=True), attested=auth.attested())
+    client = client_data("webauthn.create", challenge)
+    sig = sign_key.sign(raw + hashlib.sha256(client).digest(), ec.ECDSA(__import__("cryptography.hazmat.primitives.hashes", fromlist=["SHA256"]).SHA256()))
+    return {"attestation_object": passkey.b64url(cbor({"fmt": "packed", "attStmt": {"alg": -7, "sig": sig, "x5c": x5c}, "authData": raw})), "client_data_json": passkey.b64url(client)}
+
+
+def _malformed_leaves():
+    """Certificates that load but break when a later part is read."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    import datetime
+
+    lk = ec.generate_private_key(ec.SECP256R1())
+    leaf = certificate("leaf", lk).public_bytes(serialization.Encoding.DER)
+    o4 = passkey.AAGUID_OID
+    o5 = x509.ObjectIdentifier(o4.dotted_string[:-1] + "5")
+    now = datetime.datetime.now(datetime.UTC)
+    dup = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "l"), x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, "Authenticator Attestation")]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "l")])).public_key(lk.public_key()).serial_number(1)
+        .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.UnrecognizedExtension(o4, b"\x04\x10" + bytes(range(16))), critical=False)
+        .add_extension(x509.UnrecognizedExtension(o5, b"\x04\x10" + bytes(range(16))), critical=False)
+        .sign(lk, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    )
+    pat5 = bytes.fromhex("060b2b0601040182e51c010105")
+    return lk, {
+        "unknown key algorithm": leaf.replace(bytes.fromhex("06072a8648ce3d0201"), bytes.fromhex("06072a8648ce3d0209")),
+        "unknown curve": leaf.replace(bytes.fromhex("06082a8648ce3d030107"), bytes.fromhex("06082a8648ce3d030108")),
+        "duplicate extension": dup.replace(pat5, bytes.fromhex("060b2b0601040182e51c010104")),
+        "malformed basic constraints": leaf.replace(bytes.fromhex("0603551d130101ff04023000"), bytes.fromhex("0603551d130101ff04020500")),
+        "version 2": leaf.replace(bytes.fromhex("a003020102"), bytes.fromhex("a003020101"), 1),
+    }
+
+
+@pytest.mark.parametrize("label", ["unknown key algorithm", "unknown curve", "duplicate extension", "malformed basic constraints", "version 2"])
+def test_a_malformed_attestation_certificate_is_a_refusal(label):
+    lk, leaves = _malformed_leaves()
+    challenge = os.urandom(32)
+    try:
+        passkey.verify_registration(_x5c_reg(SoftAuthenticator(), [leaves[label]], lk, challenge), challenge, "x", roots=[])
+    except passkey.PasskeyError:
+        return
+    pytest.fail(f"{label} was accepted")
+
+
+def test_a_malformed_issuer_extension_is_a_refusal():
+    lk = ec.generate_private_key(ec.SECP256R1())
+    ck = ec.generate_private_key(ec.SECP256R1())
+    ca = certificate("ca", ck, ca=True).public_bytes(serialization.Encoding.DER)
+    leaf = certificate("leaf2", lk, issuer=("ca", ck)).public_bytes(serialization.Encoding.DER)
+    bad = ca.replace(bytes.fromhex("0603551d130101ff040530030101ff"), bytes.fromhex("0603551d130101ff040505030101ff"))
+    assert bad != ca
+    challenge = os.urandom(32)
+    with pytest.raises(passkey.PasskeyError):
+        passkey.verify_registration(_x5c_reg(SoftAuthenticator(), [leaf, bad], lk, challenge), challenge, "x", roots=[])
+
+
+def _pathlen_chain(root_len, mid_len):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+    import datetime
+
+    def make(subject, key, issuer_name, issuer_key, ca, pathlen=None, ou=None):
+        now = datetime.datetime.now(datetime.UTC)
+        names = [x509.NameAttribute(NameOID.COMMON_NAME, subject)] + ([x509.NameAttribute(NameOID.ORGANIZATIONAL_UNIT_NAME, ou)] if ou else [])
+        return (
+            x509.CertificateBuilder().subject_name(x509.Name(names)).issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, issuer_name)]))
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=pathlen), critical=True).sign(issuer_key, hashes.SHA256())
+        )
+
+    rk, ik, lk = (ec.generate_private_key(ec.SECP256R1()) for _ in range(3))
+    root = make("root", rk, "root", rk, True, pathlen=root_len)
+    mid = make("mid", ik, "root", rk, True, pathlen=mid_len)
+    leaf = make("leaf", lk, "mid", ik, False, ou="Authenticator Attestation")
+    der = lambda c: c.public_bytes(serialization.Encoding.DER)  # noqa: E731
+    return lk, root, [der(leaf), der(mid)]
+
+
+@pytest.mark.parametrize("root_len, mid_len, want", [(0, None, False), (1, None, True), (None, 0, True), (None, None, True)])
+def test_path_length_constraints_are_held(root_len, mid_len, want):
+    lk, root, x5c = _pathlen_chain(root_len, mid_len)
+    challenge = os.urandom(32)
+    assert passkey.verify_registration(_x5c_reg(SoftAuthenticator(), x5c, lk, challenge), challenge, "x", roots=[root])["attestation"]["chain_verified"] is want
+    # The root sent inside x5c is held to the same rule.
+    from cryptography import x509
+
+    with_root = x5c + [root.public_bytes(serialization.Encoding.DER)]
+    assert passkey.verify_registration(_x5c_reg(SoftAuthenticator(), with_root, lk, challenge), challenge, "x", roots=[root])["attestation"]["chain_verified"] is want
+    assert isinstance(root, x509.Certificate)
+
+
+def test_a_key_swap_under_a_kept_credential_id_is_refused():
+    owner = SoftAuthenticator()
+    mine = owner.approver("laptop")
+    evil = SoftAuthenticator()
+    evil.credential_id = owner.credential_id
+    swapped = {**mine, "public_key": passkey.b64url(evil.cose())}
+    pin = {"engagement": "e1", "approvers": passkey.pinned_form([mine]), "scope_sha256": hashlib.sha256(DOC).hexdigest()}
+    assert passkey.key_changes([swapped], pin) == [f"REPLACES KEY of laptop ({mine['credential_id'][:12]})"]
+    assert passkey.key_changes([{**mine, "name": "renamed"}], pin) == []
+    assert passkey.key_changes([swapped], None) == []
+    passkey.write_pin("e1", [mine], pin["scope_sha256"])
+    with pytest.raises(passkey.PasskeyError, match="REPLACES KEY of laptop"):
+        passkey.check_scope(_scope([swapped]), DOC, owner.assertion(DOC), passkey.Settings(), moving=True)
+
+
+def test_only_a_passkey_that_stays_may_sign_a_change():
+    a, b = SoftAuthenticator(), SoftAuthenticator()
+    ea, eb = a.approver("a"), b.approver("b")
+    pin = {"engagement": "e1", "approvers": passkey.pinned_form([ea, eb]), "scope_sha256": ""}
+    assert [x["name"] for x in passkey.scope_signers([eb], pin)] == ["b"]
+    assert sorted(x["name"] for x in passkey.scope_signers([], pin)) == ["a", "b"]
+    assert passkey.scope_signers([SoftAuthenticator().approver("c")], pin) == []
+    assert passkey.scope_signers([ea], None) == [ea]
+    passkey.write_pin("e1", [ea, eb], "")
+    with pytest.raises(passkey.PasskeyError, match="not a listed approver"):
+        passkey.check_scope(_scope([eb]), DOC, a.assertion(DOC), passkey.Settings(), moving=True)
+    with pytest.raises(passkey.PasskeyError, match="no pinned passkey stays"):
+        passkey.check_scope(_scope([SoftAuthenticator().approver("c")]), DOC, a.assertion(DOC), passkey.Settings(), moving=True)
+
+
+def test_a_record_back_to_defaults_is_still_written():
+    from knight import audit
+
+    passkey.record_policy("e8", passkey.Settings("enterprise", True, True))
+    passkey.record_policy("e8", passkey.Settings())
+    assert [e["kind"] for e in audit.read("e8")] == ["passkey_policy", "passkey_policy_changed"]
+    audit.append("e7", "note", {})
+    passkey.record_policy("e7", passkey.Settings())
+    assert [e["kind"] for e in audit.read("e7")] == ["note"]
+
+
+def test_pin_moves_and_drops_are_recorded():
+    from knight import audit
+
+    a, b = SoftAuthenticator().approver("a"), SoftAuthenticator().approver("b")
+    passkey.write_pin("e6", [a], "1")
+    passkey.write_pin("e6", [a], "2")
+    passkey.write_pin("e6", [a, b], "3")
+    passkey.write_pin("e6", [], "")
+    kinds = [(e["kind"], e["data"]) for e in audit.read("e6")]
+    assert [k for k, _ in kinds] == ["passkey_pin_moved", "passkey_pin_dropped"]
+    assert kinds[0][1]["added"] == [f"b ({b['credential_id'][:12]})"] and kinds[0][1]["removed"] == []
+    assert sorted(kinds[1][1]["removed"]) == sorted([a["credential_id"], b["credential_id"]])
+
+
+def test_a_new_pin_beside_others_is_noted_once(capsys):
+    from knight import audit
+
+    passkey.write_pin("e1", [SoftAuthenticator().approver("a")], "1")
+    passkey.write_pin("e2", [SoftAuthenticator().approver("b")], "1")
+    passkey.note_fresh("e2", ["e1"])
+    assert [e["kind"] for e in audit.read("e2")] == ["passkey_fresh_engagement"]
+    assert capsys.readouterr().err.count("engagement e2 starts without the passkey pin that e1") == 1
