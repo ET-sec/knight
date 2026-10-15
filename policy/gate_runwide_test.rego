@@ -39,3 +39,40 @@ test_another_engagement_is_run_wide if run_wide_with(object.union(recon, {"engag
 test_a_closed_window_is_run_wide if run_wide_with(recon, scope, after_window)
 
 test_an_unsound_autonomy_block_is_run_wide if run_wide_with(recon, object.union(scope, {"autonomy": "everything"}), noon)
+
+two_entries := object.union(object.remove(scope, ["targets", "flagged_decoys"]), {"targets": ["juice-shop", "other-app"], "flagged_decoys": []})
+
+test_an_unproven_entry_beside_a_proven_one_counts if {
+	call := object.union(recon, {"target": "other-app"})
+	not allowed_with(call, two_entries)
+	not run_wide_with(call, two_entries, noon)
+	allowed_with(recon, two_entries)
+}
+
+test_a_single_unproven_entry_is_run_wide if {
+	one := object.union(object.remove(scope, ["targets", "flagged_decoys"]), {"targets": ["other-app"], "flagged_decoys": []})
+	run_wide_with(object.union(recon, {"target": "other-app"}), one, noon)
+}
+
+letter_address(p) := with_auth(object.union(object.remove(scope.authorization, ["address_proofs"]), {"address_proofs": {"203.0.113.10": p}}))
+
+test_an_address_whose_attested_range_failed_is_run_wide if {
+	call := object.union(recon, {"resolved_address": "203.0.113.10"})
+	s := letter_address({"attested": false, "range_failed": true, "reason": "203.0.113.0/24: the registry did not answer"})
+	not allowed_with(call, s)
+	run_wide_with(call, s, noon)
+}
+
+test_an_address_in_no_attested_range_counts if {
+	call := object.union(recon, {"resolved_address": "203.0.113.10"})
+	s := letter_address({"attested": false, "reason": "the address 203.0.113.10 is in no attested range"})
+	not allowed_with(call, s)
+	not run_wide_with(call, s, noon)
+}
+
+test_an_attested_address_is_never_run_wide_for_its_range if {
+	call := object.union(recon, {"resolved_address": "203.0.113.10"})
+	s := letter_address({"attested": true, "range": "203.0.113.0/24", "range_failed": true})
+	allowed_with(call, s)
+	not run_wide_with(call, s, noon)
+}

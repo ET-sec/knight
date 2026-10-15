@@ -428,7 +428,9 @@ class Prover:
             if holds(proof) and (proof.get("rdap") or _attest_only(ipaddress.ip_network(ip))):
                 return {"attested": True, "range": entry}
             reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
-        return {"attested": False, "reason": "; ".join(reasons)}
+        # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
+        # every address in them fails alike, so the gate reports it as the run's problem, never the target's.
+        return {"attested": False, "range_failed": True, "reason": "; ".join(reasons)}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
         """The proof for one scope entry, from this run's memory if checked within `recheck_after`.

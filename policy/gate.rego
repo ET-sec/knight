@@ -27,6 +27,7 @@ allow if {
 	target_in_scope
 	not target_excluded
 	not target_is_decoy
+	not target_translated
 	address_ok
 	in_window
 	autonomy_sound
@@ -251,11 +252,19 @@ canonical(t) := trim_suffix(lower(t), ".")
 
 target := canonical(input.target)
 
-is_ipv4(t) if regex.match(`^\d{1,3}(\.\d{1,3}){3}$`, t)
+# An address counts as one only when it also parses as a network. The
+# patterns alone let through text such as "172.30.0.5.:22", and every network
+# function then fails quietly on it, which skipped the exclusion and decoy
+# checks for a resolved address (decision 0016).
+is_ipv4(t) if {
+	regex.match(`^\d{1,3}(\.\d{1,3}){3}$`, t)
+	net.cidr_is_valid(concat("", [t, "/32"]))
+}
 
 is_ipv6(t) if {
 	contains(t, ":")
 	regex.match(`^[0-9a-f:.]+$`, t)
+	net.cidr_is_valid(concat("", [t, "/128"]))
 }
 
 is_ip(t) if is_ipv4(t)
@@ -378,6 +387,7 @@ address_ok if not "resolved_address" in object.keys(input)
 
 address_ok if {
 	a := resolved_address
+	not translated(a)
 	not address_excluded(a)
 	not address_is_decoy(a)
 	self_owned_address_ok(a)
@@ -411,6 +421,26 @@ address_is_decoy(a) if {
 	some e in data.scope.flagged_decoys
 	address_in_entry_or_resolved(e, a)
 }
+
+# An IPv6 address that carries an IPv4 address inside it (NAT64, the local
+# NAT64 prefix, 6to4, Teredo and the old IPv4-compatible form) reaches a host
+# the exclusion, decoy and scope checks would only recognise by that IPv4
+# address. Folding each form back to its IPv4 address would need bit work the
+# policy language lacks (6to4 and Teredo hide it mid-address, Teredo also
+# inverted), so such an address is refused in every mode, as a target and as
+# a resolved address; the operator scopes the IPv4 address itself. IPv4-mapped
+# addresses (::ffff:0:0/96) are not here: the network functions already read
+# them as their IPv4 address.
+translated_ranges := ["64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96"]
+
+translated(a) if {
+	is_ipv6(a)
+	some r in translated_ranges
+	net.cidr_contains(r, a)
+	not net.cidr_contains("::/127", a)
+}
+
+target_translated if translated(target)
 
 self_owned_address_ok(_) if auth.mode != "self_owned"
 
@@ -801,10 +831,29 @@ stop_lane if address_is_decoy(resolved_address)
 # stop_lane it only reports; it never grants anything.
 run_wide if not authorized
 
-# Only for a target the scope lists: a target outside it has no proof either, and that refusal is the target's.
+# The owner's proof is per scope entry, so a target could steer Knight to an
+# in-scope host whose proof failed. That refusal is the run's only when no
+# entry has a holding proof (which covers a scope with one entry); otherwise
+# it counts. A target outside the scope has no proof either, and that
+# refusal is the target's.
 run_wide if {
 	target_in_scope
 	not owner_proven
+	not some_entry_proven
+}
+
+some_entry_proven if {
+	some e in data.scope.targets
+	proof_holds(proof_for(e))
+}
+
+# An address inside an attested range whose own proof does not hold (a
+# registry outage, an owner mismatch) fails for every address in that range;
+# the harness marks it `range_failed`. An address in no attested range counts.
+run_wide if {
+	auth.mode == "letter"
+	address_proof(resolved_address).range_failed == true
+	not address_proof(resolved_address).attested == true
 }
 
 run_wide if not scope_lists_sound
@@ -823,6 +872,17 @@ deny contains msg if {
 	present("target")
 	target_is_decoy
 	msg := sprintf("target %q is flagged as a decoy, lane stops", [input.target])
+}
+
+deny contains msg if {
+	present("target")
+	target_translated
+	msg := sprintf("target %q carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself", [input.target])
+}
+
+deny contains msg if {
+	translated(resolved_address)
+	msg := sprintf("resolved address %q of %q carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself", [resolved_address, input.target])
 }
 
 deny contains msg if {

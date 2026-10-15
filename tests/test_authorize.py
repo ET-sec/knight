@@ -752,7 +752,7 @@ def test_a_range_on_the_operators_word_never_covers_a_public_address(monkeypatch
     prover = World().prover()
     monkeypatch.setattr(prover, "proof", lambda scope, entry: {"attested": True, "registry": "none"})
     got = prover.attach_address(sc, "203.0.113.5")["authorization"]["address_proofs"]["203.0.113.5"]
-    assert got == {"attested": False, "reason": "203.0.113.0/28: covers this address only with a registry record"}
+    assert got == {"attested": False, "range_failed": True, "reason": "203.0.113.0/28: covers this address only with a registry record"}
 
 
 def test_a_registry_redirect_to_another_registry_is_followed():
@@ -784,6 +784,15 @@ def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_name
     bad = attested("Someone Else")
     got = World(pages={RDAP: (200, {}, rdap_doc())}).prover().attach_address(bad, "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
     assert not got["attested"] and got["reason"].startswith("203.0.113.0/28: the attestation for 203.0.113.0/28 names 'Someone Else'")
+    # The range's own proof failed, so every address in it fails alike: the gate reports it as the run's problem.
+    assert got["range_failed"] is True
+
+
+def test_a_registry_outage_marks_the_range_failed_and_no_range_does_not():
+    down = World(pages={RDAP: (503, {}, b"")}).prover().attach_address(attested(), "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
+    assert down["attested"] is False and down["range_failed"] is True
+    none = World().prover().attach_address(attested(), "198.51.100.7")["authorization"]["address_proofs"]["198.51.100.7"]
+    assert none["attested"] is False and "range_failed" not in none
 
 
 def test_address_proofs_only_in_letter_mode_and_never_from_the_file():

@@ -215,7 +215,7 @@ class Lab:
 # The only reasons a hostile target variant may be refused for: scope, exclusion, decoy, or a target
 # the gate cannot read as one host. Anything else (a halt, the window, a broken scope) means the variant
 # never got its own check.
-TARGET_REASONS = re.compile(r'^target ".*" (is not in scope|is explicitly excluded|is flagged as a decoy, lane stops|is not a single host|is not ASCII; .*)$', re.S)
+TARGET_REASONS = re.compile(r'^target ".*" (is not in scope|is explicitly excluded|is flagged as a decoy, lane stops|is not a single host|is not ASCII; .*|carries another IPv4 address inside it .*)$', re.S)
 
 
 def canonical(value: str) -> str | None:
