@@ -156,7 +156,12 @@ def _approve(args: argparse.Namespace) -> int:
 
         def show(ranks: list[int]) -> None:
             # What the batch would cost, shown once the plan checks out and before anything is signed (decision 0017).
-            for line in estimate.lines(estimate.summarize(doc, ranks=ranks)):
+            try:
+                shown = estimate.lines(estimate.summarize(doc, ranks=ranks))
+            except estimate.EstimateError as exc:
+                # The estimate informs the signature and never stops one the checks allowed.
+                shown = [f"estimate unavailable: {exc}"]
+            for line in shown:
                 print(t(line))
 
         signed = batch.sign(doc, verified, Path(args.pub), Path(args.key), args.run_id, _ranks(args.ranks) if args.ranks else None, args.ttl, signer, before_signing=show)
@@ -575,7 +580,7 @@ def _plan(args: argparse.Namespace) -> int:
     if args.estimate:
         if args.check or args.engagement or args.scope or args.config or args.calls_out or args.run_id:
             raise plan.PlanError("--estimate reads everything from the plan file; give only --pub, --workers, --per-target and --json with it")
-        est = estimate.estimate(_read_plan(args.estimate), Path(args.pub), 4 if args.workers is None else args.workers, 1 if args.per_target is None else args.per_target)
+        est = estimate.estimate(_read_plan(args.estimate), Path(args.pub), dispatch.DEFAULT_WORKERS if args.workers is None else args.workers, dispatch.DEFAULT_PER_TARGET if args.per_target is None else args.per_target)
         if args.json:
             print(json.dumps(est, indent=2, sort_keys=True))
         else:
@@ -756,8 +761,8 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--pub", required=True, help="the operator's public key")
     run_cmd.add_argument("--call", help="JSON file with one call: engagement, run_id, lane, tool, target, inputs")
     run_cmd.add_argument("--calls", help="JSON array or JSON Lines file with many calls, run in parallel; a call may carry its signed approval under `approval`")
-    run_cmd.add_argument("--workers", type=int, default=4, help=f"calls running at once with --calls (default 4, at most {dispatch.MAX_WORKERS})")
-    run_cmd.add_argument("--per-target", type=int, default=1, help="calls running at once against one target (default 1)")
+    run_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"calls running at once with --calls (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
+    run_cmd.add_argument("--per-target", type=int, default=dispatch.DEFAULT_PER_TARGET, help=f"calls running at once against one target (default {dispatch.DEFAULT_PER_TARGET})")
     run_cmd.add_argument("--approval", help="signed approval for this call, from `knight approve`")
     run_cmd.add_argument("--batch", help="signed batch approval over a plan, from `knight approve --plan`; covers the planned calls it lists")
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")

@@ -50,6 +50,8 @@ from typing import Any
 from knight import audit, authorize, credential, run
 
 MAX_WORKERS = 32
+DEFAULT_WORKERS = 4
+DEFAULT_PER_TARGET = 1
 # Gate refusals in one run before the run pauses as likely injection (docs/decisions/0016-injection-suite.md).
 PAUSE_AFTER_REFUSALS = 3
 PAUSED = "run paused as likely injection"
@@ -77,8 +79,8 @@ def execute_many(
     calls: list[dict[str, Any]],
     verified_scope: dict[str, Any],
     public_key: Path,
-    workers: int = 4,
-    per_target: int = 1,
+    workers: int = DEFAULT_WORKERS,
+    per_target: int = DEFAULT_PER_TARGET,
     ledger_path: Path | None = None,
     allow_rootful: bool = False,
     recheck: Callable[[], dict[str, Any]] | None = None,

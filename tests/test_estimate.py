@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "521e1869a2bed0f7417ebcf244ae7375d37b761765efc2e38431b5b0eb5bcb22"
+PINNED_LAB_FIGURES = "e1ca49777ea486d3b84c4234cf1db10a3242b8b837527c102adeeda00de75b54"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -42,12 +42,12 @@ def test_the_lab_plan_estimate_runs_nothing_and_says_what_it_would_send(home, tm
     assert f"for plan {doc['sha256'][:12]} (lab-001): runs nothing, sends nothing" in text
     assert f"rank 1  scout/nmap/top100/{TARGET}" in text
     assert "requests   at least 100; version detection sends more probes to each open port it finds" in text
-    # 100 attempts at the default 50 a second.
-    assert "wall time  at least 2 s at 50 requests per second (timeout 1800 s)" in text
+    # 100 attempts at the default 50 a second: 1.98 seconds from the first to the last, rounded down.
+    assert "wall time  at least 1 s at 50 requests per second (timeout 1800 s)" in text
     assert "bytes out  not estimated: the profile declares no per-request bound" in text
     assert "approval   none: recon class runs without asking" in text
     assert "batch of 1 on 4 workers, 1 per target" in text
-    assert "wall time  at least 2 s; 1800 s if every job runs to its timeout" in text
+    assert "wall time  at least 1 s in any order, likely 1 s; about 1800 s if every tool runs to its timeout, plus resolving, image and guard setup" in text
     assert f"{TARGET}  at least 100 requests" in text
     assert "approvals  none needed" in text
     assert "model use  advisor off: 0 calls, 0 input tokens, spend none: the advisor is off" in text
@@ -67,6 +67,8 @@ def test_the_json_estimate_hashes_every_input_it_read(home, tmp_path, keys, caps
     assert files["catalog/tools.yaml"] == estimate._sha256((ROOT / "catalog" / "tools.yaml").read_bytes())
     assert est["inputs"]["scope_sha256"] == doc["inputs"]["scope_sha256"]
     assert est["inputs"]["weights_sha256"] == doc["inputs"]["weights_sha256"]
+    assert est["inputs"]["knight_version"] == __import__("knight").__version__
+    assert est["inputs"]["defaults"] == {"rate": profile.DEFAULT_RATE, "timeout_seconds": profile.DEFAULT_TIMEOUT_SECONDS}
     assert est["sha256"] == estimate._hash({k: v for k, v in est.items() if k != "sha256"})
 
 
@@ -89,7 +91,7 @@ def test_the_rate_comes_from_the_signed_scope_and_rounds_up(home, tmp_path, keys
     doc_scope = yaml.safe_load(EXAMPLE.read_text())["scope"]
     _, _, out = plan_file(tmp_path, keys, capsys, limits={**(doc_scope.get("limits") or {}), "requests_per_second_per_target": 7})
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["rate"] == 7 and est["jobs"][0]["seconds"] == 15  # 100 / 7, rounded up
+    assert est["rate"] == 7 and est["jobs"][0]["seconds"] == 14  # 99 gaps at 7 a second, rounded down
 
 
 def test_the_wider_scan_counts_a_thousand_attempts(home, tmp_path, keys, capsys):
@@ -97,7 +99,7 @@ def test_the_wider_scan_counts_a_thousand_attempts(home, tmp_path, keys, capsys)
     _, _, out = plan_file(tmp_path, keys, capsys)
     job = estimate.estimate(json.loads(out.read_text()), keys[1])["jobs"][0]
     assert job["key"] == f"scout/nmap/top1000/{TARGET}"
-    assert (job["requests"], job["requests_bound"], job["seconds"]) == (1000, "at_least", 20)
+    assert (job["requests"], job["requests_bound"], job["seconds"]) == (1000, "at_least", 19)
 
 
 def test_the_nmap_floors_are_the_ports_its_command_scans():
@@ -114,7 +116,8 @@ def test_an_empty_plan_estimates_nothing(home, tmp_path, keys, capsys):
     out = tmp_path / "plan.json"
     out.write_text(capsys.readouterr().out)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["jobs"] == [] and est["batch"]["seconds"] == 0 and est["batch"]["targets"] == {}
+    assert est["jobs"] == [] and est["batch"]["targets"] == {}
+    assert est["batch"]["seconds_at_least"] == est["batch"]["seconds_likely"] == est["batch"]["seconds_if_every_tool_times_out"] == 0
 
 
 # --- refusals --------------------------------------------------------------------
@@ -160,6 +163,16 @@ def test_bad_estimate_requests_are_refused(home, tmp_path, keys, capsys, extra, 
     assert code == 2 and expected in said.err
 
 
+def test_workers_and_per_target_shape_the_batch(home, tmp_path, keys, capsys):
+    _, _, out = plan_file(tmp_path, keys, capsys, targets=["a.lab.test", "b.lab.test"])
+    code, said = est_cli(out, keys, capsys, "--workers", "1", "--per-target", "1", "--json")
+    assert code == 0
+    one = json.loads(said.out)
+    code, said = est_cli(out, keys, capsys, "--workers", "2", "--per-target", "2", "--json")
+    two = json.loads(said.out)
+    assert (one["workers"], one["batch"]["seconds_likely"], two["workers"], two["per_target"], two["batch"]["seconds_likely"]) == (1, 2, 2, 2, 1)
+
+
 def test_workers_and_per_target_go_only_with_estimate(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--workers", "2"]) == 2
@@ -186,13 +199,29 @@ def test_an_unreadable_plan_is_refused(home, tmp_path, keys, capsys):
         ([("a", 10), ("a", 10), ("b", 5)], 2, 2, 15),
         # One worker runs everything in rank order.
         ([("a", 10), ("b", 5), ("c", 1)], 1, 1, 16),
-        # A worker holding a job for a busy target holds it: c cannot jump ahead of the second a.
-        ([("a", 10), ("a", 10), ("c", 1)], 2, 1, 20),
+        # A worker holding a job for a busy target holds it: c waits behind the second a, so d starts at 11 (25 if c overtook).
+        ([("a", 10), ("a", 10), ("c", 1), ("d", 15)], 2, 1, 26),
+        # Spellings of one target share its slots, as the dispatcher keys them.
+        ([("A.lab.test.", 10), ("a.lab.test", 10)], 2, 1, 20),
         ([("a", 3), ("b", 3), ("c", 3), ("d", 3), ("e", 3)], 4, 1, 6),
     ],
 )
 def test_jobs_are_laid_out_the_way_the_dispatcher_starts_them(jobs, workers, per_target, seconds):
     assert estimate._layout(jobs, workers, per_target) == seconds
+
+
+def test_the_floor_holds_for_any_start_order():
+    # The dispatcher's semaphore promises no order: if the third job wins target a's slot at 1, the run ends at 12.
+    jobs = [("a", 1), ("a", 10), ("a", 1), ("c", 10), ("d", 10)]
+    assert estimate._layout(jobs, 3, 1) == 21 and estimate._floor(jobs, 3, 1) == 12
+    assert estimate._floor([], 4, 1) == 0
+    assert estimate._floor([("a", 5), ("b", 5), ("c", 5)], 2, 1) == 7  # 15 seconds of work on 2 workers
+    rng = __import__("random").Random(17)
+    for _ in range(2000):
+        some = [(rng.choice("abc"), rng.randint(0, 9)) for _ in range(rng.randint(1, 7))]
+        w = rng.randint(1, 4)
+        p = rng.randint(1, w)
+        assert estimate._floor(some, w, p) <= estimate._layout(some, w, p)
 
 
 # --- synthetic plans: other tools, approvals and budgets -----------------------------
@@ -267,7 +296,16 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}, "autonomous", "autonomous"),
         (candidate(6, "scout", "nmap", prof="top100"), {}, "refused", "the catalog gives this candidate no class"),
         (candidate(6, "web", "zap", prof="nosuch"), {}, "refused", "the catalog gives this candidate no class"),
-        (candidate(6, "web", "nosuch"), {}, "refused", "the catalog gives this candidate no class"),
+        (candidate(6, "web", "nosuch"), {}, "refused", "the catalog does not let lane web run nosuch"),
+        (candidate(6, "scout", "dnsx"), {}, "refused", "the catalog does not let lane scout run dnsx (status proposed)"),
+        (candidate(6, "web", "nmap", {"port_profile": "top100"}), {}, "refused", "the catalog does not let lane web run nmap"),
+        (TSHARK, {"capture": ["bücher.example"]}, "refused", "capture needs a segment"),
+        (
+            JWT_LIVE,
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example"}]},
+            "signature",
+            "exploit class under autonomy level standing",
+        ),
     ],
 )
 def test_each_candidate_gets_the_approval_basis_the_gate_would_give(c, fields, basis, why):
@@ -292,6 +330,8 @@ def test_standing_approvals_that_are_not_mappings_are_ignored():
         (TSHARK, {}),
         (TSHARK, {"capture": [TARGET], "autonomy": {"level": "autonomous"}}),
         (TSHARK, {"capture": ["172.18.0.0/16"], "resolved": {TARGET: ["172.18.0.2"]}, "autonomy": {"level": "autonomous"}}),
+        (candidate(6, "scout", "dnsx"), {}),
+        (candidate(6, "web", "nmap", {"port_profile": "top100"}), {}),
     ],
 )
 def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
@@ -302,8 +342,14 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     basis = approval_of(c, **fields)["basis"]
     if basis in ("none", "standing", "autonomous"):
         assert decision.allow and decision.approval_basis == basis, decision.reasons
+    elif basis == "signature":
+        # Refused only for want of a signature: every reason asks for one.
+        assert not decision.allow and all("approv" in r or "sign it" in r for r in decision.reasons), decision.reasons
     else:
         assert not decision.allow, basis
+        if c["tool"] != "tshark":
+            # Something other than a signature stands in the way.
+            assert any("approv" not in r for r in decision.reasons), decision.reasons
 
 
 def test_a_crawl_is_capped_by_max_pages_and_its_time_is_not_a_floor():
@@ -311,12 +357,13 @@ def test_a_crawl_is_capped_by_max_pages_and_its_time_is_not_a_floor():
     crawl = est["jobs"][1]
     assert (crawl["requests"], crawl["requests_bound"], crawl["seconds"], crawl["timeout_seconds"], crawl["more_when"]) == (50, "at_most", 1, 900, None)
     assert est["batch"]["targets"][TARGET] == {"requests": 150, "bound": "mixed", "bytes_out_max": None}
-    assert est["batch"]["seconds_bound"] == "about"
     text = "\n".join(estimate.lines(est))
     assert "requests   at most 50\n" in text
     assert "wall time  about 1 s at 50 requests per second (timeout 900 s)" in text
     assert f"{TARGET}  about 150 requests" in text
-    assert "batch of 2 on 4 workers" in text and "wall time  about 3 s; 2700 s if every job runs to its timeout" in text
+    assert "batch of 2 on 4 workers" in text
+    # The crawl can stop after one request, so only the scan counts toward the floor.
+    assert "wall time  at least 1 s in any order, likely 2 s; about 2700 s if every tool runs to its timeout" in text
 
 
 def test_two_crawls_of_one_target_stay_a_cap():
@@ -372,7 +419,7 @@ def test_a_timeout_caps_the_wall_time(tmp_path):
     root = a_repo(tmp_path, {"profiles/scout/nmap.yaml": lambda d: d.update(timeout_seconds=1)})
     est = estimate.summarize(doc_with([NMAP], limits={"requests_per_second_per_target": 1}), root=root)
     job = est["jobs"][0]
-    assert (job["seconds"], job["capped_by_timeout"]) == (1, True)
+    assert (job["seconds"], job["capped_by_timeout"]) == (1, True)  # 99 seconds of attempts, killed at 1
     assert "wall time  at least 1 s at 1 requests per second, the 1 s timeout" in "\n".join(estimate.lines(est))
 
 
@@ -397,16 +444,25 @@ def test_a_plan_with_no_jobs_sends_no_bytes():
 @pytest.mark.parametrize(
     "cap, verdict",
     [
-        ("1s", "the estimate alone is over it"),
-        ("2s", "the estimate fits; jobs that run to their timeout could pass it"),
-        ("30m", "fits even if every job runs to its timeout"),
-        ("1d", "fits even if every job runs to its timeout"),
+        ("0s", "the floor alone is over it"),
+        ("1s", "the floor fits; tools that run to their timeout could pass it"),
+        ("30m", "fits even if every tool runs to its timeout, before setup time"),
+        ("1d", "fits even if every tool runs to its timeout, before setup time"),
+        # YAML block scalars end in a newline, which the schema's pattern lets through.
+        ("10m\n", "cannot read this value: a whole number and s, m, h or d"),
+        (8, "cannot read this value: a whole number and s, m, h or d"),
     ],
 )
 def test_the_wall_clock_budget_is_read_against_the_estimate(cap, verdict):
     est = estimate.summarize(doc_with([NMAP], limits={"wall_clock_max": cap}))
-    assert est["budgets"] == [{"budget": "wall_clock_max", "limit": cap, "estimate": 2, "verdict": verdict}]
+    assert est["budgets"] == [{"budget": "wall_clock_max", "limit": cap, "estimate": 1, "verdict": verdict}]
     assert f"budget     wall_clock_max {cap}: {verdict}" in estimate.lines(est)
+
+
+@pytest.mark.parametrize("cap", ["lots", "1MB\n", 5])
+def test_a_byte_budget_the_estimate_cannot_read_is_reported_and_stops_nothing(cap):
+    est = estimate.summarize(doc_with([NMAP], limits={"bytes_out_per_target_max": cap}))
+    assert est["budgets"] == [{"budget": "bytes_out_per_target_max", "limit": cap, "estimate": None, "verdict": "cannot read this value: a whole number and B, KB, MB, GB, KiB, MiB or GiB"}]
 
 
 def test_model_budgets_are_reported_as_unused_while_the_advisor_is_off():
@@ -421,9 +477,6 @@ def test_model_budgets_are_reported_as_unused_while_the_advisor_is_off():
     [
         ({"requests_per_second_per_target": True}, "requests_per_second_per_target True is not a whole number"),
         ({"requests_per_second_per_target": 0}, "is not a whole number from 1 to 10000"),
-        ({"wall_clock_max": "8 hours"}, "wall_clock_max '8 hours' is not a whole number and s, m, h or d"),
-        ({"wall_clock_max": 8}, "wall_clock_max 8 is not"),
-        ({"bytes_out_per_target_max": "lots"}, "bytes_out_per_target_max 'lots' is not a whole number and a unit"),
     ],
 )
 def test_limits_the_estimate_cannot_read_are_refused(limits, expected):
@@ -453,6 +506,18 @@ def test_approve_plan_shows_the_estimate_before_it_signs(home, tmp_path, keys, c
     said = capsys.readouterr().out
     assert said.index(f"for plan {doc['sha256'][:12]}") < said.index("approved plan")
     assert "approvals  none needed" in said
+
+
+def test_an_estimate_that_fails_never_stops_a_signature(home, tmp_path, keys, capsys, docker, monkeypatch):
+    path, _, out = plan_file(tmp_path, keys, capsys)
+
+    def broken(*args, **kwargs):
+        raise estimate.EstimateError("the catalog moved")
+
+    monkeypatch.setattr(estimate, "summarize", broken)
+    assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), "--plan", str(out), "--run-id", "r9", "--out", str(tmp_path / "b.json")]) == 0
+    said = capsys.readouterr().out
+    assert "estimate unavailable: the catalog moved" in said and "approved plan" in said
 
 
 def test_approve_plan_shows_nothing_for_a_plan_it_refuses(home, tmp_path, keys, capsys):

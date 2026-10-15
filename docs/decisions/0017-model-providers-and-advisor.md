@@ -77,10 +77,10 @@ The owner settled these on 2026-10-15. Facts this record relies on were checked 
    - **Expected wall time.** The request count divided by `requests_per_second_per_target` from the scope, capped by the profile's `timeout_seconds`, then laid out on the worker pool (`--workers` and `--per-target` as the run would use them) to give a total for the batch.
    - **Bytes out.** Printed only when a profile declares a per-request bound; otherwise "not estimated".
    - **Model use.** When the advisor is on: the number of advisor calls, an input token estimate from the size of the typed state at a fixed bytes-per-token ratio printed beside it, and spend only when the user has put prices in `knight.toml`. Knight ships no prices, since they change.
-   - **Approvals.** Which candidates are exploit or capture class, which carry a never-auto effect, and how each would be approved under the scope's autonomy level (signature, batch, standing, autonomous).
+   - **Approvals.** Which candidates are exploit or capture class, which carry a never-auto effect, and how each would be approved under the scope's autonomy level (signature, batch, standing, autonomous). As built, `signature` covers one call or a plan batch, `none` is free class work, and `refused` names a candidate the gate would refuse whatever is signed (a tool the catalog does not let that lane run, no class, or capture with no segment).
    - The output lists the hashes of every input it used (the plan, the profiles, the scope's limits, the weights), so two people get the same estimate from the same files. `knight approve --plan` shows the same summary before the touch.
 
-10. **Model budgets come in three shapes, because people pay for models in different ways.** The scope's `limits` block takes whichever fits (planned fields; nothing reads them yet):
+10. **Model budgets come in three shapes, because people pay for models in different ways.** The scope's `limits` block takes whichever fits (planned fields; `knight plan --estimate` reports them and nothing enforces them yet):
     - `model_usd_max`, with `model_usd_warn`: a dollar cap, for pay-per-token API keys. Knight computes spend only from prices the user puts in `knight.toml`.
     - `tokens_max`: a token cap, for any provider that reports usage.
     - `model_requests_per_window` (`requests` and a `window` such as `5h`): a request cap per time window, for plans billed or limited by usage windows or rate limits.

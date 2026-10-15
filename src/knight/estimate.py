@@ -12,16 +12,18 @@ For each candidate and for the plan it reports:
   floor per mode (nmap `top100` sends at least 100 connection attempts) or
   the input that caps the requests (a crawl sends at most `max_pages`)
 - wall time: the requests at the scope's `requests_per_second_per_target`,
-  rounded up to whole seconds and capped by the profile's timeout, then laid
-  out on the worker pool the way the dispatcher starts calls (rank order, one
-  worker per call, `per_target` calls at once against one target)
+  in whole seconds and capped by the profile's timeout, then for the batch a
+  floor no start order can beat and the likely figure when calls start the
+  way the dispatcher hands them out (rank order, one worker per call,
+  `per_target` calls at once against one target)
 - bytes out, only when the profile bounds both the requests and the bytes of
   each request
 - model use: none while the advisor is off, which is the only state a plan
   can hold until the advisor is built
 - approvals: each candidate's class and never-auto effects from the catalog,
   and how the scope's autonomy level would approve it
-- every budget the scope's `limits` set, against the figures above
+- the budgets it can read from the scope's `limits` (the model budgets,
+  `wall_clock_max` and `bytes_out_per_target_max`), against the figures above
 
 The approval basis is the planner's reading of the gate's rules
 (policy/gate.rego), like the ranking in plan.py: it tells the operator what
@@ -39,12 +41,13 @@ from typing import Any
 
 import yaml
 
-from knight import dispatch, plan, profile
+from knight import __version__, dispatch, plan, profile
 from knight.gate import repo_root
 
 FORMAT = "knight-estimate/1"
 FREE_CLASSES = ("recon", "scan", "analyze", "verify")
 GATED_CLASSES = ("exploit", "capture")
+RUNNABLE = ("current", "deprecated")
 DURATION = re.compile(r"([0-9]+)([smhd])")
 SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 SIZE = re.compile(r"([0-9]+)(B|KB|MB|GB|KiB|MiB|GiB)")
@@ -64,7 +67,7 @@ def _hash(value: Any) -> str:
     return _sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
 
 
-def estimate(doc: Any, pub: Path, workers: int = 4, per_target: int = 1, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
+def estimate(doc: Any, pub: Path, workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
     """The estimate for a recorded plan, after checking that it reproduces and is current."""
     problems = plan.check(doc, pub)
     if problems:
@@ -78,7 +81,7 @@ def estimate(doc: Any, pub: Path, workers: int = 4, per_target: int = 1, ranks: 
     return summarize(doc, workers, per_target, ranks, root)
 
 
-def summarize(doc: dict[str, Any], workers: int = 4, per_target: int = 1, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
+def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
     """The estimate for a plan already checked. A pure function of the plan, the profiles and the catalog."""
     if not 1 <= workers <= dispatch.MAX_WORKERS:
         raise EstimateError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
@@ -125,6 +128,9 @@ def summarize(doc: dict[str, Any], workers: int = 4, per_target: int = 1, ranks:
             "scope_limits_sha256": _hash({k: sc.get(k) for k in ("limits", "autonomy", "standing_approvals", "capture")}),
             "weights_sha256": doc["inputs"]["weights_sha256"],
             "files": dict(sorted(files.items())),
+            # Values in code that shape the figures, so two estimates show they used the same ones.
+            "knight_version": __version__,
+            "defaults": {"rate": profile.DEFAULT_RATE, "timeout_seconds": profile.DEFAULT_TIMEOUT_SECONDS},
         },
     }
     return {**body, "sha256": _hash(body)}
@@ -137,7 +143,9 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
     else:
         requests, bound = values[est["requests_at_most"]], "at_most"
     timeout = prof.timeout_seconds
-    paced = -(-requests // rate)
+    # N requests at R a second span (N - 1) / R seconds from the first to the last, so a floor rounds that down.
+    # A cap is a pace, not a bound, so it rounds up.
+    paced = (requests - 1) // rate if bound == "at_least" else -(-requests // rate)
     per_request = est.get("bytes_out_per_request_max")
     return {
         "rank": c["rank"],
@@ -155,25 +163,38 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
 
 
 def _layout(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
-    """Seconds until the last job ends, started the way dispatch.execute_many starts them.
+    """Seconds until the last job ends if the jobs start in the order dispatch.execute_many hands them out.
 
     The jobs come in rank order. The worker free soonest takes the next job
     and holds it, waiting if needed, until one of its target's `per_target`
-    slots is free, so a later job never overtakes an earlier one on the same
-    target. Equal times go to the lower worker number, so the answer never
-    depends on anything but the inputs.
+    slots is free, and here the waiting jobs get the slot in the order they
+    were taken. The dispatcher's semaphore promises no such order, so this is
+    the likely figure; `_floor` is the one that holds for any order. Targets
+    are keyed as the dispatcher keys them, and equal times go to the lower
+    worker number, so the answer depends on nothing but the inputs.
     """
     free = [(0, w) for w in range(min(workers, len(jobs)))]
     slots: dict[str, list[int]] = {}
     end = 0
     for target, seconds in jobs:
         ready, w = heapq.heappop(free)
-        heap = slots.setdefault(target, [0] * per_target)
+        heap = slots.setdefault(dispatch._key({"target": target}), [0] * per_target)
         finish = max(ready, heapq.heappop(heap)) + seconds
         heapq.heappush(heap, finish)
         heapq.heappush(free, (finish, w))
         end = max(end, finish)
     return end
+
+
+def _floor(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
+    """Whole seconds no start order can beat: the longest job, the work shared by the workers, and each target's work shared by its slots."""
+    if not jobs:
+        return 0
+    per: dict[str, int] = {}
+    for target, seconds in jobs:
+        key = dispatch._key({"target": target})
+        per[key] = per.get(key, 0) + seconds
+    return max(max(s for _, s in jobs), sum(s for _, s in jobs) // min(workers, len(jobs)), max(per.values()) // per_target)
 
 
 def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[str, Any]:
@@ -189,13 +210,13 @@ def _batch(jobs: list[dict[str, Any]], workers: int, per_target: int) -> dict[st
         t: {"requests": r["requests"], "bound": r["bounds"].pop() if len(r["bounds"]) == 1 else "mixed", "bytes_out_max": r["bytes_out_max"]}
         for t, r in sorted(per.items())
     }
-    bounds = {j["requests_bound"] for j in jobs}
     return {
         "targets": targets,
-        "seconds": _layout([(j["target"], j["seconds"]) for j in jobs], workers, per_target),
-        # A floor only when every job's count is one; a capped crawl can finish sooner than its pace.
-        "seconds_bound": "at_least" if bounds <= {"at_least"} else "about",
-        "seconds_if_every_job_times_out": _layout([(j["target"], j["timeout_seconds"]) for j in jobs], workers, per_target),
+        # Only floors give a floor: a capped crawl can stop after one request.
+        "seconds_at_least": _floor([(j["target"], j["seconds"]) for j in jobs if j["requests_bound"] == "at_least"], workers, per_target),
+        "seconds_likely": _layout([(j["target"], j["seconds"]) for j in jobs], workers, per_target),
+        # The tool timeouts only: resolving a name, building or pulling an image and starting the guard come on top.
+        "seconds_if_every_tool_times_out": _layout([(j["target"], j["timeout_seconds"]) for j in jobs], workers, per_target),
         "approvals_needed": [j["rank"] for j in jobs if j["approval"]["basis"] == "signature"],
     }
 
@@ -211,10 +232,13 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     level = autonomy.get("level", "ask")
     uncovered = [e for e in effects if e not in (autonomy.get("allow_never_auto") or [])]
     out = {"class": cls, "never_auto": effects, "uncovered": uncovered, "level": level}
+    # The gate's tool_runnable and lane_may_use_tool come first: a proposed or retired tool, or a lane it does not serve, is refused.
+    if tool.get("status") not in RUNNABLE or c["lane"] not in (tool.get("lanes") or []):
+        return out | {"basis": "refused", "why": f"the catalog does not let lane {c['lane']} run {c['tool']} (status {tool.get('status')})"}
     if cls not in FREE_CLASSES + GATED_CLASSES:
         return out | {"basis": "refused", "why": "the catalog gives this candidate no class, so the gate refuses it"}
     # The gate's `matches`: a segment names the target by spelling or holds its address, with no lookup in `resolved`.
-    if cls == "capture" and not any(isinstance(s, str) and plan._matches(c["target"], [s]) for s in sc.get("capture") or []):
+    if cls == "capture" and not any(isinstance(s, str) and s.isascii() and plan._matches(c["target"], [s]) for s in sc.get("capture") or []):
         return out | {"basis": "refused", "why": "capture needs a segment listed under capture in the scope, and none holds this target"}
     if uncovered:
         return out | {"basis": "signature", "why": f"never-auto effects the scope does not lift: {', '.join(uncovered)}"}
@@ -234,30 +258,41 @@ def _standing(s: Any, c: dict[str, Any], sc: dict[str, Any]) -> bool:
         and s.get("tool") == c["tool"]
         and s.get("profile", "") == (c.get("profile") or "")
         and isinstance(s.get("target"), str)
+        # The gate's `matches` skips an entry that is not ASCII.
+        and s["target"].isascii()
         and plan._matches(c["target"], [s["target"]])
     )
 
 
 def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every budget the scope sets, against the estimate. Planned budgets are reported here before anything enforces them."""
+    """The budgets the estimate can read, against its figures: the model budgets, wall_clock_max and bytes_out_per_target_max.
+
+    Nothing enforces them yet. A value the estimate cannot read is reported as such and never stops the estimate,
+    so a scope that signs today still signs.
+    """
     out = [{"budget": k, "limit": limits[k], "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it"} for k in MODEL_BUDGETS if k in limits]
     if "wall_clock_max" in limits:
-        cap = _duration(limits["wall_clock_max"])
-        floor, longest = batch["seconds"], batch["seconds_if_every_job_times_out"]
-        if floor > cap:
-            verdict = "the estimate alone is over it"
+        cap = _parse(DURATION, SECONDS, limits["wall_clock_max"])
+        floor, longest = batch["seconds_at_least"], batch["seconds_if_every_tool_times_out"]
+        if cap is None:
+            verdict = "cannot read this value: a whole number and s, m, h or d"
+        elif floor > cap:
+            verdict = "the floor alone is over it"
         elif longest <= cap:
-            verdict = "fits even if every job runs to its timeout"
+            verdict = "fits even if every tool runs to its timeout, before setup time"
         else:
-            verdict = "the estimate fits; jobs that run to their timeout could pass it"
+            verdict = "the floor fits; tools that run to their timeout could pass it"
         out.append({"budget": "wall_clock_max", "limit": limits["wall_clock_max"], "estimate": floor, "verdict": verdict})
     if "bytes_out_per_target_max" in limits:
-        cap = _size(limits["bytes_out_per_target_max"])
+        cap = _parse(SIZE, BYTES, limits["bytes_out_per_target_max"])
         rows = batch["targets"]
-        if not jobs:
+        most = None
+        if cap is None:
+            verdict = "cannot read this value: a whole number and B, KB, MB, GB, KiB, MiB or GiB"
+        elif not jobs:
             verdict, most = "no jobs, so nothing is sent", 0
         elif any(r["bytes_out_max"] is None for r in rows.values()):
-            verdict, most = "not estimated: a profile in this plan declares no per-request bound", None
+            verdict = "not estimated: a profile in this plan declares no per-request bound"
         else:
             most = max(r["bytes_out_max"] for r in rows.values())
             verdict = "fits for every target" if most <= cap else "a target's bound is over it"
@@ -265,18 +300,9 @@ def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str
     return out
 
 
-def _duration(text: Any) -> int:
-    m = DURATION.fullmatch(text) if isinstance(text, str) else None
-    if m is None:
-        raise EstimateError(f"scope limits.wall_clock_max {text!r} is not a whole number and s, m, h or d")
-    return int(m.group(1)) * SECONDS[m.group(2)]
-
-
-def _size(text: Any) -> int:
-    m = SIZE.fullmatch(text) if isinstance(text, str) else None
-    if m is None:
-        raise EstimateError(f"scope limits.bytes_out_per_target_max {text!r} is not a whole number and a unit")
-    return int(m.group(1)) * BYTES[m.group(2)]
+def _parse(pattern: re.Pattern[str], units: dict[str, int], text: Any) -> int | None:
+    m = pattern.fullmatch(text) if isinstance(text, str) else None
+    return int(m.group(1)) * units[m.group(2)] if m else None
 
 
 def lines(est: dict[str, Any]) -> list[str]:
@@ -294,7 +320,7 @@ def lines(est: dict[str, Any]) -> list[str]:
         out.append(f"    approval   {a['basis']}: {a['why']}")
     b = est["batch"]
     out.append(f"batch of {len(est['jobs'])} on {est['workers']} workers, {est['per_target']} per target")
-    out.append(f"  wall time  {'at least' if b['seconds_bound'] == 'at_least' else 'about'} {b['seconds']} s; {b['seconds_if_every_job_times_out']} s if every job runs to its timeout")
+    out.append(f"  wall time  at least {b['seconds_at_least']} s in any order, likely {b['seconds_likely']} s; about {b['seconds_if_every_tool_times_out']} s if every tool runs to its timeout, plus resolving, image and guard setup")
     for target, row in b["targets"].items():
         out.append(f"  {target}  {_bound(row['bound'])} {row['requests']} requests; bytes out {_bytes(row['bytes_out_max'])}")
     needed = ", ".join(str(r) for r in b["approvals_needed"])

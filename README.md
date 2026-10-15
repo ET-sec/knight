@@ -125,7 +125,7 @@ record: ~/.knight/plans/lab-001/<plan sha256>-<inputs hash>.json
 
 `knight plan --check <that record> --pub op.pub` recomputes it from the inputs stored inside and, when this machine holds the engagement's audit chain, compares its graph and jobs done with it; `reproduces` prints only if everything matches.
 
-`knight plan --estimate <that record> --pub op.pub` says what the plan would cost before anything runs: at least 100 connection attempts for the top 100 scan, a wall time of at least 2 seconds at the scope's request rate, which candidates need approval and why, every budget the scope sets, and the hash of every file it read. It sends nothing.
+`knight plan --estimate <that record> --pub op.pub` says what the plan would cost before anything runs: at least 100 connection attempts for the top 100 scan, a wall time of at least 1 second at the scope's request rate, which candidates need approval and why, how it sits against the model, wall clock and bytes out budgets the scope sets, and the hash of every file it read. It sends nothing.
 
 To start the lab (needs Docker):
 

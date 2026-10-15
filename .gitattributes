@@ -1,0 +1,4 @@
+# Plans and estimates hash these files, so every checkout must hold the same bytes on every platform.
+profiles/** text eol=lf
+catalog/** text eol=lf
+config/** text eol=lf
