@@ -348,14 +348,18 @@ def test_an_answer_is_reused_for_an_hour_then_checked_again():
     assert world.queries() > asked
 
 
-def test_a_failed_answer_is_never_reused():
+def test_a_failed_answer_is_kept_for_the_run_and_a_new_run_checks_afresh():
     sc = letter()
     world = World()
     prover = world.prover()
     assert not prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    asked = world.queries()
     world.records = {rec("app.example.test"): [value(sc)]}
     world.publish()
-    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    # The same run asks nobody again: a batch of calls to an unproven target costs one check.
+    assert not prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    assert world.queries() == asked
+    assert world.prover().attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
 
 
 def test_a_record_deleted_during_a_long_run_stops_it_within_the_hour(monkeypatch):

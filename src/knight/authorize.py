@@ -315,12 +315,17 @@ class Prover:
         return out
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
-        """The proof for one scope entry, from this run's memory if under an hour old and verified."""
+        """The proof for one scope entry, from this run's memory if under an hour old.
+
+        A failed answer is remembered too, so a batch of calls to a target whose owner has not agreed
+        asks the resolvers once, not once per call; each refused call still revokes the run credential
+        at its next renewal, and the next run checks afresh.
+        """
         key = (summary_sha256(scope), _canonical(entry))
         now = self._now()
         with self._lock:
             cached = self._cache.get(key)
-        if not fresh and cached and cached[1]["verified"] and now - cached[0] < timedelta(minutes=RECHECK_MINUTES):
+        if not fresh and cached and now - cached[0] < timedelta(minutes=RECHECK_MINUTES):
             return cached[1]
         result = self.check(scope, entry)
         with self._lock:
