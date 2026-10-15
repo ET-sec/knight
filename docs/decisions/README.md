@@ -2,7 +2,7 @@
 
 Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
-Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS).
+Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS).
 
 | # | Decision | Status |
 |---|----------|--------|
@@ -22,6 +22,7 @@ Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), software 
 | [0014](0014-proof-of-authorization.md) | Proof of authorization from the target's owner: a DNS record checked through several resolvers, an optional client co-signature, and a contact check | Accepted, built |
 | [0015](0015-pluggable-signers.md) | What signs becomes a plug-in (Vault and OpenBao Transit, cloud key services, TPM keys; push on hold), with a phishing-resistant method required for exploit approvals in enterprise mode by default | Accepted, design only |
 | [0017](0017-model-providers-and-advisor.md) | Model providers by mode with a local default (Ollama for solo, vLLM for team and enterprise), pinned models, a recommended local model list Knight never downloads on its own, rule-based Skeptic and Defender notes, and `knight plan --estimate` | Accepted, design only |
+| [0018](0018-osint-lane.md) | An organization-level OSINT lane: typed subjects with no person type, sources and subjects listed in the signed scope, personal data redacted at parse time, no breach data, findings stay candidates until signed into scope | Proposed |
 
 ## Format
 

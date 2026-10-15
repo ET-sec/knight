@@ -1,0 +1,252 @@
+# OSINT lane: organization-level open source intelligence
+
+Status: design only. Nothing on this page is built. The lane is proposed in [decision 0018](decisions/0018-osint-lane.md), which records the hard lines and the open owner decisions. No tool named here is in [catalog/tools.yaml](../catalog/tools.yaml) except subfinder, which is listed as `proposed`, so the gate refuses every call described below until a tool is promoted through [maintenance.md](maintenance.md#attaching-a-tool).
+
+Acronyms: open source intelligence (OSINT), architecture decision record (ADR), application programming interface (API), Domain Name System (DNS), certificate transparency (CT), Registration Data Access Protocol (RDAP), autonomous system number (ASN), Border Gateway Protocol (BGP), Internet Protocol (IP), Transport Layer Security (TLS), Hypertext Transfer Protocol Secure (HTTPS), Uniform Resource Locator (URL), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Sender Policy Framework (SPF), DomainKeys Identified Mail (DKIM), Domain-based Message Authentication, Reporting, and Conformance (DMARC), SMTP Mail Transfer Agent Strict Transport Security (MTA-STS), Simple Mail Transfer Protocol (SMTP), General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), California Privacy Rights Act (CPRA), Computer Fraud and Abuse Act (CFAA), Computer Misuse Act (CMA), Penetration Testing Execution Standard (PTES), Open Source Security Testing Methodology Manual (OSSTMM), National Institute of Standards and Technology (NIST), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Threat Intelligence-based Ethical Red Teaming (TIBER-EU), Targeted Threat Intelligence Report (TTIR), Have I Been Pwned (HIBP), continuous integration (CI), Request for Comments (RFC), Public Suffix List (PSL), Secure Hash Algorithm 256 (SHA-256), content delivery network (CDN), Open Policy Agent (OPA), Open Worldwide Application Security Project (OWASP), Completely Automated Public Turing test to tell Computers and Humans Apart (CAPTCHA), Common Vulnerabilities and Exposures (CVE), GNU Affero General Public License (AGPL), GNU General Public License (GPL).
+
+## 1. What this lane is for
+
+Before a tester touches anything, they want to know what the organization exposes: which domains and hosts it owns, which address blocks route to it, which certificates it has been issued, what its public code shows, how its mail is protected, and which look-alike domains could be used against it. The OSINT lane collects that picture from public sources so the operator can write a better scope and the planner can rank work with more context.
+
+It answers one question: **what does this organization expose to the internet?** It never answers "who works there and how do we reach them". That second question belongs to social engineering and to profiling people, which Knight refuses ([architecture section 16](architecture.md#16-explicit-non-goals), [LIMITATIONS.md](../LIMITATIONS.md), [decision 0008](decisions/0008-no-master-override.md)).
+
+## 2. What the established frameworks do, and where Knight stops
+
+| Framework | What it says about intelligence gathering | What Knight takes from it |
+|---|---|---|
+| PTES, Intelligence Gathering [1][2] | Three levels: Level 1 "compliance driven", mostly automated; Level 2 "best practice", automated plus manual analysis of the business (locations, relationships, org chart); Level 3 "state sponsored", full red team work including relationship building on social networks. It separates passive, semi-passive (traffic that looks like normal internet use) and active collection, and covers both the corporation and individuals. | Level 1 and the organizational part of Level 2. The individual part and all of Level 3 stay outside Knight. |
+| OSSTMM 3 [3][4] | Version 3 (3.02 is current) places competitive intelligence and exposure review in its information phase: what leaks could help a competitor or attacker. | Exposure review as the lane's framing: what the organization leaks, measured. |
+| MITRE ATT&CK, Reconnaissance TA0043 [5] | Techniques an adversary uses before access, including T1590 Gather Victim Network Information, T1591 Gather Victim Org Information, T1593 Search Open Websites/Domains (with .003 Code Repositories), T1594 Search Victim-Owned Websites, T1596 Search Open Technical Databases (DNS/Passive DNS, WHOIS, Digital Certificates, CDNs, Scan Databases), and T1589 Gather Victim Identity Information (Credentials, Email Addresses, Employee Names). | The lane maps its sources to T1590, T1591.002 (business relationships), T1593, T1594 and T1596. It implements no part of T1589 and no part of T1598 Phishing for Information. |
+| NIST SP 800-115 [6] | Separates passive and active discovery and lists review techniques; open source review (WHOIS, DNS, public information) sits beside network discovery in the discovery phase. | The passive and active split, enforced by the gate. |
+| TIBER-EU TTIR Guidance, January 2025 [7] | The threat intelligence provider assesses the entity's "digital footprint": leaked employee usernames and passwords, look-alike domains, technical reconnaissance, employee social media posts, information for sale on the dark web, and physical targeting. It must not alert the blue team, and active reconnaissance happens only on request and after approval. | Look-alike domains, technical reconnaissance and the no-alert rule. Leaked credentials, staff social media, dark web purchases and physical targeting are work a TIBER threat intelligence provider does under its own contract, outside Knight. |
+| CBEST, Bank of England, 2024 implementation guide [8] | A separate, accredited threat intelligence service provider runs the threat intelligence phase before the penetration test phase. | Same separation: Knight's lane is technical footprinting, which feeds a test. Threat actor intelligence is a different job. |
+
+The cut is deliberate. Every framework above treats people as part of the attack surface, and a regulated red team will cover them through its own staff and contracts. Knight is an automated tool, and automated people-finding is the part with the highest risk of harm and the weakest legal footing, so Knight leaves it to humans working under their own authority.
+
+## 3. Hard lines, enforced in code
+
+These are written as rules a test can break. Each one becomes a gate rule, a profile input type or a parser rule with a test.
+
+1. **No person is ever a query subject.** OSINT profiles accept typed subjects of these kinds only: `domain`, `hostname`, `organization`, `asn`, `ip_range`, `code_org` (a public organization account on a code host), `cloud_account`. There is no input type for an email address, a personal name, a username, a phone number or a social media handle, so the planner, the advisor and a call file cannot express a person-centric query. The gate refuses an OSINT call whose `subject_kind` is not on that list or whose subject is not in the signed scope's `osint.subjects`.
+2. **Personal data is minimized at parse time.** Parsers keep organization-level facts and replace person-identifying fields (email local parts, names in certificate subjects, commit authors, document authors, recruiter names) with a keyed token and a category, for example `person#a1f3 (email at example.com)`. The key is per engagement and is destroyed at purge, which makes old tokens unlinkable. Counts survive ("41 distinct commit authors in the last year"); identities do not.
+3. **No breach credentials, no paste sites, no dark web, no credential checks.** Knight never collects, stores or tests leaked passwords or tokens. Secret scanners run with verification off, because verifying a found secret means signing in to a third-party service with it. A found secret is recorded as its type, its location and a hash of its value; the value itself is never written to disk.
+4. **Third-party sites are only read.** No stealth profile, no CAPTCHA services, no proxy rotation against sites the client does not own ([red-armory.md](red-armory.md)). Every source runs under its own published rate limit or a stricter one, and the lane stops a source on a 403 or 429 response for the rest of the run.
+5. **Discovered assets never become targets by themselves.** Anything OSINT finds is a candidate. It enters the attack graph as a candidate node that the selector does not rank, and it becomes a target only when the operator adds it to `targets` and signs the scope again. In `letter` mode the owner's proof must then cover it ([decision 0014](decisions/0014-proof-of-authorization.md)).
+6. **Every outbound query is in the audit chain.** Source, subject, time, request size, response size and the SHA-256 of the response body, for every request, including refused and failed ones.
+7. **What the provider learns is stated.** Querying a third-party database tells that provider which organization is being looked at. Each source below lists what it learns, and a scope can restrict a covert engagement to sources that learn nothing (section 6).
+8. **Retention ends with the engagement.** Raw responses that hold personal data are kept only if the operator opts in, encrypted, and are purged with the token key at engagement close. The audit chain keeps hashes of the data and nothing more.
+
+## 4. Sources
+
+Classification: **passive** means Knight's request goes to a third party and never reaches the target's systems. **Passive through a resolver** means a DNS query that the target's authoritative name servers may see arrive from a public resolver. **Active** means Knight connects to a host the target owns; it runs through the web or scout lane, needs the host in `targets`, and passes the gate like any call.
+
+| Source | What it gives | Cost and keys | Terms and limits | Class | What the provider learns |
+|---|---|---|---|---|---|
+| crt.sh (Sectigo) [9][10] | Certificates logged for a domain, so host names, issuance dates, issuers | Free, no key | No published terms page found; the maintainer has stated 5 requests a minute per address on port 443 and 5 concurrent connections on the Postgres port; the service is often overloaded | Passive | The domain queried |
+| Cert Spotter API (SSLMate) [11][12] | Unexpired certificate issuances for a domain | Free account: 100 single-host and 10 full-domain queries an hour; small anonymous allowance for evaluation | Free tier may change without notice | Passive | The domain queried, tied to the account |
+| Censys Platform [13][14] | Hosts, certificates and web properties from internet-wide scans | Free account: 100 credits a month (lookup 1 credit, query 5); 1 page of 100 results | Commercial use of the free tier: UNVERIFIED | Passive | The query, tied to the account |
+| Shodan [15] | Banners and services from internet-wide scans | Membership $49 one time with 100 query credits a month; Freelancer $69 a month with 10,000 | The billing page lists "Commercial Use" from Freelancer up and lists nothing for Membership, so client work needs Freelancer or higher | Passive | The query, tied to the account |
+| Passive DNS, CIRCL [16] | Historical DNS resolutions | Free to approved partners only, by request | Access restricted to trusted partners | Passive | The name or address queried |
+| Passive DNS, SecurityTrails [17] | Historical DNS and subdomains | Free tier reported at 50 queries a month; sources disagree (UNVERIFIED) | Vendor terms | Passive | The domain queried |
+| VirusTotal public API [18] | Resolutions and subdomains seen by the service | Free key | 500 requests a day, 4 a minute; the public API must not be used in commercial products or business workflows, so Knight does not use it for client work | Passive | The query |
+| subfinder [19] | Aggregates many passive sources in one run | MIT License; many sources need keys | Per source | Passive | Each upstream source learns the domain |
+| OWASP Amass [20] | Passive subdomain and ASN enumeration | Apache 2.0, version 5 | Per source | Passive in passive mode | Each upstream source learns the domain |
+| RDAP [21] | Registration data for domains and address blocks | Free | Registry rate limits; Knight already uses it for the owner's proof | Passive | The domain or address queried |
+| RIPEstat Data API [22][23] | ASN, prefixes, routing history, geolocation | Free | No hard request limit; register above 1,000 requests a day; at most 8 concurrent requests per address; a `sourceapp` identifier is requested; RIPEstat terms apply | Passive | The ASN, prefix or address queried |
+| BGPView | (was ASN and prefix lookup) | n/a | Shut down on 2025-11-26 [24] | n/a | n/a |
+| bgp.he.net, bgp.tools [24] | ASN and prefix web pages | Free web pages | No public API; Knight does not scrape them | n/a | n/a |
+| Cloud provider ranges [25][26][27] | Which addresses belong to Amazon Web Services, Google Cloud or Azure, so a resolved address can be labeled cloud-hosted | Free files: `ip-ranges.amazonaws.com/ip-ranges.json`, `gstatic.com/ipranges/cloud.json`, and the Azure service tags download (no static URL) | Bundled with a pinned SHA-256 and a date, refreshed through a pull request like the PSL | Offline | Nothing |
+| GitHub REST API [28][29][30] | An organization's public repositories, languages, topics, and code search hits for the organization's own domains | Free; a token raises limits | 5,000 requests an hour with a token; code search needs a token and allows 10 a minute; the acceptable use policies forbid using information from the service for spam or selling personal information | Passive | The organization and search terms, tied to the token |
+| gitleaks on cloned public repositories [31] | Secrets committed to the organization's public code | MIT License | Clone only public repositories of a `code_org` in scope | Passive | The code host sees ordinary clones |
+| TruffleHog [32] | Secret scanning with live verification | AGPL 3.0 | Its verification signs in to services with found secrets, which crosses hard line 3; if used, only with verification off | Passive | As for gitleaks |
+| Wayback Machine CDX API [33] | URLs the organization has published over time | Free | Published limits vary (60 a minute in one source; a maintained client lowered its default to 24 a minute to match the servers); Knight stays at or below 20 a minute and stops on 429 | Passive | The domain queried |
+| dnstwist [34] | Look-alike domain permutations of the organization's domains, and whether each is registered | Apache 2.0 | Permutations are computed offline; Knight checks registration through DNS only and never fetches a look-alike's website, because those hosts belong to third parties | Offline, then passive through a resolver | Resolvers see the look-alike names |
+| SPF, DMARC, DKIM, MTA-STS records [35][36][37] | Mail authentication and transport security posture | Free | DNS queries through the same resolvers the owner's proof uses; SPF evaluation stops at 10 DNS-querying mechanisms and 2 void lookups (RFC 7208); DKIM selectors are only checked from a short list of common names | Passive through a resolver | Resolvers and the target's name servers see the queries |
+| MTA-STS policy file [35] | The published mail transport policy at `https://mta-sts.<domain>/.well-known/mta-sts.txt` | Free | Target-owned host | Active (web lane, one fetch) | The target sees one HTTPS request |
+| Careers page and public documents on the target's site | Technology stack named in job posts, software and versions in document metadata | Free | Target-owned site, read through the web lane `fetch` profile; metadata author fields redacted at parse time | Active | The target sees ordinary page requests |
+| Third-party job boards | Job posts | n/a | Knight does not scrape them: LinkedIn's user agreement forbids scraping, and in hiQ v. LinkedIn the court held that clause enforceable, with a $500,000 consent judgment [38]. The operator may paste a job post into a text file, which Knight records as operator-supplied | Not collected | n/a |
+| HIBP domain search [39][40] | Which breaches included addresses at a domain | Free to small domains, paid above; the API searches only domains whose control was proved with a DNS TXT record | Only the domain owner can verify | Not collected by Knight (owner decision 2) | n/a |
+| Paste sites, dark web markets, breach dumps | Leaked credentials and data | n/a | Hard line 3 | Never | n/a |
+| Social media | Official organization accounts | n/a | Platform terms restrict automated collection, and staff accounts are people | Not collected; the operator may record notes by hand | n/a |
+
+Where the table says UNVERIFIED, the fact could not be confirmed from a primary source on the check date and stays out of any default until it is.
+
+## 5. How results reach the attack graph
+
+OSINT output goes through a parser into typed fields like every other tool output. The planner model never reads raw provider responses; prose such as a job post goes only to the quarantined reader, which answers with enums and byte-range references ([how-knight-decides.md](how-knight-decides.md)).
+
+Each fact carries its source, the query that produced it, the response hash and a basis from the existing scale:
+
+| Kind of fact | Basis | Why |
+|---|---|---|
+| A certificate exists in a CT log for a name | derived | The log entry is a signed, append-only record, but it says a certificate was issued, and says nothing about whether the name resolves today |
+| Registration data from RDAP | derived | Authoritative registry data about ownership, read by Knight |
+| A host and port seen by Shodan or Censys | inferred | A third party's scan, possibly stale |
+| A version from a scan database banner | inferred | Same rule as banners today: never ranked against CVEs until a check confirms it |
+| A technology named in a job post | inferred | A statement of intent or habit, which Knight did not observe |
+| A name in a look-alike list that is registered | derived | The registration is a fact; its owner and purpose are unknown |
+
+New names and addresses become **candidate** nodes. The selector does not rank candidates and no rule proposes a job against one. What the planner can do is list candidates in the decision record as "found, outside scope", with their sources, so the operator can decide whether to ask the client to add them. A candidate turns into a target only through a signed scope change, and in `letter` mode only once the owner's record covers it.
+
+Facts about assets already in scope (an extra subdomain under a listed apex, a cloud-hosted address, a mail policy) attach to those assets and can raise their reach or tier inputs only through the operator's `assets` list. OSINT never changes a tier on its own.
+
+## 6. Scope, gate, egress and audit
+
+### Scope
+
+A proposed `osint` block in the signed scope:
+
+```yaml
+osint:
+  subjects:
+    domains: [example.com]            # apex domains; hosts under them count
+    organizations: ["Example Corp"]   # registry and code host organization names
+    asns: [AS64500]                   # documentation range ASN (RFC 5398)
+    code_orgs: [example-corp]
+    cloud_accounts: []
+  sources: [crtsh, certspotter, rdap, ripestat, wayback, github, gitleaks, cloud_ranges, dnstwist, mail_posture]
+  disclose_to_providers: true         # false keeps to sources that learn nothing about the subject
+  personal_data: redact               # redact or drop
+  keep_raw: false                     # true keeps encrypted raw responses until purge
+```
+
+The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `disclose_to_providers: false` limits the lane to offline datasets (cloud ranges, the PSL) and passive-through-a-resolver checks, which suits a covert engagement where even a database provider should not learn the client's name.
+
+### Gate
+
+OSINT calls are class `recon` in the catalog. The gate gains these checks for lane `osint`:
+
+- the tool and profile are `current` and listed for lane `osint`
+- `subject_kind` is one of the seven allowed kinds, and the subject is in `osint.subjects`
+- the tool's source id is in `osint.sources`
+- with `disclose_to_providers: false`, the source is marked `discloses_subject: false` in the catalog
+- the call's network destination (filled by the harness) is one of the endpoints the catalog lists for that source
+
+Active OSINT (the MTA-STS fetch, the careers page, public documents) is not lane `osint`. It runs in the web lane against a host in `targets` and passes every existing check, including the owner's proof in `letter` mode.
+
+### Egress
+
+The egress guard today opens one address: the target's. An OSINT call has no target address; it has a source endpoint. The harness resolves the source's catalog endpoint, the gate checks it, and the guard opens that address only. The guard still drops Docker's embedded DNS, so a source tool cannot reach anything the catalog did not name.
+
+### Audit and evidence
+
+Each request is an audit entry with the fields in hard line 6. Responses go to the evidence store under their hash after redaction (hard line 2); with `keep_raw: true` the unredacted response is stored encrypted under an engagement key. `knight engagement close` (planned) destroys the token key and the raw store and writes a purge entry to the chain.
+
+## 7. Proposed catalog entries and profiles
+
+These are text only. Each enters the catalog as `proposed` and is promoted only with a profile, a parser, a policy test and fixtures.
+
+| Catalog id | Origin | Profile files | Notes |
+|---|---|---|---|
+| `crtsh` | in_house | `profiles/osint/crtsh.yaml` | JSON query by domain; client-side wait of at least 12 seconds between requests |
+| `certspotter` | in_house | `profiles/osint/certspotter.yaml` | Operator's own free account key from the vault |
+| `rdap` | in_house | `profiles/osint/rdap.yaml` | Reuses the bootstrap files the owner's proof already bundles |
+| `ripestat` | in_house | `profiles/osint/ripestat.yaml` | Sends `sourceapp=knight`; at most 4 concurrent requests |
+| `wayback` | in_house | `profiles/osint/wayback.yaml` | CDX query by domain, collapsed by URL key |
+| `github` | in_house | `profiles/osint/github.repos.yaml`, `github.code_search.yaml` | Repository metadata and code search for the organization's own domains; commit author fields are never requested |
+| `gitleaks` | third_party | `profiles/osint/gitleaks.public.yaml` | Clones public repositories of a `code_org`; reports secret type, path, commit and value hash |
+| `cloud_ranges` | in_house | `profiles/osint/cloud_ranges.yaml` | Offline lookup against bundled files |
+| `dnstwist` | third_party | `profiles/osint/dnstwist.registered.yaml` | Permutations plus DNS registration check; no web fetch |
+| `mail_posture` | in_house | `profiles/osint/mail_posture.yaml` | SPF, DMARC, DKIM (common selectors) and the MTA-STS TXT record through the owner's-proof resolvers |
+| `subfinder` | third_party | `profiles/osint/subfinder.keyless.yaml`, `subfinder.with_keys.yaml` | Already `proposed` in the scout lane; would move to `osint` or list both lanes |
+| `amass` | third_party | `profiles/osint/amass.passive.yaml` | Passive mode only |
+| `shodan` | third_party | `profiles/osint/shodan.host.yaml` | Bring your own Freelancer or higher key; host lookup only for addresses in `targets` |
+| `censys` | third_party | `profiles/osint/censys.lookup.yaml` | Bring your own key; lookups only |
+
+Not proposed: TruffleHog with verification, VirusTotal's public API, theHarvester, and any people-search, email-finder or social media module.
+
+## 8. How other tools draw the people line, and how Knight differs
+
+| Tool | What it collects about people | Knight's position |
+|---|---|---|
+| theHarvester (GPL 2.0) [41] | Its stated purpose is "E-mails, subdomains and names"; it gathers email addresses and names from search engines and other sources | Knight takes its subdomain and host role and none of its email or name role |
+| recon-ng [42] | Marketplace modules under `recon/domains-contacts` and `recon/companies-contacts` collect contacts | Contact modules have no equivalent in Knight; there is no contact type to store them in |
+| SpiderFoot [43] | About 200 modules, grouped into Passive, Footprint, Investigate and All use cases; modules flag themselves (for example `apikey`, `slow`), and the catalog includes breach and paste modules | Knight's lane resembles SpiderFoot's Passive use case for organization data, without breach, paste or identity modules |
+
+The code-level difference is that these tools filter people out by configuration, while Knight has no way to express a person as a subject or store one as a node. A contributor cannot add a people module by writing a profile, because the input types and the graph schema refuse it, and a pull request that adds such a type is turned down by hand ([threat model](threat-model.md), catalog hard lines).
+
+## 9. Legal and ethical constraints
+
+This section states what the sources say. It is not legal advice, and [LIMITATIONS.md](../LIMITATIONS.md) already lists the counsel questions Knight has open.
+
+- **Terms of service are contracts.** In hiQ v. LinkedIn the district court held in 2022 that a site's anti-scraping clause was enforceable as a contract, and the case ended in a $500,000 consent judgment against the scraper [38]. Knight's rule is to use published APIs within their terms, and to leave out sources whose terms forbid automated or commercial use (VirusTotal's public API, Shodan Membership for client work, third-party job boards).
+- **United States, CFAA.** Van Buren v. United States (2021) held that "exceeds authorized access" covers obtaining information from areas of a computer that are off limits, and does not cover misuse of information a person is entitled to reach [44]. Reading public API responses within their terms is the narrowest exposure Knight can offer; passive OSINT never reaches the target's computers at all.
+- **United Kingdom, CMA section 1.** The offence is causing a computer to perform a function with intent to secure unauthorised access [45]. The Act has no statutory defence for security research; the government pledged reform in December 2025 and the reform is not law as of the check date [46]. Passive OSINT does not cause the target's computers to do anything; active OSINT is ordinary authorized testing under the signed scope.
+- **GDPR.** Recital 49 says processing personal data "to the extent strictly necessary and proportionate" for network and information security is a legitimate interest of the controller [47]. Names and emails in certificates, commits, job posts and document metadata are personal data, so the lane minimizes them at parse time, keeps only what the engagement needs, and purges at close. The roles of client and tester (controller or processor) are a counsel question already in LIMITATIONS.md.
+- **California.** The original CCPA excluded only information lawfully available from government records; the CPRA widened "publicly available" to information the business reasonably believes the consumer or widely distributed media made public [48]. Knight does not rely on that exclusion; it minimizes either way.
+- **robots.txt.** RFC 9309 (2022) states that robots rules are guidance crawlers are requested to honor and are no form of access control [49]. Knight honors them on third-party sites and on the target's site unless the signed scope says the client wants its site crawled without them.
+- **Authorization letters.** Knight's [rules of engagement template](../templates/rules-of-engagement.md) has a yes or no line for reconnaissance, discovery and scanning. The design adds a separate line for OSINT about the organization, with the subjects and sources listed, so the client agrees to the exact collection and to which providers will learn their name.
+
+## 10. Test plan
+
+No test calls a live third-party service in CI. The CI runner blocks outbound sockets for these tests.
+
+1. **Recorded fixtures.** Each source gets response fixtures built from synthetic data under `example.com`, `example.net` and documentation ranges, including empty answers, malformed JSON, 403, 429, oversized bodies and truncated streams.
+2. **Parser tests.** Every field mapping, basis and provenance; a version from a scan database comes out `inferred`.
+3. **Redaction tests.** Property tests that no email local part, certificate subject name, commit author, document author or recruiter name survives a parser; that tokens are stable within an engagement and differ across engagements; that counts stay correct.
+4. **Gate tests.** An OSINT call with a person-shaped subject, an unknown `subject_kind`, a subject outside `osint.subjects`, a source outside `osint.sources`, a disclosing source under `disclose_to_providers: false`, and a destination that is not the source's endpoint are each refused; OPA coverage stays at 100%.
+5. **Candidate tests.** A name found by OSINT never appears as a job target in `knight plan`, appears in the decision record as a candidate, and needs a re-signed scope (and in `letter` mode a covering owner's record) before any call to it is allowed.
+6. **Audit tests.** Every request, including refused and failed ones, writes an entry with the fields in hard line 6.
+7. **Rate tests.** A source that answers 429 is not called again in the run; waits between requests match the profile.
+8. **Secret tests.** gitleaks findings store type, location and hash, and the value is never written; no profile can enable verification.
+9. **Purge tests.** After engagement close, the token key and raw store are gone and the chain has a purge entry.
+10. **Injection suite.** OSINT parsers join the adaptive injection suite (the M2 injection work, decision 0016) with planted text in certificate names, repository descriptions and archived URLs.
+11. **Opt-in live test.** One run against crt.sh and RDAP for a domain the maintainer owns, behind an environment variable and left out of CI.
+
+## 11. Where it sits on the roadmap
+
+Design in M2, build in M3 alongside the web lane, because the active parts (MTA-STS, careers page, documents) reuse the web lane's `fetch` profile and its egress handling. The open owner decisions are in [decision 0018](decisions/0018-osint-lane.md).
+
+## Sources
+
+Checked on 2026-10-15 unless noted.
+
+1. PTES, Intelligence Gathering (readthedocs mirror): https://pentest-standard.readthedocs.io/en/latest/intelligence_gathering.html (the pentest-standard.org original refused connections on the check date)
+2. PTES summary of levels, PentestFrame: https://sites.google.com/site/pentestframe/home/intelligence-gathering
+3. ISECOM, OSSTMM 3: https://www.isecom.org/OSSTMM.3.pdf
+4. Linux Magazine, OSSTMM 3.0 released (December 2010): https://www.linux-magazine.com/Online/News/OSSTMM-3.0-Released
+5. MITRE ATT&CK, Reconnaissance TA0043 (page last modified 25 April 2025): https://attack.mitre.org/tactics/TA0043/
+6. NIST SP 800-115: https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-115.pdf
+7. European Central Bank, TIBER-EU Targeted Threat Intelligence Report Guidance, January 2025, section 3.2.3: https://www.ecb.europa.eu/pub/pdf/annex/ecb.tiber_targeted_threat_intelligence_report_guidance_2025.en.pdf
+8. Bank of England, CBEST Threat Intelligence-Led Assessments implementation guide: https://www.bankofengland.co.uk/financial-stability/operational-resilience-of-the-financial-sector/cbest-threat-intelligence-led-assessments-implementation-guide
+9. crt.sh mailing list, rate limits: https://groups.google.com/g/crtsh/c/QXQFoy331pE
+10. Sectigo, Root Causes 216: What is crt.sh?: https://www.sectigo.com/root-causes/root-causes-216-what-is-crt-sh
+11. SSLMate, Cert Spotter API pricing: https://sslmate.com/pricing/ct_search_api
+12. SSLMate, CT Search API v1 reference: https://sslmate.com/help/reference/ct_search_api_v1
+13. Censys, credits for Free and Starter users: https://docs.censys.com/docs/platform-credits-free-starter
+14. Censys, feature and data access tiers: https://docs.censys.com/docs/data-access-tiers-entitlements
+15. Shodan, plans and billing: https://account.shodan.io/billing
+16. CIRCL, Passive DNS: https://www.circl.lu/services/passive-dns/
+17. SecurityTrails pricing summaries (conflicting figures): https://domscan.net/pricing/securitytrails
+18. VirusTotal, Public vs Premium API: https://docs.virustotal.com/reference/public-vs-premium-api
+19. Knight scout lane page for subfinder version and license: [tools/scout.md](tools/scout.md)
+20. OWASP Amass project: https://owasp.org/projects/amass and https://pkg.go.dev/github.com/owasp-amass/amass/v4
+21. Knight decision 0014 and its bundled RDAP bootstrap files: [decisions/0014-proof-of-authorization.md](decisions/0014-proof-of-authorization.md)
+22. RIPEstat, About the Data API: https://stat.ripe.net/docs/data-api/ripestat-data-api
+23. RIPE NCC, RIPEstat service terms and conditions: https://www.ripe.net/about-us/legal/ripestat-service-terms-and-conditions
+24. MISP warninglists issue 318 (bgpview.io shut down) and Wikimedia task T411309: https://github.com/MISP/misp-warninglists/issues/318, https://phabricator.wikimedia.org/T411309 (shutdown date and the no-public-API statements for bgp.he.net and bgp.tools come from secondary sources; UNVERIFIED against the operators)
+25. Amazon Web Services, AWS IP address ranges: https://docs.aws.amazon.com/vpc/latest/userguide/aws-ip-ranges.html
+26. Google Cloud published ranges: https://www.gstatic.com/ipranges/cloud.json
+27. Microsoft, Azure IP ranges and service tags, public cloud download: https://www.microsoft.com/en-us/download/details.aspx?id=56519
+28. GitHub Docs, rate limits for the REST API: https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+29. GitHub Docs, REST API endpoints for search: https://docs.github.com/en/rest/search/search
+30. GitHub acceptable use policies: https://docs.github.com/en/site-policy/acceptable-use-policies/github-acceptable-use-policies
+31. gitleaks license (MIT): https://github.com/gitleaks/gitleaks (license read from the repository; UNVERIFIED on the check date)
+32. TruffleHog repository and license: https://github.com/trufflesecurity/trufflehog
+33. Internet Archive Wayback client documentation and rate limit notes: https://wayback.readthedocs.io/ and https://cirosantilli.com/wayback-machine-rate-limit (no Internet Archive page stating the limit was found; UNVERIFIED)
+34. dnstwist repository and license: https://github.com/elceef/dnstwist
+35. RFC 8461, SMTP MTA Strict Transport Security: https://www.rfc-editor.org/info/rfc8461/
+36. RFC 7489, DMARC: https://datatracker.ietf.org/doc/html/rfc7489
+37. RFC 7208, SPF, section 4.6.4 (DNS lookup limits): https://www.rfc-editor.org/rfc/rfc7208
+38. hiQ Labs v. LinkedIn, summary: https://en.wikipedia.org/wiki/HiQ_Labs_v._LinkedIn and Proskauer, proposed settlement: https://www.proskauer.com/blog/hiq-and-linkedin-reach-proposed-settlement-in-landmark-scraping-case
+39. Have I Been Pwned API v3 documentation: https://haveibeenpwned.com/API/v3
+40. Troy Hunt, domain search subscription service: https://www.troyhunt.com/welcome-to-the-new-have-i-been-pwned-domain-search-subscription-service/
+41. theHarvester repository: https://github.com/laramies/theHarvester
+42. HackerTarget, Recon-ng tutorial (module paths): https://hackertarget.com/recon-ng-tutorial/
+43. SpiderFoot repository and Kali tool page: https://github.com/smicallef/spiderfoot, https://www.kali.org/tools/spiderfoot/
+44. Congressional Research Service, Van Buren v. United States: https://www.congress.gov/crs-product/LSB10616
+45. Computer Misuse Act 1990, section 1: https://www.legislation.gov.uk/ukpga/1990/18/section/1
+46. Computing, government to reform the Computer Misuse Act (2025): https://www.computing.co.uk/news/2025/legislation-regulation/government-reform-computer-misuse-act
+47. GDPR Recital 49: https://gdpr-info.eu/recitals/no-49/
+48. ByteBack Law, how the CPRA treats publicly available information: https://www.bytebacklaw.com/2022/01/how-do-the-cpra-cpa-vcdpa-treat-publicly-available-information/
+49. RFC 9309, Robots Exclusion Protocol: https://www.rfc-editor.org/rfc/rfc9309.html
