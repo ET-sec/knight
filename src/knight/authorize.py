@@ -23,7 +23,7 @@ way only the owner can:
   the registered owner, Knight looks the range up over RDAP, and the
   attested range must sit inside the registry's block and name that owner.
   A result is marked `attested`, a statement by a person that the registry
-  agrees with, and never `verified`.
+  agrees with; `verified` stays for proofs Knight checks itself.
 
 A name proves nothing about the address it points to, so in `letter` mode
 every address a hostname resolves to must also sit in an attested range
@@ -95,6 +95,21 @@ ATTEST_MIN_PREFIX_V4 = 16
 ATTEST_MIN_PREFIX_V6 = 48
 # The shortest owner name an attestation may give; it must match a whole name or whole words in the registry record.
 OWNER_MIN_LENGTH = 3
+# Words that say nothing about who owns a range; an attested owner must name more than these.
+OWNER_STOPWORDS = frozenset(
+    "inc llc ltd corp co company net network networks technologies services communications cloud hosting limited gmbh sa ag bv plc group holdings".split()
+)
+# The only ranges an attestation may cover on the operator's word alone: no registry holds their owners,
+# and none of them is routed on the internet. 100.64.0.0/10 is carrier shared space (RFC 6598).
+ATTEST_ONLY = tuple(
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")
+)
+# Ranges that carry or translate another address, so their owner says nothing about the host behind them:
+# IPv4-mapped, 6to4, Teredo and the two NAT64 prefixes. Letter mode refuses them as ranges and as addresses.
+TRANSLATED = tuple(
+    ipaddress.ip_network(n) for n in ("::ffff:0:0/96", "2002::/16", "2001::/32", "64:ff9b::/96", "64:ff9b:1::/48")
+)
 
 
 class AuthorizationError(Exception):
@@ -294,6 +309,8 @@ class Prover:
         self._now = now
         self._resolvers = resolver_urls
         self._lock = threading.Lock()
+        # Called with the reason when a proof stops holding; the dispatcher points it at the run credential.
+        self.on_revoke: Callable[[str], None] | None = None
         # (summary hash, entry) -> (checked at, proof)
         self._cache: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
 
@@ -364,6 +381,8 @@ class Prover:
             ip = ipaddress.ip_address(_canonical(address))
         except ValueError:
             return {"attested": False, "reason": f"{address!r} is not an IP address"}
+        if _translated(ipaddress.ip_network(ip)):
+            return {"attested": False, "reason": f"the address {ip} carries or translates another address (IPv4-mapped, 6to4, Teredo or NAT64), so no range owner speaks for the host behind it"}
         ranges = []
         for att in (scope.get("authorization") or {}).get("attested") or []:
             try:
@@ -376,9 +395,10 @@ class Prover:
         reasons = []
         for entry in ranges:
             proof = self.proof(scope, entry)
-            if holds(proof):
+            # A range that stands on the operator's word covers only an address inside the attest-only list.
+            if holds(proof) and (proof.get("rdap") or _attest_only(ipaddress.ip_network(ip))):
                 return {"attested": True, "range": entry}
-            reasons.append(f"{entry}: {proof.get('reason')}")
+            reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
         return {"attested": False, "reason": "; ".join(reasons)}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
@@ -396,10 +416,17 @@ class Prover:
             return cached[1]
         result = self.check(scope, entry)
         with self._lock:
+            # Compared with what is stored now, under the lock: of several workers that noticed at once, one revokes.
+            current = self._cache.get(key)
+            revoke = current is not None and holds(current[1]) and not holds(result)
             self._cache[key] = (now, result)
-        if cached and holds(cached[1]) and not holds(result):
+        if revoke:
             # Whatever noticed first, a call or the hourly check, the run stops here.
             engagement = str(scope.get("engagement", ""))
+            why = f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
+            if self.on_revoke is not None:
+                # No new calls start: the run credential every worker checks is revoked first.
+                self.on_revoke(why)
             killed = audit.stop_containers(engagement)
             audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": killed})
         return result
@@ -536,17 +563,20 @@ class Prover:
         widest = ATTEST_MIN_PREFIX_V4 if net.version == 4 else ATTEST_MIN_PREFIX_V6
         if net.prefixlen < widest:
             raise AuthorizationError(f"{entry} is wider than /{widest}, the widest range letter mode accepts for IPv{net.version}; attest the client's blocks one by one")
+        if _translated(net):
+            raise AuthorizationError(f"{entry} carries or translates other addresses (IPv4-mapped, 6to4, Teredo or NAT64); attest the range of the host behind it")
         base = {"verified": False, "method": "attested", "resolvers": [], "dnssec": "not_applicable", "attested_owner": att.get("owner"), "cloud_account": att.get("cloud_account")}
-        if not routed(net):
-            # No registry holds private, loopback or shared addresses, so the attestation is all there is.
-            return {**base, "attested": True, "registry": "none: the range is not publicly routed"}
+        if _attest_only(net):
+            # No registry holds private, loopback, link-local or carrier shared addresses, so the attestation is all there is.
+            return {**base, "attested": True, "registry": "none: a private, loopback, link-local or carrier shared range"}
         owner = rdap_owner(self._fetch, str(net.network_address), lookups)
         if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
             shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"
             raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})")
-        names = [n for n in (owner.get("name"), owner.get("handle"), *owner.get("entities", [])) if n]
+        # The network's name and its registrant's, never handles or contacts, which are boilerplate or someone else.
+        names = [n for n in (owner.get("name"), *owner.get("entities", [])) if n]
         if not owner_matches(str(att.get("owner", "")), names):
-            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}; give the registered owner's whole name or whole words of it, at least {OWNER_MIN_LENGTH} characters")
+            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}; give the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters")
         return {**base, "attested": True, "name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
 
     def _cosignature(self, scope: dict[str, Any], token: str, domain: str, now: datetime, lookups: list[dict[str, Any]], validators: dict[str, doh.Validator]) -> dict[str, Any]:
@@ -600,18 +630,34 @@ def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
 # --- RDAP and security.txt ------------------------------------------------------
 
 
-def routed(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    """Whether a registry can know the range's owner. Private, loopback, shared and documentation ranges have none."""
-    return net.is_global
+def _attest_only(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    return any(net.version == block.version and net.subnet_of(block) for block in ATTEST_ONLY)
+
+
+def _translated(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    return net.version == 6 and any(net.overlaps(block) for block in TRANSLATED)
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.casefold())
 
 
 def owner_matches(owner: str, names: list[str]) -> bool:
-    """The attested owner equals a registry name, or appears in one as whole words, ignoring case and spacing."""
-    wanted = " ".join(owner.split()).casefold()
-    if len(wanted) < OWNER_MIN_LENGTH or not re.search(r"\w", wanted):
+    """The attested owner's words, once generic words are set aside, appear as a run in a registry name's words.
+
+    `names` are the network's name and its registrant's. Generic words such as Inc, LLC, Net or Hosting
+    never match on their own, and the owner must name at least three characters of something else.
+    """
+    wanted = _words(owner)
+    meaningful = [w for w in wanted if w not in OWNER_STOPWORDS]
+    if len("".join(meaningful)) < OWNER_MIN_LENGTH:
         return False
-    pattern = re.compile(r"(?<!\w)" + re.escape(wanted) + r"(?!\w)")
-    return any(pattern.search(" ".join(n.split()).casefold()) for n in names)
+    for name in names:
+        # The whole name matches this way too: its kept words are the owner's.
+        kept = [w for w in _words(name) if w not in OWNER_STOPWORDS]
+        if any(kept[i : i + len(meaningful)] == meaningful for i in range(len(kept) - len(meaningful) + 1)):
+            return True
+    return False
 
 
 def _blocks(doc: dict[str, Any]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -677,7 +723,7 @@ def rdap_owner(fetch: doh.Fetch, address: str, lookups: list[dict[str, Any]]) ->
         raise AuthorizationError(f"RDAP lookup {url} did not return JSON") from exc
     entities = []
     for ent in doc.get("entities") or []:
-        if not isinstance(ent, dict) or not set(ent.get("roles") or []) & {"registrant", "administrative"}:
+        if not isinstance(ent, dict) or "registrant" not in (ent.get("roles") or []):
             continue
         for item in (ent.get("vcardArray") or [None, []])[1]:
             if isinstance(item, list) and len(item) >= 4 and item[0] == "fn" and isinstance(item[3], str):

@@ -77,6 +77,9 @@ def execute_many(
     run_ids = {str(c.get("run_id")) for c in calls}
     prover = prover or authorize.Prover()
     cred = credential.RunCredential(engagement, run_ids, recheck or (lambda: verified_scope)) if calls and engagement else None
+    if cred is not None:
+        # A call that sees an owner's proof stop holding revokes the credential, so no worker starts another call.
+        prover.on_revoke = cred.revoke
 
     def lane_stopped(lane: str) -> Callable[[], str | None]:
         def why() -> str | None:

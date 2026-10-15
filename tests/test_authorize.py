@@ -463,6 +463,40 @@ def test_a_call_that_notices_the_deleted_record_first_still_stops_the_run(monkey
     assert [e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"] == ["app.example.test"]
 
 
+def test_workers_that_notice_at_once_revoke_once(monkeypatch):
+    # Failed before: three workers sharing one prover each used to revoke and kill.
+    import threading
+    import time
+
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    revoked = []
+    prover.on_revoke = revoked.append
+    prover.attach(sc, "app.example.test")
+    world.records = {}
+    world.publish()
+    world.clock[0] += timedelta(minutes=61)
+    real_check = prover.check
+
+    def slow_check(scope, entry):
+        time.sleep(0.05)
+        return real_check(scope, entry)
+
+    monkeypatch.setattr(prover, "check", slow_check)
+    threads = [threading.Thread(target=prover.attach, args=(sc, "app.example.test")) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert killed == ["eng-1"] and len(revoked) == 1
+    assert len([e for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]) == 1
+    # The run credential hears it first, with the reason.
+    assert revoked[0].startswith("the owner's proof for app.example.test no longer holds: no owner's record")
+
+
 def test_a_remembered_proof_ends_at_the_records_own_expiry(monkeypatch):
     # A record that expires at 12:05 is not reused at 12:50.
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
@@ -546,13 +580,7 @@ def attested(owner="Example Hosting"):
     return letter(targets=("203.0.113.0/28",), attested=[{"range": "203.0.113.0/28", "owner": owner, "statement": "the letter names this owner", "cloud_account": "acct-1"}])
 
 
-@pytest.fixture
-def routed(monkeypatch):
-    """Treat the documentation ranges the tests use as publicly routed, so the registry is asked about them."""
-    monkeypatch.setattr(authorize, "routed", lambda net: True)
-
-
-def test_an_attested_range_is_checked_against_the_registry(routed):
+def test_an_attested_range_is_checked_against_the_registry():
     sc = attested()
     world = World(pages={RDAP: (200, {}, rdap_doc())})
     proof = proofs_for(world, sc, "203.0.113.5")["203.0.113.0/28"]
@@ -580,28 +608,45 @@ def test_an_attested_range_is_checked_against_the_registry(routed):
         (attested("Hostin"), {RDAP: (200, {}, rdap_doc())}, "names 'Hostin'"),
     ],
 )
-def test_attestation_refusals(routed, sc, pages, reason):
+def test_attestation_refusals(sc, pages, reason):
     proof = proofs_for(World(pages=pages), sc, "203.0.113.5")["203.0.113.0/28"]
     assert not authorize.holds(proof) and reason in proof["reason"]
 
 
-def test_a_cidr0_block_from_the_registry_covers_the_range(routed):
+def test_a_cidr0_block_from_the_registry_covers_the_range():
     doc = rdap_doc(start=None, cidrs=[{"v4prefix": "203.0.113.0", "length": 26}, {"junk": 1}, "junk"])
     proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
     assert proof["attested"] and proof["registry_blocks"] == ["203.0.113.0/26"]
 
 
 def test_the_owner_is_matched_as_whole_words_ignoring_case_and_spacing():
-    names = ["Example Hosting Inc.", "NET-1"]
+    names = ["EXAMPLE-NET", "Example Hosting Inc."]
     assert authorize.owner_matches("example   HOSTING", names)
     assert authorize.owner_matches("Example Hosting Inc.", names)
-    assert authorize.owner_matches("net-1", names)
+    assert authorize.owner_matches("Example", names)
     assert not authorize.owner_matches("Hosting In", names)
     assert not authorize.owner_matches("---", names)
     assert not authorize.owner_matches("ex", names)
 
 
-def test_a_range_wider_than_the_letter_mode_cap_is_refused(routed):
+def test_generic_words_and_handles_never_match_an_owner():
+    # Failed before: "NET" matched every ARIN handle and "Inc" most registrants.
+    names = ["EXAMPLE-NET", "Example Hosting Inc."]
+    for owner in ("NET", "Inc", "LLC", "Hosting Inc", "Cloud Services Group", "NET-203-0-113-0-1"):
+        assert not authorize.owner_matches(owner, names), owner
+
+
+def test_a_handle_or_an_admin_contact_is_not_the_owner():
+    doc = json.dumps({"handle": "NET-203-0-113-0-1", "name": "EXAMPLE-NET", "startAddress": "203.0.113.0", "endAddress": "203.0.113.255", "entities": [
+        {"roles": ["administrative"], "vcardArray": ["vcard", [["fn", {}, "text", "Some Admin Person"]]]},
+        {"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "Example Hosting Inc."]]]},
+    ]}).encode()
+    for owner, ok in (("Some Admin Person", False), ("203-0-113", False), ("Example Hosting", True)):
+        proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(owner), "203.0.113.5")["203.0.113.0/28"]
+        assert authorize.holds(proof) is ok, owner
+
+
+def test_a_range_wider_than_the_letter_mode_cap_is_refused():
     for wide in ("10.0.0.0/15", "2001:db8::/47"):
         sc = letter(targets=(wide,), attested=[{"range": wide, "owner": "Example Hosting", "statement": "s"}])
         proof = proofs_for(World(), sc, wide.split("/")[0])[wide]
@@ -612,29 +657,56 @@ def test_a_private_range_is_attested_without_a_registry():
     sc = letter(targets=("10.20.0.0/24",), attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
     world = World()
     proof = proofs_for(world, sc, "10.20.0.5")["10.20.0.0/24"]
-    assert proof["attested"] and proof["registry"] == "none: the range is not publicly routed"
+    assert proof["attested"] and proof["registry"] == "none: a private, loopback, link-local or carrier shared range"
     assert world.web.fetched == []
 
 
-def test_a_registry_redirect_to_another_registry_is_followed(routed):
+@pytest.mark.parametrize("rng", ["10.1.0.0/16", "172.16.0.0/16", "192.168.1.0/24", "100.64.0.0/16", "127.0.0.0/16", "::1/128", "fe80::/64", "fd00::/48"])
+def test_the_attest_only_list(rng):
+    sc = letter(targets=(rng,), attested=[{"range": rng, "owner": "Client", "statement": "s"}])
+    world = World()
+    assert proofs_for(world, sc, rng.split("/")[0])[rng]["attested"]
+    assert world.web.fetched == []
+
+
+@pytest.mark.parametrize("rng", ["198.18.0.0/16", "240.0.0.0/16", "0.0.0.0/16", "192.0.0.0/24"])  # gitleaks:allow reserved, never routed
+def test_reserved_ranges_outside_the_list_need_the_registry(rng):
+    # Failed before: is_global let these pass on the operator's word; now the registry must vouch, and it has nothing.
+    sc = letter(targets=(rng,), attested=[{"range": rng, "owner": "Client", "statement": "s"}])
+    proof = proofs_for(World(), sc, rng.split("/")[0])[rng]
+    assert not authorize.holds(proof)
+
+
+@pytest.mark.parametrize(("rng", "address"), [("2002:db8::/48", "2002:db8::1"), ("2001:0:db8::/64", "2001:0:db8::1"), ("64:ff9b::/96", "64:ff9b::a14:5"), ("64:ff9b:1::/48", "64:ff9b:1::1"), ("::ffff:0:0/96", "::ffff:10.0.0.1")])
+def test_translated_ranges_and_addresses_are_refused_in_letter_mode(rng, address):
+    # 6to4, Teredo, NAT64 and IPv4-mapped space say nothing about the host behind them.
+    sc = letter(targets=(rng,), attested=[{"range": rng, "owner": "Client", "statement": "s"}])
+    proof = proofs_for(World(), sc, address)[rng]
+    assert not authorize.holds(proof) and "carries or translates other addresses" in proof["reason"]
+    got = World().prover().attach_address(sc, address)["authorization"]["address_proofs"]
+    assert next(iter(got.values()))["attested"] is False and "carries or translates another address" in next(iter(got.values()))["reason"]
+
+
+def test_a_range_on_the_operators_word_never_covers_a_public_address(monkeypatch):
+    # Defence in depth: even if a range without a registry record held, a public address inside it is refused.
+    sc = letter(attested=[{"range": "203.0.113.0/28", "owner": "Client", "statement": "s"}])
+    prover = World().prover()
+    monkeypatch.setattr(prover, "proof", lambda scope, entry: {"attested": True, "registry": "none"})
+    got = prover.attach_address(sc, "203.0.113.5")["authorization"]["address_proofs"]["203.0.113.5"]
+    assert got == {"attested": False, "reason": "203.0.113.0/28: covers this address only with a registry record"}
+
+
+def test_a_registry_redirect_to_another_registry_is_followed():
     ripe = "https://rdap.db.ripe.net/ip/203.0.113.0"
     pages = {RDAP: (303, {"location": ripe}, b""), ripe: (200, {}, rdap_doc())}
     proof = proofs_for(World(pages=pages), attested(), "203.0.113.5")["203.0.113.0/28"]
     assert proof["attested"] and proof["name"] == ripe
 
 
-def test_an_address_no_registry_lists_is_refused(routed):
+def test_an_address_no_registry_lists_is_refused():
     sc = letter(targets=("0.0.0.1",), attested=[{"range": "0.0.0.1", "owner": "xyz", "statement": "s"}])
     proof = proofs_for(World(), sc, "0.0.0.1")["0.0.0.1"]
     assert not authorize.holds(proof) and "lists no registry for 0.0.0.1" in proof["reason"]
-
-
-def test_publicly_routed_space_is_asked_about_and_reserved_space_is_not():
-    import ipaddress
-
-    assert not authorize.routed(ipaddress.ip_network("10.0.0.0/8"))
-    assert not authorize.routed(ipaddress.ip_network("203.0.113.0/24"))
-    assert authorize.routed(ipaddress.ip_network("1.0.0.0/24"))  # gitleaks:allow
 
 
 # --- the address behind a name -------------------------------------------------
@@ -650,7 +722,6 @@ def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_name
     sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}, {"range": "not a range", "owner": "x", "statement": "s"}])
     prover = World().prover()
     assert prover.attach_address(sc, "10.20.0.9")["authorization"]["address_proofs"]["10.20.0.9"] == {"attested": True, "range": "10.20.0.0/24"}
-    monkeypatch.setattr(authorize, "routed", lambda net: True)
     bad = attested("Someone Else")
     got = World(pages={RDAP: (200, {}, rdap_doc())}).prover().attach_address(bad, "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
     assert not got["attested"] and got["reason"].startswith("203.0.113.0/28: the attestation for 203.0.113.0/28 names 'Someone Else'")
@@ -849,7 +920,7 @@ def world_cli(monkeypatch):
     return install
 
 
-def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli, routed):
+def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli):
     sc = letter(targets=("app.example.test", "203.0.113.0/28"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
     path, pub = write_scope(tmp_path, sc)
     world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, PLAIN, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
@@ -972,6 +1043,18 @@ def test_a_run_of_many_calls_checks_the_owner_once(lab):
     checks = sorted(e["data"]["entry"] for e in audit.read("eng-1") if e["kind"] == "authorization_check")
     # The name once and the attested range behind its address once, for two calls.
     assert checks == ["172.18.0.0/16", "juice-shop.lab.test"]
+
+
+@needs_opa
+def test_a_batch_points_the_prover_at_its_run_credential(lab):
+    # A call that sees a proof stop holding revokes the credential every worker checks.
+    from knight import credential, dispatch
+
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    prover = world.prover()
+    dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=prover)
+    assert isinstance(prover.on_revoke.__self__, credential.RunCredential)
 
 
 @needs_opa
