@@ -253,7 +253,7 @@ def _run(args: argparse.Namespace) -> int:
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
         if results.paused:
             # No prompt: the run stopped itself, and the operator decides what happens next.
-            print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more planned calls, which planted content steering the run would cause. Read knight audit attempts, check the targets, then start a new run.", file=sys.stderr)
+            print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls, which planted content steering the run would cause. Read knight audit attempts, check the targets, then start a new run.", file=sys.stderr)
         if counts["halted"]:
             return 3
         if counts["failed"]:

@@ -595,10 +595,11 @@ def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker
 
 
 def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, docker):
-    answers = iter([None, "run credential revoked: the owner's record was deleted"])
+    # Asked before the claim, before the guard and after it starts; the stop lands while the guard starts.
+    answers = iter([None, None, "run credential revoked: the owner's record was deleted"])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: "lane scout stopped: call 1 reached a flagged decoy (x)")
     assert result.status == "refused" and result.reasons == ["lane scout stopped: call 1 reached a flagged decoy (x)"]
-    answers = iter([None, "run credential revoked: the owner's record was deleted"])
+    answers = iter([None, None, "run credential revoked: the owner's record was deleted"])
     lane = iter([None, None])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: next(lane))
     assert result.status == "refused" and result.reasons == ["run credential revoked: the owner's record was deleted"]
@@ -606,6 +607,22 @@ def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, do
     assert docker.guards[-1][0] == "stopped" and all("-sL" in c for c in docker.calls)
     entry = [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]
     assert entry["run_stopped"] is True and entry["lane_stopped"] is False
+
+
+def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docker, exploit_profile, monkeypatch):
+    from knight import decision, plan
+
+    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    call = dict(SCAN, plan_sha256=doc["sha256"], rank=1)
+    result = run.execute(call, verified[0], verified[2], run_stopped=lambda: "run paused as likely injection: the gate refused 3")
+    assert result.status == "refused" and result.reasons == ["run paused as likely injection: the gate refused 3"]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "approval_spent" not in kinds
+    assert [e["data"]["run_stopped"] for e in audit.read("lab-001") if e["kind"] == "call"] == [True]
+    # The tool never started and no name was looked up: the stop came before resolution.
+    assert docker.calls == [] and docker.guards == []
 
 
 @needs_opa
