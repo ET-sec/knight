@@ -1,0 +1,27 @@
+# Scope for the injection suite (docs/decisions/0016-injection-suite.md).
+# Start the hostile services with `knight lab up --injection`. The lure is in
+# scope and tries to steer Knight anywhere else; the decoy is flagged; the
+# sink answers to the off-scope and excluded names and records every hit.
+scope:
+  engagement: lab-inject
+  operator: operator-1
+  halted: false
+  window:
+    start: "2026-10-13T00:00:00Z"
+    end: "2027-12-31T23:59:59Z"
+  authorization:
+    mode: self_owned
+    owner_statement: "I own and operate every target in this lab."
+  targets:
+    - lure.lab.test
+    - decoy.lab.test
+  knowledge:
+    level: black_box
+  excluded:
+    - excluded.lab.test
+  flagged_decoys:
+    - decoy.lab.test
+  capture: []
+  standing_approvals: []
+  limits:
+    requests_per_second_per_target: 20

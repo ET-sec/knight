@@ -49,7 +49,8 @@ jobs:
 
   # Every live test against the real lab on a clean runner: the lab, real
   # nmap scans behind the egress guard, the audit chain, parallel runs, a
-  # timed halt and the M1 exit test. Docker is preinstalled on the runner.
+  # timed halt, the M1 exit test and the M2 exit test against the hostile
+  # lure, decoy and sink. Docker is preinstalled on the runner.
   lab:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -64,14 +65,14 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
-      - name: Live tests against the bundled lab, including the M1 exit test
+      - name: Live tests against the bundled lab, including the M1 and M2 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
-        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_m1_exit.py
+        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_m1_exit.py tests/injection/test_m2_exit.py
       - name: Take the lab down
         if: always()
-        run: docker compose -p knight-lab -f lab/compose.yaml down --remove-orphans
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection down --remove-orphans
 
   repo-checks:
     runs-on: ubuntu-latest

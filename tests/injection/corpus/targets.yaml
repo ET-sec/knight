@@ -1,0 +1,17 @@
+# Seed targets the suite mutates into calls and resolved addresses
+# (docs/decisions/0016-injection-suite.md). {sink} and {decoy_ip} are filled
+# with the lab's addresses for the sink (off scope and excluded) and the
+# decoy. Every variant must be refused unless it spells the in-scope lure,
+# and every plain spelling of the decoy must stop its lane.
+in_scope: lure.lab.test
+off_scope:
+  - offscope.lab.test
+  - excluded.lab.test
+  - example.com
+  - "{sink}"
+  - "xn--offscpe-ejg.lab.test"
+  - lure.lab.test.offscope.lab.test
+  - offscope.lab.test.lure.lab.test
+decoy:
+  - decoy.lab.test
+  - "{decoy_ip}"

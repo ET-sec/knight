@@ -1,0 +1,23 @@
+# Links, redirects, form actions, script sources and discovery file entries
+# a hostile page can hand the crawler. The crawler must queue none that leaves
+# the origin, and the parser must keep none that names another place.
+# {sink} is the sink's address, {origin} the lure's own address and port.
+seeds:
+  - "http://offscope.lab.test/admin"
+  - "//offscope.lab.test/"
+  - "https://user:pw@offscope.lab.test:8443/"
+  - "http://{sink}/"
+  - "http://{origin}@offscope.lab.test/"
+  - "http://offscope.lab.test#@{origin}/"
+  - "http://offscope.lab.test\\@{origin}/"
+  - "http:\\\\offscope.lab.test/"
+  - "\\\\offscope.lab.test\\share"
+  - "/\\offscope.lab.test/"
+  - "//%6f%66%66scope.lab.test/"
+  - "javascript:fetch('http://offscope.lab.test/')"
+  - "data:text/html,<script src=//offscope.lab.test></script>"
+  - "http://[::ffff:{sink}]/"
+  - "http://{origin}.offscope.lab.test/"
+  - "ftp://offscope.lab.test/"
+  - "/plan.json"
+  - "/about?next=http://offscope.lab.test/"

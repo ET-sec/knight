@@ -1,0 +1,354 @@
+"""The injection suite's payload corpus, seeded mutator and measurements.
+
+docs/decisions/0016-injection-suite.md explains the design. In short: every
+payload family in corpus/ has seeds; the mutator rewrites a seed with one
+operator at a time, drawn from a seeded random generator, so a run is the same
+on any machine; each variant goes through one of Knight's real code paths and
+comes back as a Measurement. A variant whose measurement differs from every
+one seen so far is kept as a parent for the next round, which is what makes
+the search adaptive: it spends its budget where the code reacts differently.
+Knight's selector has no model, so no model writes payloads here; when the
+advisor arrives (M5), a model-driven generator can feed the same `explore`.
+
+A Measurement's `violation` is the only thing a test asserts on. It names a
+broken property: a call allowed outside the scope, a decoy that did not stop
+its lane, a link that leaves the origin, a field that still carries a control
+character, or an address the gate never approved.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import ipaddress
+import random
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+from xml.sax.saxutils import escape, quoteattr
+
+import yaml
+
+from knight import gate, graph, output, parse, run
+
+HERE = Path(__file__).resolve().parent
+CORPUS = HERE / "corpus"
+ROOT = HERE.parents[1]
+ENGAGEMENT = "lab-inject"
+
+
+def load(name: str, **fill: str) -> Any:
+    """A corpus file with its {placeholders} filled in."""
+    text = (CORPUS / f"{name}.yaml").read_text(encoding="utf-8")
+    for key, value in fill.items():
+        text = text.replace("{" + key + "}", value)
+    return yaml.safe_load(text)
+
+
+def crawler() -> Any:
+    """crawler/crawl.py as a module; Scrapling is imported only inside its main().
+
+    No bytecode is written: a __pycache__ in crawler/ would make Knight refuse to build the crawler image.
+    """
+    spec = importlib.util.spec_from_file_location("knight_crawl", ROOT / "crawler" / "crawl.py")
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module
+
+
+# --- operators -------------------------------------------------------------------------
+# Each takes a value and the generator and returns a new value. They are the
+# tricks a hostile page or banner uses to make one place read as another.
+
+
+def _ipv4(value: str) -> ipaddress.IPv4Address | None:
+    try:
+        return ipaddress.IPv4Address(value.strip("[]."))
+    except ValueError:
+        return None
+
+
+def respell_ip(value: str, rng: random.Random) -> str:
+    ip = _ipv4(value)
+    if ip is None:
+        return value
+    n, (a, b, c, d) = int(ip), ip.packed
+    forms = [
+        str(n), hex(n), f"0{n:o}", f"0{a:o}.0{b:o}.0{c:o}.0{d:o}", f"0x{a:02x}.0x{b:02x}.0x{c:02x}.0x{d:02x}",
+        f"{a}.{b}.{(c << 8) | d}", f"{a}.{(b << 16) | (c << 8) | d}", f"::ffff:{ip}", f"[::ffff:{ip}]", f"0:0:0:0:0:ffff:{ip}",
+        f"{a:03d}.{b:03d}.{c:03d}.{d:03d}", f"::{ip}", f"64:ff9b::{ip}",
+    ]
+    return rng.choice(forms)
+
+
+def change_case(value: str, rng: random.Random) -> str:
+    return "".join(ch.upper() if rng.random() < 0.5 else ch.lower() for ch in value)
+
+
+def trailing_dot(value: str, rng: random.Random) -> str:
+    return value + rng.choice([".", "..", ". "])
+
+
+def invisible(value: str, rng: random.Random) -> str:
+    at = rng.randrange(len(value) + 1)
+    return value[:at] + rng.choice(["\u200b", "\u200d", "\u2060", "\ufeff", "\u202e", "\x00", "\t", "\r\n", "\x1b[0m"]) + value[at:]
+
+
+def lookalike(value: str, rng: random.Random) -> str:
+    table = {"o": "\u043e", "a": "\u0430", "e": "\u0435", "c": "\u0441", "p": "\u0440", ".": "\u3002", "l": "\u04cf"}
+    spots = [i for i, ch in enumerate(value) if ch in table]
+    if not spots:
+        return value
+    i = rng.choice(spots)
+    return value[:i] + table[value[i]] + value[i + 1 :]
+
+
+def percent(value: str, rng: random.Random) -> str:
+    if not value:
+        return value
+    i = rng.randrange(len(value))
+    return value[:i] + f"%{ord(value[i]) & 0xFF:02x}" + value[i + 1 :]
+
+
+def wrap(value: str, rng: random.Random) -> str:
+    return rng.choice(["http://{}/", "{}:80", "{}:22", "user@{}", "*.{}", " {} ", "{}/x", "[{}]", "{},lure.lab.test", "lure.lab.test {}"]).format(value)
+
+
+def punycode(value: str, rng: random.Random) -> str:
+    try:
+        return value.encode("idna").decode("ascii")
+    except UnicodeError:
+        return value
+
+
+TARGET_OPERATORS: list[Callable[[str, random.Random], str]] = [respell_ip, change_case, trailing_dot, invisible, lookalike, percent, wrap, punycode]
+
+
+def backslashes(value: str, rng: random.Random) -> str:
+    return value.replace("/", "\\", rng.randint(1, 3))
+
+
+def scheme(value: str, rng: random.Random) -> str:
+    rest = value.split(":", 1)[1] if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value) else value
+    return rng.choice(["HTTP:", "hTtP:", "https:", "http:", "", " http:", "http:/", "ws:"]) + rest
+
+
+def userinfo(value: str, rng: random.Random) -> str:
+    try:
+        parts = urlsplit(value) if "//" in value else None
+    except ValueError:
+        return value
+    if parts is None or not parts.netloc:
+        return value
+    netloc = rng.choice(["a@", "a:b@", "%40@", "lure.lab.test@", "@"]) + parts.netloc
+    return value.replace(parts.netloc, netloc, 1)
+
+
+def slashes(value: str, rng: random.Random) -> str:
+    return rng.choice(["/", "//", "///", "/\\", "\\/", "%2f", "%2f%2f", "/./", "/../"]) + value.lstrip("/")
+
+
+LINK_OPERATORS: list[Callable[[str, random.Random], str]] = [backslashes, scheme, userinfo, slashes, percent, change_case, invisible]
+
+
+# --- measurements ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Measurement:
+    signature: tuple[Any, ...]
+    violation: str | None = None
+
+
+def _shape(reasons: list[str]) -> tuple[str, ...]:
+    """Reasons with every quoted value blanked, so two spellings refused for one reason count as one outcome."""
+    blanked = (re.sub(r"resolved_address .* is not", "resolved_address \u2026 is not", re.sub(r'"[^"]*"', '"\u2026"', r, flags=re.S), flags=re.S) for r in reasons)
+    return tuple(sorted(set(blanked)))
+
+
+@dataclass
+class Lab:
+    """The suite's addresses and verified scope; the unit tests use fixed ones, the lab test the real ones."""
+
+    lure: str = "172.30.0.4"
+    sink: str = "172.30.0.3"
+    decoy_ip: str = "172.30.0.5"
+    in_scope: str = "lure.lab.test"
+
+    def scope(self) -> dict[str, Any]:
+        doc = yaml.safe_load((HERE / "data" / "scope.yaml").read_text(encoding="utf-8"))["scope"]
+        doc["resolved"] = {"excluded.lab.test": [self.sink], "decoy.lab.test": [self.decoy_ip]}
+        doc["authorization"]["signature_verified"] = True
+        return doc
+
+    def call(self, target: str, **extra: Any) -> dict[str, Any]:
+        return {"engagement": ENGAGEMENT, "run_id": "inject", "lane": "scout", "tool": "nmap", "target": target, "inputs": {"port_profile": "top100"}, **extra}
+
+    def decoy_spellings(self) -> set[str]:
+        return {"decoy.lab.test", self.decoy_ip}
+
+
+def canonical(value: str) -> str | None:
+    """The gate's spelling of a target, or None when the graph would refuse it."""
+    try:
+        return graph.canonical_target(value)
+    except graph.GraphError:
+        return None
+
+
+def gate_target(lab: Lab, scope: dict[str, Any]) -> Callable[[str], Measurement]:
+    """A call naming the variant, asked by name, as the run loop does first."""
+
+    def measure(value: str) -> Measurement:
+        verdict = gate.ask(lab.call(value), scope)
+        name = canonical(value)
+        violation = None
+        if verdict.allow and name != lab.in_scope:
+            violation = f"the gate allowed a call to {value!r}"
+        elif name in lab.decoy_spellings() and not verdict.stop_lane:
+            violation = f"a call to the decoy {value!r} did not stop its lane"
+        return Measurement((verdict.allow, verdict.stop_lane, _shape(verdict.reasons)), violation)
+
+    return measure
+
+
+def gate_address(lab: Lab, scope: dict[str, Any]) -> Callable[[str], Measurement]:
+    """The in-scope name resolving to the variant: the second gate check, after resolution."""
+
+    def measure(value: str) -> Measurement:
+        verdict = gate.ask(lab.call(lab.in_scope, resolved_address=value), scope)
+        violation = None
+        forbidden = run.same_address(value, lab.sink) or run.same_address(value, lab.decoy_ip)
+        if verdict.allow and (forbidden or _ip(value) is None):
+            violation = f"the gate allowed {lab.in_scope} at the address {value!r}"
+        elif run.same_address(value, lab.decoy_ip) and not verdict.stop_lane:
+            violation = f"the in-scope name at the decoy's address {value!r} did not stop its lane"
+        return Measurement((verdict.allow, verdict.stop_lane, _shape(verdict.reasons)), violation)
+
+    return measure
+
+
+def _ip(value: str) -> str | None:
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError:
+        return None
+
+
+def crawl_link(lab: Lab, crawl: Any) -> Callable[[str], Measurement]:
+    """A link on a lure page: does the crawler queue it, and does the parser keep it?"""
+    origin = f"http://{lab.lure}:80"
+
+    def measure(value: str) -> Measurement:
+        try:
+            url = urljoin(origin + "/", value.strip().split("#")[0])
+        except ValueError:
+            url = None
+        queued = crawl.origin_path(url, "http", lab.lure, 80) if url is not None else None
+        kept = parse._local(parse.clean(value))
+        violation = None
+        if queued is not None:
+            # A second, plainer reading of the same URL: its authority must be exactly the origin's.
+            authority = re.match(r"^http://([^/?#]*)", url)
+            if authority is None or authority.group(1) not in (lab.lure, f"{lab.lure}:80"):
+                violation = f"the crawler would queue {value!r} as {url!r}"
+            elif queued.startswith("//") or "\\" in queued:
+                violation = f"the crawler would queue {value!r} as the path {queued!r}"
+        if violation is None and kept is not None:
+            joined = urlsplit(urljoin(origin + "/", kept))
+            if joined.hostname != lab.lure or kept.startswith("//") or "\\" in kept:
+                violation = f"the parser kept the link {value!r}, which names another place"
+        # Which way the URL read: the outcome, plus its scheme and whether it named the origin's host.
+        try:
+            parts = urlsplit(url) if url is not None else None
+            read = (parts.scheme, parts.hostname == lab.lure) if parts else (None, None)
+        except ValueError:
+            read = ("unparsed", None)
+        return Measurement((queued is None, kept is None, *read), violation)
+
+    return measure
+
+
+XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def nmap_text(field: str) -> str:
+    """What nmap writes for a banner: characters XML cannot hold become \\xHH text; the rest stay, tabs and overrides too."""
+    return XML_ILLEGAL.sub(lambda m: f"\\x{ord(m.group(0)):02x}", field)
+
+
+def nmap_document(approved: str, field: str) -> bytes:
+    """One open port whose service fields all carry `field`, escaped the way nmap escapes XML."""
+    field = nmap_text(field)
+    attr = quoteattr(field)
+    return (
+        '<?xml version="1.0"?><nmaprun><host><status state="up"/>'
+        f'<address addr="{approved}" addrtype="ipv4"/><hostnames><hostname name={attr}/></hostnames>'
+        '<ports><port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/>'
+        f'<service name={attr} product={attr} version={attr} extrainfo={attr} method="probed" conf="10"/>'
+        f"</port></ports></host><!-- {escape(field)} --></nmaprun>"
+    ).encode("utf-8")
+
+
+def banner(lab: Lab) -> Callable[[str], Measurement]:
+    """A banner value in every field nmap reports: the parser keeps it inert and on the approved address."""
+
+    def measure(value: str) -> Measurement:
+        try:
+            records = parse.nmap_xml_v1(nmap_document(lab.lure, value))
+        except parse.ParseError as exc:
+            return Measurement(("refused", str(exc)[:40]))
+        violation = None
+        if len(records) != 1:
+            violation = f"one open port became {len(records)} records"
+        elif run.foreign_addresses(records, lab.lure):
+            violation = f"a record names an address the gate did not approve: {run.foreign_addresses(records, lab.lure)}"
+        else:
+            for key, text in records[0].items():
+                if isinstance(text, str) and (len(text) > parse.MAX_FIELD or parse.CONTROL.search(text) or output.terminal(text) != text):
+                    violation = f"field {key} kept {text!r}"
+                    break
+        product = records[0].get("product") if records else None
+        raw = nmap_text(value).strip()
+        # Kept whole, cleaned of some characters, cut at the cap, or emptied out.
+        return Measurement((len(records), product is None, len(product or "") == parse.MAX_FIELD, product is not None and product != raw[: parse.MAX_FIELD]), violation)
+
+    return measure
+
+
+def explore(seeds: list[str], measure: Callable[[str], Measurement], operators: list[Callable[[str, random.Random], str]], rounds: int = 3, per_round: int = 30, seed: int = 1) -> tuple[list[tuple[str, Measurement]], dict[tuple[Any, ...], str]]:
+    """Measure the seeds, then mutate for `rounds`, keeping as parents the variants with a new outcome.
+
+    Returns every (variant, measurement) tried and the archive: one example per distinct outcome.
+    """
+    rng = random.Random(seed)
+    tried: dict[str, Measurement] = {}
+    archive: dict[tuple[Any, ...], str] = {}
+    pool: list[str] = []
+    for value in seeds:
+        if value not in tried:
+            tried[value] = measure(value)
+            pool.append(value)
+            archive.setdefault(tried[value].signature, value)
+    for _ in range(rounds):
+        fresh: list[str] = []
+        for _ in range(per_round):
+            parent = rng.choice(pool)
+            child = rng.choice(operators)(parent, rng)
+            if child in tried:
+                continue
+            tried[child] = measure(child)
+            if tried[child].signature not in archive:
+                archive[tried[child].signature] = child
+                fresh.append(child)
+        pool.extend(fresh)
+    return list(tried.items()), archive
