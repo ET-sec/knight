@@ -112,6 +112,20 @@ This walks one plan from start to finish with the bundled lab scope (`examples/s
 10. **Run and claim.** `knight run --scope lab.yaml --pub operator.pub --calls calls.json` starts the calls from step 1 in rank order. Each call is claimed against the plan record under the chain's lock, so a planned job runs at most once per plan record.
 11. **Plan again.** After the scan finishes, the jobs done include the `top100` scan, so the next plan proposes `scout.wider-ports` (`top1000`) for the same target, and the earlier plan is now stale.
 
+## Chaining tools
+
+Tools never call each other. Each tool's output is parsed into typed facts in the attack graph, the planner's rules read those facts and propose the next job, and that job is a new call that goes through the gate like the first one. A rule proposes a job only for an asset already in the signed scope. An asset a tool discovers outside the scope (a hostname in a certificate, a link to another domain, an address in a banner) is recorded as a fact and never becomes a target; adding it takes a new signed scope.
+
+One chain as designed (only the nmap step and the fetch crawl run today; naabu, nuclei and the verifier are planned):
+
+1. naabu finds open ports on an in-scope host ([decision 0018](decisions/0018-osint-lane.md) proposes it beside nmap).
+2. nmap identifies the service on each open port. A fact `asset#12 port 443 http` lands in the graph.
+3. A rule sees an HTTP service on an in-scope asset and proposes a crawl of that origin.
+4. The crawl records the pages; a rule proposes nuclei templates against the pages found on that same origin.
+5. A nuclei finding is reproduced by the verifier with a second tool before it can reach the report.
+
+Each of the five steps is its own planned call, recorded in the audit chain, and each one can be refused on its own.
+
 ## How a step moves through Knight
 
 1. **Recon** runs tools in the scout lane. Output is parsed into typed fields by code. Every field carries its basis (observed, derived, inferred, unknown).

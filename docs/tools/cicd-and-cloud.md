@@ -1,6 +1,6 @@
 # cicd and cloud-audit lanes
 
-Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Both lanes have only `proposed` tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): zizmor, poutine and Gato-X (`gato-x-enum`) for cicd, Prowler and kubescape for cloud-audit. The gate refuses them. The roadmap places the read-only SaaS configuration audit in the cloud-audit lane in M6 (Prowler covers Microsoft 365 and GitHub); the cicd lane and the rest of cloud-audit come later ("Later"). Nothing here runs.
+Status: design. The architecture lists two lanes here: `cicd` for pipelines and `cloud-audit` for cloud and Kubernetes configuration. They share this page because both are read-only by default and share a paid market. Both lanes have only `proposed` tools in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)): zizmor, poutine and Gato-X (`gato-x-enum`) for cicd, Prowler and kubescape for cloud-audit. The gate refuses them. A wider cloud, container, database and backend platform toolset is also proposed (below). The roadmap places the read-only SaaS configuration audit in the cloud-audit lane in M6 (Prowler covers Microsoft 365 and GitHub); the cicd lane and the rest of cloud-audit come later ("Later"). Nothing here runs.
 
 ## What these lanes test
 
@@ -89,6 +89,170 @@ out:                              # one record per failed check
 **Gate class.** `scan`, listed in the catalog as `proposed`.
 
 **Typed action and parsed fields.** In: `cluster_ref` (in-scope cluster, read-only kubeconfig handle), `framework` (enum: `nsa`, `mitre`, `cis`). Out per failed control: `control_id`, `severity`, `resource_ref`, `namespace`, `basis: observed`.
+
+## Cloud, container, database and backend platform tools (proposed)
+
+Owner decision 2026-10-15: these tools are planned for M6 (cloud, containers, databases and backend platforms) and M4 (emulation and lab ranges). Every one is `proposed`: no profile, parser, catalog entry or policy test exists, and the gate refuses them. Licenses and last activity were read from the GitHub API on 2026-10-15 [26]. Read-only tools sit in the `cloud-audit` lane. Tools that change state or attempt an escape cannot sit in a read-only lane; they need a separate exploit-class cloud lane, named when its first profile is written, where every call needs an approval and each never-auto effect asks unless the scope allows it by name.
+
+Every cloud call names an account, subscription or project the signed scope lists; see [Cloud rules of engagement](#cloud-rules-of-engagement).
+
+### cloud_enum
+
+**What it does.** Discovers public storage and services across AWS, Azure and GCP by trying name variations built from keywords. MIT license, last push 2026-10-04 [27].
+
+**Why this one.** One tool covers the three main clouds, and it is still maintained.
+
+**Gate class.** `recon`, active: it sends requests to the providers' public endpoints. The keywords come from the scope, and a hit counts only when it belongs to a cloud account the scope names.
+
+**Typed action and parsed fields.** In: `keyword_set_ref` (from the scope), `account_ref`. Out per hit: `provider`, `service`, `resource_name`, `access` (enum: public, authenticated, none), `basis: observed`.
+
+### S3Scanner
+
+**What it does.** Checks named Amazon Simple Storage Service (S3) buckets for existence and their read, write and access control list permissions; works with S3-compatible providers. MIT license, last push 2026-08-03 [28].
+
+**Why this one.** It goes deeper than cloud_enum on S3 permissions, which are the most common cloud storage exposure.
+
+**Gate class.** `recon` for existence and read checks against buckets the scope's accounts own. Its write-permission test writes an object, so that check is not offered.
+
+**Typed action and parsed fields.** In: `bucket_ref`, `account_ref`. Out per bucket: `exists`, `readable`, `acl_readable`, `region`, `basis: observed`.
+
+### CloudFox
+
+**What it does.** Finds attack paths in AWS, Azure and GCP from inside an account: who can assume which role, which secrets and endpoints are reachable, and where a foothold leads. MIT license, last push 2026-08-20 [29].
+
+**Why this one.** It answers "what can this identity reach" with read-only calls, which feeds Knight's attack graph directly.
+
+**Gate class.** `scan`, read-only, run with a read-only role from a vault handle.
+
+**Typed action and parsed fields.** In: `account_ref`, `provider`, `role_ref`, `module` (enum of read-only modules). Out per row: `principal_ref`, `resource_ref`, `relation` (for example `can_assume`, `can_read_secret`), `basis: derived`.
+
+### Pacu
+
+**What it does.** An AWS exploitation framework with modules for enumeration, privilege escalation, persistence and data access. BSD 3-Clause license, last push 2026-05-19 [30].
+
+**Why this one.** It is the most complete free AWS attack framework, and its modules are named, so each can be classed one by one.
+
+**Gate class.** Per module. Enumeration modules are `scan`, read-only. Every module that changes state (creates users or keys, attaches policies, modifies resources) is `exploit` class and carries its never-auto effect (`privilege_escalation`, `persistence`, `credential_use` or `data_change`). The profile lists modules by name; a module not listed has no profile and cannot run.
+
+**Typed action and parsed fields.** In: `account_ref`, `role_ref`, `module` (enum of listed modules). Out: the module's typed results, for example `permission`, `resource_ref`, `escalation_path`, with `basis` per field.
+
+### ROADtools
+
+**What it does.** Collects Microsoft Entra ID (formerly Azure AD) objects through Microsoft Graph into a local database for offline review: users, groups, applications, roles and policies. MIT license, last push 2026-08-05 [31].
+
+**Why this one.** It gathers the tenant once and lets every later question run offline, which keeps calls against the tenant low.
+
+**Gate class.** `recon`, read-only, against a tenant the scope names, with a read-only token handle.
+
+**Typed action and parsed fields.** In: `tenant_ref`, `token_ref`. Out per object: `object_type`, `object_ref`, `role_assignments`, `app_permissions`, `basis: observed`.
+
+### AzureHound
+
+**What it does.** Collects Azure and Entra ID data for BloodHound attack path analysis. GPL 3.0 license, last push 2026-10-07 [32].
+
+**Why this one.** BloodHound's path model is the standard for identity attack paths, and AzureHound is its maintained Azure collector.
+
+**Gate class.** `recon`, read-only.
+
+**Typed action and parsed fields.** In: `tenant_ref`, `token_ref`. Out: nodes and edges as graph facts (`principal_ref`, `edge_type`, `target_ref`), `basis: observed`.
+
+### GraphRunner
+
+**What it does.** Post-compromise tooling for Microsoft Graph with a user's token: searching mail, Teams and SharePoint, adding permissions and creating applications. MIT license, last push 2026-04-09 [33].
+
+**Why this one.** It shows what a stolen Microsoft 365 token reaches, which configuration audits do not show.
+
+**Gate class.** `exploit`. Searching content is `credential_use` and data access; adding permissions or apps is `persistence`. Each needs an approval, and Microsoft's own rules limit post-compromise actions (see [Cloud rules of engagement](#cloud-rules-of-engagement)).
+
+**Typed action and parsed fields.** In: `tenant_ref`, `token_ref`, `action` (enum of listed read actions). Out: `resource_ref`, `hit_count`, `evidence_hash`; content stays in the evidence store as loot and never reaches the model.
+
+### gcp_scanner
+
+**What it does.** Lists what a GCP credential can access across projects and services. Apache 2.0 license, last push 2025-12-05 [34].
+
+**Why this one.** It is Google's own open source access scanner, read-only, and the most direct GCP counterpart to CloudFox.
+
+**Gate class.** `scan`, read-only.
+
+**Typed action and parsed fields.** In: `project_ref`, `credential_ref`. Out per resource: `service`, `resource_ref`, `access_level`, `basis: observed`.
+
+### kube-bench and Peirates
+
+**What they do.** kube-bench checks a Kubernetes node against the CIS Kubernetes Benchmark; Apache 2.0, last push 2026-10-05 [35]. Peirates is a Kubernetes penetration testing tool that steals service account tokens, reaches cloud metadata and escapes to nodes; GPL 2.0, last push 2026-10-14 [36]. They sit beside kubescape.
+
+**Why these.** kube-bench is the reference CIS check on nodes, which kubescape covers less deeply; Peirates shows what a compromised pod can reach.
+
+**Gate class.** kube-bench `scan`. Peirates `exploit`, each action carrying its never-auto effect (`credential_use`, `privilege_escalation`).
+
+**Typed action and parsed fields.** kube-bench in: `cluster_ref`, `node_ref`; out per check: `check_id`, `status`, `basis: observed`. Peirates in: `cluster_ref`, `action` (enum); out: `token_ref` (vault handle), `reached_ref`, `basis: observed`.
+
+### trufflehog
+
+**What it does.** Finds secrets in repositories, file systems and cloud storage, and can check whether a found secret is live. AGPL 3.0 license, last push 2026-10-14 [37].
+
+**Why this one.** It has the widest detector set of the free scanners and can tell a live secret from a dead one.
+
+**Gate class.** Finding is `analyze`. Checking whether a secret is live is the never-auto `credential_use` step and needs the scope to name the provider or account the secret belongs to, as [decision 0018](../decisions/0018-osint-lane.md) sets.
+
+**Typed action and parsed fields.** In: `source_ref`, `verify: false` by default. Out per finding: `detector`, `location`, `secret_hash` (the secret goes to the vault only), `verified` (only when verification was approved), `basis: observed`.
+
+### Containers: Trivy, docker-bench-security, deepce and CDK
+
+- **Trivy** scans images, file systems and repositories for vulnerable packages, misconfigurations and secrets. Apache 2.0, last push 2026-10-15 [38]. Gate class `scan`. In: `image_ref` or `path_ref`; out per finding: `package`, `installed_version`, `cve`, `severity`, `basis: observed`.
+- **docker-bench-security** checks a Docker host against the CIS Docker Benchmark. Apache 2.0, last push 2026-06-04 [39]. Gate class `scan`. In: `host_ref`; out per check: `check_id`, `status`.
+- **deepce** enumerates a container for escape paths (mounted sockets, capabilities, privileged mode). Apache 2.0, last push 2025-12-21 [40]. Enumeration is `scan`; any escape attempt it offers is `exploit` and never-auto (`privilege_escalation`).
+- **CDK** is a container penetration toolkit with evaluation and exploit modules. Apache 2.0, last push 2026-05-01 [41]. Its `evaluate` mode is `scan`; every exploit module is `exploit` class and never-auto.
+
+### Databases: sqlmap, NoSQLMap and exposed services
+
+- **sqlmap** finds and exploits Structured Query Language (SQL) injection. Licensed under the GNU General Public License version 2 or later "with the clarifications and exceptions described" in its license file, which also offers commercial licenses for embedding in proprietary software [42]. Last push 2026-10-11. Gate class `exploit`, in the web lane; data extraction carries `data_change` or data access effects and asks. In: `endpoint_ref`, `parameter`; out: `injectable`, `technique`, `dbms`, `basis: observed`.
+- **NoSQLMap** tests MongoDB and other NoSQL back ends for injection and default configurations. GPL 3.0, last push 2026-10-13 [43]. Gate class `exploit`.
+- **Exposed database services** (open MongoDB, Redis, Elasticsearch, PostgreSQL and similar) are found by the nmap service scan Knight runs today and by nuclei network templates; nuclei is already planned in M6 [44].
+
+### Backend platforms: Supabase, Firebase, Vercel and Netlify
+
+The open source scanners dedicated to these platforms are small and young: on 2026-10-15 agneyastra (Firebase) had 49 stars and no license, ModernPentest/supabomb (Supabase) 34 stars and no license, supabase-pwn 21 stars, and the larger firepwn-tool (Firebase, GPL 3.0) 675 stars [45]. None is a safe default. Knight plans instead:
+
+- **nuclei-templates** (MIT, last push 2026-10-15) for exposed keys and misconfigurations on these platforms [46].
+- **Small in-house checks** (catalog `origin: in_house`) for the two misconfigurations that matter most: Supabase tables with row level security turned off, read with the project's public anonymous key, and Firebase databases and storage whose security rules allow open reads. Both are read-only probes against the client's own project, which the scope must name.
+
+## Cloud rules of engagement
+
+These hold for every tool on this page.
+
+- **Each provider's testing policy applies, and the operator reads it before the engagement.**
+  - AWS prohibits denial of service and flooding of ports, protocols or requests (login and API request flooding included), Route 53 zone walking, Domain Name System (DNS) hijacking and pharming, and S3 bucket and subdomain takeovers. Red, blue or purple team exercises need AWS's Simulated Events form at least two weeks ahead [21].
+  - Microsoft prohibits denial of service under all circumstances, testing tenants you do not own or have explicit permission to test, phishing Microsoft employees, using credentials that are not your own, and post-compromise actions such as dumping secrets or lateral movement when testing touches Microsoft's services [22].
+  - Google Cloud needs no notice, and tests must affect only your own projects [23]. Firebase projects are Google Cloud projects; no separate Firebase testing policy was found on 2026-10-15.
+  - Vercel allows Pro and Enterprise customers to test their own applications without notice, forbids targeting Vercel's hosting infrastructure, and allows high-volume testing only for Enterprise customers who notify Vercel first [47].
+  - Supabase allows testing of a customer's own project components without prior approval, prohibits denial of service, request flooding and attacks on other customers, and asks that vulnerabilities in Supabase products be reported within 24 hours of the test ending [48].
+  - Netlify publishes no testing policy page; its Trust Center offers a customer penetration testing policy on request, and Netlify staff on its support forum describe advance written permission and Enterprise plans only [49]. Treat that as unverified and get Netlify's written policy before testing.
+- **Every call names a scoped account.** A cloud call names an account, subscription or project the signed scope lists, and the gate refuses any other.
+- **Read-only by default.** Read-only roles, assumed per run. Every state change is exploit class and carries its never-auto effect.
+- **Short-lived credentials.** Cloud credentials come from Vault or OpenBao as short-lived leases ([decision 0015](../decisions/0015-pluggable-signers.md)). Long-lived keys in files are refused.
+- **Cost and alert noise.** Scans cost money and raise alerts in AWS GuardDuty, Microsoft Defender for Cloud and Google Security Command Center. Coordinate with the client's white cell, or raise them on purpose in a purple team exercise and score them in the Joust.
+- **Per-account API rate limits.** Cloud APIs throttle per account; Knight keeps a capped rate so the client's own automation is not throttled.
+- **Labs only in throwaway accounts.** CloudGoat, IAM Vulnerable and Stratus Red Team run only in a sandbox account created for the purpose and torn down after.
+
+## Emulation and lab ranges (M4)
+
+- **Stratus Red Team** runs granular cloud attack techniques mapped to MITRE ATT&CK (AWS, Azure, GCP, Kubernetes), each with warm-up, detonation and cleanup. Apache 2.0, last push 2026-10-15 [50]. It feeds the Joust with known techniques and runs only in a sandbox account, or in a client account with an exploit-class approval.
+- **CloudGoat** (BSD 3-Clause, last push 2026-10-14) and **IAM Vulnerable** (MIT, last push 2026-03-12) deploy deliberately vulnerable AWS scenarios with Terraform [51][52]. They become lab ranges in a throwaway account.
+
+## Optional tools
+
+- **Cartography** builds a graph of cloud assets and their relations in Neo4j; Apache 2.0, last push 2026-10-15, a CNCF project [53]. It could feed Knight's attack graph later, at the cost of running Neo4j.
+- **ScoutSuite** is a multi-cloud configuration audit for a second opinion beside Prowler; GPL 2.0, last push 2025-09-23 [54].
+- **MicroBurst** is a PowerShell toolkit for Azure discovery and attacks; BSD 3-Clause, last push 2026-06-29 [55]. Its attack functions are exploit class.
+- **KubiScan** finds risky Kubernetes role-based access control (RBAC) permissions; GPL 3.0, last push 2025-05-25 [56].
+
+## Not planned (considered)
+
+- **GCPBucketBrute:** no push since 2023-05-26 [57].
+- **kube-hunter:** no push since 2024-03-19 [58].
+- **PMapper:** no push since 2024-08-02 [59]; CloudFox and Pacu cover its AWS privilege paths.
+- **enumerate-iam:** no push since 2024-02-05 [60]; Pacu has a permission brute-force module.
+- **masscan:** it scans whole ranges at once, which bypasses Knight's per-address exclusion and decoy checks, and its internet-scale speed is something Knight does not need [61].
 
 ## Paid alternatives
 
@@ -199,3 +363,39 @@ test_gato_x_attack_mode_has_no_entry if not data.catalog.tools["gato-x"]
 23. Google Cloud security testing: https://support.google.com/cloud/answer/6262505
 24. GitHub terms for additional products and features: https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features
 25. GitHub bug bounty rules: https://bounty.github.com/rules
+26. GitHub REST API, repository metadata (license and pushed_at), read 2026-10-15: https://docs.github.com/en/rest/repos/repos#get-a-repository
+27. cloud_enum: https://github.com/initstring/cloud_enum
+28. S3Scanner: https://github.com/sa7mon/S3Scanner
+29. CloudFox: https://github.com/BishopFox/cloudfox
+30. Pacu: https://github.com/RhinoSecurityLabs/pacu
+31. ROADtools: https://github.com/dirkjanm/ROADtools
+32. AzureHound: https://github.com/SpecterOps/AzureHound
+33. GraphRunner: https://github.com/dafthack/GraphRunner
+34. gcp_scanner: https://github.com/google/gcp_scanner
+35. kube-bench: https://github.com/aquasecurity/kube-bench
+36. Peirates: https://github.com/inguardians/peirates
+37. trufflehog: https://github.com/trufflesecurity/trufflehog
+38. Trivy: https://github.com/aquasecurity/trivy
+39. docker-bench-security: https://github.com/docker/docker-bench-security
+40. deepce: https://github.com/stealthcopter/deepce
+41. CDK: https://github.com/cdk-team/CDK
+42. sqlmap license: https://github.com/sqlmapproject/sqlmap/blob/master/LICENSE
+43. NoSQLMap: https://github.com/codingo/NoSQLMap
+44. nuclei: https://github.com/projectdiscovery/nuclei
+45. agneyastra: https://github.com/JA3G3R/agneyastra; supabomb: https://github.com/ModernPentest/supabomb; supabase-pwn: https://github.com/BobTheShoplifter/supabase-pwn; firepwn-tool: https://github.com/0xbigshaq/firepwn-tool
+46. nuclei-templates: https://github.com/projectdiscovery/nuclei-templates
+47. Vercel, penetration testing on Vercel: https://vercel.com/kb/guide/penetration-testing-on-vercel
+48. Supabase, security testing of your Supabase projects: https://supabase.com/docs/guides/security/security-testing
+49. Netlify Trust Center: https://www.netlify.com/trust-center/; Netlify support forum, request for a penetration test: https://answers.netlify.com/t/request-for-a-penetration-test/69595
+50. Stratus Red Team: https://github.com/DataDog/stratus-red-team
+51. CloudGoat: https://github.com/RhinoSecurityLabs/cloudgoat
+52. IAM Vulnerable: https://github.com/BishopFox/iam-vulnerable
+53. Cartography: https://github.com/cartography-cncf/cartography
+54. ScoutSuite: https://github.com/nccgroup/ScoutSuite
+55. MicroBurst: https://github.com/NetSPI/MicroBurst
+56. KubiScan: https://github.com/cyberark/KubiScan
+57. GCPBucketBrute: https://github.com/RhinoSecurityLabs/GCPBucketBrute
+58. kube-hunter: https://github.com/aquasecurity/kube-hunter
+59. PMapper: https://github.com/nccgroup/PMapper
+60. enumerate-iam: https://github.com/andresriancho/enumerate-iam
+61. masscan: https://github.com/robertdavidgraham/masscan
