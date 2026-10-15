@@ -43,6 +43,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `approval_ttl_max` | 30 | `src/knight/approval.py` `TTL_MAX_MINUTES` |
 | `credential_lifetime_minutes` | 15 | `src/knight/credential.py` `LIFETIME` |
 | `credential_renew_minutes` | 1 | `src/knight/credential.py` `RENEW_EVERY` |
+| `injection_pause_refusals` | 3 | `src/knight/dispatch.py` `PAUSE_AFTER_REFUSALS` |
 | `passkey_page_seconds` | 180 | `src/knight/relay.py` `TIMEOUT_SECONDS` |
 | `proof_recheck_minutes` | 5 | `config/knight.toml` `authorization.recheck_minutes` |
 | `attest_min_prefix_v4` | 16 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V4` |

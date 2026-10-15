@@ -36,6 +36,13 @@ facts:
       - '\| Every (\d+) min(?:ute|utes)?, by the harness'
       - 'credential renews every (\d+) min'
 
+  injection_pause_refusals:
+    # Gate refusals in one batch before the run pauses as likely injection (decision 0016).
+    source: {python: src/knight/dispatch.py, name: PAUSE_AFTER_REFUSALS}
+    untagged:
+      - 'after (\d+) gate refusals'
+      - '(\d+) gate refusals in a batch'
+
   passkey_page_seconds:
     source: {python: src/knight/relay.py, name: TIMEOUT_SECONDS}
     untagged:

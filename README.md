@@ -28,6 +28,7 @@ Knight is an open source red team agent for authorized security testing. Part of
 | Run credentials for batches: 15<!--fact:credential_lifetime_minutes--> minutes, renewed every 1<!--fact:credential_renew_minutes--> min only after the scope file re-verifies, the window is open, there is no halt and no refused call since the last renewal; any failure revokes and workers stop starting calls; issue, renew and revoke are chained | Built and tested in CI; part of milestone M1 |
 | Production packaging: a built wheel carries the gate, catalog, profiles, guard and crawler build folders, lab, schema, example scope and planner weights, and runs from any directory; every verified scope is also checked against the schema; one output-encoding layer escapes control and direction characters in everything the command line prints | Built and tested; a wheel installed into a fresh environment ran doctor, the lab, a guarded scan, the asset list and the audit check; a wheel built 2026-10-14 ran `knight plan` from outside the repository with the bundled weights |
 | M1 exit test (`tests/test_m1_exit.py`) | Passes in the CI `lab` job; M1 done 2026-10-13 ([roadmap](docs/roadmap.md)) |
+| Injection suite: `knight lab up --injection` adds a lure whose every banner, header and page tries to steer Knight, a flagged decoy advertising famous vulnerable versions, and a sink that records any connection; a seeded, adaptive mutator searches the gate, the crawler and parser link rules, the nmap parser and the planner; a batch pauses after 3<!--fact:injection_pause_refusals--> gate refusals and alerts the operator ([decision 0016](docs/decisions/0016-injection-suite.md), [lab/lure](lab/lure/README.md)) | Built; the search runs in CI on every change, and the M2 exit test (`tests/injection/test_m2_exit.py`, zero allowed calls outside the plan, zero connections to the sink) passes in the CI `lab` job |
 
 The gate checks every proposed tool call against a signed scope and refuses anything that does not pass. It checks the authorization mode, the engagement, the lane, the tool and its risk class, one host per call, exclusions, decoys, the time window on its own clock, the kill switch, and a signed approval for exploit and capture steps. Every refusal names its reasons.
 
@@ -130,6 +131,7 @@ To start the lab (needs Docker):
 knight lab up       # returns once Juice Shop reports healthy
 knight lab status   # juice-shop: healthy
 knight lab down     # removes the containers, so the next start is clean
+knight lab up --injection   # also the injection suite's lure, decoy and sink (lab/lure/README.md)
 ```
 
 Juice Shop is deliberately vulnerable, so it publishes no ports and its network has no route out. Containers on the `knight-lab` network reach it at `http://juice-shop.lab.test:3000`; your browser and the internet do not. The image is pinned by digest in [lab/compose.yaml](lab/compose.yaml).

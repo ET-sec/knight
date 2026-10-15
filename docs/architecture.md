@@ -428,7 +428,7 @@ What runs without asking is fixed by risk class and by the scope's `autonomy` le
 
 Today the only planner rule set, `scout-1`, plans only nmap recon, which runs without approval anyway. Batch approval, standing approvals and the `autonomous` level cover only planned calls, so they cover exploit work once a rule set plans it. Until then every exploit and capture call is hand-written, carries `off_plan`, and needs `knight approve --call`.
 
-Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator.
+Hard stops that always interrupt: kill switch, signs of a real attacker, sensitive data found, a target showing distress, and any step outside the signed scope or plan. Repeated policy refusals (a likely injection) pause the run and alert the operator: built for batches, where 3<!--fact:injection_pause_refusals--> gate refusals revoke the run credential at once and write `injection_suspected` to the audit chain ([decision 0016](decisions/0016-injection-suite.md)).
 
 Once a rule set plans exploit work, a run with standing approvals for its main techniques should ask the operator about once per phase. Today it asks for every exploit call.
 

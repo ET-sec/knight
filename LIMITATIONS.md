@@ -6,7 +6,7 @@ This page lists what Knight does not do, the known gaps in what it does, and the
 
 ## What exists today
 
-The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile and the web lane's Scrapling fetch crawl, the asset parser, the hash-chained audit log, the runtime halt, parallel runs, the per-call egress guard, the attack graph, the selector (`knight plan`), decision records for plans, plan batch approvals (`knight approve --plan`, `knight run --batch`), and the owner's proof of authorization in `letter` mode (`knight authorize`), run, with their tests. The rest of the harness, the other lanes and tools, the verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
+The policy gate, scope signing, per-call approval signing, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile and the web lane's Scrapling fetch crawl, the asset parser, the hash-chained audit log, the runtime halt, parallel runs, the per-call egress guard, the attack graph, the selector (`knight plan`), decision records for plans, plan batch approvals (`knight approve --plan`, `knight run --batch`), the owner's proof of authorization in `letter` mode (`knight authorize`), the injection suite's hostile lab (`knight lab up --injection`) with its adaptive tests, and the pause on repeated gate refusals, run, with their tests. The rest of the harness, the other lanes and tools, the verifier, reports and the rest of the lab (a vulnerable MCP server, a misconfigured identity provider, a chatbot) are designed and scheduled in the [roadmap](docs/roadmap.md), and none of them exists yet. Anything this repository says about them describes the design.
 
 ## Known gaps
 
@@ -26,6 +26,8 @@ The policy gate, scope signing, per-call approval signing, `knight doctor`, the 
 | Legal hold | Data handling describes a legal hold, but no milestone builds a flag that stops retention deletes | Not yet scheduled |
 | Emulation technique screening | Nothing yet screens an emulation plan for steps that clear or tamper with logs, which the out-of-scope list forbids | M6, with the emulate lane |
 | Model-dependent findings | The verifier's k of n rule for AI findings is designed and not built | M5 |
+| The injection suite covers today's channels | The adaptive injection suite searches the channels Knight reads now (nmap fields, crawled pages, headers, redirects and discovery files) with the operators it knows, and passing it cannot prove zero risk. A new parser, planner rule or the advisor adds a channel that needs its own corpus family first ([decision 0016](docs/decisions/0016-injection-suite.md)) | Each lane and the advisor bring their family; model-driven payloads arrive with the advisor in M5 |
+| A paused run stops honest work too | 3<!--fact:injection_pause_refusals--> gate refusals in a batch pause the whole run as likely injection, including calls the operator wanted; the operator starts a new run after reading the reasons | By design: a stop with an alert, and no retry |
 
 ## What Knight will not do
 

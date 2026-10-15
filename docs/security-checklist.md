@@ -73,7 +73,8 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Raw tool output never reaches a model; only typed, capped fields do | planned | No milestone set; Knight calls no model today |
 | The model passes references, never literal targets, URLs or command lines | planned | No milestone set; Knight calls no model today |
 | The quarantined reader can only answer from fixed choices | planned | M2 |
-| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | planned | M2 (adaptive suite) |
+| Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | auto | `lab` job: `tests/injection/test_m2_exit.py`; without Docker, `tests/injection/test_injection.py` in the `policy` job |
+| Repeated gate refusals in a batch pause the run and alert the operator | auto | `policy` job: `test_repeated_gate_refusals_pause_the_whole_run` |
 | Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | auto (terminal) | `tests/test_output.py`: the terminal is the only renderer today and prints through `src/knight/output.py`; the other renderers arrive with the report work |
 | MCP clients in Knight have sampling, elicitation and roots disabled | planned | M5 |
 
