@@ -82,8 +82,7 @@ def test_relay_create_round_trip():
 
 def test_relay_refuses_strangers_and_takes_one_answer():
     r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
-    thread = threading.Thread(target=r.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
+    r.start()
     try:
         good = f"/{r.token}/result"
         assert request(r, "GET", f"/{r.token}/", host="evil.test")[0] == 404
@@ -100,11 +99,10 @@ def test_relay_refuses_strangers_and_takes_one_answer():
         assert request(r, "POST", good, {"credential_id": "a"})[0] == 200
         # The server answers first and marks itself done just after (lesson K5).
         assert r.done.wait(5) and r.answer == {"credential_id": "a"}
-        assert request(r, "POST", good, {"credential_id": "b"})[0] == 404
+        assert request(r, "POST", good, {"credential_id": "b"})[0] == 409
         assert request(r, "GET", f"/{r.token}/")[0] == 404
     finally:
-        r.server.shutdown()
-        r.server.server_close()
+        r.stop()
 
 
 def test_relay_reports_a_browser_refusal_and_a_timeout(capsys):
@@ -172,7 +170,9 @@ def test_usb_register_and_sign_through_python_fido2(fake_fido2, capsys):
     challenge = os.urandom(32)
     entry = passkey.verify_registration(authenticator.register("usb", "yubikey", challenge, device_bound=True, attestation=True), challenge, "yubikey", roots=[])
     assert seen["origin"] == "http://localhost"
-    assert seen["create"].attestation == "direct" and seen["create"].authenticator_selection.authenticator_attachment == "cross-platform"
+    # No attachment filter, so Windows Hello stays possible for a device-bound passkey; the hint asks for a security key first.
+    assert seen["create"].attestation == "direct" and seen["create"].authenticator_selection.authenticator_attachment is None
+    assert [h.value for h in seen["create"].hints] == ["security-key"]
     answer = authenticator.signer("usb")(DOC, [entry], "approve rank 1")
     assert passkey.verify_assertion(answer, DOC, [entry]).name == "yubikey"
     assert [c.id for c in seen["get"].allow_credentials] == [passkey.unb64url(entry["credential_id"], "c")]
@@ -196,14 +196,21 @@ def test_browser_method_goes_through_the_relay(monkeypatch):
     calls = []
 
     class FakeRelay:
-        def __init__(self, kind, options, summary):
+        def __init__(self, kind, options, summary, validate=None):
             calls.append((kind, summary))
             self.options = options
+            self.validate = validate
 
         def wait(self):
             if calls[-1][0] == "create":
-                return auth.register(passkey.unb64url(self.options["challenge"], "c"))
-            return auth.assertion(DOC)
+                answer = auth.register(passkey.unb64url(self.options["challenge"], "c"))
+            else:
+                answer = auth.assertion(DOC)
+            # The relay is handed a check that only this command's own challenge passes.
+            self.validate(answer)
+            with pytest.raises(passkey.PasskeyError):
+                self.validate(SoftAuthenticator().assertion(b"other") if calls[-1][0] == "get" else SoftAuthenticator().register(b"x" * 32))
+            return answer
 
     monkeypatch.setattr(authenticator, "Relay", FakeRelay)
     challenge = os.urandom(32)
@@ -270,11 +277,21 @@ def test_python_fido2_is_optional_and_must_be_recent(monkeypatch):
         authenticator.register("usb", "k", os.urandom(32))
     assert authenticator.pick("auto") == "browser"
     monkeypatch.setattr(authenticator.importlib, "import_module", real)
-    import importlib.metadata
 
-    monkeypatch.setattr(importlib.metadata, "version", lambda name: "1.2.0")
-    with pytest.raises(passkey.PasskeyError, match="1.2.0 is too old"):
-        authenticator.register("usb", "k", os.urandom(32))
+
+def test_the_fido2_version_is_read_before_fido2_is_imported(monkeypatch):
+    imported = []
+    real = authenticator.importlib.import_module
+    monkeypatch.setattr(authenticator.importlib, "import_module", lambda name: imported.append(name) or real(name))
+    for found, why in (("1.2.0", "1.2.0 is too old"), ("dev", "cannot be read"), (None, "pip install")):
+        def version(name, found=found):
+            if found is None:
+                raise authenticator.metadata.PackageNotFoundError(name)
+            return found
+        monkeypatch.setattr(authenticator.metadata, "version", version)
+        with pytest.raises(passkey.PasskeyError, match=why):
+            authenticator.register("usb", "k", os.urandom(32))
+    assert imported == []
 
 
 def test_prompts_talk_to_the_person(monkeypatch, capsys):
@@ -292,3 +309,204 @@ def test_creation_options():
     assert o["attestation"] == "none" and o["hints"] == [] and "authenticatorAttachment" not in o["authenticatorSelection"]
     assert [p["alg"] for p in o["pubKeyCredParams"]] == [-7, -19, -8, -257]
     assert o["rp"] == {"id": "localhost", "name": "Knight"} and o["authenticatorSelection"]["userVerification"] == "required"
+
+
+# --- More cases -----------------------------------------------------------------------
+
+
+def test_the_relay_holds_both_loopback_addresses():
+    r = relay.Relay("get", {"challenge": "x"}, "s")
+    try:
+        assert {s.socket.family for s in r.servers} == {relay.socket.AF_INET, relay.socket.AF_INET6}
+        # No other program can take [::1] on the page's port, so `localhost` always reaches Knight.
+        squat = relay.socket.socket(relay.socket.AF_INET6, relay.socket.SOCK_STREAM)
+        squat.setsockopt(relay.socket.SOL_SOCKET, relay.socket.SO_REUSEADDR, 1)
+        with pytest.raises(OSError):
+            squat.bind(("::1", r.port))
+        squat.close()
+    finally:
+        r.stop()
+
+
+def test_the_page_answers_on_ipv6_loopback_too():
+    auth = SoftAuthenticator()
+    approver = auth.approver()
+    r = relay.Relay("get", passkey.assertion_options(DOC, [approver]), "s", validate=lambda a: passkey.verify_assertion(a, DOC, [approver]))
+
+    def open_browser(url):
+        def go():
+            conn = http.client.HTTPConnection("::1", r.port, timeout=5)
+            body = json.dumps(auth.assertion(DOC, origin=r.origin))
+            conn.request("POST", f"/{r.token}/result", body=body, headers={"Host": f"localhost:{r.port}", "Origin": r.origin, "Content-Type": "application/json"})
+            conn.getresponse().read()
+            conn.close()
+        threading.Thread(target=go, daemon=True).start()
+
+    passkey.verify_assertion(r.wait(open_browser), DOC, [approver])
+
+
+def test_a_taken_ipv6_port_moves_the_relay_to_another(monkeypatch):
+    real = relay._Loopback6.server_bind
+    tries = []
+
+    def taken_once(self):
+        tries.append(self.server_address[1])
+        if len(tries) == 1:
+            raise OSError(relay.errno.EADDRINUSE, "taken")
+        real(self)
+
+    monkeypatch.setattr(relay._Loopback6, "server_bind", taken_once)
+    r = relay.Relay("get", {"challenge": "x"}, "s")
+    r.stop()
+    assert len(tries) == 2 and len(r.servers) == 2
+
+
+def test_no_ipv6_loopback_means_one_server(monkeypatch):
+    def none(self):
+        raise OSError(relay.errno.EADDRNOTAVAIL, "no ::1 here")
+
+    monkeypatch.setattr(relay._Loopback6, "server_bind", none)
+    r = relay.Relay("get", {"challenge": "x"}, "s")
+    r.stop()
+    assert len(r.servers) == 1
+
+
+def test_the_relay_gives_up_when_ipv6_is_always_taken(monkeypatch):
+    def taken(self):
+        raise OSError(relay.errno.EADDRINUSE, "taken")
+
+    monkeypatch.setattr(relay._Loopback6, "server_bind", taken)
+    with pytest.raises(passkey.PasskeyError, match="could not hold both loopback addresses"):
+        relay.Relay("get", {"challenge": "x"}, "s")
+
+
+def test_a_slow_answer_cannot_overwrite_the_first(capsys):
+    r = relay.Relay("create", {"challenge": "x"}, "s", timeout=10)
+    late = {}
+
+    def open_browser(url):
+        evil = b'{"attestation_object":"EVIL","client_data_json":"EVIL"}'
+        s = relay.socket.create_connection(("127.0.0.1", r.port))
+        s.sendall(f"POST /{r.token}/result HTTP/1.1\r\nHost: localhost:{r.port}\r\nOrigin: {r.origin}\r\nContent-Type: application/json\r\nContent-Length: {len(evil)}\r\n\r\n".encode() + evil[:-1])
+
+        def go():
+            import time
+
+            time.sleep(0.2)
+            request(r, "POST", f"/{r.token}/result", {"attestation_object": "GOOD", "client_data_json": "GOOD"})
+            s.sendall(evil[-1:])
+            late["status"] = s.recv(200).split(b"\r\n")[0]
+            s.close()
+
+        threading.Thread(target=go, daemon=True).start()
+
+    answer = r.wait(open_browser)
+    assert answer == {"attestation_object": "GOOD", "client_data_json": "GOOD"}
+    for _ in range(50):
+        if "status" in late:
+            break
+        threading.Event().wait(0.05)
+    assert b"409" in late["status"]
+
+
+def test_an_answer_that_does_not_verify_is_never_taken():
+    auth = SoftAuthenticator()
+    approver = auth.approver()
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5, validate=lambda a: passkey.verify_assertion(a, DOC, [approver]))
+    r.start()
+    try:
+        good = f"/{r.token}/result"
+        assert request(r, "POST", good, SoftAuthenticator().assertion(DOC, origin=r.origin))[0] == 400
+        assert not r.claimed
+        assert request(r, "POST", good, auth.assertion(DOC, origin=r.origin))[0] == 200
+    finally:
+        r.stop()
+
+
+def test_the_reply_is_sent_before_the_command_is_told(monkeypatch):
+    """Lesson K5: when the command learns of the answer, the browser's reply is already written."""
+    r = relay.Relay("get", {"challenge": "x"}, "s", timeout=5)
+    client = relay.socket.create_connection(("127.0.0.1", r.port))
+    seen = {}
+
+    class Spy(threading.Event):
+        def set(self):
+            try:
+                seen["reply"] = client.recv(4096, relay.socket.MSG_PEEK | relay.socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                seen["reply"] = b""
+            super().set()
+
+    r.done = Spy()
+    body = b'{"credential_id":"a"}'
+
+    def open_browser(url):
+        client.sendall(f"POST /{r.token}/result HTTP/1.1\r\nHost: localhost:{r.port}\r\nOrigin: {r.origin}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+
+    assert r.wait(open_browser) == {"credential_id": "a"}
+    client.close()
+    assert seen["reply"].startswith(b"HTTP/1.0 200")
+
+
+def test_summaries_are_shown_with_control_characters_escaped(monkeypatch, capsys):
+    auth = SoftAuthenticator()
+    approver = auth.approver()
+    pages = []
+
+    class FakeRelay:
+        def __init__(self, kind, options, summary, validate=None):
+            pages.append(summary)
+
+        def wait(self):
+            return auth.assertion(DOC)
+
+    monkeypatch.setattr(authenticator, "Relay", FakeRelay)
+    authenticator.sign("browser", DOC, [approver], "rank 1 on juice-shop\x1b[2K\rrank 1 on harmless ‮txt.exe")
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "‮" not in err and "\\x1b" in err and "\\u202e" in err
+    assert "\x1b" not in pages[0] and "‮" not in pages[0]
+
+
+def test_registration_summary_and_name_are_escaped(monkeypatch):
+    auth = SoftAuthenticator()
+    seen = []
+
+    class FakeRelay:
+        def __init__(self, kind, options, summary, validate=None):
+            seen.append((options["user"]["name"], summary))
+            self.options = options
+
+        def wait(self):
+            return auth.register(passkey.unb64url(self.options["challenge"], "c"))
+
+    monkeypatch.setattr(authenticator, "Relay", FakeRelay)
+    authenticator.register("browser", "key\x1b[31m", os.urandom(32))
+    assert all("\x1b" not in part for part in seen[0])
+
+
+def test_fido2_client_errors_become_refusals(fake_fido2, monkeypatch):
+    import fido2.client
+
+    _, _, Client = fake_fido2
+
+    def broken(self, options):
+        raise fido2.client.ClientError(fido2.client.ClientError.ERR.TIMEOUT)
+
+    monkeypatch.setattr(Client, "make_credential", broken)
+    monkeypatch.setattr(Client, "get_assertion", broken)
+    with pytest.raises(passkey.PasskeyError, match="did not create a passkey"):
+        authenticator.register("usb", "k", os.urandom(32))
+    with pytest.raises(passkey.PasskeyError, match="did not sign"):
+        authenticator.sign("usb", DOC, [SoftAuthenticator().approver()], "s")
+
+    def refused(self, options):
+        raise passkey.PasskeyError("own words")
+
+    monkeypatch.setattr(Client, "make_credential", refused)
+    with pytest.raises(passkey.PasskeyError, match="own words"):
+        authenticator.register("usb", "k", os.urandom(32))
+
+
+def test_creation_options_for_a_device_bound_passkey():
+    o = authenticator.creation_options("k", b"\x01" * 32, True, False)
+    assert "authenticatorAttachment" not in o["authenticatorSelection"] and o["hints"] == ["security-key"]

@@ -9,23 +9,37 @@ works there with the relying party ID `localhost`.
 
 The page is a relay only. The command picked the challenge and verifies the
 answer itself, so a process that takes the port can block an approval but
-cannot get a different document accepted. The server listens on 127.0.0.1,
-answers only at a random one-time path, accepts only requests whose Host
-and Origin are its own `localhost` address (so a page on another site, or a
-rebound domain name, cannot post to it), takes one answer, and stops.
+cannot get a different document accepted. The server listens on 127.0.0.1 and
+also holds [::1] on the same port so no other program can answer for
+`localhost`, answers only at a random one-time path, accepts only requests
+whose Host and Origin are its own `localhost` address (so a page on another
+site, or a rebound domain name, cannot post to it), takes the first answer
+that verifies, and stops.
+
+On Linux the browser is opened with `xdg-open` and the page address, so the
+one-time path shows in the process list, which other local users can read.
+Knowing it lets them load the page, never sign for it: only an answer that
+verifies against the command's challenge is taken. For `knight approver add`
+it would let them race a passkey of their own, which is why the command
+shows the new passkey's model, sync state and credential ID prefix and asks
+before using it.
 """
 
 from __future__ import annotations
 
+import errno
 import html
 import json
 import secrets
+import socket
+import socketserver
 import threading
 import webbrowser
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from knight.output import terminal
 from knight.passkey import PasskeyError
 
 TIMEOUT_SECONDS = 180
@@ -41,7 +55,7 @@ pre {{ white-space: pre-wrap; border: 1px solid #000; padding: 1rem; }}
 button {{ font: inherit; padding: .5rem 1rem; }}
 </style></head><body>
 <h1>{title}</h1>
-<p>Check that this is what you mean to sign. Your fingerprint, face or PIN stays on your device; Knight receives only a signature.</p>
+<p>Check that this is what you mean to sign. {note}</p>
 <pre id="summary"></pre>
 <button id="go" type="button">{button}</button>
 <p id="status" role="status"></p>
@@ -81,27 +95,87 @@ document.getElementById("go").addEventListener("click", async () => {{
 """
 
 
-class Relay:
-    """One page, one answer. `url` is what the browser opens; `wait` returns the posted answer."""
+class _Loopback(ThreadingHTTPServer):
+    """One loopback address. No address reuse, and no reverse lookup of the host name on bind."""
 
-    def __init__(self, kind: str, options: dict[str, Any], summary: str, timeout: int = TIMEOUT_SECONDS) -> None:
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = self.server_address[1]
+
+
+class _Loopback6(_Loopback):
+    address_family = socket.AF_INET6
+
+    def server_bind(self) -> None:
+        # Only [::1]; never the IPv4 side, which the other server holds.
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+
+BIND_ATTEMPTS = 20
+
+
+def _bind_both(handler: type[BaseHTTPRequestHandler]) -> tuple[list[ThreadingHTTPServer], int]:
+    """Hold 127.0.0.1 and [::1] on one port.
+
+    `localhost` resolves to both, and browsers try [::1] first, so a page
+    served on one of them alone can be answered by any local program that
+    takes the other on the same port: it would get the one-time path and a
+    passkey signature over its own challenge. When [::1] is taken on the port
+    the system picked, another port is tried. A machine with no IPv6
+    loopback has nothing to take, so 127.0.0.1 alone is safe there.
+    """
+    for _ in range(BIND_ATTEMPTS):
+        v4 = _Loopback(("127.0.0.1", 0), handler)
+        port = v4.server_address[1]
+        try:
+            v6 = _Loopback6(("::1", port, 0, 0), handler)
+        except OSError as exc:
+            if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                return [v4], port
+            v4.server_close()
+            continue
+        return [v4, v6], port
+    raise PasskeyError(f"could not hold both loopback addresses on one port in {BIND_ATTEMPTS} tries; another program may be taking them")
+
+
+class Relay:
+    """One page, one answer. `url` is what the browser opens; `wait` returns the posted answer.
+
+    `validate`, when given, checks an answer before it is taken, so only an
+    answer that verifies against the command's own challenge can win. The
+    first answer taken is the only one: a later one gets 409, even one that
+    was sent earlier and arrives slowly.
+    """
+
+    def __init__(self, kind: str, options: dict[str, Any], summary: str, timeout: int = TIMEOUT_SECONDS, validate: Callable[[dict[str, Any]], Any] | None = None) -> None:
         if kind not in ("create", "get"):
             raise PasskeyError(f"relay kind {kind!r} is not create or get")
         self.kind = kind
         self.timeout = timeout
+        self.validate = validate
         self.token = secrets.token_urlsafe(24)
         self.answer: dict[str, Any] | None = None
+        self.claimed = False
+        self.lock = threading.Lock()
         self.done = threading.Event()
         request = json.dumps({"kind": kind, "options": {**options, "timeout": timeout * 1000}, "summary": summary})
         nonce = secrets.token_urlsafe(16)
-        title, button = ("Add a passkey to Knight", "Create passkey") if kind == "create" else ("Sign with your passkey", "Sign")
+        title, button, note = (
+            ("Add a passkey to Knight", "Create passkey", "Knight keeps the new passkey's public key, credential ID and model identifier in your scope file on this machine. Your fingerprint or face stays on your device.")
+            if kind == "create"
+            else ("Sign with your passkey", "Sign", "Knight receives only the signature, and checks it on this machine. Your fingerprint or face stays on your device.")
+        )
         # Inside a script element only "<" can end it early; JSON escapes it so the summary cannot break out.
-        self.page = PAGE.format(nonce=nonce, title=html.escape(title), button=html.escape(button), request=request.replace("<", "\\u003c")).encode("utf-8")
+        self.page = PAGE.format(nonce=nonce, title=html.escape(title), button=html.escape(button), note=html.escape(note), request=request.replace("<", "\\u003c")).encode("utf-8")
         self.csp = f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        self.port = self.server.server_address[1]
+        self.servers, self.port = _bind_both(self._handler())
         self.origin = f"http://localhost:{self.port}"
         self.url = f"{self.origin}/{self.token}/"
+        self._threads: list[threading.Thread] = []
 
     def _handler(self) -> type[BaseHTTPRequestHandler]:
         relay = self
@@ -125,13 +199,15 @@ class Relay:
                 return self.headers.get("Host") == f"localhost:{relay.port}"
 
             def do_GET(self) -> None:
-                if not self._ours() or self.path != f"/{relay.token}/" or relay.done.is_set():
+                if not self._ours() or self.path != f"/{relay.token}/" or relay.claimed:
                     return self._send(404)
                 self._send(200, relay.page, "text/html; charset=utf-8")
 
             def do_POST(self) -> None:
-                if not self._ours() or self.path != f"/{relay.token}/result" or relay.done.is_set():
+                if not self._ours() or self.path != f"/{relay.token}/result":
                     return self._send(404)
+                if relay.claimed:
+                    return self._send(409)
                 if self.headers.get("Origin") != relay.origin:
                     return self._send(403)
                 try:
@@ -146,29 +222,52 @@ class Relay:
                     return self._send(400)
                 if not isinstance(body, dict):
                     return self._send(400)
-                relay.answer = body
+                if "error" not in body and relay.validate is not None:
+                    try:
+                        relay.validate(body)
+                    except PasskeyError:
+                        return self._send(400)
+                with relay.lock:
+                    if relay.claimed:
+                        return self._send(409)
+                    relay.claimed = True
+                    relay.answer = dict(body)
+                # Answer first, then let the command go on: it may close the server and exit (lesson K5).
                 self._send(200, b"ok")
                 relay.done.set()
 
         return Handler
+
+    def start(self) -> None:
+        for server in self.servers:
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        for server in self.servers:
+            if self._threads:
+                server.shutdown()
+            server.server_close()
+        for thread in self._threads:
+            thread.join()
+        self._threads = []
 
     def wait(self, open_browser: Callable[[str], Any] | None = None) -> dict[str, Any]:
         """Serve until the page answers or the time runs out. Nothing is signed on a timeout.
 
         `open_browser` defaults to the system browser, looked up when called.
         """
-        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
-        thread.start()
+        self.start()
         try:
             print(f"opening {self.url} in your browser; open it yourself if nothing appears", flush=True)
             (open_browser or webbrowser.open)(self.url)
             if not self.done.wait(self.timeout):
                 raise PasskeyError(f"no answer from the browser within {self.timeout} seconds; nothing was signed")
         finally:
-            self.server.shutdown()
-            self.server.server_close()
-            thread.join()
-        answer = self.answer or {}
+            self.stop()
+        with self.lock:
+            answer = dict(self.answer or {})
         if "error" in answer:
-            raise PasskeyError(f"the browser did not sign: {str(answer['error'])[:200]}")
+            raise PasskeyError(f"the browser did not sign: {terminal(str(answer['error'])[:200])}")
         return answer

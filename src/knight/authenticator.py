@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import getpass
 import importlib
+import re
 import secrets
 import sys
+from importlib import metadata
 from typing import Any
 
 from knight import passkey
+from knight.output import terminal
 from knight.relay import Relay
 
 METHODS = ("auto", "browser", "usb", "windows")
@@ -33,6 +36,21 @@ FIDO2_HINT = "the usb and windows methods need python-fido2 2.2.0 or later: pip 
 
 
 def _fido2() -> Any:
+    """Import python-fido2, after checking its version from the installed metadata.
+
+    The version comes first: on Windows, a python-fido2 older than 2.2.0
+    loads libraries unsafely as it is imported, so importing it to ask its
+    version would already be too late.
+    """
+    try:
+        found = metadata.version("fido2")
+    except metadata.PackageNotFoundError as exc:
+        raise passkey.PasskeyError(FIDO2_HINT) from exc
+    parts = re.match(r"(\d+)\.(\d+)", found)
+    if parts is None:
+        raise passkey.PasskeyError(f"python-fido2 version {found!r} cannot be read; {FIDO2_HINT}")
+    if (int(parts[1]), int(parts[2])) < (2, 2):
+        raise passkey.PasskeyError(f"python-fido2 {found} is too old; {FIDO2_HINT}")
     try:
         fido2 = importlib.import_module("fido2")
         importlib.import_module("fido2.client")
@@ -40,11 +58,6 @@ def _fido2() -> Any:
         importlib.import_module("fido2.hid")
     except ImportError as exc:
         raise passkey.PasskeyError(FIDO2_HINT) from exc
-    from importlib.metadata import version
-
-    major, minor = (int(p) for p in version("fido2").split(".")[:2])
-    if (major, minor) < (2, 2):
-        raise passkey.PasskeyError(f"python-fido2 {version('fido2')} is too old; {FIDO2_HINT}")
     return fido2
 
 
@@ -103,10 +116,9 @@ def _client(method: str) -> Any:
 
 def creation_options(name: str, challenge: bytes, device_bound: bool, attestation: bool) -> dict[str, Any]:
     """Options for a new credential, all base64url, the same for the page and for python-fido2."""
+    # No authenticatorAttachment: "cross-platform" would shut out Windows Hello, which is device-bound too.
+    # The hint asks the browser to offer a security key first, and the backup eligible flag decides afterwards.
     selection: dict[str, Any] = {"userVerification": "required", "residentKey": "preferred"}
-    if device_bound:
-        # A security key is device-bound; the hint asks the browser to offer one first.
-        selection["authenticatorAttachment"] = "cross-platform"
     return {
         "challenge": passkey.b64url(challenge),
         "rp": {"id": passkey.RP_ID, "name": "Knight"},
@@ -119,15 +131,27 @@ def creation_options(name: str, challenge: bytes, device_bound: bool, attestatio
     }
 
 
+def _fido2_call(what: str, call: Any) -> Any:
+    """Run one python-fido2 call; its errors become a plain refusal instead of a traceback."""
+    try:
+        return call()
+    except passkey.PasskeyError:
+        raise
+    except Exception as exc:  # python-fido2 raises ClientError, CtapError, OSError and ValueError among others
+        raise passkey.PasskeyError(f"the authenticator did not {what}: {terminal(exc)}") from exc
+
+
 def register(method: str, name: str, challenge: bytes, device_bound: bool = False, attestation: bool = False, summary: str = "") -> dict[str, Any]:
     """Create a credential; return the raw registration for `passkey.verify_registration`."""
-    options = creation_options(name, challenge, device_bound, attestation)
+    summary = terminal(summary or f"add the passkey {name!r} to Knight")
+    options = creation_options(terminal(name), challenge, device_bound, attestation)
     method = pick(method)
     if method == "browser":
-        return Relay("create", options, summary or f"add the passkey {name!r} to Knight").wait()
+        return Relay("create", options, summary, validate=lambda answer: passkey.verify_registration(answer, challenge, name)).wait()
+    _fido2()
     from fido2.webauthn import PublicKeyCredentialCreationOptions
 
-    result = _client(method).make_credential(PublicKeyCredentialCreationOptions.from_dict(options))
+    result = _fido2_call("create a passkey", lambda: _client(method).make_credential(PublicKeyCredentialCreationOptions.from_dict(options)))
     return {
         "attestation_object": passkey.b64url(bytes(result.response.attestation_object)),
         "client_data_json": passkey.b64url(bytes(result.response.client_data)),
@@ -138,16 +162,19 @@ def sign(method: str, document: bytes, approvers: list[dict[str, Any]], summary:
     """Ask for an assertion over `document` from one of `approvers`, after showing the summary in the terminal."""
     if not approvers:
         raise passkey.PasskeyError("no approver is listed to sign with")
+    # Once, here: escape sequences or direction overrides in a call field must not change what the terminal or the page shows.
+    summary = terminal(summary)
     print(f"passkey signature for: {summary}", file=sys.stderr, flush=True)
     options = passkey.assertion_options(document, approvers)
     method = pick(method)
     if method == "browser":
-        answer = Relay("get", options, summary).wait()
+        answer = Relay("get", options, summary, validate=lambda a: passkey.verify_assertion(a, document, approvers)).wait()
     else:
+        _fido2()
         from fido2.webauthn import PublicKeyCredentialRequestOptions
 
         request = {**options, "allowCredentials": [{"type": "public-key", "id": c} for c in options["allowCredentials"]]}
-        response = _client(method).get_assertion(PublicKeyCredentialRequestOptions.from_dict(request)).get_response(0)
+        response = _fido2_call("sign", lambda: _client(method).get_assertion(PublicKeyCredentialRequestOptions.from_dict(request)).get_response(0))
         answer = {
             "credential_id": passkey.b64url(bytes(response.raw_id)),
             "authenticator_data": passkey.b64url(bytes(response.response.authenticator_data)),
