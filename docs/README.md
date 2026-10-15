@@ -16,6 +16,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | Curious what Knight chose not to wire in, and why | [The Red Armory](red-armory.md): proxy rotation, out-of-scope stealth, the Scrapling MCP server and other shelved capabilities |
 | A governance or audit review | The [GRC overview](grc.md), then [LIMITATIONS.md](../LIMITATIONS.md) |
 | A layer that is new to you | The [concepts primer](concepts/README.md), in the order its index gives |
+| A choice of how approvals are signed in your organization | The [trust pages](trust/README.md), then [decision 0015](decisions/0015-pluggable-signers.md) |
 
 ## All documents
 
@@ -28,6 +29,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [threat-model.md](threat-model.md) | STRIDE by component, misuse cases and residual risks; each control labeled built and tested, or designed with its milestone |
 | [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
 | [passkeys.md](passkeys.md) | Optional passkey signatures on scopes, approvals and plan batches: setup, synced or device-bound, the pin, and what a passkey does not prove |
+| [trust/](trust/README.md) | Every way to approve, sign in and prove the target's owner agreed: what each method proves, whether it is phishing resistant, what leaves the machine, and which are built or planned |
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
 | [standards.md](standards.md) | Standards Knight supports and claims it never makes |
