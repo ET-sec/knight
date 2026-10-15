@@ -567,9 +567,15 @@ def test_run_wide_refusals_do_not_count_toward_the_pause(monkeypatch, home):
 
 
 def test_refusals_after_the_credential_was_revoked_do_not_count(monkeypatch, home):
+    revoked = threading.Event()
+
     def execute(c, *a, prover=None, **k):
+        # The other calls refuse only once r0 has revoked; refusals that land first would rightly count.
         if c["run_id"] == "r0":
             prover.on_revoke("the owner's record was deleted")
+            revoked.set()
+        else:
+            assert revoked.wait(10)
         return run.Result("refused", dict(c), reasons=['target "x" is not in scope'], gate_refused=True)
 
     monkeypatch.setattr(run, "execute", execute)
