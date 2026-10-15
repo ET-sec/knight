@@ -608,6 +608,8 @@ def check(doc: Any, pub: Path) -> list[str]:
     for field in ("rules", "advisor", "inputs", "skipped", "selected"):
         if doc.get(field) != again[field]:
             problems.append(f"{field} differs when recomputed")
+            if field == "rules":
+                problems.append(f"the plan was made with rule set {doc.get('rules')!r} and this version runs {again['rules']!r}; make a new plan")
     mine, theirs = doc.get("candidates"), again["candidates"]
     if not isinstance(mine, list) or len(mine) != len(theirs):
         problems.append(f"recomputing gives {len(theirs)} candidates, the plan holds {len(mine) if isinstance(mine, list) else 'none'}")

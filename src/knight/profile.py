@@ -93,7 +93,8 @@ class Profile:
                     raise ProfileError(f"{name} must be a list of port numbers from 1 to 65535")
                 if len(set(value)) != len(value) or len(value) > spec["max_items"]:
                     raise ProfileError(f"{name} must list each port once, at most {spec['max_items']} of them")
-                # One spelling for one set of ports, so the same job is the same call, claim and approval.
+                # The command always names the ports in one order. A call must still match its plan exactly,
+                # so a hand-written call that lists them in another order is refused at the claim.
                 value = sorted(value)
             out[name] = value
         # A port list belongs to the mode that scans it: that mode needs at least one port, and any other
@@ -196,7 +197,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
         if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
             raise ProfileError(f"int input {name} needs whole-number min and max")
-    forbidden = set(data["forbidden_flags"])
+    # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
+    forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
     slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs}
     for argv in templates:
@@ -205,8 +207,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
         for arg in argv:
             if not isinstance(arg, str):
                 raise ProfileError(f"argument {arg!r} is not a string")
-            name = arg.split("=", 1)[0]
-            if name in forbidden:
+            name = arg.split("=", 1)[0].lstrip("-")
+            if arg.startswith("-") and name in forbidden:
                 raise ProfileError(f"argument {arg} is a forbidden flag")
             m = SLOT.match(arg)
             if m and m.group(1) not in slots_ok:
@@ -218,13 +220,14 @@ def validate(data: Any, lane: str, tool: str) -> None:
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
-    _validate_estimate(data.get("estimate"), specs, set(data["argv_by_profile"]))
+    _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
 
 
-def _validate_estimate(est: Any, specs: dict[str, Any], modes: set[str]) -> None:
+def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:
+    modes = set(templates)
     """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one."""
     if not isinstance(est, dict) or not set(est) <= ESTIMATE_KEYS:
         raise ProfileError(f"profile needs an estimate mapping with keys from {sorted(ESTIMATE_KEYS)}")
@@ -234,7 +237,8 @@ def _validate_estimate(est: Any, specs: dict[str, Any], modes: set[str]) -> None
         floors = est["requests_at_least"]
         # A floor is a whole number, or the name of a port_list input whose length it is.
         listed = {k for k, s in specs.items() if s.get("type") == "port_list"}
-        if not isinstance(floors, dict) or set(floors) != modes or not all((type(n) is int and n >= 1) or (isinstance(n, str) and n in listed) for n in floors.values()):
+        # A list counts only in the mode whose command scans it; anywhere else it is always empty.
+        if not isinstance(floors, dict) or set(floors) != modes or not all((type(n) is int and n >= 1) or (isinstance(n, str) and n in listed and "{inputs." + n + "}" in templates[m]) for m, n in floors.items()):
             raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1, or a port_list input, for each mode in {sorted(modes)}")
         if "bytes_out_per_request_max" in est:
             # A floor on requests bounds nothing above, so a per-request bound cannot give a total.

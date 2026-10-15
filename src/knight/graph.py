@@ -214,8 +214,10 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
             old = services.get(service_id, {})
             # A record says only what its tool saw: a field it leaves out keeps what an earlier tool recorded,
             # so a port scan that finds the door open again never erases the service nmap identified there.
-            fields = {k: asset[k] if k in asset else old.get(k) for k in SERVICE_FIELDS}
-            if isinstance(old.get("basis"), dict) and isinstance(asset.get("basis"), dict):
+            # When the port's state changed, what was said about the old state no longer holds: nothing carries over.
+            same = asset.get("state", old.get("state")) == old.get("state")
+            fields = {k: asset[k] if k in asset else (old.get(k) if same else None) for k in SERVICE_FIELDS}
+            if same and isinstance(old.get("basis"), dict) and isinstance(asset.get("basis"), dict):
                 fields["basis"] = {**old["basis"], **asset["basis"]}
             services[service_id] = {
                 "id": service_id,

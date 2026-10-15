@@ -69,7 +69,7 @@ def test_knight_plan_names_the_ranks_that_need_a_signature(home, tmp_path, keys,
 
 
 def lab_with_effect(tmp_path, monkeypatch):
-    """A copy of the gate and catalog where nmap carries a never-auto effect, so a planned scan needs a signature."""
+    """A copy of the gate and catalog where naabu, the planned first look, carries a never-auto effect, so it needs a signature."""
     import yaml
     from pathlib import Path
 
@@ -80,7 +80,7 @@ def lab_with_effect(tmp_path, monkeypatch):
         shutil.copytree(repo / part, root / part)
     cat = root / "catalog" / "tools.yaml"
     data = yaml.safe_load(cat.read_text())
-    data["catalog"]["tools"]["nmap"]["never_auto"] = ["data_change"]
+    data["catalog"]["tools"]["naabu"]["never_auto"] = ["data_change"]
     cat.write_text(yaml.safe_dump(data))
     monkeypatch.setattr(gate, "repo_root", lambda: root)
 

@@ -658,7 +658,9 @@ def _plan(args: argparse.Namespace) -> int:
         print(f"plan {t(doc['engagement'])}  sha256 {doc['sha256']}  rules {doc['rules']}  advisor {doc['advisor']}")
         for c in doc["candidates"]:
             f = c["factors"]
-            print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}")
+            ports = (c.get("inputs") or {}).get("ports")
+            listed = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+            print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
             print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(c['rule'])}: {t(c['why'])}")
             for line in notes.lines(review, c["rank"]):
                 print(f"       {t(line)}")

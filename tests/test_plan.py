@@ -1282,3 +1282,18 @@ def test_written_calls_carry_the_candidate_inputs(home, tmp_path, keys):
 def test_check_refuses_calls_out_and_run_id(home, capsys, extra):
     assert cli.main(["plan", "--check", "p.json", "--pub", "k", *extra]) == 2
     assert "give only --pub with it" in capsys.readouterr().err
+
+
+def test_a_plan_from_another_rule_set_says_so(home, tmp_path, keys):
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    old = dict(doc, rules="scout-1")
+    problems = plan.check(old, keys[1])
+    assert "rules differs when recomputed" in problems
+    assert "the plan was made with rule set 'scout-1' and this version runs 'scout-2'; make a new plan" in problems
+
+
+def test_the_plan_printout_names_the_ports_a_service_scan_will_scan(home, tmp_path, keys, capsys):
+    sweep("top100", ports=(8080, 3000))
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    assert f"scout/nmap/listed/{TARGET}  ports 3000,8080" in capsys.readouterr().out

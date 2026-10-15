@@ -51,3 +51,24 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
         assert argv[argv.index("-scan-type") + 1] == "c" and "-Pn" in argv and "-duc" in argv
     assert {"-nmap", "-nmap-cli", "-passive", "-proxy", "-up", "-o"} <= set(prof.data["forbidden_flags"])
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
+
+
+@pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
+def test_a_naabu_flag_that_leaves_the_connect_scan_is_refused_in_any_spelling(arg):
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
+    data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg]
+    with pytest.raises(profile.ProfileError, match="is a forbidden flag"):
+        profile.validate(data, "scout", "naabu")
+
+
+def test_a_value_that_spells_a_flag_name_is_not_a_flag():
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
+    data["forbidden_flags"] = data["forbidden_flags"] + ["c"]
+    profile.validate(data, "scout", "naabu")  # -scan-type c: "c" is the value, not a flag
+
+
+def test_a_port_list_floor_must_be_the_list_its_mode_scans():
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    data["estimate"]["requests_at_least"]["top100"] = "ports"
+    with pytest.raises(profile.ProfileError, match="or a port_list input, for each mode"):
+        profile.validate(data, "scout", "nmap")

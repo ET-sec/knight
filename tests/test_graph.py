@@ -605,7 +605,7 @@ def test_a_sweep_after_a_service_scan_keeps_what_nmap_identified(home):
     assert len(service["evidence"]) == 2
 
 
-def test_a_done_naabu_job_keeps_its_port_list(home):
+def test_a_done_listed_nmap_job_keeps_its_port_list(home):
     data = b'{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}\n'
     call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "nmap", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "listed", "ports": [3000, 8080]}}
     result = run.Result(status="done", call=call)
@@ -613,3 +613,17 @@ def test_a_done_naabu_job_keeps_its_port_list(home):
     result.assets = []
     run.write_record(result, {})
     assert graph.build("lab-001")["done"][0]["inputs"] == {"port_profile": "listed", "ports": [3000, 8080]}
+
+
+def test_a_port_that_changed_state_keeps_nothing_said_about_the_old_state(home):
+    # nmap saw 8080 closed and named a service from its table; a later sweep finds it open.
+    record(nmap(port(8080, state="closed", extra='<service name="http-proxy" method="table" conf="3"/>').replace('reason="syn-ack"', 'reason="conn-refused"')))
+    data = b'{"ip":"172.18.0.2","port":8080,"protocol":"tcp"}\n'
+    call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "naabu", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "top1000"}}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.assets = [{"target": TARGET, **a} for a in parse.parse("naabu_json_v1", data)]
+    run.write_record(result, {})
+    (service,) = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
+    assert (service["state"], service["reason"], service["service"], service["conf"]) == ("open", None, None, None)
+    assert service["basis"] == {"state": "observed"}
