@@ -944,3 +944,64 @@ def test_a_slow_server_is_cut_off_at_the_deadline(raw_tls, monkeypatch, mode):
     monkeypatch.setattr(doh, "TIMEOUT_SECONDS", 2)
     with pytest.raises(doh.DnsError, match="did not answer within 1 seconds"):
         doh.https(url)
+
+
+# --- empty non-terminals, delegated record names, a record name at a zone apex ---
+
+
+def delegated_record(nsec3: bool = False, owner_nsec3: bool = False) -> tuple[f.Hierarchy, f.Zone, f.Zone]:
+    """example.test delegates the record name itself to a signed zone, with an empty non-terminal between them."""
+    h = f.standard(owner_nsec3=owner_nsec3)
+    owner = h.zones[f.N("example.test.")]
+    child = h.add(f.Zone(REC.to_text(), nsec3=nsec3))
+    child.add(REC.to_text(), "TXT", '"v=knight1 real"')
+    owner.delegate(child)
+    return h.finish(), owner, child
+
+
+def test_a_flipped_answer_code_at_an_empty_non_terminal_does_not_end_the_walk():
+    # The empty non-terminal's honest covering record with NXDOMAIN used to stop the walk, and the
+    # parent's record at the delegation then read as "no record".
+    h, owner, _ = delegated_record()
+    honest, _ = validator(h)
+    assert honest.txt(REC) == doh.Answer(True, ["v=knight1 real"], "validated")
+    ent = f.N("_knight-authorization.example.test.")
+
+    def attack(query, resp):
+        q = query.question[0]
+        if q.name == ent and q.rdtype == dns.rdatatype.DS:
+            resp.set_rcode(dns.rcode.NXDOMAIN)
+        elif q.name == REC and q.rdtype == dns.rdatatype.TXT:
+            resp.answer = []
+            resp.set_rcode(dns.rcode.NOERROR)
+            resp.authority = list(owner.denials[REC])
+        return resp
+
+    v, _ = validator(h, attack)
+    with pytest.raises(doh.DnsError, match="is signed by example.test., but the zone holding it is _tok._knight-authorization.example.test."):
+        v.txt(REC)
+
+
+@pytest.mark.parametrize("owner_nsec3", [False, True])
+def test_the_parents_record_at_a_delegation_cannot_deny_the_childs_data(owner_nsec3):
+    h, owner, _ = delegated_record(owner_nsec3=owner_nsec3)
+    v, _ = validator(h)
+    _, keys = v.locate(f.N("x.example.test."))
+    msg = dns.message.make_response(dns.message.make_query(REC, "TXT"))
+    msg.authority = list(owner.denials[REC])
+    with pytest.raises(doh.DnsError, match="parent's side of a delegation"):
+        v._negative(REC, owner.origin, keys, msg)
+
+
+def test_a_missing_name_denial_at_a_zone_apex_is_refused_without_crashing():
+    # The encloser search used to climb past the zone and raise dns.name.NoParent.
+    h, _, child = delegated_record(nsec3=True)
+
+    def nxdomain(resp):
+        resp.answer = []
+        resp.set_rcode(dns.rcode.NXDOMAIN)
+        resp.authority = list(child.denials[REC])
+
+    v, _ = validator(h, when(REC.to_text(), "TXT", nxdomain))
+    with pytest.raises(doh.DnsError, match="no closest encloser for _tok._knight-authorization.example.test."):
+        v.txt(REC)

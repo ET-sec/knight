@@ -205,8 +205,9 @@ def _shown(name: dns.name.Name) -> str:
 
 
 # What one step of the walk found for a name: a signed child zone with its keys, an unsigned
-# delegation, a name inside the current zone, or a name that does not exist (nothing below it can either).
-SECURE, INSECURE, INSIDE, ABSENT = "secure", "insecure", "inside", "absent"
+# delegation, or a name inside the current zone. A name the zone says does not exist counts as
+# inside it, and the walk still proves every label below it, so a flipped answer code cannot end it early.
+SECURE, INSECURE, INSIDE = "secure", "insecure", "inside"
 
 
 class Validator:
@@ -264,8 +265,6 @@ class Validator:
                 zone, keys = child, child_keys
             elif kind == INSECURE:
                 return child, None
-            elif kind == ABSENT:
-                break
         return zone, keys
 
     def _step(self, child: dns.name.Name, zone: dns.name.Name, keys: dns.rdataset.Rdataset) -> tuple[str, dns.rdataset.Rdataset | None]:
@@ -306,8 +305,7 @@ class Validator:
         return nsec, nsec3
 
     def _no_ds(self, child: dns.name.Name, zone: dns.name.Name, msg: dns.message.Message, nsec: list[dns.rrset.RRset], nsec3: list[dns.rrset.RRset]) -> str:
-        """What a signed denial of `child`'s DS record says: an unsigned delegation, a name inside `zone`, or no such name."""
-        missing = ABSENT if msg.rcode() == dns.rcode.NXDOMAIN else INSIDE
+        """What a signed denial of `child`'s DS record says: an unsigned delegation, or a name inside `zone`."""
         if nsec:
             exact = next((r for r in nsec if r.name == child), None)
             if exact is not None:
@@ -315,7 +313,7 @@ class Validator:
             cover = next((r for r in nsec if _nsec_covers(r, child)), None)
             if cover is not None:
                 _not_below_a_cut(cover.name, _types(cover[0]), child, zone)
-                return missing
+                return INSIDE
         else:
             chain = _Chain(zone, nsec3)
             match = chain.match(child)
@@ -324,8 +322,8 @@ class Validator:
             cover = chain.cover(child)
             if cover is not None:
                 # Opt-out: the span may hold unsigned delegations, so a name the answer says exists may be one
-                # (RFC 5155 section 6). A name it says does not exist is just missing.
-                return INSECURE if cover.opt_out and missing == INSIDE else missing
+                # (RFC 5155 section 6). A name it says does not exist is inside the zone.
+                return INSECURE if cover.opt_out and msg.rcode() == dns.rcode.NOERROR else INSIDE
         raise DnsError(f"the denial from {_shown(zone)} does not say whether {_shown(child)} has a DS record")
 
     def txt(self, name: dns.name.Name) -> Answer:
@@ -356,6 +354,8 @@ class Validator:
         if nsec:
             if not nxdomain:
                 exact = next((r for r in nsec if r.name == name), None)
+                if exact is not None:
+                    _not_a_delegation(name, _types(exact[0]))
                 if exact is not None and not _types(exact[0]) & {dns.rdatatype.TXT, dns.rdatatype.CNAME}:
                     return
                 # An empty non-terminal: the next name after the covering record sits below it.
@@ -374,12 +374,15 @@ class Validator:
         chain = _Chain(zone, nsec3)
         if not nxdomain:
             match = chain.match(name)
+            if match is not None:
+                _not_a_delegation(name, match.types)
             if match is None or match.types & {dns.rdatatype.TXT, dns.rdatatype.CNAME}:
                 raise DnsError(f"the denial from {_shown(zone)} does not prove {shown} has no TXT record")
             return
-        closer, encloser = name, name.parent()
-        while chain.match(encloser) is None:
-            if encloser == zone:
+        closer, encloser = name, name.parent() if name != zone else None
+        while encloser is None or chain.match(encloser) is None:
+            # Never above the zone: a zone cannot deny names outside itself, its own apex included.
+            if encloser is None or encloser == zone:
                 raise DnsError(f"no closest encloser for {shown} in the denial from {_shown(zone)}")
             closer, encloser = encloser, encloser.parent()
         _not_below_a_cut(encloser, chain.match(encloser).types, name, zone)
@@ -444,6 +447,12 @@ def _cut(name: dns.name.Name, types: set[dns.rdatatype.RdataType]) -> str:
         # A zone's own apex record answers for the child; a DS denial has to come from the parent.
         raise DnsError(f"the denial for {_shown(name)} came from the zone itself, not its parent")
     return INSECURE if dns.rdatatype.NS in types else INSIDE
+
+
+def _not_a_delegation(name: dns.name.Name, types: set[dns.rdatatype.RdataType]) -> None:
+    """A record at `name` with NS and no SOA is the parent's side of a delegation, and the parent cannot speak for the child's data."""
+    if dns.rdatatype.NS in types and dns.rdatatype.SOA not in types:
+        raise DnsError(f"the denial for {_shown(name)} comes from the parent's side of a delegation, which cannot speak for the child")
 
 
 def _not_below_a_cut(owner: dns.name.Name, types: set[dns.rdatatype.RdataType], name: dns.name.Name, zone: dns.name.Name) -> None:
