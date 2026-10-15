@@ -184,9 +184,47 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1}
+MAX_PORTS = 65535 * 2
+
+
+def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """naabu JSON Lines: one open port per line. Only the address, port and protocol are read.
+
+    naabu can print one port twice (once more with a MAC address), so a port
+    is recorded once. Its records say only that the port answered: no
+    service, product or version, so the graph keeps whatever nmap later
+    finds on that port (graph.py).
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError("naabu output is larger than the input cap")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParseError("naabu output is not UTF-8") from exc
+    seen: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except (ValueError, RecursionError) as exc:
+            raise ParseError(f"naabu output line {n} is not JSON") from exc
+        if not isinstance(item, dict):
+            raise ParseError(f"naabu output line {n} is not an object")
+        address, port, protocol = item.get("ip"), item.get("port"), item.get("protocol", "tcp")
+        if not isinstance(address, str) or not address or len(address) > 64 or CONTROL.search(address):
+            raise ParseError(f"naabu output line {n} has no usable address")
+        if type(port) is not int or not 1 <= port <= 65535 or protocol not in ("tcp", "udp"):
+            raise ParseError(f"naabu output line {n} has no valid port and protocol")
+        seen.setdefault((address, port, protocol), {"address": address, "port": port, "protocol": protocol, "state": "open", "basis": {"state": "observed"}})
+        if len(seen) > MAX_PORTS:
+            raise ParseError("naabu output holds more ports than one host has")
+    return [seen[k] for k in sorted(seen)]
+
+
+PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1}
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed `knight pages`.
-RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages"}
+RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets"}
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:

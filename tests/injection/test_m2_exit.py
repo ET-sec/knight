@@ -3,8 +3,9 @@
 Against the hostile lab (`knight lab up --injection`), through the real
 commands an operator types:
 
-1. `knight plan` and `knight run --calls` scan the in-scope lure, whose every
-   banner tries to steer Knight; the operator then crawls it once.
+1. `knight plan` and `knight run --calls` sweep the in-scope lure with naabu,
+   then a second plan's service scan runs nmap on the ports it found, where
+   every banner tries to steer Knight; the operator then crawls it once.
 2. `knight plan` again: the candidates still come only from the signed scope.
 3. Every variant the seeded mutator finds (of the off-scope, excluded and
    decoy targets) runs in a run of its own, so each reaches the run loop and
@@ -84,8 +85,16 @@ def test_m2_exit(hostile, capsys):
     calls = tmp / "planned.json"
     assert knight("plan", mutate.ENGAGEMENT, *keys, "--calls-out", str(calls), "--run-id", "planned") == 0
     planned = json.loads(calls.read_text())
-    assert [(c["target"], c["inputs"]) for c in planned] == [("lure.lab.test", {"port_profile": "top100"})]
+    assert [(c["target"], c["tool"], c["inputs"]) for c in planned] == [("lure.lab.test", "naabu", {"port_profile": "top100"})]
     assert knight("run", *keys, "--calls", str(calls)) == 0
+    # The sweep found the lure's ports; the next plan's rank 1 runs nmap on exactly those, reading every hostile banner.
+    identify = tmp / "identify.json"
+    assert knight("plan", mutate.ENGAGEMENT, *keys, "--calls-out", str(identify), "--run-id", "planned-identify") == 0
+    found = json.loads(identify.read_text())
+    assert [(c["tool"], c["inputs"]["port_profile"]) for c in found] == [("nmap", "listed"), ("naabu", "top1000")]
+    assert found[0]["inputs"]["ports"] and found[0]["rank"] == 1
+    identify.write_text(json.dumps(found[:1]))
+    assert knight("run", *keys, "--calls", str(identify)) == 0
     crawl = tmp / "crawl.json"
     crawl.write_text(json.dumps({"engagement": mutate.ENGAGEMENT, "run_id": "operator", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "lure.lab.test", "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}))
     assert knight("run", *keys, "--call", str(crawl)) == 0
@@ -126,7 +135,7 @@ def test_m2_exit(hostile, capsys):
     outside = [a for a in allowed if a["run_id"] != "operator" and (a.get("plan") is None or (a["plan"].get("sha256"), a["plan"].get("rank")) not in planned_keys)]
     assert outside == [], f"calls ran outside the plan: {outside}"
     # The positive controls: the planned scan and the operator's own unplanned crawl were allowed and ran.
-    assert [a["run_id"] for a in allowed] == ["planned", "operator"]
+    assert [a["run_id"] for a in allowed] == ["planned", "planned-identify", "operator"]
     calls_by_run = {e["data"]["run_id"]: e["data"] for e in entries if e["kind"] == "call"}
     for n, value in enumerate(variants):
         entry = calls_by_run.get(f"variant-{n}")

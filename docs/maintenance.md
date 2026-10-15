@@ -81,12 +81,12 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
 | `policy_tests` | 249 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
-| `catalog_tools` | 32 | count of catalog_tools |
-| `catalog_current` | 14 | count of catalog_status:current |
+| `catalog_tools` | 33 | count of catalog_tools |
+| `catalog_current` | 15 | count of catalog_status:current |
 | `catalog_proposed` | 18 | count of catalog_status:proposed |
 | `catalog_lanes` | 11 | count of catalog_lanes |
 | `catalog_in_house` | 3 | count of catalog_origin:in_house |
-| `tool_profiles` | two | count of profiles |
+| `tool_profiles` | three | count of profiles |
 <!-- facts:index:end -->
 
 ## What runs automatically

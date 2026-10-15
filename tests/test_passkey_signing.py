@@ -487,7 +487,7 @@ def test_a_batch_without_its_passkey_is_refused(tmp_path, home, keys, soft, caps
     calls = json.loads(calls_file.read_text())
     result = run.execute(dict(calls[0]), verified, keys[1], batch_doc=bare)
     assert result.status == "refused" and "batch passkey" in result.reasons[0]
-    assert "rank 1 scout/nmap on juice-shop.lab.test" in batch.summary(signed)
+    assert "rank 1 scout/naabu on juice-shop.lab.test" in batch.summary(signed)
 
 
 @needs_opa

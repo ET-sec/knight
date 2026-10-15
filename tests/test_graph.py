@@ -520,9 +520,9 @@ def test_a_mapped_approved_address_matches_its_ipv4_asset(home):
     [
         ({"lane": "Scout Lane"}, "names a lane or tool that is not a plain name"),
         ({"tool": None}, "names a lane or tool that is not a plain name"),
-        ({"inputs": {"port_profile": True}}, "holds inputs that are not plain text or whole numbers"),
-        ({"inputs": {"max_pages": 1.5}}, "holds inputs that are not plain text or whole numbers"),
-        ({"inputs": ["top100"]}, "holds inputs that are not plain text or whole numbers"),
+        ({"inputs": {"port_profile": True}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": {"max_pages": 1.5}}, "holds inputs that are not plain text, whole numbers or lists of them"),
+        ({"inputs": ["top100"]}, "holds inputs that are not plain text, whole numbers or lists of them"),
     ],
 )
 def test_a_done_job_that_is_not_plain_names_stops_the_build(home, change, expected):
@@ -589,3 +589,27 @@ def test_chain_head_is_the_last_entry_counted(home):
     lines = [json.loads(line) for line in audit.chain_path("lab-001").read_text().splitlines()]
     assert graph.build("lab-001")["chain_head"] == {"seq": 1, "hash": lines[1]["hash"]}
     assert graph.build("lab-001", upto=0)["chain_head"] == {"seq": 0, "hash": lines[0]["hash"]}
+
+
+def test_a_sweep_after_a_service_scan_keeps_what_nmap_identified(home):
+    record(nmap(port(3000, extra='<service name="http" method="probed" product="Express" conf="10"/>')))
+    data = b'{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}\n'
+    call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "naabu", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "top1000"}}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.assets = [{"target": TARGET, **a} for a in parse.parse("naabu_json_v1", data)]
+    run.write_record(result, {})
+    (service,) = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
+    assert (service["service"], service["product"], service["reason"], service["state"]) == ("http", "Express", "syn-ack", "open")
+    assert service["basis"] == {"state": "observed", "service": "derived", "version": "inferred"}
+    assert len(service["evidence"]) == 2
+
+
+def test_a_done_naabu_job_keeps_its_port_list(home):
+    data = b'{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}\n'
+    call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "nmap", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "listed", "ports": [3000, 8080]}}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.assets = []
+    run.write_record(result, {})
+    assert graph.build("lab-001")["done"][0]["inputs"] == {"port_profile": "listed", "ports": [3000, 8080]}

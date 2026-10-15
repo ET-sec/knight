@@ -18,6 +18,8 @@ NMAP_XML = (
     b'<port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port>'
     b"</ports></host></nmaprun>"
 )
+# What naabu prints for the same open port: one JSON line per port.
+NAABU_JSON = b'{"host":"172.18.0.2","ip":"172.18.0.2","port":3000,"protocol":"tcp","tls":false}\n'
 pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 
@@ -57,7 +59,8 @@ def docker(monkeypatch):
         seen.append(cmd)
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
-        return subprocess.CompletedProcess(cmd, 0, NMAP_XML, b"")
+        # A planned first look is a naabu sweep; nmap spells the same option --top-ports.
+        return subprocess.CompletedProcess(cmd, 0, NAABU_JSON if "-top-ports" in cmd else NMAP_XML, b"")
 
     monkeypatch.setattr(run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
     monkeypatch.setattr(run.subprocess, "run", fake)
@@ -94,7 +97,7 @@ def test_knight_plan_records_its_decision_in_the_audit_chain(home, tmp_path, key
     assert "decision record: audit chain entry 0" in out
     (entry,) = audit.read("lab-001")
     data = entry["data"]
-    assert entry["kind"] == "plan" and data["chain_head"] is None and data["selected"] == "scout/nmap/top100/a.lab.test"
+    assert entry["kind"] == "plan" and data["chain_head"] is None and data["selected"] == "scout/naabu/top100/a.lab.test"
     assert [(c["rank"], c["target"]) for c in data["candidates"]] == [(1, "a.lab.test"), (2, "b.lab.test")]
     assert data["candidates"][0]["factors"]["tier"] and data["policy_sha256"] == plan.policy_sha256()
     assert data["scope_sha256"] == decision.scope_sha256(scope.verify(path, keys[1]))
@@ -142,7 +145,7 @@ def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
     assert [e["kind"] for e in entries] == ["plan", "plan_claim", "call"]
-    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/nmap", "target": calls[0]["target"], "run_id": "r9"}
+    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"], "run_id": "r9"}
     assert entries[2]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     record = json.loads((home / "runs" / "r9" / entries[2]["data"]["record"]).read_text())
     assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
@@ -244,7 +247,7 @@ def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 2 entries newer than this plan" in out
-    assert "entry 0: plan" in out and "entry 1: plan_claim" in out and "entry 2: call done scout nmap" in out
+    assert "entry 0: plan" in out and "entry 1: plan_claim" in out and "entry 2: call done scout naabu" in out
 
 
 @pytest.mark.parametrize(
@@ -287,8 +290,8 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     out = capsys.readouterr().out
     assert f"plan {doc['sha256']}" in out and "built from chain entry none" in out
-    assert "scout/nmap/top100/a.lab.test  claimed by run r9 (entry 1); done in run r9 (entry 2)" in out
-    assert "scout/nmap/top100/b.lab.test  not run" in out
+    assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 1); done in run r9 (entry 2)" in out
+    assert "scout/naabu/top100/b.lab.test  not run" in out
     assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0
     (rec,) = json.loads(capsys.readouterr().out)
     assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 1)", "done in run r9 (entry 2)"], "2": ["not run"]}

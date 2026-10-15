@@ -15,10 +15,13 @@ version: "7.98"
 license: NPSL-0.95
 attack: [T1046, T1595.001]
 inputs:
-  port_profile: {type: enum, values: [top100, top1000], default: top100}
+  port_profile: {type: enum, values: [top100, top1000, listed], default: top100}
+  # The open ports naabu found, for the `listed` mode: service detection on those ports only.
+  ports: {type: port_list, max_items: 1000, default: []}
 argv_by_profile:
   top100: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "100", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
   top1000: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
+  listed: [nmap, -n, -Pn, -sT, -sV, --reason, -p, "{inputs.ports}", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
 # A list scan with -sL sends nothing to the target; the harness uses it to
 # resolve a hostname from inside the network the scan will run on.
 resolve_argv: [nmap, -sL, -oX, "-", "{target}"]
@@ -29,7 +32,7 @@ timeout_seconds: 1800
 # per port, so the --top-ports count is the least each scan sends; -sV then
 # probes every open port it finds, which no one can know before the scan.
 estimate:
-  requests_at_least: {top100: 100, top1000: 1000}
+  requests_at_least: {top100: 100, top1000: 1000, listed: ports}
   more_when: version detection sends more probes to each open port it finds
 memory: 512m
 pids: 128

@@ -39,7 +39,7 @@ def test_one_signature_covers_every_planned_call(home, tmp_path, keys, capsys, d
     assert code == 0
     said = capsys.readouterr().out
     assert f"approved plan {doc['sha256'][:12]}" in said
-    assert "rank 1: scout/nmap on juice-shop.lab.test" in said
+    assert "rank 1: scout/naabu on juice-shop.lab.test" in said
     signed_batch = json.loads(out.read_text())
     assert [i["rank"] for i in signed_batch["items"]] == [c["rank"] for c in doc["candidates"]]
     assert all(len(i["args_sha256"]) == 64 for i in signed_batch["items"])

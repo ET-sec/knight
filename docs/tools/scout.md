@@ -1,6 +1,6 @@
 # scout lane
 
-Status: nmap built and tested (M1, graph in M2); the other tools are design. nmap is the only scout tool with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. naabu (planned, not yet in the catalog), subfinder, dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
+Status: nmap built and tested (M1, graph in M2), naabu built and tested (M3); the other tools are design. nmap and naabu are the scout tools with `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. subfinder, dnsx and testssl.sh (catalog id `testssl`) are proposed, so the gate refuses them. The nmap service scan runs today through `knight run`: profile [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml), parser `nmap_xml_v1` in [src/knight/parse.py](../../src/knight/parse.py), `knight assets <run_id>` for the inventory, and `knight graph <engagement>` for the attack graph built from it. Each scan runs behind a per-call egress guard open only to the approved address.
 
 ## What this lane tests
 
@@ -49,9 +49,11 @@ Version from a banner is `inferred`, which sets confidence to 0.5 in the priorit
 
 **Why this one.** nmap's Nmap Public Source License is unusual and has not had legal review for Knight (see the nmap license note above), so the lane should not depend on nmap alone. naabu finds open ports and hands them to nmap for service detection, which also shortens nmap runs on wide port lists. It comes from the same maintainer as subfinder and dnsx, so output formats line up. If the NPSL question ever went against Knight, naabu would keep port discovery working while a service detection replacement was chosen.
 
-**Gate class.** `recon`. Planned as a proposed catalog entry; the gate refuses it until it is promoted.
+**Gate class.** `recon`, `status: current` in the catalog.
 
-**Typed action and parsed fields.** In: `target_ref`, `port_profile` (same enum as nmap). Out per record: `host`, `address`, `port`, `protocol`, `basis: observed`. Found ports become the port list of a follow-up nmap service scan.
+**How it runs.** Profile [profiles/scout/naabu.yaml](../../profiles/scout/naabu.yaml), ProjectDiscovery's own image pinned by digest. A TCP connect scan (`-scan-type c`), so it needs no raw sockets in a rootless container; host discovery off (`-Pn`), update check off (`-duc`), at the scope's per-target rate. Every flag that reads or writes files, reaches a third party, runs nmap, or sends anything beyond a connect is forbidden in the profile.
+
+**Typed action and parsed fields.** In: `target_ref`, `port_profile` (`top100` or `top1000`, as for nmap). Parser `naabu_json_v1` reads one JSON line per open port and keeps only `address`, `port`, `protocol`, `state: open` and `basis: {state: observed}`, each port once. Rule `scout.identify-services` turns the ports found into the `ports` list of an nmap scan in `listed` mode (`-p` with exactly those ports), so nmap identifies services there and nowhere else. A sweep never erases what nmap recorded about a port: the graph keeps every field the sweep leaves out.
 
 **Not planned (considered).** RustScan (GNU General Public License v3) finds open ports quickly but still calls nmap for service detection, so it removes nothing from the nmap dependency [26]. masscan (GNU Affero General Public License v3) scans at internet scale, which Knight does not need for one host per call [27].
 

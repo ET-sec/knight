@@ -141,7 +141,9 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
 def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate: int) -> dict[str, Any]:
     est = prof.data["estimate"]
     if "requests_at_least" in est:
-        requests, bound = est["requests_at_least"][prof.mode(c["inputs"])], "at_least"
+        floor = est["requests_at_least"][prof.mode(c["inputs"])]
+        # One connection attempt per listed port at the least.
+        requests, bound = (len(values[floor]) if isinstance(floor, str) else floor), "at_least"
     else:
         requests, bound = values[est["requests_at_most"]], "at_most"
     timeout = prof.timeout_seconds

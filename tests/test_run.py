@@ -25,6 +25,7 @@ SCAN = {
     "target": "juice-shop.lab.test",
     "inputs": {"port_profile": "top100"},
 }
+NAABU_JSON = b'{"host":"172.18.0.2","ip":"172.18.0.2","port":3000,"protocol":"tcp","tls":false}\n'
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
 
@@ -75,6 +76,9 @@ class FakeDocker:
         self.calls.append(cmd)
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, self.address, b"")
+        if "-top-ports" in cmd:
+            # naabu spells the option -top-ports, nmap --top-ports.
+            return subprocess.CompletedProcess(cmd, self.returncode, NAABU_JSON, b"")
         return subprocess.CompletedProcess(cmd, self.returncode, self.stdout, b"")
 
 
@@ -668,8 +672,10 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
-    signed = _approve(verified, SCAN)
-    call = dict(SCAN, plan_sha256=doc["sha256"], rank=1)
+    # The plan's rank 1 is the first-look naabu sweep.
+    sweep = dict(SCAN, tool="naabu")
+    signed = _approve(verified, sweep)
+    call = dict(sweep, plan_sha256=doc["sha256"], rank=1)
     assert run.execute(call, verified[0], verified[2], approval_doc=signed).status == "done"
     entries = audit.read("lab-001")
     (spent,) = [e for e in entries if e["kind"] == "approval_spent"]

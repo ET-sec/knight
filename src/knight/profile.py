@@ -33,7 +33,7 @@ from knight.gate import repo_root
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
 KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target"}
 NAME = re.compile(r"[a-z0-9_-]+")
-INPUT_TYPES = {"enum", "port", "int"}
+INPUT_TYPES = {"enum", "port", "int", "port_list"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -87,7 +87,25 @@ class Profile:
                 low, high = (1, 65535) if kind == "port" else (spec["min"], spec["max"])
                 if type(value) is not int or not low <= value <= high:
                     raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
+            if kind == "port_list":
+                value = [] if value is None else value
+                if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
+                    raise ProfileError(f"{name} must be a list of port numbers from 1 to 65535")
+                if len(set(value)) != len(value) or len(value) > spec["max_items"]:
+                    raise ProfileError(f"{name} must list each port once, at most {spec['max_items']} of them")
+                # One spelling for one set of ports, so the same job is the same call, claim and approval.
+                value = sorted(value)
             out[name] = value
+        # A port list belongs to the mode that scans it: that mode needs at least one port, and any other
+        # mode takes none, so one job has one spelling and the estimate and the command agree.
+        template = self.data["argv_by_profile"].get(out.get(self.data.get("mode_input", "port_profile"))) or []
+        for name, spec in specs.items():
+            if spec["type"] == "port_list":
+                used = "{inputs." + name + "}" in template
+                if used and not out[name]:
+                    raise ProfileError(f"{name} must list at least one port for this mode")
+                if out[name] and not used:
+                    raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
         return out
 
     def mode(self, inputs: dict[str, Any]) -> str:
@@ -97,8 +115,13 @@ class Profile:
         return list(self.data["argv_by_profile"][self.mode(inputs)])
 
     def argv(self, inputs: dict[str, Any], slots: dict[str, str]) -> list[str]:
-        filled = {f"inputs.{k}": str(v) for k, v in self.values(inputs).items()}
-        return fill(self.template(inputs), {**filled, **slots})
+        values, template = self.values(inputs), self.template(inputs)
+        filled = {}
+        for k, v in values.items():
+            if self.data["inputs"][k]["type"] == "port_list":
+                v = ",".join(str(p) for p in v)
+            filled[f"inputs.{k}"] = str(v)
+        return fill(template, {**filled, **slots})
 
     def resolve_argv(self, target: str) -> list[str]:
         return fill(self.data["resolve_argv"], {"target": target})
@@ -169,6 +192,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
     for name, spec in specs.items():
         if spec["type"] == "enum" and not (isinstance(spec.get("values"), list) and spec["values"]):
             raise ProfileError(f"enum input {name} needs values")
+        if spec["type"] == "port_list" and not (type(spec.get("max_items")) is int and spec["max_items"] >= 1):
+            raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
         if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
             raise ProfileError(f"int input {name} needs whole-number min and max")
     forbidden = set(data["forbidden_flags"])
@@ -207,8 +232,10 @@ def _validate_estimate(est: Any, specs: dict[str, Any], modes: set[str]) -> None
         raise ProfileError("estimate needs exactly one of requests_at_least (a floor per mode) or requests_at_most (the input that caps requests)")
     if "requests_at_least" in est:
         floors = est["requests_at_least"]
-        if not isinstance(floors, dict) or set(floors) != modes or not all(type(n) is int and n >= 1 for n in floors.values()):
-            raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1 for each mode in {sorted(modes)}")
+        # A floor is a whole number, or the name of a port_list input whose length it is.
+        listed = {k for k, s in specs.items() if s.get("type") == "port_list"}
+        if not isinstance(floors, dict) or set(floors) != modes or not all((type(n) is int and n >= 1) or (isinstance(n, str) and n in listed) for n in floors.values()):
+            raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1, or a port_list input, for each mode in {sorted(modes)}")
         if "bytes_out_per_request_max" in est:
             # A floor on requests bounds nothing above, so a per-request bound cannot give a total.
             raise ProfileError("estimate bytes_out_per_request_max needs requests_at_most, since a floor on requests bounds no total")

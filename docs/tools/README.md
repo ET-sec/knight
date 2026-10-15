@@ -1,6 +1,6 @@
 # Tools by lane
 
-Status: two<!--fact:tool_profiles--> tools run today, the nmap service scan in the scout lane and the Scrapling `fetch` crawl in the web lane, each with a profile, a parser and tests (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
+Status: three<!--fact:tool_profiles--> tools run today, the naabu port sweep and the nmap service scan in the scout lane and the Scrapling `fetch` crawl in the web lane, each with a profile, a parser and tests (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
 
 Knight runs every tool inside a lane: one container, one Model Context Protocol (MCP) server, one identity and one family of tools. The planner model never calls a tool. It proposes a typed action, the harness fills a fixed argument template from that action, the Open Policy Agent (OPA) gate in [policy/gate.rego](../../policy/gate.rego) allows or refuses the call, and the harness runs the tool with no shell. See [architecture.md](../architecture.md) sections 3, 10 and 24 and [how-knight-decides.md](../how-knight-decides.md).
 
@@ -10,7 +10,7 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 
 | Lane | Default tools (free) | What it tests | Page |
 |------|---------------------|---------------|------|
-| scout | nmap, naabu (planned), subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
+| scout | nmap, naabu, subfinder, dnsx, testssl.sh | Hosts, open ports, services, Domain Name System (DNS) names, Transport Layer Security (TLS) configuration | [scout.md](scout.md) |
 | web | Scrapling (the `fetch` crawl runs today), ZAP, schemathesis, Playwright, graphql-cop, grpcurl; Burp Suite Professional only by hand, outside Knight's automation | Web apps, Representational State Transfer (REST) and GraphQL application programming interfaces (APIs), gRPC, single-page apps, logged-in and multi-role flows | [web.md](web.md) |
 | identity | jwt_tool, BloodHound Community Edition, Playwright for sign-in flows | JSON Web Tokens (JWTs, where JSON is JavaScript Object Notation), OAuth and OpenID Connect flows, Active Directory and Entra ID attack paths | [identity.md](identity.md) |
 | ai | garak, PyRIT, Playwright | Chatbots, retrieval-augmented generation (RAG) apps, artificial intelligence (AI) agents | [ai.md](ai.md) |

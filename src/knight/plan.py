@@ -47,7 +47,7 @@ from knight import audit, authorize, gate, graph, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
-RULES = "scout-1"
+RULES = "scout-2"
 ADVISOR = "off"
 ORIGINS = {"rule": 0, "advisor": 1}
 SIX = Decimal("0.000001")
@@ -57,8 +57,11 @@ TIER_MAX = Decimal(1000)
 MAPPED = ipaddress.ip_network("::ffff:0:0/96")
 TIERS = ("crown_jewel", "standard", "low")
 DEFAULT_TIER = "standard"
-# What the nmap profile runs when a call names no port profile.
+# What the naabu and nmap profiles run when a call names no port profile.
 DEFAULT_PORT_PROFILE = "top100"
+# The port sweeps either scanner can run, and the most ports one nmap `listed` scan names (its profile's max_items).
+SWEEPS = ("top100", "top1000")
+MAX_LISTED = 1000
 # The gate's own patterns (policy/gate.rego), so the planner proposes only what the gate could allow.
 GATE_IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 GATE_IPV6 = re.compile(r"[0-9a-f:.]+")
@@ -271,18 +274,59 @@ def _targets(sc: dict[str, Any]) -> tuple[list[str], list[dict[str, str]]]:
     return targets, sorted(skipped, key=lambda s: (s["entry"], s["why"]))
 
 
-def _rule_jobs(target: str, done: list[dict[str, Any]]) -> list[tuple[str, str, str, str, str]]:
-    """Rule set scout-1: (rule, lane, tool, port profile, why) for one target."""
-    scanned = {
+def _unidentified(target: str, nodes: list[dict[str, Any]], done: list[dict[str, Any]]) -> list[int]:
+    """Open TCP ports on the target that only a port sweep has seen.
+
+    nmap gives every port it reports a basis for its service and naabu gives
+    none, and the graph merges each record's basis into what earlier records
+    said, so a port whose basis names no service is one nmap has not reported
+    on. A port a finished `listed` scan named is left out too, so a port nmap
+    did not report back is never asked about again.
+    """
+    listed: set[Any] = set()
+    for j in done:
+        inputs = j.get("inputs") or {}
+        if j.get("lane") == "scout" and j.get("tool") == "nmap" and j.get("target") == target and inputs.get("port_profile") == "listed":
+            listed.update(inputs.get("ports") or [])
+    return sorted(
+        {
+            n["port"]
+            for n in nodes
+            if isinstance(n, dict)
+            and n.get("kind") == "service"
+            and n.get("host") == f"host:{target}"
+            and n.get("protocol") == "tcp"
+            and n.get("state") == "open"
+            and "service" not in (n.get("basis") if isinstance(n.get("basis"), dict) else {})
+            and type(n.get("port")) is int
+            and n["port"] not in listed
+        }
+    )
+
+
+def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[tuple[str, str, str, dict[str, Any], str]]:
+    """Rule set scout-2: (rule, lane, tool, inputs, why) for one target.
+
+    naabu sweeps for open ports, and nmap identifies the services on the ports
+    a sweep found and nothing else. A sweep by either tool counts, so a target
+    nmap already swept is not swept again at the same width.
+    """
+    swept = {
         (j.get("inputs") or {}).get("port_profile", DEFAULT_PORT_PROFILE)
         for j in done
-        if j.get("lane") == "scout" and j.get("tool") == "nmap" and j.get("target") == target
-    }
-    if not scanned:
-        return [("scout.first-look", "scout", "nmap", "top100", "no scan of this target yet")]
-    if scanned == {"top100"}:
-        return [("scout.wider-ports", "scout", "nmap", "top1000", "only the top 100 ports have been scanned")]
-    return []
+        if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap") and j.get("target") == target
+    } & set(SWEEPS)
+    jobs = []
+    found = _unidentified(target, nodes, done)
+    if found:
+        more = f"; the other {len(found) - MAX_LISTED} wait for the next plan" if len(found) > MAX_LISTED else ""
+        ports = "1 open port" if len(found) == 1 else f"{len(found)} open ports"
+        jobs.append(("scout.identify-services", "scout", "nmap", {"port_profile": "listed", "ports": found[:MAX_LISTED]}, f"{ports} found that no service scan has looked at{more}"))
+    if not swept:
+        jobs.append(("scout.first-look", "scout", "naabu", {"port_profile": "top100"}, "no port scan of this target yet"))
+    elif swept == {"top100"}:
+        jobs.append(("scout.wider-ports", "scout", "naabu", {"port_profile": "top1000"}, "only the top 100 ports have been scanned"))
+    return jobs
 
 
 # --- scoring and ranking ---------------------------------------------------------
@@ -314,7 +358,8 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
         raise PlanError("the advisor is not built; a plan cannot hold advisor proposals yet")
     try:
         with localcontext(CONTEXT):
-            return _rank(recorded["scope"], recorded["done"], recorded["weights"])
+            nodes = (recorded.get("graph") or {}).get("nodes") or []
+            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [])
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -322,15 +367,15 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
         raise PlanError(f"a score cannot be held at six decimal places: {exc}") from exc
 
 
-def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any]) -> dict[str, Any]:
+def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]]) -> dict[str, Any]:
     refused = _gate_refuses_scope(sc)
     if refused:
         raise PlanError(f"the gate refuses every call against this scope: {refused}")
     targets, skipped = _targets(sc)
     rows = []
     for target in targets:
-        for rule, lane, tool, port_profile, why in _rule_jobs(target, done):
-            cost_key = f"{lane}/{tool}/{port_profile}"
+        for rule, lane, tool, inputs, why in _rule_jobs(target, done, nodes):
+            cost_key = f"{lane}/{tool}/{inputs['port_profile']}"
             if cost_key not in w["cost"]:
                 raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
             priority, factors = _score(target, sc, w)
@@ -339,7 +384,7 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any]) -> 
                     "key": f"{cost_key}/{target}",
                     "lane": lane,
                     "tool": tool,
-                    "inputs": {"port_profile": port_profile},
+                    "inputs": inputs,
                     "target": target,
                     "origin": "rule",
                     "rule": rule,
@@ -364,7 +409,7 @@ def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
         "done_sha256": _hash(recorded["done"]),
         "weights_sha256": _hash(recorded["weights"]),
         "advisor_proposals_sha256": _hash(recorded["advisor_proposals"]),
-        # No rule in scout-1 reads vulnerability data, so there is no snapshot to pin yet.
+        # No rule in scout-2 reads vulnerability data, so there is no snapshot to pin yet.
         "knowledge_base": None,
     }
 

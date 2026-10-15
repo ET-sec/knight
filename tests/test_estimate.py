@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "368058ced3a7901ba8552fc7b57fd2a3c9da2d378f5359e61cd3e6cc9fa88dcc"
+PINNED_LAB_FIGURES = "3d847e4e5e3a8e71311218a315dae3bc6df52edd8c887d3014dd6a521392c0cd"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -40,18 +40,18 @@ def test_the_lab_plan_estimate_runs_nothing_and_says_what_it_would_send(home, tm
     assert code == 0, said.err
     text = said.out
     assert f"for plan {doc['sha256'][:12]} (lab-001): runs nothing, sends nothing" in text
-    assert f"rank 1  scout/nmap/top100/{TARGET}" in text
-    assert "requests   at least 100; version detection sends more probes to each open port it finds" in text
+    assert f"rank 1  scout/naabu/top100/{TARGET}" in text
+    assert "requests   at least 100; naabu retries each port that does not answer, up to 3 times" in text
     # 100 attempts at the default 50 a second: 1.98 seconds from the first to the last, rounded down.
-    assert "wall time  at least 1 s at 50 requests per second (timeout 1800 s)" in text
+    assert "wall time  at least 1 s at 50 requests per second (timeout 900 s)" in text
     assert "bytes out  not estimated: the profile declares no per-request bound" in text
     assert "approval   none: recon class runs without asking" in text
     assert "batch of 1 on 4 workers, 1 per target" in text
-    assert "wall time  at least 1 s in any order, likely 1 s; at most 1800 s if every tool runs to its timeout, plus resolving, image and guard setup" in text
+    assert "wall time  at least 1 s in any order, likely 1 s; at most 900 s if every tool runs to its timeout, plus resolving, image and guard setup" in text
     assert f"{TARGET}  at least 100 requests" in text
     assert "approvals  none needed" in text
     assert "model use  advisor off: 0 calls, 0 input tokens, spend none: the advisor is off" in text
-    assert "profiles/scout/nmap.yaml" in text and "catalog/tools.yaml" in text
+    assert "profiles/scout/naabu.yaml" in text and "catalog/tools.yaml" in text
     # Nothing was written: the audit chain holds the plan entry and nothing after it.
     assert [e["kind"] for e in __import__("knight").audit.read("lab-001")] == ["plan"]
 
@@ -63,7 +63,7 @@ def test_the_json_estimate_hashes_every_input_it_read(home, tmp_path, keys, caps
     est = json.loads(said.out)
     assert est["format"] == "knight-estimate/1" and est["plan_sha256"] == doc["sha256"]
     files = est["inputs"]["files"]
-    assert files["profiles/scout/nmap.yaml"] == estimate._sha256((ROOT / "profiles" / "scout" / "nmap.yaml").read_bytes())
+    assert files["profiles/scout/naabu.yaml"] == estimate._sha256((ROOT / "profiles" / "scout" / "naabu.yaml").read_bytes())
     assert files["catalog/tools.yaml"] == estimate._sha256((ROOT / "catalog" / "tools.yaml").read_bytes())
     assert est["inputs"]["scope_sha256"] == doc["inputs"]["scope_sha256"]
     assert est["inputs"]["weights_sha256"] == doc["inputs"]["weights_sha256"]
@@ -83,7 +83,7 @@ def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path
 def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys):
     _, doc, out = plan_file(tmp_path, keys, capsys)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["plan_sha256"] == "a5ebfb0cbaa786251644f4b1ec1b59cb7fdaaa0d7da8ae878ffe01dca06725c3"
+    assert est["plan_sha256"] == "5282678febb23a3827d4f0747091e48e32675fecc870816da5f962c1d354a4d9"
     assert estimate._hash({k: v for k, v in est.items() if k not in ("inputs", "sha256")}) == PINNED_LAB_FIGURES
 
 
@@ -98,14 +98,19 @@ def test_the_wider_scan_counts_a_thousand_attempts(home, tmp_path, keys, capsys)
     scan("top100")
     _, _, out = plan_file(tmp_path, keys, capsys)
     job = estimate.estimate(json.loads(out.read_text()), keys[1])["jobs"][0]
-    assert job["key"] == f"scout/nmap/top1000/{TARGET}"
+    assert job["key"] == f"scout/naabu/top1000/{TARGET}"
     assert (job["requests"], job["requests_bound"], job["seconds"]) == (1000, "at_least", 19)
 
 
-def test_the_nmap_floors_are_the_ports_its_command_scans():
-    prof = profile.load("scout", "nmap")
+@pytest.mark.parametrize("tool, option", [("nmap", "--top-ports"), ("naabu", "-top-ports")])
+def test_the_floors_are_the_ports_each_command_scans(tool, option):
+    prof = profile.load("scout", tool)
     for mode, argv in prof.data["argv_by_profile"].items():
-        assert prof.data["estimate"]["requests_at_least"][mode] == int(argv[argv.index("--top-ports") + 1])
+        if mode == "listed":
+            # nmap's listed mode scans the ports it is given, one attempt each at the least.
+            assert prof.data["estimate"]["requests_at_least"][mode] == "ports" and argv[argv.index("-p") + 1] == "{inputs.ports}"
+        else:
+            assert prof.data["estimate"]["requests_at_least"][mode] == int(argv[argv.index(option) + 1])
 
 
 def test_an_empty_plan_estimates_nothing(home, tmp_path, keys, capsys):
@@ -640,19 +645,19 @@ def nmap_with(**changes):
     [
         ({"estimate": None}, "profile needs an estimate mapping"),
         ({"estimate": ["requests"]}, "profile needs an estimate mapping"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000}, "guess": 1}}, "profile needs an estimate mapping"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "guess": 1}}, "profile needs an estimate mapping"),
         ({"estimate": {}}, "exactly one of requests_at_least"),
-        ({"estimate": {"requests_at_least": {"top100": 1, "top1000": 1}, "requests_at_most": "port_profile"}}, "exactly one of requests_at_least"),
-        ({"estimate": {"requests_at_least": {"top100": 100}}}, "for each mode in ['top100', 'top1000']"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 0}}}, "a whole number of at least 1"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": True}}}, "a whole number of at least 1"),
+        ({"estimate": {"requests_at_least": {"top100": 1, "top1000": 1, "listed": "ports"}, "requests_at_most": "port_profile"}}, "exactly one of requests_at_least"),
+        ({"estimate": {"requests_at_least": {"top100": 100}}}, "for each mode in ['listed', 'top100', 'top1000']"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 0, "listed": "ports"}}}, "a whole number of at least 1"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": True, "listed": "ports"}}}, "a whole number of at least 1"),
         ({"estimate": {"requests_at_least": [100, 1000]}}, "a whole number of at least 1"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000}, "bytes_out_per_request_max": 10}}, "needs requests_at_most"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "bytes_out_per_request_max": 10}}, "needs requests_at_most"),
         ({"estimate": {"requests_at_most": "port_profile"}}, "must name an int input"),
         ({"estimate": {"requests_at_most": "nosuch"}}, "must name an int input"),
         ({"estimate": {"requests_at_most": ["port_profile"]}}, "must name an int input"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000}, "more_when": " "}}, "more_when must be text"),
-        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000}, "more_when": 3}}, "more_when must be text"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "more_when": " "}}, "more_when must be text"),
+        ({"estimate": {"requests_at_least": {"top100": 100, "top1000": 1000, "listed": "ports"}, "more_when": 3}}, "more_when must be text"),
         ({"timeout_seconds": 0}, "timeout_seconds 0 must be a whole number"),
         ({"timeout_seconds": "1800"}, "timeout_seconds '1800' must be a whole number"),
         ({"timeout_seconds": True}, "timeout_seconds True must be a whole number"),
@@ -688,3 +693,14 @@ def test_read_returns_the_bytes_it_parsed():
     prof, path, raw = profile.read("scout", "nmap")
     assert path == "profiles/scout/nmap.yaml"
     assert raw == (ROOT / path).read_bytes() and prof.data == yaml.safe_load(raw)
+
+
+def test_a_listed_service_scan_counts_one_attempt_per_port():
+    est = estimate.summarize(doc_with([candidate(1, "scout", "nmap", {"port_profile": "listed", "ports": [8080, 3000, 22]})]))
+    (job,) = est["jobs"]
+    assert (job["requests"], job["requests_bound"]) == (3, "at_least")
+
+
+def test_a_listed_service_scan_with_no_ports_is_refused():
+    with pytest.raises(estimate.EstimateError, match="rank 1 scout/nmap/-/juice-shop.lab.test: ports must list at least one port for this mode"):
+        estimate.summarize(doc_with([candidate(1, "scout", "nmap", {"port_profile": "listed"})]))

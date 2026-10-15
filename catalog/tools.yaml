@@ -48,6 +48,15 @@ catalog:
       upstream: https://nmap.org
       last_reviewed: 2026-10-13
       notes: counsel to confirm whether the NPSL covers Knight's adapter before release; an OEM license exists
+    naabu:
+      lanes: [scout]
+      class: recon
+      status: current
+      origin: third_party
+      license: MIT
+      upstream: https://github.com/projectdiscovery/naabu
+      last_reviewed: 2026-10-15
+      notes: open port discovery only, as a TCP connect scan; the planner hands the ports it finds to nmap for service detection, so the scout lane does not rest on nmap alone (docs/tools/scout.md)
     zap:
       lanes: [web]
       class: scan

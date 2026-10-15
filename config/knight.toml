@@ -26,6 +26,10 @@ low = "1"
 [planner.cost]
 "scout/nmap/top100" = 1
 "scout/nmap/top1000" = 5
+# naabu finds open ports, then nmap identifies the services on those ports only.
+"scout/naabu/top100" = 1
+"scout/naabu/top1000" = 3
+"scout/nmap/listed" = 2
 
 # Proof of authorization from the target's owner (docs/decisions/0014-proof-of-authorization.md).
 # The DNS over HTTPS resolvers Knight asks for the owner's record. Knight asks

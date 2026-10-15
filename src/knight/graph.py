@@ -143,8 +143,9 @@ def _done_job(call: dict[str, Any], name: str) -> dict[str, Any]:
     if not isinstance(lane, str) or not NAME.fullmatch(lane) or not isinstance(tool, str) or not NAME.fullmatch(tool):
         raise GraphError(f"record {name} names a lane or tool that is not a plain name")
     # Profiles type their inputs: a crawl's port and page budget are whole numbers, a port profile is text.
-    if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int) for k, v in inputs.items()):
-        raise GraphError(f"record {name} holds inputs that are not plain text or whole numbers")
+    # A port list is a list of whole numbers.
+    if not isinstance(inputs, dict) or not all(isinstance(k, str) and (isinstance(v, str) or type(v) is int or (isinstance(v, list) and all(type(p) is int for p in v))) for k, v in inputs.items()):
+        raise GraphError(f"record {name} holds inputs that are not plain text, whole numbers or lists of them")
     return {"lane": lane, "tool": tool, "target": canonical_target(call["target"]), "inputs": dict(sorted(inputs.items()))}
 
 
@@ -210,7 +211,12 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
             host["addresses"] = sorted({*host["addresses"], address})
             host["evidence"] = sorted({*host["evidence"], evidence})
             service_id = f"service:{target}@{address}:{port}/{protocol}"
-            seen = services.get(service_id, {}).get("evidence", [])
+            old = services.get(service_id, {})
+            # A record says only what its tool saw: a field it leaves out keeps what an earlier tool recorded,
+            # so a port scan that finds the door open again never erases the service nmap identified there.
+            fields = {k: asset[k] if k in asset else old.get(k) for k in SERVICE_FIELDS}
+            if isinstance(old.get("basis"), dict) and isinstance(asset.get("basis"), dict):
+                fields["basis"] = {**old["basis"], **asset["basis"]}
             services[service_id] = {
                 "id": service_id,
                 "kind": "service",
@@ -218,8 +224,8 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
                 "address": address,
                 "port": port,
                 "protocol": protocol,
-                **{k: asset.get(k) for k in SERVICE_FIELDS},
-                "evidence": sorted({*seen, evidence}),
+                **fields,
+                "evidence": sorted({*old.get("evidence", []), evidence}),
             }
 
     ordered = sorted(services.values(), key=lambda s: (s["host"], s["address"], s["protocol"], s["port"]))

@@ -91,3 +91,54 @@ def test_host_without_an_ip_is_skipped():
 def test_unknown_parser_is_refused():
     with pytest.raises(parse.ParseError, match="no parser"):
         parse.parse("guess", b"")
+
+
+def naabu(*lines) -> bytes:
+    return "".join(line + "\n" for line in lines).encode()
+
+
+def test_naabu_lines_become_open_tcp_ports_once_each():
+    data = naabu('{"host":"a","ip":"172.18.0.2","port":3000,"protocol":"tcp"}', "", '{"ip":"172.18.0.2","port":22}', '{"ip":"172.18.0.2","port":3000,"protocol":"tcp","mac":"aa:bb"}')
+    assert parse.parse("naabu_json_v1", data) == [
+        {"address": "172.18.0.2", "port": 22, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}},
+        {"address": "172.18.0.2", "port": 3000, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}},
+    ]
+    assert parse.RECORD_FIELD["naabu_json_v1"] == "assets"
+
+
+@pytest.mark.parametrize(
+    "data, message",
+    [
+        (b"\xff", "not UTF-8"),
+        (naabu("{"), "line 1 is not JSON"),
+        (naabu("[1]"), "line 1 is not an object"),
+        (naabu('{"port":1}'), "no usable address"),
+        (naabu('{"ip":"","port":1}'), "no usable address"),
+        (naabu('{"ip":"a\\u0007","port":1}'), "no usable address"),
+        (naabu('{"ip":"%s","port":1}' % ("1" * 65)), "no usable address"),
+        (naabu('{"ip":"a","port":0}'), "no valid port"),
+        (naabu('{"ip":"a","port":65536}'), "no valid port"),
+        (naabu('{"ip":"a","port":true}'), "no valid port"),
+        (naabu('{"ip":"a","port":"80"}'), "no valid port"),
+        (naabu('{"ip":"a","port":80,"protocol":"icmp"}'), "no valid port"),
+    ],
+)
+def test_naabu_output_it_cannot_trust_is_refused(data, message):
+    with pytest.raises(parse.ParseError, match=message):
+        parse.parse("naabu_json_v1", data)
+
+
+def test_naabu_output_over_the_caps_is_refused(monkeypatch):
+    monkeypatch.setattr(parse, "MAX_INPUT", 10)
+    with pytest.raises(parse.ParseError, match="larger than the input cap"):
+        parse.parse("naabu_json_v1", b"x" * 11)
+    monkeypatch.undo()
+    monkeypatch.setattr(parse, "MAX_PORTS", 2)
+    with pytest.raises(parse.ParseError, match="more ports than one host has"):
+        parse.parse("naabu_json_v1", naabu(*('{"ip":"a","port":%d}' % n for n in (1, 2, 3))))
+
+
+def test_real_naabu_output_parses_to_one_open_port():
+    # naabu v2.6.1, -scan-type c with every capability dropped, against a server on port 3000.
+    data = (Path(__file__).parent / "fixtures" / "naabu" / "connect-scan.jsonl").read_bytes()
+    assert parse.parse("naabu_json_v1", data) == [{"address": "172.21.0.2", "port": 3000, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}}]

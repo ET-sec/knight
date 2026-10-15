@@ -15,7 +15,7 @@ EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
 # A change to the rules, the formula, the weights or the plan's shape changes this value; update it on purpose, never by accident.
-PINNED_LAB_PLAN = "2e4818779a467669b684ab1c630805cc89dcccd5b6065ac2d6d1afc2f1ae326b"
+PINNED_LAB_PLAN = "1cb80b2e96cb4ac9ec41fce31112eeb46e301c7a9f8a3270b725543d4cab00ab"
 
 
 @pytest.fixture
@@ -56,6 +56,28 @@ def scan(port_profile: str | None = "top100", target: str = TARGET, output: byte
     run.write_record(result, {})
 
 
+def sweep(port_profile: str = "top100", ports=(3000,), target: str = TARGET, run_id: str = "r1", address: str = "172.18.0.2") -> None:
+    """Record a finished naabu sweep that found these open ports."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "naabu", "target": target, "inputs": {"port_profile": port_profile}, "resolved_address": address}
+    data = "".join(json.dumps({"ip": address, "port": p, "protocol": "tcp"}) + "\n" for p in ports).encode()
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.assets = [{"target": target, **a} for a in parse.parse("naabu_json_v1", data)]
+    run.write_record(result, {})
+
+
+def listed(ports, output: bytes | None = None, target: str = TARGET, run_id: str = "r2") -> None:
+    """Record a finished nmap service scan of the listed ports."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "nmap", "target": target, "inputs": {"port_profile": "listed", "ports": list(ports)}}
+    data = output if output is not None else FIXTURE.read_bytes()
+    reported = parse.parse("nmap_xml_v1", data)
+    call["resolved_address"] = reported[0]["address"] if reported else "172.18.0.2"
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.assets = [{"target": target, **a} for a in reported]
+    run.write_record(result, {})
+
+
 def keys_of(doc) -> list[str]:
     return [c["key"] for c in doc["candidates"]]
 
@@ -65,25 +87,26 @@ def keys_of(doc) -> list[str]:
 
 def test_a_fresh_engagement_gets_a_first_look_at_every_target(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"]), keys[1])
-    assert keys_of(doc) == ["scout/nmap/top100/a.lab.test", "scout/nmap/top100/b.lab.test"]
+    assert keys_of(doc) == ["scout/naabu/top100/a.lab.test", "scout/naabu/top100/b.lab.test"]
     assert doc["candidates"][0]["rule"] == "scout.first-look"
     assert doc["candidates"][0]["inputs"] == {"port_profile": "top100"}
-    assert doc["selected"] == "scout/nmap/top100/a.lab.test"
+    assert doc["selected"] == "scout/naabu/top100/a.lab.test"
     assert doc["recorded"]["graph"] == {"nodes": [], "edges": []} and doc["recorded"]["done"] == []
 
 
 def test_after_a_top100_scan_the_next_job_widens_the_ports(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert keys_of(doc) == [f"scout/nmap/top1000/{TARGET}"]
+    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
     assert doc["candidates"][0]["rule"] == "scout.wider-ports"
 
 
 def test_a_call_with_no_port_profile_counts_as_the_profile_default(home, tmp_path, keys):
     scan(None)
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/nmap/top1000/{TARGET}"]
-    # The rule's default must be what the nmap profile actually runs.
-    assert profile.load("scout", "nmap").data["inputs"]["port_profile"]["default"] == plan.DEFAULT_PORT_PROFILE
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+    # The rule's default must be what both scanners actually run.
+    for tool in ("nmap", "naabu"):
+        assert profile.load("scout", tool).data["inputs"]["port_profile"]["default"] == plan.DEFAULT_PORT_PROFILE
 
 
 def test_once_both_scans_ran_there_is_nothing_left(home, tmp_path, keys, capsys):
@@ -105,26 +128,94 @@ def test_a_scan_that_found_nothing_is_not_proposed_again(home, tmp_path, keys):
     scan("top100", output=b'<nmaprun><host><address addr="10.0.0.9" addrtype="ipv4"/><ports></ports></host></nmaprun>')
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert doc["recorded"]["graph"]["nodes"] == []
-    assert keys_of(doc) == [f"scout/nmap/top1000/{TARGET}"]
+    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
 
 
 def test_other_lanes_tools_and_targets_do_not_count_as_a_scan(home, tmp_path, keys):
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "nmap", "target": TARGET}), {})
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "zap", "target": TARGET}), {})
     scan("top100", target="other.lab.test", output=b"<nmaprun></nmaprun>")
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/nmap/top100/{TARGET}"]
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top100/{TARGET}"]
 
 
 def test_refused_and_failed_calls_do_not_count_as_a_scan(home, tmp_path, keys):
     for status in ("refused", "failed"):
         run.write_record(run.Result(status=status, call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}), {})
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/nmap/top100/{TARGET}"]
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top100/{TARGET}"]
 
 
 def test_spellings_of_one_target_are_one_job(home, tmp_path, keys):
     scan("top100", target="JUICE-SHOP.lab.test.")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "Juice-Shop.Lab.Test"]), keys[1])
-    assert keys_of(doc) == [f"scout/nmap/top1000/{TARGET}"]
+    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
+
+
+def test_ports_a_sweep_found_get_a_service_scan_of_those_ports_only(home, tmp_path, keys):
+    sweep("top100", ports=(8080, 3000))
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    # Identifying what was found costs less than widening the sweep, so it ranks first.
+    assert keys_of(doc) == [f"scout/nmap/listed/{TARGET}", f"scout/naabu/top1000/{TARGET}"]
+    identify = doc["candidates"][0]
+    assert identify["rule"] == "scout.identify-services"
+    assert identify["inputs"] == {"port_profile": "listed", "ports": [3000, 8080]}
+    assert identify["why"] == "2 open ports found that no service scan has looked at"
+    assert identify["cost"] == 2
+
+
+def test_a_port_a_service_scan_reported_on_is_not_asked_about_again(home, tmp_path, keys):
+    sweep("top100", ports=(3000,))
+    listed([3000])
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+
+
+def test_a_port_the_service_scan_left_out_of_its_output_is_not_asked_about_again(home, tmp_path, keys):
+    sweep("top100", ports=(3000, 4000))
+    # nmap reported 3000 only; 4000 was named in the scan and closed before nmap reached it.
+    listed([3000, 4000])
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+
+
+def test_a_port_nmap_reported_before_the_sweep_is_already_identified(home, tmp_path, keys):
+    scan("top100")
+    sweep("top1000", ports=(3000,), run_id="r2")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert doc["candidates"] == []
+    (service,) = [n for n in doc["recorded"]["graph"]["nodes"] if n["kind"] == "service"]
+    # The sweep found the door open again; what nmap identified there stays.
+    assert service["service"] is not None and service["basis"]["service"] in ("derived", "inferred")
+
+
+def test_new_ports_from_the_wider_sweep_are_identified_too(home, tmp_path, keys):
+    sweep("top100", ports=(3000,))
+    listed([3000])
+    sweep("top1000", ports=(3000, 9000), run_id="r3")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    assert keys_of(doc) == [f"scout/nmap/listed/{TARGET}"]
+    assert doc["candidates"][0]["inputs"]["ports"] == [9000]
+    assert doc["candidates"][0]["why"] == "1 open port found that no service scan has looked at"
+
+
+def test_a_service_scan_names_at_most_a_thousand_ports(home, tmp_path, keys):
+    sweep("top1000", ports=range(1, 1102))
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    (identify,) = [c for c in doc["candidates"] if c["rule"] == "scout.identify-services"]
+    assert identify["inputs"]["ports"] == list(range(1, 1001))
+    assert identify["why"] == "1101 open ports found that no service scan has looked at; the other 101 wait for the next plan"
+    assert profile.load("scout", "nmap").data["inputs"]["ports"]["max_items"] == plan.MAX_LISTED
+
+
+def test_a_sweep_by_either_tool_counts_once(home, tmp_path, keys):
+    scan("top100")
+    sweep("top1000", ports=(), run_id="r2")
+    assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["candidates"] == []
+
+
+def test_nodes_of_any_shape_never_stop_the_rules():
+    nodes = [1, "x", None, {"kind": "service", "host": f"host:{TARGET}", "protocol": "tcp", "state": "open", "port": "80"}, {"kind": "service", "host": f"host:{TARGET}", "protocol": "tcp", "state": "open", "port": 81, "basis": "x"}]
+    doc = plan.compute({"scope": {"targets": [TARGET], "excluded": [], "flagged_decoys": []}, "done": [], "graph": {"nodes": nodes}, "weights": plan.load_weights(), "advisor_proposals": []})
+    assert [c["key"] for c in doc["candidates"]] == [f"scout/naabu/top100/{TARGET}", f"scout/nmap/listed/{TARGET}"]
+    assert doc["candidates"][1]["inputs"]["ports"] == [81]
+    assert plan.compute({"scope": {"targets": [TARGET], "excluded": [], "flagged_decoys": []}, "done": [], "graph": {"nodes": "x"}, "weights": plan.load_weights(), "advisor_proposals": []})["selected"] == f"scout/naabu/top100/{TARGET}"
 
 
 def test_ranges_exclusions_and_decoys_are_skipped_with_the_reason():
@@ -136,7 +227,7 @@ def test_ranges_exclusions_and_decoys_are_skipped_with_the_reason():
             "flagged_decoys": ["lure.lab.test."],
         }
     )
-    assert keys_of(doc) == ["scout/nmap/top100/127.9.0.7", "scout/nmap/top100/kept.lab.test"]
+    assert keys_of(doc) == ["scout/naabu/top100/127.9.0.7", "scout/naabu/top100/kept.lab.test"]
     assert doc["skipped"] == [
         {"entry": "127.0.0.0/24", "why": "a range needs host discovery, which no rule in this version does"},
         {"entry": "127.0.0.5", "why": "excluded by the scope"},
@@ -174,7 +265,7 @@ def test_a_crown_jewel_outranks_a_standard_and_a_low_asset(home, tmp_path, keys)
         assets=[{"target": "c.lab.test", "tier": "crown_jewel"}, {"target": "a.lab.test", "tier": "low"}],
     )
     doc = plan.make("lab-001", path, keys[1])
-    assert keys_of(doc) == ["scout/nmap/top100/c.lab.test", "scout/nmap/top100/b.lab.test", "scout/nmap/top100/a.lab.test"]
+    assert keys_of(doc) == ["scout/naabu/top100/c.lab.test", "scout/naabu/top100/b.lab.test", "scout/naabu/top100/a.lab.test"]
     assert [c["priority"] for c in doc["candidates"]] == ["1.500000", "0.333334", "0.166666"]
     assert doc["candidates"][0]["factors"]["hops_basis"] == "the asset is a crown jewel"
 
@@ -192,7 +283,7 @@ def test_the_highest_tier_wins_and_ranges_name_ip_assets(home, tmp_path, keys):
 def test_equal_priority_breaks_by_cost_then_by_key(home, tmp_path, keys):
     scan("top100", target="b.lab.test", output=b"<nmaprun></nmaprun>")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=["c.lab.test", "b.lab.test", "a.lab.test"]), keys[1])
-    assert keys_of(doc) == ["scout/nmap/top100/a.lab.test", "scout/nmap/top100/c.lab.test", "scout/nmap/top1000/b.lab.test"]
+    assert keys_of(doc) == ["scout/naabu/top100/a.lab.test", "scout/naabu/top100/c.lab.test", "scout/naabu/top1000/b.lab.test"]
     assert [c["rank"] for c in doc["candidates"]] == [1, 2, 3]
     assert len({c["priority"] for c in doc["candidates"]}) == 1
 
@@ -236,7 +327,7 @@ def test_inputs_are_fingerprinted(home, tmp_path, keys):
     assert doc["inputs"]["weights_sha256"] == plan._hash(plan.load_weights())
     assert doc["inputs"]["advisor_proposals_sha256"] == plan._hash([])
     assert doc["inputs"]["knowledge_base"] is None
-    assert (doc["rules"], doc["advisor"], doc["format"]) == ("scout-1", "off", "knight-plan/1")
+    assert (doc["rules"], doc["advisor"], doc["format"]) == ("scout-2", "off", "knight-plan/1")
 
 
 def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys):
@@ -287,7 +378,7 @@ def test_a_swapped_rank_fails_the_check(made):
         d["candidates"][0], d["candidates"][1] = d["candidates"][1], d["candidates"][0]
 
     problems = plan.check(mutated(doc, swap), keys[1])
-    assert "rank 1 differs when recomputed in cost, inputs, key, rank, rule, target, why: the plan holds scout/nmap/top1000/juice-shop.lab.test, recomputing gives scout/nmap/top100/b.lab.test" in problems
+    assert "rank 1 differs when recomputed in cost, inputs, key, rank, rule, target, why: the plan holds scout/naabu/top1000/juice-shop.lab.test, recomputing gives scout/naabu/top100/b.lab.test" in problems
     assert "the plan's sha256 does not match its contents" in problems
 
 
@@ -315,7 +406,7 @@ def test_a_dropped_candidate_fails_the_check(made):
         (lambda d: d["recorded"]["done"].clear(), "inputs differs when recomputed"),
         (lambda d: d["recorded"]["graph"]["nodes"].pop(), "inputs differs when recomputed"),
         (lambda d: d["recorded"]["weights"].update(exploration_weight="0.9"), "inputs differs when recomputed"),
-        (lambda d: d.update(selected="scout/nmap/top1000/juice-shop.lab.test"), "selected differs when recomputed"),
+        (lambda d: d.update(selected="scout/naabu/top1000/juice-shop.lab.test"), "selected differs when recomputed"),
         (lambda d: d.update(skipped=[{"entry": "x", "why": "y"}]), "skipped differs when recomputed"),
         (lambda d: d.update(rules="scout-0"), "rules differs when recomputed"),
         (lambda d: d.update(advisor="on"), "advisor differs when recomputed"),
@@ -383,7 +474,7 @@ def test_the_shipped_weights_are_canonical():
     w = plan.load_weights()
     assert w == plan.validate_weights({"planner": w})
     assert w["tiers"] == {"crown_jewel": "3", "standard": "2", "low": "1"}
-    assert w["cost"] == {"scout/nmap/top100": 1, "scout/nmap/top1000": 5}
+    assert w["cost"] == {"scout/nmap/top100": 1, "scout/nmap/top1000": 5, "scout/naabu/top100": 1, "scout/naabu/top1000": 3, "scout/nmap/listed": 2}
 
 
 @pytest.mark.parametrize(
@@ -402,7 +493,7 @@ def test_the_shipped_weights_are_canonical():
         ({"tiers": {"crown_jewel": "3", "standard": "2"}}, "[planner.tiers] must hold exactly"),
         ({"tiers": {"crown_jewel": "3", "standard": "2", "low": "0"}}, "must be above 0"),
         ({"cost": {"scout/nmap": 1}}, "keys must read lane/tool/profile"),
-        ({"cost": {"scout/nmap/top100": -1}}, "whole number from 0 to 1000000"),
+        ({"cost": {"scout/naabu/top100": -1}}, "whole number from 0 to 1000000"),
         ({"cost": []}, "keys must read lane/tool/profile"),
         ({"surprise": 1}, "[planner] must hold exactly"),
     ],
@@ -426,9 +517,9 @@ def test_decimals_are_stored_in_one_spelling(tmp_path):
 
 
 def test_a_job_with_no_cost_is_refused(home, tmp_path, keys):
-    toml = (ROOT / "config" / "knight.toml").read_text().replace('"scout/nmap/top100" = 1\n', "")
+    toml = (ROOT / "config" / "knight.toml").read_text().replace('"scout/naabu/top100" = 1\n', "")
     (tmp_path / "w.toml").write_text(toml)
-    with pytest.raises(plan.PlanError, match="no cost for scout/nmap/top100"):
+    with pytest.raises(plan.PlanError, match="no cost for scout/naabu/top100"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1], tmp_path / "w.toml")
 
 
@@ -493,9 +584,9 @@ def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
-    assert "rules scout-1  advisor off" in out
-    assert f"    1  0.333334  cost 1   scout/nmap/top100/{TARGET}" in out
-    assert "0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.first-look: no scan of this target yet" in out
+    assert "rules scout-2  advisor off" in out
+    assert f"    1  0.333334  cost 1   scout/naabu/top100/{TARGET}" in out
+    assert "0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.first-look: no port scan of this target yet" in out
     assert "skipped lure.lab.test: flagged as a decoy by the scope" in out
 
 
@@ -536,7 +627,7 @@ def test_entries_that_are_not_text_are_ignored():
     w = plan.load_weights()
     sc = {"targets": [7, None, "a.lab.test"], "excluded": [], "flagged_decoys": [], "assets": [{"target": 7, "tier": "crown_jewel"}, "x"]}
     out = plan.compute({"scope": sc, "done": [], "weights": w, "advisor_proposals": []})
-    assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top100/a.lab.test"]
+    assert [c["key"] for c in out["candidates"]] == ["scout/naabu/top100/a.lab.test"]
     assert out["candidates"][0]["factors"]["tier"] == "standard"
 
 
@@ -562,12 +653,22 @@ def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
     assert json.loads(calls_file.read_text())[0]["target"] == TARGET
     assert cli.main(["run", *base, "--calls", str(calls_file)]) == 0
     second = plan.make("lab-001", path, keys[1])
-    assert second["selected"] == f"scout/nmap/top1000/{TARGET}"
-    assert any(n["kind"] == "service" and n["port"] == 3000 for n in second["recorded"]["graph"]["nodes"])
+    # naabu found port 3000, so the next job is nmap on that port alone, ahead of the wider sweep.
+    assert second["selected"] == f"scout/nmap/listed/{TARGET}"
+    assert second["candidates"][0]["inputs"] == {"port_profile": "listed", "ports": [3000]}
     assert plan.check(second, keys[1]) == [] and plan.against_chain(second)["behind"] == 0
     capsys.readouterr()
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     assert "stale:" in capsys.readouterr().out
+    # Run the service scan alone: nmap identifies port 3000 and the next plan only widens the sweep.
+    identify = tmp_path / "identify.json"
+    assert cli.main(["plan", "lab-001", *base, "--calls-out", str(identify), "--run-id", "plan-live-2"]) == 0
+    identify.write_text(json.dumps(json.loads(identify.read_text())[:1]))
+    assert cli.main(["run", *base, "--calls", str(identify)]) == 0
+    third = plan.make("lab-001", path, keys[1])
+    (service,) = [n for n in third["recorded"]["graph"]["nodes"] if n["kind"] == "service" and n["port"] == 3000]
+    assert "service" in service["basis"] and service["reason"] is not None
+    assert [c["key"] for c in third["candidates"]] == [f"scout/naabu/top1000/{TARGET}"]
 
 
 # --- found in review -------------------------------------------------------------
@@ -582,7 +683,7 @@ def plain(sc, done=(), w=None):
 def test_an_address_recorded_for_an_excluded_name_is_not_proposed(home, tmp_path, keys):
     path = signed(tmp_path, keys, targets=["127.20.0.7", "a.lab.test"], excluded=["db.internal"], resolved={"DB.internal.": ["127.20.0.7"]})
     doc = plan.make("lab-001", path, keys[1])
-    assert keys_of(doc) == ["scout/nmap/top100/a.lab.test"]
+    assert keys_of(doc) == ["scout/naabu/top100/a.lab.test"]
     assert doc["skipped"] == [{"entry": "127.20.0.7", "why": "excluded by the scope"}]
 
 
@@ -593,7 +694,7 @@ def test_an_address_recorded_for_a_decoy_name_is_not_proposed():
 
 def test_resolved_addresses_of_other_names_do_not_exclude():
     out = plain({"targets": ["10.20.0.7"], "excluded": ["db.internal"], "resolved": {"other.internal": ["10.20.0.7"]}})
-    assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top100/10.20.0.7"]
+    assert [c["key"] for c in out["candidates"]] == ["scout/naabu/top100/10.20.0.7"]
 
 
 def test_an_ipv4_mapped_range_holds_ipv4_targets_as_the_gate_reads_it():
@@ -620,10 +721,10 @@ def test_unknown_tiers_and_assets_without_a_target_fall_back_to_standard():
 
 
 def test_cost_breaks_a_tie_before_the_key():
-    w = plan.validate_weights(weights(cost={"scout/nmap/top100": 5, "scout/nmap/top1000": 1}))
+    w = plan.validate_weights(weights(cost={"scout/naabu/top100": 5, "scout/naabu/top1000": 1}))
     out = plain({"targets": ["b.lab.test", "a.lab.test"]}, done=[{"lane": "scout", "tool": "nmap", "target": "a.lab.test", "inputs": {}}], w=w)
     # By key alone b's top100 job sorts first; the cheaper top1000 job on a wins.
-    assert [c["key"] for c in out["candidates"]] == ["scout/nmap/top1000/a.lab.test", "scout/nmap/top100/b.lab.test"]
+    assert [c["key"] for c in out["candidates"]] == ["scout/naabu/top1000/a.lab.test", "scout/naabu/top100/b.lab.test"]
 
 
 @pytest.mark.parametrize(
@@ -631,9 +732,9 @@ def test_cost_breaks_a_tie_before_the_key():
     [
         ({"unreached_hops": 100}, True),
         ({"unreached_hops": 101}, False),
-        ({"cost": {"scout/nmap/top100": 1_000_000}}, True),
-        ({"cost": {"scout/nmap/top100": 1_000_001}}, False),
-        ({"cost": {"scout/nmap/top100/x": 1}}, False),
+        ({"cost": {"scout/naabu/top100": 1_000_000}}, True),
+        ({"cost": {"scout/naabu/top100": 1_000_001}}, False),
+        ({"cost": {"scout/naabu/top100/x": 1}}, False),
         ({"cost": {"Scout/nmap/top100": 1}}, False),
         ({"tiers": {"crown_jewel": "1000", "standard": "2", "low": "1"}}, True),
         ({"tiers": {"crown_jewel": "1e22", "standard": "2", "low": "1"}}, False),
@@ -734,7 +835,7 @@ def test_two_changed_ranks_give_one_message_naming_the_field(made):
             c["why"] = "edited"
 
     ranked = [p for p in plan.check(mutated(doc, edit), keys[1]) if p.startswith("rank")]
-    assert ranked == ["rank 1 differs when recomputed in why: the plan holds scout/nmap/top100/b.lab.test, recomputing gives scout/nmap/top100/b.lab.test"]
+    assert ranked == ["rank 1 differs when recomputed in why: the plan holds scout/naabu/top100/b.lab.test, recomputing gives scout/naabu/top100/b.lab.test"]
 
 
 # --- checking a plan against the audit chain --------------------------------------
@@ -1010,7 +1111,7 @@ def test_a_gate_that_refuses_a_candidate_stops_planning(home, tmp_path, keys, mo
     from knight import gate
 
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified: gate.Decision(False, ["a rule the planner does not know"]))
-    with pytest.raises(plan.PlanError, match=f"the gate refuses candidate scout/nmap/top100/{TARGET}, so the planner and the gate disagree and no plan is made: a rule the planner does not know"):
+    with pytest.raises(plan.PlanError, match=f"the gate refuses candidate scout/naabu/top100/{TARGET}, so the planner and the gate disagree and no plan is made: a rule the planner does not know"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert not (home / "plans").exists()
 
@@ -1030,7 +1131,7 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     asked = []
     monkeypatch.setattr(plan.gate, "ask", lambda call, verified: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
     plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True}, True)]
+    assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True}, True)]
 
 
 def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):
