@@ -60,3 +60,30 @@ def test_enroll_sign_and_approve_through_a_real_browser(tmp_path, keys, browser,
     assert len(browser) == 3
     got = approval.verify(json.loads(out.read_text()), call, "operator-1", keys[1], verified)
     assert got["signer"]["kind"] == "webauthn" and got["signer"]["name"] == "chromium"
+
+
+def test_the_page_tells_the_person_when_someone_else_answered_first():
+    import http.client
+
+    from knight import authenticator
+    from softauth import SoftAuthenticator
+
+    challenge = __import__("os").urandom(32)
+    r = relay.Relay("create", authenticator.creation_options("me", challenge, False, False), "add me", timeout=20, validate=lambda a: passkey.verify_registration(a, challenge, "me", roots=[]))
+    proc = subprocess.Popen(["node", str(ROOT / "tests" / "live" / "webauthn_race.mjs")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+
+    def open_browser(url):
+        proc.stdin.write(url + "\n")
+        proc.stdin.flush()
+        assert proc.stdout.readline().strip() == "loaded"
+        # Someone who read the one-time path answers first with a passkey of their own.
+        evil = SoftAuthenticator(aaguid=bytes(16)).register(challenge, origin=r.origin)
+        c = http.client.HTTPConnection("127.0.0.1", r.port)
+        c.request("POST", f"/{r.token}/result", body=json.dumps(evil), headers={"Host": f"localhost:{r.port}", "Origin": r.origin, "Content-Type": "application/json"})
+        assert c.getresponse().status == 200
+
+    r.wait(open_browser)
+    proc.stdin.write("click\n")
+    proc.stdin.flush()
+    out = proc.communicate(timeout=60)[0]
+    assert "Knight did not take this answer" in out

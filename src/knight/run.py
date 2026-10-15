@@ -397,16 +397,20 @@ def execute(
             # One signature over the plan, not one over this call: the log keeps the difference.
             extra["approval_basis"] = "batch"
         if spend is not None:
+            # Who signed, with what, and a hash of the whole signature object (decision 0013).
+            signer = dict(call["approval"].get("signer") or {})
+            try:
+                # The passkey settings in force, recorded again when they changed since the last record.
+                # Before the spend: a settings file that cannot be read refuses the call and leaves the approval unspent.
+                passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+            except (passkey.PasskeyError, audit.AuditError) as exc:
+                return refuse([str(exc)])
             try:
                 # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
                 ledger.spend(spend)
             except approval.ApprovalError as exc:
                 return refuse([str(exc)])
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
-            # Who signed, with what, and a hash of the whole signature object (decision 0013).
-            signer = dict(call["approval"].get("signer") or {})
-            # The passkey settings in force, recorded again when they changed since the last record.
-            passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
             warning = passkey.note_counter(signer)
             if warning:
                 signer["counter_warning"] = warning

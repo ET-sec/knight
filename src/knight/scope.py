@@ -22,7 +22,6 @@ import base64
 import copy
 import hashlib
 import json
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -143,6 +142,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
     added, removed = passkey.approver_diff(passkey.approvers(scope), pin)
     if added or removed:
         parts.append(f"APPROVER CHANGE: adds {', '.join(added) or 'none'}; removes {', '.join(removed) or 'none'}")
+    parts.extend(passkey.key_changes(passkey.approvers(scope), pin))
     return "; ".join(parts)
 
 
@@ -163,6 +163,9 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
     try:
         pin = passkey.pinned(engagement)
         assertion = None
+        replaced = passkey.key_changes(listed, pin)
+        if replaced:
+            raise ScopeError(f"{scope_path}: {'; '.join(replaced)}; an authenticator never changes the key behind a credential ID, so this is refused")
         if pin is not None and passkey.pinned_form(listed) != pin["approvers"] and not change_approvers:
             added, removed = passkey.approver_diff(listed, pin)
             raise ScopeError(
@@ -172,7 +175,11 @@ def sign(scope_path: Path, private_key_path: Path, passkey_signer: PasskeySigner
         if listed or pin is not None:
             if passkey_signer is None:
                 raise ScopeError(f"{scope_path} needs a passkey signature from {'a pinned' if pin is not None else 'a listed'} approver")
-            assertion = passkey_signer(document, pin["approvers"] if pin is not None else listed, summary(doc, pin))
+            signers = passkey.scope_signers(listed, pin)
+            if not signers:
+                raise ScopeError(f"{scope_path}: no pinned passkey stays on the new approver list, so none can sign the change; keep one, sign, then remove it in a second change")
+            # On a change, only a passkey that is pinned and stays on the list may sign it.
+            assertion = passkey_signer(document, signers, summary(doc, pin))
             passkey.check_scope(unverified(doc), document, assertion, moving=True)
     except passkey.PasskeyError as exc:
         raise ScopeError(str(exc)) from exc
@@ -238,32 +245,13 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
         if pin is None:
             others = sorted(p["engagement"] for k, p in pins.items() if k != passkey.pin_key(engagement))
             if others:
-                _fresh_engagement(engagement, others)
+                passkey.note_fresh(engagement, others)
             if checked is not None:
                 # Trust on first use: the first verified approvers are the ones a later change must get past.
                 passkey.write_pin(engagement, passkey.approvers(scope), hashlib.sha256(document).hexdigest())
         passkey.record_policy(engagement, current, force=checked is not None or pin is not None)
     except (passkey.PasskeyError, audit.AuditError) as exc:
         raise ScopeError(f"{scope_path}: {exc}") from exc
-
-
-def _fresh_engagement(engagement: str, others: list[str]) -> None:
-    """Say so when an engagement starts with no pin while others on this machine have one, and record it once.
-
-    A new engagement ID is how a lost authenticator is recovered (decision
-    0008), and also the way around a pin with a copied key file, so it is
-    allowed and never silent.
-    """
-    from knight import audit
-
-    print(
-        f"warning: engagement {engagement} has no pinned passkey on this machine, while {', '.join(others)} do; "
-        "if you did not start this engagement on purpose, stop and check who signed its scope",
-        file=sys.stderr,
-    )
-    text = audit.read_text(engagement)
-    if text is None or not any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(text)):
-        audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
 
 
 def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:

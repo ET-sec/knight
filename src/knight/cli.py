@@ -83,7 +83,10 @@ def _approver_add(args: argparse.Namespace) -> int:
         raise passkey.PasskeyError(f"that passkey can sync to other devices and {why}; use a security key or Windows Hello")
     if attestation and not entry["attestation"]["chain_verified"]:
         raise passkey.PasskeyError("the scope requires attestation and this authenticator's does not chain to a root in $KNIGHT_HOME/attestation-roots")
-    if not args.yes and not _confirm("Is this the passkey you just created? If your browser said Knight refused the answer, say no."):
+    if not args.yes and not _confirm(
+        f"If you used the browser, its page shows the new passkey's ID: does it start with {entry['credential_id'][:12]}? "
+        "If the page said Knight did not take the answer, or the ID differs, say no."
+    ):
         print("nothing was added; the scope is unchanged")
         return 1
     rewrites = doc.get("approvers") is not None

@@ -580,7 +580,8 @@ def test_a_fresh_engagement_beside_pinned_ones_is_warned_and_recorded_once(tmp_p
     scope.verify(swap, keys[1])
     scope.verify(swap, keys[1])
     err = capsys.readouterr().err
-    assert err.count("engagement lab-001b has no pinned passkey on this machine, while lab-001 do") == 2
+    # Said once, when it is recorded, never on every verify after.
+    assert err.count("engagement lab-001b starts without the passkey pin that lab-001 on this machine have") == 1
     assert [e["kind"] for e in audit.read("lab-001b")] == ["passkey_fresh_engagement"]
 
 
@@ -744,3 +745,89 @@ def test_a_setting_changed_before_a_spend_is_recorded_with_it(tmp_path, home, ke
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert kinds.index("passkey_policy_changed") < kinds.index("approval_spent")
+
+
+# --- And more -------------------------------------------------------------------------
+
+
+def test_a_swapped_key_under_the_owners_credential_id_never_moves_the_pin(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    evil = SoftAuthenticator()
+    evil.credential_id = owner.credential_id
+    edit(path, lambda s: s["approvers"][0].update(public_key=passkey.b64url(evil.cose())))
+    touched = []
+    for flag in (False, True):
+        with pytest.raises(scope.ScopeError, match="REPLACES KEY of laptop"):
+            scope.sign(path, keys[0], lambda d, a, s: touched.append(s) or owner.assertion(d), change_approvers=flag)
+    assert touched == []
+    assert passkey.pinned("lab-001")["approvers"][0]["public_key"] == passkey.b64url(owner.cose())
+
+
+def test_a_new_engagement_pinned_by_signing_is_recorded(tmp_path, keys, owner, capsys):
+    scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    other = tmp_path / "other"
+    other.mkdir()
+    enrolled(other, keys, SoftAuthenticator(), engagement="lab-002")
+    assert [e["kind"] for e in audit.read("lab-002")] == ["passkey_fresh_engagement"]
+    assert "engagement lab-002 starts without the passkey pin that lab-001" in capsys.readouterr().err
+
+
+def test_relaxing_and_removing_the_approvers_together_is_recorded(tmp_path, keys, owner):
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    toml = passkey.home() / "knight.toml"
+    toml.write_text('mode = "enterprise"\n')
+    path = enrolled(tmp_path, keys, owner)
+    scope.verify(path, keys[1])
+    toml.unlink()
+    edit(path, lambda s: s.pop("approvers"))
+    scope.sign(path, keys[0], owner.signer(), change_approvers=True)
+    scope.verify(path, keys[1])
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "passkey_pin_dropped" in kinds and kinds[-1] == "passkey_policy_changed"
+
+
+def test_the_approver_being_removed_cannot_sign_its_removal(tmp_path, keys, owner):
+    path = enrolled(tmp_path, keys, owner)
+    second = SoftAuthenticator()
+    scope.add_approver(path, second.approver("key"))
+    scope.sign(path, keys[0], owner.signer(), change_approvers=True)
+    edit(path, lambda s: s.update(approvers=[a for a in s["approvers"] if a["name"] != "laptop"]))
+    asked = []
+
+    def leaving(document, approvers, summary):
+        asked.append([a["name"] for a in approvers])
+        return owner.assertion(document)
+
+    with pytest.raises(scope.ScopeError, match="not a listed approver"):
+        scope.sign(path, keys[0], leaving, change_approvers=True)
+    assert asked == [["key"]]
+    scope.sign(path, keys[0], second.signer(), change_approvers=True)
+    scope.verify(path, keys[1])
+
+
+def test_an_unreadable_settings_file_at_spend_leaves_the_approval_unspent(tmp_path, home, keys, docker, exploit_scan):
+    path = tmp_path / "plain.yaml"
+    shutil.copy(EXAMPLE, path)
+    scope.sign(path, keys[0])
+    verified = scope.verify(path, keys[1])
+    dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
+    # A key file approval never reads the settings while it is checked, so the spend step is the first to.
+    signed = approval.sign(dry.call, "operator-1", keys[0])
+    passkey.home().mkdir(parents=True, exist_ok=True)
+    toml = passkey.home() / "knight.toml"
+    toml.write_text("mode = ")
+    result = run.execute(dict(SCAN), verified, keys[1], approval_doc=signed)
+    assert result.status == "refused" and "cannot read" in result.reasons[0]
+    assert "approval_spent" not in [e["kind"] for e in audit.read("lab-001")]
+    toml.unlink()
+    assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
+
+
+def test_the_enrollment_question_names_the_id_prefix_to_compare(tmp_path, keys, soft, monkeypatch):
+    path = tmp_path / "scope.yaml"
+    shutil.copy(EXAMPLE, path)
+    asked = []
+    monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "n")
+    cli.main(["approver", "add", str(path), "--key", str(keys[0]), "--name", "laptop"])
+    assert passkey.b64url(soft.credential_id)[:12] in asked[0] and "did not take the answer" in asked[0]
