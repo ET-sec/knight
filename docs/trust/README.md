@@ -29,7 +29,7 @@ Every signer, whatever its kind, signs the same thing: the SHA-256 hash of the d
 | [Key services and HSMs](kms-and-hsm.md) | HashiCorp Vault or OpenBao Transit, AWS KMS, Azure Managed HSM, Google Cloud KMS or a PKCS #11 HSM holds the key | Planned, first in line | Team, enterprise | No; not MFA | The hash being signed, sent to the key service |
 | [Push approval](push-approval.md) | The approver taps approve on their phone through the company's IdP | On hold | None while on hold | No, even with number matching | Would send the approval summary and the approver's identity to the IdP |
 | [TPM keys](tpm.md) | The laptop's built-in security chip holds the key | Planned, second | All | No by default | Nothing |
-| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Planned, third | All | No by default | Nothing |
+| [SSH security keys](ssh-security-keys.md) | An `ed25519-sk` or `ecdsa-sk` key on a hardware token | Considered, not planned | None | No by default | Not applicable |
 | [Smart cards](smart-cards.md) | A PIV or CAC card in a reader, with a PIN | Considered, not planned | None | Yes | Not applicable |
 | [Secure Enclave keys](secure-enclave.md) | A Mac's Secure Enclave holds a key that never syncs | Considered, not planned | None | No by default | Not applicable |
 | [Sigstore keyless](sigstore.md) | A short-lived certificate tied to a sign-in, logged publicly | Rejected | None | Depends on the sign-in | The signer's identity, to a public log |

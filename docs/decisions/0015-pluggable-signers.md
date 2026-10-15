@@ -6,7 +6,7 @@ Acronyms: architecture decision record (ADR), Secure Hash Algorithm 256 (SHA-256
 
 ## Context
 
-Knight signs three kinds of document: the scope, per-call approvals and plan batches. Today two signer kinds exist, the Ed25519 key file and passkeys ([decision 0013](0013-passkey-approvals.md)), and the scope's `approval_signers` names which kinds an approval may carry. Organizations already run their own signing and approval tools, and many will want Knight to use them: a cloud KMS or an HSM for the organization's key, a key service such as Vault or OpenBao, a push to a phone through their IdP, a key bound to the laptop's TPM, or the SSH security keys their engineers already carry.
+Knight signs three kinds of document: the scope, per-call approvals and plan batches. Today two signer kinds exist, the Ed25519 key file and passkeys ([decision 0013](0013-passkey-approvals.md)), and the scope's `approval_signers` names which kinds an approval may carry. Organizations already run their own signing and approval tools, and many will want Knight to use them: a cloud KMS or an HSM for the organization's key, a key service such as Vault or OpenBao, a push to a phone through their IdP, or a key bound to the laptop's TPM.
 
 Two facts shape the design:
 
@@ -19,20 +19,20 @@ The user-facing explanation of every option is in [docs/trust](../trust/README.m
 
 0. **A signer changes what signs, never how often Knight asks.** The rule from [decision 0013](0013-passkey-approvals.md) item 0 holds for every kind: how often a person is asked stays with the autonomy level, plan batches and never-auto lifts.
 
-1. **Signer kinds are plug-ins.** A signer kind is a module that does two things: produce a signature over given bytes, and verify a stored signature against an enrolled public identity. The kinds this record plans are `ed25519` (built), `webauthn` (built), `transit` (HashiCorp Vault and OpenBao, which share the Transit API), `kms` (AWS KMS, Azure Key Vault Managed HSM, Google Cloud KMS, PKCS #11 HSMs), `tpm` and `ssh-sk`. A `push` kind (an IdP over OIDC CIBA) is on hold; see item 8.
+1. **Signer kinds are plug-ins.** A signer kind is a module that does two things: produce a signature over given bytes, and verify a stored signature against an enrolled public identity. The kinds this record plans are `ed25519` (built), `webauthn` (built), `transit` (HashiCorp Vault and OpenBao, which share the Transit API), `kms` (AWS KMS, Azure Key Vault Managed HSM, Google Cloud KMS, PKCS #11 HSMs) and `tpm`. A `push` kind (an IdP over OIDC CIBA) is on hold; see item 8.
 
 2. **The signed scope names which kinds may sign which document.** `approval_signers` grows into a table with one entry per document type (`scope`, `approval`, `batch`), each listing the kinds allowed and how many signatures of which kinds are required. A scope that names no table keeps today's behavior. Enrolled identities (public keys, key IDs, IdP issuer and pinned signing keys) live in the signed scope and the approvers pin, as passkeys do today, and changing them follows the pin rules of decision 0013.
 
 3. **Every signer binds to the same bytes.** Each kind signs, or carries a verifiable claim over, the SHA-256 of the document's canonical bytes. The document keeps its nonce, expiry and bound fields, so a signature carries no authority of its own and a replayed signature is a replayed approval the nonce ledger refuses.
 
-4. **Verification is offline, or a recorded proof that cannot be replayed.** Key-based kinds (`ed25519`, `webauthn`, `transit`, `kms`, `tpm`, `ssh-sk`) verify offline against the enrolled public key; the key service's own answer is never trusted alone. If push is ever taken off hold, it would verify the IdP's signed ID token against the IdP's signing keys pinned at enrollment, check issuer, audience, expiry, subject and a claim bound to the request, and record the token and request ID in the audit chain. Each IdP path ships only after a test shows a token issued for one approval cannot be used for another, since how much of the request an IdP binds into its token differs and is unverified.
+4. **Verification is offline, or a recorded proof that cannot be replayed.** Key-based kinds (`ed25519`, `webauthn`, `transit`, `kms`, `tpm`) verify offline against the enrolled public key; the key service's own answer is never trusted alone. If push is ever taken off hold, it would verify the IdP's signed ID token against the IdP's signing keys pinned at enrollment, check issuer, audience, expiry, subject and a claim bound to the request, and record the token and request ID in the audit chain. Each IdP path ships only after a test shows a token issued for one approval cannot be used for another, since how much of the request an IdP binds into its token differs and is unverified.
 
 5. **The gate stays signer-agnostic.** The harness sets `signature_verified` and records `approval_basis` and the signer kinds used. The gate's only new input is which phishing-resistance class the verified signatures reached, so it can enforce item 7 without knowing how any of them was made.
 
 6. **Refusals name the exact reason.** A key below the strength floor, an unlisted kind, an expired token or a service that did not answer each refuses with its own message, for example "RSA key has 1024 bits; at least 2048 are required". Strength floor for every key kind: RSA at least 2048 bits with exponent 65537, ECDSA on P-256, Ed25519 with small-order public keys refused.
 
-7. **Phishing resistance is a property the scope can require.** Each kind carries a fixed class: `webauthn` is phishing resistant (device-bound or synced recorded separately); `push` (on hold) is not, even with number matching; `ed25519`, `transit` and `kms` are not MFA and never count as the human factor; `tpm` and `ssh-sk` are hardware-bound and not counted as phishing resistant (see [tpm.md](../trust/tpm.md) and [ssh-security-keys.md](../trust/ssh-security-keys.md) for why).
-   - **Enterprise mode:** exploit and capture approvals and every never-auto effect require a phishing-resistant, device-bound method by default, which today means a device-bound passkey or a FIDO2 security key used as one. TPM and SSH security key signatures do not satisfy this default. An administrator may relax it, for example to allow `ssh-sk`, and the relaxation is recorded in the audit chain like the other enterprise settings in decision 0013's Built section.
+7. **Phishing resistance is a property the scope can require.** Each kind carries a fixed class: `webauthn` is phishing resistant (device-bound or synced recorded separately); `push` (on hold) is not, even with number matching; `ed25519`, `transit` and `kms` are not MFA and never count as the human factor; `tpm` is hardware-bound and not counted as phishing resistant (see [tpm.md](../trust/tpm.md) for why).
+   - **Enterprise mode:** exploit and capture approvals and every never-auto effect require a phishing-resistant, device-bound method by default, which today means a device-bound passkey or a FIDO2 security key used as one. TPM signatures do not satisfy this default. An administrator may relax it, and the relaxation is recorded in the audit chain like the other enterprise settings in decision 0013's Built section.
    - **Team mode:** the same rule is offered as an explicit setting, off by default. Enrolling a passkey does not turn it on.
    - **Solo mode:** unchanged.
 
@@ -42,7 +42,7 @@ The user-facing explanation of every option is in [docs/trust](../trust/README.m
 
 10. **Nothing leaves the machine in solo mode.** Kinds that send data anywhere (`transit`, `kms`) are team and enterprise only, off by default, and say at setup exactly what they send: the document hash and key ID to the key service.
 
-11. **Build order:** `transit` (Vault and OpenBao) and `kms` (AWS KMS, Azure Key Vault Managed HSM and Google Cloud KMS, then PKCS #11), then `tpm`, then `ssh-sk`. Each kind ships with a software stand-in that makes real signatures for tests, the way the passkey work has a software authenticator, and a live test against the real service or device that stays opt-in.
+11. **Build order:** `transit` (Vault and OpenBao) and `kms` (AWS KMS, Azure Key Vault Managed HSM and Google Cloud KMS, then PKCS #11), then `tpm`. Each kind ships with a software stand-in that makes real signatures for tests, the way the passkey work has a software authenticator, and a live test against the real service or device that stays opt-in.
 
 ## Alternatives considered
 
@@ -51,6 +51,8 @@ The user-facing explanation of every option is in [docs/trust](../trust/README.m
 **Secure Enclave keys on macOS.** Device-bound Touch ID without a security key. Why not planned: owner decision on 2026-10-15. macOS only, and Touch ID is already reachable through passkeys; a Mac user who needs device-bound approval can use a FIDO2 security key. See [secure-enclave.md](../trust/secure-enclave.md).
 
 **Sigstore keyless signing.** Why not: Fulcio puts the signer's identity in a certificate recorded in Rekor, a public log, which would publish who approved a test and when. A private deployment is the only form that could fit, and nobody has asked for it. See [sigstore.md](../trust/sigstore.md).
+
+**OpenSSH security keys (`ed25519-sk` and `ecdsa-sk` signatures from `ssh-keygen -Y sign`).** Why not planned: owner decision on 2026-10-15. Passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval, and a file signature from `ssh-keygen` binds only to labels any program can choose, so it would not meet the enterprise phishing-resistant default anyway. See [ssh-security-keys.md](../trust/ssh-security-keys.md).
 
 **One-time codes.** Why not: NIST SP 800-63B-4 does not count them as phishing resistant, and a code proves nothing about the document being approved.
 
@@ -71,15 +73,15 @@ The user-facing explanation of every option is in [docs/trust](../trust/README.m
 
 1. Push approval was first accepted as a team and enterprise option, then put on hold the same day after the vendor check (item 8). It is not in the build order.
 2. Vault Transit, OpenBao Transit, cloud KMS and HSMs are options for team and enterprise mode, for the organization's key and the control plane, always paired with a passkey for exploit approvals. The owner asked to keep Vault unless notable organizations use OpenBao. They do: NVIDIA (NVIDIA Cloud Functions), SAP's ApeiroRA sovereign cloud reference, Broadcom (the Secret Store service in VMware Cloud Foundation 9.0 vSphere Supervisor), GitLab (the engine behind its native secrets manager) and Fermilab; OpenBao is stewarded by the Open Source Security Foundation under the Linux Foundation and licensed MPL 2.0. Since both share the Transit API, one `transit` signer covers both, and continuous integration tests against both images.
-3. Build order: Vault and OpenBao Transit and cloud KMS, then TPM-backed keys, then OpenSSH security keys. PIV and CAC smart cards and Secure Enclave keys are not planned; each keeps a page marked considered, not planned.
+3. Build order: Vault and OpenBao Transit and cloud KMS, then TPM-backed keys. PIV and CAC smart cards and Secure Enclave keys are not planned; each keeps a page marked considered, not planned.
 4. Every approval method is classed as phishing resistant or not against CISA's guidance, OMB M-22-09 and NIST SP 800-63B-4. In enterprise mode, exploit and capture approvals and every never-auto effect require a phishing-resistant, device-bound method by default (a device-bound passkey or security key); an administrator may relax this, and the relaxation is recorded in the audit chain. Team mode offers the same rule as a setting. Solo mode is unchanged.
 5. Team mode does not turn the phishing-resistant rule on when a passkey is enrolled. It stays an explicit team setting.
-6. SSH security keys are not phishing resistant by default, so in enterprise mode they do not satisfy the exploit and never-auto default unless the administrator allows them, and that allowance is recorded in the audit chain.
+6. SSH security keys were first kept as planned and not phishing resistant by default, then dropped the same day: they are no longer planned, because passkeys and WebAuthn security keys, YubiKeys included, already cover hardware-backed approval. [ssh-security-keys.md](../trust/ssh-security-keys.md) is kept, marked considered, not planned.
 
 ## Open questions
 
 1. Which work push could approve alone: moot while push is on hold.
-2. SSH security keys: decided (owner decision 6).
+2. SSH security keys: moot, no longer planned (owner decision 6).
 3. Team mode default: decided (owner decision 5).
 4. Vault or OpenBao: decided, both through one signer (owner decision 2).
 5. A push path that cannot bind the full approval hash: moot while push is on hold.
