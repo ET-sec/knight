@@ -105,6 +105,7 @@ def a_repo(tmp_path, catalog_change=None, cleanup=None, profile_for=METASPLOIT):
             "tool": tool, "lane": lane, "class": "exploit", "catalog_profile": prof, "binary": f"/usr/bin/{tool}", "image": f"example/{tool}@sha256:{'a' * 64}",
             "inputs": {"mode": {"type": "enum", "values": ["one"], "default": "one"}}, "mode_input": "mode",
             "argv_by_profile": {"one": [tool, "{resolved_ip}"]}, "forbidden_flags": [],
+            "estimate": {"requests_at_least": {"one": 1}},
         } | ({"cleanup": cleanup} if cleanup else {})
         (root / "profiles" / lane).mkdir(parents=True, exist_ok=True)
         (root / "profiles" / lane / f"{tool}.{prof}.yaml").write_text(yaml.safe_dump(data))
