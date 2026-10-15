@@ -737,3 +737,7 @@ test_a_halted_engagement_is_more_than_a_missing_signature if {
 test_capture_of_one_listed_address_needs_only_a_signature if {
 	wants_signature_with(capture, object.union(scope, {"capture": ["10.20.0.5"]}))
 }
+
+test_a_scope_with_no_operator_can_never_be_signed_for if {
+	not wants_signature_with(object.union(exploit, {"planned": true}), object.remove(scope, ["operator"]))
+}

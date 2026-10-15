@@ -460,8 +460,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
 
     A refusal the gate reports as `needs_signature` is the one exception: every
-    check but the approval passed, and nobody signs before a plan exists, so
-    the candidate is planned and listed for `knight approve --plan`.
+    check the gate makes before the address is resolved passed except the
+    approval, and nobody signs before a plan exists, so the candidate is
+    planned and its rank listed under `needs_signature` for `knight approve --plan`.
 
     The ranking is computed from the planner's copy of the gate's rules, which
     keeps it reproducible with no gate and no clock. This asks the gate itself,

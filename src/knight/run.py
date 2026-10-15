@@ -78,6 +78,9 @@ class Result:
     gate_refused: bool = False
     # The gate said the refusal is one the whole run shares (scope, halt, window, owner's proof).
     run_wide: bool = False
+    # The gate refused a call the harness marked planned only for want of a signature: the plan listed
+    # it as needing one and nobody signed, which no target's content can cause.
+    unsigned_planned: bool = False
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
@@ -386,8 +389,8 @@ def execute(
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
 
-    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
+    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False, unsigned_planned: bool = False) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide, unsigned_planned=unsigned_planned)
         result.record = write_record(result, extra)
         return result
 
@@ -416,7 +419,8 @@ def execute(
             call["planned"] = True
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+            unsigned = verdict.needs_signature and call.get("planned") is True
+            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide, unsigned_planned=unsigned)
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.

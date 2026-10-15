@@ -577,3 +577,15 @@ def test_refusals_after_the_credential_was_revoked_do_not_count(monkeypatch, hom
     results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=4)
     assert results.paused is None
     assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+
+
+def test_planned_calls_waiting_for_a_signature_do_not_pause_the_run(monkeypatch, home):
+    """The plan listed them as needing a signature and nobody signed: no target caused that."""
+    def unsigned(c, *args, **kwargs):
+        return run.Result("refused", dict(c), reasons=["needs a signed approval"], gate_refused=True, unsigned_planned=True)
+
+    monkeypatch.setattr(run, "execute", unsigned)
+    calls = [ranked(f"t{n}.lab.test", n, rank=n + 1) for n in range(4)]
+    results = dispatch.execute_many(calls, {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results.paused is None and [r.status for r in results] == ["refused"] * 4
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]

@@ -46,6 +46,9 @@ checks_but_approval if {
 # planned, then signed with `knight approve --plan`. It never allows anything.
 needs_signature if {
 	not allow
+
+	# A signed approval names the scope's operator, so a scope with none can never be signed for.
+	nonempty(data.scope.operator)
 	checks_but_approval
 	class_ok_if_signed
 }

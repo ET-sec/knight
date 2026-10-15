@@ -473,6 +473,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
                 print(f"  {t(c.get('rank')):>3}  {t(c.get('priority'))}  {t(c.get('key'))}  {t('; '.join(of(e, c)))}")
         for s in d.get("skipped") or []:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
+        if d.get("needs_signature"):
+            print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
     return 0
 
 
@@ -649,7 +651,8 @@ def _plan(args: argparse.Namespace) -> int:
             print("  no candidate jobs: every rule in this version is satisfied")
         needs = doc["recorded"]["gate_preflight"]["needs_signature"]
         if needs:
-            print(f"needs your signature: ranks {', '.join(str(r) for r in needs)}; sign them in one batch with knight approve --plan")
+            listed = ",".join(str(r) for r in needs)
+            print(f"needs your signature: ranks {listed}; sign them in one batch with knight approve --plan --ranks {listed}")
         print(f"decision record: audit chain entry {entry['seq']}")
         print(f"record: {path}")
         if args.calls_out:
