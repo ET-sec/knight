@@ -696,3 +696,44 @@ test_an_ordinary_refusal_does_not_stop_the_lane if not stops_lane(object.union(r
 test_a_target_named_like_the_reason_does_not_stop_the_lane if {
 	not stops_lane(object.union(recon, {"target": "x is flagged as a decoy, lane stops"}))
 }
+
+# --- needs_signature: refused only for want of a signed approval ---------------
+
+wants_signature(i) if gate.needs_signature with input as i with data.scope as scope with time.now_ns as noon
+
+wants_signature_with(i, s) if gate.needs_signature with input as i with data.scope as s with time.now_ns as noon
+
+test_unsigned_exploit_needs_only_a_signature if wants_signature(object.union(exploit, {"planned": true}))
+
+test_unsigned_off_plan_exploit_needs_only_a_signature if wants_signature(exploit)
+
+test_signed_exploit_needs_nothing_more if not wants_signature(with_approval(signoff))
+
+test_allowed_recon_needs_no_signature if not wants_signature(recon)
+
+test_an_excluded_target_is_more_than_a_missing_signature if {
+	not wants_signature(object.union(exploit, {"target": "10.20.0.20"}))
+}
+
+test_a_decoy_is_more_than_a_missing_signature if not wants_signature(object.union(exploit, {"target": "keycloak"}))
+
+test_an_unknown_tool_is_more_than_a_missing_signature if not wants_signature(object.union(exploit, {"tool": "nosuch"}))
+
+test_capture_in_a_listed_segment_needs_only_a_signature if wants_signature(capture)
+
+test_capture_outside_every_segment_is_more_than_a_missing_signature if {
+	not wants_signature_with(capture, object.union(scope, {"capture": []}))
+}
+
+test_a_free_class_call_with_a_never_auto_effect_needs_only_a_signature if {
+	tools := object.union(data.catalog.tools, {"nmap": object.union(data.catalog.tools.nmap, {"never_auto": ["data_change"]})})
+	gate.needs_signature with input as recon with data.scope as scope with time.now_ns as noon with data.catalog.tools as tools
+}
+
+test_a_halted_engagement_is_more_than_a_missing_signature if {
+	not wants_signature_with(object.union(exploit, {"planned": true}), object.union(scope, {"halted": true}))
+}
+
+test_capture_of_one_listed_address_needs_only_a_signature if {
+	wants_signature_with(capture, object.union(scope, {"capture": ["10.20.0.5"]}))
+}

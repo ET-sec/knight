@@ -79,7 +79,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 236 | count of policy_tests |
+| `policy_tests` | 248 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 32 | count of catalog_tools |
 | `catalog_current` | 14 | count of catalog_status:current |

@@ -1001,7 +1001,7 @@ def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
 
 def test_every_plan_names_the_gate_that_approved_its_candidates(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert doc["recorded"]["gate_preflight"] == {"policy_sha256": plan.policy_sha256(), "candidates_allowed": 1}
+    assert doc["recorded"]["gate_preflight"] == {"policy_sha256": plan.policy_sha256(), "candidates_allowed": 1, "needs_signature": []}
     assert "gate_preflight" not in plan._body(doc)  # it records who checked, not part of the decision
     assert plan.check(doc, keys[1]) == []
 

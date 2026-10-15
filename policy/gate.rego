@@ -13,6 +13,13 @@ import rego.v1
 default allow := false
 
 allow if {
+	checks_but_approval
+	class_ok
+}
+
+# Every check but the risk class approval. Kept as one rule so `allow` and
+# `needs_signature` can never disagree about what else a call must pass.
+checks_but_approval if {
 	well_formed
 	authorized
 	owner_proven
@@ -31,7 +38,26 @@ allow if {
 	address_ok
 	in_window
 	autonomy_sound
-	class_ok
+}
+
+# A call that a valid signed approval alone would let through: every other
+# check passes and only the approval is missing. `knight plan` reads this so
+# exploit and capture work the operator has not signed yet can still be
+# planned, then signed with `knight approve --plan`. It never allows anything.
+needs_signature if {
+	not allow
+	checks_but_approval
+	class_ok_if_signed
+}
+
+class_ok_if_signed if call_class in free_classes
+
+class_ok_if_signed if call_class == "exploit"
+
+class_ok_if_signed if {
+	call_class == "capture"
+	some seg in data.scope.capture
+	matches(seg)
 }
 
 # --- catalog ---------------------------------------------------------------

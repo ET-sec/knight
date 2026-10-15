@@ -647,6 +647,9 @@ def _plan(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
         if not doc["candidates"]:
             print("  no candidate jobs: every rule in this version is satisfied")
+        needs = doc["recorded"]["gate_preflight"]["needs_signature"]
+        if needs:
+            print(f"needs your signature: ranks {', '.join(str(r) for r in needs)}; sign them in one batch with knight approve --plan")
         print(f"decision record: audit chain entry {entry['seq']}")
         print(f"record: {path}")
         if args.calls_out:

@@ -459,6 +459,10 @@ def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
 def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.Prover | None = None) -> dict[str, Any]:
     """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
 
+    A refusal the gate reports as `needs_signature` is the one exception: every
+    check but the approval passed, and nobody signs before a plan exists, so
+    the candidate is planned and listed for `knight approve --plan`.
+
     The ranking is computed from the planner's copy of the gate's rules, which
     keeps it reproducible with no gate and no clock. This asks the gate itself,
     the one authority, so a drift between the two copies stops planning
@@ -467,6 +471,7 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     will, so a target whose owner has not agreed stops planning with that reason.
     """
     prover = prover or authorize.Prover()
+    needs: list[int] = []
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
@@ -474,9 +479,11 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
             decision = gate.ask(call, prover.attach(verified, c["target"]))
         except scope.ScopeError as exc:
             raise PlanError(f"the gate could not be asked about {c['key']}: {exc}") from exc
-        if not decision.allow:
+        if decision.needs_signature:
+            needs.append(c["rank"])
+        elif not decision.allow:
             raise PlanError(f"the gate refuses candidate {c['key']}, so the planner and the gate disagree and no plan is made: {'; '.join(decision.reasons)}")
-    return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"])}
+    return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"]) - len(needs), "needs_signature": needs}
 
 
 def write(doc: dict[str, Any]) -> Path:
