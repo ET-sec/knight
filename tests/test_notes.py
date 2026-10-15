@@ -143,10 +143,44 @@ def test_a_catalog_entry_of_the_wrong_shape_is_recorded_for_its_rank(home, tmp_p
     assert "unavailable" in notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT), root)["2"]
 
 
-@pytest.mark.parametrize("tool, expected", [({"profiles": ["check"]}, None), ({"class": "exploit"}, None), ({"class": "exploit", "profiles": {}}, None)])
-def test_the_class_is_read_as_the_gate_reads_it(tool, expected):
-    assert notes._class(tool, "check") is expected
-    assert notes._class({"class": "capture"}, None) == "capture"
+@pytest.mark.parametrize("profiles", [{}, None, ["check"]])
+def test_a_profiles_key_of_any_other_shape_gives_no_class_as_in_the_gate(profiles):
+    from knight import estimate
+
+    tool = {"lanes": ["infra"], "status": "current", "class": "exploit", "profiles": profiles}
+    got = estimate._approval({"lane": "infra", "tool": "x", "target": TARGET}, {}, {"x": tool})
+    assert got["class"] is None and got["basis"] == "refused"
+    assert estimate._approval({"lane": "infra", "tool": "x", "target": TARGET}, {}, {"x": tool | {"profiles": False}})["class"] == "exploit"
+
+
+def test_a_standing_approval_the_gate_would_ignore_names_nothing(home, tmp_path, keys):
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET}]
+    doc = with_candidate(lab_plan(tmp_path, keys), **METASPLOIT)
+    # Level ask ignores standing approvals.
+    doc["recorded"]["scope"]["standing_approvals"] = standing
+    assert "named_in_scope" not in checks(notes.for_plan(doc)["2"], "defender")
+    # A never-auto effect the scope does not lift is never covered by one.
+    jwt = with_candidate(lab_plan(tmp_path, keys), **JWT)
+    jwt["recorded"]["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}
+    assert "named_in_scope" not in checks(notes.for_plan(jwt)["2"], "defender")
+
+
+def test_any_failure_inside_a_note_is_recorded_for_its_rank(home, tmp_path, keys, monkeypatch):
+    from knight import estimate
+
+    monkeypatch.setattr(estimate, "_approval", lambda c, sc, cat: (_ for _ in ()).throw(KeyError(0)))
+    assert notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT))["1"] == {"unavailable": "KeyError: 0"}
+
+
+def test_versions_read_from_banners_are_called_out(home, tmp_path, keys):
+    scan("top100")
+    doc = with_candidate(lab_plan(tmp_path, keys), **METASPLOIT)
+    for node in doc["recorded"]["graph"]["nodes"]:
+        if node.get("kind") == "service":
+            node["basis"] = {**node["basis"], "service": "derived", "version": "inferred"}
+            node["version"] = "19.0.0"
+    n = notes.for_plan(doc)["2"]
+    assert n["skeptic"][1] == {"check": "inferred_only", "says": "what is known of this host rests on inferred facts: its versions were read from banners"}
 
 
 def test_a_cleanup_must_be_words():
@@ -170,10 +204,16 @@ def test_notes_go_in_the_record_and_print_with_the_plan(home, tmp_path, keys, ca
 
 
 def test_unavailable_notes_are_said_and_the_plan_is_still_made(home, tmp_path, keys, capsys, monkeypatch):
+    import json
+
     path = signed(tmp_path, keys)
     monkeypatch.setattr(notes, "for_plan", lambda doc, root=None: {"unavailable": "cannot read the tool catalog: gone"})
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     assert "notes unavailable: cannot read the tool catalog: gone" in capsys.readouterr().out
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    assert "notes unavailable: cannot read the tool catalog: gone" in capsys.readouterr().out
+    assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["data"]["notes"] == {"unavailable": "cannot read the tool catalog: gone"}
 
 
 def test_records_of_one_plan_with_different_notes_still_agree(home, tmp_path, keys):
@@ -187,3 +227,4 @@ def test_records_of_one_plan_with_different_notes_still_agree(home, tmp_path, ke
 def test_lines_handle_every_shape():
     assert notes.lines(None, 1) == [] and notes.lines({"2": {}}, 1) == []
     assert notes.lines({"1": {"unavailable": "x"}}, 1) == ["notes unavailable: x"]
+    assert notes.lines({"1": {"skeptic": ["x", {"says": "y"}], "defender": [3]}}, 1) == ["skeptic: y"]

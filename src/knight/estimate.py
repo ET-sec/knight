@@ -250,9 +250,11 @@ def _approval(c: dict[str, Any], sc: dict[str, Any], catalog: dict[str, Any]) ->
     """The candidate's class, its never-auto effects and how the gate would approve it under this scope."""
     tool = _mapping(catalog.get(c["tool"]))
     name = c.get("profile")
-    profiles = _mapping(tool.get("profiles"))
-    # As the gate reads it: a tool with profiles takes its class from the profile named.
-    cls = profiles.get(name) if profiles else (tool.get("class") if not name else None)
+    # As the gate reads it: a `profiles` key holding anything but false means the tool has profiles,
+    # and its class comes from the profile named; an empty or null map gives no class at all.
+    has_profiles = "profiles" in tool and tool["profiles"] is not False
+    profiles = tool.get("profiles") if isinstance(tool.get("profiles"), dict) else {}
+    cls = profiles.get(name) if has_profiles else (tool.get("class") if not name else None)
     effects = sorted({*_names(tool.get("never_auto")), *_names(_mapping(tool.get("profile_never_auto")).get(name or ""))})
     autonomy = sc.get("autonomy") if isinstance(sc.get("autonomy"), dict) else {}
     level = autonomy.get("level", "ask")

@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from knight import graph, plan, profile
+from knight import estimate, profile
 from knight.gate import repo_root
 
 GATED = ("exploit", "capture")
@@ -48,31 +48,21 @@ def for_plan(doc: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
     recorded = doc["recorded"]
     out: dict[str, Any] = {}
     for c in doc["candidates"]:
-        tool = catalog.get(c["tool"]) if isinstance(catalog.get(c["tool"]), dict) else {}
-        cls = _class(tool, c.get("profile"))
-        if cls not in GATED:
-            continue
         try:
-            out[str(c["rank"])] = _notes(c, tool, recorded, root)
-        except (TypeError, AttributeError, ValueError) as exc:
-            # A catalog edited by hand can hold any shape; the record says so and planning goes on.
+            # The class, effects and standing match as the gate reads them, from one shared reading (estimate.py).
+            approval = estimate._approval(c, recorded["scope"], catalog)
+            if approval["class"] not in GATED:
+                continue
+            out[str(c["rank"])] = _notes(c, approval, recorded, root)
+        except Exception as exc:  # noqa: BLE001 - a note that cannot be worked out is written down, never a reason to stop
             out[str(c["rank"])] = {"unavailable": f"{type(exc).__name__}: {exc}"}
     return out
 
 
-def _class(tool: dict[str, Any], name: str | None) -> Any:
-    """The risk class as the gate reads it: from the named profile when the tool has profiles."""
-    profiles = tool.get("profiles")
-    if profiles:
-        return profiles.get(name) if isinstance(profiles, dict) else None
-    return tool.get("class") if not name else None
-
-
-def _notes(c: dict[str, Any], tool: dict[str, Any], recorded: dict[str, Any], root: Path) -> dict[str, list[dict[str, str]]]:
-    name = c.get("profile")
-    effects = sorted({*(tool.get("never_auto") or []), *((tool.get("profile_never_auto") or {}).get(name or "") or [])})
+def _notes(c: dict[str, Any], approval: dict[str, Any], recorded: dict[str, Any], root: Path) -> dict[str, list[dict[str, str]]]:
+    effects = approval["never_auto"]
     try:
-        cleanup = profile.load(c["lane"], c["tool"], root, name).data.get("cleanup")
+        cleanup = profile.load(c["lane"], c["tool"], root, c.get("profile")).data.get("cleanup")
         no_profile = False
     except profile.ProfileError:
         cleanup, no_profile = None, True
@@ -87,30 +77,23 @@ def _notes(c: dict[str, Any], tool: dict[str, Any], recorded: dict[str, Any], ro
     if effects:
         skeptic.append({"check": "never_auto", "says": f"it carries never-auto effects: {', '.join(effects)}"})
     services = [n for n in recorded["graph"]["nodes"] if n.get("kind") == "service" and n.get("host") == f"host:{c['target']}"]
+    guesses = []
     if services and not any((s.get("basis") or {}).get("service") in ("observed", "derived") for s in services):
-        skeptic.append({"check": "inferred_only", "says": "what is known of this host beyond open ports is inferred: no service was confirmed by a probe"})
+        guesses.append("no service was confirmed by a probe")
+    if any(s.get("version") and (s.get("basis") or {}).get("version") == "inferred" for s in services):
+        guesses.append("its versions were read from banners")
+    if guesses:
+        skeptic.append({"check": "inferred_only", "says": f"what is known of this host rests on inferred facts: {'; '.join(guesses)}"})
     if not any(j.get("target") == c["target"] for j in recorded["done"]):
         skeptic.append({"check": "first_contact", "says": "it is the first contact with this host: no finished call has reached it"})
     if c["rank"] == 1:
         defender.append({"check": "ranked_first", "says": "it is planned and ranked first"})
-    if any(_standing(s, c) for s in recorded["scope"].get("standing_approvals") or []):
+    # Named by the scope only where the gate would honour it: the right level and no never-auto effect left over.
+    if approval["basis"] == "standing":
         defender.append({"check": "named_in_scope", "says": "a standing approval in the signed scope names this lane, tool, profile and target"})
     if cleanup and not set(effects) & set(LASTING):
         defender.append({"check": "reversible", "says": f"its profile declares a cleanup: {cleanup}"})
     return {"skeptic": skeptic, "defender": defender}
-
-
-def _standing(s: Any, c: dict[str, Any]) -> bool:
-    if not isinstance(s, dict) or (s.get("lane"), s.get("tool"), s.get("profile", "")) != (c["lane"], c["tool"], c.get("profile") or ""):
-        return False
-    target = s.get("target")
-    if not isinstance(target, str) or not target.isascii():
-        return False
-    try:
-        # The gate's `matches`: by spelling or by a range holding the address.
-        return plan._matches(c["target"], [target])
-    except graph.GraphError:
-        return False
 
 
 def lines(notes: dict[str, Any], rank: Any) -> list[str]:
@@ -120,4 +103,6 @@ def lines(notes: dict[str, Any], rank: Any) -> list[str]:
         return []
     if "unavailable" in n:
         return [f"notes unavailable: {n['unavailable']}"]
-    return [f"skeptic: {x.get('says')}" for x in n.get("skeptic") or []] + [f"defender: {x.get('says')}" for x in n.get("defender") or []]
+    # A record edited by hand can hold anything; only well-formed notes are printed.
+    said = [("skeptic", x) for x in n.get("skeptic") or [] if isinstance(x, dict)] + [("defender", x) for x in n.get("defender") or [] if isinstance(x, dict)]
+    return [f"{side}: {x.get('says')}" for side, x in said]

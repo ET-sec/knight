@@ -477,6 +477,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             print(f"  skipped {t(s.get('entry'))}: {t(s.get('why'))}")
         if d.get("needs_signature"):
             print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
+        if isinstance(d.get("notes"), dict) and "unavailable" in d["notes"]:
+            print(f"  notes unavailable: {t(d['notes']['unavailable'])}")
     return 0
 
 
@@ -642,6 +644,7 @@ def _plan(args: argparse.Namespace) -> int:
         except OSError as exc:
             raise plan.PlanError(f"cannot write {args.calls_out}: {exc}") from exc
     if args.json:
+        # The plan itself, byte for byte as a plan file; its notes are in the decision record (knight audit decisions --json).
         print(json.dumps(doc, indent=2, sort_keys=True))
     else:
         print(f"plan {t(doc['engagement'])}  sha256 {doc['sha256']}  rules {doc['rules']}  advisor {doc['advisor']}")
