@@ -23,7 +23,7 @@ Nothing about you leaves this machine: Knight sends no enrollment data anywhere,
 | The last signature counter seen per credential | `$KNIGHT_HOME/passkey-counters.json` |
 | Each spend's signer (kind, credential ID, synced flag, counter, a counter warning, a hash of the signature), each enrollment, and the passkey settings in force | The engagement's audit chain under `$KNIGHT_HOME/audit/` |
 
-Your fingerprint and face stay on your device and never reach Knight. On the `usb` path a security key may ask for its PIN: you type it into Knight's prompt, Knight passes it straight to the key, and never stores or logs it. On the `browser` and `windows` paths the PIN goes to the browser or Windows, never to Knight.
+Your fingerprint and face stay on your device and never reach Knight. On the `usb` path a security key may ask for its PIN: you type it into Knight's prompt, Knight passes it straight to the key, and never stores or logs it. On the `browser` and `windows` paths the PIN goes to the browser or to Windows, and Knight does not see it.
 
 ## Setting one up
 
@@ -34,7 +34,7 @@ knight approver list scope.yaml
 
 `knight approver add` creates the passkey (one touch), shows its model (AAGUID), whether it can sync and the first characters of its credential ID, and asks whether that is the passkey you just created (`--yes` skips the question). Then it writes it under `approvers` in the scope and signs the scope again with the key file and the new passkey (a second touch). The first signing pins the engagement's approvers. If the signing fails, or you press Ctrl-C, the scope file goes back to what it was.
 
-The question is there because whoever answers the page first creates the passkey. If your browser said Knight refused the answer, someone else answered first: say no.
+The question is there because whoever answers the page first creates the passkey. With the browser method the page shows the first characters of the new passkey's ID: the terminal asks you to compare them with its own. If they differ, or the page says Knight did not take its answer, someone else answered first: say no.
 
 When the scope already lists approvers, the file is written out again to add one, which drops its YAML comments; the command says so when that happens.
 
@@ -50,7 +50,7 @@ How Knight reaches the passkey (`--authenticator`, default `auto`):
 
 `auto` picks Windows Hello on Windows, a plugged-in security key when one answers, and the browser otherwise. Knight reads python-fido2's version from its package record before importing it, because an older version loads libraries unsafely on Windows as it is imported.
 
-The page is a relay. Knight prints what you are signing in the terminal first, the page shows the same summary, and the command checks the answer itself, so a program that grabs the page's port can block a signature but cannot get a different document accepted. Control characters and text direction overrides in the summary are shown escaped, so a crafted target name cannot rewrite the line you read. The page holds both loopback addresses, 127.0.0.1 and [::1], on one port, because `localhost` means both and browsers try [::1] first; a program that held the other one could otherwise answer in Knight's place. It answers only at a random one-time path, accepts only requests addressed to its own `localhost` origin, takes the first answer that verifies against its own challenge, and stops. It waits 180<!--fact:passkey_page_seconds--> seconds, and nothing is signed if no answer comes.
+The page is a relay. Knight prints what you are signing in the terminal first, the page shows the same summary, and the command checks the answer itself, so a program that grabs the page's port can block a signature but cannot get a different document accepted. Control characters and text direction overrides in the summary are shown escaped, so a crafted target name cannot rewrite the line you read. The page holds both loopback addresses, 127.0.0.1 and [::1], on one port, because `localhost` means both and browsers try [::1] first; a program that held the other one could otherwise answer in Knight's place. On Windows both sockets are bound exclusively, so no other program can share the port; that path is untested on a real Windows host. Under WSL the browser runs on Windows and reaches the page through Windows' own `localhost`, which Knight does not hold, so the browser method warns there; prefer `--authenticator usb`. The page answers only at a random one-time path, accepts only requests addressed to its own `localhost` origin, takes the first answer that verifies against its own challenge, and stops. A refusal from the browser (you cancelled, or the authenticator said no) ends the wait with nothing signed, and it is accepted only with a second token written inside the page. It waits 180<!--fact:passkey_page_seconds--> seconds, and nothing is signed if no answer comes.
 
 On Linux the browser is opened by `xdg-open` with the page address, so the one-time path shows in the process list, which other local users can read. Knowing it lets someone load the page, and never sign for it. For `knight approver add` it would let them race a passkey of their own, which is what the question after enrollment catches.
 
@@ -110,11 +110,15 @@ The approver list is signed, but a copied key file could sign a scope that lists
 - a scope verifies only with a passkey signature from a pinned approver, only while its approvers match the pin, and only if it is the latest scope a passkey signed, so an older copy put back on disk is refused;
 - `knight scope sign` takes a pinned approver's signature and records the new scope as the latest;
 - changing the approver list also takes `knight scope sign --change-approvers`, and the summary names each passkey added and removed; the pin then moves to the new list;
-- removing the last approver takes the same signature and flag, and drops the pin.
+- only a pinned passkey that stays on the new list may sign a change, so a passkey cannot sign its own removal; removing the last approver is signed by any pinned passkey, takes the same flag, and drops the pin;
+- a pinned credential ID can never take a different key: a real authenticator never changes the key behind an ID, so a scope that tries is refused and named as `REPLACES KEY`;
+- every move and drop of the pin is recorded in the engagement's audit chain.
+
+This stops an older scope put back by someone who can write the scope's folder but not `$KNIGHT_HOME`. Anyone who can also write `$KNIGHT_HOME` can put the old pin back with it, in enterprise mode with an administrator's approver list too; that is the local malware limit in decision 0013's consequences, and no file the operator can write closes it.
 
 Engagement IDs are compared without case, because on macOS and Windows `LAB-001` and `lab-001` name the same files. An ID that differs from an existing engagement's only by case is refused.
 
-A new engagement ID starts with no pin. That is how you recover from losing every enrolled authenticator: there is no override ([decision 0008](decisions/0008-no-master-override.md)), so you start a new engagement ID with a new scope. It is also the way around a pin with a copied key file, so it is never silent: when other engagements on this machine are pinned, `knight scope verify` warns that this one starts fresh, and the engagement's audit chain records it once. In enterprise mode with an administrator's approver list, a new engagement's scope must still be signed by a listed passkey. A damaged pin file is refused, never guessed around.
+A new engagement ID starts with no pin. That is how you recover from losing every enrolled authenticator: there is no override ([decision 0008](decisions/0008-no-master-override.md)), so you start a new engagement ID with a new scope. It is also the way around a pin with a copied key file, so it is never silent: when other engagements on this machine are pinned and this one starts without a pin, whether through `knight scope verify` or `knight scope sign`, Knight records it once in the engagement's audit chain and warns once, when it records it. In enterprise mode with an administrator's approver list, a new engagement's scope must still be signed by a listed passkey. A damaged pin file is refused; Knight does not guess around it.
 
 ## What verify checks
 
@@ -131,9 +135,9 @@ For every passkey signature, offline and with no network:
 
 The CBOR inside a passkey is read strictly: one encoding per value, and no booleans standing in for numbers.
 
-A packed attestation certificate must be version 3, have the subject OU `Authenticator Attestation`, not be a certificate authority, be inside its validity window, carry a key that fits the signature algorithm, and name the same authenticator model if it names one. Every certificate above it must be a certificate authority (with certificate signing allowed when it says how it may be used) inside its validity window.
+A packed attestation certificate must be version 3, have the subject OU `Authenticator Attestation`, not be a certificate authority, be inside its validity window, carry a key that fits the signature algorithm, and name the same authenticator model if it names one. Every certificate above it must be a certificate authority (with certificate signing allowed when it says how it may be used, and its path length limit respected) inside its validity window. A certificate that breaks in any part Knight reads is a refusal.
 
-The signature counter is checked when an approval is spent, not at scope verify: a counter that did not go up is written into the `approval_spent` entry as a warning, and the spend goes ahead, because synced passkeys always report zero.
+The signature counter is checked when an approval is spent; scope verify does not read it. A counter that did not go up is written into the `approval_spent` entry as a warning, and the spend goes ahead, because synced passkeys always report zero.
 
 ## What a passkey does not prove
 
