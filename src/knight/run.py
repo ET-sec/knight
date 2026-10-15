@@ -595,12 +595,14 @@ def pages(run_id: str) -> list[dict[str, Any]]:
 
 
 def assets(run_id: str) -> list[dict[str, Any]]:
-    """The asset inventory for a run: every parsed record from its finished calls, latest first wins."""
+    """The asset inventory for a run: every parsed record from its finished calls, merged per port as the graph merges them."""
     run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
     if not run_dir.is_dir():
         raise RunError(f"no records for run {run_id!r}; check the run id with knight audit attempts")
     merged: dict[tuple[Any, ...], dict[str, Any]] = {}
     for path in sorted(run_dir.glob("*-done.json")):
         for asset in json.loads(path.read_text()).get("assets") or []:
-            merged[(asset["address"], asset["protocol"], asset["port"])] = asset
+            key = (asset["address"], asset["protocol"], asset["port"])
+            old = merged.get(key, {})
+            merged[key] = parse.merge_port(old, asset, sorted(set(old) | set(asset)))
     return [merged[k] for k in sorted(merged, key=lambda k: (k[0], k[1], k[2]))]

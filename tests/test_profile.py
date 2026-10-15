@@ -72,3 +72,26 @@ def test_a_port_list_floor_must_be_the_list_its_mode_scans():
     data["estimate"]["requests_at_least"]["top100"] = "ports"
     with pytest.raises(profile.ProfileError, match="or a port_list input, for each mode"):
         profile.validate(data, "scout", "nmap")
+
+
+def test_a_list_scanning_mode_counts_its_list_never_a_fixed_number():
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    data["estimate"]["requests_at_least"]["listed"] = 1
+    with pytest.raises(profile.ProfileError, match="or a port_list input, for each mode"):
+        profile.validate(data, "scout", "nmap")
+
+
+@pytest.mark.parametrize("entry", ["--", "-", "---"])
+def test_a_forbidden_flag_of_only_dashes_is_refused(entry):
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    data["forbidden_flags"] = data["forbidden_flags"] + [entry]
+    with pytest.raises(profile.ProfileError, match="not only dashes"):
+        profile.validate(data, "scout", "nmap")
+
+
+@pytest.mark.parametrize("arg", ["-p", "--port", "-tp", "-ep", "-exclude-ports"])
+def test_naabu_never_takes_another_port_list(arg):
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())
+    data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg, "-"]
+    with pytest.raises(profile.ProfileError, match="is a forbidden flag"):
+        profile.validate(data, "scout", "naabu")

@@ -26,7 +26,7 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 action: nmap.service_scan
 in:
   target_ref: asset#12            # resolves to an in-scope IP or hostname
-  port_profile: top1000           # enum in the real profile: top100, top1000 (all_tcp and udp_top50 are planned)
+  port_profile: top1000           # enum in the real profile: top100, top1000, listed (all_tcp and udp_top50 are planned); listed scans the ports input
 out:                              # one record per port
   host: asset#12
   address: 10.20.0.5

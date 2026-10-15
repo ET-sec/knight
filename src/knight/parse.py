@@ -187,6 +187,22 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
 MAX_PORTS = 65535 * 2
 
 
+def merge_port(old: dict[str, Any], new: dict[str, Any], fields: Any) -> dict[str, Any]:
+    """One port as two records describe it, the later one second, over `fields`.
+
+    A record says only what its tool saw: a field it leaves out keeps what an
+    earlier record said, so a sweep that finds the door open again never erases
+    the service nmap identified there. When the port's state changed, what was
+    said about the old state no longer holds, so nothing carries over. The
+    graph and `knight assets` both read ports through this one rule.
+    """
+    same = new.get("state", old.get("state")) == old.get("state")
+    out = {k: new[k] if k in new else (old.get(k) if same else None) for k in fields}
+    if same and isinstance(old.get("basis"), dict) and isinstance(new.get("basis"), dict):
+        out["basis"] = {**old["basis"], **new["basis"]}
+    return out
+
+
 def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     """naabu JSON Lines: one open port per line. Only the address, port and protocol are read.
 

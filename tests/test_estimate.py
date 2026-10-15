@@ -704,3 +704,11 @@ def test_a_listed_service_scan_counts_one_attempt_per_port():
 def test_a_listed_service_scan_with_no_ports_is_refused():
     with pytest.raises(estimate.EstimateError, match="rank 1 scout/nmap/-/juice-shop.lab.test: ports must list at least one port for this mode"):
         estimate.summarize(doc_with([candidate(1, "scout", "nmap", {"port_profile": "listed"})]))
+
+
+def test_the_estimate_names_the_ports_a_service_scan_will_scan():
+    est = estimate.summarize(doc_with([candidate(1, "scout", "nmap", {"port_profile": "listed", "ports": [8080, 22]})]))
+    assert est["jobs"][0]["ports"] == [22, 8080]
+    assert "    ports      22,8080" in estimate.lines(est)
+    # A job that scans no list carries no ports field, so its figures and their hash do not change.
+    assert "ports" not in estimate.summarize(doc_with([NMAP]))["jobs"][0]

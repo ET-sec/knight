@@ -140,6 +140,7 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
 
 def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate: int) -> dict[str, Any]:
     est = prof.data["estimate"]
+    floor = None
     if "requests_at_least" in est:
         floor = est["requests_at_least"][prof.mode(c["inputs"])]
         # One connection attempt per listed port at the least.
@@ -163,7 +164,7 @@ def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate:
         "capped_by_timeout": paced > timeout,
         # Only a cap on requests times a cap on each request bounds the total.
         "bytes_out_max": requests * per_request if per_request is not None and bound == "at_most" else None,
-    }
+    } | ({"ports": values[floor]} if isinstance(floor, str) else {})
 
 
 def _layout(jobs: list[tuple[str, int]], workers: int, per_target: int) -> int:
@@ -350,6 +351,8 @@ def lines(est: dict[str, Any]) -> list[str]:
         more = f"; {j['more_when']}" if j["more_when"] else ""
         cap = f", the {j['timeout_seconds']} s timeout" if j["capped_by_timeout"] else f" (timeout {j['timeout_seconds']} s)"
         out.append(f"  rank {j['rank']}  {j['key']}")
+        if j.get("ports"):
+            out.append(f"    ports      {','.join(str(p) for p in j['ports'])}")
         out.append(f"    requests   {_bound(j['requests_bound'])} {j['requests']}{more}")
         # A capped crawl can finish sooner than its pace, or take longer on a slow site, up to its timeout.
         out.append(f"    wall time  {'at least' if j['requests_bound'] == 'at_least' else 'about'} {j['seconds']} s at {est['rate']} requests per second{cap}")

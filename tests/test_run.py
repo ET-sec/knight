@@ -688,3 +688,12 @@ def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker,
     assert cli.main(["assets", "r1"]) == 0
     out = capsys.readouterr().out
     assert "3000/tcp" in out and "open" in out and "[service not identified yet]" in out
+
+
+def test_assets_keep_what_nmap_identified_when_a_later_sweep_finds_the_port_again(verified, home, docker, capsys):
+    run.execute(dict(SCAN), verified[0], verified[2])
+    run.execute(dict(SCAN, tool="naabu", inputs={"port_profile": "top1000"}), verified[0], verified[2])
+    (asset,) = run.assets("r1")
+    assert asset["service"] == "ppp" and asset["basis"]["service"] == "inferred" and asset["state"] == "open"
+    assert cli.main(["assets", "r1"]) == 0
+    assert "ppp" in capsys.readouterr().out

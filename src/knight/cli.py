@@ -170,8 +170,11 @@ def _approve(args: argparse.Namespace) -> int:
         out.write_text(json.dumps(signed, indent=2) + "\n", encoding="utf-8")
         ranks = ", ".join(str(i["rank"]) for i in signed["items"])
         # Name every job the one signature covers, so nothing is approved unseen.
+        planned = {c.get("rank"): c for c in doc.get("candidates") or [] if isinstance(c, dict)}
         for i in signed["items"]:
-            print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}")
+            ports = ((planned.get(i["rank"]) or {}).get("inputs") or {}).get("ports")
+            named = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+            print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
     if args.ranks or args.run_id:

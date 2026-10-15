@@ -199,6 +199,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"int input {name} needs whole-number min and max")
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
+    if "" in forbidden:
+        raise ProfileError("a forbidden flag must name a flag, not only dashes")
     templates = list(data["argv_by_profile"].values()) + ([data["resolve_argv"]] if "resolve_argv" in data else [])
     slots_ok = KNOWN_SLOTS | {f"inputs.{k}" for k in specs}
     for argv in templates:
@@ -227,8 +229,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
 
 
 def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:
-    modes = set(templates)
     """What the estimate counts: a floor per mode, or the int input that caps the requests. Every profile declares one."""
+    modes = set(templates)
     if not isinstance(est, dict) or not set(est) <= ESTIMATE_KEYS:
         raise ProfileError(f"profile needs an estimate mapping with keys from {sorted(ESTIMATE_KEYS)}")
     if ("requests_at_least" in est) == ("requests_at_most" in est):
@@ -237,8 +239,12 @@ def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any
         floors = est["requests_at_least"]
         # A floor is a whole number, or the name of a port_list input whose length it is.
         listed = {k for k, s in specs.items() if s.get("type") == "port_list"}
-        # A list counts only in the mode whose command scans it; anywhere else it is always empty.
-        if not isinstance(floors, dict) or set(floors) != modes or not all((type(n) is int and n >= 1) or (isinstance(n, str) and n in listed and "{inputs." + n + "}" in templates[m]) for m, n in floors.items()):
+        # A list counts only in the mode whose command scans it, and that mode counts its list, never a fixed number.
+        def floor_ok(m: str, n: Any) -> bool:
+            scans = [k for k in listed if "{inputs." + k + "}" in templates[m]]
+            return n in scans if scans else type(n) is int and n >= 1
+
+        if not isinstance(floors, dict) or set(floors) != modes or not all(floor_ok(m, n) for m, n in floors.items()):
             raise ProfileError(f"estimate requests_at_least must give a whole number of at least 1, or a port_list input, for each mode in {sorted(modes)}")
         if "bytes_out_per_request_max" in est:
             # A floor on requests bounds nothing above, so a per-request bound cannot give a total.
