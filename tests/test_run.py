@@ -234,6 +234,8 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     record = json.loads(result.record.read_text())
     assert record["call"]["resolved_address"] == "172.18.0.2"
     assert record["image"] == "knight-nmap:test"
+    # The record names the image that resolved the name as well as the one that scanned, since both are local builds.
+    assert record["resolve_image"] == "knight-nmap:test"
     # nmap resolves its own target, so its one image serves the list scan and the scan.
     assert "knight-nmap:test" in resolve_cmd and "knight-nmap:test" in tool_cmd
     assert record["assets"][0]["target"] == "juice-shop.lab.test"

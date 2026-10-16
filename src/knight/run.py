@@ -471,6 +471,8 @@ def execute(
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
             return refuse([str(exc)])
         extra["image"] = image
+        if resolve_image:
+            extra["resolve_image"] = resolve_image
         try:
             network = network_for(call["target"])
         except RunError as exc:

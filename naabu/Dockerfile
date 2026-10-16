@@ -27,5 +27,11 @@ RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/naabu", "github.c
 FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1"]
 COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
+# No shell and no package manager at run time: Knight starts the binary
+# directly, so busybox (/bin/sh), apk and its helpers are removed last.
+# alpine-baselayout depends on busybox, so it goes too; its /etc files live in
+# alpine-baselayout-data, which stays. apk's database is kept, so a scanner
+# still sees every package left.
+RUN ["apk", "del", "--purge", "--no-cache", "apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout"]
 USER 65534:65534
 ENTRYPOINT ["/usr/local/bin/naabu"]

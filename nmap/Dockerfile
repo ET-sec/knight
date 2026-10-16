@@ -28,9 +28,11 @@ WORKDIR /src
 # strtod without clearing it first, so a value left over from an earlier libc
 # call fails every valid number ("--top-ports should be an integer between 1
 # and 65535"). It happens on Alpine's musl; 7.991 did not check errno. The two
-# lines below clear errno before each call, and grep -c fails the build if the
-# source ever stops matching, so the patch is dropped once upstream fixes it.
+# lines below clear errno before each call. The build fails if the source
+# already clears errno anywhere (upstream fixed it) or if either line stops
+# matching, so the patch is dropped once a release fixes it.
 RUN tar -xjf nmap.tar.bz2 && cd nmap-7.992 \
+ && ! grep -q 'errno = 0' nmap.cc \
  && sed -i -e 's/l = strtol(optarg, &ptr, 10);/errno = 0; l = strtol(optarg, \&ptr, 10);/' \
            -e 's/d = strtod(optarg, &ptr);/errno = 0; d = strtod(optarg, \&ptr);/' nmap.cc \
  && test "$(grep -c 'errno = 0; [ld] = strto' nmap.cc)" -eq 2 \
@@ -45,5 +47,11 @@ RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11
      "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
 COPY --from=build /out/usr/share/nmap /usr/share/nmap
+# No shell and no package manager at run time: Knight starts the binary
+# directly, so busybox (/bin/sh), apk and its helpers are removed last.
+# alpine-baselayout depends on busybox, so it goes too; its /etc files live in
+# alpine-baselayout-data, which stays. apk's database is kept, so a scanner
+# still sees every package left.
+RUN ["apk", "del", "--purge", "--no-cache", "apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout"]
 USER 65534:65534
 ENTRYPOINT ["/usr/bin/nmap"]
