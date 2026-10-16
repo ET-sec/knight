@@ -23,7 +23,7 @@ argv_by_profile:
   records: [mail_posture, --source, doh, --address, "{resolved_ip}", --url, "{osint.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}", --dkim-selectors, "{osint.dkim_selectors}"]
 forbidden_flags: []
 capabilities: []
-timeout_seconds: 600
+timeout_seconds: 300
 memory: 256m
 pids: 32
 parser: mail_posture_v1

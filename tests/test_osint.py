@@ -74,12 +74,13 @@ def test_crtsh_names_with_dates_issuers_and_wildcards():
     red = osint_parse.Redactor(KEY, "redact")
     out = osint_parse.crtsh_json_v1(fixture("crtsh_example.json"), "example.com", red)
     names = {f["value"]: f for f in out["facts"]}
-    assert set(names) == {"example.com", "www.example.com", "mail.example.com", "shop.example.net"}
+    # shop.example.net shares a certificate but sits under no listed subject: counted, not kept.
+    assert set(names) == {"example.com", "www.example.com", "mail.example.com"}
     assert names["example.com"]["wildcard"] is True and names["example.com"]["certificates"] == 2
     assert names["example.com"]["first_seen"] == "2026-01-02" and names["example.com"]["last_seen"] == "2026-08-01"
     assert names["example.com"]["issuers"] == ["Let's Encrypt"]
     assert names["mail.example.com"]["issuers"] == ["Example Trust Services, Inc."]
-    assert names["shop.example.net"]["under_subject"] is False and names["www.example.com"]["under_subject"] is True
+    assert names["www.example.com"]["under_subject"] is True and out["counts"]["outside_listed_subjects"] == 1
     assert all(f["basis"] == "derived" and f["kind"] == "name" for f in out["facts"])
     assert out["counts"]["certificates"] == 5 and out["counts"]["unparseable"] >= 5
 
@@ -327,7 +328,7 @@ def test_fetcher_stops_asking_after_429(monkeypatch, capsys):
     f = fetcher()
     asked = []
 
-    def fake_ask(host, address, q, context):
+    def fake_ask(host, address, q, context, until=None):
         asked.append(q["question"])
         return {"question": q["question"], "status": 429 if len(asked) == 2 else 200, "request_bytes": 10, "response_bytes": 0, "body_b64": ""}
 
@@ -414,7 +415,12 @@ def call(tool="crtsh", kind="domain", subject="example.com", run_id="r1"):
     return {"engagement": "lab-001", "run_id": run_id, "lane": "osint", "tool": tool, "subject_kind": kind, "subject": subject}
 
 
-def go(box, c, scope_doc, address="203.0.113.5"):
+# A global unicast IPv6 address stands in for a public endpoint: documentation ranges are refused now, and the
+# repository's secret scan keeps public IPv4 literals out of every file.
+PUBLIC = "2606:2800:220:1::1"
+
+
+def go(box, c, scope_doc, address=PUBLIC):
     return osint.execute(c, scope_doc, resolver=lambda host: box.__dict__.setdefault("resolved", []).append(host) or address, sleep=box.sleeps.append)
 
 
@@ -432,19 +438,19 @@ def test_crtsh_lookup_end_to_end(signed, box):
     box.outputs = [envelope("certificates for %.example.com", body)]
     result = go(box, call(), verified(signed))
     assert result.status == "done", result.reasons
-    assert result.facts == 4 and result.candidates == 4 and result.people == 2
+    assert result.facts == 3 and result.candidates == 3 and result.people == 2
     # One guard, open to the address the gate approved, on the egress network, for the osint lane.
-    assert box.guards[0] == ("203.0.113.5", "knight-egress", "osint") and box.guards[-1][0] == "stopped"
+    assert box.guards[0] == (PUBLIC, "knight-egress", "osint") and box.guards[-1][0] == "stopped"
     assert box.resolved == ["crt.sh"]
     cmd = box.cmds[0]
     assert ["--cap-drop", "ALL"] == cmd[cmd.index("--cap-drop"):cmd.index("--cap-drop") + 2] and "--read-only" in cmd
-    assert cmd[cmd.index("--address") + 1] == "203.0.113.5" and cmd[cmd.index("--url") + 1] == "https://crt.sh/" and cmd[cmd.index("--interval") + 1] == "12"
+    assert cmd[cmd.index("--address") + 1] == PUBLIC and cmd[cmd.index("--url") + 1] == "https://crt.sh/" and cmd[cmd.index("--interval") + 1] == "12"
     q = entries(osint.QUERY)
     assert len(q) == 1 and q[0]["sent"] is True and q[0]["status"] == "done" and q[0]["http_status"] == 200
-    assert q[0]["source"] == "crtsh" and q[0]["subject"] == "example.com" and q[0]["destination"] == "crt.sh" and q[0]["destination_address"] == "203.0.113.5"
+    assert q[0]["source"] == "crtsh" and q[0]["subject"] == "example.com" and q[0]["destination"] == "crt.sh" and q[0]["destination_address"] == PUBLIC
     assert q[0]["response_sha256"] == hashlib.sha256(body).hexdigest() and q[0]["response_bytes"] == len(body) and q[0]["request_bytes"] == 120
     found = osint.summary("lab-001")
-    assert [c["value"] for c in found["candidates"]] == ["example.com", "mail.example.com", "shop.example.net", "www.example.com"]
+    assert [c["value"] for c in found["candidates"]] == ["example.com", "mail.example.com", "www.example.com"]
     assert all(c["candidate"] is True and c["found_by"][0]["source"] == "crtsh" for c in found["candidates"])
     record = osint.records("lab-001")[0]
     assert record["facts"][0]["provenance"]["queries"][0]["response_sha256"] == q[0]["response_sha256"]
@@ -484,7 +490,7 @@ def test_an_unlisted_domain_is_withheld_in_every_spelling(signed, box):
 @needs_opa
 def test_a_person_kind_is_refused_by_the_gate_and_never_recorded(signed, box):
     result = go(box, call(kind="email", subject="jane.doe@example.com"), verified(signed))
-    assert result.status == "refused" and any("no kind names a person" in r for r in result.reasons)
+    assert result.status == "refused" and result.reasons == [osint.WITHHELD_REASON]
     assert "jane.doe@example.com" not in chain_text() and box.cmds == []
 
 
@@ -650,7 +656,7 @@ def test_list_reads_only_records_the_chain_vouches_for(signed, box):
     stray = result.record.parent / "20990101T000000000000Z-crtsh.json"
     stray.write_text(json.dumps({"facts": [{"kind": "name", "value": "planted.example.com", "candidate": True, "provenance": {"source": "crtsh"}}]}))
     assert "planted.example.com" not in json.dumps(osint.summary("lab-001"))
-    result.record.write_text(result.record.read_text().replace("shop.example.net", "evil.example.net"))
+    result.record.write_text(result.record.read_text().replace("mail.example.com", "evil.example.net"))
     with pytest.raises(osint.OsintError, match="does not match the hash"):
         osint.summary("lab-001")
 
@@ -661,7 +667,7 @@ def test_cli_lists_candidates_and_queries(signed, box, capsys):
     go(box, call(), verified(signed))
     assert cli.main(["osint", "list", "lab-001"]) == 0
     out = capsys.readouterr().out
-    assert "never targets" in out and "shop.example.net" in out and "outside the subject" in out
+    assert "never targets" in out and "mail.example.com" in out
     assert cli.main(["osint", "queries", "lab-001", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["source"] == "crtsh"
     assert_clean(out)
@@ -752,3 +758,243 @@ def test_repo_check_refuses_a_malformed_osint_source():
         errors = []
         check_repo.check_osint_source(errors, "bad", {**good, **change})
         assert errors, change
+
+
+# --- a first round of fixes --------------------------------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize("kind,subject", [
+    ("hostname", "jane.doe@mail.example"),
+    ("hostname", "Jane Doe.example.com"),
+    ("hostname", "jane_doe.example.com"),
+    ("domain", "jane.doe@example.com"),
+    ("asn", "Jane Doe"),
+])
+def test_a_person_shaped_subject_never_reaches_the_chain(signed, box, kind, subject):
+    result = go(box, call(kind=kind, subject=subject), verified(signed))
+    assert result.status == "refused" and box.cmds == [] and result.reasons == [osint.WITHHELD_REASON]
+    q = entries(osint.QUERY)[-1]
+    assert q["subject"] == osint.WITHHELD and q["reasons"] == [osint.WITHHELD_REASON]
+    assert "jane" not in chain_text().lower()
+
+
+@pytest.mark.parametrize("kind,subject", [("hostname", "jane.doe@mail.example"), ("hostname", "Jane Doe.example.com"), ("domain", "a..example.com"), ("asn", "64500x")])
+def test_subjects_of_the_wrong_shape_are_refused_before_anything_is_recorded(kind, subject):
+    with pytest.raises(osint.OsintError):
+        osint.canonical_subject(kind, subject)
+
+
+@needs_opa
+@pytest.mark.parametrize("subject", ["CORP\\jdoe", 'Jane "JJ" Doe', "Jane\tDoe"])
+def test_escaped_spellings_of_a_withheld_subject_never_reach_the_chain(signed, box, subject):
+    result = go(box, call(kind="organization", subject=subject), verified(signed))
+    assert result.status == "refused"
+    text = chain_text()
+    assert "jdoe" not in text and "JJ" not in text and "Jane" not in text
+    assert entries(osint.QUERY)[-1]["reasons"] == [osint.WITHHELD_REASON]
+
+
+@needs_opa
+def test_a_caller_written_source_or_kind_is_withheld_too(signed, box):
+    go(box, {**call(), "tool": "Jane Doe"}, verified(signed))
+    go(box, {**call(), "subject_kind": "Jane Doe", "subject": "example.com"}, verified(signed))
+    assert "Jane" not in chain_text()
+    assert [q["source"] for q in entries(osint.QUERY)] == [osint.WITHHELD, "crtsh"]
+    assert entries(osint.QUERY)[1]["subject_kind"] == osint.WITHHELD
+
+
+def _card(fn, kind=None):
+    props = [["version", {}, "text", "4.0"], ["fn", {}, "text", fn]]
+    if kind:
+        props.append(["kind", {}, "text", kind])
+    return ["vcard", props]
+
+
+def _rdap(doc, kind="domain", subject="example.com"):
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.rdap_json_v1(json.dumps(doc).encode(), subject, kind, red)
+    return out, red, dumped(out) + dumped(red.summary())
+
+
+def test_rdap_keeps_only_registered_roles():
+    doc = {"objectClassName": "domain", "ldhName": "example.com", "entities": [{"roles": ["Jane Doe jane.doe@example.org", "technical"], "vcardArray": _card("x")}]}
+    out, _, text = _rdap(doc)
+    assert "jane.doe@example.org" not in text and "Jane Doe" not in text
+    assert out["facts"][0]["contacts"][0]["roles"] == ["technical"] and out["counts"]["unknown_roles"] == 1
+
+
+def test_an_entity_is_the_registrar_only_when_that_is_its_one_role():
+    doc = {"objectClassName": "domain", "ldhName": "example.com", "entities": [{"roles": ["registrant", "registrar"], "vcardArray": _card("Jane Doe")}]}
+    out, red, text = _rdap(doc)
+    assert "Jane Doe" not in text and out["facts"][0]["registrar"] is None
+    assert red.counts["registrant/registrar name"] == 1
+
+
+@pytest.mark.parametrize("name", ["Jane Doe", "Jane.Doe", "jane-doe"])
+def test_a_network_name_or_handle_never_keeps_a_person_name(name):
+    doc = {"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "name": name, "handle": name, "type": name}
+    out, _, text = _rdap(doc, "ip_range", "198.51.100.0/24")
+    net = out["facts"][0]
+    assert net["name"] is None and net["handle"] is None and net["type"] is None and name not in text
+
+
+def test_network_names_handles_and_types_registries_write_are_kept():
+    doc = {"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "name": "EXAMPLE-NET", "handle": "NET-198-51-100-0-1", "type": "Direct Allocation"}
+    net = _rdap(doc, "ip_range", "198.51.100.0/24")[0]["facts"][0]
+    assert (net["name"], net["handle"], net["type"]) == ("EXAMPLE-NET", "NET-198-51-100-0-1", "DIRECT ALLOCATION")
+
+
+class _Drip:
+    """A reply that sends one byte every 0.2 seconds, as a hostile source can, under any socket timeout."""
+
+    status = 200
+
+    def __init__(self, blocking=None):
+        self.left = 50
+        self.blocking = blocking
+
+    def getheader(self, name):
+        return None
+
+    def _byte(self):
+        if self.blocking is not None:
+            # Blocks until the watchdog shuts the socket down, the way a real read does.
+            self.blocking.wait(10)
+            raise OSError("socket shut down")
+        import time
+
+        time.sleep(0.2)
+        self.left -= 1
+        return b"[" if self.left >= 0 else b""
+
+    def read(self, n=-1):
+        out = b""
+        while len(out) < n and (b := self._byte()):
+            out += b
+        return out
+
+    def read1(self, n=-1):
+        return self._byte()
+
+
+def _dripping(monkeypatch, blocking=None):
+    f = fetcher()
+    reply = _Drip(blocking)
+
+    class Conn:
+        def __init__(self, host, address, context):
+            self.sock = type("S", (), {"shutdown": lambda s, how: blocking.set() if blocking else None})()
+
+        def request(self, *a, **k):
+            pass
+
+        def getresponse(self):
+            return reply
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(f, "Pinned", Conn)
+    monkeypatch.setattr(f, "DEADLINE_SECONDS", 0.5)
+    return f
+
+
+@pytest.mark.parametrize("blocking", [False, True])
+def test_the_fetcher_cuts_a_dripping_reply_off_at_its_deadline_and_keeps_what_arrived(monkeypatch, blocking):
+    import threading
+    import time
+
+    f = _dripping(monkeypatch, threading.Event() if blocking else None)
+    started = time.monotonic()
+    out = f.ask("crt.sh", PUBLIC, f.questions("crtsh", "/", "domain", "example.com", [])[0], None)
+    assert time.monotonic() - started < 2
+    assert out["status"] == 200 and "took longer than" in out["error"]
+    assert out["response_bytes"] == len(base64.b64decode(out["body_b64"])) and (blocking or out["response_bytes"] >= 1)
+
+
+@needs_opa
+def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, box, monkeypatch):
+    def killed(cmd, name, timeout):
+        box.cmds.append(cmd)
+        raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
+
+    monkeypatch.setattr(osint.run, "_container", killed)
+    result = go(box, call(), verified(signed))
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "failed" and q["sent"] is True
+    box.outputs = [envelope("certificates for %.example.com", b"[]")]
+    monkeypatch.setattr(osint.run, "_container", box.container)
+    go(box, call(run_id="r2"), verified(signed))
+    assert len(box.sleeps) == 1 and box.sleeps[0] > 11
+
+
+@needs_opa
+def test_a_reply_cut_off_at_its_deadline_keeps_its_status_and_what_arrived(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"), error="the reply took longer than 60 seconds and was cut off")]
+    result = go(box, call(), verified(signed))
+    q = entries(osint.QUERY)[-1]
+    assert q["sent"] is True and q["http_status"] == 200 and q["status"] == "failed"
+    assert result.facts == 3 and "took longer" in result.reasons[0]
+
+
+@needs_opa
+def test_a_429_cut_off_still_stops_the_source(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", b"", status=429, error="the reply took longer than 60 seconds and was cut off")]
+    assert go(box, call(), verified(signed)).stopped == 429
+    assert go(box, call(), verified(signed)).status == "refused"
+
+
+@needs_opa
+def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch):
+    import threading
+    import time
+
+    def slow(cmd, name, timeout):
+        box.cmds.append(cmd)
+        time.sleep(0.3)
+        return subprocess.CompletedProcess(cmd, 0, envelope("certificates for %.example.com", b"[]"), b"")
+
+    monkeypatch.setattr(osint.run, "_container", slow)
+    s = verified(signed)
+    threads = [threading.Thread(target=go, args=(box, call(run_id=f"c{i}"), s)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(box.cmds) == 3 and len(box.sleeps) == 2 and all(w > 11 for w in box.sleeps)
+
+
+def test_a_dotted_person_name_in_a_certificate_is_counted_not_kept():
+    body = json.dumps([{"common_name": "Jane.Doe", "name_value": "Jane.Doe\nwww.example.com", "issuer_name": "O=Example CA"}]).encode()
+    out = osint_parse.crtsh_json_v1(body, "example.com", osint_parse.Redactor(KEY, "redact"))
+    assert [f["value"] for f in out["facts"]] == ["www.example.com"] and out["counts"]["outside_listed_subjects"] == 1
+    assert "jane" not in dumped(out).lower()
+
+
+def test_names_under_any_listed_subject_are_kept():
+    body = json.dumps([{"name_value": "www.example.com\nmail.example.net\nother.example.org"}]).encode()
+    out = osint_parse.crtsh_json_v1(body, "example.com", osint_parse.Redactor(KEY, "redact"), ["example.com", "mail.example.net"])
+    assert [f["value"] for f in out["facts"]] == ["mail.example.net", "www.example.com"]
+
+
+def test_tokens_and_categories_are_capped_and_the_overflow_counted(monkeypatch):
+    monkeypatch.setattr(osint_parse, "MAX_TOKENS", 5)
+    monkeypatch.setattr(osint_parse, "MAX_CATEGORIES", 3)
+    red = osint_parse.Redactor(KEY, "redact")
+    for i in range(20):
+        red.person(f"user{i}@host{i}.example.com", f"certificate email at host{i}.example.com" + "x" * 300)
+    s = red.summary()
+    assert len(s["tokens"]) == 5 and s["over_cap"]["tokens"] == 15
+    assert len(s["people_by_category"]) == 4 and s["people_by_category"][osint_parse.OTHER] == 17 and s["over_cap"]["categories"] == 17
+    assert sum(s["people_by_category"].values()) == 20
+    assert all(len(c) <= osint_parse.MAX_CATEGORY for c in s["people_by_category"])
+
+
+def test_the_docs_say_what_the_code_does():
+    design = (ROOT / "docs" / "osint.md").read_text()
+    lane = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    assert "void lookups" not in design.replace("does not count void lookups", "")
+    assert "casefolded and whitespace collapsed" in design and "casefolded and whitespace collapsed" in lane
+    assert "Google" not in lane and "the com and net, org, Google" not in design

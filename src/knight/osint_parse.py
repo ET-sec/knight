@@ -60,6 +60,11 @@ WORDS = re.compile(rf"{_WORD}(?: {_WORD}){{1,4}}")
 # What registries print in place of data they withhold; never a person, never tokenized.
 WITHHELD = re.compile(r"redact|privacy|withheld|not disclosed|data protected|masking|gdpr|non-public|contact the registrar|registrar of record|please query|^https?://", re.IGNORECASE)
 TOKEN_HEX = 12
+# Tokens and categories one reply may add; past either cap a person field is still counted, under "other".
+MAX_TOKENS = 1_000
+MAX_CATEGORIES = 32
+MAX_CATEGORY = 96
+OTHER = "other person field"
 
 
 class Redactor:
@@ -75,6 +80,7 @@ class Redactor:
         self.counts: Counter[str] = Counter()
         self.withheld = 0
         self.people: dict[str, set[str]] = {}
+        self.over_cap = {"tokens": 0, "categories": 0}
 
     def person(self, value: Any, category: str) -> dict[str, str] | None:
         """The token and category for one person-identifying value, None when dropped or withheld."""
@@ -83,12 +89,20 @@ class Redactor:
         if WITHHELD.search(value):
             self.withheld += 1
             return None
+        category = category[:MAX_CATEGORY]
+        if category not in self.counts and len(self.counts) >= MAX_CATEGORIES:
+            self.over_cap["categories"] += 1
+            category = OTHER
         self.counts[category] += 1
         if self.mode == "drop":
             return None
         normal = " ".join(value.casefold().split())
         token = "person#" + hmac.new(self._key, normal.encode("utf-8"), hashlib.sha256).hexdigest()[:TOKEN_HEX]
-        self.people.setdefault(token, set()).add(category)
+        if token not in self.people and len(self.people) >= MAX_TOKENS:
+            self.over_cap["tokens"] += 1
+            return None
+        if len(self.people.setdefault(token, set())) < 8:
+            self.people[token].add(category)
         return {"token": token, "category": category}
 
     def summary(self) -> dict[str, Any]:
@@ -96,6 +110,7 @@ class Redactor:
             "personal_data": self.mode,
             "people_by_category": dict(sorted(self.counts.items())),
             "withheld_by_source": self.withheld,
+            "over_cap": dict(self.over_cap),
             "tokens": [{"token": t, "categories": sorted(c)} for t, c in sorted(self.people.items())],
         }
 
@@ -144,8 +159,11 @@ def _issuer(dn: Any) -> str | None:
     return clean(m.group(1) or m.group(2)) if m else None
 
 
-def crtsh_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+def crtsh_json_v1(body: bytes, subject: str, red: Redactor, under: list[str] | None = None) -> dict[str, Any]:
     """Names from crt.sh's JSON reply: one fact per distinct host name, with its certificates' dates and issuers.
+
+    A name is kept only when it sits under a subject the scope lists (`under`, the subject by default). Any other
+    name, a shared certificate's or a person's name written with a dot such as Jane.Doe, is counted and not kept.
 
     An email address in a certificate is a person's and is tokenized or dropped. A subject name made of words
     could be a person's name and is treated as one. Anything else that is not a host name (markup, planted
@@ -155,7 +173,8 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
     if not isinstance(doc, list):
         raise ParseError("the crt.sh reply is not a JSON array")
     names: dict[str, dict[str, Any]] = {}
-    certs = unparseable = 0
+    certs = unparseable = outside = 0
+    roots = under or [subject]
     for entry in doc[:MAX_CERTS]:
         if not isinstance(entry, dict):
             unparseable += 1
@@ -182,6 +201,9 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
                     red.person(text, "certificate subject name")
                 else:
                     unparseable += 1
+                continue
+            if not any(_under(name, r) for r in roots):
+                outside += 1
                 continue
             if name not in names and len(names) >= MAX_NAMES:
                 continue
@@ -211,7 +233,7 @@ def crtsh_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
         }
         for name, f in sorted(names.items())
     ]
-    counts = {"certificates": certs, "names": len(facts), "unparseable": unparseable, "truncated": len(doc) > MAX_CERTS or len(names) >= MAX_NAMES}
+    counts = {"certificates": certs, "names": len(facts), "outside_listed_subjects": outside, "unparseable": unparseable, "truncated": len(doc) > MAX_CERTS or len(names) >= MAX_NAMES}
     return {"facts": facts, "counts": counts}
 
 
@@ -325,12 +347,32 @@ RDAP_STATUS = frozenset(
     "redemption period|renew period|server delete prohibited|server renew prohibited|server transfer prohibited|server update prohibited|"
     "server hold|transfer period".split("|")
 )
-# A registry handle, a network's name or type: an identifier, never prose.
-IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,63}")
+# The entity roles RDAP registers (RFC 9083 section 10.2.4). A role outside them is counted, never kept.
+RDAP_ROLES = frozenset("registrant technical administrative abuse billing registrar reseller sponsor proxy notifications noc".split())
+# A registry handle or a network's name: one identifier with no spaces. A value of letters alone in mixed or
+# lower case (Jane.Doe, jane-doe) could be a person's name and is dropped; registries write names in capitals.
+IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}")
+# The words registries use in a network's type (ARIN, RIPE NCC, APNIC, LACNIC, AFRINIC).
+NETWORK_TYPE_WORDS = frozenset(
+    "ALLOCATION ALLOCATED ASSIGNMENT ASSIGNED DIRECT REALLOCATION REALLOCATED REASSIGNMENT REASSIGNED PORTABLE NON-PORTABLE "
+    "PA PI LEGACY UNSPECIFIED AGGREGATED-BY-LIR ALLOCATED-BY-RIR ALLOCATED-BY-LIR ALLOCATED-ASSIGNED LIR-PARTITIONED "
+    "SUB-ALLOCATED ANYCAST RESERVED EARLY-REGISTRATION IANA NETWORK".split()
+)
 
 
 def _ident(value: Any) -> str | None:
-    return value if isinstance(value, str) and IDENT.fullmatch(value) else None
+    if not isinstance(value, str) or not IDENT.fullmatch(value):
+        return None
+    if not any(c.isdigit() for c in value) and value != value.upper():
+        return None
+    return value
+
+
+def _network_type(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    words = value.upper().split()
+    return " ".join(words) if words and all(w in NETWORK_TYPE_WORDS for w in words) else None
 
 
 def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[str, Any]:
@@ -339,10 +381,13 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
     if not isinstance(doc, dict):
         raise ParseError("the RDAP reply is not a JSON object")
     cls = doc.get("objectClassName")
-    registrar, contacts = None, []
+    registrar, contacts, unknown_roles = None, [], 0
     for ent in _entities(doc):
-        roles = sorted({clean(r) for r in ent.get("roles") or [] if isinstance(r, str) and clean(r)}) if isinstance(ent.get("roles"), list) else []
-        if "registrar" in roles:
+        given = [r for r in ent.get("roles") or [] if isinstance(r, str)] if isinstance(ent.get("roles"), list) else []
+        roles = sorted({r.lower() for r in given if r.lower() in RDAP_ROLES})
+        unknown_roles += len(given) - len([r for r in given if r.lower() in RDAP_ROLES])
+        # Only an entity whose one role is registrar is the registrar; any other entity's names are minimized.
+        if roles == ["registrar"]:
             registrar = registrar or _registrar(ent)
         else:
             contacts.append(_contact(ent, roles, red))
@@ -380,7 +425,7 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
             "basis": "derived",
             "handle": _ident(doc.get("handle")),
             "name": _ident(doc.get("name")),
-            "type": _ident(doc.get("type")),
+            "type": _network_type(doc.get("type")),
             "country": clean(doc.get("country")) if isinstance(doc.get("country"), str) and re.fullmatch(r"[A-Za-z]{2}", doc["country"]) else None,
             "owner": owner,
             "blocks": blocks,
@@ -388,7 +433,7 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
             "contacts": contacts,
         })
         facts += [{"kind": "address_range", "value": b, "basis": "derived", "found_in": "registry network record", "contains_subject": True} for b in blocks]
-    return {"facts": facts, "counts": {"contacts": len(contacts)}}
+    return {"facts": facts, "counts": {"contacts": len(contacts), "unknown_roles": unknown_roles}}
 
 
 # --- mail posture ----------------------------------------------------------------

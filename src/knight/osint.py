@@ -36,15 +36,18 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
+import fcntl
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -66,6 +69,9 @@ MAX_LINES = 64
 MAX_QUESTION = 300
 ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
 QUERY, FACTS, STOPPED = "osint_query", "osint_facts", "osint_source_stopped"
+# The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
+HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+ASN = re.compile(r"AS[0-9]{1,10}")
 
 
 class OsintError(Exception):
@@ -155,12 +161,20 @@ def canonical_subject(kind: str, subject: str) -> str:
     if not isinstance(subject, str) or not subject.strip() or len(subject) > MAX_SUBJECT or parse.CONTROL.search(subject):
         raise OsintError("the subject must be text of at most 253 characters with no control characters")
     if kind in ("domain", "hostname"):
-        return subject.strip().lower().rstrip(".")
+        name = subject.strip().lower().rstrip(".")
+        if not name.isascii() or len(name) > MAX_SUBJECT or not HOSTNAME.fullmatch(name):
+            raise OsintError(f"a {kind} subject is a host name: ASCII letters, digits and hyphens in dot-separated labels of at most 63 characters")
+        return name
+    if kind == "asn":
+        number = subject.strip().upper()
+        if not ASN.fullmatch(number):
+            raise OsintError("an asn subject is AS followed by its number")
+        return number
     if kind == "ip_range":
         try:
             net = ipaddress.ip_network(subject.strip(), strict=True)
         except ValueError as exc:
-            raise OsintError(f"subject {subject!r} is not an address or a range written at its network address") from exc
+            raise OsintError("an ip_range subject is an address, or a range written at its network address") from exc
         return str(net.network_address) if net.num_addresses == 1 and "/" not in subject else str(net)
     return subject.strip()
 
@@ -255,14 +269,13 @@ def wait_needed(entries: list[dict[str, Any]], tool: str, interval: float, now: 
 
 
 WITHHELD = "(not listed in the scope; withheld)"
+# What the chain says about a refused call whose subject it may not hold. Fixed text: a reason built from the
+# gate's or an exception's words could carry the subject in an escaped spelling no replace would find.
+WITHHELD_REASON = "refused before anything was asked: the subject is not one the signed scope lists under a kind the lane takes, in the shape that kind allows, so it is withheld here"
 
 
 def listed(scope: dict[str, Any], kind: str, subject: str) -> bool:
-    """Whether the signed scope lists this subject under its kind, read the way the gate reads it.
-
-    The audit chain records a subject only when this holds, so it never holds a name or an address the
-    signed scope did not already name: a refused call about anything else is recorded as withheld.
-    """
+    """Whether the signed scope lists this canonical subject under its kind, read the way the gate reads it."""
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     subjects = block.get("subjects") if isinstance(block.get("subjects"), dict) else {}
 
@@ -287,11 +300,34 @@ def listed(scope: dict[str, Any], kind: str, subject: str) -> bool:
     return key is not None and subject.strip().lower() in {x.strip().lower() for x in items(key)}
 
 
+def recordable(scope: dict[str, Any], kind: str, subject: str) -> bool:
+    """The audit chain holds a subject only when it has its kind's shape and the signed scope lists it.
+
+    The chain is append-only and can never be purged, so anything else, a person's name or address above all,
+    is recorded as withheld, with fixed reason text.
+    """
+    if kind not in KINDS:
+        return False
+    try:
+        return listed(scope, kind, canonical_subject(kind, subject))
+    except OsintError:
+        return False
+
+
+def _is_source(tool: str) -> bool:
+    try:
+        source(tool)
+    except OsintError:
+        return False
+    return True
+
+
 def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
     body = {
         "run_id": call["run_id"],
-        "source": call["tool"],
-        "subject_kind": parse.clean(call["subject_kind"][:64]),
+        # The kind and the source are the caller's words too: recorded only when they are the lane's own.
+        "source": call["tool"] if _is_source(call["tool"]) else WITHHELD,
+        "subject_kind": call["subject_kind"] if call["subject_kind"] in KINDS else WITHHELD,
         "subject": call["subject"],
         "destination": call.get("destination"),
         "destination_address": call.get("destination_address"),
@@ -307,6 +343,22 @@ def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
         **data,
     }
     return audit.append(call["engagement"], QUERY, body)
+
+
+@contextlib.contextmanager
+def source_lock(tool: str) -> Iterator[None]:
+    """One holder at a time per source, across processes, from reading the chain for the rate to recording the reply.
+
+    Without it two runs read the same last query, both decide no wait is due, and both ask at once.
+    """
+    folder = run._private_dir(run.knight_home() / "osint-locks")
+    fd = os.open(folder / f"{tool}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 # --- the fetcher's output --------------------------------------------------------
@@ -347,15 +399,23 @@ def envelopes(stdout: bytes) -> list[dict[str, Any]]:
     return out
 
 
-def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor) -> dict[str, Any]:
-    answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None and not e["error"]}
+def _listed_names(scope: dict[str, Any]) -> list[str]:
+    """The domains and hostnames the scope lists: a name found in a certificate is kept only under one of them."""
+    block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
+    subjects = block.get("subjects") if isinstance(block.get("subjects"), dict) else {}
+    return sorted({v.lower().rstrip(".") for k in ("domains", "hostnames") for v in (subjects.get(k) if isinstance(subjects.get(k), list) else []) if isinstance(v, str)})
+
+
+def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor, under: list[str] | None = None) -> dict[str, Any]:
+    # Whatever arrived is parsed, a reply cut off at its deadline included; the parser refuses what does not hold together.
+    answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None}
     if tool == "mail_posture":
         return osint_parse.mail_posture_v1(answered, subject, selectors, red)
     if not answered:
         return {"facts": [], "counts": {}}
     body = next(iter(answered.values()))
     if tool == "crtsh":
-        return osint_parse.crtsh_json_v1(body, subject, red)
+        return osint_parse.crtsh_json_v1(body, subject, red, under or [subject])
     return osint_parse.rdap_json_v1(body, subject, kind, red)
 
 
@@ -393,43 +453,35 @@ def execute(
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
-    asked = call["subject"]
 
     def refuse(reasons: list[str], status: str = "refused") -> Result:
-        # Only a subject the signed scope lists reaches the chain, in the record or in a reason.
-        if not (kind in KINDS and listed(verified_scope, kind, asked)):
-            for spelling in sorted({asked, call["subject"], asked.strip().lower().rstrip(".")} - {""}, key=len, reverse=True):
-                reasons = [r.replace(spelling, WITHHELD) for r in reasons]
-            call["subject"] = WITHHELD
         _query(call, status=status, reasons=reasons)
         result.status, result.reasons, result.queries = status, reasons, 1
         return result
 
-    if kind in KINDS:
-        try:
-            call["subject"] = canonical_subject(kind, asked)
-        except OsintError as exc:
-            return refuse([str(exc)])
+    if not recordable(verified_scope, kind, call["subject"]):
+        # Refused before the gate: the gate would refuse it too, and nothing built from the subject is written.
+        call["subject"] = WITHHELD
+        return refuse([WITHHELD_REASON])
+    call["subject"] = canonical_subject(kind, call["subject"])
     verified_scope = audit.apply_halt(verified_scope)
-    entries = chain(call["engagement"])
-    halted_status = stopped_by(entries, call["run_id"], call["tool"])
+    halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
     if halted_status is not None:
         return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
-    src: dict[str, Any] = {}
     if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
         return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"])
-    url = ""
-    if kind in KINDS:
-        try:
-            src = source(call["tool"])
-            if src.get("offline"):
-                raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
-            call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
-        except (OsintError, authorize.AuthorizationError, ValueError) as exc:
-            return refuse([str(exc)])
+    try:
+        if not _is_source(call["tool"]):
+            raise OsintError("the call names no osint source in the catalog")
+        src = source(call["tool"])
+        if src.get("offline"):
+            raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
+        call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
+    except (OsintError, authorize.AuthorizationError, ValueError) as exc:
+        return refuse([str(exc)])
     verdict = gate.ask(call, verified_scope)
-    if not verdict.allow or "destination" not in call:
-        return refuse(verdict.reasons or ["the call has no destination"])
+    if not verdict.allow:
+        return refuse(verdict.reasons)
     try:
         call["destination_address"] = resolver(call["destination"])
     except OsintError as exc:
@@ -438,11 +490,6 @@ def execute(
     if not verdict.allow:
         return refuse(verdict.reasons)
     interval = interval_seconds(src)
-    wait = wait_needed(chain(call["engagement"]), call["tool"], interval, now())
-    if wait > 0:
-        sleep(wait)
-    if audit.halted(call["engagement"]):
-        return refuse(["engagement halted by kill switch before the fetch started"], "halted")
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
     try:
         prof = profile.load(LANE, call["tool"])
@@ -460,23 +507,51 @@ def execute(
         return refuse([str(exc)], "failed")
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
-    try:
-        guard.start(call["destination_address"], guard.EGRESS_NETWORK, guard_name, call["run_id"], call["engagement"], LANE)
-    except guard.GuardError as exc:
-        return refuse([str(exc)], "failed")
-    try:
+    # From reading the chain for the rate to recording the reply, one holder per source, across processes.
+    with source_lock(call["tool"]):
+        entries = chain(call["engagement"])
+        halted_status = stopped_by(entries, call["run_id"], call["tool"])
+        if halted_status is not None:
+            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
+        wait = wait_needed(entries, call["tool"], interval, now())
+        if wait > 0:
+            sleep(wait)
         if audit.halted(call["engagement"]):
             return refuse(["engagement halted by kill switch before the fetch started"], "halted")
-        proc = run._container(run.container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], LANE, image), name, prof.timeout_seconds)
-    except run.RunError as exc:
-        return refuse([str(exc)], "failed")
-    finally:
-        guard.stop(guard_name)
-    return _finish(call, verified_scope, proc, kind, selectors, result, resolver, sleep, now, redirects)
+        try:
+            cmd = run.container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], LANE, image)
+            guard.start(call["destination_address"], guard.EGRESS_NETWORK, guard_name, call["run_id"], call["engagement"], LANE)
+        except (run.RunError, guard.GuardError) as exc:
+            return refuse([str(exc)], "failed")
+        try:
+            if audit.halted(call["engagement"]):
+                return refuse(["engagement halted by kill switch before the fetch started"], "halted")
+            try:
+                proc = run._container(cmd, name, prof.timeout_seconds)
+            except run.RunError as exc:
+                # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
+                _query(call, sent=True, status="failed", reasons=[f"the fetch was cut off: {exc}"])
+                result.status, result.reasons, result.queries = "failed", [str(exc)], 1
+                return result
+        finally:
+            guard.stop(guard_name)
+        recorded = _record(call, verified_scope, proc, result)
+    if recorded is None:
+        return result
+    envs, hashes = recorded
+    first = envs[0]
+    if call["tool"] == "rdap" and first["status"] in REDIRECTS and redirects > 0:
+        nxt = _redirect_base(first["location"])
+        if nxt is None:
+            result.status, result.reasons = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"]
+            return result
+        again = {k: call[k] for k in CALL_FIELDS}
+        return execute(again, verified_scope, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
+    return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
 
 
-def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, selectors: list[str], result: Result,
-            resolver: Callable[[str], str], sleep: Callable[[float], None], now: Callable[[], datetime], redirects: int) -> Result:
+def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back."""
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     try:
@@ -484,12 +559,12 @@ def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, s
     except parse.ParseError as exc:
         _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"])
         result.status, result.reasons, result.queries = "failed", [str(exc)], 1
-        return result
+        return None
     if not envs:
         why = f"the fetcher exited with {proc.returncode} and asked nothing"
         _query(call, status="failed", reasons=[why])
         result.status, result.reasons, result.queries = "failed", [why], 1
-        return result
+        return None
     hashes: dict[str, dict[str, Any]] = {}
     stop = None
     for env in envs:
@@ -500,6 +575,7 @@ def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, s
         if env["skipped"]:
             status, reasons = "skipped", [env["skipped"]]
         elif env["error"] or env["status"] is None:
+            # A reply cut off at its deadline keeps its status line and the bytes that arrived.
             status, reasons = "failed", [env["error"] or "no HTTP status"]
         else:
             status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
@@ -512,21 +588,19 @@ def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, s
     if stop is not None:
         audit.append(engagement, STOPPED, {"run_id": call["run_id"], "source": call["tool"], "http_status": stop})
         result.stopped = stop
-    first = envs[0]
-    if call["tool"] == "rdap" and first["status"] in REDIRECTS and redirects > 0:
-        nxt = _redirect_base(first["location"])
-        if nxt is None:
-            result.status, result.reasons = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"]
-            return result
-        again = {k: call[k] for k in CALL_FIELDS}
-        return execute(again, scope, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
-    if not any(e["status"] == 200 and e["body"] is not None and not e["error"] for e in envs):
+    return envs, hashes
+
+
+def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str, Any]], hashes: dict[str, dict[str, Any]], kind: str, selectors: list[str], result: Result) -> Result:
+    engagement = call["engagement"]
+    block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
+    if not any(e["status"] == 200 and e["body"] is not None for e in envs):
         result.status = "failed"
         result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in envs]
         return result
     red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
     try:
-        parsed = _facts(call["tool"], envs, call["subject"], kind, selectors, red)
+        parsed = _facts(call["tool"], envs, call["subject"], kind, selectors, red, _listed_names(scope))
     except parse.ParseError as exc:
         result.status, result.reasons = "failed", [f"parser refused the reply: {exc}"]
         return result
@@ -569,7 +643,7 @@ def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, s
         "record": path.name, "record_sha256": hashlib.sha256(raw).hexdigest(), "evidence_sha256": evidence,
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
     })
-    failed = [e for e in envs if e["status"] != 200]
+    failed = [e for e in envs if e["status"] != 200 or e["error"]]
     result.status = "failed" if failed and not facts else "done"
     result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in failed]
     result.facts, result.candidates, result.people, result.record = len(facts), candidates, sum(people["people_by_category"].values()), path

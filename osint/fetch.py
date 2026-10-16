@@ -15,7 +15,10 @@ endpoint, and checks the endpoint's certificate against the endpoint's name;
 the egress guard drops traffic to any other address anyway. It follows no
 redirect and sends no cookie, no API key and no User-Agent. Questions are
 spaced --interval seconds apart, and after a 403 or 429 answer it asks
-nothing more.
+nothing more. A watchdog cuts each question off at its deadline however
+slowly the source drips bytes, and the whole run stops asking once its time
+budget is spent, well before the harness's container timeout, so every
+answer that arrived is written out.
 
 Output is JSON Lines on stdout, one line per question: what was asked, when,
 the HTTP status, the bytes sent and received, and the reply body in base64.
@@ -34,12 +37,14 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from urllib.parse import quote, urlsplit
 
 MAX_BODY = 16 * 1024 * 1024  # bytes read from one reply; a larger reply is cut off and reported
-DEADLINE_SECONDS = 90  # one question, however slowly the source answers
+DEADLINE_SECONDS = 60  # one question, however slowly the source answers
+RUN_SECONDS = 240  # every question together; the profiles give the container 300
 SOCKET_SECONDS = 30  # one socket operation
 STOP = (403, 429)
 DNS_TYPES = {"MX": 15, "TXT": 16}
@@ -80,35 +85,55 @@ def questions(source: str, base: str, kind: str, subject: str, selectors: list[s
     ]
 
 
-def ask(host: str, address: str, q: dict, context: ssl.SSLContext) -> dict:
+def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float | None = None) -> dict:
+    """Ask one question. Whatever arrived before the deadline is kept: the status line and the bytes read so far."""
     body = q.get("body")
     headers = {"Accept": q["accept"], "Connection": "close"}
     if body is not None:
         headers["Content-Type"] = "application/dns-message"
         headers["Content-Length"] = str(len(body))
     sent = f"{q['method']} {q['path']} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
-    out = {"question": q["question"], "method": q["method"], "path": q["path"], "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "request_bytes": len(sent.encode()) + len(body or b"")}
+    out = {"question": q["question"], "method": q["method"], "path": q["path"], "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "request_bytes": len(sent.encode()) + len(body or b""), "status": None}
     deadline = time.monotonic() + DEADLINE_SECONDS
+    if until is not None:
+        deadline = min(deadline, until)
     conn = Pinned(host, address, context)
+    cut = threading.Event()
+
+    def watchdog() -> None:
+        # A reply that drips one byte at a time never trips the socket timeout; this ends it at the deadline.
+        cut.set()
+        if conn.sock is not None:
+            try:
+                conn.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    timer = threading.Timer(max(0.0, deadline - time.monotonic()), watchdog)
+    timer.daemon = True
+    timer.start()
+    data = bytearray()
     try:
         conn.request(q["method"], q["path"], body=body, headers=headers)
         resp = conn.getresponse()
-        data = bytearray()
-        while chunk := resp.read(65536):
+        out.update(status=resp.status, location=resp.getheader("Location"), content_type=resp.getheader("Content-Type"))
+        while chunk := resp.read1(65536):
             data += chunk
             if len(data) > MAX_BODY:
                 out["error"] = f"the reply passed {MAX_BODY} bytes and was cut off"
                 break
             if time.monotonic() > deadline:
-                out["error"] = f"the reply took longer than {DEADLINE_SECONDS} seconds and was cut off"
                 break
-        out.update(status=resp.status, location=resp.getheader("Location"), content_type=resp.getheader("Content-Type"))
-        data = bytes(data[:MAX_BODY])
-        out.update(response_bytes=len(data), body_b64=base64.b64encode(data).decode("ascii"))
     except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as exc:
-        out.update(status=None, response_bytes=0, error=f"{type(exc).__name__}: {exc}"[:300])
+        if not cut.is_set():
+            out["error"] = f"{type(exc).__name__}: {exc}"[:300]
     finally:
+        timer.cancel()
         conn.close()
+    if (cut.is_set() or time.monotonic() > deadline) and "error" not in out:
+        out["error"] = f"the reply took longer than {DEADLINE_SECONDS} seconds and was cut off"
+    data = bytes(data[:MAX_BODY])
+    out.update(response_bytes=len(data), body_b64=base64.b64encode(data).decode("ascii"))
     return out
 
 
@@ -146,13 +171,17 @@ def main(argv: list[str]) -> int:
     context = ssl.create_default_context()
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     stopped = None
+    until = time.monotonic() + RUN_SECONDS
     for n, q in enumerate(questions(a.source, a.base, a.kind, a.subject, a.selectors)):
         if stopped is not None:
             print(json.dumps({"question": q["question"], "skipped": f"the source answered HTTP {stopped}, so nothing more is asked"}), flush=True)
             continue
         if n:
             time.sleep(a.interval)
-        line = ask(a.host, a.address, q, context)
+        if time.monotonic() >= until:
+            print(json.dumps({"question": q["question"], "skipped": f"the run's {RUN_SECONDS} second budget is spent"}), flush=True)
+            continue
+        line = ask(a.host, a.address, q, context, until)
         print(json.dumps(line), flush=True)
         if line.get("status") in STOP:
             stopped = line["status"]

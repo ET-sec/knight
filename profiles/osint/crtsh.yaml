@@ -23,7 +23,7 @@ argv_by_profile:
   names: [crtsh, --source, crtsh, --address, "{resolved_ip}", --url, "{osint.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}", --dkim-selectors, "."]
 forbidden_flags: []
 capabilities: []
-timeout_seconds: 150
+timeout_seconds: 300
 memory: 256m
 pids: 32
 parser: crtsh_json_v1
