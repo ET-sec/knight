@@ -92,7 +92,11 @@ test_listed_domain_at_catalog_endpoint_allowed if A(ct)
 
 test_allowed_call_has_no_reasons if count(D(ct)) == 0
 
-test_public_destination_address_allowed if A(object.union(ct, {"destination_address": "203.0.113.5"}))
+# A global unicast IPv6 address stands in for a public endpoint: the repository's
+# secret scan keeps public IPv4 literals out of every file.
+public := "2606:2800:220:1::1"
+
+test_public_destination_address_allowed if A(object.union(ct, {"destination_address": public}))
 
 test_case_and_trailing_dot_match if A(object.union(ct, {"subject": "Example.COM.", "destination": "CRT.SH."}))
 
@@ -219,7 +223,7 @@ test_offline_source_runs_under_offline_only if O(offline_call)
 test_offline_source_names_no_destination if {
 	i := object.union(offline_call, {"destination": "rdap.arin.net"})
 	not O(i)
-	not O(object.union(offline_call, {"destination_address": "203.0.113.5"}))
+	not O(object.union(offline_call, {"destination_address": public}))
 	"source \"ranges\" works offline and reaches nothing, so its call names no destination" in OD(i)
 }
 
@@ -241,13 +245,223 @@ test_another_sources_endpoint_refused if not A(object.union(ct, {"destination": 
 
 test_non_ascii_destination_refused if not A(object.union(ct, {"destination": "crt.šh"}))
 
-test_private_and_reserved_destination_addresses_refused if {
-	every a in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "100.64.0.1", "192.168.1.1", "::1", "fd00::1", "fe80::1", "64:ff9b::a00:1", "224.0.0.1", "255.255.255.255"] {
-		not A(object.union(ct, {"destination_address": a}))
-	}
-	msg := "destination address \"169.254.169.254\" of \"crt.sh\" is not a public address, which a catalog endpoint never is"
-	msg in D(object.union(ct, {"destination_address": "169.254.169.254"}))
+# One test per entry in special_ranges: an address inside it is refused, with its reason.
+refused_address(a) if {
+	i := object.union(ct, {"destination_address": a})
+	not A(i)
+	sprintf("destination address %q of \"crt.sh\" is not a public address, which a catalog endpoint never is", [a]) in D(i)
 }
+
+test_every_special_range_has_a_test if count(gate.special_ranges) == 33
+
+# 0.0.0.0/8
+test_refuses_this_network if {
+	"0.0.0.0/8" in gate.special_ranges
+	refused_address("0.1.2.3")
+}
+
+# 10.0.0.0/8
+test_refuses_private_10 if {
+	"10.0.0.0/8" in gate.special_ranges
+	refused_address("10.0.0.5")
+}
+
+# 100.64.0.0/10
+test_refuses_shared if {
+	"100.64.0.0/10" in gate.special_ranges
+	refused_address("100.64.0.1")
+}
+
+# 127.0.0.0/8
+test_refuses_loopback_v4 if {
+	"127.0.0.0/8" in gate.special_ranges
+	refused_address("127.0.0.1")
+}
+
+# 169.254.0.0/16
+test_refuses_link_local_v4 if {
+	"169.254.0.0/16" in gate.special_ranges
+	refused_address("169.254.169.254")
+}
+
+# 172.16.0.0/12
+test_refuses_private_172 if {
+	"172.16.0.0/12" in gate.special_ranges
+	refused_address("172.16.0.1")
+}
+
+# 192.0.0.0/24
+test_refuses_protocol_assignments_v4 if {
+	"192.0.0.0/24" in gate.special_ranges
+	refused_address("192.0.0.8")
+}
+
+# 192.0.2.0/24
+test_refuses_documentation_1 if {
+	"192.0.2.0/24" in gate.special_ranges
+	refused_address("192.0.2.1")
+}
+
+# 192.31.196.0/24
+test_refuses_as112_v4 if {
+	"192.31.196.0/24" in gate.special_ranges
+	refused_address("192.31.196.1")
+}
+
+# 192.52.193.0/24
+test_refuses_amt if {
+	"192.52.193.0/24" in gate.special_ranges
+	refused_address("192.52.193.1")
+}
+
+# 192.88.99.0/24
+test_refuses_relay_6to4 if {
+	"192.88.99.0/24" in gate.special_ranges
+	refused_address("192.88.99.1")
+}
+
+# 192.168.0.0/16
+test_refuses_private_192 if {
+	"192.168.0.0/16" in gate.special_ranges
+	refused_address("192.168.1.1")
+}
+
+# 192.175.48.0/24
+test_refuses_direct_as112_v4 if {
+	"192.175.48.0/24" in gate.special_ranges
+	refused_address("192.175.48.1")
+}
+
+# 198.18.0.0/15
+test_refuses_benchmarking if {
+	"198.18.0.0/15" in gate.special_ranges
+	refused_address("198.19.0.1")
+}
+
+# 198.51.100.0/24
+test_refuses_documentation_2 if {
+	"198.51.100.0/24" in gate.special_ranges
+	refused_address("198.51.100.1")
+}
+
+# 203.0.113.0/24
+test_refuses_documentation_3 if {
+	"203.0.113.0/24" in gate.special_ranges
+	refused_address("203.0.113.5")
+}
+
+# 224.0.0.0/3
+test_refuses_multicast_and_reserved if {
+	"224.0.0.0/3" in gate.special_ranges
+	refused_address("240.0.0.1")
+}
+
+# ::/128
+test_refuses_unspecified_v6 if {
+	"::/128" in gate.special_ranges
+	refused_address("::")
+}
+
+# ::1/128
+test_refuses_loopback_v6 if {
+	"::1/128" in gate.special_ranges
+	refused_address("::1")
+}
+
+# 64:ff9b::/96
+test_refuses_nat64 if {
+	"64:ff9b::/96" in gate.special_ranges
+	refused_address("64:ff9b::a00:1")
+}
+
+# 64:ff9b:1::/48
+test_refuses_local_nat64 if {
+	"64:ff9b:1::/48" in gate.special_ranges
+	refused_address("64:ff9b:1::1")
+}
+
+# 100::/64
+test_refuses_discard if {
+	"100::/64" in gate.special_ranges
+	refused_address("100::1")
+}
+
+# 100:0:0:1::/64
+test_refuses_dummy if {
+	"100:0:0:1::/64" in gate.special_ranges
+	refused_address("100:0:0:1::1")
+}
+
+# 2001::/23
+test_refuses_protocol_assignments_v6 if {
+	"2001::/23" in gate.special_ranges
+	refused_address("2001:1::1")
+}
+
+# 2001:db8::/32
+test_refuses_documentation_v6 if {
+	"2001:db8::/32" in gate.special_ranges
+	refused_address("2001:db8::1")
+}
+
+# 2002::/16
+test_refuses_six_to_four if {
+	"2002::/16" in gate.special_ranges
+	refused_address("2002:a00:1::1")
+}
+
+# 2620:4f:8000::/48
+test_refuses_direct_as112_v6 if {
+	"2620:4f:8000::/48" in gate.special_ranges
+	refused_address("2620:4f:8000::1")
+}
+
+# 3fff::/20
+test_refuses_documentation_v6_new if {
+	"3fff::/20" in gate.special_ranges
+	refused_address("3fff::1")
+}
+
+# 5f00::/16
+test_refuses_srv6 if {
+	"5f00::/16" in gate.special_ranges
+	refused_address("5f00::1")
+}
+
+# fc00::/7
+test_refuses_unique_local if {
+	"fc00::/7" in gate.special_ranges
+	refused_address("fd00::1")
+}
+
+# fe80::/10
+test_refuses_link_local_v6 if {
+	"fe80::/10" in gate.special_ranges
+	refused_address("fe80::1")
+}
+
+# fec0::/10
+test_refuses_site_local if {
+	"fec0::/10" in gate.special_ranges
+	refused_address("fec0::1")
+}
+
+# ff00::/8
+test_refuses_multicast_v6 if {
+	"ff00::/8" in gate.special_ranges
+	refused_address("ff02::1")
+}
+
+test_refuses_limited_broadcast if refused_address("255.255.255.255")
+
+# The network functions read an IPv4-mapped address as its IPv4 address, so only the global unicast rule refuses these.
+test_refuses_ipv4_mapped_spellings if {
+	refused_address("::ffff:127.0.0.1")
+	refused_address("::ffff:10.0.0.5")
+	refused_address("::ffff:808:808")
+}
+
+test_refuses_ipv6_outside_global_unicast if refused_address("4000::1")
 
 test_destination_address_must_be_an_address if {
 	i := object.union(ct, {"destination_address": "crt.sh"})
@@ -321,7 +535,7 @@ test_malformed_osint_blocks_refused if {
 # --- the example scope -----------------------------------------------------------------------
 
 example_allows_osint_call := count({1 |
-	gate.allow with input as object.union(ct, {"destination_address": "203.0.113.5"})
+	gate.allow with input as object.union(ct, {"destination_address": public})
 		with data.scope.authorization.signature_verified as true
 		with time.now_ns as g.noon
 }) == 1

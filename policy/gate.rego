@@ -1239,22 +1239,61 @@ destination_address := a if {
 	is_ip(a)
 }
 
-# A catalog endpoint is a public service. A name that resolves to a private,
-# loopback, link-local, shared, multicast or reserved address, or to one that
-# carries another IPv4 address inside it, is refused, so a poisoned answer
-# cannot point a source at the operator's own network. 224.0.0.0/3 is
-# multicast and the reserved space above it, broadcast included.
-non_public_ranges := [
-	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3",
-	"::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+# A catalog endpoint is a public service, so its address must be globally
+# reachable. Refused: every block in the IANA IPv4 and IPv6 special-purpose
+# address registries, whether or not the registry marks it reachable
+# (documentation, benchmarking, protocol assignments, AS112, relays), plus
+# multicast, the reserved space above it and the deprecated site-local
+# block. An IPv6 address must also sit in global unicast space, which
+# refuses every other reserved block and every IPv4-mapped spelling: the
+# network functions read ::ffff:a.b.c.d as the IPv4 address itself. So a
+# poisoned answer cannot point a source at the operator's own network.
+special_ranges := [
+	"0.0.0.0/8", # this network
+	"10.0.0.0/8", # private use
+	"100.64.0.0/10", # shared address space
+	"127.0.0.0/8", # loopback
+	"169.254.0.0/16", # link local
+	"172.16.0.0/12", # private use
+	"192.0.0.0/24", # IETF protocol assignments
+	"192.0.2.0/24", # documentation
+	"192.31.196.0/24", # AS112
+	"192.52.193.0/24", # AMT
+	"192.88.99.0/24", # deprecated 6to4 relay anycast
+	"192.168.0.0/16", # private use
+	"192.175.48.0/24", # direct delegation AS112
+	"198.18.0.0/15", # benchmarking
+	"198.51.100.0/24", # documentation
+	"203.0.113.0/24", # documentation
+	"224.0.0.0/3", # multicast, reserved and limited broadcast
+	"::/128", # unspecified
+	"::1/128", # loopback
+	"64:ff9b::/96", # NAT64
+	"64:ff9b:1::/48", # local NAT64
+	"100::/64", # discard only
+	"100:0:0:1::/64", # dummy prefix
+	"2001::/23", # IETF protocol assignments, Teredo included
+	"2001:db8::/32", # documentation
+	"2002::/16", # 6to4
+	"2620:4f:8000::/48", # direct delegation AS112
+	"3fff::/20", # documentation
+	"5f00::/16", # segment routing
+	"fc00::/7", # unique local
+	"fe80::/10", # link local
+	"fec0::/10", # deprecated site local
+	"ff00::/8", # multicast
 ]
 
 osint_bad_address(a) if translated(a)
 
 osint_bad_address(a) if {
-	some r in non_public_ranges
+	some r in special_ranges
 	net.cidr_contains(r, a)
+}
+
+osint_bad_address(a) if {
+	is_ipv6(a)
+	not net.cidr_contains("2000::/3", a)
 }
 
 # --- OSINT reasons -------------------------------------------------------------
