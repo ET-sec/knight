@@ -9,6 +9,7 @@ python scripts/check_repo.py --record-renders
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import datetime as dt
 import hashlib
 import html
@@ -386,7 +387,7 @@ def check_models(errors: list[str]) -> None:
         if not isinstance(models, list):
             errors.append(f"{at} models must be a list of tables")
             continue
-        measured = [m for m in models if isinstance(m, dict) and isinstance(m.get("benchmark"), str) and m["benchmark"].strip() and m["benchmark"].strip().lower() != UNMEASURED]
+        measured = [m for m in models if isinstance(m, dict) and _measurements(m.get("benchmark"))]
         if not measured and tier.get("status") != UNFILLED:
             errors.append(f"{at} has no benchmarked model, so its status must say \"{UNFILLED}\"")
         if measured and tier.get("status") == UNFILLED:
@@ -398,6 +399,57 @@ def check_models(errors: list[str]) -> None:
             check_model(errors, f"{at} model {i + 1}", m)
 
 
+def _measurements(value: object) -> list[str]:
+    """A benchmark field's measurements, oldest first: one line, or a list of lines. "not yet benchmarked" is none."""
+    lines = value if isinstance(value, list) else [value]
+    return [x for x in lines if isinstance(x, str) and x.strip() and x.strip().lower() != UNMEASURED]
+
+
+SUITE = re.compile(r"advisor eval suite ([0-9a-f]{12})\b")
+
+
+def current_suite_id() -> str | None:
+    """The advisor evaluation's suite id for this checkout, or None when Knight's code cannot be loaded here."""
+    try:
+        spec = importlib.util.spec_from_file_location("knight_advisor_eval", ROOT / "evals" / "advisor" / "advisor_eval.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.suite_id()
+    except Exception:  # noqa: BLE001 - any failure means the suite cannot be compared here, which is a warning
+        return None
+
+
+def check_benchmark_suites(warnings: list[str]) -> None:
+    """Warn when a model's newest benchmark names an advisor eval suite other than this checkout's.
+
+    A suite id hashes the prompt, the cases and the scoring code, so a result
+    from another suite measured a different test. The old line stays: it is a
+    real measurement. A warning, never an error, since any change to the
+    advisor's code moves the id until someone measures again.
+    """
+    where = "config/models.toml"
+    try:
+        doc = tomllib.loads((ROOT / "config" / "models.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return
+    found = []
+    for name, tier in (doc.get("tier") or {}).items():
+        for m in (tier.get("models") or []) if isinstance(tier, dict) else []:
+            lines = _measurements(m.get("benchmark")) if isinstance(m, dict) else []
+            suite = SUITE.search(lines[-1]) if lines else None
+            if suite:
+                found.append((name, m.get("name"), suite.group(1)))
+    if not found:
+        return
+    current = current_suite_id()
+    if current is None:
+        warnings.append(f"{where}: the advisor eval suite id cannot be computed here, so benchmark suites were not compared")
+        return
+    for tier, model, suite in found:
+        if suite != current:
+            warnings.append(f"{where}: [tier.{tier}] {model} was benchmarked on advisor eval suite {suite}, and the suite is now {current}; measure it again and add the new line (evals/advisor/README.md)")
+
+
 def check_model(errors: list[str], at: str, m: object) -> None:
     if not isinstance(m, dict):
         errors.append(f"{at} must be a table")
@@ -405,9 +457,12 @@ def check_model(errors: list[str], at: str, m: object) -> None:
     if set(m) != MODEL_KEYS:
         errors.append(f"{at} fields: {_difference(set(m), MODEL_KEYS)}")
         return
-    for key in ("name", "license", "benchmark"):
+    for key in ("name", "license"):
         if not isinstance(m[key], str) or not m[key].strip():
             errors.append(f"{at} {key} must be text")
+    bench = m["benchmark"]
+    if not (isinstance(bench, str) and bench.strip()) and not (isinstance(bench, list) and bench and all(isinstance(x, str) and x.strip() for x in bench)):
+        errors.append(f"{at} benchmark must be text, or a list of measurements as text, oldest first")
     if not isinstance(m["parameters"], str) or not re.search(r"[0-9]", m["parameters"]):
         errors.append(f"{at} parameters must give a size, such as 8B")
     if not isinstance(m["gated"], bool):
@@ -520,6 +575,7 @@ def main() -> int:
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)
     check_models(errors)
+    check_benchmark_suites(warnings)
     check_workflows(errors)
     for w in warnings:
         print("warning:", w)

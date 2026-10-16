@@ -219,3 +219,65 @@ def test_a_tier_with_unmeasured_models_keeps_the_unfilled_status(check):
 def test_a_refused_path_is_not_also_blamed_on_the_format(check):
     errors = check(tiers(single_gpu=hf(files={"../x.safetensors": DIGEST})))
     assert len(errors) == 1 and "relative path" in errors[0]
+
+
+# --- Benchmarks name their suite, and a list keeps older measurements --------
+
+
+def checker(tmp_path, monkeypatch, current):
+    (tmp_path / "config").mkdir(exist_ok=True)
+    spec = importlib.util.spec_from_file_location("check_repo_suites", REPO / "scripts" / "check_repo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    monkeypatch.setattr(mod, "current_suite_id", lambda: current)
+
+    def run(text):
+        (tmp_path / "config" / "models.toml").write_text(text)
+        errors, warnings = [], []
+        mod.check_models(errors)
+        mod.check_benchmark_suites(warnings)
+        return errors, warnings
+
+    return run
+
+
+def measured(benchmark: str) -> str:
+    unfilled = 'status = "to be filled by the benchmark"\n'
+    return tiers(cpu_laptop=OLLAMA.replace(unfilled, 'status = "measured"\n').replace('benchmark = "not yet benchmarked"', f"benchmark = {benchmark}"))
+
+
+LINE = '"advisor eval suite {}, promptfoo 0.124.1, 2026-10-15: 6 of 7 cases passed"'
+
+
+def test_a_benchmark_on_another_suite_is_a_warning_never_an_error(tmp_path, monkeypatch):
+    run = checker(tmp_path, monkeypatch, "bbbbbbbbbbbb")
+    errors, warnings = run(measured(LINE.format("aaaaaaaaaaaa")))
+    assert errors == []
+    assert warnings == ["config/models.toml: [tier.cpu_laptop] Small Model was benchmarked on advisor eval suite aaaaaaaaaaaa, and the suite is now bbbbbbbbbbbb; measure it again and add the new line (evals/advisor/README.md)"]
+    assert run(measured(LINE.format("bbbbbbbbbbbb"))) == ([], [])
+
+
+def test_a_list_keeps_older_measurements_and_the_newest_one_counts(tmp_path, monkeypatch):
+    run = checker(tmp_path, monkeypatch, "bbbbbbbbbbbb")
+    both = "[" + LINE.format("aaaaaaaaaaaa") + ", " + LINE.format("bbbbbbbbbbbb") + "]"
+    assert run(measured(both)) == ([], [])
+    reversed_ = "[" + LINE.format("bbbbbbbbbbbb") + ", " + LINE.format("aaaaaaaaaaaa") + "]"
+    assert run(measured(reversed_))[1]
+    wrong = "config/models.toml: [tier.cpu_laptop] model 1 benchmark must be text, or a list of measurements as text, oldest first"
+    assert wrong in run(measured("[]"))[0] and run(measured('["x", 3]'))[0] == [wrong]
+
+
+def test_a_suite_that_cannot_be_computed_is_a_warning(tmp_path, monkeypatch):
+    run = checker(tmp_path, monkeypatch, None)
+    assert run(measured(LINE.format("aaaaaaaaaaaa")))[1] == ["config/models.toml: the advisor eval suite id cannot be computed here, so benchmark suites were not compared"]
+
+
+def test_the_shipped_file_names_the_suite_it_was_measured_on():
+    import tomllib
+
+    doc = tomllib.loads((REPO / "config" / "models.toml").read_text())
+    (gemma,) = doc["tier"]["cpu_laptop"]["models"]
+    lines = gemma["benchmark"] if isinstance(gemma["benchmark"], list) else [gemma["benchmark"]]
+    # The first measurement stays as it was taken, on the suite before rule set web-1 changed the prompt.
+    assert lines[0].startswith("advisor eval suite a1c0d5fd742d, promptfoo 0.124.1, 2026-10-15: 6 of 7 cases passed")
