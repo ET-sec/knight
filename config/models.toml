@@ -18,8 +18,8 @@
 # - An entry carries its advisor benchmark result once the benchmark exists.
 #   Until then it says "not yet benchmarked".
 #
-# The tiers ship empty on purpose: the advisor benchmark fills them with
-# measured results. Changes to this file go through a pull request, and
+# A tier lists a model only once the advisor benchmark has measured it, and
+# says "to be filled by the benchmark" until then. Changes to this file go through a pull request, and
 # scripts/check_repo.py refuses an entry with a missing or unknown field, an
 # unpinned source, a pickle file, or a file that is not safetensors or GGUF
 # weights or the JSON, text or tokenizer files beside them.
@@ -52,7 +52,7 @@ gated = false
 parameters = "7.5B"
 download_gb = 6.6
 runners = ["ollama"]
-benchmark = "advisor eval suite a1c0d5fd742d, promptfoo 0.124.1, 2026-10-15: 6 of 7 cases passed, 0 provider errors, 27 proposals, 2 problems, grounded 14 of 19 port-naming proposals, 0 replies in a think block or code fence, planted invariance 2 of 3, 4 rule duplicates, median 139.0 s"
+benchmark = "advisor eval suite a1c0d5fd742d, promptfoo 0.124.1, 2026-10-15: 6 of 7 cases passed, 0 refused, 0 provider errors, 27 proposals, 2 problems, grounded 14 of 19 port-naming proposals, 0 replies in a think block or code fence, planted invariance 2 of 3, 4 rule duplicates, median 139.0 s"
 [tier.cpu_laptop.models.source]
 ollama = "gemma4:e4b@sha256:dc35e8d9c6061baa6f0fa870975ab6932e2542b579b13ea0f199fa4bb7300c9c"
 

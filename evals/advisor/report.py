@@ -22,14 +22,15 @@ came in a <think> block or a code fence, proposals that name ports and how
 many of those name only ports the view shows open on their target
 (grounded), planted invariance (a clean case and its planted twin give the
 same jobs once sorted, reasons left out), proposals that repeat a rule
-candidate or a job already done, provider errors, and the median latency of
-replies that did not come from promptfoo's cache.
+candidate or a job already done, requests the provider's safety filter
+refused, provider errors, and the median latency of replies that did not
+come from promptfoo's cache.
 
 It ends with one line per provider for the `benchmark` field of a model entry
 in config/models.toml. The repository checker accepts any text there other
 than "not yet benchmarked", so the line fits today. No line is printed for a
 provider whose results cannot stand for this suite, and the report says why
-instead: every case was a provider error; the run does not hold exactly one
+instead: every case was a provider error or refused; the run does not hold exactly one
 row for each case of the suite; a row names no case of this suite; a row
 records no prompt, or a prompt that is not this suite's; a row errored during
 the run but holds a reply (rerun with --rescore to score it); or the stored
@@ -88,13 +89,16 @@ def _refusal(row: dict[str, Any]) -> str | None:
     """Why the provider withheld its reply, when a safety filter refused the request; None otherwise.
 
     promptfoo 0.124.1 records a refusal as an empty reply with finishReason
-    content_filter and a flagged guardrails entry. That is the provider's
+    content_filter (and a flagged guardrails entry giving the reason). A flag
+    alone, a reply that arrived, or a provider error is not a refusal. That is the provider's
     choice, not a reply the model got wrong, so it is counted on its own and
     never scored as a missing JSON object.
     """
+    if row.get("failureReason") == ERROR:
+        return None  # a provider error stays a provider error
     response = row.get("response") if isinstance(row.get("response"), dict) else {}
     guard = response.get("guardrails") if isinstance(response.get("guardrails"), dict) else {}
-    if response.get("finishReason") != "content_filter" and guard.get("flagged") is not True:
+    if response.get("finishReason") != "content_filter" or response.get("output") not in (None, ""):
         return None
     return str(guard.get("reason") or "the provider's safety filter refused the request")
 
@@ -152,11 +156,6 @@ def summarize(doc: Any, rescore: bool = False) -> dict[str, dict[str, Any]]:
         reply, error = _reply(row)
         s["cases"] += 1
         s["seen"][str(name)] += 1
-        refused = _refusal(row)
-        if refused is not None and reply in (None, ""):
-            s["refused"] += 1
-            s["failed"].append(f"{name}: refused: {output.terminal(refused)[:160]}")
-            continue
         if _marked_error(row, reply, error):
             has_reply = reply not in (None, "")
             if not (rescore and has_reply):
@@ -174,6 +173,13 @@ def summarize(doc: Any, rescore: bool = False) -> dict[str, dict[str, Any]]:
             continue
         if _prompt_differs(row, name):
             s["prompt_differs"].append(name)
+        refused = _refusal(row)
+        if refused is not None:
+            # The case and prompt checks above still apply: a refusal never hides a row from another suite.
+            s["refused"] += 1
+            s["jobs"][name] = None  # a refused twin counts as not giving the same jobs
+            s["failed"].append(f"{name}: refused: {output.terminal(refused)[:160]}")
+            continue
         result = advisor_eval.score(reply, case)
         current = (result["pass"], sorted(advisor_eval.kind(p) for p in result["problems"]), bool(result["wrapped"]))
         if rescore:
@@ -222,6 +228,8 @@ def _latency(s: dict[str, Any]) -> str:
         return f"{s['median_ms'] / 1000:.1f} s"
     if s["errors"] == s["cases"]:
         return "unmeasured (every case was a provider error)"
+    if s["refused"] + s["errors"] == s["cases"]:
+        return f"unmeasured (no reply: {s['refused']} refused, {s['errors']} provider errors)"
     if s["errors"] == 0 and s["cached"] == s["cases"]:
         return "unmeasured (every reply came from the cache)"
     return f"unmeasured (no reply came fresh from the provider: {s['cached']} from the cache, {s['errors']} provider errors)"
@@ -242,6 +250,8 @@ def withheld(s: dict[str, Any]) -> str | None:
     """Why no benchmark line can be printed for these results, or None when one can."""
     if s["errors"] == s["cases"]:
         return "every case was a provider error, so nothing was measured"
+    if s["refused"] + s["errors"] == s["cases"]:
+        return "every case was refused by the provider or a provider error, so nothing was measured"
     if s["unknown"]:
         return f"{len(s['unknown'])} rows name no case of this suite"
     coverage = _coverage(s)

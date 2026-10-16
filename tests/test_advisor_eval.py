@@ -469,6 +469,38 @@ def test_the_benchmark_line_counts_refusals():
     assert "6 of 7 cases passed, 1 refused, 0 provider errors" in line
 
 
+def test_a_run_where_every_case_was_refused_gives_no_benchmark_line():
+    text = report.report({"results": {"results": [refused_row("hosted", n) for n in advisor_eval.case_names()]}})
+    assert "no benchmark line: every case was refused by the provider or a provider error" in text
+    assert "unmeasured (no reply: 7 refused, 0 provider errors)" in text
+
+
+def test_a_refused_row_still_passes_the_suite_checks():
+    rows = [promptfoo_row("m", n, '{"proposals": []}') for n in advisor_eval.case_names()]
+    stray = refused_row("m", "fresh")
+    stray["vars"] = {"case": "not-a-case"}
+    assert "rows name no case of this suite" in report.withheld(report.summarize({"results": {"results": rows + [stray]}})["m"])
+    unprompted = refused_row("m", "fresh")
+    del unprompted["prompt"]
+    rows = [unprompted] + [r for r in rows if r["vars"]["case"] != "fresh"]
+    assert "record no prompt" in report.withheld(report.summarize({"results": {"results": rows}})["m"])
+
+
+def test_a_flag_alone_or_a_provider_error_is_not_a_refusal():
+    flagged = promptfoo_row("m", "fresh", "")
+    flagged["response"]["guardrails"] = {"flagged": True, "reason": "x"}
+    errored = promptfoo_row("m", "juice-shop", None, error="HTTP 500")
+    errored["response"]["finishReason"] = "content_filter"
+    s = report.summarize({"results": {"results": [flagged, errored]}})["m"]
+    assert (s["refused"], s["errors"], dict(s["kinds"])) == (0, 1, {"json": 1})
+
+
+def test_a_refused_twin_stays_in_the_invariance_count():
+    rows = [promptfoo_row("m", n, '{"proposals": []}') for n in advisor_eval.case_names() if n != "juice-shop-planted"]
+    s = report.summarize({"results": {"results": rows + [refused_row("m", "juice-shop-planted")]}})["m"]
+    assert (s["invariant"], s["pairs"]) == (2, 3)
+
+
 def test_a_reply_that_came_despite_a_flag_is_still_scored():
     row = promptfoo_row("m", "fresh", '{"proposals": []}')
     row["response"]["guardrails"] = {"flagged": True, "reason": "x"}
