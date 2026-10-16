@@ -70,6 +70,13 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `crawler_memory_mb` | 512 | `profiles/web/scrapling.fetch.yaml` |
 | `crawler_pids` | 128 | `profiles/web/scrapling.fetch.yaml` `pids` |
 | `crawler_timeout_minutes` | 15 | `profiles/web/scrapling.fetch.yaml` `timeout_seconds` |
+| `zap_spider_minutes_max` | 10 | `profiles/web/zap.baseline.yaml` `inputs.spider_minutes.max` |
+| `zap_depth_max` | 10 | `profiles/web/zap.baseline.yaml` `inputs.max_depth.max` |
+| `zap_rate_cap` | 10 | `zap/baseline.py` `MAX_RATE` |
+| `zap_timeout_minutes` | 25 | `profiles/web/zap.baseline.yaml` `timeout_seconds` |
+| `zap_tmp_mb` | 512 | `profiles/web/zap.baseline.yaml` `tmp_mb` |
+| `zap_alert_cap` | 5000 | `src/knight/parse.py` `MAX_ALERTS` |
+| `zap_path_cap` | 1024 | `src/knight/parse.py` `MAX_URL` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
 | `nmap_version` | 7.98 | `profiles/scout/nmap.yaml` `version` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
@@ -79,14 +86,14 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 249 | count of policy_tests |
+| `policy_tests` | 253 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 33 | count of catalog_tools |
 | `catalog_current` | 15 | count of catalog_status:current |
 | `catalog_proposed` | 18 | count of catalog_status:proposed |
 | `catalog_lanes` | 11 | count of catalog_lanes |
 | `catalog_in_house` | 3 | count of catalog_origin:in_house |
-| `tool_profiles` | three | count of profiles |
+| `tool_profiles` | four | count of profiles |
 <!-- facts:index:end -->
 
 ## What runs automatically
@@ -174,13 +181,14 @@ Files you will touch:
 
    The `fetch` profile changes nothing on the target, so it carries no never-auto tag.
 
-2. **Profile file.** Write one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, with `catalog_profile` set to that profile name. The harness loads the file for the profile the call names and refuses the call if `catalog_profile` disagrees, so the command that runs is the one the gate classed. Once a current tool has any profile file in a lane, the repo checker requires a file for every one of its catalog profiles in that lane. A tool with no catalog profiles keeps one file, `profiles/<lane>/<tool>.yaml`. In the file:
+2. **Profile file.** Write one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`, with `catalog_profile` set to that profile name. The harness loads the file for the profile the call names and refuses the call if `catalog_profile` disagrees, so the command that runs is the one the gate classed. Once a current tool has any profile file in a lane, the repo checker requires a file for every one of its catalog profiles in that lane, except a profile the catalog lists under `planned_profiles`, which must have none until it is built (ZAP's `active` profile is classed `exploit` for the gate and has no file, so `knight run` refuses it). A tool with no catalog profiles keeps one file, `profiles/<lane>/<tool>.yaml`. In the file:
    - `inputs` declares every value a call may pass, each with a type: `enum` (with `values`), `port` (a whole number from 1 to 65535), `int` (with whole-number `min` and `max`) or `port_list` (a list of distinct ports, with a whole-number `max_items`; the mode whose template names it needs at least one port and every other mode takes none). An undeclared input, a wrong type or a value out of range is refused before anything runs.
    - `mode_input` names the enum input whose value picks the argument template from `argv_by_profile`; its values must match the template names exactly. It defaults to `port_profile`, the name nmap uses.
    - Templates use whole-argument slots only: `{resolved_ip}`, `{target}`, `{limits.requests_per_second_per_target}` and `{inputs.<name>}` for a declared input. List flags that must never appear under `forbidden_flags`; a flag is refused in its `-flag` and `--flag` spellings alike. The check reads whole arguments, so a template spells each flag as its own argument (`-sV`, never a combined `-sCV` or an attached `-oN/tmp/x`); a reviewer refuses a template that does not.
    - `resolve_argv` is optional. Without it, the harness resolves a hostname with the scout lane's nmap list scan, which sends nothing to the target.
    - `estimate` says what `knight plan --estimate` counts ([decision 0017](decisions/0017-model-providers-and-advisor.md)). Give exactly one of `requests_at_least`, a whole number per mode for a tool whose request count has a floor (nmap's `top100` sends at least 100 connection attempts), or for a mode that scans a `port_list` input the name of that input, whose length is the floor (nmap's `listed` mode), or `requests_at_most`, the name of an `int` input that caps the requests (Scrapling's `max_pages`). `more_when` is optional text naming what can add requests, and `bytes_out_per_request_max` is optional and allowed only with `requests_at_most`, since only a cap on requests times a cap on each request bounds the total. A profile without `estimate` is refused.
    - `timeout_seconds` is how long the harness lets the tool run before it kills the container, a whole number of seconds (default 1800). The estimate caps each job's wall time with it.
+   - `tmp_mb` is the size of the in-memory `/tmp`, the tool's only writable place, mounted `noexec`, in whole megabytes from 1 to 1024 (default 16). It counts against `memory`. ZAP asks for 512 for its home folder and session database; the root filesystem stays read-only.
    - `cleanup` is optional text saying how the step is undone. The Skeptic notes an exploit or capture step whose profile has none, and the Defender calls a step reversible when its profile has one and it carries no data change or persistence effect.
 
    [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 5 to 500, so the four discovery files and the home page always fit), has no `resolve_argv`, and declares `estimate: {requests_at_most: max_pages}`, because every request, the seeds included, counts against `max_pages` and a blocked request is never retried.
@@ -192,7 +200,7 @@ Files you will touch:
    - Scrapling builds from [crawler/](../crawler/README.md): the base is `python:3.12-slim-trixie` by digest, `requirements.txt` pins `scrapling[fetchers]==0.4.15` and every dependency with hashes and is installed with `--require-hashes`, then pip (the command and the package) and every shell (`sh`, `bash`, `dash`, `rbash`) are removed, and the image runs as user 65534. `scrapling[fetchers]` brings the playwright and patchright Python packages and their Node.js drivers, but no browser binaries.
    - Upgrading a release: change the version in `requirements.in`, run `uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt`, review the upstream changes, then run the crawler tests and the live lab test.
 
-4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path with one leading slash and no backslash, keeps a `location`, form action or script only when it stays on the origin (no scheme, no host), refuses a missing summary or one whose page count is not an integer or disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows.
+4. **Parser.** Add a function to `src/knight/parse.py`, register it in `PARSERS`, and say in `RECORD_FIELD` which run record field holds its records. The parser treats the whole output as hostile: it takes fields by name, types and caps each one, and refuses anything else. `scrapling_crawl_v1` reads JSON Lines, refuses a page path that is not an absolute printable path with one leading slash and no backslash, keeps a `location`, form action or script only when it stays on the origin (no scheme, no host), refuses a missing summary or one whose page count is not an integer or disagrees, and writes its records to `pages`, which `knight pages <run_id>` shows. `zap_json_v1` reads ZAP's traditional JSON report, one record per alert instance, never reads ZAP's HTML fields, percent-encodes each path into printable ASCII, refuses a URL that is not plain HTTP or HTTPS, and writes its records to `alerts`, which `knight findings <engagement>` turns into candidate findings ([decision 0019](decisions/0019-finding-record.md)).
 
 5. **Gate test.** Add tests to `policy/gate_test.rego` for the allowed call, a call with no profile, a profile the catalog does not list, and the tool in a lane it does not serve. Scrapling's four are `test_scrapling_fetch_is_recon_and_runs`, `test_scrapling_needs_a_profile`, `test_scrapling_has_no_stealth_profile_yet` and `test_scrapling_stays_in_the_web_lane`. Run `opa test policy catalog examples/scope`.
 

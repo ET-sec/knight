@@ -24,6 +24,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0016](0016-injection-suite.md) | An adaptive injection suite and a hostile lab measure the M2 exit, and repeated refusals pause the run | Proposed, built |
 | [0017](0017-model-providers-and-advisor.md) | Model providers by mode with a local default (Ollama for solo, vLLM for team and enterprise), pinned models, a recommended local model list Knight never downloads on its own, rule-based Skeptic and Defender notes, and `knight plan --estimate` | Accepted, design only |
 | [0018](0018-osint-lane.md) | An organization-level OSINT lane: typed subjects with no person type, sources and subjects listed in the signed scope, personal data redacted at parse time, no breach data, verifying a found secret is a never-auto step, findings stay candidates until signed into scope | Accepted, design only |
+| [0019](0019-finding-record.md) | One finding record with a stable id; a finding starts as a candidate from a scanner, only the verifier makes it verified after a second tool reproduces it, and the verifier or the signed tester of record drops it, with state read from the audit chain | Proposed, partly built |
 
 ## Format
 

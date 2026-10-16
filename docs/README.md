@@ -1,6 +1,6 @@
 # Knight documentation
 
-Status: partly built. The policy gate, scope and approval signing, batch approvals, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile and the Scrapling fetch crawl in the web lane, the audit chain and halt, the attack graph and the selector (`knight plan`) run today, and the rest is design; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
+Status: partly built. The policy gate, scope and approval signing, batch approvals, `knight doctor`, the bundled lab, `knight run` for the nmap scout profile, the Scrapling fetch crawl and the ZAP baseline scan in the web lane, candidate findings (`knight findings`), the audit chain and halt, the attack graph and the selector (`knight plan`) run today, and the rest is design; the milestone table in the [roadmap](roadmap.md) is the record of what is built.
 
 ## Read in this order
 

@@ -1,6 +1,6 @@
 # web lane
 
-Status: Scrapling `fetch` built and tested; the other tools are design. ZAP, Playwright and Scrapling have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. Burp, schemathesis, graphql-cop, grpcurl and a built-in replay tool are listed as `proposed`, so the gate refuses them. The Scrapling crawl runs today through `knight run`: profile [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml), image built from [crawler/](../../crawler/README.md), parser `scrapling_crawl_v1` in [src/knight/parse.py](../../src/knight/parse.py), and `knight pages <run_id>` for what it found. ZAP and Playwright profiles and parsers are planned (roadmap milestone M3) and do not run yet.
+Status: Scrapling `fetch` and ZAP `baseline` built and tested; the other tools are design. ZAP, Playwright and Scrapling have `status: current` in the tool catalog ([catalog/tools.yaml](../../catalog/tools.yaml)), which the gate reads. Burp, schemathesis, graphql-cop, grpcurl and a built-in replay tool are listed as `proposed`, so the gate refuses them. The Scrapling crawl runs today through `knight run`: profile [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml), image built from [crawler/](../../crawler/README.md), parser `scrapling_crawl_v1` in [src/knight/parse.py](../../src/knight/parse.py), and `knight pages <run_id>` for what it found. The ZAP baseline runs the same way: profile [profiles/web/zap.baseline.yaml](../../profiles/web/zap.baseline.yaml), image built from [zap/](../../zap/Dockerfile), parser `zap_json_v1`, and `knight findings <engagement>` for the candidate findings it gave ([decision 0019](../decisions/0019-finding-record.md)). ZAP's `active` profile and Playwright are planned (roadmap milestone M3) and do not run yet.
 
 ## What this lane tests
 
@@ -12,13 +12,46 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 ### ZAP
 
-**What it does.** Spidering, passive scanning and active scanning of web apps and APIs. Version 2.17.0 is the current stable release, under the Apache 2.0 license; since September 2024 it is branded "ZAP by Checkmarx", with Checkmarx employing the project leaders and the project staying open source [1][2][3]. It has a REST API that needs a key for actions, and an Automation Framework driven by one YAML Ain't Markup Language (YAML) file [4][5]. Packaged Docker scans include baseline (spider plus passive checks, no attacks), full (spider plus active scan) and API (active scan from an OpenAPI or GraphQL definition) [5]. Each alert in the JavaScript Object Notation (JSON) report has `pluginid`, `alert`, `riskcode`, `confidence`, `uri`, `method`, `param`, `attack`, `evidence`, `cweid` and `wascid` [6].
+**What it does.** Spidering, passive scanning and active scanning of web apps and APIs. Version 2.17.0, the one Knight pins, is the current stable release, under the Apache 2.0 license; since September 2024 it is branded "ZAP by Checkmarx", with Checkmarx employing the project leaders and the project staying open source [1][2][3]. It has a REST API that needs a key for actions, and an Automation Framework driven by one YAML Ain't Markup Language (YAML) file [4][5]. Packaged Docker scans include baseline (spider plus passive checks, no attacks), full (spider plus active scan) and API (active scan from an OpenAPI or GraphQL definition) [5]. Each alert in the JavaScript Object Notation (JSON) report has `pluginid`, `alert`, `riskcode`, `confidence`, `uri`, `method`, `param`, `attack`, `evidence`, `cweid` and `wascid` [6].
 
 **Why this one.** Among the free scanners reviewed, it is the only one with an active scan engine, an API and a stable report format, and it is maintained by paid core developers. Burp Suite Community Edition has no scanner [7]. Nikto and wapiti are narrower.
 
 **Gate class.** Set per profile in the catalog. ZAP's own docs warn that active scanning "is an attack on those targets" [8]. The `baseline` profile (spider plus passive checks) is class `scan` and runs without approval. The packaged full and API scans run under the `active` profile, class `exploit`, because they send attack payloads and can change data; each needs a signed approval for the exact call or a batch approval over a plan; for a planned call, a standing approval in the signed scope at autonomy level `standing` or `autonomous`, or level `autonomous` itself, also covers it. The catalog tags `active` with the never-auto effect `data_change`, so it still needs a signature at every level unless the scope allows `data_change` by name.
 
-**Typed action and parsed fields.**
+**What runs today: the `baseline` profile.** [profiles/web/zap.baseline.yaml](../../profiles/web/zap.baseline.yaml) runs ZAP 2.17.0 in an image Knight builds from [zap/](../../zap/Dockerfile). The base is ZAP's own image pinned by the digest of its multi-platform index, which lists `linux/amd64` and `linux/arm64`, so the same line builds on an Apple Silicon Mac and on an x86 CI runner. The entrypoint is Knight's wrapper, [zap/baseline.py](../../zap/baseline.py); no shell runs, and the build removes every shell, pip, curl, wget, netcat, the bundled Firefox, the Webswing desktop and the add-ons that attack or reach out: active scan rules, fuzzer, brute force, out-of-band callbacks, the AJAX spider and its browser drivers, script runners and the heads-up display. The call home add-on stays because ZAP will not start without it; `-silent` turns it off and the egress guard drops anything it would send. With no active scan rules in the image, the baseline cannot attack even if its API were asked to.
+
+| Input | Type | Default | Meaning |
+|-------|------|---------|---------|
+| `scheme` | enum: `http`, `https` | `http` | Picks the argument template (`mode_input`) |
+| `port` | port, 1 to 65535 | 80 | The one port scanned |
+| `spider_minutes` | whole number, 1 to 10<!--fact:zap_spider_minutes_max--> | 2 | How long the spider may run |
+| `max_depth` | whole number, 1 to 10<!--fact:zap_depth_max--> | 5 | How many links deep the spider follows |
+
+How a scan runs:
+
+- The target is the call's target, which the gate approved; there is no URL input. The wrapper writes a hosts file that maps that name to the address the gate approved and hands it to Java (`jdk.net.hosts.file`), so ZAP sends the in-scope name as the `Host` header and resolves nothing else. The egress guard drops traffic to any other address and drops DNS.
+- ZAP runs in protected mode with one context holding only this origin. Its API listens on the loopback address with a key made for the run.
+- A ZAP rate limit rule holds requests to the scope's `limits.requests_per_second_per_target`, capped at 10<!--fact:zap_rate_cap--> a second whatever the scope says. If ZAP does not keep the rule, nothing is scanned.
+- The spider reads `robots.txt` and `sitemap.xml`, follows links and GET forms, and never submits a form with POST, so the baseline changes nothing on the target. It identifies itself as `knight-zap (authorized security test)`.
+- After the spider, the wrapper waits up to five minutes for the passive scanner, then prints ZAP's traditional JSON report on standard output and a one-line summary (spider progress, whether it stopped at its time limit, messages seen, passive backlog) on standard error. Both are stored as evidence. A target that never answers fails the call.
+- The passive rule "ZAP is Out of Date" (10116) is off, because it describes the scanner, not the target.
+- Container: non-root user 65534, every capability dropped, read-only root and no new privileges, with a memory limit of 2,048 MB, a limit of 512 processes and a timeout of 25<!--fact:zap_timeout_minutes--> minutes. ZAP needs a writable home for its configuration and session database, so this profile asks for a 512<!--fact:zap_tmp_mb--> MB in-memory `/tmp` (`tmp_mb`), still `noexec`, which counts against the memory limit; the Java heap is capped at 1 GB.
+
+**What it records.** The parser `zap_json_v1` gives one record per alert instance: plugin id, alert reference, name, risk and confidence as ZAP reported them, CWE and WASC ids, scheme, host, port, path, method, parameter, attack and evidence. It never reads ZAP's HTML fields (description, solution, reference, other information), so no record holds markup. Every text field is stripped of control and format characters and capped at 256<!--fact:field_cap--> characters; each path is percent-encoded into printable ASCII, cut at 1,024<!--fact:zap_path_cap--> characters and marked when cut. A URL that is not plain HTTP or HTTPS, carries a user name or password, or names a host that is not a DNS name or an IP address refuses the whole report, as does any code out of range or field of the wrong type, or more than 5,000<!--fact:zap_alert_cap--> instances. A report about a host other than the call's target is not used.
+
+**Findings.** `knight findings <engagement> [--status candidate] [--json]` turns the alerts in run records the audit chain vouches for into candidate findings ([decision 0019](../decisions/0019-finding-record.md), [schemas/finding.schema.json](../../schemas/finding.schema.json)). Each has a stable id, its sources (run, chain entry, record and evidence hashes), the CWE, the OWASP Top 10 2021 categories that list that CWE, and the ZAP plugin id. The verifier will make them `verified` or `dropped`.
+
+A baseline of the lab:
+
+```sh
+echo '{"engagement":"lab-001","run_id":"z1","lane":"web","tool":"zap","profile":"baseline","target":"juice-shop.lab.test","inputs":{"scheme":"http","port":3000,"spider_minutes":1,"max_depth":3}}' > /tmp/zap.json
+knight run --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/zap.json
+knight findings lab-001
+```
+
+The live lab test (`test_a_real_baseline_of_the_lab_gives_candidate_findings`) gave 15 alert instances and 15 candidate findings in 36 seconds on an Apple Silicon Mac: Content Security Policy header not set (medium), cross-domain misconfiguration (medium, CWE-264, A01:2021) and modern web application (informational).
+
+**The `active` profile (design).** The typed action below is the design for the active profile and is not built. The catalog lists `active` under `planned_profiles`, so it has no profile file and `knight run` refuses it even with an approval.
 
 ```yaml
 action: zap.scan
@@ -179,7 +212,7 @@ graphql-cop runs 12 checks for common GraphQL misconfigurations, such as introsp
 
 ## Swapping a tool
 
-A tool profile is a YAML file that fixes how a tool runs, one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`. [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml) is the one that runs today, and [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The ZAP example below is a design sketch in an older format.
+A tool profile is a YAML file that fixes how a tool runs, one file per catalog profile at `profiles/<lane>/<tool>.<profile>.yaml`. [profiles/web/scrapling.fetch.yaml](../../profiles/web/scrapling.fetch.yaml) and [profiles/web/zap.baseline.yaml](../../profiles/web/zap.baseline.yaml) run today, and [maintenance.md](../maintenance.md#attaching-a-tool) walks through every field. The ZAP `active` example below is a design sketch in an older format.
 
 ```yaml
 id: zap.api
