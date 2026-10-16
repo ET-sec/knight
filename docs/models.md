@@ -13,7 +13,7 @@ Two things in this file are not Knight's call and never will be:
 
 ## Providers by mode and what setup fills in
 
-[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults. Each one is a single setting you can change in `knight.toml`. Built today: the advisor with Ollama (local) and Anthropic (hosted) behind `[advisor]` in `knight.toml` ([Turning on the advisor](#turning-on-the-advisor)); setup detection, the other providers and the recommended list's entries are not built yet.
+[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults. Each one is a single setting you can change in `knight.toml`. Built today: the advisor with Ollama (local) and Anthropic (hosted) behind `[advisor]` in `knight.toml` ([Turning on the advisor](#turning-on-the-advisor)); setup detection and the other providers are not built yet.
 
 | Mode | Filled in by default | Offered at setup | Also works |
 |------|----------------------|------------------|------------|
@@ -187,7 +187,7 @@ Develop and check the advisor against a local model first.
 ### Gemma 4 E4B through Ollama
 
 1. Pull the model on the machine that runs Ollama: `ollama pull gemma4:e4b`. Knight never pulls a model itself.
-2. Note its digest from `ollama list` (or `curl -s http://127.0.0.1:11434/api/tags`) if you want Knight to refuse other weights under the same tag.
+2. If you want Knight to refuse other weights under the same tag, read the model's digest from Ollama's model list (`curl -s http://127.0.0.1:11434/api/tags`) and pin it as `digest`. The measured entry in [config/models.toml](../config/models.toml) names the digest it was measured with; check that yours matches before you pin it.
 3. Set the advisor in `knight.toml`, or in a copy you pass with `--config`:
 
    ```toml
