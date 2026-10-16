@@ -4,8 +4,11 @@ Given the same inputs, `make` returns the same plan, byte for byte, on any
 machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
 signed scope, the attack graph, the jobs already done, the planner weights in
 `config/knight.toml`, the rule version and the advisor's proposals. No model
-chooses anything here: the advisor is not built yet, so it is off and its
-proposals are an empty list, recorded like every other input.
+chooses anything here. The advisor is off unless `[advisor]` in knight.toml
+names a provider; when it is on, `make` asks it once (src/knight/consult.py),
+and the proposals it accepted are recorded like every other input and scored
+by the same formula as rule candidates. With the advisor off they are an
+empty list and a plan is what it was before the advisor existed.
 
 Every number is an exact decimal. Each factor is rounded to six places before
 it is multiplied, and the product is rounded again, so anyone can recompute a
@@ -50,6 +53,13 @@ FORMAT = "knight-plan/1"
 RULES = "scout-2"
 ADVISOR = "off"
 ORIGINS = {"rule": 0, "advisor": 1}
+# The advisor's limits (docs/how-knight-decides.md, "The advisor's limits"); advisor.py reads them from here.
+ADVISOR_MAX_PROPOSALS = 5
+ADVISOR_WHY_MAX = 200
+ADVISOR_KEYS = {"n", "lane", "tool", "profile", "ref", "target", "inputs", "cost_key", "why"}
+# Audit chain entries for an advisor call change no fact a plan is made from.
+ADVISOR_ENTRIES = ("advisor_call", "advisor_reply")
+NAME = re.compile(r"[a-z0-9_-]{1,64}")
 SIX = Decimal("0.000001")
 # One explicit arithmetic context, so no caller's decimal settings can change a score.
 CONTEXT = Context(prec=28, rounding=ROUND_HALF_EVEN)
@@ -360,13 +370,11 @@ def _score(target: str, sc: dict[str, Any], w: dict[str, Any]) -> tuple[Decimal,
 
 
 def compute(recorded: dict[str, Any]) -> dict[str, Any]:
-    """The ranked candidates for recorded inputs. A pure function: no clock, no files, no network."""
-    if recorded.get("advisor_proposals"):
-        raise PlanError("the advisor is not built; a plan cannot hold advisor proposals yet")
+    """The ranked candidates for recorded inputs, the advisor's accepted proposals among them. A pure function: no clock, no files, no network."""
     try:
         with localcontext(CONTEXT):
             nodes = (recorded.get("graph") or {}).get("nodes") or []
-            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [])
+            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [])
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -374,7 +382,75 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
         raise PlanError(f"a score cannot be held at six decimal places: {exc}") from exc
 
 
-def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]]) -> dict[str, Any]:
+def _advisor_target(target: Any, sc: dict[str, Any]) -> str | None:
+    """Why a recorded advisor proposal's target is not one the scope allows as a single host, or None."""
+    if not isinstance(target, str) or not target.isascii() or "/" in target or _single_host_problem(target) is not None:
+        return "is not a single host name or IP address"
+    if graph.canonical_target(target) != target:
+        return "is not in canonical form"
+    resolved = sc.get("resolved")
+    if _matches(target, sc.get("excluded") or [], resolved):
+        return "is excluded by the scope"
+    if _matches(target, sc.get("flagged_decoys") or [], resolved):
+        return "is flagged as a decoy by the scope"
+    if not _matches(target, [t for t in sc.get("targets") or [] if isinstance(t, str)]):
+        return "is outside the scope"
+    return None
+
+
+def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any]) -> list[dict[str, Any]]:
+    """Candidates from the advisor's recorded proposals, scored by the same formula and factors as rule candidates.
+
+    The proposals were checked against the view, the menu and the profiles
+    when they were taken in (advisor.intake). Here, with no files, each is
+    checked again for everything the plan itself can see: its shape, a target
+    the scope allows, and a cost the weights hold. A recording that fails is
+    refused, never planned around.
+    """
+    if not isinstance(proposals, list) or len(proposals) > ADVISOR_MAX_PROPOSALS:
+        raise PlanError(f"the advisor's proposals must be a list of at most {ADVISOR_MAX_PROPOSALS}")
+    rows, numbers = [], set()
+    for p in proposals:
+        if not isinstance(p, dict) or set(p) != ADVISOR_KEYS:
+            raise PlanError(f"a recorded advisor proposal must hold exactly {sorted(ADVISOR_KEYS)}")
+        n, lane, tool, prof, target, inputs, cost_key, why = (p[k] for k in ("n", "lane", "tool", "profile", "target", "inputs", "cost_key", "why"))
+        if type(n) is not int or not 1 <= n <= ADVISOR_MAX_PROPOSALS or n in numbers:
+            raise PlanError(f"advisor proposal number {n!r} must be a whole number from 1 to {ADVISOR_MAX_PROPOSALS}, used once")
+        numbers.add(n)
+        if not all(isinstance(x, str) and NAME.fullmatch(x) for x in (lane, tool)) or not (prof is None or (isinstance(prof, str) and NAME.fullmatch(prof))):
+            raise PlanError(f"advisor proposal {n} names a lane, tool or profile that is not a plain name")
+        why_not = _advisor_target(target, sc)
+        if why_not:
+            raise PlanError(f"advisor proposal {n} names a target that {why_not}")
+        if not isinstance(inputs, dict) or not isinstance(why, str) or len(why) > ADVISOR_WHY_MAX:
+            raise PlanError(f"advisor proposal {n} needs inputs as a mapping and a reason of at most {ADVISOR_WHY_MAX} characters")
+        if not isinstance(cost_key, str) or not COST_KEY.fullmatch(cost_key) or not cost_key.startswith(f"{lane}/{tool}/"):
+            raise PlanError(f"advisor proposal {n} names cost {cost_key!r}, which is not lane/tool/profile for its own lane and tool")
+        if cost_key not in w["cost"]:
+            raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
+        priority, factors = _score(target, sc, w)
+        rows.append(
+            {
+                # The rule key with a hash of the profile and inputs, so two jobs of one tool on one target never share a key.
+                "key": f"{cost_key}/{target}/advisor-{_hash({'profile': prof, 'inputs': inputs})[:12]}",
+                "lane": lane,
+                "tool": tool,
+                "inputs": inputs,
+                "target": target,
+                "origin": "advisor",
+                "rule": "advisor",
+                "proposal": n,
+                "why": why,
+                "factors": factors,
+                "priority": _text(priority),
+                "cost": w["cost"][cost_key],
+            }
+            | ({"profile": prof} if prof else {})
+        )
+    return rows
+
+
+def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = ()) -> dict[str, Any]:
     refused = _gate_refuses_scope(sc)
     if refused:
         raise PlanError(f"the gate refuses every call against this scope: {refused}")
@@ -401,6 +477,11 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nod
                     "cost": w["cost"][cost_key],
                 }
             )
+    if proposals:
+        rows += _advisor_rows(proposals, sc, w)
+    keys = [r["key"] for r in rows]
+    if len(set(keys)) != len(keys):
+        raise PlanError("two candidates share a job key, so the order would not be total")
     rows.sort(key=lambda r: (-Decimal(r["priority"]), r["cost"], ORIGINS[r["origin"]], r["key"]))
     candidates = [{"rank": n, **r} for n, r in enumerate(rows, start=1)]
     return {"candidates": candidates, "skipped": skipped, "selected": candidates[0]["key"] if candidates else None}
@@ -425,13 +506,26 @@ def _body(doc: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in doc.items() if k not in ("sha256", "recorded")}
 
 
+def _advisor_name(recorded: dict[str, Any]) -> str:
+    """The advisor a plan names: off, or provider:model when the plan's recorded inputs hold a call to it."""
+    rec = recorded.get("advisor")
+    if not isinstance(rec, dict) or rec.get("status") == "not_called":
+        return ADVISOR
+    return f"{rec.get('provider')}:{rec.get('model')}"
+
+
 def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
-    doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": ADVISOR, "inputs": _inputs(recorded), **compute(recorded)}
+    doc = {"format": FORMAT, "engagement": engagement, "rules": RULES, "advisor": _advisor_name(recorded), "inputs": _inputs(recorded), **compute(recorded)}
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None) -> dict[str, Any]:
-    """Plan the next jobs for an engagement from its signed scope and chain-verified graph."""
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, config: dict[str, Any] | None = None, transport: Any = None, environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
+
+    `config` is the advisor configuration (by default `[advisor]` in the
+    weights file); `transport` and `environ` stand in for the network and the
+    environment in tests.
+    """
     try:
         verified = scope.verify(scope_path, pub)
         signature = scope.signature_path(scope_path).read_text(encoding="ascii").strip()
@@ -468,9 +562,34 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
     }
+    from knight import consult
+
+    try:
+        config = consult.load_config(weights_path) if config is None else config
+    except consult.ConsultError as exc:
+        raise PlanError(str(exc)) from exc
+    prover = authorize.Prover()
     doc = _assemble(engagement, recorded)
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
-    doc["recorded"]["gate_preflight"] = preflight(doc, verified)
+    gate_preflight = preflight(doc, verified, prover)
+    if config["provider"] != "off":
+        # The rule candidates passed the gate above, so no model is asked about a plan that cannot be made.
+        record, proposals = consult.consult(engagement, recorded, config, transport=transport, environ=environ)
+        recorded["advisor"] = record
+        recorded["advisor_proposals"] = proposals
+        while True:
+            doc = _assemble(engagement, recorded)
+            refused: list[dict[str, Any]] = []
+            gate_preflight = preflight(doc, verified, prover, refused)
+            if not refused:
+                break
+            # A proposal the gate refuses is dropped and recorded; it never stops the plan.
+            gone = {r["n"] for r in refused}
+            by_n = {p["n"]: p for p in recorded["advisor_proposals"]}
+            record["gate_dropped"] += [{**r, "proposal": by_n[r["n"]]} for r in refused]
+            record["gate_dropped"].sort(key=lambda d: d["n"])
+            recorded["advisor_proposals"] = [p for p in recorded["advisor_proposals"] if p["n"] not in gone]
+    doc["recorded"]["gate_preflight"] = gate_preflight
     return doc
 
 
@@ -508,8 +627,12 @@ def _profile(candidate: dict[str, Any]) -> dict[str, Any]:
     return {"profile": candidate["profile"]} if candidate.get("profile") else {}
 
 
-def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.Prover | None = None) -> dict[str, Any]:
-    """Ask the real gate about every candidate. One refusal means the planner and the gate disagree, so no plan is made.
+def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.Prover | None = None, refused_advisor: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Ask the real gate about every candidate. One refusal of a rule candidate means the planner and the gate disagree, so no plan is made.
+
+    An advisor candidate the gate refuses is different: with `refused_advisor`
+    given, its proposal number, key and the gate's reasons are added there
+    and the rest are still asked, so the caller can drop it and plan again.
 
     A refusal the gate reports as `needs_signature` is the one exception: every
     check the gate makes before the address is resolved passed except the
@@ -528,13 +651,20 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
+        advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
             decision = gate.ask(call, prover.attach(verified, c["target"]))
         except scope.ScopeError as exc:
+            if advised:
+                refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": [f"the gate could not be asked: {exc}"]})
+                continue
             raise PlanError(f"the gate could not be asked about {c['key']}: {exc}") from exc
         if decision.needs_signature:
             needs.append(c["rank"])
         elif not decision.allow:
+            if advised:
+                refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": list(decision.reasons)})
+                continue
             raise PlanError(f"the gate refuses candidate {c['key']}, so the planner and the gate disagree and no plan is made: {'; '.join(decision.reasons)}")
     return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"]) - len(needs), "needs_signature": needs}
 
@@ -629,6 +759,43 @@ def check(doc: Any, pub: Path) -> list[str]:
                 break
     if doc.get("sha256") != again["sha256"]:
         problems.append("recomputing gives a different plan hash")
+    if "advisor" in recorded:
+        problems += _advisor_replay(recorded)
+    return problems
+
+
+def _advisor_replay(recorded: dict[str, Any]) -> list[str]:
+    """Read the recorded advisor reply again, with no model call, and compare what it gives with the recorded proposals.
+
+    The proposals the plan holds plus those the gate dropped must be exactly
+    what `advisor.intake` accepts from the recorded reply today, and the
+    dropped ones must be dropped for the same reasons. This reads the
+    catalog and the profiles, as taking the reply in did.
+    """
+    from knight import advisor
+
+    rec, proposals = recorded["advisor"], recorded["advisor_proposals"]
+    if not isinstance(rec, dict):
+        return ["the recorded advisor record is not a mapping"]
+    gate_dropped = rec.get("gate_dropped") if isinstance(rec.get("gate_dropped"), list) else []
+    text = rec.get("reply")
+    if rec.get("status") != "answered" or text is None:
+        if proposals or gate_dropped:
+            return ["the plan holds advisor proposals, but the advisor record holds no reply they could come from"]
+        return []
+    if not isinstance(text, str) or hashlib.sha256(text.encode("utf-8")).hexdigest() != rec.get("reply_sha256"):
+        return ["the recorded advisor reply does not match its recorded sha256"]
+    try:
+        v = advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []})
+        again = advisor.intake(text, v, recorded["weights"])
+    except Exception as exc:  # noqa: BLE001 - any failure to read the reply again is a reason the plan does not reproduce
+        return [f"the recorded advisor reply cannot be read again: {type(exc).__name__}: {exc}"]
+    problems = []
+    held = sorted([*proposals, *(d.get("proposal") for d in gate_dropped if isinstance(d, dict))], key=lambda p: p.get("n", 0) if isinstance(p, dict) else 0)
+    if again["accepted"] != held:
+        problems.append("the recorded advisor reply, read again, gives other proposals than the plan holds and the gate dropped")
+    if again["dropped"] != rec.get("dropped") or again["reply_problems"] != rec.get("reply_problems") or [p["n"] for p in again["accepted"]] != rec.get("accepted"):
+        problems.append("the recorded advisor reply, read again, drops other proposals or for other reasons than its record says")
     return problems
 
 
@@ -661,7 +828,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if head is None:
         if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"]:
             return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": _moved(entries), "newer": []}
-        return {"problems": [], "behind": _moved(entries), "newer": _newer(entries)}
+        return {"problems": _advisor_chain(entries, recorded), "behind": _moved(entries), "newer": _newer(entries)}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
         return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
@@ -676,12 +843,28 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     if g["done"] != recorded["done"]:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
     newer = entries[head["seq"] + 1 :]
-    return {"problems": problems, "behind": _moved(newer), "newer": _newer(newer)}
+    return {"problems": problems + _advisor_chain(entries, recorded), "behind": _moved(newer), "newer": _newer(newer)}
+
+
+def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> list[str]:
+    """The plan's advisor call and reply must be the ones the audit chain recorded, so a reply cannot be written in afterwards."""
+    rec = recorded.get("advisor")
+    if not isinstance(rec, dict) or rec.get("status") == "not_called":
+        return []
+    seq, back = rec.get("call_entry"), rec.get("reply_entry")
+    call = entries[seq] if type(seq) is int and 0 <= seq < len(entries) else None
+    if call is None or call.get("kind") != "advisor_call" or (call.get("data") or {}).get("model") != rec.get("model") or (call.get("data") or {}).get("provider") != rec.get("provider"):
+        return ["the plan's advisor call is not the one the audit chain recorded at its entry"]
+    reply = entries[back] if type(back) is int and 0 <= back < len(entries) else None
+    data = (reply or {}).get("data") or {}
+    if reply is None or reply.get("kind") != "advisor_reply" or data.get("call") != seq or data.get("reply_sha256") != rec.get("reply_sha256") or data.get("status") != rec.get("status"):
+        return ["the plan's advisor reply is not the one the audit chain recorded for its call"]
+    return []
 
 
 def _moved(entries: list[dict[str, Any]]) -> int:
-    """How many entries change what a plan was made from. Recording a plan changes nothing, so plan entries do not count."""
-    return sum(e.get("kind") != "plan" for e in entries)
+    """How many entries change what a plan was made from. Recording a plan or an advisor call changes nothing, so those do not count."""
+    return sum(e.get("kind") not in ("plan", *ADVISOR_ENTRIES) for e in entries)
 
 
 def _newer(entries: list[dict[str, Any]]) -> list[str]:
@@ -691,6 +874,8 @@ def _newer(entries: list[dict[str, Any]]) -> list[str]:
         d = e.get("data") if isinstance(e.get("data"), dict) else {}
         if e.get("kind") == "plan":
             what = f"{str(d.get('sha256'))[:12]} (recording a plan changes nothing)"
+        elif e.get("kind") in ADVISOR_ENTRIES:
+            what = f"{d.get('provider') or d.get('status') or ''} (an advisor call changes no fact)".strip()
         elif e.get("kind") == "plan_claim":
             what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
         else:

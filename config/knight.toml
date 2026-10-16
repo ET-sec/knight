@@ -46,3 +46,39 @@ resolvers = [
     "https://dns.google/dns-query",
     "https://doh.opendns.com/dns-query",
 ]
+
+# The advisor (docs/decisions/0017-model-providers-and-advisor.md, docs/models.md).
+# An optional model that proposes up to five more candidate jobs per plan. It
+# never chooses: its proposals are scored by the formula above and asked of the
+# gate like every rule candidate, and with provider = "off" Knight plans with
+# the rules alone. `knight plan` asks it at most once per plan.
+[advisor]
+# off, ollama or anthropic.
+provider = "off"
+# The exact model ID, pinned: an Ollama tag such as "gemma4:e4b", or an
+# Anthropic model ID such as "claude-sonnet-5". A moving name such as
+# "latest" is refused.
+# model = "gemma4:e4b"
+# Ollama only, and only on a loopback address. An SSH tunnel to another
+# machine's Ollama listens here too; the data then goes to that machine.
+# base_url = "http://127.0.0.1:11434"
+# Ollama only: the digest `ollama list` shows for the model, so other weights
+# under the same tag are refused before any call.
+# digest = "<64 hex digits>"
+# Seconds Knight waits for one reply (1 to 600), and the most tokens the
+# reply may hold (256 to 4096).
+# timeout_seconds = 120
+# max_tokens = 1024
+#
+# Anthropic is a hosted provider. It runs only when the signed scope sets
+# model_policy: allowlist and lists anthropic under model_providers, and only
+# with an API key in the ANTHROPIC_API_KEY environment variable, never a
+# Claude.ai sign-in. Never write a key in this file.
+#
+# Spend is counted only from prices you set here, in US dollars per million
+# tokens, because Knight ships none. A scope that caps spend with
+# limits.model_usd_max refuses a hosted advisor until these are set.
+# Read the provider's current price page and copy its figures as quoted decimals:
+# [advisor.prices]
+# input_usd_per_million_tokens = "<dollars>"
+# output_usd_per_million_tokens = "<dollars>"

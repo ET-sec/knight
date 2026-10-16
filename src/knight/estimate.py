@@ -18,8 +18,11 @@ For each candidate and for the plan it reports:
   `per_target` calls at once against one target)
 - bytes out, only when the profile bounds both the requests and the bytes of
   each request
-- model use: none while the advisor is off, which is the only state a plan
-  can hold until the advisor is built
+- model use: none while the advisor is off. When `[advisor]` in knight.toml
+  names a provider, the call this plan made as recorded, and what each later
+  plan's one call would take: an input token estimate from the prompt's size
+  at a fixed four bytes per token, the output cap, and spend only from
+  prices set in knight.toml
 - approvals: each candidate's class and never-auto effects from the catalog,
   and how the scope's autonomy level would approve it
 - the budgets it can read from the scope's `limits` (the model budgets,
@@ -41,7 +44,7 @@ from typing import Any
 
 import yaml
 
-from knight import __version__, dispatch, graph, plan, profile
+from knight import __version__, consult, dispatch, graph, plan, profile
 from knight.gate import repo_root
 
 FORMAT = "knight-estimate/1"
@@ -53,6 +56,8 @@ SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 SIZE = re.compile(r"([0-9]+)(B|KB|MB|GB|KiB|MiB|GiB)")
 BYTES = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
 MODEL_BUDGETS = ("model_usd_max", "tokens_max", "model_requests_per_window", "model_calls_max")
+# The fixed ratio the input token estimate uses (decision 0017, point 9); printed beside the figure.
+BYTES_PER_TOKEN = 4
 
 
 class EstimateError(Exception):
@@ -67,7 +72,7 @@ def _hash(value: Any) -> str:
     return _sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
 
 
-def estimate(doc: Any, pub: Path, workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
+def estimate(doc: Any, pub: Path, workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None, advisor_config: dict[str, Any] | None = None) -> dict[str, Any]:
     """The estimate for a recorded plan, after checking that it reproduces and is current."""
     problems = plan.check(doc, pub)
     if problems:
@@ -78,11 +83,11 @@ def estimate(doc: Any, pub: Path, workers: int = dispatch.DEFAULT_WORKERS, per_t
             raise EstimateError(f"the plan does not match the audit chain: {chained['problems'][0]}")
         if chained["behind"]:
             raise EstimateError(f"the plan is stale: the audit chain has {chained['behind']} entries newer than it; run knight plan again")
-    return summarize(doc, workers, per_target, ranks, root)
+    return summarize(doc, workers, per_target, ranks, root, advisor_config)
 
 
-def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None) -> dict[str, Any]:
-    """The estimate for a plan already checked. A pure function of the plan, the profiles and the catalog."""
+def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_target: int = dispatch.DEFAULT_PER_TARGET, ranks: list[int] | None = None, root: Path | None = None, advisor_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The estimate for a plan already checked. A pure function of the plan, the profiles, the catalog and the advisor configuration."""
     if not 1 <= workers <= dispatch.MAX_WORKERS:
         raise EstimateError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
     if not 1 <= per_target <= workers:
@@ -112,6 +117,12 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         files[path] = _sha256(raw)
         jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog)})
     batch = _batch(jobs, workers, per_target)
+    if advisor_config is None:
+        try:
+            advisor_config = consult.load_config(root / "config" / "knight.toml")
+        except consult.ConsultError as exc:
+            raise EstimateError(str(exc)) from exc
+    model = _model(doc, advisor_config, root)
     body = {
         "format": FORMAT,
         "engagement": doc["engagement"],
@@ -122,8 +133,8 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         "per_target": per_target,
         "jobs": jobs,
         "batch": batch,
-        "model": {"advisor": doc["advisor"], "calls": 0, "input_tokens": 0, "spend": "none: the advisor is off"},
-        "budgets": _budgets(limits, jobs, batch),
+        "model": model,
+        "budgets": _budgets(limits, jobs, batch, model),
         "inputs": {
             "plan_sha256": doc["sha256"],
             "scope_sha256": doc["inputs"]["scope_sha256"],
@@ -135,7 +146,48 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
             "defaults": {"rate": profile.DEFAULT_RATE, "timeout_seconds": profile.DEFAULT_TIMEOUT_SECONDS},
         },
     }
+    if "configured" in model:
+        body["inputs"]["advisor_config_sha256"] = _hash(advisor_config)
     return {**body, "sha256": _hash(body)}
+
+
+def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str, Any]:
+    """Model use: the call this plan made, as recorded, and what each later plan's one advisor call would take under this configuration."""
+    rec = doc["recorded"].get("advisor")
+    if config["provider"] == "off" and doc["advisor"] == "off" and not isinstance(rec, dict):
+        return {"advisor": doc["advisor"], "calls": 0, "input_tokens": 0, "spend": "none: the advisor is off"}
+    out: dict[str, Any] = {"advisor": doc["advisor"], "configured": consult.name(config)}
+    if isinstance(rec, dict):
+        out["this_plan"] = {k: rec.get(k) for k in ("status", "stopped_by", "usage", "usd")}
+    if config["provider"] == "off":
+        return out | {"calls": 0, "input_tokens": 0, "spend": "none: the advisor is off in this configuration"}
+    refused = consult.policy_problem(config, doc["recorded"]["scope"])
+    if refused:
+        return out | {"calls": 0, "input_tokens": 0, "spend": "none: the scope refuses this provider", "refused": refused}
+    from knight import advisor
+
+    try:
+        recorded = doc["recorded"]
+        prompt = advisor.messages(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}, root))
+        size = sum(len(m["content"].encode("utf-8")) for m in prompt)
+    except (advisor.AdvisorError, KeyError, TypeError):
+        prompt, size = None, None
+    worst = consult.worst_case(config, prompt) if prompt is not None else None
+    if config["provider"] not in consult.HOSTED:
+        spend = "none: a local model has no bill"
+    elif "prices" not in config:
+        spend = "not estimated: [advisor.prices] in knight.toml sets no prices, and Knight ships none"
+    else:
+        spend = f"at most ${worst['usd']} a call" if worst else "not estimated: the prompt cannot be built from this plan"
+    return out | {
+        "calls": 1,
+        "prompt_bytes": size,
+        "bytes_per_token": BYTES_PER_TOKEN,
+        "input_tokens": None if size is None else -(-size // BYTES_PER_TOKEN),
+        "output_tokens_at_most": config["max_tokens"],
+        "worst": worst,
+        "spend": spend,
+    }
 
 
 def _job(c: dict[str, Any], prof: profile.Profile, values: dict[str, Any], rate: int) -> dict[str, Any]:
@@ -302,13 +354,39 @@ def _standing(s: Any, c: dict[str, Any]) -> bool:
     )
 
 
-def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any]) -> list[dict[str, Any]]:
+def _model_budget(k: str, limit: Any, model: dict[str, Any]) -> dict[str, Any]:
+    """One model budget against one advisor call. knight plan enforces these; the estimate only reads them."""
+    worst = model.get("worst")
+    if model["calls"] == 0:
+        return {"budget": k, "limit": limit, "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it" if "refused" not in model else "the scope refuses this provider, so later plans use none of it"}
+    if k == "model_calls_max":
+        return {"budget": k, "limit": limit, "estimate": 1, "verdict": f"one advisor call per plan; knight plan stops calling once the audit chain records {limit}"}
+    if k == "model_requests_per_window":
+        shown = f"{limit.get('requests')} per {limit.get('window')}" if isinstance(limit, dict) else limit
+        return {"budget": k, "limit": limit, "estimate": 1, "verdict": f"one advisor call per plan; at most {shown} plans get the advisor"}
+    if worst is None:
+        return {"budget": k, "limit": limit, "estimate": None, "verdict": "not estimated: the prompt cannot be built from this plan"}
+    if k == "tokens_max":
+        most = worst["input_tokens"] + worst["output_tokens"]
+        fits = type(limit) is int and most <= limit
+        return {"budget": k, "limit": limit, "estimate": most, "verdict": "one call fits even at its bound" if fits else "one call could pass it, so knight plan would not call the advisor"}
+    if model["configured"].split(":")[0] not in consult.HOSTED:
+        return {"budget": k, "limit": limit, "estimate": 0, "verdict": "a local model has no bill"}
+    if worst["usd"] is None:
+        return {"budget": k, "limit": limit, "estimate": None, "verdict": "no prices in knight.toml, so knight plan would not call the advisor under this cap"}
+    fits = isinstance(limit, (int, float)) and not isinstance(limit, bool) and float(worst["usd"]) <= limit
+    return {"budget": k, "limit": limit, "estimate": worst["usd"], "verdict": "one call fits even at its bound" if fits else "one call could pass it, so knight plan would not call the advisor"}
+
+
+def _budgets(limits: dict[str, Any], jobs: list[dict[str, Any]], batch: dict[str, Any], model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The budgets the estimate can read, against its figures: the model budgets, wall_clock_max and bytes_out_per_target_max.
 
-    Nothing enforces them yet. A value the estimate cannot read is reported as such and never stops the estimate,
-    so a scope that signs today still signs.
+    knight plan enforces the model budgets before each advisor call (consult.py); the estimate only reports
+    them. A value the estimate cannot read is reported as such and never stops the estimate, so a scope that
+    signs today still signs.
     """
-    out = [{"budget": k, "limit": limits[k], "estimate": 0, "verdict": "the advisor is off, so this plan uses none of it"} for k in MODEL_BUDGETS if k in limits]
+    model = model or {"calls": 0}
+    out = [_model_budget(k, limits[k], model) for k in MODEL_BUDGETS if k in limits]
     if "wall_clock_max" in limits:
         cap = _parse(DURATION, SECONDS, limits["wall_clock_max"])
         floor, longest = batch["seconds_at_least"], batch["seconds_at_most_if_every_tool_times_out"]
@@ -368,7 +446,19 @@ def lines(est: dict[str, Any]) -> list[str]:
     needed = ", ".join(str(r) for r in b["approvals_needed"])
     out.append(f"  approvals  {'ranks ' + needed + ' need a signature (knight approve --plan signs them in one batch)' if needed else 'none needed'}")
     m = est["model"]
-    out.append(f"model use  advisor {m['advisor']}: {m['calls']} calls, {m['input_tokens']} input tokens, spend {m['spend']}")
+    if "configured" not in m:
+        out.append(f"model use  advisor {m['advisor']}: {m['calls']} calls, {m['input_tokens']} input tokens, spend {m['spend']}")
+    else:
+        this = m.get("this_plan")
+        if this:
+            usage = this.get("usage") or {}
+            made = f"{this.get('status')}" + (f" ({this.get('stopped_by')})" if this.get("stopped_by") else "") + (f", {usage.get('input_tokens')} tokens in, {usage.get('output_tokens')} out" if usage else "") + (f", ${this['usd']}" if this.get("usd") else "")
+            out.append(f"model use  this plan's advisor call ({m['advisor']}): {made}")
+        if m["calls"]:
+            tokens = "not estimated" if m["input_tokens"] is None else f"about {m['input_tokens']} input tokens ({m['prompt_bytes']} bytes at {m['bytes_per_token']} bytes per token)"
+            out.append(f"model use  each later plan, advisor {m['configured']}: 1 call, {tokens}, at most {m['output_tokens_at_most']} output tokens, spend {m['spend']}")
+        else:
+            out.append(f"model use  each later plan, advisor {m['configured']}: 0 calls, spend {m['spend']}" + (f": {m['refused']}" if m.get("refused") else ""))
     for row in est["budgets"]:
         out.append(f"budget     {row['budget']} {row['limit']}: {row['verdict']}")
     i = est["inputs"]

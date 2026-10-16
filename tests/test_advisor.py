@@ -377,14 +377,61 @@ def test_the_prompt_states_the_job_the_data_rule_and_the_schema(v):
     assert json.loads(user["content"].split("\n", 1)[1].rsplit("\n\n", 1)[0]) == v["shown"]
 
 
-def test_nothing_on_the_run_path_imports_the_advisor_or_promptfoo():
-    code = "import sys, knight.cli, knight.plan, knight.run, knight.dispatch; print(sorted(m for m in sys.modules if 'advisor' in m or 'promptfoo' in m))"
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={"PYTHONPATH": str(ROOT / "src")})
-    assert out.stdout.strip() == "[]"
+def test_the_tool_running_path_never_imports_the_advisor_and_nothing_imports_promptfoo():
+    def loaded(modules):
+        code = f"import sys, {modules}; print(sorted(m for m in sys.modules if any(w in m for w in ('advisor', 'consult', 'providers', 'promptfoo'))))"
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={"PYTHONPATH": str(ROOT / "src")}).stdout.strip()
+
+    # The harness that runs tools has no way to reach a model.
+    assert loaded("knight.run, knight.dispatch, knight.plan") == "[]"
+    # knight plan asks the advisor; promptfoo stays an evaluation tool only.
+    assert loaded("knight.cli") == "['knight.advisor', 'knight.consult', 'knight.providers']"
 
 
-def test_plans_still_refuse_advisor_proposals():
+def test_compute_refuses_an_advisor_proposal_that_was_never_taken_in():
     rec = recorded(["a.lab.test"])
     rec["advisor_proposals"] = [job()]
-    with pytest.raises(plan.PlanError, match="advisor is not built"):
+    with pytest.raises(plan.PlanError, match="a recorded advisor proposal must hold exactly"):
         plan.compute(rec)
+
+
+# The field's name, kept apart from its values so a secret scanner does not read them as a key.
+COST = "cost_key"
+
+
+def taken(target="a.lab.test", **fields):
+    return {"n": 1, "lane": "scout", "tool": "nmap", "profile": None, "ref": "target#1", "target": target, "inputs": {"port_profile": "top1000"}, "cost_key": "scout/nmap/top1000", "why": "w"} | fields
+
+
+@pytest.mark.parametrize(
+    "proposal, expected",
+    [
+        (taken("x.lab.test"), "names a target that is excluded by the scope"),
+        (taken("d.lab.test"), "names a target that is flagged as a decoy by the scope"),
+        (taken("other.example"), "names a target that is outside the scope"),
+        (taken("A.lab.test"), "names a target that is not in canonical form"),
+        (taken("10.20.0.0/29"), "names a target that is not a single host name or IP address"),
+        (taken(**{COST: "scout/naabu/top100"}), "which is not lane/tool/profile for its own lane and tool"),
+        (taken(**{COST: "scout/nmap/listed2"}), "no cost for scout/nmap/listed2 in the weights"),
+        (taken(n=6), "must be a whole number from 1 to 5"),
+        (taken(why="w" * 201), "a reason of at most 200 characters"),
+        (taken(lane="Scout"), "not a plain name"),
+    ],
+)
+def test_compute_checks_every_recorded_proposal_against_the_scope_and_the_weights(proposal, expected):
+    rec = recorded(["a.lab.test", "x.lab.test", "d.lab.test", "10.20.0.0/29"], excluded=["x.lab.test"], decoys=["d.lab.test"])
+    rec["advisor_proposals"] = [proposal]
+    with pytest.raises(plan.PlanError, match=expected.replace("(", r"\(")):
+        plan.compute(rec)
+
+
+def test_a_recorded_proposal_inside_a_scope_range_is_planned():
+    rec = recorded(["10.20.0.0/29"], nodes=[host("10.20.0.7")])
+    rec["advisor_proposals"] = [taken("10.20.0.7")]
+    (c,) = plan.compute(rec)["candidates"]
+    assert (c["origin"], c["target"], c["proposal"]) == ("advisor", "10.20.0.7", 1)
+
+
+def test_the_planner_holds_the_advisor_limits():
+    assert (advisor.MAX_PROPOSALS, advisor.WHY_MAX) == (plan.ADVISOR_MAX_PROPOSALS, plan.ADVISOR_WHY_MAX) == (5, 200)
+    assert advisor.PROPOSAL_SCHEMA["properties"]["proposals"]["maxItems"] == plan.ADVISOR_MAX_PROPOSALS

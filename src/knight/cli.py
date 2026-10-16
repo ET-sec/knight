@@ -24,7 +24,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, consult, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -474,7 +474,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
         print(f"  rules {t(d.get('rules'))}  advisor {t(d.get('advisor'))}  built from chain entry {t(head)}  policy {t(str(d.get('policy_sha256'))[:12])}  selected {t(d.get('selected'))}")
         for c in d.get("candidates") or []:
             if isinstance(c, dict):
-                print(f"  {t(c.get('rank')):>3}  {t(c.get('priority'))}  {t(c.get('key'))}  {t('; '.join(of(e, c)))}")
+                origin = "  advisor" if c.get("origin") == "advisor" else ""
+                print(f"  {t(c.get('rank')):>3}  {t(c.get('priority'))}  {t(c.get('key'))}{origin}  {t('; '.join(of(e, c)))}")
                 for line in notes.lines(d.get("notes"), c.get("rank")):
                     print(f"       {t(line)}")
         for s in d.get("skipped") or []:
@@ -483,6 +484,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
         if isinstance(d.get("notes"), dict) and "unavailable" in d["notes"]:
             print(f"  notes unavailable: {t(d['notes']['unavailable'])}")
+        for line in consult.lines(d.get("advisor_review")):
+            print(f"  {t(line)}")
     return 0
 
 
@@ -595,9 +598,13 @@ def _plan(args: argparse.Namespace) -> int:
     if not args.pub:
         raise plan.PlanError("give --pub, the operator's public key")
     if args.estimate:
-        if args.check or args.engagement or args.scope or args.config or args.calls_out or args.run_id:
-            raise plan.PlanError("--estimate reads everything from the plan file; give only --pub, --workers, --per-target and --json with it")
-        est = estimate.estimate(_read_plan(args.estimate), Path(args.pub), dispatch.DEFAULT_WORKERS if args.workers is None else args.workers, dispatch.DEFAULT_PER_TARGET if args.per_target is None else args.per_target)
+        if args.check or args.engagement or args.scope or args.calls_out or args.run_id:
+            raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
+        try:
+            advisor_config = consult.load_config(Path(args.config) if args.config else None)
+        except consult.ConsultError as exc:
+            raise plan.PlanError(str(exc)) from exc
+        est = estimate.estimate(_read_plan(args.estimate), Path(args.pub), dispatch.DEFAULT_WORKERS if args.workers is None else args.workers, dispatch.DEFAULT_PER_TARGET if args.per_target is None else args.per_target, advisor_config=advisor_config)
         if args.json:
             print(json.dumps(est, indent=2, sort_keys=True))
         else:
@@ -663,12 +670,15 @@ def _plan(args: argparse.Namespace) -> int:
             f = c["factors"]
             ports = (c.get("inputs") or {}).get("ports")
             listed = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
+            origin = f"advisor proposal {c['proposal']}" if c.get("origin") == "advisor" else c["rule"]
             print(f"  {c['rank']:>3}  {c['priority']}  cost {c['cost']:<3} {t(c['key'])}{t(listed)}")
-            print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(c['rule'])}: {t(c['why'])}")
+            print(f"       {f['reach']} reach ({f['tier']}, {f['hops']} hops) x {f['impact']} x {f['likelihood']} x {f['confidence']}; {t(origin)}: {t(c['why'])}")
             for line in notes.lines(review, c["rank"]):
                 print(f"       {t(line)}")
         for s in doc["skipped"]:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
+        for line in consult.lines(doc["recorded"].get("advisor")):
+            print(t(line))
         if not doc["candidates"]:
             print("  no candidate jobs: every rule in this version is satisfied")
         needs = doc["recorded"]["gate_preflight"]["needs_signature"]
@@ -828,7 +838,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("engagement", nargs="?")
     plan_cmd.add_argument("--scope", help="the signed scope for this engagement")
     plan_cmd.add_argument("--pub", help="the operator's public key")
-    plan_cmd.add_argument("--config", help="planner weights (default config/knight.toml)")
+    plan_cmd.add_argument("--config", help="planner weights and the [advisor] table (default config/knight.toml); with --estimate, the advisor configuration the model use figures read")
     plan_cmd.add_argument("--json", action="store_true", help="print the whole plan with its recorded inputs")
     plan_cmd.add_argument("--check", metavar="PLAN", help="recompute a recorded plan from its own inputs and fail on any difference; exit 3 when it is stale")
     plan_cmd.add_argument("--calls-out", metavar="FILE", help="also write the ranked candidates as calls for knight run --calls")

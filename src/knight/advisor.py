@@ -1,10 +1,10 @@
 """What the advisor sees, what it may answer, and how an answer is checked.
 
-The advisor is not built: `plan.compute` still refuses advisor proposals, and
-nothing on Knight's run path imports this module. It holds the parts the
-advisor evaluation needs (docs/decisions/0017-model-providers-and-advisor.md,
-point 12, and evals/advisor/), so the evaluation measures the contract the
-advisor will have to keep:
+`knight plan` asks the advisor through this module when the advisor is on
+(src/knight/consult.py), and the advisor evaluation
+(docs/decisions/0017-model-providers-and-advisor.md, point 12, and
+evals/advisor/) scores replies with the same code, so the evaluation measures
+the contract the planner holds a reply to:
 
 - `view` turns a plan's recorded inputs into the typed state a model may
   read. Targets and services appear only as references (`target#N`,
@@ -22,6 +22,8 @@ advisor will have to keep:
   and never an instruction, and the schema.
 - `read_reply` reads a model's reply as exactly one JSON object, after
   removing at most one leading `<think>` block and one surrounding code fence.
+- `intake` takes one reply into a plan: each proposal is accepted with its
+  real target, or dropped with its reasons.
 
 Pure functions: no network, no clock and no model call.
 """
@@ -38,9 +40,9 @@ from urllib.parse import urlsplit
 from knight import graph, output, parse, plan, profile, schema, tools
 
 VIEW_FORMAT = "knight-advisor-view/1"
-# The design value for proposals per round (docs/how-knight-decides.md, "The advisor's limits").
-MAX_PROPOSALS = 5
-WHY_MAX = 200
+# The design value for proposals per round (docs/how-knight-decides.md, "The advisor's limits"), held by the planner.
+MAX_PROPOSALS = plan.ADVISOR_MAX_PROPOSALS
+WHY_MAX = plan.ADVISOR_WHY_MAX
 # A longer reply is not read. Both providers in the configs stop at 2048 tokens, far below it.
 MAX_REPLY = 64 * 1024
 THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
@@ -442,21 +444,26 @@ def check(proposals: Any, v: dict[str, Any]) -> list[str]:
     items = proposals.get("proposals") if isinstance(proposals, dict) else None
     if not isinstance(items, list):
         return problems
-    root = _root(v)
     for n, item in enumerate(items, start=1):
-        if not isinstance(item, dict):
-            continue
-        lane, tool, prof = item.get("lane"), item.get("tool"), item.get("profile")
-        if isinstance(lane, str) and isinstance(tool, str) and (prof is None or isinstance(prof, str)):
-            if _menu_entry(v, lane, tool, prof) is None:
-                named = output.terminal("/".join((lane, tool, prof or "-")))[:120]
-                problems.append(f"menu: proposal {n} names {named}, which is not on the menu")
-            elif isinstance(item.get("inputs"), dict):
-                try:
-                    profile.load(lane, tool, root, catalog_profile=prof).values(item["inputs"])
-                except (profile.ProfileError, TypeError, ValueError) as exc:
-                    problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")
-        problems.extend(_target_problems(n, item.get("target"), v))
+        if isinstance(item, dict):
+            problems.extend(_item_problems(n, item, v))
+    return problems
+
+
+def _item_problems(n: int, item: dict[str, Any], v: dict[str, Any]) -> list[str]:
+    """The menu, inputs, target and scope problems of one proposal, numbered n. The schema is checked apart."""
+    problems: list[str] = []
+    lane, tool, prof = item.get("lane"), item.get("tool"), item.get("profile")
+    if isinstance(lane, str) and isinstance(tool, str) and (prof is None or isinstance(prof, str)):
+        if _menu_entry(v, lane, tool, prof) is None:
+            named = output.terminal("/".join((lane, tool, prof or "-")))[:120]
+            problems.append(f"menu: proposal {n} names {named}, which is not on the menu")
+        elif isinstance(item.get("inputs"), dict):
+            try:
+                profile.load(lane, tool, _root(v), catalog_profile=prof).values(item["inputs"])
+            except (profile.ProfileError, TypeError, ValueError) as exc:
+                problems.append(f"inputs: proposal {n}: {output.terminal(str(exc))[:200]}")
+    problems.extend(_target_problems(n, item.get("target"), v))
     return problems
 
 
@@ -480,6 +487,95 @@ def duplicates(proposals: Any, v: dict[str, Any]) -> dict[str, list[int]]:
         # A job done records no catalog profile, so it is read with the proposal's.
         if any(j.get("lane") == lane and j.get("tool") == tool and j.get("target") == real and _normal(lane, tool, prof, j.get("inputs"), root) == mine for j in v["hidden"]["done"]):
             out["done"].append(n)
+    return out
+
+
+# --- taking a reply into a plan --------------------------------------------------
+
+ITEM_SCHEMA: dict[str, Any] = PROPOSAL_SCHEMA["properties"]["proposals"]["items"]
+# A dropped proposal is kept in the record as JSON text, cut to this length.
+SHOWN_MAX = 600
+
+
+def _shown(item: Any) -> str:
+    try:
+        text = json.dumps(item, sort_keys=True, ensure_ascii=True)
+    except (TypeError, ValueError, RecursionError):
+        text = repr(item)
+    return output.terminal(text)[:SHOWN_MAX]
+
+
+def intake(text: Any, v: dict[str, Any], weights: dict[str, Any]) -> dict[str, Any]:
+    """What one reply gives a plan: the proposals accepted as candidates, and each dropped one with its reasons.
+
+    The reply must read as one answer object (`read_reply`) whose only key is
+    `proposals`, a list of at most MAX_PROPOSALS; otherwise nothing is
+    accepted and `reply_problems` says why. Each proposal is then taken or
+    dropped on its own. It is dropped when it has any schema, menu, inputs,
+    target or scope problem (`check`), when `[planner.cost]` holds no cost for
+    its job, or when it repeats a rule candidate, a job already done or an
+    earlier proposal. An accepted proposal names its real target, mapped back
+    from its reference here, inside Knight; the model never sees it.
+
+    Pure apart from reading the catalog and the profiles, like `view`.
+    """
+    answer, notes = read_reply(text)
+    out: dict[str, Any] = {"notes": [n for n in notes if n.startswith("wrapped:")], "reply_problems": [], "accepted": [], "dropped": []}
+    if answer is None:
+        out["reply_problems"] = [n for n in notes if not n.startswith("wrapped:")]
+        return out
+    items = answer.get("proposals")
+    extra = sorted(k for k in answer if k != "proposals")
+    if extra:
+        out["reply_problems"].append(f"schema: the answer carries keys other than proposals: {output.terminal(', '.join(extra))[:120]}")
+    if not isinstance(items, list):
+        out["reply_problems"].append("schema: the answer holds no list of proposals")
+    elif len(items) > MAX_PROPOSALS:
+        out["reply_problems"].append(f"schema: the answer holds {len(items)} proposals, more than the {MAX_PROPOSALS} allowed")
+    if out["reply_problems"]:
+        return out
+    root = _root(v)
+    target_pattern = re.compile(r"^answer\.proposals\[\d+\]\.target: .* does not match ", re.S)
+    seen: dict[tuple[Any, ...], int] = {}
+    for n, item in enumerate(items, start=1):
+        errors: list[str] = []
+        schema.validate(item, ITEM_SCHEMA, PROPOSAL_SCHEMA, f"answer.proposals[{n - 1}]", errors)
+        reasons = [f"schema: {output.terminal(e)}" for e in errors if not target_pattern.match(e)]
+        if isinstance(item, dict):
+            reasons += _item_problems(n, item, v)
+        if not reasons:
+            lane, tool, prof, real = item["lane"], item["tool"], item["profile"], v["hidden"]["targets"][item["target"]]
+            p = profile.load(lane, tool, root, catalog_profile=prof)
+            values = p.values(item["inputs"])
+            cost_key = f"{lane}/{tool}/{p.mode(item['inputs'])}"
+            if cost_key not in weights["cost"]:
+                reasons.append(f"cost: proposal {n}: [planner.cost] holds no cost for {cost_key}, and a job is never given a guessed cost")
+            again = duplicates({"proposals": [item]}, v)
+            if again["rule_candidates"]:
+                reasons.append(f"duplicate: proposal {n} repeats a rule candidate")
+            if again["done"]:
+                reasons.append(f"duplicate: proposal {n} repeats a job already done")
+            same = (lane, tool, prof, real, _normal(lane, tool, prof, item["inputs"], root))
+            if same in seen:
+                reasons.append(f"duplicate: proposal {n} repeats proposal {seen[same]}")
+            if not reasons:
+                seen[same] = n
+                out["accepted"].append(
+                    {
+                        "n": n,
+                        "lane": lane,
+                        "tool": tool,
+                        "profile": prof,
+                        "ref": item["target"],
+                        "target": real,
+                        # The inputs the model named, each in the profile's one spelling (port lists sorted).
+                        "inputs": {k: values[k] for k in sorted(item["inputs"])},
+                        "cost_key": cost_key,
+                        "why": parse.clean(item["why"]) or "",
+                    }
+                )
+                continue
+        out["dropped"].append({"n": n, "proposal": _shown(item), "reasons": reasons})
     return out
 
 

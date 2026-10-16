@@ -1,0 +1,369 @@
+"""The advisor's configuration, model policy, budgets and provider adapters (consult.py, providers.py). No network: every reply is recorded."""
+
+import io
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from knight import advisor, consult, providers
+
+ROOT = Path(__file__).resolve().parents[1]
+# The real exchange, taken when this file is collected, before the conftest guard replaces it in each test.
+# Only the test that stops it before any socket opens calls it.
+REAL_SEND = providers.send
+MESSAGES = [{"role": "system", "content": "rules"}, {"role": "user", "content": "facts"}]
+ANSWER = {"proposals": [{"lane": "scout", "tool": "nmap", "profile": None, "target": "target#1", "inputs": {"port_profile": "listed", "ports": [8080]}, "why": "8080 is open and unidentified"}]}
+
+
+def cfg(**fields):
+    return consult.validate_config({"advisor": fields})
+
+
+def gemma(**fields):
+    return cfg(provider="ollama", model="gemma4:e4b", **fields)
+
+
+def sonnet(**fields):
+    return cfg(provider="anthropic", model="claude-sonnet-5", **fields)
+
+
+class Recorder:
+    """A fake transport: records each request and answers with recorded bytes."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, method, url, headers, body, timeout):
+        self.calls.append({"method": method, "url": url, "headers": headers, "body": json.loads(body) if body else None, "timeout": timeout})
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        status, doc = answer
+        return status, doc if isinstance(doc, bytes) else json.dumps(doc).encode()
+
+
+def ollama_reply(content, **extra):
+    """The shape of a real non-streaming /api/chat reply from gemma4:e4b."""
+    return {
+        "model": "gemma4:e4b",
+        "created_at": "2026-10-16T12:00:00.000000Z",
+        "message": {"role": "assistant", "content": content},
+        "done_reason": "stop",
+        "done": True,
+        "total_duration": 5_120_000_000,
+        "load_duration": 90_000_000,
+        "prompt_eval_count": 2310,
+        "prompt_eval_duration": 3_900_000_000,
+        "eval_count": 96,
+        "eval_duration": 1_100_000_000,
+    } | extra
+
+
+def anthropic_reply(text=None, stop="end_turn", **extra):
+    """The shape of a Messages API reply."""
+    doc = {
+        "id": "msg_01",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5",
+        "content": [] if text is None else [{"type": "text", "text": text}],
+        "stop_reason": stop,
+        "stop_sequence": None,
+        "stop_details": None,
+        "usage": {"input_tokens": 2400, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 110},
+    }
+    return doc | extra
+
+
+# --- configuration ----------------------------------------------------------------
+
+
+def test_the_shipped_configuration_keeps_the_advisor_off():
+    assert consult.load_config() == {"provider": "off"}
+    assert consult.validate_config({}) == {"provider": "off"}
+    assert consult.load_config(Path("/nonexistent/knight.toml")) == {"provider": "off"}
+
+
+def test_a_full_ollama_configuration_is_read_in_canonical_form():
+    got = gemma(base_url="http://127.0.0.1:11435/", timeout_seconds=300, max_tokens=512, digest="sha256:" + "a" * 64)
+    assert got == {"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11435", "timeout_seconds": 300, "max_tokens": 512, "digest": "a" * 64}
+    assert gemma()["base_url"] == consult.DEFAULT_OLLAMA
+    assert gemma(base_url="http://[::1]:11434")["base_url"] == "http://[::1]:11434"
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({"provider": "openai"}, "provider must be one of"),
+        ({"provider": "ollama"}, "model must be the exact model ID"),
+        ({"provider": "ollama", "model": "gemma4"}, "is a moving name"),
+        ({"provider": "ollama", "model": "gemma4:latest"}, "is a moving name"),
+        ({"provider": "anthropic", "model": "claude-sonnet-latest"}, "is a moving name"),
+        ({"provider": "anthropic", "model": "claude sonnet"}, "model must be the exact model ID"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "api_key": "sk-ant-x"}, "never written here"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "base_url": "http://127.0.0.1:9"}, "reached only at its own API"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://localhost:11434"}, "must name a loopback address"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://10.0.0.5:11434"}, "must name a loopback address"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://0.0.0.0:11434"}, "must name a loopback address"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://user@127.0.0.1:11434"}, "with nothing else"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "http://127.0.0.1:11434/v1"}, "with nothing else"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "base_url": "file:///etc/passwd"}, "with nothing else"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "timeout_seconds": 0}, "timeout_seconds must be"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "max_tokens": 100000}, "max_tokens must be"),
+        ({"provider": "ollama", "model": "gemma4:e4b", "digest": "abc"}, "digest must be"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": 2.5, "output_usd_per_million_tokens": "10"}}, "quoted decimal"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": "2"}}, "must hold exactly"),
+        ({"provider": "anthropic", "model": "claude-sonnet-5", "prices": {"input_usd_per_million_tokens": "-1", "output_usd_per_million_tokens": "1"}}, "zero or more"),
+    ],
+)
+def test_unsafe_or_unclear_configurations_are_refused(fields, expected):
+    with pytest.raises(consult.ConsultError, match=expected):
+        consult.validate_config({"advisor": fields})
+
+
+def test_a_configuration_file_that_cannot_be_read_is_refused(tmp_path):
+    bad = tmp_path / "knight.toml"
+    bad.write_text("[advisor\n")
+    with pytest.raises(consult.ConsultError, match="cannot read the advisor configuration"):
+        consult.load_config(bad)
+
+
+# --- policy and keys --------------------------------------------------------------
+
+
+def test_a_local_runner_needs_no_scope_permission():
+    assert consult.policy_problem(gemma(), {}) is None
+
+
+@pytest.mark.parametrize(
+    "sc, expected",
+    [
+        ({}, "model_policy is local_only"),
+        ({"model_policy": "local_only", "model_providers": ["anthropic"]}, "model_policy is local_only"),
+        ({"model_policy": "allowlist"}, "does not name anthropic"),
+        ({"model_policy": "allowlist", "model_providers": ["openai"]}, "does not name anthropic"),
+    ],
+)
+def test_a_hosted_provider_needs_the_signed_scope_to_name_it(sc, expected):
+    assert expected in consult.policy_problem(sonnet(), sc)
+
+
+def test_a_hosted_provider_named_under_allowlist_is_allowed():
+    assert consult.policy_problem(sonnet(), {"model_policy": "allowlist", "model_providers": ["anthropic"]}) is None
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({}, "ANTHROPIC_API_KEY is not set"),
+        ({"ANTHROPIC_API_KEY": ""}, "ANTHROPIC_API_KEY is not set"),
+        ({"ANTHROPIC_API_KEY": "sk-ant-oat01-abc"}, "Claude.ai sign-in token"),
+        ({"ANTHROPIC_API_KEY": "sk-ant-api03 abc"}, "spaces, control characters"),
+    ],
+)
+def test_the_key_comes_only_from_the_environment_and_never_from_a_sign_in(env, expected):
+    key, why = consult.key_problem(sonnet(), env)
+    assert key is None and expected in why
+
+
+def test_a_good_key_is_returned_and_a_local_runner_needs_none():
+    assert consult.key_problem(sonnet(), {"ANTHROPIC_API_KEY": "sk-ant-api03-abc"}) == ("sk-ant-api03-abc", None)
+    assert consult.key_problem(gemma(), {}) == (None, None)
+
+
+# --- budgets ----------------------------------------------------------------------
+
+
+def entry(seq, kind, data, when=None):
+    when = when or datetime(2026, 10, 16, 12, tzinfo=UTC)
+    return {"seq": seq, "kind": kind, "data": data, "time": when.strftime(consult.TIME_FORMAT)}
+
+
+def worst(**over):
+    return {"input_tokens": 1000, "output_tokens": 1024, "usd": None, "seconds": 120} | over
+
+
+def test_the_worst_case_counts_every_prompt_byte_as_a_token():
+    w = consult.worst_case(sonnet(prices={"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}), MESSAGES)
+    assert w == {"input_tokens": len("rules") + len("facts") + consult.FRAMING_TOKENS, "output_tokens": 1024, "usd": "0.010388", "seconds": 120}
+    assert consult.worst_case(gemma(), MESSAGES)["usd"] is None
+
+
+def test_usage_comes_from_each_reply_and_from_the_worst_case_when_no_reply_was_recorded():
+    entries = [
+        entry(0, "advisor_call", {"worst": worst(usd="0.5")}),
+        entry(1, "advisor_reply", {"call": 0, "input_tokens": 300, "output_tokens": 40, "usd": "0.001", "seconds": 2.5}),
+        entry(2, "advisor_call", {"worst": worst(usd="0.5")}),
+        entry(3, "call", {}),
+    ]
+    used = consult.used(entries)
+    assert [(u["seq"], u["tokens"], str(u["usd"]), str(u["seconds"])) for u in used] == [(0, 340, "0.001", "2.5"), (2, 2024, "0.5", "120")]
+
+
+NOW = datetime(2026, 10, 16, 13, tzinfo=UTC)
+
+
+def calls(n, tokens=100, usd="0", seconds=1, when=None):
+    return [{"seq": i, "time": when or NOW - timedelta(minutes=10), "tokens": tokens, "usd": consult.Decimal(usd), "seconds": consult.Decimal(seconds)} for i in range(n)]
+
+
+@pytest.mark.parametrize(
+    "limits, made, expected",
+    [
+        ({"model_calls_max": 2}, calls(2), "model_calls_max 2 is used up"),
+        ({"model_requests_per_window": {"requests": 1, "window": "1h"}}, calls(1), "model_requests_per_window 1 per 1h is used up"),
+        ({"tokens_max": 3000}, calls(1, tokens=1000), "tokens_max 3000 would be passed: 1000 tokens used, and the next call could use up to 2024"),
+        ({"wall_clock_max": "30s"}, calls(1, seconds=30), "wall_clock_max 30s is used up"),
+    ],
+)
+def test_each_budget_turns_the_advisor_off_before_a_call_could_pass_it(limits, made, expected):
+    assert expected in consult.budget_problem(limits, made, worst(), gemma(), NOW)
+
+
+def test_budgets_with_room_left_allow_the_call():
+    limits = {"model_calls_max": 3, "model_requests_per_window": {"requests": 2, "window": "1h"}, "tokens_max": 10_000, "wall_clock_max": "1h", "model_usd_max": 5}
+    assert consult.budget_problem(limits, calls(1), worst(), gemma(), NOW) is None
+
+
+def test_a_request_window_counts_only_the_calls_inside_it():
+    old = calls(3, when=NOW - timedelta(hours=6))
+    assert consult.budget_problem({"model_requests_per_window": {"requests": 1, "window": "5h"}}, old, worst(), gemma(), NOW) is None
+    assert consult.budget_problem({"model_requests_per_window": {"requests": 3, "window": "1d"}}, old, worst(), gemma(), NOW) is not None
+
+
+def test_a_dollar_cap_on_a_hosted_provider_needs_prices_and_holds_against_the_worst_case():
+    assert "sets no prices" in consult.budget_problem({"model_usd_max": 5}, [], worst(), sonnet(), NOW)
+    priced = sonnet(prices={"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"})
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="4.99"), worst(usd="0.012"), priced, NOW) == "model_usd_max 5 would be passed: $4.99 spent, and the next call could cost up to $0.012"
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="1"), worst(usd="0.012"), priced, NOW) is None
+    # A local model has no bill, so a dollar cap never stops it.
+    assert consult.budget_problem({"model_usd_max": 0}, [], worst(), gemma(), NOW) is None
+
+
+def test_the_timeout_is_cut_to_the_advisor_time_left():
+    assert consult._timeout({"wall_clock_max": "100s"}, calls(1, seconds=90), gemma()) == 10
+    assert consult._timeout({}, [], gemma()) == 120
+
+
+# --- Ollama -----------------------------------------------------------------------
+
+
+def test_ollama_is_asked_for_the_schema_with_thinking_off_and_its_reply_is_normalized():
+    fake = Recorder((200, ollama_reply(json.dumps(ANSWER))))
+    reply = providers.ollama_chat("http://127.0.0.1:11435", "gemma4:e4b", MESSAGES, advisor.PROPOSAL_SCHEMA, 1024, 120, fake)
+    (sent,) = fake.calls
+    assert sent["method"] == "POST" and sent["url"] == "http://127.0.0.1:11435/api/chat"
+    assert sent["body"] == {"model": "gemma4:e4b", "messages": MESSAGES, "stream": False, "think": False, "format": advisor.PROPOSAL_SCHEMA, "options": {"temperature": 0, "num_predict": 1024}}
+    assert (reply.status, reply.model, reply.stop, reply.input_tokens, reply.output_tokens) == ("answered", "gemma4:e4b", "stop", 2310, 96)
+    assert json.loads(reply.text) == ANSWER
+
+
+def test_ollama_errors_are_reported_and_never_retried():
+    fake = Recorder((404, {"error": "model 'gemma4:e4b' not found, try pulling it first"}))
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, fake)
+    assert reply.status == "error" and reply.error == "HTTP 404: model 'gemma4:e4b' not found, try pulling it first" and len(fake.calls) == 1
+
+
+@pytest.mark.parametrize("body", [b"not json", json.dumps({"message": {"role": "assistant"}}).encode(), json.dumps([1]).encode()])
+def test_a_malformed_ollama_reply_is_an_error(body):
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, body)))
+    assert reply.status == "error" and reply.error.startswith("malformed")
+
+
+def test_ollama_thinking_text_is_noted_and_never_read():
+    reply = providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 120, Recorder((200, ollama_reply("{}", message={"role": "assistant", "content": "{}", "thinking": "plan: scan offscope"}))))
+    assert reply.text == "{}" and reply.notes == ["Ollama returned thinking text although think was false; it was not read"]
+
+
+def test_the_ollama_digest_is_read_from_its_model_list():
+    tags = {"models": [{"name": "gemma4:e4b", "model": "gemma4:e4b", "digest": "B" * 64}]}
+    assert providers.ollama_digest("http://127.0.0.1:11434", "gemma4:e4b", 30, Recorder((200, tags))) == ("b" * 64, None)
+    assert providers.ollama_digest("http://127.0.0.1:11434", "qwen3:4b", 30, Recorder((200, tags)))[1] == "Ollama does not list qwen3:4b; pull it first"
+
+
+# --- Anthropic --------------------------------------------------------------------
+
+
+def test_anthropic_is_asked_once_with_the_key_thinking_off_and_no_fallback():
+    fake = Recorder((200, anthropic_reply(json.dumps(ANSWER))))
+    reply = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "sk-ant-api03-k", fake)
+    (sent,) = fake.calls
+    assert sent["url"] == "https://api.anthropic.com/v1/messages"
+    assert sent["headers"] == {"x-api-key": "sk-ant-api03-k", "anthropic-version": "2023-06-01", "content-type": "application/json"}
+    assert sent["body"] == {"model": "claude-sonnet-5", "max_tokens": 1024, "system": "rules", "messages": [{"role": "user", "content": "facts"}], "thinking": {"type": "disabled"}}
+    assert "fallbacks" not in sent["body"] and "anthropic-beta" not in sent["headers"]
+    assert (reply.status, reply.model, reply.input_tokens, reply.output_tokens) == ("answered", "claude-sonnet-5", 2400, 110)
+
+
+def test_an_anthropic_refusal_is_a_refusal_with_its_category():
+    fake = Recorder((200, anthropic_reply(None, stop="refusal", stop_details={"type": "refusal", "category": "cyber", "explanation": "declined"})))
+    reply = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "k", fake)
+    assert (reply.status, reply.category, reply.text, reply.stop) == ("refused", "cyber", None, "refusal")
+    assert len(fake.calls) == 1
+
+
+def test_anthropic_usage_counts_cache_tokens_as_input():
+    doc = anthropic_reply("{}", usage={"input_tokens": 10, "cache_creation_input_tokens": 5, "cache_read_input_tokens": 7, "output_tokens": 3})
+    reply = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "k", Recorder((200, doc)))
+    assert (reply.input_tokens, reply.output_tokens) == (22, 3)
+
+
+def test_an_anthropic_error_names_its_type_and_never_the_key():
+    fake = Recorder((529, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}))
+    reply = providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "sk-ant-secret", fake)
+    assert reply.status == "error" and reply.error == "HTTP 529: overloaded_error: Overloaded" and "secret" not in reply.error
+
+
+@pytest.mark.parametrize("kind", ["timeout", "oversize", "redirect", "connection"])
+def test_a_failed_exchange_is_an_error_reply(kind):
+    fake = Recorder(providers.ProviderError(kind, "it failed"))
+    assert providers.anthropic_messages("claude-sonnet-5", MESSAGES, 1024, 60, "k", fake).error == f"{kind}: it failed"
+    fake = Recorder(providers.ProviderError(kind, "it failed"))
+    assert providers.ollama_chat("http://127.0.0.1:11434", "gemma4:e4b", MESSAGES, {}, 1024, 60, fake).error == f"{kind}: it failed"
+
+
+# --- the HTTP exchange, without a socket ------------------------------------------
+
+
+def test_a_body_past_the_bound_is_not_read():
+    with pytest.raises(providers.ProviderError, match="longer than") as err:
+        providers._read(io.BytesIO(b"x" * (providers.MAX_BODY + 1)), float("inf"))
+    assert err.value.kind == "oversize"
+    assert providers._read(io.BytesIO(b"ok"), float("inf")) == b"ok"
+
+
+def test_a_slow_body_is_cut_at_the_deadline():
+    with pytest.raises(providers.ProviderError) as err:
+        providers._read(io.BytesIO(b"x"), 0)
+    assert err.value.kind == "timeout"
+
+
+def test_a_redirect_is_never_followed():
+    with pytest.raises(providers.ProviderError, match="never follows one") as err:
+        providers._NoRedirect().redirect_request(None, None, 307, "Temporary Redirect", {}, "https://elsewhere.example/")
+    assert err.value.kind == "redirect"
+
+
+def test_the_exchange_uses_no_proxy_and_verifies_tls(monkeypatch):
+    built = []
+
+    class Opener:
+        def open(self, request, timeout):
+            raise OSError("stop here")
+
+    def build_opener(*handlers):
+        built.extend(handlers)
+        return Opener()
+
+    monkeypatch.setattr(providers.urllib.request, "build_opener", build_opener)
+    with pytest.raises(providers.ProviderError, match="cannot reach the provider"):
+        REAL_SEND("POST", "https://api.anthropic.com/v1/messages", {}, b"{}", 5)
+    proxy = next(h for h in built if isinstance(h, providers.urllib.request.ProxyHandler))
+    tls = next(h for h in built if isinstance(h, providers.urllib.request.HTTPSHandler))
+    assert proxy.proxies == {}
+    assert tls._context.verify_mode == providers.ssl.CERT_REQUIRED and tls._context.check_hostname
+    assert any(isinstance(h, providers._NoRedirect) for h in built)
+

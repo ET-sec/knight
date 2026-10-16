@@ -47,10 +47,11 @@ PLAN = "plan"
 CLAIM = "plan_claim"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_RANK = 1_000_000
-# Entries that change no fact a plan was made from, whoever wrote them. An owner's proof check and a
+# Entries that change no fact a plan was made from, whoever wrote them. An advisor call is spent while
+# planning and adds no fact. An owner's proof check and a
 # security.txt read are written while planning and before a call starts, so counting them would make every
 # plan stale; a revocation does count.
-NO_FACT = ("plan", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check")
+NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 
@@ -159,6 +160,11 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         "skipped": doc["skipped"],
         "notes": notes or {},
     }
+    if isinstance(recorded.get("advisor"), dict):
+        from knight import consult
+
+        # What the advisor was asked, what came back and what was dropped and why; the reply itself stays in the plan file.
+        data["advisor_review"] = consult.review(recorded["advisor"])
 
     def unchanged(entries: list[dict[str, Any]]) -> str | None:
         running = open_claims(entries)

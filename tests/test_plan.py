@@ -455,10 +455,10 @@ def test_check_refuses_what_is_not_a_plan(keys, doc, expected):
     assert expected in plan.check(doc, keys[1])
 
 
-def test_advisor_proposals_are_refused_until_the_advisor_exists(made):
+def test_advisor_proposals_with_no_advisor_record_do_not_reproduce(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"]["advisor_proposals"].append({"lane": "scout"})), keys[1])
-    assert problems[-1] == "the plan cannot be recomputed: the advisor is not built; a plan cannot hold advisor proposals yet"
+    assert problems[-1].startswith("the plan cannot be recomputed: a recorded advisor proposal must hold exactly")
 
 
 # --- weights ---------------------------------------------------------------------
