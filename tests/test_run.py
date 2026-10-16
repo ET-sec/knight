@@ -700,3 +700,46 @@ def test_assets_keep_what_nmap_identified_when_a_later_sweep_finds_the_port_agai
     assert asset["service"] == "ppp" and asset["basis"]["service"] == "inferred" and asset["state"] == "open"
     assert cli.main(["assets", "r1"]) == 0
     assert "ppp" in capsys.readouterr().out
+
+
+# --- Why a call failed, so only the target's part counts against an origin ----
+
+
+def _failure(result):
+    return json.loads(result.record.read_text()).get("failure")
+
+
+@needs_opa
+@pytest.mark.parametrize(("code", "kind"), [(1, "tool_exit"), (137, "tool_exit"), (2, "tool_exit"), (125, "docker"), (126, "docker"), (127, "docker")])
+def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home, docker, code, kind):
+    docker.returncode = code
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == kind
+
+
+@needs_opa
+def test_knights_own_output_cap_is_its_own_kind_of_failure(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run, "MAX_OUTPUT", 10)
+    assert _failure(run.execute(dict(SCAN), verified[0], verified[2])) == "output_cap"
+
+
+@needs_opa
+def test_a_parser_refusal_is_its_own_kind_of_failure(verified, home, docker):
+    docker.stdout = b"<not-nmap/>"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.reasons[0].startswith("parser refused the output") and _failure(result) == "parser"
+
+
+@needs_opa
+@pytest.mark.parametrize(("raised", "kind"), [(subprocess.TimeoutExpired(["docker"], 900), "knight_timeout"), (run.RunError("`docker` is not on PATH"), "harness")])
+def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verified, home, docker, monkeypatch, raised, kind):
+    real = run._capture
+
+    def boom(cmd, name, timeout):
+        if "-sL" in cmd:  # the name lookup before the tool still answers
+            return real(cmd, name, timeout)
+        raise raised
+
+    monkeypatch.setattr(run, "_capture", boom)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == kind

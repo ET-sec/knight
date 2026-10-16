@@ -95,3 +95,13 @@ def test_naabu_never_takes_another_port_list(arg):
     data["argv_by_profile"]["top100"] = data["argv_by_profile"]["top100"] + [arg, "-"]
     with pytest.raises(profile.ProfileError, match="is a forbidden flag"):
         profile.validate(data, "scout", "naabu")
+
+
+def test_a_profile_can_pass_its_own_timeout_to_its_tool():
+    # The crawler stops a margin before this timeout, so Knight never has to kill it (crawler/crawl.py).
+    from knight import profile as p
+
+    prof = p.load("web", "scrapling", catalog_profile="fetch")
+    argv = prof.argv({"scheme": "http", "port": 3000}, {"target": "a.lab.test", "limits.requests_per_second_per_target": "5"})
+    assert argv[argv.index("--timeout") + 1] == str(prof.timeout_seconds) == "900"
+    assert "timeout_seconds" in p.KNOWN_SLOTS

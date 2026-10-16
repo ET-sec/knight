@@ -58,6 +58,11 @@ from knight import approval, audit, authorize, batch, decision, doctor, gate, gu
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
+# What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
+# tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
+FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness")
+# docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
+DOCKER_EXITS = (125, 126, 127)
 MAX_OUTPUT = 64 * 1024 * 1024
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 
@@ -535,6 +540,8 @@ def execute(
         )
     except RunError as exc:
         result = Result("failed", call, reasons=[str(exc)], argv=argv)
+        # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
+        extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
         result.record = write_record(result, extra)
         return result
     finally:
@@ -550,6 +557,7 @@ def execute(
         return result
     if len(proc.stdout) > MAX_OUTPUT:
         result = Result("failed", call, reasons=[f"output larger than {MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
+        extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
@@ -560,12 +568,14 @@ def execute(
         # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
         hint = " (killed: usually its memory limit, or output over the cap)" if proc.returncode == 137 else ""
         result.reasons = [f"tool exited with {proc.returncode}{hint}"]
+        extra["failure"] = "docker" if proc.returncode in DOCKER_EXITS else "tool_exit"
     elif prof.data.get("parser"):
         try:
             records = parse.parse(prof.data["parser"], proc.stdout)
         except parse.ParseError as exc:
             result.status = "failed"
             result.reasons = [f"parser refused the output: {exc}"]
+            extra["failure"] = "parser"
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
@@ -575,6 +585,7 @@ def execute(
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
+                extra["failure"] = "parser"
                 result.reasons = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
             else:
                 result.assets = named

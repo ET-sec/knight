@@ -6,9 +6,9 @@ every live test runs under an engagement id of its own: two test processes on
 one machine, or two tests in one process, can never kill each other's tools.
 
 The lab itself is shared, so a session that runs live tests holds LOCK, an
-exclusive file lock under the user's temporary folder, from its first test to
-its end (tests/conftest.py). Another session that uses the lab waits for it,
-so no teardown overlaps someone else's tests. The test that takes the lab down
+exclusive file lock at /tmp/knight-lab-tests-<uid>.lock, from its first test
+to its end (tests/conftest.py). Another session that uses the lab waits for
+it, so no teardown overlaps someone else's tests. The test that takes the lab down
 runs last, and skips when another run's tools are still attached.
 """
 
@@ -21,7 +21,6 @@ import sys
 from contextlib import contextmanager
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +30,8 @@ from knight import scope
 
 ROOT = Path(__file__).resolve().parents[1]
 ENABLED = os.environ.get("KNIGHT_LAB_TESTS") == "1" and shutil.which("docker") is not None
-LOCK = Path(tempfile.gettempdir()) / "knight-lab-tests.lock"
+# A fixed path per user: TMPDIR differs between shells and tools on one machine, and every session must find one lock.
+LOCK = Path(f"/tmp/knight-lab-tests-{os.getuid()}.lock")
 # The one live test that removes the lab; conftest.py runs it last.
 LAB_DOWN_TEST = "test_real_lab_comes_up_isolated_and_goes_down"
 

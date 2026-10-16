@@ -26,8 +26,8 @@ candidate or a job already done, requests the provider's safety filter
 refused, provider errors, and the median latency of replies that did not
 come from promptfoo's cache.
 
-It ends with one line per provider for the `benchmark` field of a model entry
-in config/models.toml. The repository checker accepts any text there other
+It ends with one line per provider to add to the end of the `benchmark` list
+of a model entry in config/models.toml, beside the measurements already there. The repository checker accepts any text there other
 than "not yet benchmarked", so the line fits today. No line is printed for a
 provider whose results cannot stand for this suite, and the report says why
 instead: every case was a provider error or refused; the run does not hold exactly one
@@ -311,11 +311,11 @@ def report(doc: Any, rescore: bool = False) -> str:
             lines.append(f"  prompt differs        {len(s['prompt_differs'])} cases record no prompt or not this suite's: {', '.join(s['prompt_differs'])}")
         lines += [f"  failed: {f}" for f in s["failed"]]
         lines.append("")
-    lines.append("For config/models.toml, the benchmark field of the model's entry:")
+    lines.append("For config/models.toml: add this line to the end of the model's benchmark list, after the measurements already there:")
     for provider, s in sorted(by.items()):
         why = withheld(s)
         lines.append(f"  # {output.terminal(provider)}")
-        lines.append(f"  no benchmark line: {why}" if why else f"  benchmark = {json.dumps(benchmark_line(s, suite, date))}")
+        lines.append(f"  no benchmark line: {why}" if why else f"  {json.dumps(benchmark_line(s, suite, date))},")
     return "\n".join(lines) + "\n"
 
 

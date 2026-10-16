@@ -48,7 +48,7 @@ def jsonl(*records, summary=True):
 def test_the_scrapling_profile_fills_typed_inputs():
     prof = profile.load("web", "scrapling", catalog_profile="fetch")
     argv = prof.argv({"scheme": "https", "port": 8443, "max_pages": 5}, {"target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "5", "resolved_ip": "172.18.0.2"})
-    assert argv == ["scrapling", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "8443", "--scheme", "https", "--max-pages", "5", "--rate", "5"]
+    assert argv == ["scrapling", "--address", "172.18.0.2", "--host", "juice-shop.lab.test", "--port", "8443", "--scheme", "https", "--max-pages", "5", "--rate", "5", "--timeout", "900"]
     assert prof.data["build"] == "crawler"
 
 

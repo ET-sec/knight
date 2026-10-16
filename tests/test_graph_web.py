@@ -311,11 +311,11 @@ def test_cli_prints_each_apps_pages_under_it(home, capsys):
 # --- Failed crawls, a cap per web app, path normalization, truncated bodies ---------
 
 
-def failed_crawl(port: int = 3000, scheme: str = "http", target: str = TARGET, run_id: str = "rf", lane: str = "web", tool: str = "scrapling"):
-    """Write a crawl that failed, as `knight run` writes one: no pages, the tool's exit in the reasons."""
+def failed_crawl(port: int = 3000, scheme: str = "http", target: str = TARGET, run_id: str = "rf", lane: str = "web", tool: str = "scrapling", failure: str | None = "tool_exit"):
+    """Write a crawl that failed, as `knight run` writes one: no pages, the reason, and what kind of failure it was."""
     call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": tool, "profile": "fetch", "target": target, "resolved_address": ADDRESS, "inputs": {"scheme": scheme, "port": port, "max_pages": 50}}
     result = run.Result(status="failed", call=call, reasons=["tool exited with 137 (killed: usually its memory limit, or output over the cap)"])
-    return run.write_record(result, {})
+    return run.write_record(result, {} if failure is None else {"failure": failure})
 
 
 def test_failed_crawls_are_listed_with_how_many_times_each_failed(home):
@@ -325,8 +325,8 @@ def test_failed_crawls_are_listed_with_how_many_times_each_failed(home):
     g = graph.build("lab-001")
     job = {"lane": "web", "tool": "scrapling", "target": TARGET}
     assert g["failed"] == [
-        {**job, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2},
-        {**job, "inputs": {"max_pages": 50, "port": 8080, "scheme": "http"}, "failures": 1},
+        {**job, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]},
+        {**job, "inputs": {"max_pages": 50, "port": 8080, "scheme": "http"}, "failures": 1, "causes": ["tool_exit"]},
     ]
     assert g["failed_sha256"] == graph._hash(g["failed"])
     # A failed call adds no fact and is not a job done.
@@ -400,3 +400,19 @@ def test_a_truncated_flag_that_is_not_a_boolean_stops_the_build(home):
     plant(dict(body, pages=[dict(body["pages"][0], truncated="yes")]))
     with pytest.raises(graph.GraphError, match="truncated"):
         graph.build("lab-001")
+
+
+
+@pytest.mark.parametrize("failure", ["docker", "output_cap", "knight_timeout", "harness", None])
+def test_a_failure_the_target_did_not_cause_does_not_count(home, failure):
+    failed_crawl(failure=failure)
+    failed_crawl(failure=failure, run_id="rf2")
+    assert graph.build("lab-001")["failed"] == []
+
+
+def test_the_tools_exit_and_a_parser_refusal_count_and_are_named(home):
+    failed_crawl(failure="parser")
+    failed_crawl(failure="tool_exit", run_id="rf2")
+    failed_crawl(failure="docker", run_id="rf3")
+    (job,) = graph.build("lab-001")["failed"]
+    assert (job["failures"], job["causes"]) == (2, ["parser", "tool_exit"])

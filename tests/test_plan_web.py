@@ -236,9 +236,9 @@ def test_a_finished_crawl_makes_the_plan_stale(home, tmp_path, keys, capsys):
 # --- A crawl that keeps failing stops, and crawls per plan are capped -----------
 
 
-def failed_crawl(port: int = 3000, run_id: str = "rf", scheme: str = "http"):
+def failed_crawl(port: int = 3000, run_id: str = "rf", scheme: str = "http", failure: str = "tool_exit"):
     call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"scheme": scheme, "port": port, "max_pages": 50}}
-    run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 137"]), {})
+    run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 137"]), {"failure": failure})
 
 
 def test_a_crawl_that_failed_once_is_planned_again(home, tmp_path, keys):
@@ -253,8 +253,9 @@ def test_a_crawl_that_failed_twice_is_not_planned_again_and_the_plan_says_why(ho
     failed_crawl(run_id="rf2")
     doc = made(tmp_path, keys)
     assert [k for k, _ in crawls(doc)] == [f"web/scrapling/http/{TARGET}/80"]
-    assert {"entry": TARGET, "why": "the crawl of http port 3000 failed 2 times, so no rule plans it again; run it by hand to retry"} in doc["skipped"]
-    assert doc["recorded"]["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2}]
+    why = "the crawl of http port 3000 failed 2 times (the crawler exited with an error), so no rule plans it again; run it by hand to retry"
+    assert {"entry": TARGET, "why": why} in doc["skipped"]
+    assert doc["recorded"]["failed"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2, "causes": ["tool_exit"]}]
     assert doc["inputs"]["failed_sha256"] == plan._hash(doc["recorded"]["failed"])
     # Failures of another scheme on the port are another origin.
     failed_crawl(scheme="https", run_id="rf3")
@@ -296,3 +297,19 @@ def test_failed_crawls_are_checked_against_the_chain(home, tmp_path, keys):
     again["recorded"]["gate_preflight"] = doc["recorded"]["gate_preflight"]
     assert plan.check(again, keys[1]) == []
     assert "the recorded failed crawls differ from those the audit chain gives at the plan's head" in plan.against_chain(again)["problems"]
+
+
+
+def test_the_skipped_note_names_both_kinds_that_counted(home, tmp_path, keys):
+    scan("top1000")
+    failed_crawl(failure="parser")
+    failed_crawl(run_id="rf2")
+    why = "the crawl of http port 3000 failed 2 times (the parser refused its output, or the crawler exited with an error), so no rule plans it again; run it by hand to retry"
+    assert {"entry": TARGET, "why": why} in made(tmp_path, keys)["skipped"]
+
+
+def test_knights_own_failures_never_stop_an_origin(home, tmp_path, keys):
+    scan("top1000")
+    for n, failure in enumerate(["docker", "output_cap", "knight_timeout", "harness"]):
+        failed_crawl(failure=failure, run_id=f"rf{n}")
+    assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]

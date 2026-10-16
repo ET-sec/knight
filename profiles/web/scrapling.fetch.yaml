@@ -23,10 +23,11 @@ inputs:
   port: {type: port, default: 80}
   max_pages: {type: int, min: 5, max: 500, default: 50}  # the 4 discovery files and the home page always fit
 argv_by_profile:
-  http: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]
-  https: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}"]
+  http: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}"]
+  https: [scrapling, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --max-pages, "{inputs.max_pages}", --rate, "{limits.requests_per_second_per_target}", --timeout, "{timeout_seconds}"]
 forbidden_flags: []
 capabilities: []
+# The crawler stops itself 60 seconds before this (--timeout), prints what it has, and exits.
 timeout_seconds: 900
 # What `knight plan --estimate` counts (decision 0017): every request, the
 # discovery files and the home page included, counts against max_pages, and a

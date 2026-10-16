@@ -14,8 +14,15 @@ Every response body is read through a cap: curl hands each decoded chunk to
 `Body`, which keeps at most MAX_BODY bytes and stops the transfer past it, so
 a compressed body that inflates to gigabytes ends one request, never the
 crawl. That page is recorded with `truncated: true`, read up to the cap, and
-its links are not followed. A request that fails for any other reason is not
-recorded, and the crawl goes on.
+its links are not followed. A page whose answer is still arriving when curl's
+20 second request timeout fires is recorded the same way. A request that fails
+for any other reason is not recorded, and the crawl goes on.
+
+The crawl keeps its own deadline, a margin before the profile's timeout
+(passed as --timeout, so the two cannot drift): past it, or after
+MAX_TIMEOUTS timeouts in a row, it starts no new request, lets the one in
+flight finish and prints its summary with what it has. A site that answers
+one byte a second therefore ends a crawl early, never makes Knight kill it.
 
 Output is JSON Lines on stdout, one record per fetched page, then one summary
 record. Every value is capped here and again by Knight's parser, which treats
@@ -29,6 +36,7 @@ import json
 import logging
 import re
 import sys
+import time
 from urllib.parse import urljoin, urlsplit
 
 
@@ -39,6 +47,18 @@ MAX_OUTPUT = 8 * 1024 * 1024  # bytes this crawler writes in all; it stops at th
 MAX_BODY = 4 * 1024 * 1024  # decoded bytes kept from one response; past it the transfer stops
 # What a curl write callback returns to stop the transfer (curl's CURL_WRITEFUNC_ERROR).
 STOP = 0xFFFFFFFF
+# curl's code for a request that ran past its timeout (CURLE_OPERATION_TIMEDOUT).
+TIMED_OUT = 28
+# Seconds the crawl keeps before the profile's timeout: one request timeout (20 s), the summary and exit, with room.
+DEADLINE_MARGIN = 60
+# Timeouts in a row that end the crawl: a site that stalls every request is not crawled for the whole budget.
+MAX_TIMEOUTS = 3
+clock = time.monotonic
+
+
+def deadline(timeout: int) -> int:
+    """Seconds the crawl may run: the profile's timeout less DEADLINE_MARGIN, so Knight never has to kill it."""
+    return timeout - DEADLINE_MARGIN
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u061c]")
 # The discovery files first: with one request at a time, the links they list are queued before the
 # home page's links can fill the request budget.
@@ -93,6 +113,7 @@ def args() -> argparse.Namespace:
     p.add_argument("--scheme", choices=("http", "https"), required=True)
     p.add_argument("--max-pages", type=int, required=True)
     p.add_argument("--rate", type=float, required=True, help="requests per second, at most")
+    p.add_argument("--timeout", type=int, required=True, help="the profile's timeout in seconds; the crawl stops DEADLINE_MARGIN before it")
     return p.parse_args()
 
 
@@ -103,9 +124,11 @@ def main() -> int:
     from scrapling.spiders import Request, Response, Spider
 
     a = args()
-    if not 1 <= a.port <= 65535 or not 1 <= a.max_pages <= 500 or not 0 < a.rate <= 10000:
-        print("out of range: port must be 1 to 65535, max-pages 1 to 500, rate above 0 and at most 10000", file=sys.stderr)
+    if not 1 <= a.port <= 65535 or not 1 <= a.max_pages <= 500 or not 0 < a.rate <= 10000 or not 2 * DEADLINE_MARGIN <= a.timeout <= 86400:
+        print(f"out of range: port must be 1 to 65535, max-pages 1 to 500, rate above 0 and at most 10000, timeout {2 * DEADLINE_MARGIN} to 86400", file=sys.stderr)
         return 2
+    stop_at = clock() + deadline(a.timeout)
+    timeouts = 0
     # The scope's rate is a ceiling for every tool; one crawler never needs more than 10 requests a second.
     a.rate = min(a.rate, 10.0)
     netloc = f"[{a.address}]:{a.port}" if ":" in a.address else f"{a.address}:{a.port}"
@@ -174,18 +197,36 @@ def main() -> int:
             for url in self.start_urls:
                 yield self.request(url)
 
+        def over(self) -> None:
+            """Past the deadline or MAX_TIMEOUTS timeouts in a row: start nothing more. The summary still prints."""
+            if timeouts >= MAX_TIMEOUTS or clock() >= stop_at:
+                if not getattr(self, "_knight_stopping", False):
+                    self._knight_stopping = True
+                    print(f"stopping: {'deadline reached' if timeouts < MAX_TIMEOUTS else f'{timeouts} timeouts in a row'}", file=sys.stderr)
+                    self.pause()
+
         async def parse(self, response: Response):
+            nonlocal timeouts
+            timeouts = 0
+            self.over()
             body = (getattr(response, "meta", None) or {}).get("knight_body")
             content = bytes(body.data) if isinstance(body, Body) else (response.body or b"")
             for link in record(str(response.url), int(response.status), response.headers or {}, content, False):
+                if getattr(self, "_knight_stopping", False):
+                    break
                 yield self.request(link)
 
         async def on_error(self, request, error: Exception) -> None:
-            # A body stopped at the cap is still a page: curl's error carries the status and headers it read.
+            nonlocal timeouts
+            # A body stopped at the cap, or still arriving at the request timeout, is still a page: curl's error
+            # carries the status and headers it read.
+            timed_out = getattr(error, "code", None) == TIMED_OUT
+            timeouts = timeouts + 1 if timed_out else 0
+            self.over()
             body = request.meta.get("knight_body") if isinstance(getattr(request, "meta", None), dict) else None
             answer = getattr(error, "response", None)
             status = getattr(answer, "status_code", None)
-            if isinstance(body, Body) and body.truncated and type(status) is int and 100 <= status <= 599:
+            if isinstance(body, Body) and (body.truncated or timed_out) and type(status) is int and 100 <= status <= 599:
                 # Its links are not followed: on_error cannot queue requests, and a page cut short is not read for more.
                 record(request.url, status, getattr(answer, "headers", None) or {}, bytes(body.data), True)
 

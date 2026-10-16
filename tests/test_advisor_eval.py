@@ -276,7 +276,11 @@ def complete(provider="m", out='{"proposals": []}'):
 def test_a_complete_run_prints_a_benchmark_line():
     doc = {"results": {"timestamp": "2026-10-15T12:00:00.000Z", "results": complete()}}
     assert report.withheld(report.summarize(doc)["m"]) is None
-    line = next(ln for ln in report.report(doc).splitlines() if ln.strip().startswith("benchmark = "))
+    text = report.report(doc)
+    # A list entry to add beside the measurements already in the model's benchmark list, oldest first.
+    assert "add this line to the end of the model's benchmark list" in text and "benchmark = " not in text
+    line = next(ln for ln in text.splitlines() if ln.strip().startswith('"advisor eval suite'))
+    assert line.rstrip().endswith('",') and json.loads(line.strip()[:-1]).startswith("advisor eval suite")
     assert "promptfoo 0.124.1, 2026-10-15" in line and f"suite {advisor_eval.suite_id()}" in line
     assert "7 of 7 cases passed, 0 refused, 0 provider errors" in line and "grounded 0 of 0 port-naming proposals" in line
 

@@ -52,10 +52,11 @@ def test_the_lab_lock_is_exclusive_across_processes(tmp_path):
     assert subprocess.run(probe, capture_output=True).returncode == 0
 
 
-def test_the_lock_lives_in_the_users_temporary_folder():
-    import tempfile
+def test_the_lock_is_one_fixed_path_per_user_whatever_tmpdir_says():
+    # TMPDIR differs between shells and tools on one machine; two sessions must still find the same lock.
+    import os
 
-    assert livelab.LOCK.parent == Path(tempfile.gettempdir()) and livelab.LOCK.name == "knight-lab-tests.lock"
+    assert livelab.LOCK == Path(f"/tmp/knight-lab-tests-{os.getuid()}.lock")
 
 
 def test_the_lab_down_test_runs_last():

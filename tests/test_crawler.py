@@ -70,9 +70,10 @@ class Request:
 class CurlFailure(Exception):
     """What curl_cffi raises when a transfer stops: the error carries the response as far as it got."""
 
-    def __init__(self, message, response):
+    def __init__(self, message, response, code=23):
         super().__init__(message)
         self.response = response
+        self.code = code  # curl's error code: 23 a write the callback stopped, 28 a timeout
 
 
 class CurlResponse:
@@ -99,6 +100,7 @@ HTML = b"<html></html>"
 
 
 class World:
+    paused = 0
     site: dict = {}
     fetched: list = []
     sessions: dict = {}
@@ -114,6 +116,11 @@ class Spider:
     async def on_error(self, request, error):
         pass
 
+    def pause(self):
+        # Scrapling's graceful stop: no new request starts, and the crawl returns.
+        World.paused += 1
+        self._paused = True
+
     def start(self):
         World.spider = self
 
@@ -125,7 +132,7 @@ class Spider:
 
         async def drive():
             queue = [r async for r in self.start_requests()]
-            while queue and len(World.fetched) < 200:
+            while queue and len(World.fetched) < 200 and not getattr(self, "_paused", False):
                 req = queue.pop(0)
                 World.fetched.append(req.url)
                 spec = World.site.get(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
@@ -140,6 +147,10 @@ class Spider:
                         if write(body[at : at + 16384]) == 0xFFFFFFFF:
                             stopped = True
                             break
+                    if spec.get("timeout"):
+                        # curl gave up after its per-request timeout, with this much of the body read.
+                        await self.on_error(req, CurlFailure("timed out", CurlResponse(response.status, response.headers), code=28))
+                        continue
                     if stopped or spec.get("error"):
                         await self.on_error(req, CurlFailure("stopped", CurlResponse(response.status, response.headers)))
                         continue
@@ -185,11 +196,12 @@ def crawl(monkeypatch, crawler):
         monkeypatch.setitem(sys.modules, name, mod)
     mod = crawler
     World.site, World.fetched, World.sessions, World.spider = {}, [], {}, None
+    World.paused = 0
     Selector.built = []
 
-    def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test"):
+    def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test", timeout=900):
         World.site = site
-        monkeypatch.setattr(sys, "argv", ["crawl", "--address", address, "--host", host, "--port", str(port), "--scheme", scheme, "--max-pages", str(max_pages), "--rate", str(rate)])
+        monkeypatch.setattr(sys, "argv", ["crawl", "--address", address, "--host", host, "--port", str(port), "--scheme", scheme, "--max-pages", str(max_pages), "--rate", str(rate), "--timeout", str(timeout)])
         return mod.main()
 
     go.mod = mod
@@ -495,3 +507,71 @@ def test_every_request_carries_its_own_capped_body(crawl, capsys):
     crawl({O + "/": {"links": ["/a"]}})
     # The seeds and every followed link: a request the crawler makes without a body cap would be read whole.
     assert O + "/a" in World.fetched and len(Selector.built) >= 2
+
+
+# --- A slow site ends the crawl on time, with what it has ------------------
+
+
+class Clock:
+    """A clock that moves `step` seconds every time the crawler reads it."""
+
+    def __init__(self, step):
+        self.now, self.step = 0.0, step
+
+    def __call__(self):
+        self.now += self.step
+        return self.now
+
+
+def drip(n):
+    """A home page linking n pages that each answer slowly and then time out, as a 1 byte a second site does."""
+    site = {O + "/": {"title": "Home", "links": [f"/drip{i}" for i in range(n)]}}
+    site.update({O + f"/drip{i}": {"body": b"x" * 20, "timeout": True} for i in range(n)})
+    return site
+
+
+def test_the_crawl_stops_at_its_own_deadline_and_still_prints_its_summary(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_TIMEOUTS", 1000)
+    # Every page takes 30 seconds; the profile's 900 second timeout leaves a deadline 60 seconds before it.
+    monkeypatch.setattr(crawl.mod, "clock", Clock(30))
+    assert crawl(drip(60), max_pages=60) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(recs) - 1
+    assert World.paused >= 1 and len(World.fetched) < 30  # 840 seconds of 30 second pages, never all 60
+
+
+def test_the_deadline_comes_from_the_profile_timeout(crawler):
+    assert crawler.deadline(900) == 840 and crawler.deadline(300) == 240
+    import yaml
+
+    prof = yaml.safe_load((ROOT / "profiles" / "web" / "scrapling.fetch.yaml").read_text())
+    for argv in prof["argv_by_profile"].values():
+        assert argv[argv.index("--timeout") + 1] == "{timeout_seconds}"
+
+
+@pytest.mark.parametrize("timeout", [0, 119, 86401])
+def test_a_profile_timeout_too_short_for_a_margin_is_refused(crawl, capsys, timeout):
+    assert crawl({}, timeout=timeout) == 2
+
+
+def test_consecutive_timeouts_stop_the_crawl_and_each_timed_out_page_is_recorded_as_truncated(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_TIMEOUTS", 3)
+    assert crawl(drip(20), max_pages=30) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    timed_out = [r for r in recs if r["kind"] == "page" and r["path"].startswith("/drip")]
+    assert len(timed_out) == 3 and all(r["truncated"] is True and r["status"] == 200 for r in timed_out)
+    assert World.paused == 1 and recs[-1]["kind"] == "summary"
+    assert parse.scrapling_crawl_v1(("\n".join(json.dumps(r) for r in recs) + "\n").encode())
+
+
+def test_a_page_that_answers_resets_the_count_of_timeouts(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_TIMEOUTS", 2)
+    site = drip(0)
+    links = []
+    for i in range(4):
+        links += [f"/slow{i}", f"/fast{i}"]
+        site[O + f"/slow{i}"] = {"body": b"x", "timeout": True}
+        site[O + f"/fast{i}"] = {"title": "fast"}
+    site[O + "/"]["links"] = links
+    assert crawl(site) == 0
+    assert World.paused == 0 and all(O + f"/fast{i}" in World.fetched for i in range(4))

@@ -348,15 +348,25 @@ def _http_scheme(node: dict[str, Any]) -> str | None:
     return "https" if tls or name in TLS_NAMES else "http"
 
 
-def _crawl_failures(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], int]:
-    """How many times a crawl of each origin on this target failed, whatever its page budget."""
-    out: dict[tuple[str, int], int] = {}
+CAUSES = {"tool_exit": "the crawler exited with an error", "parser": "the parser refused its output"}
+
+
+def _crawl_causes(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], tuple[int, list[str]]]:
+    """How many times a crawl of each origin on this target failed for a reason the target caused, and which reasons."""
+    out: dict[tuple[str, int], tuple[int, list[str]]] = {}
     for j in failed:
         if isinstance(j, dict) and j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target and type(j.get("failures")) is int:
             where = graph.origin(j.get("inputs"))
             if where is not None:
-                out[where] = out.get(where, 0) + j["failures"]
+                n, causes = out.get(where, (0, []))
+                more = [c for c in j.get("causes") or [] if isinstance(c, str)]
+                out[where] = (n + j["failures"], sorted({*causes, *more}))
     return out
+
+
+def _crawl_failures(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], int]:
+    """How many times a crawl of each origin on this target failed, whatever its page budget."""
+    return {where: n for where, (n, _) in _crawl_causes(target, failed).items()}
 
 
 def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
@@ -376,7 +386,7 @@ def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any
         for j in done
         if j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target
     }
-    failures = _crawl_failures(target, failed)
+    failures = _crawl_causes(target, failed)
     found = sorted(
         {
             (scheme, n["port"])
@@ -397,8 +407,10 @@ def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any
     for scheme, port in found:
         if (scheme, port) in crawled:
             continue
-        if failures.get((scheme, port), 0) >= CRAWL_MAX_FAILURES:
-            notes.append({"entry": target, "why": f"the crawl of {scheme} port {port} failed {failures[(scheme, port)]} times, so no rule plans it again; run it by hand to retry"})
+        n, causes = failures.get((scheme, port), (0, []))
+        if n >= CRAWL_MAX_FAILURES:
+            said = ", or ".join(CAUSES.get(c, c) for c in causes)
+            notes.append({"entry": target, "why": f"the crawl of {scheme} port {port} failed {n} times ({said}), so no rule plans it again; run it by hand to retry"})
             continue
         todo.append((scheme, port))
     if len(todo) > MAX_CRAWLS:

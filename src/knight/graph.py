@@ -83,6 +83,8 @@ FORM_METHODS = ("get", "post", "put", "patch", "delete", "other")
 MAX_TECHNOLOGIES = 16
 # Pages one web app keeps across all its crawls: one crawl's own cap (parse.MAX_PAGES).
 MAX_APP_PAGES = 500
+# The failures a failed crawl record names (its `failure` field, run.FAILURES) that count against its origin.
+COUNTED_FAILURES = ("tool_exit", "parser")
 ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
 UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
@@ -304,10 +306,17 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     for entry in entries:
         data = entry.get("data")
         if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and data.get("lane") == "web":
-            # A crawl that failed: the job and how often, so the selector can stop proposing an origin that keeps failing.
-            job = _done_job(_record(engagement, data)["call"], data["record"])
+            # A crawl that failed: the job, how often and why, so the selector can stop proposing an origin that keeps
+            # failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
+            # exits, Knight's output cap, a kill at Knight's timeout and a harness error do not.
+            body = _record(engagement, data)
+            cause = body.get("failure")
+            if cause not in COUNTED_FAILURES:
+                continue
+            job = _done_job(body["call"], data["record"])
             key = _hash(job)
-            failed[key] = {**job, "failures": failed.get(key, {}).get("failures", 0) + 1}
+            old = failed.get(key, {})
+            failed[key] = {**job, "failures": old.get("failures", 0) + 1, "causes": sorted({*old.get("causes", []), cause})}
             continue
         if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue

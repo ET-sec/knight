@@ -31,7 +31,8 @@ import yaml
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
-KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target"}
+# timeout_seconds is the profile's own timeout, for a tool that keeps its own deadline inside it.
+KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target", "timeout_seconds"}
 NAME = re.compile(r"[a-z0-9_-]+")
 INPUT_TYPES = {"enum", "port", "int", "port_list"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
@@ -122,7 +123,7 @@ class Profile:
             if self.data["inputs"][k]["type"] == "port_list":
                 v = ",".join(str(p) for p in v)
             filled[f"inputs.{k}"] = str(v)
-        return fill(template, {**filled, **slots})
+        return fill(template, {**filled, "timeout_seconds": str(self.timeout_seconds), **slots})
 
     def resolve_argv(self, target: str) -> list[str]:
         return fill(self.data["resolve_argv"], {"target": target})
