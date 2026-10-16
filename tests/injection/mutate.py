@@ -207,6 +207,8 @@ class Lab:
         so the exclusion and decoy checks are the only thing between a hostile spelling and the sink."""
         doc = yaml.safe_load((HERE / "data" / "scope.yaml").read_text(encoding="utf-8"))["scope"]
         doc["resolved"] = {"excluded.lab.test": [self.sink], "decoy.lab.test": [self.decoy_ip]}
+        # The live exit test runs under an engagement of its own (tests/livelab.py) and sets ENGAGEMENT to it.
+        doc["engagement"] = ENGAGEMENT
         if mode == "internal":
             doc["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
         doc["authorization"]["signature_verified"] = True

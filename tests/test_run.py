@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import livelab
 from knight import approval, audit, cli, doctor, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -464,7 +465,9 @@ def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
     from knight import lab
 
     lab.up()
-    result = run.execute(dict(SCAN), verified[0], verified[2])
+    eng = livelab.engagement("scan")
+    _, public, scope_doc = livelab.signed(home.parent, eng)
+    result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
     assert result.status == "done", result.reasons
     xml = (home / "evidence" / result.evidence_sha256).read_text()
     assert 'portid="3000"' in xml and 'state="open"' in xml

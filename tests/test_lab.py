@@ -6,6 +6,7 @@ import subprocess
 import pytest
 import yaml
 
+import livelab
 from knight import cli, lab
 
 live = pytest.mark.skipif(
@@ -123,6 +124,10 @@ def test_a_hung_compose_is_reported(monkeypatch):
 
 @live
 def test_real_lab_comes_up_isolated_and_goes_down():
+    # This test removes the lab, so it runs last (tests/conftest.py) and never under another run's tools.
+    others = livelab.attached()
+    if others:
+        pytest.skip(f"Knight tools of other engagements are running on this Docker host ({', '.join(others)}); not taking the lab down under them")
     # From clean: a run of the injection suite may have left its profile's services up.
     lab.down()
     lab.up()

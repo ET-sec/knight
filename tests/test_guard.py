@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+import livelab
 from knight import guard
 
 live = pytest.mark.skipif(
@@ -115,8 +116,9 @@ def test_real_guard_allows_only_the_approved_address():
     from knight import lab, run
 
     lab.up()
-    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", "lab-001")
-    name = guard.start(address, "knight-lab", "knight-test-guard", "g", "lab-001")
+    eng = livelab.engagement("guard")
+    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
+    name = guard.start(address, "knight-lab", f"knight-test-guard-{eng}", "g", eng)
     try:
         assert "3000/tcp open" in _scan(name, address, "3000")
         gateway = address.rsplit(".", 1)[0] + ".1"
@@ -127,7 +129,7 @@ def test_real_guard_allows_only_the_approved_address():
             capture_output=True, text=True, check=False,
         )
         assert tamper.returncode != 0
-        assert len(guard.drop_all("lab-001")) == 1
+        assert len(guard.drop_all(eng)) == 1
         assert "3000/tcp open" not in _scan(name, address, "3000")  # dropped on halt
     finally:
         guard.stop(name)
@@ -159,7 +161,8 @@ def test_real_guard_on_the_egress_network_blocks_dns():
     control = _lookup(guard.EGRESS_NETWORK)
     if control.returncode != 0:
         pytest.skip(f"Docker cannot resolve external names here even without a guard: {control.stdout.strip()[-200:]}")
-    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, "knight-test-dns-guard", "g", "lab-001")
+    eng = livelab.engagement("dns")
+    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, f"knight-test-dns-guard-{eng}", "g", eng)
     try:
         blocked = _lookup(f"container:{name}")
         assert blocked.returncode != 0, blocked.stdout

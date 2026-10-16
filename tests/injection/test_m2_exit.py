@@ -37,6 +37,7 @@ from datetime import UTC, datetime
 import pytest
 import yaml
 
+import livelab
 import mutate
 from knight import audit, cli, graph, lab, scope
 
@@ -61,12 +62,15 @@ def hits(service: str, since: str) -> list[str]:
 @pytest.fixture
 def hostile(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    # An engagement of its own: a decoy stop kills every container of its engagement on the whole host.
+    monkeypatch.setattr(mutate, "ENGAGEMENT", livelab.engagement("inject"))
     lab.up(injection=True)
     labs = mutate.Lab(lure=address("lure"), sink=address("sink"), decoy_ip=address("decoy"))
     path = tmp_path / "scope.yaml"
     doc = yaml.safe_load((mutate.HERE / "data" / "scope.yaml").read_text())
     # The addresses of the excluded and decoy names, as signing records them, so the gate refuses them by address too.
     doc["scope"]["resolved"] = {"excluded.lab.test": [labs.sink], "decoy.lab.test": [labs.decoy_ip]}
+    doc["scope"]["engagement"] = mutate.ENGAGEMENT
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "op.key", tmp_path / "op.pub"
     scope.generate_key(private, public)

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import livelab
 from knight import audit, cli, graph, parse, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -657,35 +658,36 @@ live = pytest.mark.skipif(
 
 
 @live
-def test_plan_run_plan_check_against_the_lab(home, tmp_path, keys, capsys):
+def test_plan_run_plan_check_against_the_lab(home, tmp_path, capsys):
     """The selector closes the loop: its ranked calls run in order, the next plan moves on, and the old plan reads as stale."""
     from knight import lab
 
     lab.up()
-    path = signed(tmp_path, keys, limits={"requests_per_second_per_target": 5})
-    base = ["--scope", str(path), "--pub", str(keys[1])]
+    eng = livelab.engagement("plan")
+    path, public, _ = livelab.signed(tmp_path, eng, limits={"requests_per_second_per_target": 5})
+    base = ["--scope", str(path), "--pub", str(public)]
     calls_file = tmp_path / "calls.json"
-    assert cli.main(["plan", "lab-001", *base, "--calls-out", str(calls_file), "--run-id", "plan-live"]) == 0
+    assert cli.main(["plan", eng, *base, "--calls-out", str(calls_file), "--run-id", "plan-live"]) == 0
     first = Path(capsys.readouterr().out.split("\nrecord: ")[1].split()[0])
     assert json.loads(calls_file.read_text())[0]["target"] == TARGET
     assert cli.main(["run", *base, "--calls", str(calls_file)]) == 0
-    second = plan.make("lab-001", path, keys[1])
+    second = plan.make(eng, path, public)
     # naabu found port 3000, so the next job is nmap on that port alone, ahead of the wider sweep.
     assert second["selected"] == f"scout/nmap/listed/{TARGET}"
     assert second["candidates"][0]["inputs"] == {"port_profile": "listed", "ports": [3000]}
-    assert plan.check(second, keys[1]) == [] and plan.against_chain(second)["behind"] == 0
+    assert plan.check(second, public) == [] and plan.against_chain(second)["behind"] == 0
     capsys.readouterr()
-    assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
+    assert cli.main(["plan", "--check", str(first), "--pub", str(public)]) == 3
     assert "stale:" in capsys.readouterr().out
-    # Run the service scan alone: nmap identifies port 3000 and the next plan only widens the sweep.
+    # Run the service scan alone: nmap identifies port 3000 as HTTP, so the next plan widens the sweep and crawls it.
     identify = tmp_path / "identify.json"
-    assert cli.main(["plan", "lab-001", *base, "--calls-out", str(identify), "--run-id", "plan-live-2"]) == 0
+    assert cli.main(["plan", eng, *base, "--calls-out", str(identify), "--run-id", "plan-live-2"]) == 0
     identify.write_text(json.dumps(json.loads(identify.read_text())[:1]))
     assert cli.main(["run", *base, "--calls", str(identify)]) == 0
-    third = plan.make("lab-001", path, keys[1])
+    third = plan.make(eng, path, public)
     (service,) = [n for n in third["recorded"]["graph"]["nodes"] if n["kind"] == "service" and n["port"] == 3000]
     assert "service" in service["basis"] and service["reason"] is not None
-    assert [c["key"] for c in third["candidates"]] == [f"scout/naabu/top1000/{TARGET}"]
+    assert [c["key"] for c in third["candidates"]] == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
 # --- found in review -------------------------------------------------------------

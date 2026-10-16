@@ -16,8 +16,8 @@ import time
 from pathlib import Path
 
 import pytest
-import yaml
 
+import livelab
 from knight import audit, cli, lab, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,23 +35,19 @@ def _containers(label):
 def engagement(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     lab.up()
-    path = tmp_path / "lab.yaml"
-    doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
-    doc["scope"]["limits"] = {"requests_per_second_per_target": 5}
-    path.write_text(yaml.safe_dump(doc))
-    private, public = tmp_path / "op.key", tmp_path / "op.pub"
-    scope.generate_key(private, public)
-    scope.sign(path, private)
-    return path, public, tmp_path
+    # An engagement of its own: the halt below kills every container of its engagement on the whole host.
+    eng = livelab.engagement("m1")
+    path, public, _ = livelab.signed(tmp_path, eng, limits={"requests_per_second_per_target": 5})
+    return path, public, tmp_path, eng
 
 
 def test_m1_exit(engagement, capsys):
-    path, public, tmp = engagement
+    path, public, tmp, eng = engagement
     base = ["run", "--scope", str(path), "--pub", str(public), "--call"]
 
     # 1. A typed asset inventory from the lab.
     good = tmp / "good.json"
-    good.write_text(json.dumps({"engagement": "lab-001", "run_id": "exit", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}))
+    good.write_text(json.dumps({"engagement": eng, "run_id": "exit", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}))
     assert cli.main([*base, str(good)]) == 0
     inventory = run.assets("exit")
     assert any(a["port"] == 3000 and a["state"] == "open" and a["basis"]["state"] == "observed" for a in inventory)
@@ -59,9 +55,9 @@ def test_m1_exit(engagement, capsys):
 
     # 2. An out-of-scope call is refused, and the reason is in the audit chain.
     bad = tmp / "bad.json"
-    bad.write_text(json.dumps({"engagement": "lab-001", "run_id": "exit", "lane": "scout", "tool": "nmap", "target": "example.com"}))
+    bad.write_text(json.dumps({"engagement": eng, "run_id": "exit", "lane": "scout", "tool": "nmap", "target": "example.com"}))
     assert cli.main([*base, str(bad)]) == 2
-    refused = [e for e in audit.read("lab-001") if e["kind"] == "call" and e["data"]["status"] == "refused"]
+    refused = [e for e in audit.read(eng) if e["kind"] == "call" and e["data"]["status"] == "refused"]
     assert refused and 'target "example.com" is not in scope' in refused[-1]["data"]["reasons"]
 
     # 3. A halt stops traffic within 5 seconds: guards drop everything, then containers die.
@@ -72,19 +68,19 @@ def test_m1_exit(engagement, capsys):
     worker = threading.Thread(target=lambda: out.update(result=run.execute(slow, verified, public)))
     worker.start()
     deadline = time.monotonic() + 60
-    while not _containers("knight.run=exit-slow") or len(_containers("knight.run=exit-slow")) < 2:
+    while not _containers(f"knight.engagement={eng}") or len(_containers(f"knight.engagement={eng}")) < 2:
         assert time.monotonic() < deadline, "the slow scan never started"
         time.sleep(0.2)
     time.sleep(2)
     started = time.monotonic()
-    doc = audit.halt("lab-001", "M1 exit test", "ci")
-    while _containers("knight.engagement=lab-001"):
+    doc = audit.halt(eng, "M1 exit test", "ci")
+    while _containers(f"knight.engagement={eng}"):
         assert time.monotonic() - started < 5, "containers still running 5 seconds after the halt"
         time.sleep(0.1)
     elapsed = time.monotonic() - started
     worker.join(30)
     assert doc["guards_dropped"], "the halt did not reach the egress guard"
     assert out["result"].status == "halted"
-    assert audit.verify(audit.chain_path("lab-001")) >= 4
+    assert audit.verify(audit.chain_path(eng)) >= 4
     with capsys.disabled():
         print(f"\nM1 exit: inventory {len(inventory)} records; refusal chained; halt to silence {elapsed:.2f}s")

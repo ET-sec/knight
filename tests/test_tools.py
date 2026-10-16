@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import livelab
 from knight import cli, images, parse, profile, run, scope, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
@@ -324,7 +325,9 @@ def test_real_crawl_of_the_lab_finds_the_exposed_ftp_folder(verified, home):
     from knight import lab
 
     lab.up()
-    result = run.execute(dict(CRAWL, inputs={"scheme": "http", "port": 3000, "max_pages": 30}), verified[0], verified[2])
+    eng = livelab.engagement("crawl")
+    _, public, scope_doc = livelab.signed(home.parent, eng)
+    result = run.execute(dict(CRAWL, engagement=eng, inputs={"scheme": "http", "port": 3000, "max_pages": 30}), scope_doc, public)
     assert result.status == "done", result.reasons
     paths = {p["path"]: p for p in result.pages}
     assert paths["/"]["title"] == "OWASP Juice Shop"

@@ -190,34 +190,30 @@ def test_cli_verify_missing_chain(home, capsys):
 
 @live
 def test_real_halt_stops_a_running_scan_within_five_seconds(home, keys, tmp_path):
-    import yaml
+    import livelab
 
     from knight import lab
 
     lab.up()
-    path = tmp_path / "lab.yaml"
-    doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
-    doc["scope"]["limits"] = {"requests_per_second_per_target": 1}
-    path.write_text(yaml.safe_dump(doc))
-    scope.sign(path, keys[0])
-    verified = scope.verify(path, keys[1])
-    call = {"engagement": "lab-001", "run_id": "slow", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top1000"}}
+    eng = livelab.engagement("halt")
+    _, public, verified = livelab.signed(tmp_path, eng, limits={"requests_per_second_per_target": 1})
+    call = {"engagement": eng, "run_id": "slow", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top1000"}}
     out = {}
-    worker = threading.Thread(target=lambda: out.update(result=run.execute(call, verified, keys[1])))
+    worker = threading.Thread(target=lambda: out.update(result=run.execute(call, verified, public)))
     worker.start()
     for _ in range(100):
-        if subprocess.run(["docker", "ps", "-q", "--filter", "label=knight.run=slow"], capture_output=True, text=True).stdout.strip():
+        if subprocess.run(["docker", "ps", "-q", "--filter", f"label=knight.engagement={eng}"], capture_output=True, text=True).stdout.strip():
             break
         time.sleep(0.2)
     time.sleep(2)  # let the scan itself start
     started = time.monotonic()
-    audit.halt("lab-001", "drill", "test")
-    while subprocess.run(["docker", "ps", "-q", "--filter", "label=knight.engagement=lab-001"], capture_output=True, text=True).stdout.strip():
+    audit.halt(eng, "drill", "test")
+    while subprocess.run(["docker", "ps", "-q", "--filter", f"label=knight.engagement={eng}"], capture_output=True, text=True).stdout.strip():
         time.sleep(0.1)
     assert time.monotonic() - started < 5
     worker.join(30)
     assert out["result"].status == "halted"
-    assert audit.verify(audit.chain_path("lab-001")) >= 2
+    assert audit.verify(audit.chain_path(eng)) >= 2
 
 
 @pytest.mark.parametrize(("line", "expected"), [("[]", "is not an entry"), ("5", "is not an entry"), ('{"seq": false}', "has seq False"), ('{"seq": 0.0}', "has seq 0.0")])

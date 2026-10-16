@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import livelab
 from knight import audit, cli, dispatch, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,15 +144,16 @@ def test_real_batch_against_the_lab(signed, tmp_path, monkeypatch):
 
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     lab.up()
-    verified = scope.verify(*signed)
-    calls = [dict(call("juice-shop.lab.test", i), inputs={"port_profile": "top100"}) for i in range(3)]
-    calls.append(call("keycloak.lab.test", 9))
+    eng = livelab.engagement("batch")
+    _, public, verified = livelab.signed(tmp_path, eng)
+    calls = [dict(call("juice-shop.lab.test", i), engagement=eng, inputs={"port_profile": "top100"}) for i in range(3)]
+    calls.append(dict(call("keycloak.lab.test", 9), engagement=eng))
     started = time.monotonic()
-    results = dispatch.execute_many(calls, verified, signed[1], workers=4, per_target=3)
+    results = dispatch.execute_many(calls, verified, public, workers=4, per_target=3)
     assert [r.status for r in results] == ["done", "done", "done", "refused"]
     assert all(r.assets and r.assets[0]["port"] == 3000 for r in results[:3])
-    assert audit.verify(audit.chain_path("lab-001")) == 5
-    assert audit.read("lab-001")[0]["kind"] == "credential_issue"
+    assert audit.verify(audit.chain_path(eng)) == 5
+    assert audit.read(eng)[0]["kind"] == "credential_issue"
     print(f"batch of 4 took {time.monotonic() - started:.1f}s")
 
 

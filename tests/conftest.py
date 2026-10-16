@@ -11,9 +11,15 @@ fake transport with recorded replies. ANTHROPIC_API_KEY is removed too, so a
 key in the developer's shell never reaches a test.
 """
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from knight import providers
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import livelab  # noqa: E402
 
 
 def _no_network(method, url, headers, body, timeout):
@@ -29,3 +35,19 @@ def _private_knight_home(tmp_path_factory, monkeypatch):
 def _no_model_calls(monkeypatch):
     monkeypatch.setattr(providers, "send", _no_network)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _lab_lock():
+    """With live lab tests on, hold the shared lab lock for the whole session (tests/livelab.py)."""
+    if not livelab.ENABLED:
+        yield
+        return
+    with livelab.hold():
+        yield
+
+
+def pytest_collection_modifyitems(config, items):
+    """The test that takes the lab down runs after every other test of the session."""
+    last = [i for i in items if i.name == livelab.LAB_DOWN_TEST]
+    items[:] = [i for i in items if i.name != livelab.LAB_DOWN_TEST] + last

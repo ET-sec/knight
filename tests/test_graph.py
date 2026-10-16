@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import livelab
 from knight import audit, cli, graph, lab, parse, run, scope
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
@@ -471,18 +472,15 @@ def test_cli_with_no_facts_exits_1_in_both_modes(home, capsys):
 def test_a_real_lab_scan_builds_a_graph(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     lab.up()
-    path = tmp_path / "lab.yaml"
-    path.write_text(yaml.safe_dump(yaml.safe_load((Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml").read_text())))
-    private, public = tmp_path / "op.key", tmp_path / "op.pub"
-    scope.generate_key(private, public)
-    scope.sign(path, private)
+    eng = livelab.engagement("graph")
+    path, public, _ = livelab.signed(tmp_path, eng)
     call = tmp_path / "call.json"
-    call.write_text(json.dumps({"engagement": "lab-001", "run_id": "graph", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}))
+    call.write_text(json.dumps({"engagement": eng, "run_id": "graph", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}))
     assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(call)]) == 0
-    g = graph.build("lab-001")
+    g = graph.build(eng)
     service = next(n["id"] for n in g["nodes"] if n["kind"] == "service" and n["port"] == 3000)
     assert ("vantage", "reaches", service) in [(e["from"], e["kind"], e["to"]) for e in g["edges"]]
-    assert graph.build("lab-001")["sha256"] == g["sha256"]
+    assert graph.build(eng)["sha256"] == g["sha256"]
 
 
 def test_a_finished_crawl_with_whole_number_inputs_counts_as_done(home):
