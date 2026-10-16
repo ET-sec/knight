@@ -24,7 +24,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, consult, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -484,8 +484,11 @@ def _audit_decisions(args: argparse.Namespace) -> int:
             print(f"  needs your signature: ranks {t(', '.join(str(r) for r in d['needs_signature']))}")
         if isinstance(d.get("notes"), dict) and "unavailable" in d["notes"]:
             print(f"  notes unavailable: {t(d['notes']['unavailable'])}")
-        for line in consult.lines(d.get("advisor_review")):
-            print(f"  {t(line)}")
+        if d.get("advisor_review") is not None:
+            from knight import advisor
+
+            for line in advisor.lines(d["advisor_review"]):
+                print(f"  {t(line)}")
     return 0
 
 
@@ -600,6 +603,9 @@ def _plan(args: argparse.Namespace) -> int:
     if args.estimate:
         if args.check or args.engagement or args.scope or args.calls_out or args.run_id:
             raise plan.PlanError("--estimate reads everything from the plan file and the advisor configuration; give only --pub, --config, --workers, --per-target and --json with it")
+        # The model clients load here, inside knight plan, and nowhere a tool runs.
+        from knight import consult
+
         try:
             advisor_config = consult.load_config(Path(args.config) if args.config else None)
         except consult.ConsultError as exc:
@@ -647,7 +653,10 @@ def _plan(args: argparse.Namespace) -> int:
         out = Path(args.calls_out)
         if out.exists() or not out.parent.is_dir():
             raise plan.PlanError(f"--calls-out {out} must be a new file in an existing folder")
-    doc = plan.make(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
+    # The model clients load here, inside knight plan, and nowhere a tool runs.
+    from knight import advisor, consult
+
+    doc = consult.make_plan(args.engagement, Path(args.scope), Path(args.pub), Path(args.config) if args.config else None)
     path = plan.write(doc)
     # The decision review as rules: written into the record, never a reason to stop.
     review = notes.for_plan(doc)
@@ -677,7 +686,7 @@ def _plan(args: argparse.Namespace) -> int:
                 print(f"       {t(line)}")
         for s in doc["skipped"]:
             print(f"  skipped {t(s['entry'])}: {t(s['why'])}")
-        for line in consult.lines(doc["recorded"].get("advisor")):
+        for line in advisor.lines(doc["recorded"].get("advisor")):
             print(t(line))
         if not doc["candidates"]:
             print("  no candidate jobs: every rule in this version is satisfied")

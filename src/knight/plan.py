@@ -5,10 +5,14 @@ machine (docs/decisions/0010-deterministic-selector.md). The inputs are the
 signed scope, the attack graph, the jobs already done, the planner weights in
 `config/knight.toml`, the rule version and the advisor's proposals. No model
 chooses anything here. The advisor is off unless `[advisor]` in knight.toml
-names a provider; when it is on, `make` asks it once (src/knight/consult.py),
-and the proposals it accepted are recorded like every other input and scored
-by the same formula as rule candidates. With the advisor off they are an
-empty list and a plan is what it was before the advisor existed.
+names a provider; when it is on, the `knight plan` command hands `make` one
+advisor round as a function (`consult.make_plan`), `make` calls it once, and
+the proposals it accepted are recorded like every other input and scored by
+the same formula as rule candidates. With the advisor off they are an empty
+list and a plan is what it was before the advisor existed. This module never
+imports consult.py or providers.py, so nothing that runs tools can reach a
+model; `check` imports advisor.py, which only parses, to read a recorded
+reply again.
 
 Every number is an exact decimal. Each factor is rounded to six places before
 it is multiplied, and the product is rounded again, so anyone can recompute a
@@ -42,7 +46,7 @@ import tomllib
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
@@ -519,12 +523,12 @@ def _assemble(engagement: str, recorded: dict[str, Any]) -> dict[str, Any]:
     return {**doc, "sha256": _hash(doc), "recorded": recorded}
 
 
-def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, config: dict[str, Any] | None = None, transport: Any = None, environ: dict[str, str] | None = None) -> dict[str, Any]:
+def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, advise: Callable[[dict[str, Any]], tuple[dict[str, Any], list[dict[str, Any]]]] | None = None) -> dict[str, Any]:
     """Plan the next jobs for an engagement from its signed scope and chain-verified graph.
 
-    `config` is the advisor configuration (by default `[advisor]` in the
-    weights file); `transport` and `environ` stand in for the network and the
-    environment in tests.
+    `advise` is the advisor round (`consult.make_plan` passes it when the
+    advisor is on): given the recorded inputs, it returns the advisor record
+    and the proposals it accepted. None plans with the rules alone.
     """
     try:
         verified = scope.verify(scope_path, pub)
@@ -562,19 +566,13 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
     }
-    from knight import consult
-
-    try:
-        config = consult.load_config(weights_path) if config is None else config
-    except consult.ConsultError as exc:
-        raise PlanError(str(exc)) from exc
     prover = authorize.Prover()
     doc = _assemble(engagement, recorded)
     # Outside the plan hash: it records which gate approved the candidates, not part of the decision.
     gate_preflight = preflight(doc, verified, prover)
-    if config["provider"] != "off":
+    if advise is not None:
         # The rule candidates passed the gate above, so no model is asked about a plan that cannot be made.
-        record, proposals = consult.consult(engagement, recorded, config, transport=transport, environ=environ)
+        record, proposals = advise(recorded)
         recorded["advisor"] = record
         recorded["advisor_proposals"] = proposals
         while True:
@@ -759,8 +757,15 @@ def check(doc: Any, pub: Path) -> list[str]:
                 break
     if doc.get("sha256") != again["sha256"]:
         problems.append("recomputing gives a different plan hash")
+    if again["advisor"] == ADVISOR:
+        # A plan whose advisor was off or never answered cannot hold what an advisor proposed.
+        ranks = [c["rank"] for c in again["candidates"] if c["origin"] == "advisor"]
+        if ranks:
+            problems.append(f"the plan names no advisor, but holds advisor candidates at ranks {', '.join(str(r) for r in ranks)}")
     if "advisor" in recorded:
         problems += _advisor_replay(recorded)
+    elif recorded["advisor_proposals"]:
+        problems.append("the plan holds advisor proposals, but no advisor record they could come from")
     return problems
 
 
@@ -847,7 +852,13 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> list[str]:
-    """The plan's advisor call and reply must be the ones the audit chain recorded, so a reply cannot be written in afterwards."""
+    """The plan's advisor call and reply must be the ones the audit chain recorded, so a reply cannot be written in afterwards.
+
+    The call must also have been asked about this plan's facts: the prompt is
+    built again from the recorded inputs and its hash compared with the one
+    the chain recorded for the call, so a real reply cannot be moved onto a
+    plan made from other facts.
+    """
     rec = recorded.get("advisor")
     if not isinstance(rec, dict) or rec.get("status") == "not_called":
         return []
@@ -855,6 +866,14 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     call = entries[seq] if type(seq) is int and 0 <= seq < len(entries) else None
     if call is None or call.get("kind") != "advisor_call" or (call.get("data") or {}).get("model") != rec.get("model") or (call.get("data") or {}).get("provider") != rec.get("provider"):
         return ["the plan's advisor call is not the one the audit chain recorded at its entry"]
+    from knight import advisor
+
+    try:
+        prompt = advisor.messages(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}))
+    except Exception as exc:  # noqa: BLE001 - a prompt that cannot be built again is a reason the plan does not check out
+        return [f"the plan's advisor prompt cannot be built again: {type(exc).__name__}: {exc}"]
+    if (call.get("data") or {}).get("prompt_sha256") != advisor.prompt_sha256(prompt):
+        return ["the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"]
     reply = entries[back] if type(back) is int and 0 <= back < len(entries) else None
     data = (reply or {}).get("data") or {}
     if reply is None or reply.get("kind") != "advisor_reply" or data.get("call") != seq or data.get("reply_sha256") != rec.get("reply_sha256") or data.get("status") != rec.get("status"):

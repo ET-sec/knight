@@ -382,10 +382,11 @@ def test_the_tool_running_path_never_imports_the_advisor_and_nothing_imports_pro
         code = f"import sys, {modules}; print(sorted(m for m in sys.modules if any(w in m for w in ('advisor', 'consult', 'providers', 'promptfoo'))))"
         return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env={"PYTHONPATH": str(ROOT / "src")}).stdout.strip()
 
-    # The harness that runs tools has no way to reach a model.
+    # The harness that runs tools has no way to reach a model, and neither has the command line until knight plan asks the advisor.
     assert loaded("knight.run, knight.dispatch, knight.plan") == "[]"
-    # knight plan asks the advisor; promptfoo stays an evaluation tool only.
-    assert loaded("knight.cli") == "['knight.advisor', 'knight.consult', 'knight.providers']"
+    assert loaded("knight.cli, knight.decision, knight.estimate, knight.notes, knight.batch") == "[]"
+    # Only the plan command loads the model clients, inside the command; promptfoo stays an evaluation tool only.
+    assert loaded("knight.consult") == "['knight.advisor', 'knight.consult', 'knight.providers']"
 
 
 def test_compute_refuses_an_advisor_proposal_that_was_never_taken_in():

@@ -161,10 +161,10 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         "notes": notes or {},
     }
     if isinstance(recorded.get("advisor"), dict):
-        from knight import consult
+        from knight import advisor
 
         # What the advisor was asked, what came back and what was dropped and why; the reply itself stays in the plan file.
-        data["advisor_review"] = consult.review(recorded["advisor"])
+        data["advisor_review"] = advisor.review(recorded["advisor"])
 
     def unchanged(entries: list[dict[str, Any]]) -> str | None:
         running = open_claims(entries)

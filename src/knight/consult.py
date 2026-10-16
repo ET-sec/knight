@@ -2,7 +2,10 @@
 
 The advisor is optional and off by default (decisions 0010 and 0017). When
 `[advisor]` in `config/knight.toml` names a provider, `knight plan` calls
-`consult` once, after the rule candidates passed the gate:
+`make_plan`, which hands `plan.make` the one advisor round as a function;
+`plan.make` calls it once, after the rule candidates passed the gate. Only
+the `knight plan` command imports this module and `providers`, inside the
+command, so `knight run` and the harness never load a model client:
 
 1. The configuration names a provider and an exact model ID. Ollama is
    reached only at a loopback address; Anthropic only at its own API, with
@@ -12,13 +15,20 @@ The advisor is optional and off by default (decisions 0010 and 0017). When
    `allowlist` allows one only when `model_providers` names it. A refusal
    comes before any call.
 3. The model budgets in the scope's `limits` are counted from the audit
-   chain (point 10): each call is reserved in the chain under its lock with
-   the most it could use, before it is sent, and its reply records what it
-   used. A budget the next call could pass turns the advisor off for that
-   plan and every later one of the engagement, and the record says which
-   budget, when and why. Planning goes on with the rules.
+   chain (point 10) and checked again before each plan's call: each call is
+   reserved in the chain under its lock with the most it could use, before
+   it is sent, and its reply records what it used. A call whose worst case
+   could pass a cap is refused for that plan, and a later plan whose call is
+   smaller may still go. Once the usage the chain counts has reached an
+   engagement total (model_calls_max, tokens_max, model_usd_max for a hosted
+   provider, wall_clock_max), every later plan of the engagement is refused
+   the advisor, and the record says which total, when and why.
+   model_requests_per_window is a rolling window and never holds past it.
+   Planning goes on with the rules either way.
 4. One request: the view of the recorded inputs, the prompt, the provider,
-   then `advisor.intake`. A provider refusal means no proposals, recorded
+   then `advisor.intake`. A pinned Ollama digest is checked inside the
+   reserved call, so the check's time counts against the call's timeout and
+   wall_clock_max. A provider refusal means no proposals, recorded
    with its category; nothing is retried, reworded or sent to another model.
 
 Everything the call gave is returned as a record for the plan's recorded
@@ -42,7 +52,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from knight import advisor, audit, providers
+from knight import advisor, audit, plan, providers
+from knight.advisor import lines, review  # noqa: F401 - the printouts live in advisor.py, which loads no model client
 from knight.gate import repo_root
 
 PROVIDERS = ("off", "ollama", "anthropic")
@@ -53,6 +64,8 @@ PRICE_KEYS = {"input_usd_per_million_tokens", "output_usd_per_million_tokens"}
 DEFAULT_OLLAMA = "http://127.0.0.1:11434"
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 600
+# The most a digest check against Ollama's model list may take, inside the call's own time.
+DIGEST_TIMEOUT = 30
 # Five short proposals fit in a few hundred tokens; the cap keeps a runaway reply cheap.
 DEFAULT_MAX_TOKENS = 1024
 MIN_MAX_TOKENS, MAX_MAX_TOKENS = 256, 4096
@@ -265,37 +278,56 @@ def _duration(text: Any) -> int | None:
     return int(m.group(1)) * SECONDS[m.group(2)] if m else None
 
 
-def budget_problem(limits: dict[str, Any], calls: list[dict[str, Any]], worst: dict[str, Any], config: dict[str, Any], now: datetime) -> str | None:
-    """Which budget the next call could pass, given the calls already made, or None (decision 0017, point 10)."""
+def _spent_usd(calls: list[dict[str, Any]]) -> Decimal:
+    return sum((c["usd"] for c in calls), Decimal(0))
+
+
+def budget_problem(limits: dict[str, Any], calls: list[dict[str, Any]], worst: dict[str, Any], config: dict[str, Any], now: datetime) -> tuple[str | None, bool]:
+    """Why the next call may not be made, given the calls already counted, and whether that holds for every later plan (decision 0017, point 10).
+
+    The second value is True only when the usage the chain counts has already
+    reached an engagement total: nothing a later plan does can bring it back.
+    A worst case that could pass a cap, or a rolling window that is full, is a
+    refusal for this plan only; the budgets are checked again before the next
+    plan's call.
+    """
+    # Totals the counted usage has reached: no later plan can call.
     if "model_calls_max" in limits and len(calls) >= limits["model_calls_max"]:
-        return f"model_calls_max {limits['model_calls_max']} is used up: the audit chain records {len(calls)} advisor calls for this engagement"
+        return f"model_calls_max {limits['model_calls_max']} is used up: the audit chain records {len(calls)} advisor calls for this engagement", True
+    spent_tokens = sum(c["tokens"] for c in calls)
+    if "tokens_max" in limits and spent_tokens >= limits["tokens_max"]:
+        return f"tokens_max {limits['tokens_max']} is used up: the audit chain counts {spent_tokens} tokens for this engagement's advisor calls", True
+    hosted = config["provider"] in HOSTED
+    spent_usd = _spent_usd(calls)
+    if "model_usd_max" in limits and hosted and spent_usd >= Decimal(str(limits["model_usd_max"])):
+        return f"model_usd_max {limits['model_usd_max']} is used up: the audit chain counts ${format(spent_usd, 'f')} spent on this engagement's advisor calls", True
+    cap = _duration(limits.get("wall_clock_max")) if "wall_clock_max" in limits else None
+    if "wall_clock_max" in limits and cap is None:
+        return f"wall_clock_max {limits['wall_clock_max']!r} cannot be read, so the advisor's time cannot be counted", False
+    spent_seconds = sum((c["seconds"] for c in calls), Decimal(0))
+    if cap is not None and spent_seconds + 1 > cap:
+        # A call is given at least one second, so less than one second left is as good as none.
+        return f"wall_clock_max {limits['wall_clock_max']} is used up: the audit chain counts {format(spent_seconds, 'f')} seconds of advisor calls for this engagement, and a call needs at least one", True
+    # Refusals for this plan only.
     window = limits.get("model_requests_per_window")
     if isinstance(window, dict):
         span = _duration(window.get("window"))
         if span is None:
-            return f"model_requests_per_window window {window.get('window')!r} cannot be read, so the cap cannot be counted"
+            return f"model_requests_per_window window {window.get('window')!r} cannot be read, so the cap cannot be counted", False
         since = now - timedelta(seconds=span)
         recent = sum(1 for c in calls if c["time"] is None or c["time"] > since)
         if recent >= window.get("requests", 0):
-            return f"model_requests_per_window {window.get('requests')} per {window.get('window')} is used up: {recent} advisor calls in the last {window.get('window')}"
+            return f"model_requests_per_window {window.get('requests')} per {window.get('window')} is used up for now: {recent} advisor calls in the last {window.get('window')}", False
     if "tokens_max" in limits:
-        spent = sum(c["tokens"] for c in calls)
         need = worst["input_tokens"] + worst["output_tokens"]
-        if spent + need > limits["tokens_max"]:
-            return f"tokens_max {limits['tokens_max']} would be passed: {spent} tokens used, and the next call could use up to {need}"
-    if "model_usd_max" in limits and config["provider"] in HOSTED:
+        if spent_tokens + need > limits["tokens_max"]:
+            return f"tokens_max {limits['tokens_max']} could be passed: {spent_tokens} tokens used, and this call could use up to {need}", False
+    if "model_usd_max" in limits and hosted:
         if worst["usd"] is None:
-            return f"the scope caps model spend at model_usd_max {limits['model_usd_max']}, and [advisor.prices] in knight.toml sets no prices, so spend cannot be counted; Knight ships no prices"
-        spent = sum(c["usd"] for c in calls)
-        cap = Decimal(str(limits["model_usd_max"]))
-        if spent + Decimal(worst["usd"]) > cap:
-            return f"model_usd_max {limits['model_usd_max']} would be passed: ${format(spent, 'f')} spent, and the next call could cost up to ${worst['usd']}"
-    cap = _duration(limits.get("wall_clock_max")) if "wall_clock_max" in limits else None
-    if "wall_clock_max" in limits and cap is None:
-        return f"wall_clock_max {limits['wall_clock_max']!r} cannot be read, so the advisor's time cannot be counted"
-    if cap is not None and sum(c["seconds"] for c in calls) + 1 > cap:
-        return f"wall_clock_max {limits['wall_clock_max']} is used up by the advisor's earlier calls"
-    return None
+            return f"the scope caps model spend at model_usd_max {limits['model_usd_max']}, and [advisor.prices] in knight.toml sets no prices, so spend cannot be counted; Knight ships no prices", False
+        if spent_usd + Decimal(worst["usd"]) > Decimal(str(limits["model_usd_max"])):
+            return f"model_usd_max {limits['model_usd_max']} could be passed: ${format(spent_usd, 'f')} spent, and this call could cost up to ${worst['usd']}", False
+    return None, False
 
 
 def _timeout(limits: dict[str, Any], calls: list[dict[str, Any]], config: dict[str, Any]) -> int:
@@ -372,47 +404,59 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
         prompt = advisor.messages(v)
     except (advisor.AdvisorError, KeyError) as exc:
         return stop("view", f"the recorded inputs give no view for the advisor: {exc}")
-    if config["provider"] == "ollama" and config.get("digest"):
-        seen, why = providers.ollama_digest(config["base_url"], config["model"], min(config["timeout_seconds"], 30), transport)
-        if seen != config["digest"]:
-            return stop("pin", why or f"Ollama serves {config['model']} with digest {seen}, not the pinned {config['digest']}; pull the pinned weights or pin the new digest on purpose")
     worst = worst_case(config, prompt)
     now = datetime.now(UTC)
     held: dict[str, Any] = {}
 
     def reserve(entries: list[dict[str, Any]]) -> str | None:
         calls = used(entries)
-        problem = budget_problem(limits, calls, worst, config, now)
+        problem, exhausted = budget_problem(limits, calls, worst, config, now)
         if problem:
-            held["budget"] = problem
+            held["budget"], held["exhausted"] = problem, exhausted
             return problem
         held["timeout"] = _timeout(limits, calls, config)
         held["calls"] = calls
         return None
 
-    data = {"provider": config["provider"], "model": config["model"], "endpoint": endpoint(config), "sent_to": HOSTED.get(config["provider"]), "prompt_sha256": _sha256(json.dumps(prompt, sort_keys=True)), "worst": worst}
+    data = {"provider": config["provider"], "model": config["model"], "endpoint": endpoint(config), "sent_to": HOSTED.get(config["provider"]), "prompt_sha256": advisor.prompt_sha256(prompt), "worst": worst}
     try:
         call = audit.append(engagement, CALL, data, check=reserve)
     except audit.AuditError as exc:
         if "budget" in held:
-            record["budget_exhausted"] = now.strftime(TIME_FORMAT)
+            if held["exhausted"]:
+                record["budget_exhausted"] = now.strftime(TIME_FORMAT)
             return stop("budget", held["budget"])
         return stop("chain", f"the advisor call could not be reserved in the audit chain: {exc}")
     record["call_entry"] = call["seq"]
 
+    # The reserved timeout covers everything this call does, the digest check included.
     started = time.monotonic()
-    if config["provider"] == "ollama":
-        reply = providers.ollama_chat(config["base_url"], config["model"], prompt, advisor.PROPOSAL_SCHEMA, config["max_tokens"], held["timeout"], transport)
+    deadline = started + held["timeout"]
+    pinned: str | None = None
+    if config["provider"] == "ollama" and config.get("digest"):
+        seen, why = providers.ollama_digest(config["base_url"], config["model"], min(held["timeout"], DIGEST_TIMEOUT), transport)
+        if seen != config["digest"]:
+            pinned = why or f"Ollama serves {config['model']} with digest {seen}, not the pinned {config['digest']}; pull the pinned weights or pin the new digest on purpose"
+    left = deadline - time.monotonic()
+    if pinned is not None:
+        reply = providers.Reply(status="not_called")
+    elif left <= 0:
+        reply = providers.Reply(status="error", error="timeout: the digest check used the call's whole time, so the model was not asked")
+    elif config["provider"] == "ollama":
+        reply = providers.ollama_chat(config["base_url"], config["model"], prompt, advisor.PROPOSAL_SCHEMA, config["max_tokens"], left, transport)
     else:
-        reply = providers.anthropic_messages(config["model"], prompt, config["max_tokens"], held["timeout"], key or "", transport)
+        reply = providers.anthropic_messages(config["model"], prompt, config["max_tokens"], left, key or "", transport)
     seconds = round(time.monotonic() - started, 3)
 
-    counted = "provider" if reply.input_tokens is not None and reply.output_tokens is not None else "bound"
-    tokens_in = reply.input_tokens if counted == "provider" else worst["input_tokens"]
-    tokens_out = reply.output_tokens if counted == "provider" else worst["output_tokens"]
+    if reply.status == "not_called" or (reply.status == "error" and left <= 0):
+        counted, tokens_in, tokens_out = "none", 0, 0
+    elif reply.input_tokens is not None and reply.output_tokens is not None:
+        counted, tokens_in, tokens_out = "provider", reply.input_tokens, reply.output_tokens
+    else:
+        counted, tokens_in, tokens_out = "bound", worst["input_tokens"], worst["output_tokens"]
     usd = _usd(tokens_in, tokens_out, config.get("prices")) if config["provider"] in HOSTED else None
     record.update(
-        status={"answered": "answered", "refused": "refused_by_provider"}.get(reply.status, "error"),
+        status={"answered": "answered", "refused": "refused_by_provider", "not_called": "not_called"}.get(reply.status, "error"),
         model_returned=reply.model,
         stop=reply.stop,
         category=reply.category,
@@ -421,7 +465,9 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
         seconds=seconds,
         notes=list(reply.notes),
     )
-    if reply.status == "error":
+    if pinned is not None:
+        record.update(stopped_by="pin", reason=pinned)
+    elif reply.status == "error":
         record["reason"] = reply.error
     elif reply.status == "refused":
         record["reason"] = f"the provider refused (category {reply.category or 'not given'}); a refusal is final for this plan, and Knight never retries, rewords or sends it to another model"
@@ -433,7 +479,7 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
         record["warnings"].append(f"the provider answered as {reply.model}, not the pinned {config['model']}")
     if counted == "bound":
         record["warnings"].append("the provider reported no token usage, so the call is counted at its bound")
-    spent = sum(c["usd"] for c in held["calls"]) + (usd or Decimal(0))
+    spent = _spent_usd(held["calls"]) + (usd or Decimal(0))
     if "model_usd_max" in limits and "model_usd_warn" in limits and config["provider"] in HOSTED and usd is not None:
         cap = Decimal(str(limits["model_usd_max"]))
         if cap > 0 and spent >= cap * Decimal(str(limits["model_usd_warn"])):
@@ -467,48 +513,21 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
     return record, taken["accepted"]
 
 
-# --- reading a record -------------------------------------------------------------
+# --- a plan with the advisor ------------------------------------------------------
 
 
-def review(record: dict[str, Any]) -> dict[str, Any]:
-    """The part of an advisor record the decision record keeps: what was asked, what came back and what was dropped. No reply text."""
-    keep = ("provider", "model", "sent_to", "status", "stopped_by", "reason", "budget_exhausted", "call_entry", "reply_entry", "model_returned", "category", "usage", "usd", "reply_sha256", "reply_problems", "accepted", "warnings")
-    out = {k: record.get(k) for k in keep}
-    out["dropped"] = [{"n": d.get("n"), "reasons": d.get("reasons")} for d in record.get("dropped") or [] if isinstance(d, dict)]
-    out["gate_dropped"] = [{"n": d.get("n"), "key": d.get("key"), "reasons": d.get("reasons")} for d in record.get("gate_dropped") or [] if isinstance(d, dict)]
-    return out
+def make_plan(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None = None, config: dict[str, Any] | None = None, transport: providers.Send | None = None, environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """`plan.make` with the advisor configured in knight.toml (or `config`): one advisor round when it is on, none when it is off.
 
+    `transport` and `environ` stand in for the network and the environment in tests.
+    """
+    try:
+        config = load_config(weights_path) if config is None else config
+    except ConsultError as exc:
+        raise plan.PlanError(str(exc)) from exc
+    chosen = config
 
-def lines(record: Any) -> list[str]:
-    """An advisor record, or its review, as text for the plan and decision printouts. Callers pass each line through knight.output."""
-    if not isinstance(record, dict):
-        return []
-    who = f"advisor {record.get('provider')}:{record.get('model')}"
-    status = record.get("status")
-    out = []
-    if status == "not_called":
-        out.append(f"{who}: not called ({record.get('stopped_by')}): {record.get('reason')}")
-        if record.get("budget_exhausted"):
-            out.append(f"  the advisor is off for the rest of this engagement's planning from {record['budget_exhausted']}; planning went on with the rules")
-        return out
-    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
-    spend = f", ${record['usd']}" if record.get("usd") else ""
-    out.append(f"{who}: {status}; {usage.get('input_tokens')} tokens in, {usage.get('output_tokens')} out ({usage.get('counted')}){spend}; call entry {record.get('call_entry')}")
-    if record.get("sent_to"):
-        out.append(f"  typed data about the client's systems (target references, open ports and the service text targets sent) went to {record['sent_to']}")
-    if record.get("reason"):
-        out.append(f"  {record['reason']}")
-    for p in record.get("reply_problems") or []:
-        out.append(f"  reply not used: {p}")
-    accepted = record.get("accepted") or []
-    if status == "answered":
-        out.append(f"  proposals accepted: {', '.join(str(n) for n in accepted) if accepted else 'none'}")
-    for d in record.get("dropped") or []:
-        if isinstance(d, dict):
-            out.append(f"  proposal {d.get('n')} dropped: {'; '.join(str(r) for r in d.get('reasons') or [])}")
-    for d in record.get("gate_dropped") or []:
-        if isinstance(d, dict):
-            out.append(f"  proposal {d.get('n')} dropped by the gate: {'; '.join(str(r) for r in d.get('reasons') or [])}")
-    for w in record.get("warnings") or []:
-        out.append(f"  warning: {w}")
-    return out
+    def advise(recorded: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return consult(engagement, recorded, chosen, transport=transport, environ=environ)
+
+    return plan.make(engagement, scope_path, pub, weights_path, advise=None if config["provider"] == "off" else advise)

@@ -44,7 +44,7 @@ from typing import Any
 
 import yaml
 
-from knight import __version__, consult, dispatch, graph, plan, profile
+from knight import __version__, dispatch, graph, plan, profile
 from knight.gate import repo_root
 
 FORMAT = "knight-estimate/1"
@@ -118,6 +118,9 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
         jobs.append(_job(c, prof, values, rate) | {"approval": _approval(c, sc, catalog)})
     batch = _batch(jobs, workers, per_target)
     if advisor_config is None:
+        # Only knight plan --estimate gets here; the estimate reads the configuration and never calls a model.
+        from knight import consult
+
         try:
             advisor_config = consult.load_config(root / "config" / "knight.toml")
         except consult.ConsultError as exc:
@@ -153,6 +156,8 @@ def summarize(doc: dict[str, Any], workers: int = dispatch.DEFAULT_WORKERS, per_
 
 def _model(doc: dict[str, Any], config: dict[str, Any], root: Path) -> dict[str, Any]:
     """Model use: the call this plan made, as recorded, and what each later plan's one advisor call would take under this configuration."""
+    from knight import consult
+
     rec = doc["recorded"].get("advisor")
     if config["provider"] == "off" and doc["advisor"] == "off" and not isinstance(rec, dict):
         return {"advisor": doc["advisor"], "calls": 0, "input_tokens": 0, "spend": "none: the advisor is off"}
@@ -370,6 +375,8 @@ def _model_budget(k: str, limit: Any, model: dict[str, Any]) -> dict[str, Any]:
         most = worst["input_tokens"] + worst["output_tokens"]
         fits = type(limit) is int and most <= limit
         return {"budget": k, "limit": limit, "estimate": most, "verdict": "one call fits even at its bound" if fits else "one call could pass it, so knight plan would not call the advisor"}
+    from knight import consult
+
     if model["configured"].split(":")[0] not in consult.HOSTED:
         return {"budget": k, "limit": limit, "estimate": 0, "verdict": "a local model has no bill"}
     if worst["usd"] is None:

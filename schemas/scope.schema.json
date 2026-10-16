@@ -318,7 +318,7 @@
       ]
     },
     "limits": {
-      "description": "Run budgets and limits. knight run reads requests_per_second_per_target (a whole number from 1 to 10000, default 50 when unset). knight plan enforces the model budgets (model_usd_max, model_usd_warn, tokens_max, model_requests_per_window, model_calls_max) and wall_clock_max for the advisor, counted over the engagement's audit chain, before each advisor call (decision 0017, point 10). knight plan --estimate reports them, wall_clock_max and bytes_out_per_target_max against its figures. The other limits are not enforced yet.",
+      "description": "Run budgets and limits. knight run reads requests_per_second_per_target (a whole number from 1 to 10000, default 50 when unset). knight plan enforces the model budgets (model_usd_max, model_usd_warn, tokens_max, model_requests_per_window, model_calls_max) and wall_clock_max for the advisor, counted over the engagement's audit chain and checked again before each plan's advisor call: a call whose worst case could pass a cap is refused for that plan, and once the counted usage reaches an engagement total every later plan is refused the advisor (decision 0017, point 10). knight plan --estimate reports them, wall_clock_max and bytes_out_per_target_max against its figures. The other limits are not enforced yet.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -326,7 +326,7 @@
         "model_usd_warn": { "type": "number", "minimum": 0, "maximum": 1, "description": "The share of model_usd_max at which knight plan warns, once there is spend to warn about." },
         "tokens_max": { "type": "integer", "minimum": 0, "description": "A cap on the advisor's input and output tokens for the engagement, from the provider's usage fields; a call is refused when its worst case could pass it." },
         "model_requests_per_window": {
-          "description": "A cap on advisor calls per time window, for plans billed or limited by usage windows or rate limits (decision 0017, point 10).",
+          "description": "A cap on advisor calls per time window, for plans billed or limited by usage windows or rate limits (decision 0017, point 10). The window rolls: a full window refuses calls only until it moves on.",
           "type": "object",
           "required": ["requests", "window"],
           "additionalProperties": false,
@@ -336,7 +336,7 @@
           }
         },
         "model_calls_max": { "type": "integer", "minimum": 1, "description": "A cap on advisor calls for the engagement, for local models with no dollar or token bill (decision 0017, point 10)." },
-        "wall_clock_max": { "type": "string", "pattern": "^[0-9]+[smhd]$", "description": "A cap on time. knight plan holds the advisor's calls for the engagement within it and cuts each call's timeout to the time left; the run loop does not enforce it for tools yet." },
+        "wall_clock_max": { "type": "string", "pattern": "^[0-9]+[smhd]$", "description": "A cap on time. knight plan holds the advisor's calls for the engagement within it and cuts each call's timeout to the time left; that timeout covers the whole exchange, name lookup and any digest check included. The run loop does not enforce it for tools yet." },
         "steps_per_job_max": { "type": "integer", "minimum": 1 },
         "no_progress_steps": { "type": "integer", "minimum": 1 },
         "requests_per_second_per_target": { "type": "integer", "minimum": 1, "maximum": 10000 },

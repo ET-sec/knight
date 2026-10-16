@@ -2,7 +2,7 @@
 
 Status: guidance, checked against the primary sources linked below. Provider terms change often. Every claim below links to the page it came from; read those pages yourself before you run an engagement, because the provider's current text governs over this file.
 
-Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), Secure Shell (SSH), identifier (ID), Transport Layer Security (TLS).
+Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), Secure Shell (SSH), identifier (ID), Transport Layer Security (TLS), central processing unit (CPU).
 
 Knight ships no model. You pick one per role in `knight.toml` (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes Knight slower and less thorough, and safety stays the same.
 
@@ -235,11 +235,13 @@ Use it only after the local model works, with your own Anthropic API key, never 
 
 3. Put the key in the environment for the one command: `ANTHROPIC_API_KEY=... knight plan ...`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
 
-Knight calls `https://api.anthropic.com/v1/messages` with thinking off, `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect and verifies TLS with the system's certificates. The plan printout says plainly that typed data about the client's systems went to Anthropic.
+Knight calls `https://api.anthropic.com/v1/messages` with thinking off, `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect, never reads a proxy from the environment, and verifies TLS with the system's certificates. The timeout covers the whole exchange, from the name lookup to the last byte read. The plan printout says plainly that typed data about the client's systems went to Anthropic.
 
 ### What gets recorded
 
-The plan's recorded inputs hold the provider, the exact model ID asked for and the one the provider returned, the raw reply (up to 65,536 characters), the proposals accepted and those dropped with their reasons, any refusal or error, and the tokens used. The audit chain holds an `advisor_call` entry written before the call, with the hash of the prompt and the most the call could use, and an `advisor_reply` entry with what it used and the hash of the reply. `knight plan --check` reads the recorded reply again with no model call and recomputes the plan byte for byte, and fails when the reply is not the one the chain recorded. `knight audit decisions` shows the advisor's candidates and every dropped proposal.
+The plan's recorded inputs hold the provider, the exact model ID asked for and the one the provider returned, the raw reply (up to 65,536 characters), the proposals accepted and those dropped with their reasons, any refusal or error, and the tokens used. The audit chain holds an `advisor_call` entry written before the call, with the hash of the prompt and the most the call could use, and an `advisor_reply` entry with what it used and the hash of the reply. `knight plan --check` reads the recorded reply again with no model call and recomputes the plan byte for byte. It fails when the reply is not the one the chain recorded, when the prompt built again from the plan's own facts does not hash to the one the chain recorded for the call (so a real reply cannot be moved onto another plan), and when a plan holds advisor candidates while naming no advisor or holding no answered advisor record. `knight audit decisions` shows the advisor's candidates and every dropped proposal.
+
+Only the `knight plan` command loads `src/knight/consult.py` and `src/knight/providers.py`, the two modules that can reach a model, and it imports them inside the command. `knight run`, the harness and `plan.check` never load them. `plan.check` imports `src/knight/advisor.py`, which only parses, to read a recorded reply again.
 
 ### Budgets
 
@@ -249,9 +251,9 @@ The model budgets in the scope's `limits` ([scope.md](scope.md)) count every adv
 - `model_requests_per_window` (`requests`, `window` such as `5h`): advisor calls inside the window.
 - `tokens_max`: input and output tokens, from the provider's usage fields.
 - `model_usd_max`, with `model_usd_warn`: spend for a hosted provider, only from prices in `knight.toml`. A local model has no bill.
-- `wall_clock_max`: the advisor's own time; each call's timeout is cut to the time left.
+- `wall_clock_max`: the advisor's own time; each call's timeout is cut to the time left. The timeout covers everything the call does, including the digest check against Ollama's model list when a digest is pinned.
 
-Before each call Knight reserves the most it could use (every prompt byte counted as a token, plus `max_tokens` out, and the whole timeout) and refuses the call if that could pass a budget. A call with no recorded reply counts at that worst case. Once a budget is used up the advisor stays off for every later plan of the engagement, the record says which budget, when and why, and planning goes on with the rules.
+The budgets are checked again before each plan's call. Knight reserves the most the call could use (every prompt byte counted as a token, plus `max_tokens` out, and the whole timeout) and refuses the call if that worst case could pass a cap. That refusal holds for this plan only: a later plan whose call is smaller, for example with a lower `max_tokens`, may still call. A call with no recorded reply counts at its worst case. Once the usage the audit chain counts has reached an engagement total (`model_calls_max`, `tokens_max`, `model_usd_max` for a hosted provider, or `wall_clock_max` with less than a second left), every later plan of the engagement is refused the advisor, and the record says which total, when and why. `model_requests_per_window` is a rolling window, so a full window refuses calls only until it moves on. Planning goes on with the rules either way.
 
 ## Measuring a model as the advisor
 

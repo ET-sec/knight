@@ -16,10 +16,16 @@ SDK adapters would: the reply text, refusal detection and usage accounting.
   side fallback to another model, no retry. A reply with stop reason
   `refusal` is a refusal, recorded with its category and never retried.
 
-Every request goes through `send`: no proxy, no redirect followed, Transport
-Layer Security (TLS) verified with the system's certificate store, a timeout
-on the whole exchange and a bound on the bytes read. Tests replace `send`, so
-no test reaches the network.
+Every request goes through `send`: http or https only, no proxy (the
+environment's proxy settings are never read), no redirect followed, Transport
+Layer Security (TLS) verified with the system's certificate store, and at most
+MAX_BODY bytes read. The timeout covers the whole exchange: the name lookup,
+the connection, the TLS handshake, sending the request and every read run in
+one worker thread, and `send` waits for it only until the deadline. Past the
+deadline the connection is shut down and `send` reports a timeout, so a server
+that answers one byte at a time, or a lookup that hangs, cannot hold the call
+past its timeout. Each read is also given only the time left. Tests replace
+`send`, so no test reaches the network.
 """
 
 from __future__ import annotations
@@ -28,17 +34,19 @@ import http.client
 import json
 import socket
 import ssl
+import threading
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from knight import output, parse
 
 # The most bytes read from one response. A proposal reply is a few kilobytes; the advisor reads at most 64 KiB of text.
 MAX_BODY = 256 * 1024
 CHUNK = 16 * 1024
+# Statuses that would send the request elsewhere. Knight never follows one.
+REDIRECTS = {301, 302, 303, 307, 308}
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
 ANTHROPIC_VERSION = "2023-06-01"
 # A provider's error text is shown, cleaned and cut to this length.
@@ -57,7 +65,7 @@ class ProviderError(Exception):
 
 @dataclass
 class Reply:
-    """One model call, normalized. `status` is answered, refused or error."""
+    """One model call, normalized. `status` is answered, refused or error, or not_called when consult stopped the call before the model was asked."""
 
     status: str
     text: str | None = None
@@ -70,17 +78,16 @@ class Reply:
     notes: list[str] = field(default_factory=list)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - the urllib signature
-        raise ProviderError("redirect", f"the provider answered with a redirect (HTTP {code}); Knight never follows one")
-
-
-def _read(resp: Any, deadline: float) -> bytes:
+def _read(resp: Any, deadline: float, sock: socket.socket | None = None) -> bytes:
+    """The body, read as it arrives, each read given only the time left before the deadline."""
     data = b""
     while True:
-        if time.monotonic() > deadline:
+        left = deadline - time.monotonic()
+        if left <= 0:
             raise ProviderError("timeout", "the provider did not finish its reply before the timeout")
-        chunk = resp.read(CHUNK)
+        if sock is not None:
+            sock.settimeout(left)
+        chunk = resp.read1(CHUNK)
         if not chunk:
             return data
         data += chunk
@@ -88,34 +95,74 @@ def _read(resp: Any, deadline: float) -> bytes:
             raise ProviderError("oversize", f"the provider's reply is longer than {MAX_BODY} bytes, so it is not read")
 
 
+def _exchange(method: str, url: str, headers: dict[str, str], body: bytes | None, deadline: float, held: dict[str, Any]) -> tuple[int, bytes]:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ProviderError("connection", "Knight sends advisor requests only over http or https to a named host")
+
+    def left() -> float:
+        return max(0.001, deadline - time.monotonic())
+
+    if parts.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=left(), context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=left())
+    held["conn"] = conn
+    try:
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        conn.request(method, target, body=body, headers=headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(left())
+        resp = conn.getresponse()
+        if resp.status in REDIRECTS:
+            raise ProviderError("redirect", f"the provider answered with a redirect (HTTP {resp.status}); Knight never follows one")
+        return resp.status, _read(resp, deadline, conn.sock)
+    finally:
+        conn.close()
+
+
+def _abort(conn: Any) -> None:
+    """Shut down a connection the worker thread still holds, so its blocked read ends."""
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 def send(method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float) -> tuple[int, bytes]:
-    """One HTTP exchange: the status and at most MAX_BODY bytes of the body, within `timeout` seconds in all."""
+    """One HTTP exchange: the status and at most MAX_BODY bytes of the body, within `timeout` seconds in all, name lookup included."""
     deadline = time.monotonic() + timeout
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _NoRedirect(),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-    )
-    request = urllib.request.Request(url, data=body, headers=headers, method=method)
-    try:
-        resp = opener.open(request, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        resp = exc
-    except ProviderError:
-        raise
-    except (socket.timeout, TimeoutError) as exc:
-        raise ProviderError("timeout", f"the provider did not answer within {timeout:g} seconds") from exc
-    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+    held: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            held["result"] = _exchange(method, url, headers, body, deadline, held)
+        except BaseException as exc:  # noqa: BLE001 - every failure is handed back to the caller's thread
+            held["error"] = exc
+
+    worker = threading.Thread(target=work, name="knight-advisor-exchange", daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        _abort(held.get("conn"))
+        raise ProviderError("timeout", f"the provider did not finish the exchange within {timeout:g} seconds")
+    exc = held.get("error")
+    if exc is None:
+        return held["result"]
+    if isinstance(exc, ProviderError):
+        raise exc
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        raise ProviderError("timeout", f"the provider did not finish the exchange within {timeout:g} seconds") from exc
+    if isinstance(exc, (OSError, http.client.HTTPException, ValueError, UnicodeError)):
         raise ProviderError("connection", f"cannot reach the provider: {type(exc).__name__}: {output.terminal(exc)[:MESSAGE_MAX]}") from exc
-    try:
-        with resp:
-            return resp.getcode(), _read(resp, deadline)
-    except ProviderError:
-        raise
-    except (socket.timeout, TimeoutError) as exc:
-        raise ProviderError("timeout", f"the provider did not finish its reply within {timeout:g} seconds") from exc
-    except (OSError, http.client.HTTPException) as exc:
-        raise ProviderError("connection", f"the provider's reply broke off: {type(exc).__name__}") from exc
+    raise exc
 
 
 def _shown(value: Any) -> str:

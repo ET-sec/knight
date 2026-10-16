@@ -2,6 +2,9 @@
 
 import io
 import json
+import socket
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -213,34 +216,37 @@ def calls(n, tokens=100, usd="0", seconds=1, when=None):
 @pytest.mark.parametrize(
     "limits, made, expected",
     [
-        ({"model_calls_max": 2}, calls(2), "model_calls_max 2 is used up"),
-        ({"model_requests_per_window": {"requests": 1, "window": "1h"}}, calls(1), "model_requests_per_window 1 per 1h is used up"),
-        ({"tokens_max": 3000}, calls(1, tokens=1000), "tokens_max 3000 would be passed: 1000 tokens used, and the next call could use up to 2024"),
-        ({"wall_clock_max": "30s"}, calls(1, seconds=30), "wall_clock_max 30s is used up"),
+        ({"model_calls_max": 2}, calls(2), ("model_calls_max 2 is used up", True)),
+        ({"model_requests_per_window": {"requests": 1, "window": "1h"}}, calls(1), ("model_requests_per_window 1 per 1h is used up for now", False)),
+        ({"tokens_max": 3000}, calls(1, tokens=1000), ("tokens_max 3000 could be passed: 1000 tokens used, and this call could use up to 2024", False)),
+        ({"tokens_max": 3000}, calls(3, tokens=1000), ("tokens_max 3000 is used up", True)),
+        ({"wall_clock_max": "30s"}, calls(1, seconds=30), ("wall_clock_max 30s is used up", True)),
     ],
 )
-def test_each_budget_turns_the_advisor_off_before_a_call_could_pass_it(limits, made, expected):
-    assert expected in consult.budget_problem(limits, made, worst(), gemma(), NOW)
+def test_each_budget_refuses_a_call_that_could_pass_it_and_only_a_used_up_total_holds_for_later_plans(limits, made, expected):
+    problem, exhausted = consult.budget_problem(limits, made, worst(), gemma(), NOW)
+    assert expected[0] in problem and exhausted is expected[1]
 
 
 def test_budgets_with_room_left_allow_the_call():
     limits = {"model_calls_max": 3, "model_requests_per_window": {"requests": 2, "window": "1h"}, "tokens_max": 10_000, "wall_clock_max": "1h", "model_usd_max": 5}
-    assert consult.budget_problem(limits, calls(1), worst(), gemma(), NOW) is None
+    assert consult.budget_problem(limits, calls(1), worst(), gemma(), NOW) == (None, False)
 
 
 def test_a_request_window_counts_only_the_calls_inside_it():
     old = calls(3, when=NOW - timedelta(hours=6))
-    assert consult.budget_problem({"model_requests_per_window": {"requests": 1, "window": "5h"}}, old, worst(), gemma(), NOW) is None
-    assert consult.budget_problem({"model_requests_per_window": {"requests": 3, "window": "1d"}}, old, worst(), gemma(), NOW) is not None
+    assert consult.budget_problem({"model_requests_per_window": {"requests": 1, "window": "5h"}}, old, worst(), gemma(), NOW) == (None, False)
+    assert consult.budget_problem({"model_requests_per_window": {"requests": 3, "window": "1d"}}, old, worst(), gemma(), NOW)[0] is not None
 
 
 def test_a_dollar_cap_on_a_hosted_provider_needs_prices_and_holds_against_the_worst_case():
-    assert "sets no prices" in consult.budget_problem({"model_usd_max": 5}, [], worst(), sonnet(), NOW)
+    assert "sets no prices" in consult.budget_problem({"model_usd_max": 5}, [], worst(), sonnet(), NOW)[0]
     priced = sonnet(prices={"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"})
-    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="4.99"), worst(usd="0.012"), priced, NOW) == "model_usd_max 5 would be passed: $4.99 spent, and the next call could cost up to $0.012"
-    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="1"), worst(usd="0.012"), priced, NOW) is None
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="4.99"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 could be passed: $4.99 spent, and this call could cost up to $0.012", False)
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="5"), worst(usd="0.012"), priced, NOW) == ("model_usd_max 5 is used up: the audit chain counts $5 spent on this engagement's advisor calls", True)
+    assert consult.budget_problem({"model_usd_max": 5}, calls(1, usd="1"), worst(usd="0.012"), priced, NOW) == (None, False)
     # A local model has no bill, so a dollar cap never stops it.
-    assert consult.budget_problem({"model_usd_max": 0}, [], worst(), gemma(), NOW) is None
+    assert consult.budget_problem({"model_usd_max": 0}, [], worst(), gemma(), NOW) == (None, False)
 
 
 def test_the_timeout_is_cut_to_the_advisor_time_left():
@@ -341,29 +347,136 @@ def test_a_slow_body_is_cut_at_the_deadline():
     assert err.value.kind == "timeout"
 
 
+# --- the HTTP exchange against a server on the loopback address ---------------------
+
+
+def serve(handle):
+    """A one-connection server on 127.0.0.1 that runs `handle(conn)`; returns its port and the requests it read."""
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    srv.settimeout(10)
+    seen = []
+
+    def run():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        with conn:
+            conn.settimeout(10)
+            try:
+                seen.append(conn.recv(65536))
+                handle(conn)
+            except OSError:
+                pass
+        srv.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1], seen
+
+
+def timed(*args):
+    started = time.monotonic()
+    try:
+        return REAL_SEND(*args), time.monotonic() - started
+    except providers.ProviderError as exc:
+        return exc, time.monotonic() - started
+
+
+def test_a_reply_that_drips_one_byte_at_a_time_is_cut_at_the_timeout():
+    def drip(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n")
+        for _ in range(12):
+            time.sleep(0.4)
+            conn.sendall(b"x")
+
+    port, _ = serve(drip)
+    err, took = timed("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 1.0)
+    assert isinstance(err, providers.ProviderError) and err.kind == "timeout"
+    assert took < 1.6
+
+
+def test_a_server_that_never_answers_is_cut_at_the_timeout():
+    port, _ = serve(lambda conn: time.sleep(5))
+    err, took = timed("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 0.8)
+    assert isinstance(err, providers.ProviderError) and err.kind == "timeout"
+    assert took < 1.4
+
+
+def test_a_name_lookup_that_hangs_is_inside_the_timeout(monkeypatch):
+    def stuck(*args, **kwargs):
+        time.sleep(3)
+        raise OSError("no answer")
+
+    monkeypatch.setattr(socket, "getaddrinfo", stuck)
+    err, took = timed("GET", "https://api.anthropic.com/v1/messages", {}, None, 0.5)
+    assert isinstance(err, providers.ProviderError) and err.kind == "timeout"
+    assert took < 1.1
+
+
+def test_a_whole_reply_inside_the_timeout_is_read():
+    def answer(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"ok\": true}")
+
+    port, seen = serve(answer)
+    status, body = REAL_SEND("POST", f"http://127.0.0.1:{port}/api/chat", {"Content-Type": "application/json"}, b'{"a": 1}', 5)
+    assert (status, body) == (200, b'{"ok": true}')
+    assert seen[0].startswith(b"POST /api/chat HTTP/1.1\r\n") and seen[0].endswith(b'{"a": 1}')
+
+
+def test_an_error_status_is_read_as_a_reply():
+    def answer(conn):
+        conn.sendall(b"HTTP/1.1 529 Overloaded\r\nContent-Length: 2\r\n\r\n{}")
+
+    port, _ = serve(answer)
+    assert REAL_SEND("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 5) == (529, b"{}")
+
+
 def test_a_redirect_is_never_followed():
-    with pytest.raises(providers.ProviderError, match="never follows one") as err:
-        providers._NoRedirect().redirect_request(None, None, 307, "Temporary Redirect", {}, "https://elsewhere.example/")
-    assert err.value.kind == "redirect"
+    def answer(conn):
+        conn.sendall(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://192.0.2.1/\r\nContent-Length: 0\r\n\r\n")
+
+    port, _ = serve(answer)
+    err, _ = timed("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 5)
+    assert isinstance(err, providers.ProviderError) and err.kind == "redirect" and "never follows one" in str(err)
 
 
-def test_the_exchange_uses_no_proxy_and_verifies_tls(monkeypatch):
+def test_a_proxy_in_the_environment_is_never_used(monkeypatch):
+    proxy, proxied = serve(lambda conn: None)
+    for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{proxy}")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    port, seen = serve(lambda conn: conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"))
+    assert REAL_SEND("GET", f"http://127.0.0.1:{port}/api/tags", {}, None, 5) == (200, b"{}")
+    assert seen and proxied == []
+
+
+def test_tls_is_verified_with_the_system_store(monkeypatch):
     built = []
 
-    class Opener:
-        def open(self, request, timeout):
+    class Connection:
+        def __init__(self, host, port=None, timeout=None, context=None):
+            built.append({"host": host, "port": port, "context": context})
+            self.sock = None
+
+        def request(self, *args, **kwargs):
             raise OSError("stop here")
 
-    def build_opener(*handlers):
-        built.extend(handlers)
-        return Opener()
+        def close(self):
+            pass
 
-    monkeypatch.setattr(providers.urllib.request, "build_opener", build_opener)
+    monkeypatch.setattr(providers.http.client, "HTTPSConnection", Connection)
     with pytest.raises(providers.ProviderError, match="cannot reach the provider"):
         REAL_SEND("POST", "https://api.anthropic.com/v1/messages", {}, b"{}", 5)
-    proxy = next(h for h in built if isinstance(h, providers.urllib.request.ProxyHandler))
-    tls = next(h for h in built if isinstance(h, providers.urllib.request.HTTPSHandler))
-    assert proxy.proxies == {}
-    assert tls._context.verify_mode == providers.ssl.CERT_REQUIRED and tls._context.check_hostname
-    assert any(isinstance(h, providers._NoRedirect) for h in built)
+    (made,) = built
+    assert made["host"] == "api.anthropic.com" and made["port"] == 443
+    assert made["context"].verify_mode == providers.ssl.CERT_REQUIRED and made["context"].check_hostname
+
+
+def test_only_http_and_https_are_sent():
+    with pytest.raises(providers.ProviderError, match="http or https") as err:
+        REAL_SEND("GET", "file:///etc/passwd", {}, None, 5)
+    assert err.value.kind == "connection"
 

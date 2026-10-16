@@ -7,6 +7,10 @@ the primary one; Anthropic runs only under a scope that allows it.
 
 import copy
 import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -91,7 +95,7 @@ def gemma_says(*proposals, raw=None):
 
 
 def make(tmp_path, keys, fake, config=GEMMA, environ=None, **scope_changes):
-    return plan.make("lab-001", signed(tmp_path, keys, **scope_changes), keys[1], config=consult.validate_config({"advisor": config}), transport=fake, environ=environ)
+    return consult.make_plan("lab-001", signed(tmp_path, keys, **scope_changes), keys[1], config=consult.validate_config({"advisor": config}), transport=fake, environ=environ)
 
 
 def advisor_candidates(doc):
@@ -271,6 +275,32 @@ def test_a_pinned_digest_that_ollama_does_not_serve_stops_the_call(tmp_path, key
     rec = doc["recorded"]["advisor"]
     assert len(fake.calls) == 1 and fake.calls[0][:2] == ("GET", "http://127.0.0.1:11435/api/tags")
     assert rec["stopped_by"] == "pin" and "not the pinned" in rec["reason"] and doc["advisor"] == "off"
+    # The probe ran inside a reserved call, so its time counts and the chain says so.
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds.count("advisor_call") == 1 and kinds.count("advisor_reply") == 1
+    assert rec["call_entry"] is not None and rec["usage"] == {"input_tokens": 0, "output_tokens": 0, "counted": "none"}
+
+
+def test_the_digest_check_runs_inside_the_reserved_call_and_counts_against_its_time(tmp_path, keys):
+    sweep()
+    seen = []
+
+    class Slow(Fake):
+        def __call__(self, method, url, headers, body, timeout):
+            seen.append((method, timeout, [e["kind"] for e in audit.read("lab-001")].count("advisor_call")))
+            if method == "GET":
+                time.sleep(1.2)
+            return super().__call__(method, url, headers, body, timeout)
+
+    fake = Slow((200, {"models": [{"name": "gemma4:e4b", "digest": "d" * 64}]}), (200, ollama_reply(json.dumps({"proposals": []}))))
+    doc = make(tmp_path, keys, fake, config={**GEMMA, "digest": "d" * 64, "timeout_seconds": 5})
+    rec = doc["recorded"]["advisor"]
+    (get, post) = seen
+    # The call is reserved before the probe, and the chat gets only the time the probe left.
+    assert get[0] == "GET" and get[2] == 1 and post[0] == "POST" and post[1] <= 5 - 1.2
+    assert rec["status"] == "answered" and rec["seconds"] >= 1.2
+    (reply,) = [e for e in audit.read("lab-001") if e["kind"] == "advisor_reply"]
+    assert reply["data"]["seconds"] >= 1.2
 
 
 def test_a_pinned_digest_that_matches_lets_the_call_go(tmp_path, keys):
@@ -328,6 +358,52 @@ def test_a_reply_written_in_after_the_call_fails_against_the_chain(tmp_path, key
     assert plan.check(forged, keys[1]) == []
     assert plan.against_chain(forged)["problems"] == ["the plan's advisor reply is not the one the audit chain recorded for its call"]
     assert plan.against_chain(doc)["problems"] == []
+
+
+# The field's name, kept apart from its values so a secret scanner does not read them as a key.
+COST = "cost_key"
+
+
+def test_a_planted_proposal_with_no_advisor_record_does_not_reproduce(tmp_path, keys):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job()))
+    path = plan.write(doc)
+    decision.record_plan(doc, path.name, notes.for_plan(doc))
+    forged = copy.deepcopy(doc)
+    del forged["recorded"]["advisor"]
+    forged["recorded"]["advisor_proposals"][0].update({"inputs": {"port_profile": "listed", "ports": [22, 445]}, COST: "scout/nmap/listed", "why": "planted"})
+    forged = {**forged, **plan._assemble("lab-001", forged["recorded"])}
+    (planted,) = advisor_candidates(forged)
+    assert forged["advisor"] == "off"
+    problems = plan.check(forged, keys[1])
+    assert "the plan holds advisor proposals, but no advisor record they could come from" in problems
+    assert f"the plan names no advisor, but holds advisor candidates at ranks {planted['rank']}" in problems
+
+
+def test_an_advisor_candidate_in_a_plan_whose_advisor_was_not_called_does_not_reproduce(tmp_path, keys):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job()))
+    forged = copy.deepcopy(doc)
+    forged["recorded"]["advisor"]["status"] = "not_called"
+    forged = {**forged, **plan._assemble("lab-001", forged["recorded"])}
+    assert forged["advisor"] == "off" and advisor_candidates(forged)
+    problems = plan.check(forged, keys[1])
+    assert any(p.startswith("the plan names no advisor, but holds advisor candidates") for p in problems), problems
+
+
+def test_a_real_reply_grafted_onto_a_plan_made_from_other_facts_fails_against_the_chain(tmp_path, keys):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job()))
+    assert plan.against_chain(doc)["problems"] == []
+    # A later sweep finds another port, so a plan made now shows the advisor other facts.
+    sweep(ports=(22, 3000, 8080))
+    other = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    grafted = copy.deepcopy(other)
+    grafted["recorded"]["advisor"] = copy.deepcopy(doc["recorded"]["advisor"])
+    grafted["recorded"]["advisor_proposals"] = copy.deepcopy(doc["recorded"]["advisor_proposals"])
+    grafted = {**grafted, **plan._assemble("lab-001", grafted["recorded"])}
+    assert advisor_candidates(grafted)
+    assert plan.against_chain(grafted)["problems"] == ["the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"]
 
 
 def test_advisor_entries_in_the_chain_never_make_a_plan_stale(tmp_path, keys):
@@ -463,11 +539,38 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
     assert [e["kind"] for e in audit.read("lab-001")].count("advisor_call") == 1
 
 
+def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_later(tmp_path, keys):
+    sweep()
+    fake = Fake()
+    first = make(tmp_path, keys, fake, limits={"tokens_max": 6000}, config={**GEMMA, "max_tokens": 4096})
+    rec = first["recorded"]["advisor"]
+    assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"] is None
+    text = "\n".join(advisor.lines(rec))
+    assert "checked again before each plan's call" in text and "rest of" not in text and "every later plan" not in text
+    fake = gemma_says(job())
+    second = make(tmp_path, keys, fake, limits={"tokens_max": 6000}, config={**GEMMA, "max_tokens": 256})
+    assert len(fake.calls) == 1 and second["recorded"]["advisor"]["status"] == "answered"
+
+
+def test_counted_usage_that_reaches_a_total_cap_refuses_every_later_plan(tmp_path, keys):
+    sweep()
+    cap = 9000
+    spent = Fake((200, {**ollama_reply(json.dumps({"proposals": []})), "prompt_eval_count": cap - 96}))
+    assert make(tmp_path, keys, spent, limits={"tokens_max": cap}, config={**GEMMA, "max_tokens": 256})["recorded"]["advisor"]["status"] == "answered"
+    for max_tokens in (4096, 256):
+        fake = Fake()
+        rec = make(tmp_path, keys, fake, limits={"tokens_max": cap}, config={**GEMMA, "max_tokens": max_tokens})["recorded"]["advisor"]
+        assert fake.calls == [] and rec["stopped_by"] == "budget" and rec["budget_exhausted"]
+        assert rec["reason"] == f"tokens_max {cap} is used up: the audit chain counts {cap} tokens for this engagement's advisor calls"
+        assert "the advisor is off for every later plan of this engagement" in "\n".join(advisor.lines(rec))
+
+
 def test_a_token_cap_the_next_call_could_pass_stops_it_before_it_is_sent(tmp_path, keys):
     sweep()
     fake = Fake()
     doc = make(tmp_path, keys, fake, limits={"tokens_max": 100})
-    assert fake.calls == [] and doc["recorded"]["advisor"]["reason"].startswith("tokens_max 100 would be passed")
+    rec = doc["recorded"]["advisor"]
+    assert fake.calls == [] and rec["reason"].startswith("tokens_max 100 could be passed") and rec["budget_exhausted"] is None
 
 
 def test_a_dollar_cap_with_no_prices_refuses_a_hosted_advisor(tmp_path, keys):
@@ -563,3 +666,42 @@ def test_the_estimate_says_a_scope_that_refuses_the_provider_gets_no_calls(tmp_p
     doc = make(tmp_path, keys, Fake(), config=SONNET, environ=KEY)
     est = estimate.summarize(doc, advisor_config=consult.validate_config({"advisor": SONNET}))
     assert est["model"]["calls"] == 0 and "model_policy is local_only" in est["model"]["refused"]
+
+
+# --- isolation --------------------------------------------------------------------
+
+
+def model_clients_after(code):
+    """Run `code` in a fresh Python and list the advisor modules it loaded."""
+    script = code + "\nimport sys\nprint(sorted(m for m in sys.modules if m in ('knight.advisor', 'knight.consult', 'knight.providers')))"
+    env = {"PYTHONPATH": str(ROOT / "src"), "KNIGHT_HOME": os.environ["KNIGHT_HOME"], "PATH": os.environ.get("PATH", "")}
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip().splitlines()[-1]
+
+
+def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp_path, keys):
+    sweep()
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    path = plan.write(doc)
+    decision.record_plan(doc, path.name, notes.for_plan(doc))
+    # knight run's import path: the command line and the harness, as far as its parser.
+    run_path = "from knight import cli, run, dispatch\ntry:\n    cli.main(['run', '--help'])\nexcept SystemExit:\n    pass"
+    assert model_clients_after(run_path) == "[]"
+    check = (
+        "import json\nfrom pathlib import Path\nfrom knight import cli, plan\n"
+        f"assert cli.main(['plan', '--check', {str(path)!r}, '--pub', {str(keys[1])!r}]) == 0\n"
+        f"doc = json.loads(Path({str(path)!r}).read_text())\n"
+        f"assert plan.check(doc, Path({str(keys[1])!r})) == [] and plan.against_chain(doc)['problems'] == []"
+    )
+    assert model_clients_after(check) == "[]"
+
+
+def test_checking_an_advised_plan_reads_its_reply_again_without_a_model_client(tmp_path, keys):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job()))
+    path = plan.write(doc)
+    decision.record_plan(doc, path.name, notes.for_plan(doc))
+    check = f"from knight import cli\nassert cli.main(['plan', '--check', {str(path)!r}, '--pub', {str(keys[1])!r}]) == 0"
+    # advisor.py parses the recorded reply again; nothing that could reach a model is loaded.
+    assert model_clients_after(check) == "['knight.advisor']"

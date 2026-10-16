@@ -24,12 +24,19 @@ the contract the planner holds a reply to:
   removing at most one leading `<think>` block and one surrounding code fence.
 - `intake` takes one reply into a plan: each proposal is accepted with its
   real target, or dropped with its reasons.
+- `prompt_sha256` names a prompt in the audit chain, so `knight plan --check`
+  can tell a reply was given for this plan's facts and no other's.
+- `review` and `lines` turn an advisor record into the decision record's
+  summary and the printouts.
 
-Pure functions: no network, no clock and no model call.
+Pure functions: no network, no clock and no model call. `plan.check` imports
+this module to read a recorded reply again; it never imports consult.py or
+providers.py, the only modules that can reach a model.
 """
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import re
@@ -590,3 +597,57 @@ def messages(v: dict[str, Any]) -> list[dict[str, str]]:
         {"role": "system", "content": system},
         {"role": "user", "content": f"Facts, as JSON:\n{facts}\n\nReply with the JSON object only."},
     ]
+
+
+# --- reading a record -------------------------------------------------------------
+
+
+def prompt_sha256(prompt: list[dict[str, str]]) -> str:
+    """The hash of a prompt as the audit chain records it for an advisor call."""
+    return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def review(record: dict[str, Any]) -> dict[str, Any]:
+    """The part of an advisor record the decision record keeps: what was asked, what came back and what was dropped. No reply text."""
+    keep = ("provider", "model", "sent_to", "status", "stopped_by", "reason", "budget_exhausted", "call_entry", "reply_entry", "model_returned", "category", "usage", "usd", "reply_sha256", "reply_problems", "accepted", "warnings")
+    out = {k: record.get(k) for k in keep}
+    out["dropped"] = [{"n": d.get("n"), "reasons": d.get("reasons")} for d in record.get("dropped") or [] if isinstance(d, dict)]
+    out["gate_dropped"] = [{"n": d.get("n"), "key": d.get("key"), "reasons": d.get("reasons")} for d in record.get("gate_dropped") or [] if isinstance(d, dict)]
+    return out
+
+
+def lines(record: Any) -> list[str]:
+    """An advisor record, or its review, as text for the plan and decision printouts. Callers pass each line through knight.output."""
+    if not isinstance(record, dict):
+        return []
+    who = f"advisor {record.get('provider')}:{record.get('model')}"
+    status = record.get("status")
+    out = []
+    if status == "not_called":
+        out.append(f"{who}: not called ({record.get('stopped_by')}): {record.get('reason')}")
+        if record.get("budget_exhausted"):
+            out.append(f"  the advisor is off for every later plan of this engagement: the usage the audit chain counts reached this total at {record['budget_exhausted']}; planning went on with the rules")
+        elif record.get("stopped_by") == "budget":
+            out.append("  this call was refused for this plan only; the budgets are checked again before each plan's call, and planning went on with the rules")
+        return out
+    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+    spend = f", ${record['usd']}" if record.get("usd") else ""
+    out.append(f"{who}: {status}; {usage.get('input_tokens')} tokens in, {usage.get('output_tokens')} out ({usage.get('counted')}){spend}; call entry {record.get('call_entry')}")
+    if record.get("sent_to"):
+        out.append(f"  typed data about the client's systems (target references, open ports and the service text targets sent) went to {record['sent_to']}")
+    if record.get("reason"):
+        out.append(f"  {record['reason']}")
+    for p in record.get("reply_problems") or []:
+        out.append(f"  reply not used: {p}")
+    accepted = record.get("accepted") or []
+    if status == "answered":
+        out.append(f"  proposals accepted: {', '.join(str(n) for n in accepted) if accepted else 'none'}")
+    for d in record.get("dropped") or []:
+        if isinstance(d, dict):
+            out.append(f"  proposal {d.get('n')} dropped: {'; '.join(str(r) for r in d.get('reasons') or [])}")
+    for d in record.get("gate_dropped") or []:
+        if isinstance(d, dict):
+            out.append(f"  proposal {d.get('n')} dropped by the gate: {'; '.join(str(r) for r in d.get('reasons') or [])}")
+    for w in record.get("warnings") or []:
+        out.append(f"  warning: {w}")
+    return out
