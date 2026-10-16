@@ -10,6 +10,7 @@ add its own function here when reports arrive.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 # Characters that change what a reader sees without being seen: C0 and C1 controls, the soft hyphen,
@@ -22,7 +23,25 @@ INVISIBLE = (
     "\x00-\x1f\x7f-\x9f\xad͏؜ᅟᅠ឴឵᠋-᠏​-‏ -‮"
     "⁠-⁯ㅤ︀-️﻿ﾠ￹-￻\U0001d173-\U0001d17a\U000e0000-\U000e007f\U000e0100-\U000e01ef"
 )
-UNSAFE = re.compile(f"[{INVISIBLE}]")
+
+
+def _class(points: list[int]) -> str:
+    """A regular expression character class body for these code points, consecutive ones as ranges."""
+    out, start = [], None
+    for i, p in enumerate(points):
+        if start is None:
+            start = p
+        if i + 1 == len(points) or points[i + 1] != p + 1:
+            out.append(f"\\U{start:08x}" + (f"-\\U{p:08x}" if p != start else ""))
+            start = None
+    return "".join(out)
+
+
+# Every format character (Unicode category Cf) as well, from the Unicode tables this Python carries, so a
+# format character the list above does not name (Egyptian hieroglyph and shorthand format controls, Arabic
+# number signs) is stripped and escaped too.
+FORMAT = [c for c in range(0x110000) if unicodedata.category(chr(c)) == "Cf"]
+UNSAFE = re.compile(f"[{INVISIBLE}{_class(FORMAT)}]")
 
 
 def _escape(ch: str) -> str:

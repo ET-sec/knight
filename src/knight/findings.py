@@ -158,7 +158,8 @@ def collect(engagement: str) -> list[dict[str, Any]]:
     """Every candidate finding from the run records the engagement's audit chain vouches for, ordered by id."""
     found: dict[str, dict[str, Any]] = {}
     try:
-        for entry, data, body in records.vouched_records(engagement):
+        _head, vouched = records.vouched_records(engagement)
+        for entry, data, body in vouched:
             alerts = body.get("alerts")
             if alerts is None:
                 continue

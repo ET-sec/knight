@@ -99,21 +99,33 @@ def read_record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
     return body
 
 
-def vouched_records(engagement: str, upto: int | None = None) -> Iterator[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]:
-    """(chain entry, entry data, record body) for every finished call the chain vouches for, in chain order.
+Vouched = Iterator[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]
 
-    With `upto`, only entries up to and including that sequence number count.
+
+def vouched_records(engagement: str, upto: int | None = None) -> tuple[dict[str, Any] | None, Vouched]:
+    """The chain head counted and the (chain entry, entry data, record body) of every finished call the chain vouches for.
+
+    Both come from one read of the chain, so a reader that records the head
+    (the graph does, as `chain_head`) names exactly the entries it read. The
+    head is `{"seq", "hash"}` of the last entry counted, or None for an empty
+    chain. With `upto`, only entries up to and including that sequence number
+    count. Records are read as the iterator is consumed.
     """
     entries = chain(engagement)
     if upto is not None:
         if type(upto) is not int or not 0 <= upto < len(entries):
             raise RecordError(f"audit chain for {engagement!r} has no entry {upto!r}")
         entries = entries[: upto + 1]
-    for entry in entries:
-        data = entry.get("data")
-        if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
-            continue
-        yield entry, data, read_record(engagement, data)
+    head = {"seq": entries[-1]["seq"], "hash": entries[-1]["hash"]} if entries else None
+
+    def records() -> Vouched:
+        for entry in entries:
+            data = entry.get("data")
+            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
+                continue
+            yield entry, data, read_record(engagement, data)
+
+    return head, records()
 
 
 def evidence_digest(body: dict[str, Any], name: str) -> str:

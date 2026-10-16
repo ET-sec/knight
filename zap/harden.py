@@ -1,13 +1,17 @@
 #!/usr/bin/python3
 """Strip ZAP's image down to a baseline scanner, then prove it, at build time.
 
-`harden.py strip` removes every add-on outside ALLOWED_ADDONS, every
-interpreter, shell, compiler, package manager and network tool that
-matches FORBIDDEN, every JDK tool but `java`, and the bundled browser and
-desktop. `harden.py check` fails the build if any of them is still there,
-if an add-on outside the list is present, or if any add-on that is left
-declares an active scan rule. The Dockerfile runs both in exec form, so
-neither needs a shell.
+`harden.py strip` keeps two allow lists and removes everything else:
+the add-on files in ADDONS, each pinned by SHA-256, and the executables in
+ALLOWED_BIN in the command folders (/usr/bin, /usr/sbin, /usr/local/bin,
+/usr/local/sbin, and /bin and /sbin where they are folders of their own). It
+also removes every JDK tool but `java`, the compilers' own folders, the
+pip-installed packages (the AWS command line among them), and the bundled
+browser and desktop, and, anywhere else on the filesystem, any executable
+whose name matches FORBIDDEN. `harden.py check` fails the build if anything
+outside either allow list is left, an add-on file does not match its pin,
+or an add-on declares an active scan rule. The Dockerfile runs both in exec
+form, so neither needs a shell.
 
 Why an allow list of add-ons: ZAP's spider hands every page to parsers the
 add-ons register, and the openapi, soap and graphql add-ons import any API
@@ -20,6 +24,7 @@ nothing else.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import re
 import shutil
@@ -27,9 +32,28 @@ import sys
 import zipfile
 
 PLUGINS = "/zap/plugin"
-# The spider and the passive scanner, with their dependencies. callhome is mandatory: ZAP refuses to start
-# without it, and `-silent` turns it off. Nothing here imports an API definition or registers an active rule.
-ALLOWED_ADDONS = {"callhome", "commonlib", "database", "formhandler", "network", "params", "pscan", "pscanrules", "reports", "retire", "spider"}
+# The spider and the passive scanner, with their dependencies, one file each at the newest version the image
+# ships, pinned by SHA-256 (the same bytes in the linux/amd64 and linux/arm64 images). callhome is mandatory:
+# ZAP refuses to start without it, and `-silent` turns it off. reports writes the JSON report. Nothing here
+# imports an API definition or registers an active scan rule.
+ADDONS = {
+    "callhome-release-0.23.0.zap": "eadebd4ae60c1865f6811a276a643ebe954328e2e903447bf460d8b3ef691d7f",
+    "commonlib-release-1.44.0.zap": "6450205e07248c20e9c8de185268cf1cd571f3cec7f7c0e5d10178b2126834f9",
+    "database-alpha-0.9.0.zap": "4c58ca142288d9ddc6ae3fd8fe6815e3894462bae67eb0776e540a2d9ddaf87d",
+    "formhandler-beta-6.9.0.zap": "8eab7ea81b630abca1ece0fef2b134c5f43fbf54624a8ff0f9891b539e50b3df",
+    "network-beta-0.30.0.zap": "009d203e50c9908c468bcc19a40c23b424ef2c2bedf9fb0e477177faa63fb209",
+    "params-release-0.1.0.zap": "f171bc5660c2122a2c2dd47de7ee5c5c1721ce4780acc1fa3b73f7b641116919",
+    "pscan-alpha-0.6.0.zap": "269ff66f0d8a8012f156e90e13238606a8d503b99521170649b62c9aa7295927",
+    "pscanrules-release-76.zap": "6201955247e538ddf8d11fd4332450e5821dbf419dbd29ed616b2909e9aabcaa",
+    "reports-release-0.46.0.zap": "2e8d42a48e23aefa8a6174b52aa0a8a6b90aca2da0a8bf94ac61f4aaa070bc2c",
+    "retire-release-0.66.0.zap": "38f68b7fcb3831a308d8e3a1391feb8db48990a4b5a464ebc8e629d4bff671cd",
+    "spider-release-0.20.0.zap": "82acf7e307fdd4f46ac4d387656370ecad9c2ab940e1c81d9776768bacdedcd5",
+}
+ALLOWED_ADDONS = {f.split("-", 1)[0] for f in ADDONS}
+# The only executables left in the command folders: the JRE's launcher (a link into the JDK by way of
+# /etc/alternatives) and python3, which runs the wrapper. The same names on arm64 and amd64.
+BIN_DIRS = ["/usr/bin", "/usr/sbin", "/usr/local/bin", "/usr/local/sbin", "/bin", "/sbin"]
+ALLOWED_BIN = {"java", "python3", "python3.11"}
 # Executable names no baseline scan needs and an attacker in the container would want.
 FORBIDDEN = [
     "sh", "bash", "dash", "rbash", "zsh", "ksh", "csh", "tcsh", "busybox",
@@ -44,11 +68,18 @@ FORBIDDEN = [
     "gcc", "gcc-*", "cc", "c++", "g++*", "cpp*", "ld", "ld.*", "as", "make",
 ]
 REMOVE_TREES = [
+    "/usr/lib/gcc", "/usr/libexec/gcc", "/usr/local/lib/python3.11/dist-packages", "/usr/local/aws-cli",
     "/usr/lib/firefox-esr", "/zap/webswing", "/usr/lib/git-core", "/usr/lib/openssh", "/usr/lib/apt", "/usr/libexec/dpkg",
     "/usr/share/perl", "/usr/local/lib/python3.11/dist-packages/pip", "/usr/lib/python3/dist-packages/pip",
 ]
 REMOVE_FILES = ["/zap/zap-webswing.sh", "/zap/zap-x.sh", "/zap/zap.sh"]
 SKIP = ("/proc", "/sys", "/dev", "/tmp", "/usr/share")
+# Programs allowed anywhere on the filesystem: python3, the JRE's launcher and the two helpers the JRE runs
+# itself (jspawnhelper starts child processes, jexec runs jar files), the wrapper and this script. Shared
+# libraries and Python's own modules stay; every other file that is a program (machine code or a script with
+# an interpreter line) is removed, wherever it sits: systemd helpers, GnuPG's dirmngr, package scripts.
+ALLOWED_PROGRAMS = re.compile(r"^(/usr/bin/python3\.11|/usr/lib/jvm/[^/]+/(bin/java|lib/jspawnhelper|lib/jexec)|/opt/knight/(baseline|harden)\.py)$")
+KEEP_TREES = ("/usr/lib/python3", "/usr/lib/python3.11/")
 JAVA_BIN = re.compile(r"^/usr/lib/jvm/[^/]+/bin/")
 
 
@@ -81,10 +112,64 @@ def forbidden(path: str) -> bool:
     return any(fnmatch.fnmatchcase(name, p) for p in FORBIDDEN)
 
 
+def bin_dirs() -> list[str]:
+    """The command folders that are folders of their own; /bin and /sbin are links to /usr on Debian."""
+    seen, out = set(), []
+    for d in BIN_DIRS:
+        if os.path.isdir(d) and not os.path.islink(d) and os.path.realpath(d) not in seen:
+            seen.add(os.path.realpath(d))
+            out.append(d)
+    return out
+
+
+def extra_executables(dirs: list[str] | None = None) -> list[str]:
+    """Everything in the command folders that is not on ALLOWED_BIN, sorted."""
+    return sorted(os.path.join(d, f) for d in (bin_dirs() if dirs is None else dirs) for f in os.listdir(d) if f not in ALLOWED_BIN)
+
+
+def is_program(path: str) -> bool:
+    """A regular file that is machine code or a script with an interpreter line, and not a shared library."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path) or ".so" in os.path.basename(path):
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+    except OSError:
+        return False
+    return head == b"\x7fELF" or head[:2] == b"#!"
+
+
+def stray_programs(root: str = "/") -> list[str]:
+    """Every program under `root` outside ALLOWED_PROGRAMS and Python's own library, sorted, as paths in the image."""
+    out = []
+    for top, dirs, files in os.walk(root, followlinks=False):
+        here = "/" + os.path.relpath(top, root).lstrip(".").lstrip("/")
+        if here in ("/proc", "/sys", "/dev", "/tmp"):
+            dirs[:] = []
+            continue
+        if here.startswith(KEEP_TREES):
+            continue
+        for f in files:
+            p = os.path.join(here.rstrip("/"), f) if here != "/" else "/" + f
+            if not ALLOWED_PROGRAMS.match(p) and is_program(os.path.join(top, f)):
+                out.append(p)
+    return sorted(out)
+
+
+def sha256(path: str) -> str:
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
 def strip() -> None:
     for f in os.listdir(PLUGINS):
-        if f.endswith(".zap") and addon_id(f) not in ALLOWED_ADDONS:
+        if f.endswith(".zap") and f not in ADDONS:
             os.remove(os.path.join(PLUGINS, f))
+    for p in extra_executables():
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        else:
+            os.remove(p)
     for t in REMOVE_TREES:
         shutil.rmtree(t, ignore_errors=True)
     for f in REMOVE_FILES:
@@ -93,6 +178,8 @@ def strip() -> None:
     for p in list(walk()):
         if forbidden(p):
             os.remove(p)
+    for p in stray_programs():
+        os.remove(p)
 
 
 def check() -> list[str]:
@@ -102,15 +189,21 @@ def check() -> list[str]:
             continue
         path = os.path.join(PLUGINS, f)
         ident = addon_id(path)
-        if ident not in ALLOWED_ADDONS:
+        if f not in ADDONS:
             problems.append(f"add-on {ident} ({f}) is not on the allow list")
+        elif sha256(path) != ADDONS[f]:
+            problems.append(f"add-on {f} does not match its pinned SHA-256")
         if active_rules(path):
             problems.append(f"add-on {ident} ({f}) declares {active_rules(path)} active scan rules")
     present = {addon_id(os.path.join(PLUGINS, f)) for f in os.listdir(PLUGINS) if f.endswith(".zap")}
     for needed in ("spider", "pscan", "pscanrules", "callhome"):
         if needed not in present:
             problems.append(f"add-on {needed} is missing; the baseline needs it")
+    missing = sorted(set(ADDONS) - set(os.listdir(PLUGINS)))
+    problems += [f"pinned add-on {f} is missing" for f in missing]
+    problems += [f"{p} is not on the allow list of executables" for p in extra_executables()]
     problems += [f"{p} is still in the image" for p in walk() if forbidden(p)]
+    problems += [f"{p} is a program outside the allow list" for p in stray_programs()]
     problems += [f"{t} is still in the image" for t in REMOVE_TREES + REMOVE_FILES if os.path.lexists(t)]
     if not os.access("/usr/bin/java", os.X_OK) or not os.access("/usr/bin/python3", os.X_OK):
         problems.append("java or python3 is missing")

@@ -274,6 +274,8 @@ def test_the_build_check_refuses_an_add_on_with_active_rules(tmp_path, monkeypat
     h = load_harden()
     monkeypatch.setattr(h, "PLUGINS", str(tmp_path))
     monkeypatch.setattr(h, "walk", lambda: iter(()))
+    monkeypatch.setattr(h, "bin_dirs", lambda: [])
+    monkeypatch.setattr(h, "stray_programs", lambda root="/": [])
     monkeypatch.setattr(h, "REMOVE_TREES", [])
     monkeypatch.setattr(h, "REMOVE_FILES", [])
     for ident, manifest in (("spider", "<zapaddon/>"), ("pscan", "<zapaddon/>"), ("pscanrules", "<zapaddon/>"), ("callhome", "<zapaddon/>"),
@@ -283,6 +285,33 @@ def test_the_build_check_refuses_an_add_on_with_active_rules(tmp_path, monkeypat
     problems = "\n".join(h.check())
     assert "add-on network (network-release-1.zap) declares 1 active scan rules" in problems
     assert "add-on openapi (openapi-release-1.zap) is not on the allow list" in problems
+    # Only the pinned file of an allowed add-on counts, and only with the pinned bytes.
+    assert "add-on spider (spider-release-1.zap) is not on the allow list" in problems
+    with zipfile.ZipFile(tmp_path / "spider-release-0.20.0.zap", "w") as z:
+        z.writestr("ZapAddOn.xml", "<zapaddon/>")
+    problems = "\n".join(h.check())
+    assert "add-on spider-release-0.20.0.zap does not match its pinned SHA-256" in problems
+    assert "pinned add-on callhome-release-0.23.0.zap is missing" in problems
+
+
+def test_every_pinned_add_on_is_one_allowed_file_with_a_sha256():
+    h = load_harden()
+    assert len(h.ADDONS) == len(h.ALLOWED_ADDONS) == 11
+    assert all(len(v) == 64 and all(c in "0123456789abcdef" for c in v) for v in h.ADDONS.values())
+
+
+def test_the_command_folders_keep_only_what_zap_the_jre_and_python3_need(tmp_path, monkeypatch):
+    # An older image held these: compilers by target triple, the AWS command line,
+    # a key server client, a VNC server, a terminal and systemd-run. None matched a forbidden name; none is allowed.
+    h = load_harden()
+    found = ["aarch64-linux-gnu-gcc-12", "aarch64-linux-gnu-as", "aarch64-linux-gnu-ld.bfd", "x86_64-linux-gnu-gcc-12", "aws", "dirmngr", "x11vnc", "xterm", "systemd-run", "env", "__pycache__"]
+    for name in found + ["java", "python3", "python3.11"]:
+        (tmp_path / name).write_text("")
+    assert h.extra_executables([str(tmp_path)]) == sorted(str(tmp_path / n) for n in found)
+    assert h.ALLOWED_BIN == {"java", "python3", "python3.11"}
+    assert {"/usr/lib/gcc", "/usr/local/lib/python3.11/dist-packages"} <= set(h.REMOVE_TREES)
+    monkeypatch.setattr(h, "BIN_DIRS", [str(tmp_path), str(tmp_path), "/nonexistent"])
+    assert h.bin_dirs() == [str(tmp_path)]
 
 
 # --- the wrapper, without ZAP -----------------------------------------------------------
@@ -551,10 +580,10 @@ def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
     assert check.returncode == 0, check.stderr
     probe = subprocess.run(
         ["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
-         "import glob, importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/perl','/usr/bin/tclsh','/usr/bin/git','/usr/bin/ssh','/usr/bin/openssl','/usr/bin/apt-get','/usr/bin/curl','/usr/bin/jshell') if os.path.lexists(p)], importlib.util.find_spec('pip'), sorted({os.path.basename(p).split('-')[0] for p in glob.glob('/zap/plugin/*.zap')}))"],
+         "import glob, importlib.util, os; print(sorted(os.listdir('/usr/bin')), os.listdir('/usr/sbin'), os.listdir('/usr/local/bin'), os.path.exists('/usr/lib/gcc'), importlib.util.find_spec('pip'), len(glob.glob('/zap/plugin/*.zap')))"],
         capture_output=True, text=True, check=True,
     )
-    assert probe.stdout.strip() == "[] None ['callhome', 'commonlib', 'database', 'formhandler', 'network', 'params', 'pscan', 'pscanrules', 'reports', 'retire', 'spider']"
+    assert probe.stdout.strip() == "['java', 'python3', 'python3.11'] [] [] False None 11"
 
 
 @live
@@ -713,10 +742,10 @@ def test_a_finding_merged_past_the_schema_stops_the_listing(home, monkeypatch):
     (alert,) = [a for a in parse.zap_json_v1(FIXTURE.read_bytes()) if a["path"] == "/" and a["plugin_id"] == 10038]
     body = {"call": {**SCAN, "resolved_address": "172.18.0.2"}, "alerts": [{"target": SCAN["target"], **alert}], "evidence_sha256": ev, "origin": {"scheme": "http", "port": 3000}}
     seen = [({"seq": n}, {"record": f"r{n}.json", "run_id": "z1", "record_sha256": f"{n:064x}"}, body) for n in range(1001)]
-    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: iter(seen))
+    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: (None, iter(seen)))
     with pytest.raises(findings.FindingError, match="breaks the schema: finding.sources: holds 1001 items, at most 1000 allowed"):
         findings.collect("lab-001")
-    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: iter(seen[:1000]))
+    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: (None, iter(seen[:1000])))
     (f,) = findings.collect("lab-001")
     assert len(f["sources"]) == 1000
 
@@ -754,7 +783,7 @@ def test_records_report_a_bad_evidence_hash_plainly(home):
     with pytest.raises(records.RecordError, match="record r.json has a bad evidence hash"):
         records.evidence_digest({"evidence_sha256": "../../etc/passwd"}, "r.json")
     with pytest.raises(records.RecordError, match="no audit chain"):
-        list(records.vouched_records("nothing-here"))
+        records.vouched_records("nothing-here")
     assert records.canonical_target("Juice-Shop.Lab.Test.") == "juice-shop.lab.test" and records.canonical_target("::ffff:172.18.0.2") == "172.18.0.2"
     with pytest.raises(records.RecordError, match="not ASCII"):
         records.canonical_target("bücher.example")
@@ -763,3 +792,48 @@ def test_records_report_a_bad_evidence_hash_plainly(home):
 def test_findings_read_records_only_through_the_records_module():
     text = (ROOT / "src" / "knight" / "findings.py").read_text()
     assert "graph" not in text and "records.vouched_records" in text and "records.evidence_digest" in text
+
+
+def test_every_format_character_is_stripped_and_escaped():
+    import unicodedata
+
+    from knight import output
+
+    points = [c for c in range(0x110000) if unicodedata.category(chr(c)) in ("Cf", "Cc", "Zl", "Zp")]
+    assert len(points) > 200
+    for c in points:
+        ch = chr(c)
+        assert parse.clean(f"a{ch}b") == "ab", hex(c)
+        assert ch not in output.terminal(ch), hex(c)
+    # Two the explicit list never named: an Egyptian hieroglyph format control and a shorthand format control.
+    assert output.terminal("\U00013430\U0001bca0") == "\\U00013430\\U0001bca0"
+
+
+@needs_opa
+def test_the_records_reader_gives_the_chain_head_from_the_same_read(verified, home, docker, monkeypatch):
+    from knight import graph, records
+
+    scan_through_the_loop(verified, docker, monkeypatch)
+    head, vouched = records.vouched_records("lab-001")
+    rows = list(vouched)
+    assert head == graph.build("lab-001")["chain_head"] and head["seq"] == rows[-1][0]["seq"]
+    first, _ = records.vouched_records("lab-001", upto=0)
+    assert first["seq"] == 0
+    with pytest.raises(records.RecordError, match="has no entry"):
+        records.vouched_records("lab-001", upto=head["seq"] + 1)
+
+
+def test_programs_anywhere_outside_the_allow_list_are_found(tmp_path):
+    # GnuPG's dirmngr and the systemd helpers live outside the command folders; a program anywhere counts.
+    h = load_harden()
+    files = {
+        "usr/lib/gnupg/dirmngr": b"\x7fELF....", "usr/lib/systemd/systemd-executor": b"\x7fELF....", "var/lib/dpkg/info/x.postinst": b"#!/bin/sh\n",
+        "usr/bin/python3.11": b"\x7fELF....", "usr/lib/jvm/java-17-openjdk-amd64/bin/java": b"\x7fELF....",
+        "usr/lib/jvm/java-17-openjdk-amd64/lib/jspawnhelper": b"\x7fELF....", "usr/lib/aarch64-linux-gnu/libz.so.1": b"\x7fELF....",
+        "usr/lib/python3.11/pdb.py": b"#!/usr/bin/python3\n", "opt/knight/baseline.py": b"#!/usr/bin/python3\n", "etc/readme": b"text",
+        "proc/1/exe": b"\x7fELF....",
+    }
+    for rel, data in files.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes(data)
+    assert h.stray_programs(str(tmp_path)) == ["/usr/lib/gnupg/dirmngr", "/usr/lib/systemd/systemd-executor", "/var/lib/dpkg/info/x.postinst"]

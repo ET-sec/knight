@@ -11,7 +11,7 @@ reuses a local image.
 |------|--------|
 | ZAP 2.17.0 | Third party: [zaproxy/zaproxy](https://github.com/zaproxy/zaproxy), Apache-2.0; the base image `ghcr.io/zaproxy/zaproxy:2.17.0`, pinned by the digest of its multi-platform index (linux/amd64 and linux/arm64) |
 | `baseline.py` | In house: the entrypoint. It starts ZAP on loopback with a key made for the run, scopes it to one origin, sets the rate limit, runs the spider (never a POST form) and the passive scanner, and prints ZAP's JSON report |
-| `harden.py` | In house: run twice at build time in exec form. `strip` keeps an allow list of add-ons (spider, passive scanner and rules, reports and their dependencies) and removes every shell, interpreter but python3, JDK tool but `java`, compiler, package manager and network tool, Firefox and Webswing. `check` fails the build if any of them remains or any add-on left declares an active scan rule |
+| `harden.py` | In house: run twice at build time in exec form. `strip` keeps two allow lists and removes everything else: eleven add-on files pinned by SHA-256 (spider, passive scanner and rules, reports and their dependencies) and the programs ZAP needs (java with the JRE's `jspawnhelper` and `jexec`, python3, and Knight's two scripts). Every other program anywhere on the filesystem goes, with the compilers' folders, the pip-installed packages (the AWS command line among them), Firefox and Webswing. `check` fails the build if anything outside either list remains, an add-on file does not match its pin, or an add-on declares an active scan rule. Both lists were checked on linux/arm64 and linux/amd64 |
 
 The allow list is the safety line. ZAP's OpenAPI, SOAP and GraphQL add-ons
 register spider parsers that import any API definition a page links to and
@@ -23,5 +23,6 @@ approved port of a target built to lure it.
 
 To move to a new ZAP release: change the tag and digest in `Dockerfile`
 together (check the index with `docker buildx imagetools inspect`), the jar
-name in `baseline.py`, review the add-on list against the release, then run
+name in `baseline.py`, the add-on file names and SHA-256 pins in `harden.py`
+(the release ships new versions), review the add-on list against the release, then run
 `tests/test_zap.py` with `KNIGHT_LAB_TESTS=1`.

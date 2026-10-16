@@ -46,5 +46,6 @@ No model, advisor or planner rule can move a finding, and the scanner's own conf
 - The verifier has one shape to fill and one place to record its result.
 - A report claim resolves to a finding id, then to a replay and a scan, each by hash.
 - Paths over 1,024 characters are cut, so two findings that differ only after that point share an id; the record marks `path_truncated`.
+- The id covers the parameter name and path as the parser cleaned them. Two parameter names that differ only by characters the parser strips (control characters, every Unicode format character and the other invisible ones in `output.py`) give one id, so one finding stands for both; a target cannot use invisible characters to split one weakness into many findings or hide one behind another.
 - The OWASP Top 10 2021 category comes from the CWE lists OWASP publishes for each category; a CWE in none of them gets none, and CWE-259 gets two.
 - Severity stays the scanner's; Knight's priority for a finding comes from the published formula once the knowledge base exists.
