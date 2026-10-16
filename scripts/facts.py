@@ -103,8 +103,10 @@ def _literal(node: ast.AST, file: str, name: str):
             per = {"seconds": 1 / 60, "minutes": 1, "hours": 60}
             if kw.arg in per:
                 return _literal(kw.value, file, name) * per[kw.arg]  # minutes
-    if isinstance(node, (ast.List, ast.Tuple)):
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return [_literal(e, file, name) for e in node.elts]
+    if isinstance(node, ast.Dict) and None not in node.keys:
+        return {_literal(k, file, name): _literal(v, file, name) for k, v in zip(node.keys, node.values)}
     raise FactError(f"{file}: {name} is not a constant facts.py can read")
 
 
@@ -122,7 +124,23 @@ def python_constant(file: str, name: str):
 
 
 def walk(data, path: str, file: str):
-    for part in path.split("."):
+    """The value at a dotted path. A `*` part takes every entry of a list or mapping, each of which must
+    hold the rest of the path, and all of which must agree."""
+    parts = path.split(".")
+    for i, part in enumerate(parts):
+        if part == "*":
+            entries = data if isinstance(data, list) else list(data.values()) if isinstance(data, dict) else []
+            rest = ".".join(parts[i + 1:])
+            if not entries:
+                raise FactError(f"{file}: no key {path}")
+            try:
+                values = [walk(e, rest, file) if rest else e for e in entries]
+            except FactError:
+                raise FactError(f"{file}: no key {path}") from None
+            distinct = {json.dumps(v, sort_keys=True) for v in values}
+            if len(distinct) > 1:
+                raise FactError(f"{file}: {path} finds different values {sorted(json.loads(v) for v in distinct)}")
+            return values[0]
         if isinstance(data, list) and part.isdigit() and int(part) < len(data):
             data = data[int(part)]
         elif isinstance(data, dict) and part in data:
@@ -156,6 +174,8 @@ def count(what: str):
 def read_source(src: dict):
     if "python" in src:
         value = python_constant(src["python"], src["name"])
+        if src.get("len"):
+            value = len(value)
     elif "yaml" in src:
         value = walk(yaml.safe_load((ROOT / src["yaml"]).read_text(encoding="utf-8")), src["path"], src["yaml"])
     elif "toml" in src:
@@ -340,7 +360,7 @@ def check_copies(facts: dict, errors: list[str]) -> None:
             except FactError as e:
                 errors.append(f"{name}: {e}")
                 continue
-            if str(v) != str(fact["value"]):
+            if not same(fact, str(v)):
                 errors.append(f"{name}: {describe(src)} holds {v}, {describe(fact['source'])} holds {fact['value']}")
 
 

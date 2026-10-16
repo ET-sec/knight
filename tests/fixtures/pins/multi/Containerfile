@@ -1,0 +1,8 @@
+FROM example/stage:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111 AS first
+COPY --from=first /a /a
+COPY --from=example/copied:2.0.0@sha256:2222222222222222222222222222222222222222222222222222222222222222 /b /b
+COPY --from=example/copied-loose:2.0.0 /c /c
+RUN --mount=type=bind,from=example/mounted:3.0.0@sha256:3333333333333333333333333333333333333333333333333333333333333333,target=/m true
+RUN --mount=type=cache,target=/c --mount=from=example/mounted-loose:3.0.0,source=/a,target=/b true
+COPY --from=0 /d /d
+RUN --mount=type=bind,from=first,target=/f true

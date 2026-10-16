@@ -1,16 +1,31 @@
 """scripts/tool_freshness.py without the network: which tags count as newer, which scanner matches
 count, how the issue renders, and that the one tracking issue is never duplicated."""
 
+import datetime as dt
 import importlib.util
 import json
+import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("tool_freshness_under_test", REPO / "scripts" / "tool_freshness.py")
-tf = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tf)
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(f"{name}_freshness_test", REPO / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses look their module up by name
+    spec.loader.exec_module(mod)
+    return mod
+
+
+tf = load("tool_freshness")
+pins = load("pins")
+TODAY = dt.date(2026, 10, 16)
+D1, D2 = ("sha256:" + c * 64 for c in "12")
 
 
 @pytest.mark.parametrize("pinned, tags, want", [
@@ -20,10 +35,15 @@ spec.loader.exec_module(tf)
     ("7.98-r2", ["7.98-r1", "7.98-r2", "7.98-r3", "7.98", "7.99-r0", "7.99-r0-alpha"], ["7.98-r3", "7.99-r0"]),
     ("v2.6.1", ["v2.6.0", "v2.6.10", "v2.6.2", "2.7.0", "v2.7.0-rc.1", "v3.0.0"], ["v2.6.2", "v2.6.10", "v3.0.0"]),
     ("3.22.6", ["3.22.7", "3.23.0", "3.23", "edge", "3.24.2"], ["3.22.7", "3.23.0", "3.24.2"]),
-    ("latest", ["1.0.0", "latest"], []),
 ])
 def test_newer_means_the_same_shape_and_higher(pinned, tags, want):
     assert tf.newer_tags(pinned, tags) == want
+
+
+@pytest.mark.parametrize("pinned", ["latest", "1.2.3_ubuntu", "stable-slim", ""])
+def test_a_tag_with_no_comparable_version_is_an_error_not_current(pinned):
+    with pytest.raises(ValueError, match="cannot be compared"):
+        tf.newer_tags(pinned, ["1.0.0", "1.2.4_ubuntu", "latest"])
 
 
 def test_the_epoch_is_not_a_publish_date():
@@ -44,7 +64,6 @@ def test_only_fixable_critical_and_high_count_once_each():
         match("GHSA-aaaa-bbbb-cccc", "High", source="not a url"),
         match("CVE-2026-3", "Medium"),
         match("CVE-2026-4", "Critical", state="not-fixed"),
-        match("<script>", "Critical"),
     ]}
     got = tf.fixable(report)
     assert [(a["id"], a["severity"], a["url"]) for a in got] == [
@@ -55,9 +74,50 @@ def test_only_fixable_critical_and_high_count_once_each():
     assert got[1]["packages"] == ["libssl3 3.5.5-r0", "libcrypto3 3.5.5-r0"]
 
 
+def test_no_match_is_dropped_whatever_its_id_looks_like():
+    report = {"matches": [match("ALAS2-2024-2512", "High", source="https://alas.aws.amazon.com/AL2/ALAS-2024-2512.html"),
+                          match("ALAS2023-2024-456", "Critical"),
+                          match("<script>", "Critical", source="https://evil.test/x"),
+                          match("", "High")]}
+    got = tf.fixable(report)
+    assert sorted(a["id"] for a in got) == sorted(["ALAS2-2024-2512", "ALAS2023-2024-456", "<script>", "unnamed"])
+    body = tf.render(report_of([row(advisories=got)]))
+    assert "[ALAS2-2024-2512 (H)](https://alas.aws.amazon.com/AL2/ALAS-2024-2512.html)" in body
+    assert "ALAS2023-2024-456 (C)" in body
+    # An id that fails the safe-id check is plain text through cell(), with no link even to an https URL.
+    assert "script (C)" in body and "evil.test" not in body and "<script>" not in body
+    assert "| 4 |" in body
+
+
+def test_lower_case_severity_counts():
+    got = tf.fixable({"matches": [match("CVE-2026-9", "critical"), match("CVE-2026-8", "HIGH")]})
+    assert [(a["id"], a["severity"]) for a in got] == [("CVE-2026-9", "Critical"), ("CVE-2026-8", "High")]
+
+
+@pytest.mark.parametrize("output", [{}, {"matches": None}, {"matches": "x"}, [], {"matches": [{"vulnerability": None}]}])
+def test_scanner_output_without_a_matches_list_is_an_error_not_clean(output):
+    with pytest.raises(ValueError):
+        tf.fixable(output)
+
+
+def test_a_critical_match_with_no_fix_object_is_an_error_not_a_crash_or_a_skip():
+    m = match("CVE-2026-7", "Critical")
+    del m["vulnerability"]["fix"]
+    with pytest.raises(ValueError, match="no fix"):
+        tf.fixable({"matches": [m]})
+    m["vulnerability"]["fix"] = ["fixed"]
+    with pytest.raises(ValueError, match="no fix"):
+        tf.fixable({"matches": [m]})
+    # A Medium with no fix object is not counted either way, and does not stop the scan.
+    low = match("CVE-2026-6", "Medium")
+    del low["vulnerability"]["fix"]
+    assert tf.fixable({"matches": [low]}) == []
+
+
 def row(**over):
     base = {"name": "nmap", "kind": "image", "ref": "x", "pinned": "7.98-r2", "used_in": ["profiles/scout/nmap.yaml:12"],
-            "problem": "", "latest": "7.98-r2", "days_behind": 0, "behind": False, "advisories": [], "scanned": True}
+            "problem": "", "latest": "7.98-r2", "days_behind": 0, "behind": False, "advisories": [], "scanned": True,
+            "not_scanned": ""}
     return base | over
 
 
@@ -66,6 +126,9 @@ def report(rows, errors=(), unpinned=()):
     r["findings"] = any(x["behind"] or x["advisories"] or x["problem"] for x in rows)
     r["fingerprint"] = tf.fingerprint(r)
     return r
+
+
+report_of = report
 
 
 def test_the_issue_table_has_every_column_and_escapes_what_it_quotes():
@@ -156,3 +219,341 @@ def test_a_failed_lookup_never_closes_the_issue(monkeypatch):
     did, fake = sync(monkeypatch, [issue(7)], report([row()], errors=["x: upstream check failed"]))
     assert did.startswith("left alone")
     assert fake.verbs() == []
+
+
+# --- fail closed: the issue closes only when every check ran and found nothing -------------------------
+
+
+def test_an_unscanned_image_with_no_reason_never_closes_the_issue(monkeypatch):
+    r = tf.vet(report([row(scanned=False)]))
+    assert any("not scanned" in e for e in r["errors"])
+    did, fake = sync(monkeypatch, [issue(7)], r)
+    assert did.startswith("left alone")
+    assert fake.verbs() == []
+
+
+def test_a_report_with_no_rows_never_closes_the_issue(monkeypatch):
+    r = tf.vet(report([]))
+    assert r["errors"] == ["no pins were found, so nothing was checked"]
+    did, fake = sync(monkeypatch, [issue(7)], r)
+    assert did.startswith("left alone")
+    assert fake.verbs() == []
+
+
+def test_a_row_whose_upstream_was_never_read_never_closes_the_issue(monkeypatch):
+    r = tf.vet(report([row(latest="")]))
+    assert any("upstream was not checked" in e for e in r["errors"])
+    did, _ = sync(monkeypatch, [issue(7)], r)
+    assert did.startswith("left alone")
+
+
+@pytest.mark.parametrize("field, value", [
+    ("fingerprint", "0123456789abcdeg"), ("fingerprint", "x --> <b>"), ("fingerprint", "0123"),
+    ("checked", "2026-10-16 <b>"), ("checked", "16/10/2026"), ("checked", 20261016),
+])
+def test_report_fields_written_unescaped_are_validated(field, value):
+    r = report([row()])
+    r[field] = value
+    with pytest.raises(tf.BadReport):
+        tf.vet(r)
+
+
+@pytest.mark.parametrize("days", ["3 | x", True, 1.5, [3]])
+def test_days_behind_is_a_whole_number_or_nothing(days):
+    with pytest.raises(tf.BadReport):
+        tf.vet(report([row(days_behind=days)]))
+    assert tf.vet(report([row(days_behind=None)]))["errors"] == []
+
+
+def test_only_unpinned_references_open_the_issue(monkeypatch):
+    r = tf.vet(report([row()], unpinned=["lab/compose.yaml:5: example/x:1 is not pinned by digest"]))
+    did, fake = sync(monkeypatch, [], r)
+    assert did.startswith("opened")
+    assert fake.verbs() == ["create"]
+
+
+class StubPins:
+    """Stands in for scripts/pins.py discovery."""
+
+    def __init__(self, rows, unpinned=(), builds=()):
+        self.result = (list(rows), list(unpinned), list(builds))
+
+    def __call__(self):
+        return self.result
+
+
+def image_pin(**over):
+    p = pins.Pin("image", "probe", "profiles/scout/probe.yaml", 3, f"example/probe:1.2.3@{D1}", "docker.io",
+                 "example/probe", "1.2.3", D1, version="1.2.3", used_in=["profiles/scout/probe.yaml:3"])
+    for k, v in over.items():
+        setattr(p, k, v)
+    return p
+
+
+def release_pin():
+    return pins.Pin("release", "opa", ".github/workflows/ci.yml", 8, "open-policy-agent/opa@1.15.2",
+                    upstream="open-policy-agent/opa", version="1.15.2", used_in=[".github/workflows/ci.yml:8"])
+
+
+class FakeRegistry:
+    def __init__(self, tags=(), dates=None, same=True, now="sha256:" + "9" * 64):
+        self.tag_list, self.dates, self.same, self.now = list(tags), dates or {}, same, now
+
+    def __call__(self, host):  # stands in for the Registry class
+        return self
+
+    def same_image(self, repo, tag, pinned):
+        return self.same, (pinned if self.same else self.now)
+
+    def tags(self, repo):
+        return self.tag_list
+
+    def created(self, repo, ref):
+        return self.dates.get(ref)
+
+
+def fail(*args, **kwargs):
+    raise RuntimeError("upstream is down")
+
+
+def test_check_records_every_failure_and_the_issue_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin(), release_pin()]))
+    monkeypatch.setattr(tf, "Registry", fail)
+    monkeypatch.setattr(tf, "github", fail)
+    monkeypatch.setattr(tf, "grype_scan", fail)
+    r = tf.check(tmp_path, "grype", TODAY)
+    assert any("upstream check failed" in e and "example/probe" in e for e in r["errors"])
+    assert any("upstream check failed" in e and "opa" in e for e in r["errors"])
+    assert any("scan failed" in e for e in r["errors"])
+    assert json.loads((tmp_path / "report.json").read_text())["errors"] == r["errors"]
+    did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
+    assert did.startswith("left alone")
+    assert fake.verbs() == []
+
+
+def test_a_run_without_the_scanner_never_reads_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin()]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["1.2.3"]))
+    r = tf.check(tmp_path, None, TODAY)
+    assert r["findings"] is False
+    assert any("not scanned" in e for e in r["errors"])
+    did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
+    assert did.startswith("left alone")
+
+
+def test_a_check_that_finds_no_pins_never_reads_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf, "find_pins", StubPins([]))
+    r = tf.check(tmp_path, "grype", TODAY)
+    assert r["errors"] == ["no pins were found, so nothing was checked"]
+
+
+def test_a_pin_missing_from_upstream_releases_is_an_error(monkeypatch):
+    monkeypatch.setattr(tf, "github", lambda path: [{"tag_name": "v1.16.0", "published_at": "2026-09-01T00:00:00Z"}])
+    with pytest.raises(RuntimeError, match="not among"):
+        tf.check_release(release_pin(), TODAY)
+
+
+def test_a_prerelease_pin_is_an_error(monkeypatch):
+    monkeypatch.setattr(tf, "github", lambda path: [
+        {"tag_name": "v1.15.2", "prerelease": True, "published_at": "2026-09-01T00:00:00Z"},
+        {"tag_name": "v1.15.1", "published_at": "2026-08-01T00:00:00Z"}])
+    with pytest.raises(RuntimeError, match="not among"):
+        tf.check_release(release_pin(), TODAY)
+
+
+def test_a_v_prefix_on_either_side_still_compares(monkeypatch):
+    monkeypatch.setattr(tf, "github", lambda path: [
+        {"tag_name": "v1.15.2", "published_at": "2026-09-01T00:00:00Z"},
+        {"tag_name": "1.16.0", "published_at": "2026-10-01T00:00:00Z"}])
+    got = tf.check_release(release_pin(), TODAY)
+    assert (got["latest"], got["behind"], got["days_behind"]) == ("1.16.0", True, 15)
+
+
+def test_an_image_tag_outside_the_version_pattern_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin(tag="1.2.3_ubuntu", version="1.2.3_ubuntu")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["1.2.3_ubuntu", "1.2.4_ubuntu"]))
+    monkeypatch.setattr(tf, "grype_scan", lambda *a, **k: [])
+    r = tf.check(tmp_path, "grype", TODAY)
+    assert any("cannot be compared" in e for e in r["errors"])
+
+
+def test_the_tag_list_running_past_its_page_limit_is_an_error(monkeypatch):
+    reg = tf.Registry("ghcr.io")
+    monkeypatch.setattr(reg, "get", lambda repo, path, accept=None: (
+        200, {"Link": '</v2/x/tags/list?last=a&n=1000>; rel="next"'}, b'{"tags": ["1.0.0"]}'))
+    with pytest.raises(RuntimeError, match="pages"):
+        reg.tags("x")
+
+
+# --- days behind ----------------------------------------------------------------------------------------
+
+
+def test_days_behind_counts_from_the_first_newer_release_after_the_pin():
+    # alpine 3.22.6 was built on 2026-09-17, while 3.23.0 dates from 2025-12-03: the pin was current on its branch
+    # until 3.23.6 came out after it, so it is 16 days behind, not 317.
+    reg = FakeRegistry(tags=["3.22.6", "3.23.0", "3.23.6"],
+                       dates={D1: dt.date(2026, 9, 17), "3.23.0": dt.date(2025, 12, 3), "3.23.6": dt.date(2026, 9, 30)})
+    got = tf.check_image(image_pin(repository="library/alpine", tag="3.22.6"), {"docker.io": reg}, TODAY)
+    assert (got["latest"], got["newer"], got["days_behind"]) == ("3.23.6", 2, 16)
+
+
+def test_days_behind_for_a_release_counts_from_the_first_newer_release_after_the_pin(monkeypatch):
+    monkeypatch.setattr(tf, "github", lambda path: [
+        {"tag_name": "v1.15.2", "published_at": "2026-09-01T00:00:00Z"},
+        {"tag_name": "v1.16.0", "published_at": "2026-06-01T00:00:00Z"},
+        {"tag_name": "v1.16.1", "published_at": "2026-09-20T00:00:00Z"}])
+    got = tf.check_release(release_pin(), TODAY)
+    assert (got["latest"], got["days_behind"]) == ("1.16.1", 26)
+
+
+# --- builds: the image Knight ships is what gets scanned --------------------------------------------------
+
+
+def script(path, body):
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+GRYPE_OUT = json.dumps({"matches": [match("CVE-2026-5", "High", name="openssl", version="3.5.4-r0")]})
+
+
+@pytest.fixture
+def fakes(tmp_path):
+    log = tmp_path / "calls.log"
+    grype = script(tmp_path / "grype", f'echo "grype $*" >> {log}\ncase "$1" in docker:*) echo \'{GRYPE_OUT}\';; '
+                                       f'*) echo \'{{"matches": []}}\';; esac\n')
+    docker = script(tmp_path / "docker", f'echo "docker $*" >> {log}\n')
+    broken = script(tmp_path / "docker-broken", 'echo "failed to solve: no such file" >&2\nexit 1\n')
+    return {"grype": grype, "docker": docker, "broken": broken, "log": log}
+
+
+def base_pin():
+    return image_pin(name="guard base", file="guard/Dockerfile", line=1, repository="library/alpine", tag="3.23.6",
+                     ref=f"alpine:3.23.6@{D1}", used_in=["guard/Dockerfile:1"], base=True)
+
+
+def test_a_build_folder_is_built_and_its_image_scanned_and_its_base_is_not(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6", "1.2.3"]))
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
+    assert r["errors"] == []
+    calls = fakes["log"].read_text().splitlines()
+    assert any(c.startswith("docker build") and "-f guard/Dockerfile" in c and c.endswith(" guard") for c in calls)
+    scanned = sorted(c.split()[1] for c in calls if c.startswith("grype"))
+    assert scanned == ["docker:knight-freshness/guard-dockerfile:check", f"registry:docker.io/example/probe@{D1}"]
+    rows = {x["name"]: x for x in r["rows"]}
+    built = rows["guard image, built here"]
+    assert (built["kind"], built["scanned"], [a["id"] for a in built["advisories"]]) == ("build", True, ["CVE-2026-5"])
+    base = rows["guard base"]
+    assert (base["scanned"], base["advisories"]) == (False, [])
+    assert base["not_scanned"] == "base image: the image built from it is scanned"
+    assert r["findings"] is True
+    body = (tmp_path / "out" / "issue.md").read_text()
+    assert "| guard image, built here (guard/Dockerfile) | n/a | n/a | n/a | 1 |" in body
+
+
+def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6"]))
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["broken"])
+    assert any("guard/Dockerfile: build failed" in e and "failed to solve" in e for e in r["errors"])
+    assert not (fakes["log"].exists() and "grype" in fakes["log"].read_text())
+    built = next(x for x in r["rows"] if x["kind"] == "build")
+    assert built["scanned"] is False
+    did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
+    assert did.startswith("left alone")
+
+
+def test_no_builder_on_the_machine_is_an_error(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6"]))
+    r = tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=str(tmp_path / "no-docker-here"))
+    assert any("guard/Dockerfile: build failed" in e for e in r["errors"])
+
+
+def test_scans_and_builds_have_their_own_time_budgets(tmp_path, monkeypatch, fakes):
+    seen = []
+    real = subprocess.run
+
+    def spy(cmd, **kwargs):
+        seen.append((Path(cmd[0]).name, kwargs.get("timeout")))
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(tf.subprocess, "run", spy)
+    monkeypatch.setattr(tf, "find_pins", StubPins([base_pin(), image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6", "1.2.3"]))
+    tf.check(tmp_path / "out", fakes["grype"], TODAY, docker=fakes["docker"])
+    assert ("docker", 900) in seen and ("grype", 420) in seen
+    assert {t for name, t in seen if name == "grype"} == {420}
+
+
+def test_the_lookups_and_the_scans_run_as_two_steps(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin()]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["1.2.3", "1.2.4"]))
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["tool_freshness.py", "lookups", "--out", str(out)])
+    assert tf.main() == 0
+    assert not (out / "report.json").exists()
+    monkeypatch.setattr(tf, "Registry", fail)  # the scan step reads no registry API and holds no token
+    monkeypatch.setenv("GITHUB_TOKEN", "must-not-reach-the-scanner")
+    monkeypatch.setattr(sys, "argv", ["tool_freshness.py", "scan", "--grype", fakes["grype"], "--out", str(out)])
+    assert tf.main() == 0
+    r = json.loads((out / "report.json").read_text())
+    assert r["errors"] == [] and r["rows"][0]["latest"] == "1.2.4" and r["rows"][0]["scanned"] is True
+
+
+# --- the issue job --------------------------------------------------------------------------------------
+
+
+def run_issue(monkeypatch, tmp_path, issues, report_obj=None, check_result="success"):
+    path = tmp_path / "report.json"
+    if report_obj is not None:
+        path.write_text(json.dumps(report_obj))
+    fake = FakeGH(issues)
+    monkeypatch.setattr(tf, "gh", fake)
+    monkeypatch.setenv("RUN_URL", "https://github.com/ET-sec/knight/actions/runs/42")
+    monkeypatch.setenv("CHECK_RESULT", check_result)
+    monkeypatch.setattr(sys, "argv", ["tool_freshness.py", "issue", "--report", str(path)])
+    return tf.main(), fake
+
+
+def test_findings_with_errors_update_the_issue_and_fail_the_run(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report(BEHIND, errors=["x: scan failed: timeout"]))
+    assert code == 1
+    assert fake.verbs() == ["edit"]
+
+
+def test_a_missing_report_says_the_check_failed_on_the_issue(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)])
+    assert code == 1
+    assert fake.verbs() == ["comment"]
+    assert "https://github.com/ET-sec/knight/actions/runs/42" in fake.calls[-1][-1]
+    assert "failed" in fake.calls[-1][-1]
+
+
+def test_a_missing_report_with_no_open_issue_reopens_the_last_one(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(3, state="CLOSED")])
+    assert code == 1
+    assert fake.verbs() == ["reopen", "comment"]
+
+
+def test_a_missing_report_with_no_issue_at_all_opens_one(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [])
+    assert code == 1
+    assert fake.verbs() == ["create"]
+
+
+def test_a_failed_check_job_is_reported_even_when_a_report_exists(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report([row()]), check_result="failure")
+    assert code == 1
+    assert fake.verbs() == ["comment"]
+
+
+def test_a_malformed_report_is_reported_and_changes_nothing_else(monkeypatch, tmp_path):
+    bad = report([row()])
+    bad["fingerprint"] = "--> <img src=x>"
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], bad)
+    assert code == 1
+    assert fake.verbs() == ["comment"]
+    assert "<img" not in fake.calls[-1][-1]

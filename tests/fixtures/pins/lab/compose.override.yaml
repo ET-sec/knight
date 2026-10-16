@@ -1,0 +1,3 @@
+services:
+  extra:
+    image: example/override:1.0.0

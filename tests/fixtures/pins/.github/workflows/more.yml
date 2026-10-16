@@ -1,0 +1,39 @@
+on: push
+jobs:
+  in-a-container:
+    runs-on: ubuntu-latest
+    container: example/runner:1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    services:
+      db:
+        image: example/db:16@sha256:2222222222222222222222222222222222222222222222222222222222222222
+      cache:
+        image: example/cache:7
+    steps:
+      - uses: docker://example/step:2.0.0@sha256:3333333333333333333333333333333333333333333333333333333333333333
+      - uses: docker://example/step-loose:2.0.0
+      - uses: open-policy-agent/setup-opa@0000000000000000000000000000000000000000 # v2
+        with:
+          version: latest
+      - uses: open-policy-agent/setup-opa@0000000000000000000000000000000000000000 # v2
+  job-level:
+    runs-on: ubuntu-latest
+    container:
+      image: example/runner-loose:1.0.0
+    env:
+      VERSION: 1.4.0
+      SHA256: 4444444444444444444444444444444444444444444444444444444444444444
+    steps:
+      - name: Job level version, checked with shasum
+        run: |
+          curl -sSLo j.tgz "https://github.com/example/joblevel/releases/download/v${VERSION}/j.tgz"
+          shasum -a 256 -c <<< "${SHA256}  j.tgz"
+      - name: A version and a hash, but nothing checks the hash
+        env:
+          VERSION: 2.0.0
+          SHA256: 5555555555555555555555555555555555555555555555555555555555555555
+        run: curl -sSLo n.tgz "https://github.com/example/nocheck/releases/download/v${VERSION}/n.tgz"
+  plain:
+    runs-on: ubuntu-latest
+    steps:
+      - name: No version at all
+        run: wget -q https://example.test/tool.tgz

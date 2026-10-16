@@ -80,11 +80,13 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
 | `nmap_version` | 7.992 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.6.1 | `profiles/scout/naabu.yaml` `version` |
+| `zap_addons` | eleven | `zap/harden.py` `ADDONS` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
 | `opa_version` | 1.21.2 | `.github/workflows/ci.yml` |
 | `gitleaks_version` | 8.30.1 | `.github/workflows/ci.yml` |
 | `python_min` | 3.11 | `pyproject.toml` |
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
+| `dependabot_cooldown_days` | 7 | `.github/dependabot.yml` `updates.*.cooldown.default-days` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
 | `policy_tests` | 340 | count of policy_tests |
@@ -111,9 +113,9 @@ Every job below is in `.github/workflows/ci.yml`, except the daily tool freshnes
 | Every pull request | Secrets in the full git history | `secrets` (gitleaks) |
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
 | Weekly | Tools and bundled authorization data past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
-| Weekly | Update pull requests, each after a 7 day cooldown and never merged automatically, for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt` and `crawler/requirements.txt`, the Node packages in `package.json`, the base images in the Dockerfiles of `crawler/`, `guard/` and `lab/lure/`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
-| Daily | Every pinned image and release binary compared with upstream (versions behind and days behind), and each pinned image scanned with Grype for fixable Critical and High vulnerabilities, in one issue titled "Tool freshness" that the workflow opens, updates and closes ([tool-freshness.md](tool-freshness.md)) | `tool-freshness` workflow |
-| By hand | `requirements-dev.txt`, and the upstream image pins in `profiles/` (nmap, naabu), which Dependabot cannot read: the freshness issue says when they are behind, and a maintainer opens the pull request | Maintainer |
+| Weekly | Update pull requests, each after a 7<!--fact:dependabot_cooldown_days--> day cooldown and never merged automatically, for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt`, `crawler/requirements.txt` and `requirements-dev.txt`, the Node packages in `package.json`, the base images in the Dockerfiles of `crawler/`, `guard/`, `lab/lure/`, `osint/` and `zap/`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
+| Daily | Every pinned image and release binary compared with upstream (versions behind and days behind), and each image Knight builds, plus each pinned image that runs as it is, scanned with Grype for fixable Critical and High vulnerabilities, in one issue titled "Tool freshness" that the workflow opens, updates and closes ([tool-freshness.md](tool-freshness.md)) | `tool-freshness` workflow |
+| By hand | The upstream image pins in `profiles/` (nmap, naabu), which Dependabot cannot read: the freshness issue says when they are behind, and a maintainer opens the pull request | Maintainer |
 | By hand | The owner's proof against public DNS: `KNIGHT_LIVE_DNS=1 python -m pytest tests/test_doh_live.py`, after changing the resolvers or refreshing the root trust anchors | Maintainer |
 | Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 

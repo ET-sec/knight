@@ -8,12 +8,12 @@ Acronyms used in this file: continuous integration (CI), Open Policy Agent (OPA)
 
 | What | Watched by | How often |
 |------|------------|-----------|
-| GitHub Actions in `.github/workflows/` | Dependabot | Weekly, 7 day cooldown |
-| Python packages in `scripts/requirements.txt` and `crawler/requirements.txt` | Dependabot | Weekly, 7 day cooldown |
-| Node packages in `package.json` | Dependabot | Weekly, 7 day cooldown |
-| Base images in the Dockerfiles of `crawler/`, `guard/` and `lab/lure/` | Dependabot (`docker`) | Weekly, 7 day cooldown |
-| Juice Shop in `lab/compose.yaml` | Dependabot (`docker-compose`) | Weekly, 7 day cooldown |
-| Every pin above, plus the upstream images in `profiles/*/*.yaml` and the release binaries the workflows download (OPA, gitleaks, Grype) | The tool freshness workflow | Daily |
+| GitHub Actions in `.github/workflows/` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Python packages in `scripts/requirements.txt`, `crawler/requirements.txt` and `requirements-dev.txt` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Node packages in `package.json` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Base images in the Dockerfiles of `crawler/`, `guard/`, `lab/lure/`, `osint/` and `zap/` | Dependabot (`docker`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Juice Shop in `lab/compose.yaml` | Dependabot (`docker-compose`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
+| Every pin above, plus the upstream images in `profiles/*/*.yaml` and the release binaries the workflows download (OPA, gitleaks, Grype), and the image each build folder builds | The tool freshness workflow | Daily |
 
 Dependabot cannot read a tool profile, so the image pins in `profiles/` are watched only by the tool freshness workflow. It reads every pin again, including the ones Dependabot covers, so one issue shows the whole picture.
 
@@ -21,28 +21,29 @@ Dependabot cannot read a tool profile, so the image pins in `profiles/` are watc
 
 `.github/workflows/tool-freshness.yml` runs every day and on demand (Actions, tool-freshness, Run workflow). It has two jobs:
 
-1. `check` holds a read-only token. It runs `python scripts/tool_freshness.py check`, which:
-   - finds every pin with `scripts/pins.py`: each `image:` in a tool profile, each `FROM` line in any Dockerfile, each service image in a compose file (skipping images the file builds itself), and each release binary a workflow downloads by `VERSION` and checks by `SHA256`. A new profile or a new build folder is found with no edit to any list;
-   - asks the image registry, or the project's GitHub releases, for the newest stable release of the same shape as the pin. `3.12-slim-trixie` is compared with `3.14-slim-trixie`, never with a release candidate or another variant;
-   - reports days behind, counted from the publish date of the oldest release newer than the pin. When upstream rebuilds a tag in place, only the newest build's date is visible, so for images the number is a lower bound;
-   - scans each pinned image with [Grype](https://github.com/anchore/grype) (Apache-2.0), installed by version and SHA-256 like gitleaks, and keeps the Critical and High findings that have a fix. Juice Shop is not scanned, because its vulnerabilities are the point of a lab target; its freshness still is.
-2. `issue` is the only job that can write, and only to issues. It reads the first job's report and keeps one issue titled "Tool freshness" current, with a table of tool, pinned version, latest version, days behind, the count of fixable Critical and High CVEs, and a link to each advisory. It updates that issue when the findings change and leaves it alone when they do not, reopens the last closed one rather than opening a second, and closes it when every pin is current and no image has a fixable Critical or High finding. A lookup that fails never closes the issue: the run fails instead, so an outage cannot read as "all current".
+1. `check` holds a read-only token, and only its lookup step sees it. That step runs `python scripts/tool_freshness.py lookups`, which:
+   - finds every pin with `scripts/pins.py`: each `image:` in a tool profile; each image a Dockerfile or Containerfile names in a `FROM` line (with `ARG` defaults filled in), a `COPY --from=` or a `RUN --mount=...,from=`; each service image in a compose file of any name (skipping images the file builds itself); each job container, service container and `docker://` step in a workflow; each binary a workflow downloads with curl or wget; and the OPA version the setup action installs. A new profile or a new build folder is found with no edit to any list;
+   - asks the image registry, or the project's GitHub releases, for the newest stable release of the same shape as the pin. `3.12-slim-trixie` is compared with `3.14-slim-trixie`, never with a release candidate or another variant. A pin that cannot be compared, such as a tag with no version number or a release that is not among the project's newest stable releases, is an error, never a current row;
+   - reports days behind, counted from the oldest newer release dated on or after the pin's own date (the image's build date, or the release's publish date). A patch on a maintained older branch, such as alpine 3.22.6, is not charged for a newer minor that came out before it. When upstream rebuilds a tag in place, only the newest build's date is visible, so for images the number is a lower bound.
+
+   The next step has no token in its environment. It runs `python scripts/tool_freshness.py scan`, which builds each folder that holds a Dockerfile, the way CI builds it, and scans the image it builds with [Grype](https://github.com/anchore/grype) (Apache-2.0), installed by version and SHA-256 like gitleaks. It also scans each pinned image that runs as it is, such as a profile image, and keeps the Critical and High findings that have a fix. A base image is not scanned on its own, because the image built from it is what runs: a package the build upgrades would otherwise be reported forever. A build that fails is an error for that folder, never a quiet fall back to scanning its base. Juice Shop is not scanned, because its vulnerabilities are the point of a lab target; its freshness still is.
+2. `issue` is the only job that can write, and only to issues. It reads the first job's report, checks every field it puts in the issue, and keeps one issue titled "Tool freshness" current, with a table of tool, pinned version, latest version, days behind, the count of fixable Critical and High CVEs, and a link to each advisory. It updates that issue when the findings change and leaves it alone when they do not, and reopens the last closed one rather than opening a second. It closes the issue only when every pin is current, no image has a fixable Critical or High, nothing is unpinned, and every check succeeded. Anything that could not be checked (a lookup, a build or a scan that failed, an image that was not scanned, a report with no pins in it) is listed as an error, leaves the issue as it is, and fails the run, so an outage cannot read as "all current". When the check job fails before it writes a report, this job still runs and comments on the issue that the check failed, with a link to the run.
 
 Run the same check locally, with network access and no write to anything:
 
 ```
 python scripts/pins.py
-python scripts/tool_freshness.py check --out /tmp/freshness            # versions only
-python scripts/tool_freshness.py check --grype grype --out /tmp/freshness  # with scans
+python scripts/tool_freshness.py check --out /tmp/freshness                # versions only; every scan is reported as missing
+python scripts/tool_freshness.py check --grype grype --out /tmp/freshness  # with builds and scans
 ```
 
-`python scripts/check_repo.py` also uses `scripts/pins.py`: it fails when a profile, a Dockerfile or a compose file names an image without a `sha256` digest, or a workflow downloads a binary with no SHA-256 to check, so nothing unpinned reaches the freshness check in the first place.
+`python scripts/check_repo.py` also uses `scripts/pins.py`. It fails when an image is named without both a tag and a `sha256` digest, when a workflow downloads a binary with no `VERSION`, no SHA-256 or no `sha256sum -c` in the same step, and when a folder that holds a Dockerfile is missing from the `docker` entry of `.github/dependabot.yml`, so nothing unpinned or unwatched reaches the freshness check in the first place.
 
 There is no chat notification. The repository has no notification secret today, and the issue already notifies its watchers when it opens or changes.
 
 ## How an update reaches main
 
-1. **A pull request or the issue.** Dependabot opens a pull request after the 7 day cooldown, or the freshness issue lists a pin that is behind or carries a fixable vulnerability. For a profile image, a person opens the pull request: change the tag and the digest together, and the `version` field where the profile has one.
+1. **A pull request or the issue.** Dependabot opens a pull request after the 7<!--fact:dependabot_cooldown_days--> day cooldown, or the freshness issue lists a pin that is behind or carries a fixable vulnerability. For a profile image, a person opens the pull request: change the tag and the digest together, and the `version` field where the profile has one.
 2. **The lab CI.** The pull request runs the full CI: the policy tests, the unit tests, and the `lab` job, which runs the real tools against the bundled lab, including the M1 and M2 exit tests. A new image that changes how a tool behaves or what it prints shows up there, before anything reaches `main`.
 3. **Human review.** A person reads the upstream release notes and the diff, checks that the new digest belongs to the tag it claims, and for a profile image confirms that `forbidden_flags` still covers every flag the new version adds.
 4. **Merge.** Only then. The next freshness run sees the new pin and updates or closes the issue.
@@ -54,14 +55,12 @@ On March 19, 2026, stolen credentials were used to publish a malicious Trivy rel
 So Knight keeps three rules:
 
 - **Pins, not tags.** A tag can be moved; a digest or a checksum cannot. This is why Grype here is a pinned binary and Trivy is not used at all.
-- **A cooldown.** Every Dependabot update waits 7 days after release. Most poisoned releases are found and pulled within hours or days, so the wait alone avoids them.
+- **A cooldown.** Every Dependabot update waits 7<!--fact:dependabot_cooldown_days--> days after release. Most poisoned releases are found and pulled within hours or days, so the wait alone avoids them.
 - **A person merges.** No workflow in this repository can approve or merge a pull request, and none has the permission to. The tool freshness workflow only writes to one issue.
 
 ## ZAP: why a base image bump fails the build on purpose
 
-This section applies once the ZAP baseline (the `zap/` build folder) is merged.
-
-`zap/harden.py` keeps an allow list of eleven ZAP add-on files, each pinned by SHA-256, and removes every other add-on at build time; `harden.py check` then fails the build if a pinned add-on is missing or its bytes differ from the pin. A new ZAP base image ships new add-on versions under new file names, or new bytes under the old names, so a Dependabot bump of the `FROM` line in `zap/Dockerfile` fails its build with "pinned add-on ... is missing" or "does not match its pinned SHA-256". That failure is the control working: the add-ons are code that ZAP's spider runs against every page, and none of them changes without a person reading what changed.
+`zap/harden.py` keeps an allow list of eleven<!--fact:zap_addons--> ZAP add-on files, each pinned by SHA-256, and removes every other add-on at build time; `harden.py check` then fails the build if a pinned add-on is missing or its bytes differ from the pin. A new ZAP base image ships new add-on versions under new file names, or new bytes under the old names, so a Dependabot bump of the `FROM` line in `zap/Dockerfile` fails its build with "pinned add-on ... is missing" or "does not match its pinned SHA-256". That failure is the control working: the add-ons are code that ZAP's spider runs against every page, and none of them changes without a person reading what changed.
 
 To re-pin, on the bump's branch:
 
@@ -73,10 +72,10 @@ To re-pin, on the bump's branch:
    done
    ```
 
-2. For each of the eleven add-on ids already in `ADDONS` (the part of the file name before the first `-`), take the file the new image ships and confirm its SHA-256 is the same on both platforms. Read each add-on's changelog in the ZAP add-ons repository for anything that imports API definitions or adds an active scan rule. Add no add-on that is not already listed.
+2. For each of the eleven<!--fact:zap_addons--> add-on ids already in `ADDONS` (the part of the file name before the first `-`), take the file the new image ships and confirm its SHA-256 is the same on both platforms. Read each add-on's changelog in the ZAP add-ons repository for anything that imports API definitions or adds an active scan rule. Add no add-on that is not already listed.
 3. Replace the file names and hashes in `ADDONS` in `zap/harden.py`, and the ZAP version wherever `zap/README.md` and the profile name it.
 4. Build the image. `harden.py check` passes only when every pin matches and no add-on declares an active scan rule. Then run the ZAP unit tests and the live lab test, and let the pull request's `lab` job run them again.
 
 ## Adding a build folder
 
-A new folder with a Dockerfile, such as `zap/` or `osint/`, needs one line under the `docker` entry's `directories` in `.github/dependabot.yml`. The freshness workflow and the repository check find it with no edit. A new tool profile needs nothing.
+A new folder with a Dockerfile, say `newtool/`, needs one line, `/newtool`, under the `docker` entry's `directories` in `.github/dependabot.yml`. `python scripts/check_repo.py` fails until that line is there. The freshness workflow finds, builds and scans the folder with no edit. A new tool profile needs nothing.

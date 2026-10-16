@@ -611,10 +611,12 @@ def check_workflows(errors: list[str]) -> None:
 
 
 def check_pins(errors: list[str]) -> None:
-    """Every image a profile, a Dockerfile or a compose file names is pinned by digest, and every
-    release binary a workflow downloads is checked by SHA-256 (scripts/pins.py finds them)."""
+    """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
+    every release binary a workflow downloads is checked by SHA-256, and every build folder is one
+    Dependabot watches (scripts/pins.py finds them all)."""
     for pin in pins.unpinned(pins.discover(ROOT)):
         errors.append(f"{pin.file}:{pin.line}: {pin.ref} is {pin.problem}; pin it so the tool freshness check and the lab test what runs")
+    errors.extend(pins.dependabot_gaps(ROOT))
 
 
 def main() -> int:

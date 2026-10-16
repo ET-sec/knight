@@ -12,6 +12,11 @@ updates:
     directory: /scripts
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+  # requirements-dev.txt, compiled from pyproject.toml with hashes.
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   # The crawler's lock file, compiled from requirements.in with hashes (crawler/README.md).
   - package-ecosystem: pip
     directory: /crawler
@@ -25,11 +30,15 @@ updates:
     directory: /lab
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
-  # One line per folder with a Dockerfile. A new build folder (zap/, osint/) is one more line here.
+  # One line per folder with a Dockerfile. scripts/check_repo.py fails when a
+  # folder with a Dockerfile or Containerfile is missing here, so a new build
+  # folder cannot be forgotten.
   - package-ecosystem: docker
     directories:
       - /crawler
       - /guard
       - /lab/lure
+      - /osint
+      - /zap
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }

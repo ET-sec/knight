@@ -230,3 +230,55 @@ def test_a_constant_facts_cannot_read_is_refused(repo):
 def test_the_real_registry_holds(monkeypatch):
     """The repository itself: every fact resolves and every copy agrees."""
     assert facts.run() == []
+
+
+def add_fact(repo: Path, text: str) -> None:
+    (repo / "facts.yaml").write_text((repo / "facts.yaml").read_text() + textwrap.indent(textwrap.dedent(text), "  "))
+
+
+DEPENDABOT = "updates:\n  - {{cooldown: {{default-days: {a}}}}}\n  - {{cooldown: {{default-days: {b}}}}}\n"
+
+
+def test_a_wildcard_path_needs_every_entry_to_agree(repo):
+    (repo / "d.yml").write_text(DEPENDABOT.format(a=7, b=7))
+    add_fact(repo, "cool:\n  source: {yaml: d.yml, path: updates.*.cooldown.default-days}\n")
+    assert facts.load([])["cool"]["value"] == 7
+    (repo / "d.yml").write_text(DEPENDABOT.format(a=7, b=3))
+    errors = []
+    facts.load(errors)
+    assert errors == ["d.yml: updates.*.cooldown.default-days finds different values [3, 7]"]
+    (repo / "d.yml").write_text("updates:\n  - {cooldown: {default-days: 7}}\n  - {schedule: weekly}\n")
+    errors = []
+    facts.load(errors)
+    assert errors == ["d.yml: no key updates.*.cooldown.default-days"]
+
+
+def test_the_length_of_a_constant(repo):
+    (repo / "src/c.py").write_text("ADDONS = {\n" + "".join(f'    "a{i}.zap": "{i}",\n' for i in range(11)) + "}\n")
+    add_fact(repo, "addons:\n  format: word\n  source: {python: src/c.py, name: ADDONS, len: true}\n"
+                   "  copies:\n    - {file: src/c.py, regex: 'holds (\\w+) add-ons'}\n")
+    (repo / "src/c.py").write_text((repo / "src/c.py").read_text() + "# holds eleven add-ons\n")
+    facts.run(fix=True)
+    assert facts.load([])["addons"]["value"] == 11
+    assert facts.run() == []
+    # A code copy of a word fact is compared as a word.
+    (repo / "src/c.py").write_text((repo / "src/c.py").read_text().replace("holds eleven", "holds ten"))
+    assert facts.run() == ["addons: `src/c.py` holds ten, `src/c.py` `ADDONS` holds 11"]
+
+
+@pytest.mark.parametrize("name, phrase, value", [
+    ("dependabot_cooldown_days", "| Dependabot | Weekly, 9 day cooldown |", "9"),
+    ("dependabot_cooldown_days", "opens a pull request after the 9 day cooldown", "9"),
+    ("dependabot_cooldown_days", "each after a 9 day cooldown and never merged", "9"),
+    ("dependabot_cooldown_days", "Every Dependabot update waits 9 days after release.", "9"),
+    ("zap_addons", "keeps an allow list of ten ZAP add-on files", "ten"),
+    ("zap_addons", "For each of the ten add-on ids already in ADDONS", "ten"),
+    ("zap_addons", "The first is ten add-on files, each pinned", "ten"),
+    ("zap_addons", "everything else: ten add-on files pinned by SHA-256", "ten"),
+])
+def test_a_stale_cooldown_or_add_on_count_is_found_unmarked(name, phrase, value):
+    import re
+
+    import yaml
+    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"][name]["untagged"]
+    assert any((m := re.search(p, phrase, re.IGNORECASE)) and m.group(1) == value for p in patterns)

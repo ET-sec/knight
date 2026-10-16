@@ -2,24 +2,43 @@
 
 The daily workflow (.github/workflows/tool-freshness.yml) runs this in two
 jobs, so the job that reads registries and runs the scanner holds no write
-token:
+token, and in two steps inside the first job, so the step that builds images
+and runs the scanner holds no token at all:
+
+python scripts/tool_freshness.py lookups --out freshness
+    Finds every pin (scripts/pins.py) and asks each registry or GitHub for
+    newer stable releases. Writes freshness/lookups.json.
+
+python scripts/tool_freshness.py scan --grype ./grype --out freshness
+    Builds each folder with a Dockerfile and scans the image it builds, and
+    each pinned image that runs as it is, with Grype for Critical and High
+    vulnerabilities that have a fix. A base image is not scanned on its own:
+    the image built from it is what runs. Writes freshness/report.json and
+    freshness/issue.md.
 
 python scripts/tool_freshness.py check --grype ./grype --out freshness
-    Finds every pin (scripts/pins.py), asks each registry or GitHub for newer
-    stable releases, scans each pinned image with Grype for Critical and High
-    vulnerabilities that have a fix, and writes freshness/report.json and
-    freshness/issue.md. Needs network access; changes nothing.
+    Both of the above in one go, for a local run. Without --grype nothing is
+    scanned, and the report says so as an error.
 
 python scripts/tool_freshness.py issue --report freshness/report.json
     Opens, updates or closes the one issue titled "Tool freshness" with the gh
-    command line. Needs GH_TOKEN with issues: write, and GH_REPO.
+    command line. Needs GH_TOKEN with issues: write, and GH_REPO. A missing or
+    malformed report, or CHECK_RESULT other than success, becomes a comment on
+    that issue naming RUN_URL, and the run fails.
+
+The issue closes only when every pin is current, no scanned image has a
+fixable Critical or High, nothing is unpinned, and every check ran. Anything
+that could not be checked is an error: it is listed, the issue is left as it
+is, and the run fails.
 
 "Newer" means a tag of the same shape as the pin: same prefix, same suffix,
 same number of version parts, so 3.12-slim-trixie is compared with
-3.14-slim-trixie and never with a release candidate or another variant. Days
-behind count from the publish date of the oldest newer release; when upstream
-rebuilds a tag in place, only the newest build's date can be seen, so the
-count is a lower bound.
+3.14-slim-trixie and never with a release candidate or another variant. A pin
+with no version to compare is an error. Days behind count from the oldest
+newer release dated on or after the pin's own date, so a patch on a
+maintained older branch is not charged for newer minors that came out before
+it. When upstream rebuilds a tag in place, only the newest build's date can be
+seen, so for images the count is a lower bound.
 """
 from __future__ import annotations
 
@@ -34,8 +53,10 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
 TITLE = "Tool freshness"
 SEVERITIES = ("Critical", "High")
 PLATFORM = ("linux", "amd64")
@@ -50,13 +71,21 @@ MANIFEST_TYPES = (
 ACCEPT = ", ".join(INDEX_TYPES + MANIFEST_TYPES)
 TAG = re.compile(r"^(?P<prefix>[A-Za-z]*?)(?P<num>\d+(?:\.\d+)*)(?:-r(?P<rev>\d+))?(?P<suffix>(?:-[A-Za-z][\w.-]*)?)$")
 SAFE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~%/?#=&:+-]*)?$")
-ADVISORY_ID = re.compile(r"^[A-Za-z]+-[A-Za-z0-9._:-]+$")
+# An advisory id safe to put in link text as it is: CVE-, GHSA-, ALAS2-, ALAS2023- and the like.
+ADVISORY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9._:-]+$")
+FINGERPRINT = re.compile(r"^[0-9a-f]{16}$")
+ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+KINDS = ("image", "release", "build")
 MAX_ADVISORIES = 12  # per row, so the issue stays readable and under the body limit
 TIMEOUT = 30
+SCAN_TIMEOUT = 420  # seconds per Grype run, so one stuck pull is one failed row and not the whole job
+BUILD_TIMEOUT = 900  # seconds per image build
 # Images whose known vulnerabilities are the point. Their freshness is still checked; a scan would only list
 # the bugs they ship on purpose and keep the issue open forever.
 NOT_SCANNED = {"docker.io/bkimminich/juice-shop": "deliberately vulnerable lab target"}
+BASE_NOT_SCANNED = "base image: the image built from it is scanned"
 MAX_TAG_PAGES = 60
+RELEASE_PAGES = 3  # of 100 releases each
 
 
 # --- versions ----------------------------------------------------------------
@@ -76,12 +105,24 @@ def version_key(tag: str, like: str) -> tuple[int, ...] | None:
 
 
 def newer_tags(pinned: str, tags: list[str]) -> list[str]:
-    """Tags of the same shape as `pinned` and higher, oldest first."""
+    """Tags of the same shape as `pinned` and higher, oldest first. A pin with no version is an error."""
     mine = version_key(pinned, pinned)
     if mine is None:
-        return []
+        raise ValueError(f"the pinned tag {pinned!r} has no version number, so it cannot be compared with upstream")
     keyed = [(k, t) for t in tags if (k := version_key(t, pinned)) is not None and k > mine]
     return [t for _, t in sorted(keyed)]
+
+
+def behind_since(dates: Iterable[dt.date | None], pinned_on: dt.date | None) -> dt.date | None:
+    """The date of the first newer release, oldest first, that is dated on or after the pin's own date.
+
+    A newer minor released before the pin was made does not count: the pin was current on its own branch
+    then. When every newer release predates the pin, the pin has been behind since its own date. `dates`
+    may be lazy, so only the dates needed are fetched."""
+    for when in dates:
+        if when is not None and (pinned_on is None or when >= pinned_on):
+            return when
+    return pinned_on
 
 
 def days_since(when: dt.date | None, today: dt.date) -> int | None:
@@ -168,7 +209,8 @@ class Registry:
                 return out
             nxt = m.group(1)
             path = nxt if nxt.startswith("https://") else f"https://{self.host}{nxt}"
-        return out
+        # A partial list could miss the newest tags and read as current.
+        raise RuntimeError(f"{self.host}/{repo}: the tag list runs past {MAX_TAG_PAGES} pages")
 
     def manifest(self, repo: str, ref: str) -> tuple[str, dict]:
         status, headers, body = self.get(repo, f"manifests/{ref}")
@@ -217,43 +259,52 @@ def github(path: str) -> list | dict:
 
 
 def check_image(pin, registries: dict[str, Registry], today: dt.date) -> dict:
-    reg = registries.setdefault(pin.registry, Registry(pin.registry))
+    reg = registries[pin.registry] if pin.registry in registries else registries.setdefault(pin.registry, Registry(pin.registry))
     same, now = reg.same_image(pin.repository, pin.tag, pin.digest)
     newer = newer_tags(pin.tag, reg.tags(pin.repository))
     row = {"latest": newer[-1] if newer else pin.tag, "rebuilt": not same, "newer": len(newer), "days_behind": 0}
-    # Each newer build seen gives a lower bound; the oldest one seen is the best bound.
-    seen = []
+    pinned_on = reg.created(pin.repository, pin.digest) if newer or not same else None
+    starts = []
     if newer:
-        seen.append(days_since(reg.created(pin.repository, newer[0]), today))
+        starts.append(behind_since((reg.created(pin.repository, t) for t in newer), pinned_on))
     if not same:
         row["latest"] += f" ({pin.tag} rebuilt)" if newer else " (rebuilt)"
-        seen.append(days_since(reg.created(pin.repository, now), today))
-    if seen:
-        known = [d for d in seen if d is not None]
-        row["days_behind"] = max(known) if known else None
+        starts.append(behind_since([reg.created(pin.repository, now)], pinned_on))
+    if starts:
+        known = [d for d in starts if d is not None]
+        row["days_behind"] = days_since(min(known), today) if known else None
     row["behind"] = bool(newer) or not same
     return row
 
 
 def check_release(pin, today: dt.date) -> dict:
     releases = []
-    for page in (1, 2, 3):
+    for page in range(1, RELEASE_PAGES + 1):
         batch = github(f"repos/{pin.upstream}/releases?per_page=100&page={page}")
+        if not isinstance(batch, list):
+            raise RuntimeError(f"GitHub releases of {pin.upstream} did not come back as a list")
         releases += batch
         if len(batch) < 100:
             break
-    stable = {r["tag_name"]: r for r in releases if not r.get("draft") and not r.get("prerelease")}
-    like = next((t for t in stable if t.lstrip("v") == pin.version.lstrip("v")), pin.version)
-    newer = newer_tags(like, list(stable))
-    row = {"latest": newer[-1].lstrip("v") if newer else pin.version, "rebuilt": False, "newer": len(newer), "days_behind": 0}
+    # Compared without a leading v, so v1.16.0 and 1.16.0 are the same scheme.
+    stable = {str(r["tag_name"]).lstrip("v"): r for r in releases
+              if isinstance(r, dict) and r.get("tag_name") and not r.get("draft") and not r.get("prerelease")}
+    mine = pin.version.lstrip("v")
+    if mine not in stable:
+        raise RuntimeError(f"{pin.version} is not among the {len(stable)} newest stable releases of {pin.upstream}, "
+                           "so it cannot be compared")
+    newer = newer_tags(mine, list(stable))
+    row = {"latest": newer[-1] if newer else pin.version, "rebuilt": False, "newer": len(newer), "days_behind": 0}
     if newer:
-        row["days_behind"] = days_since(parse_date(stable[newer[0]].get("published_at")), today)
+        pinned_on = parse_date(stable[mine].get("published_at"))
+        start = behind_since((parse_date(stable[t].get("published_at")) for t in newer), pinned_on)
+        row["days_behind"] = days_since(start, today)
     row["behind"] = bool(newer)
     return row
 
 
 def advisory_url(vuln: dict) -> str:
-    vid = vuln.get("id", "")
+    vid = str(vuln.get("id") or "")
     src = str(vuln.get("dataSource") or "")
     if src.startswith("https://"):
         return src
@@ -264,47 +315,92 @@ def advisory_url(vuln: dict) -> str:
     return ""
 
 
-def scan(pin, grype: str) -> list[dict]:
-    """Critical and High matches with a fix, one entry per vulnerability id."""
-    ref = f"registry:{pin.registry}/{pin.repository}@{pin.digest}"
-    # The scanner gets no token: it needs none to pull a public image.
-    env = {k: v for k, v in os.environ.items() if "TOKEN" not in k}
-    run = subprocess.run([grype, ref, "--platform", "/".join(PLATFORM), "--only-fixed", "-o", "json", "-q"],
-                         capture_output=True, text=True, env=env, timeout=1800)
+def _no_token_env() -> dict:
+    # The step that runs the scans holds no token; dropping any that is set is only a second guard.
+    return {k: v for k, v in os.environ.items() if "TOKEN" not in k.upper()}
+
+
+def grype_scan(target: str, grype: str) -> list[dict]:
+    """Critical and High matches with a fix in one image, one entry per vulnerability id."""
+    cmd = [grype, target, "--only-fixed", "-o", "json", "-q"]
+    if target.startswith("registry:"):
+        cmd[2:2] = ["--platform", "/".join(PLATFORM)]
+    run = subprocess.run(cmd, capture_output=True, text=True, env=_no_token_env(), timeout=SCAN_TIMEOUT)
     if run.returncode != 0:
-        raise RuntimeError(f"grype failed on {pin.ref}: {run.stderr.strip()[-300:]}")
+        raise RuntimeError(f"grype exited {run.returncode}: {run.stderr.strip()[-300:]}")
     return fixable(json.loads(run.stdout))
 
 
+def build_tag(folder: str, file: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{folder}-{Path(file).name}".lower()).strip("-")
+    return f"knight-freshness/{slug}:check"
+
+
+def build_image(folder: str, file: str, docker: str) -> str:
+    """Build `file` with `folder` as its context, the way CI and the lab build it. Returns the local tag."""
+    tag = build_tag(folder, file)
+    try:
+        run = subprocess.run([docker, "build", "-q", "-f", file, "-t", tag, folder], capture_output=True, text=True,
+                             env=_no_token_env() | {"DOCKER_BUILDKIT": "1"}, timeout=BUILD_TIMEOUT, cwd=ROOT)
+    except OSError as exc:
+        raise RuntimeError(f"cannot run {docker}: {exc}") from exc
+    if run.returncode != 0:
+        raise RuntimeError(f"{docker} build exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    return tag
+
+
 def fixable(report: dict) -> list[dict]:
+    """Every Critical and High match with a fix, by id. Output that is not what Grype writes is an error, never clean."""
+    if not isinstance(report, dict) or not isinstance(report.get("matches"), list):
+        raise ValueError("the scanner's output has no list of matches")
     found: dict[str, dict] = {}
-    for m in report.get("matches", []):
-        v = m.get("vulnerability") or {}
-        if v.get("severity") not in SEVERITIES or (v.get("fix") or {}).get("state") != "fixed":
+    order = {s: i for i, s in enumerate(SEVERITIES)}
+    for m in report["matches"]:
+        v = m.get("vulnerability") if isinstance(m, dict) else None
+        if not isinstance(v, dict):
+            raise ValueError("a scanner match has no vulnerability")
+        severity = str(v.get("severity") or "").capitalize()
+        if severity not in SEVERITIES:
             continue
-        vid = str(v.get("id", ""))
-        if not ADVISORY_ID.match(vid):
+        vid = str(v.get("id") or "") or "unnamed"
+        fix = v.get("fix")
+        if not isinstance(fix, dict):
+            raise ValueError(f"the {severity} match {vid!r} has no fix object, so nothing can say whether it is fixable")
+        if fix.get("state") != "fixed":
             continue
-        a = m.get("artifact") or {}
-        entry = found.setdefault(vid, {"id": vid, "severity": v["severity"], "url": advisory_url(v), "packages": []})
+        a = m.get("artifact") if isinstance(m.get("artifact"), dict) else {}
+        entry = found.setdefault(vid, {"id": vid, "severity": severity, "url": advisory_url(v), "packages": []})
+        if order[severity] < order[entry["severity"]]:
+            entry["severity"] = severity
         pkg = f"{a.get('name', '?')} {a.get('version', '')}".strip()
         if pkg not in entry["packages"]:
             entry["packages"].append(pkg)
-    order = {s: i for i, s in enumerate(SEVERITIES)}
     return sorted(found.values(), key=lambda e: (order[e["severity"]], e["id"]))
 
 
-def check(out: Path, grype: str | None, today: dt.date) -> dict:
+def find_pins() -> tuple[list, list, list[tuple[str, str]]]:
+    """Distinct pins, the places that are not pinned, and the build files, from scripts/pins.py."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pins as pins_mod  # noqa: PLC0415  needs PyYAML, which only the check job installs
 
     found = pins_mod.discover()
+    return pins_mod.grouped(found), pins_mod.unpinned(found), pins_mod.build_files()
+
+
+def lookups(today: dt.date) -> dict:
+    """Every pin and build folder as a row, with what upstream says about each pin. No scans yet."""
+    distinct, loose, builds = find_pins()
     rows, errors = [], []
     registries: dict[str, Registry] = {}
-    for pin in pins_mod.grouped(found):
+    for pin in distinct:
+        not_scanned = NOT_SCANNED.get(f"{pin.registry}/{pin.repository}", "")
+        if pin.kind == "image" and pin.base and not not_scanned:
+            not_scanned = BASE_NOT_SCANNED
         row = {"name": pin.name, "kind": pin.kind, "ref": pin.ref, "pinned": pin.version, "used_in": pin.used_in,
                "problem": pin.problem, "latest": "", "days_behind": None, "behind": False, "advisories": [],
-               "scanned": False, "not_scanned": NOT_SCANNED.get(f"{pin.registry}/{pin.repository}", "")}
+               "scanned": False, "not_scanned": not_scanned, "target": None}
+        if pin.kind == "image" and not pin.problem and not not_scanned:
+            row["target"] = f"registry:{pin.registry}/{pin.repository}@{pin.digest}"
         try:
             if pin.problem:
                 pass
@@ -314,16 +410,54 @@ def check(out: Path, grype: str | None, today: dt.date) -> dict:
                 row.update(check_release(pin, today))
         except Exception as exc:  # noqa: BLE001 - one unreachable upstream must not hide the others
             errors.append(f"{pin.ref}: upstream check failed: {exc}")
-        if pin.kind == "image" and not pin.problem and grype and not row["not_scanned"]:
-            try:
-                row["advisories"] = scan(pin, grype)
-                row["scanned"] = True
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{pin.ref}: scan failed: {exc}")
         rows.append(row)
-    report = {"checked": today.isoformat(), "rows": rows, "errors": errors,
-              "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in pins_mod.unpinned(found)]}
-    report["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in rows)
+    for folder, file in builds:
+        rows.append({"name": f"{folder} image, built here", "kind": "build", "ref": file, "pinned": "n/a",
+                     "used_in": [file], "problem": "", "latest": "n/a", "days_behind": None, "behind": False,
+                     "advisories": [], "scanned": False, "not_scanned": "", "target": {"build": [folder, file]}})
+    return {"checked": today.isoformat(), "rows": rows, "errors": errors,
+            "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in loose]}
+
+
+def scan_rows(report: dict, grype: str | None, docker: str = "docker") -> dict:
+    """Build each folder and scan it, and scan each image that runs as it is. Fills `advisories` and `scanned`."""
+    if not grype:
+        return report  # every row that needed a scan is reported as not scanned by completeness()
+    for row in report["rows"]:
+        target = row.get("target")
+        if not target:
+            continue
+        try:
+            if isinstance(target, dict):
+                try:
+                    tag = build_image(*target["build"], docker)
+                except Exception as exc:  # noqa: BLE001 - a failed build is an error row, never a fallback to its base
+                    report["errors"].append(f"{row['ref']}: build failed: {exc}")
+                    continue
+                target = f"docker:{tag}"
+            row["advisories"] = grype_scan(target, grype)
+            row["scanned"] = True
+        except Exception as exc:  # noqa: BLE001
+            report["errors"].append(f"{row['ref']}: scan failed: {exc}")
+    return report
+
+
+def completeness(rows: list[dict]) -> list[str]:
+    """What the rows themselves say was not checked. Each one keeps the issue from closing."""
+    out = [] if rows else ["no pins were found, so nothing was checked"]
+    for r in rows:
+        if r["problem"]:
+            continue
+        if r["kind"] in ("image", "release") and not r["latest"]:
+            out.append(f"{r['ref']}: upstream was not checked")
+        if r["kind"] in ("image", "build") and not r["scanned"] and not r["not_scanned"]:
+            out.append(f"{r['ref']}: not scanned, and not on the list of images that are not scanned")
+    return out
+
+
+def finish(report: dict, out: Path) -> dict:
+    report["errors"] += [e for e in completeness(report["rows"]) if e not in report["errors"]]
+    report["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in report["rows"])
     report["fingerprint"] = fingerprint(report)
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -331,11 +465,60 @@ def check(out: Path, grype: str | None, today: dt.date) -> dict:
     return report
 
 
+def check(out: Path, grype: str | None, today: dt.date, docker: str = "docker") -> dict:
+    return finish(scan_rows(lookups(today), grype, docker), out)
+
+
 def fingerprint(report: dict) -> str:
     """A hash of what the issue says, without the date, so an unchanged state is not rewritten every day."""
     keep = [{k: r[k] for k in ("name", "pinned", "latest", "behind", "problem")} | {"advisories": [a["id"] for a in r["advisories"]]}
             for r in report["rows"]]
     return hashlib.sha256(json.dumps([keep, report["errors"], report["unpinned"]], sort_keys=True).encode()).hexdigest()[:16]
+
+
+class BadReport(Exception):
+    """A report the issue job will not render."""
+
+
+def _need(ok: bool, what: str) -> None:
+    if not ok:
+        raise BadReport(what)
+
+
+def vet(report: object) -> dict:
+    """Check every field of a report before any of it reaches the issue, and add what it leaves unchecked.
+
+    The date, the fingerprint and the day counts go into the issue body as they are, so each must be exactly
+    what the check job writes. Findings and the fingerprint are worked out again here, not trusted."""
+    _need(isinstance(report, dict), "the report is not a JSON object")
+    _need(isinstance(report.get("checked"), str) and bool(ISO_DATE.match(report["checked"])), "checked is not a YYYY-MM-DD date")
+    try:
+        dt.date.fromisoformat(report["checked"])
+    except ValueError as exc:
+        raise BadReport("checked is not a real date") from exc
+    _need(isinstance(report.get("fingerprint"), str) and bool(FINGERPRINT.match(report["fingerprint"])),
+          "fingerprint is not 16 hexadecimal characters")
+    for key in ("rows", "errors", "unpinned"):
+        _need(isinstance(report.get(key), list), f"{key} is not a list")
+    _need(all(isinstance(e, str) for e in report["errors"] + report["unpinned"]), "errors and unpinned must hold text")
+    for r in report["rows"]:
+        _need(isinstance(r, dict), "a row is not an object")
+        _need(r.get("kind") in KINDS, "a row has an unknown kind")
+        _need(all(isinstance(r.get(k), str) for k in ("name", "ref", "pinned", "problem", "latest", "not_scanned")),
+              f"a row of {str(r.get('ref'))[:40]!r} is missing a text field")
+        _need(isinstance(r.get("used_in"), list) and all(isinstance(u, str) for u in r["used_in"]), "used_in must list text")
+        _need(isinstance(r.get("behind"), bool) and isinstance(r.get("scanned"), bool), "behind and scanned must be true or false")
+        d = r.get("days_behind")
+        _need(d is None or (type(d) is int and d >= 0), "days_behind must be a whole number or null")
+        _need(isinstance(r.get("advisories"), list), "advisories must be a list")
+        for a in r["advisories"]:
+            _need(isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("url"), str)
+                  and a.get("severity") in SEVERITIES, "an advisory is malformed")
+    out = dict(report)
+    out["errors"] = report["errors"] + [e for e in completeness(report["rows"]) if e not in report["errors"]]
+    out["findings"] = any(r["behind"] or r["advisories"] or r["problem"] for r in report["rows"])
+    out["fingerprint"] = fingerprint(out)
+    return out
 
 
 # --- the issue ---------------------------------------------------------------
@@ -356,20 +539,24 @@ def render(report: dict) -> str:
     ]
     for r in report["rows"]:
         days = "unknown" if r["days_behind"] is None else str(r["days_behind"])
+        if r["kind"] == "build":
+            days = "n/a"
         if r["problem"]:
             latest, days = f"not checked: {r['problem']}", "unknown"
         else:
             latest = r["latest"] or "unknown"
         if r["scanned"]:
             count = str(len(r["advisories"]))
-        elif r["kind"] != "image":
+        elif r["kind"] == "release":
             count = "n/a"
         else:
             count = f"not scanned: {cell(r['not_scanned'])}" if r.get("not_scanned") else "not scanned"
         links = []
         for a in r["advisories"][:MAX_ADVISORIES]:
-            label = f"{a['id']} ({a['severity'][0]})"
-            links.append(f"[{cell(label)}]({a['url']})" if SAFE_URL.match(a["url"]) else cell(label))
+            label = cell(f"{a['id']} ({a['severity'][0]})")
+            # Only an id of the usual shape is a link; anything else is plain text with no link.
+            safe = ADVISORY_ID.match(a["id"]) and SAFE_URL.match(a["url"])
+            links.append(f"[{label}]({a['url']})" if safe else label)
         if len(r["advisories"]) > MAX_ADVISORIES:
             links.append(f"and {len(r['advisories']) - MAX_ADVISORIES} more")
         where = ", ".join(r["used_in"])
@@ -387,13 +574,16 @@ def gh(*args: str) -> str:
     return subprocess.run(["gh", *args], capture_output=True, text=True, check=True).stdout
 
 
-def sync_issue(report: dict, body: str) -> str:
-    """Open, update, reopen or close the one tracking issue. Returns what it did."""
+def _issues() -> tuple[list[dict], list[dict]]:
     found = json.loads(gh("issue", "list", "--state", "all", "--search", f'in:title "{TITLE}"',
                           "--json", "number,title,state,body", "--limit", "100"))
     mine = sorted((i for i in found if i["title"] == TITLE), key=lambda i: i["number"])
-    open_ = [i for i in mine if i["state"] == "OPEN"]
-    closed = [i for i in mine if i["state"] != "OPEN"]
+    return [i for i in mine if i["state"] == "OPEN"], [i for i in mine if i["state"] != "OPEN"]
+
+
+def sync_issue(report: dict, body: str) -> str:
+    """Open, update, reopen or close the one tracking issue. Returns what it did."""
+    open_, closed = _issues()
     marker = f"tool-freshness:fingerprint={report['fingerprint']}"
     if report["findings"] or report["unpinned"]:
         if open_:
@@ -409,32 +599,69 @@ def sync_issue(report: dict, body: str) -> str:
             return f"reopened #{issue['number']}"
         url = gh("issue", "create", "--title", TITLE, "--body", body).strip()
         return f"opened {url}"
-    if report["errors"]:
+    if report["errors"] or not report["rows"]:
         return "left alone: nothing behind, but some checks failed"
     for issue in open_:
         gh("issue", "comment", str(issue["number"]), "--body",
-           f"Every pin is current and no pinned image has a fixable Critical or High vulnerability ({report['checked']}). Closing.")
+           f"Every pin is current, no scanned image has a fixable Critical or High vulnerability, nothing is unpinned, "
+           f"and every check ran ({report['checked']}). Closing.")
         gh("issue", "close", str(issue["number"]))
     return f"closed {', '.join('#' + str(i['number']) for i in open_)}" if open_ else "nothing to do"
+
+
+def report_failure(reason: str, run_url: str) -> str:
+    """Say on the tracking issue that the check failed, so stale content never stands as the answer."""
+    where = run_url if SAFE_URL.match(run_url or "") else "the tool-freshness workflow in the Actions tab"
+    note = (f"The tool freshness check failed before it produced a report this job could use ({cell(reason)[:300]}), "
+            f"so the table here was not updated and may be out of date. Run: {where}")
+    open_, closed = _issues()
+    if open_:
+        gh("issue", "comment", str(open_[0]["number"]), "--body", note)
+        return f"commented on #{open_[0]['number']}"
+    if closed:
+        gh("issue", "reopen", str(closed[-1]["number"]))
+        gh("issue", "comment", str(closed[-1]["number"]), "--body", note)
+        return f"reopened #{closed[-1]['number']}"
+    url = gh("issue", "create", "--title", TITLE, "--body", note).strip()
+    return f"opened {url}"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check")
-    c.add_argument("--out", type=Path, default=Path("freshness"))
-    c.add_argument("--grype", help="path to the grype binary; without it, images are not scanned")
+    lk = sub.add_parser("lookups", help="find every pin and ask upstream about it")
+    lk.add_argument("--out", type=Path, default=Path("freshness"))
+    for name in ("scan", "check"):
+        c = sub.add_parser(name, help="build and scan" if name == "scan" else "lookups and scan in one go")
+        c.add_argument("--out", type=Path, default=Path("freshness"))
+        c.add_argument("--grype", help="path to the grype binary; without it nothing is scanned, which is an error")
+        c.add_argument("--docker", default="docker", help="the command that builds each folder's image")
     i = sub.add_parser("issue")
     i.add_argument("--report", type=Path, default=Path("freshness/report.json"))
     args = ap.parse_args()
     today = dt.datetime.now(dt.timezone.utc).date()
-    if args.cmd == "check":
-        report = check(args.out, args.grype, today)
+    if args.cmd == "lookups":
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "lookups.json").write_text(json.dumps(lookups(today), indent=2) + "\n", encoding="utf-8")
+        return 0
+    if args.cmd in ("scan", "check"):
+        if args.cmd == "scan":
+            partial = json.loads((args.out / "lookups.json").read_text(encoding="utf-8"))
+        else:
+            partial = lookups(today)
+        report = finish(scan_rows(partial, args.grype, args.docker), args.out)
         print(render(report))
         return 0
-    report = json.loads(args.report.read_text(encoding="utf-8"))
-    body = render(report)
-    print(sync_issue(report, body))
+    run_url = os.environ.get("RUN_URL", "")
+    result = os.environ.get("CHECK_RESULT", "success")
+    try:
+        if result != "success":
+            raise BadReport(f"the check job ended with {result}")
+        report = vet(json.loads(args.report.read_text(encoding="utf-8")))
+    except (OSError, ValueError, BadReport) as exc:
+        print(report_failure(str(exc), run_url))
+        return 1
+    print(sync_issue(report, render(report)))
     # A failed lookup shows as a failed run, so a silent outage never reads as "all current".
     return 1 if report["errors"] else 0
 

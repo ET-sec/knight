@@ -49,24 +49,81 @@ def test_every_pin_in_the_tree_is_found(tree):
         ("profiles/web/tag_only.yaml", 3, "image", "ghcr.io/example/loose:2.0.0", False),
         ("app/Dockerfile", 2, "image", f"golang:1.25-bookworm@{D2}", True),
         ("app/Dockerfile", 5, "image", "alpine:3.22.6", False),
-        ("built/Dockerfile", 2, "image", "${BASE}", False),
+        # ARG defaults are resolved before the check; an ARG with no default stays a variable.
+        ("built/Dockerfile", 4, "image", "python:3.12-slim", False),
+        ("built/Dockerfile", 5, "image", f"example/pinned-base:1.0.0@{D1}", True),
+        ("built/Dockerfile", 6, "image", "${NODEFAULT}", False),
+        # A Containerfile, with images pulled in by COPY --from and RUN --mount,from=.
+        ("multi/Containerfile", 1, "image", f"example/stage:1.0.0@{D1}", True),
+        ("multi/Containerfile", 3, "image", f"example/copied:2.0.0@{D2}", True),
+        ("multi/Containerfile", 4, "image", "example/copied-loose:2.0.0", False),
+        ("multi/Containerfile", 5, "image", f"example/mounted:3.0.0@{D3}", True),
+        ("multi/Containerfile", 6, "image", "example/mounted-loose:3.0.0", False),
         ("lab/compose.yaml", 3, "image", f"registry.example.test:5000/team/target:v1.0.0@{D3}", True),
         ("lab/compose.yaml", 5, "image", "example/loose-target:latest", False),
+        ("lab/compose.override.yaml", 3, "image", "example/override:1.0.0", False),
+        ("ops/docker-compose.dev.yml", 3, "image", f"example/dev:1.0.0@{D1}", True),
         (".github/workflows/ci.yml", 8, "release", "open-policy-agent/opa@1.15.2", True),
-        (".github/workflows/ci.yml", 11, "release", "example/checked@8.30.1", True),
-        (".github/workflows/ci.yml", 16, "release", "example/unchecked@0.9.0", False),
+        (".github/workflows/ci.yml", 14, "release", "example/checked@8.30.1", True),
+        (".github/workflows/ci.yml", 19, "release", "example/unchecked@0.9.0", False),
+        # Job containers, service containers and docker:// steps.
+        (".github/workflows/more.yml", 5, "image", f"example/runner:1.0.0@{D1}", True),
+        (".github/workflows/more.yml", 8, "image", f"example/db:16@{D2}", True),
+        (".github/workflows/more.yml", 10, "image", "example/cache:7", False),
+        (".github/workflows/more.yml", 12, "image", f"example/step:2.0.0@{D3}", True),
+        (".github/workflows/more.yml", 13, "image", "example/step-loose:2.0.0", False),
+        (".github/workflows/more.yml", 16, "release", "open-policy-agent/opa@latest", False),
+        (".github/workflows/more.yml", 17, "release", "open-policy-agent/opa@unset", False),
+        (".github/workflows/more.yml", 21, "image", "example/runner-loose:1.0.0", False),
+        # VERSION and SHA256 set on the job, not the step.
+        (".github/workflows/more.yml", 28, "release", "example/joblevel@1.4.0", True),
+        (".github/workflows/more.yml", 34, "release", "example/nocheck@2.0.0", False),
+        (".github/workflows/more.yml", 39, "release", "https://example.test/tool.tgz", False),
     }
 
 
 def test_unpinned_pins_say_why(tree):
     why = {p.ref: p.problem for p in pins.unpinned(pins.discover(tree))}
+    digest = "not pinned by digest"
+    newest = "takes whatever release is newest instead of a fixed version"
     assert why == {
-        "ghcr.io/example/loose:2.0.0": "not pinned by digest",
-        "alpine:3.22.6": "not pinned by digest",
-        "${BASE}": "set by a variable, so nothing can check what runs",
-        "example/loose-target:latest": "not pinned by digest",
+        "ghcr.io/example/loose:2.0.0": digest,
+        "alpine:3.22.6": digest,
+        "python:3.12-slim": digest,
+        "${NODEFAULT}": "set by a variable, so nothing can check what runs",
+        "example/copied-loose:2.0.0": digest,
+        "example/mounted-loose:3.0.0": digest,
+        "example/loose-target:latest": digest,
+        "example/override:1.0.0": digest,
+        "example/cache:7": digest,
+        "example/step-loose:2.0.0": digest,
+        "example/runner-loose:1.0.0": digest,
+        "open-policy-agent/opa@latest": newest,
+        "open-policy-agent/opa@unset": newest,
         "example/unchecked@0.9.0": "downloaded without a SHA256 to check it against",
+        "example/nocheck@2.0.0": "downloaded without a checksum check (sha256sum -c or shasum -a 256 -c) in the same step",
+        "https://example.test/tool.tgz": "downloaded with curl or wget and no VERSION, so nothing can say what runs",
     }
+
+
+def test_only_images_a_build_starts_from_or_copies_are_base_images(tree):
+    base = {(p.file, p.line) for p in pins.discover(tree) if p.base}
+    assert base == {("app/Dockerfile", 2), ("app/Dockerfile", 5), ("built/Dockerfile", 4), ("built/Dockerfile", 5),
+                    ("built/Dockerfile", 6), ("multi/Containerfile", 1), ("multi/Containerfile", 3),
+                    ("multi/Containerfile", 4), ("multi/Containerfile", 5), ("multi/Containerfile", 6)}
+
+
+def test_an_image_that_also_runs_directly_is_not_only_a_base(tree):
+    (tree / "profiles" / "scout" / "golang.yaml").write_text(f"tool: go\nimage: golang:1.25-bookworm@{D2}\n")
+    row = next(p for p in pins.grouped(pins.discover(tree)) if p.repository == "library/golang")
+    assert row.base is False
+    only_base = next(p for p in pins.grouped(pins.discover(tree)) if p.repository == "example/stage")
+    assert only_base.base is True
+
+
+def test_every_build_file_is_found_outside_skipped_folders(tree):
+    assert pins.build_files(tree) == [("app", "app/Dockerfile"), ("built", "built/Dockerfile"),
+                                      ("multi", "multi/Containerfile")]
 
 
 def test_a_new_profile_is_picked_up_with_no_edits(tree):
@@ -96,6 +153,11 @@ def test_image_references_split_the_way_docker_reads_them(ref, want):
 
 def test_a_digest_that_is_not_sha256_is_not_a_pin():
     assert pins.image_pin("x", "f", 1, "example/x:1@sha256:abc").problem.startswith("digest is not sha256")
+
+
+def test_a_digest_with_no_tag_is_not_a_pin():
+    # The freshness lookup needs the tag to find newer releases; with none it would fail every day.
+    assert pins.image_pin("x", "f", 1, f"ghcr.io/example/x@{D1}").problem == "pinned by digest with no tag, so nothing can say which release it is"
 
 
 def test_pins_written_twice_collapse_into_one_row(tree):
@@ -133,3 +195,56 @@ def test_check_repo_fails_on_a_profile_image_without_a_digest(tmp_path, monkeypa
     assert len(errors) == 1
     assert errors[0].startswith("profiles/scout/nmap.yaml:")
     assert "instrumentisto/nmap:7.98-r2 is not pinned by digest" in errors[0]
+
+
+def test_check_repo_fails_on_a_digest_only_image(tmp_path, monkeypatch):
+    check_repo = load("check_repo")
+    root = tmp_path / "repo"
+    (root / "profiles" / "scout").mkdir(parents=True)
+    (root / "profiles" / "scout" / "x.yaml").write_text(f"tool: x\nimage: example/x@{D1}\n")
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors = []
+    check_repo.check_pins(errors)
+    assert errors == [f"profiles/scout/x.yaml:2: example/x@{D1} is pinned by digest with no tag, so nothing can say "
+                      "which release it is; pin it so the tool freshness check and the lab test what runs"]
+
+
+def dependabot(root, *dirs):
+    (root / ".github").mkdir(parents=True, exist_ok=True)
+    lines = ["version: 2", "updates:", "  - package-ecosystem: docker", "    directories:"]
+    lines += [f"      - {d}" for d in dirs]
+    (root / ".github" / "dependabot.yml").write_text("\n".join(lines) + "\n")
+
+
+def test_a_build_folder_missing_from_dependabot_is_reported(tmp_path):
+    for folder in ("a", "b/c", "tests/fixtures/d"):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    dependabot(tmp_path, "/a")
+    assert pins.dependabot_gaps(tmp_path) == [
+        "b/c/Dockerfile: the folder /b/c is not under the docker entry's directories in .github/dependabot.yml, "
+        "so Dependabot never proposes a bump of its base image"]
+    dependabot(tmp_path, "/a", "/b/c")
+    assert pins.dependabot_gaps(tmp_path) == []
+
+
+def test_a_missing_dependabot_file_is_reported(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    assert pins.dependabot_gaps(tmp_path) == [".github/dependabot.yml: missing, so no build folder gets base image bumps"]
+
+
+def test_the_real_repository_lists_every_build_folder_for_dependabot():
+    assert pins.dependabot_gaps(REPO) == []
+
+
+def test_check_repo_fails_on_a_build_folder_dependabot_does_not_know(tmp_path, monkeypatch):
+    check_repo = load("check_repo")
+    root = tmp_path / "repo"
+    (root / "newtool").mkdir(parents=True)
+    (root / "newtool" / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    dependabot(root, "/other")
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors = []
+    check_repo.check_pins(errors)
+    assert len(errors) == 1 and errors[0].startswith("newtool/Dockerfile: the folder /newtool is not under")

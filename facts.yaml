@@ -8,8 +8,11 @@
 # scripts/facts.py --write rewrites every marked copy and the index in
 # docs/maintenance.md. See docs/maintenance.md, "Facts".
 #
-# source kinds: python (file, name) | yaml (file, path) | toml (file, path) |
+# source kinds: python (file, name, and len: true for the length of a
+#               list, set or mapping) | yaml (file, path) | toml (file, path) |
 #               regex (file, regex with one group) | count (what)
+# A yaml or toml path part `*` takes every entry of a list, and all of them
+# must hold the same value.
 # format: number (default) | word (a count written as a word) | version
 facts:
   # Approvals and run credentials
@@ -217,6 +220,14 @@ facts:
     source: {yaml: profiles/scout/naabu.yaml, path: version}
     copies:
       - {file: naabu/go.mod, regex: 'github\.com/projectdiscovery/naabu/v2 v(\S+) '}
+  zap_addons:
+    # The add-on files zap/harden.py keeps, each pinned by SHA-256.
+    format: word
+    source: {python: zap/harden.py, name: ADDONS, len: true}
+    copies:
+      - {file: zap/Dockerfile, regex: 'everything else: (\w+) add-on files'}
+    untagged:
+      - '\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|\d+) (?:ZAP )?add-on (?:files|ids)\b'
   juice_shop_version:
     format: version
     source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}
@@ -238,6 +249,14 @@ facts:
       - {python: src/knight/__init__.py, name: __version__}
 
   # Repository checks
+  dependabot_cooldown_days:
+    # Every Dependabot entry waits the same number of days after a release.
+    source: {yaml: .github/dependabot.yml, path: updates.*.cooldown.default-days}
+    copies:
+      - {file: .github/dependabot.yml, regex: 'waits out a (\d+)-day cooldown'}
+    untagged:
+      - '\b(\d+)[ -]day cooldown'
+      - 'waits (\d+) days after release'
   review_every_days:
     source: {yaml: catalog/tools.yaml, path: catalog.review_every_days}
     untagged:

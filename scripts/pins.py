@@ -3,10 +3,16 @@
 What it reads, with no list to keep up to date:
 
 - every tool profile, profiles/<lane>/*.yaml, that names an `image:`
-- every Dockerfile's FROM lines, in any folder at any depth
-- every compose file's service images, skipping images the file builds itself
-- every workflow step that downloads a release binary by `VERSION` and checks
-  it by `SHA256`, and the setup actions in SETUP_ACTIONS that take a `version`
+- every Dockerfile and Containerfile, in any folder at any depth: the images
+  its FROM lines name (with ARG defaults filled in), and the images that
+  COPY --from= and RUN --mount=...,from= pull in
+- every compose file's service images (compose.yaml, compose.override.yaml,
+  docker-compose.dev.yml and the like), skipping images the file builds itself
+- every workflow's job containers, service containers and `docker://` steps
+- every workflow step that downloads with curl or wget: it needs a `VERSION`
+  (on the step, the job or the workflow), a GitHub release URL, a `SHA256`,
+  and a `sha256sum -c` or `shasum -a 256 -c` in the same `run:`
+- the setup actions in SETUP_ACTIONS, which need a fixed `version`
 
 A new profile, a new build folder or a new compose service is picked up the
 day it lands. Tests and fixtures, dependency folders and hidden folders other
@@ -15,11 +21,12 @@ reaches the real check.
 
 python scripts/pins.py           prints every pin
 python scripts/pins.py --json    the same as JSON
-python scripts/pins.py --check   exits 1 if any image is not pinned by digest
+python scripts/pins.py --check   exits 1 if any pin is not a pin
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -31,10 +38,17 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {"node_modules", "tests", "__pycache__", "site-packages"}
-COMPOSE_NAMES = {"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
+COMPOSE_NAME = re.compile(r"^(docker-)?compose(\.[\w.-]+)?\.ya?ml$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 RELEASE_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/releases/download/")
+DOWNLOAD = re.compile(r"\b(curl|wget)\b")
+URL = re.compile(r"https?://[^\s\"']+")
+# A checksum check in the same run: sha256sum -c, or shasum -a 256 -c, either flag spelled long or short.
+CHECKSUM = re.compile(r"\bsha256sum\b[^\n;&|]*\s(?:-c|--check)\b"
+                      r"|\bshasum\b(?=[^\n;&|]*\s(?:-a\s*|--algorithm[ =])256\b)[^\n;&|]*\s(?:-c|--check)\b")
+FIXED_VERSION = re.compile(r"^v?\d+(\.\d+)*$")
+VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 # Setup actions that install a tool at the version given in `with: version:`, and where that tool is released.
 SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}
 
@@ -54,6 +68,7 @@ class Pin:
     version: str = ""
     problem: str = ""  # why the pin is not a pin; empty when it is
     used_in: list[str] = field(default_factory=list)
+    base: bool = False  # only ever an input to a build in this repository, never run as it is
 
     @property
     def pinned(self) -> bool:
@@ -92,6 +107,8 @@ def image_pin(name: str, file: str, line: int, ref: str) -> Pin:
         pin.problem = "not pinned by digest"
     elif not DIGEST.match(digest):
         pin.problem = "digest is not sha256 with 64 hexadecimal characters"
+    elif not tag:
+        pin.problem = "pinned by digest with no tag, so nothing can say which release it is"
     return pin
 
 
@@ -146,30 +163,78 @@ def _instructions(text: str):
         yield start, buf
 
 
+def is_build_file(name: str) -> bool:
+    return any(name == b or name.startswith(b + ".") or name.endswith("." + b) for b in ("Dockerfile", "Containerfile"))
+
+
+def build_files(root: Path = ROOT) -> list[tuple[str, str]]:
+    """(folder, file) for every Dockerfile and Containerfile, both from the repository root."""
+    return [(str(p.parent.relative_to(root)) or ".", str(p.relative_to(root))) for p in _files(root, is_build_file)]
+
+
+def _arg_defaults(words: list[str], args: dict[str, str | None]) -> None:
+    for w in words:
+        name, eq, value = w.partition("=")
+        args[name] = value.strip("\"'") if eq else None
+
+
+def _resolve(ref: str, args: dict[str, str | None]) -> str:
+    """`ref` with each ${NAME} or $NAME replaced by its ARG default; a variable with no default stays as written."""
+    def sub(m: re.Match) -> str:
+        value = args.get(m.group(1) or m.group(2))
+        return value if value is not None else m.group(0)
+    return VARIABLE.sub(sub, ref)
+
+
+def _from_option(words: list[str]) -> list[str]:
+    """The from= values of COPY --from= and of each RUN --mount=...,from=."""
+    out = []
+    for w in words:
+        if w.startswith("--from="):
+            out.append(w[len("--from="):])
+        elif w.startswith("--mount="):
+            for opt in w[len("--mount="):].split(","):
+                key, _, value = opt.partition("=")
+                if key == "from":
+                    out.append(value)
+    return out
+
+
 def dockerfile_pins(root: Path) -> list[Pin]:
     pins = []
-    for path in _files(root, lambda n: n == "Dockerfile" or n.startswith("Dockerfile.") or n.endswith(".Dockerfile")):
-        rel = str(path.relative_to(root))
-        folder = str(path.parent.relative_to(root)) or "."
+    for folder, rel in build_files(root):
         stages: set[str] = set()
-        for n, inst in _instructions(path.read_text(encoding="utf-8")):
+        args: dict[str, str | None] = {}
+        for n, inst in _instructions((root / rel).read_text(encoding="utf-8")):
             words = inst.split()
-            if not words or words[0].upper() != "FROM":
+            if not words:
                 continue
-            args = [w for w in words[1:] if not w.startswith("--")]
-            if not args:
+            verb = words[0].upper()
+            if verb == "ARG":
+                _arg_defaults(words[1:], args)
                 continue
-            ref = args[0]
-            if ref.lower() != "scratch" and ref.lower() not in stages:
-                pins.append(image_pin(f"{folder} base", rel, n, ref))
-            if len(args) >= 3 and args[1].upper() == "AS":
-                stages.add(args[2].lower())
+            if verb == "FROM":
+                rest = [w for w in words[1:] if not w.startswith("--")]
+                refs = rest[:1]
+            elif verb in ("COPY", "RUN"):
+                rest, refs = [], _from_option(words[1:])
+            else:
+                continue
+            for ref in refs:
+                ref = _resolve(ref, args)
+                # A stage built earlier in the file, by name or by number, is not an image to pin.
+                if ref.lower() != "scratch" and ref.lower() not in stages and not ref.isdigit():
+                    pin = image_pin(f"{folder} base", rel, n, ref)
+                    pin.base = True
+                    pins.append(pin)
+            if len(rest) >= 3 and rest[1].upper() == "AS":
+                stages.add(rest[2].lower())
     return pins
 
 
 def compose_pins(root: Path) -> list[Pin]:
     pins = []
-    for path in _files(root, lambda n: n in COMPOSE_NAMES):
+    for path in _files(root, lambda n: bool(COMPOSE_NAME.match(n))):
         text = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
         rel = str(path.relative_to(root))
@@ -184,33 +249,72 @@ def compose_pins(root: Path) -> list[Pin]:
     return pins
 
 
+def _container_refs(job: dict) -> list[str]:
+    """The images a job runs in or beside: its container and its service containers."""
+    refs = []
+    for spec in [job.get("container")] + list((job.get("services") or {}).values()):
+        image = spec.get("image") if isinstance(spec, dict) else spec
+        if image:
+            refs.append(str(image))
+    return refs
+
+
+def _download_pin(rel: str, line: int, run: str, env: dict) -> Pin:
+    """One pin for a run: that downloads with curl or wget, with what keeps it from being a pin."""
+    m = RELEASE_URL.search(run)
+    upstream = m.group(1) if m else ""
+    url = URL.search(run)
+    version = str(env.get("VERSION", "")) if "VERSION" in env else ""
+    if not version:
+        ref = url.group(0) if url else run.strip().splitlines()[0]
+        return Pin("release", upstream.split("/")[1] if upstream else "download", rel, line, ref, upstream=upstream,
+                   problem="downloaded with curl or wget and no VERSION, so nothing can say what runs")
+    pin = Pin("release", upstream.split("/")[1] if upstream else "download", rel, line,
+              f"{upstream or (url.group(0) if url else 'download')}@{version}", upstream=upstream, version=version)
+    if not upstream:
+        pin.problem = "downloaded from somewhere other than a GitHub release, so nothing can say how far behind it is"
+    elif not SHA256.match(str(env.get("SHA256", ""))):
+        pin.problem = "downloaded without a SHA256 to check it against"
+    elif not CHECKSUM.search(run):
+        pin.problem = "downloaded without a checksum check (sha256sum -c or shasum -a 256 -c) in the same step"
+    return pin
+
+
 def workflow_pins(root: Path) -> list[Pin]:
     pins = []
     for path in sorted((root / ".github/workflows").glob("*.y*ml")):
         text = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
         rel = str(path.relative_to(root))
-        at = 0  # steps come in file order, so each one is found below the one before
-        for job in (doc.get("jobs") or {}).values():
-            for step in (job or {}).get("steps") or []:
-                env, run, uses = step.get("env") or {}, str(step.get("run") or ""), str(step.get("uses") or "")
-                m = RELEASE_URL.search(run)
-                if m and "VERSION" in env:
-                    version = str(env["VERSION"])
-                    upstream = m.group(1)
-                    at = _line_of(text, f"VERSION: {version}", at)
-                    pin = Pin("release", upstream.split("/")[1], rel, at,
-                              f"{upstream}@{version}", upstream=upstream, version=version)
-                    if not SHA256.match(str(env.get("SHA256", ""))):
-                        pin.problem = "downloaded without a SHA256 to check it against"
-                    pins.append(pin)
+        at = 0  # jobs and steps come in file order, so each one is found below the one before
+        for job_id, job in (doc.get("jobs") or {}).items():
+            job = job or {}
+            at = _line_of(text, f"{job_id}:", at)
+            for ref in _container_refs(job):
+                at = _line_of(text, ref, at)
+                pins.append(image_pin(f"{job_id} container", rel, at, ref))
+            for step in job.get("steps") or []:
+                # A step sees the workflow's env, then the job's, then its own.
+                env = {**(doc.get("env") or {}), **(job.get("env") or {}), **(step.get("env") or {})}
+                run, uses = str(step.get("run") or ""), str(step.get("uses") or "")
+                if uses.startswith("docker://"):
+                    ref = uses[len("docker://"):]
+                    at = _line_of(text, uses, at)
+                    pins.append(image_pin(f"{job_id} step", rel, at, ref))
+                if DOWNLOAD.search(run):
+                    first = next(ln.strip() for ln in run.splitlines() if DOWNLOAD.search(ln))
+                    at = _line_of(text, first, at)
+                    pins.append(_download_pin(rel, at, run, env))
                 action = uses.split("@", 1)[0]
-                if action in SETUP_ACTIONS and (step.get("with") or {}).get("version"):
-                    version = str(step["with"]["version"])
+                if action in SETUP_ACTIONS:
                     upstream = SETUP_ACTIONS[action]
-                    at = _line_of(text, f"version: {version}", at)
-                    pins.append(Pin("release", upstream.split("/")[1], rel, at,
-                                    f"{upstream}@{version}", upstream=upstream, version=version))
+                    version = str((step.get("with") or {}).get("version") or "")
+                    at = _line_of(text, f"version: {version}" if version else uses, at)
+                    pin = Pin("release", upstream.split("/")[1], rel, at, f"{upstream}@{version or 'unset'}",
+                              upstream=upstream, version=version)
+                    if not FIXED_VERSION.match(version):
+                        pin.problem = "takes whatever release is newest instead of a fixed version"
+                    pins.append(pin)
     return pins
 
 
@@ -227,6 +331,7 @@ def grouped(pins: list[Pin]) -> list[Pin]:
         if p.key() in out:
             first = out[p.key()]
             first.used_in.append(where)
+            first.base = first.base and p.base  # scanned as it is if anything runs it as it is
             if p.name not in first.name.split(", "):
                 first.name += f", {p.name}"
         else:
@@ -236,6 +341,26 @@ def grouped(pins: list[Pin]) -> list[Pin]:
 
 def unpinned(pins: list[Pin]) -> list[Pin]:
     return [p for p in pins if not p.pinned]
+
+
+def dependabot_gaps(root: Path = ROOT) -> list[str]:
+    """Each build folder that the docker entry of .github/dependabot.yml does not list."""
+    path = root / ".github" / "dependabot.yml"
+    builds = build_files(root)
+    if not path.is_file():
+        return [".github/dependabot.yml: missing, so no build folder gets base image bumps"] if builds else []
+    doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    listed = []
+    for entry in doc.get("updates") or []:
+        if isinstance(entry, dict) and entry.get("package-ecosystem") == "docker":
+            listed += [str(d) for d in entry.get("directories") or []] + ([str(entry["directory"])] if entry.get("directory") else [])
+    out = []
+    for folder, rel in builds:
+        want = "/" if folder == "." else f"/{folder}"
+        if not any(fnmatch.fnmatchcase(want, d.rstrip("/") or "/") for d in listed):
+            out.append(f"{rel}: the folder {want} is not under the docker entry's directories in .github/dependabot.yml, "
+                       "so Dependabot never proposes a bump of its base image")
+    return out
 
 
 def main() -> int:

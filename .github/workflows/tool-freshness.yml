@@ -1,10 +1,11 @@
 name: tool-freshness
 
 # Daily: find every pinned image and tool version (scripts/pins.py), compare
-# each with upstream, scan each pinned image with Grype for Critical and High
-# vulnerabilities that have a fix, and keep one issue titled "Tool freshness"
-# current. It never changes a pin and never merges anything: a bump is a pull
-# request that the lab tests and a human review (docs/tool-freshness.md).
+# each with upstream, build each folder with a Dockerfile and scan the image it
+# builds, scan each pinned image that runs as it is, with Grype, for Critical
+# and High vulnerabilities that have a fix, and keep one issue titled "Tool
+# freshness" current. It never changes a pin and never merges anything: a bump
+# is a pull request that the lab tests and a human review (docs/tool-freshness.md).
 on:
   schedule:
     - cron: "41 6 * * *"
@@ -17,12 +18,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Reads registries, GitHub releases and the vulnerability database, and runs
-  # the scanner, so it holds a read-only token and writes nothing but an artifact.
+  # Reads registries, GitHub releases and the vulnerability database, builds
+  # the images and runs the scanner. It holds a read-only token and writes
+  # nothing but an artifact.
   check:
     name: check
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Each build has 15 minutes and each scan 7, so a stuck one costs its own
+    # row; this caps the whole run.
+    timeout-minutes: 90
     permissions:
       contents: read # check out the repository
     steps:
@@ -41,11 +45,17 @@ jobs:
           curl -sSLo grype.tgz "https://github.com/anchore/grype/releases/download/v${VERSION}/grype_${VERSION}_linux_amd64.tar.gz"
           echo "${SHA256}  grype.tgz" | sha256sum -c -
           tar -xzf grype.tgz grype
-      - name: Find every pin, compare it with upstream, scan each pinned image
+      - name: Find every pin and ask upstream about it
         env:
-          # Read-only, for the GitHub release lookups; the script does not hand it to the scanner.
+          # Read-only, for the GitHub release lookups. Only this step has it.
           GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/tool_freshness.py check --grype ./grype --out freshness
+        run: python scripts/tool_freshness.py lookups --out freshness
+      - name: Build each folder and scan it, and scan each image that runs as it is
+        # No token in this step's environment: the builds and the scanner run
+        # third-party code and need none to pull public images.
+        run: |
+          ./grype db update
+          python scripts/tool_freshness.py scan --grype ./grype --out freshness
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: freshness
@@ -54,10 +64,12 @@ jobs:
           if-no-files-found: error
 
   # The only job that can write, and only to issues. It runs no third-party
-  # code: it re-renders the report and calls gh.
+  # code: it re-renders the report and calls gh. It runs even when the check
+  # job failed, so a crash is said on the issue instead of leaving stale content.
   issue:
     name: issue
     needs: check
+    if: always() && needs.check.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -67,7 +79,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # A missing artifact does not stop the job: the next step says so on the issue and fails the run.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
         with:
           name: freshness
           path: freshness
@@ -75,4 +89,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 scripts/tool_freshness.py issue --report freshness/report.json
