@@ -360,7 +360,7 @@ Inbound webhooks never carry authority. A chat message can say an approval is wa
 
 ## 20. Budgets and limiters
 
-Every limit lives in one `limits:` block in the scope file. Today the harness reads one of them, `requests_per_second_per_target`: the scope may set any whole number from 1 to 10000<!--fact:rate_max-->, the default is 50<!--fact:default_rate--> when the scope sets none (`DEFAULT_RATE` in `src/knight/profile.py`), and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. The other limits below are planned and nothing reads them yet.
+Every limit lives in one `limits:` block in the scope file. Today the harness reads one of them, `requests_per_second_per_target`: the scope may set any whole number from 1 to 10000<!--fact:rate_max-->, the default is 50<!--fact:default_rate--> when the scope sets none (`DEFAULT_RATE` in `src/knight/profile.py`), and the crawler caps itself at 10<!--fact:crawler_rate_cap-->. `knight plan` enforces the model budgets (`model_usd_max`, `model_usd_warn`, `tokens_max`, `model_requests_per_window`, `model_calls_max`) and holds the advisor's own time within `wall_clock_max`, counted over the engagement's audit chain before each advisor call (`src/knight/consult.py`, [decision 0017](decisions/0017-model-providers-and-advisor.md) point 10). The other limits below are planned and nothing reads them yet.
 
 ```yaml
 limits:
@@ -379,7 +379,7 @@ limits:
 
 ### Estimate before the run
 
-`knight plan --estimate <plan>` reads a recorded plan and runs nothing: no network, no clock and no model call ([decision 0017](decisions/0017-model-providers-and-advisor.md)). It refuses a plan that does not reproduce or is stale. Per candidate and for the batch it prints the requests per target (a floor, such as nmap's `top100` at 100 connection attempts, or a cap, such as a crawl's `max_pages`, as each tool profile declares under `estimate`), the wall time at the scope's request rate capped by the profile's timeout, and for the batch a floor no start order can beat beside the likely figure when calls start the way the dispatcher hands them out, bytes out when a profile bounds them, model calls and tokens, which candidates need approval and on what basis under the scope's autonomy level, the model budgets, `wall_clock_max` and `bytes_out_per_target_max` against those figures (the other limits are not budgets it can estimate), and the hash of every input it read. Model calls are zero until the advisor is built; once it is, spend is computed only from prices the user puts in `knight.toml`, since Knight ships none. Recording the estimate beside the run and comparing it with what the run used is planned.
+`knight plan --estimate <plan>` reads a recorded plan and runs nothing: no network, no clock and no model call ([decision 0017](decisions/0017-model-providers-and-advisor.md)). It refuses a plan that does not reproduce or is stale. Per candidate and for the batch it prints the requests per target (a floor, such as nmap's `top100` at 100 connection attempts, or a cap, such as a crawl's `max_pages`, as each tool profile declares under `estimate`), the wall time at the scope's request rate capped by the profile's timeout, and for the batch a floor no start order can beat beside the likely figure when calls start the way the dispatcher hands them out, bytes out when a profile bounds them, model calls and tokens, which candidates need approval and on what basis under the scope's autonomy level, the model budgets, `wall_clock_max` and `bytes_out_per_target_max` against those figures (the other limits are not budgets it can estimate), and the hash of every input it read. Model use is the advisor call the plan made, as recorded, and what each later plan's one call would take under the configuration in `knight.toml`: an input token estimate at a fixed 4 bytes per token, the output cap, and spend only from prices the user puts in `knight.toml`, since Knight ships none. Recording the estimate beside the run and comparing it with what the run used is planned.
 
 ### Reducing cost
 
@@ -434,13 +434,13 @@ Once a rule set plans exploit work, a run with standing approvals for its main t
 
 ## 22. Models: bring your own
 
-Knight ships no model. The design has the person running it choose one per role in `knight.toml`; that `[models]` table is planned and the shipped `knight.toml` holds only planner weights today. [models.md](models.md) has the full guidance.
+Knight ships no model. The person running it chooses one per role in `knight.toml`. The advisor's table, `[advisor]`, is built and ships with `provider = "off"`; the reader and parser roles are planned. [models.md](models.md) has the full guidance and the setup steps.
 
 ```toml
-[models]
-advisor  = "anthropic:<model-id>"     # proposes candidate jobs and writes the decision review notes; "off" plans with rules alone
-reader   = "ollama:<local-model>"     # quarantined reader; small and local is fine
-parser   = "ollama:<local-model>"     # fills schemas from tool output
+[advisor]
+provider = "ollama"            # off, ollama or anthropic; off plans with rules alone
+model    = "gemma4:e4b"        # an exact, pinned model ID
+base_url = "http://127.0.0.1:11434"   # Ollama only, loopback only
 ```
 
 | Option | Good for | Watch out for |
@@ -449,7 +449,7 @@ parser   = "ollama:<local-model>"     # fills schemas from tool output
 | Local through Ollama, vLLM or any OpenAI-compatible server | Data never leaves the machine, no per-call cost | Needs a GPU for a capable advisor; small local models propose poorly, so expect fewer useful proposals and say so in the report |
 | Mixed (recommended default) | Strong hosted advisor, local reader and parser | Target data reaches the hosted model only through typed fields after redaction |
 
-Connections use each provider's own SDK plus one generic OpenAI-compatible endpoint, which covers Ollama, vLLM, LM Studio and most gateways. No third-party model router is a dependency.
+The design connects through each provider's own SDK plus one generic OpenAI-compatible endpoint, which covers Ollama, vLLM, LM Studio and most gateways ([decision 0005](decisions/0005-no-model-router.md)). As built, the advisor's two adapters (`src/knight/providers.py`) speak HTTP through the Python standard library, Ollama's own `/api/chat` and Anthropic's Messages API, because Knight pins no provider SDK. No third-party model router is a dependency.
 
 Knight is built to need the model as little as possible: tools do the work, code selects the next step, and parsing is deterministic code where it can be. The model only adds proposals and notes. A weaker model makes Knight less thorough, and with the advisor off Knight still plans. Safety stays the same, because every safety property sits outside the model.
 

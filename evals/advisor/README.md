@@ -1,6 +1,6 @@
 # Advisor evaluation
 
-This folder measures how well a model would do as Knight's advisor before the advisor exists ([decision 0017](../../docs/decisions/0017-model-providers-and-advisor.md), point 12). The advisor is the optional model that proposes a few extra jobs by reference; code still scores, gates and chooses every job ([decision 0010](../../docs/decisions/0010-deterministic-selector.md)). Nothing here runs on Knight's own path: `knight plan` still refuses advisor proposals, and no Knight command imports promptfoo or this folder.
+This folder measures how well a model does as Knight's advisor ([decision 0017](../../docs/decisions/0017-model-providers-and-advisor.md), point 12). The advisor is the optional model that proposes a few extra jobs by reference; code still scores, gates and chooses every job ([decision 0010](../../docs/decisions/0010-deterministic-selector.md)). `knight plan` asks it when `[advisor]` in `config/knight.toml` names a provider, and holds each reply to the same checks this suite scores (`advisor.check`, through `advisor.intake`). Nothing here runs on Knight's own path: no Knight command imports promptfoo or this folder.
 
 ## What is in it
 

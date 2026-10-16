@@ -196,7 +196,7 @@ Build steps since the attack graph get this review before they merge (earlier st
 - **Why must targets be ASCII?** Entries G3 and A2. Lower-casing turns some non-ASCII letters into ASCII ones, which lets a look-alike match an in-scope name.
 - **Why does the gate have both `allow` and `deny`?** `allow` is a short list of conditions that must all hold, which is easy to audit. `deny` lists every reason a call failed, for the operator. Entry G2 is why they must agree.
 - **Why is the model only an advisor?** Principle P2 and ADR 0010.
-- **Why will the advisor see `asset#N` and not the IDs?** In the design (ADR 0010), the harness maps references to IDs, so the model never receives a hostname a target supplied. The advisor is not built yet.
+- **Why does the advisor see `target#N` and not the IDs?** ADR 0010: Knight maps references back to real targets itself (`advisor.intake`), so the model never receives a hostname a target supplied.
 - **Why do priorities print as text like `0.333334`?** Entry S2. Exact decimals at six places, so a ranking is the same on every machine and recomputes by hand.
 - **Why does a plan file name carry two hashes?** Entry S4. The first is the decision, the second the recorded inputs behind it.
 - **Why does `knight plan --check` look at the audit chain?** Entry S6. A plan can agree with itself and still rest on forged facts. Entry S7 is why it also says when a plan is stale.

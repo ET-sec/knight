@@ -2,7 +2,7 @@
 
 Status: guidance, checked against the primary sources linked below. Provider terms change often. Every claim below links to the page it came from; read those pages yourself before you run an engagement, because the provider's current text governs over this file.
 
-Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON).
+Acronyms used in this file: large language model (LLM), application programming interface (API), acceptable use policy (AUP), zero data retention (ZDR), graphics processing unit (GPU), mixture of experts (MoE), Model Context Protocol (MCP), People's Republic of China (PRC), Fast Identity Online 2 (FIDO2), know your customer (KYC), Hypertext Transfer Protocol (HTTP), JavaScript Object Notation (JSON), Secure Shell (SSH), identifier (ID), Transport Layer Security (TLS).
 
 Knight ships no model. You pick one per role in `knight.toml` (see [architecture.md section 22](architecture.md#22-models-bring-your-own)). Every safety property in Knight sits outside the model: the policy gate, the scope, the egress rules and the approvals all hold whichever model you choose. A weaker model makes Knight slower and less thorough, and safety stays the same.
 
@@ -13,7 +13,7 @@ Two things in this file are not Knight's call and never will be:
 
 ## Providers by mode and what setup fills in
 
-[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults (design only). Each one is a single setting you can change in `knight.toml`.
+[Decision 0017](decisions/0017-model-providers-and-advisor.md) sets these defaults. Each one is a single setting you can change in `knight.toml`. Built today: the advisor with Ollama (local) and Anthropic (hosted) behind `[advisor]` in `knight.toml` ([Turning on the advisor](#turning-on-the-advisor)); setup detection, the other providers and the recommended list's entries are not built yet.
 
 | Mode | Filled in by default | Offered at setup | Also works |
 |------|----------------------|------------------|------------|
@@ -21,7 +21,7 @@ Two things in this file are not Knight's call and never will be:
 | Team | vLLM on your own server | SGLang, Ollama; every hosted provider as opt-in | |
 | Enterprise | vLLM in house | SGLang; Amazon Bedrock, Azure OpenAI, Google Cloud, Claude, OpenAI as opt-in hosted providers | Hugging Face Inference Providers |
 
-- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you set `model_policy: allowlist` and name the provider in `model_providers` in the signed scope (a planned field).
+- No hosted provider is ever filled in by default, so client data never leaves your machine or organization until you set `model_policy: allowlist` and name the provider in `model_providers` in the signed scope.
 - Setup looks for a runner already on your machine (Ollama, LM Studio, vLLM, SGLang), confirms what it finds by asking the server for its models, and asks you before writing anything. If none is found the advisor stays off, and Knight plans with rules and the formula alone.
 - Models are pinned by exact ID or weights hash. `knight doctor` tells you when a newer recommended model exists; Knight never switches on its own.
 - Knight never downloads a model on its own. Setup offers the recommended list in [config/models.toml](../config/models.toml), grouped by hardware tier, pulls the one you pick once after you confirm, and checks its file hashes. Only safetensors and GGUF (GPT-Generated Unified Format) weights are listed, with the hashed JSON, text and tokenizer files a runner needs beside safetensors; pickle formats can run code when loaded and are never listed. The tiers fill in as the advisor benchmark produces results.
@@ -94,7 +94,7 @@ A refusal or real-time block from a provider ends that step. Knight records it a
 Concretely:
 
 1. The provider adapter detects the refusal. On Anthropic's API this is `stop_reason: "refusal"`, which arrives as a normal HTTP 200 with a `stop_details` object naming the policy category ([Handling stop reasons](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons)). On other providers it is the provider's refusal field or a content-filter finish reason.
-2. The step gets the terminal state `refused_by_provider`. The decision record stores the provider, model, category and timestamp. The planner receives a short code, not the provider's text.
+2. The step gets the terminal state `refused_by_provider`. For the advisor this is built: the plan gets no proposals, its record and the audit chain store the provider, model, category and time, and planning goes on with the rules. The provider's text is never shown to the planner.
 3. The step appears in the report's "not tested and why" section.
 4. Repeated refusals in one run pause the run and alert the operator, the same as repeated policy refusals.
 
@@ -145,7 +145,7 @@ The license on downloaded weights and the terms of the same vendor's hosted API 
 | Example | DeepSeek V4.1 weights under MIT, on your GPU | DeepSeek's hosted service, which states: "we directly collect, process and store your Personal Data in People's Republic of China" ([DeepSeek privacy policy, updated 2026-02-10](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html)) |
 | Example | Qwen3.8-27B weights under Apache 2.0 | Qwen Cloud; its data location and retention terms were not checked (UNVERIFIED) |
 
-If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope. Knight is designed to refuse to start a run whose `knight.toml` points any role at a hosted endpoint, and `knight doctor` will flag a local inference server bound to a public address.
+If your rules of engagement forbid client data leaving the country or the network, set `model_policy: local_only` in the scope, which is also the default. `knight plan` refuses a hosted advisor under it before any call, and accepts a local runner only at a loopback address; `knight doctor` will flag a local inference server bound to a public address (planned).
 
 ### Hardware for a capable local advisor
 
@@ -178,6 +178,81 @@ These are starting points chosen on license, size, policy and the vendor's state
 | Larger server, smaller footprint | Mistral Small 4 119B | Apache 2.0, fits one 80 GB GPU at 4-bit | |
 | Best small local reader and parser | Qwen3-4B or Qwen3-8B; Gemma 4 E4B as an alternative | Apache 2.0, small enough to run beside the advisor, structured output works through Ollama and vLLM | Keep them local. `knight doctor` runs a schema conformance test before the first run. |
 
+## Turning on the advisor
+
+The advisor is off in the shipped `config/knight.toml`, and Knight plans fully without it. When it is on, `knight plan` asks it once per plan, after the rule candidates passed the gate. Each proposal it accepts is scored by the same formula as a rule candidate, loses every tie to one, and is asked of the real gate; a proposal with any problem, or one the gate refuses, is dropped and recorded with the reason, and the plan goes on.
+
+Develop and check the advisor against a local model first.
+
+### Gemma 4 E4B through Ollama
+
+1. Pull the model on the machine that runs Ollama: `ollama pull gemma4:e4b`. Knight never pulls a model itself.
+2. Note its digest from `ollama list` (or `curl -s http://127.0.0.1:11434/api/tags`) if you want Knight to refuse other weights under the same tag.
+3. Set the advisor in `knight.toml`, or in a copy you pass with `--config`:
+
+   ```toml
+   [advisor]
+   provider = "ollama"
+   model = "gemma4:e4b"
+   base_url = "http://127.0.0.1:11434"
+   # digest = "<the 64 hex digits ollama list shows>"
+   timeout_seconds = 300
+   max_tokens = 1024
+   ```
+
+   `base_url` must be a loopback address written as an address (`127.0.0.1` or `[::1]`), never a name and never another machine. To use Ollama on another machine, forward it to a local port over SSH (`ssh -N -L 11435:127.0.0.1:11434 user@model-host`) and set `base_url = "http://127.0.0.1:11435"`. The data then goes to that machine, which Knight cannot see; choose it as you would any place client data goes.
+4. No scope change is needed: a local runner is allowed under the default `model_policy: local_only`.
+5. Run `knight plan <engagement> --scope <file> --pub <key> --config <your knight.toml>`. The printout names each advisor candidate as `advisor proposal N`, then lists the proposals accepted, each one dropped with its reason, and the tokens used.
+
+Knight sends Ollama's `/api/chat` the proposal schema as `format`, `think: false`, temperature 0 and `num_predict` set to `max_tokens`.
+
+### Claude Sonnet 5 through Anthropic
+
+Use it only after the local model works, with your own Anthropic API key, never a Claude.ai sign-in ([decision 0017](decisions/0017-model-providers-and-advisor.md) point 11).
+
+1. Allow the provider in the signed scope, then sign it again:
+
+   ```yaml
+   scope:
+     model_policy: allowlist
+     model_providers: [anthropic]
+     limits:
+       model_calls_max: 5
+       tokens_max: 50000
+   ```
+
+2. Set the advisor in `knight.toml`. Add prices only if you want spend counted, copied from Anthropic's current price page; Knight ships none, and a scope with `model_usd_max` refuses a hosted advisor until they are set:
+
+   ```toml
+   [advisor]
+   provider = "anthropic"
+   model = "claude-sonnet-5"
+   max_tokens = 1024
+   # [advisor.prices]
+   # input_usd_per_million_tokens = "<dollars>"
+   # output_usd_per_million_tokens = "<dollars>"
+   ```
+
+3. Put the key in the environment for the one command: `ANTHROPIC_API_KEY=... knight plan ...`. Knight reads it from there only, never writes it, and refuses a value that looks like a Claude.ai sign-in token.
+
+Knight calls `https://api.anthropic.com/v1/messages` with thinking off, `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect and verifies TLS with the system's certificates. The plan printout says plainly that typed data about the client's systems went to Anthropic.
+
+### What gets recorded
+
+The plan's recorded inputs hold the provider, the exact model ID asked for and the one the provider returned, the raw reply (up to 65,536 characters), the proposals accepted and those dropped with their reasons, any refusal or error, and the tokens used. The audit chain holds an `advisor_call` entry written before the call, with the hash of the prompt and the most the call could use, and an `advisor_reply` entry with what it used and the hash of the reply. `knight plan --check` reads the recorded reply again with no model call and recomputes the plan byte for byte, and fails when the reply is not the one the chain recorded. `knight audit decisions` shows the advisor's candidates and every dropped proposal.
+
+### Budgets
+
+The model budgets in the scope's `limits` ([scope.md](scope.md)) count every advisor call the engagement's audit chain records:
+
+- `model_calls_max`: advisor calls in all.
+- `model_requests_per_window` (`requests`, `window` such as `5h`): advisor calls inside the window.
+- `tokens_max`: input and output tokens, from the provider's usage fields.
+- `model_usd_max`, with `model_usd_warn`: spend for a hosted provider, only from prices in `knight.toml`. A local model has no bill.
+- `wall_clock_max`: the advisor's own time; each call's timeout is cut to the time left.
+
+Before each call Knight reserves the most it could use (every prompt byte counted as a token, plus `max_tokens` out, and the whole timeout) and refuses the call if that could pass a budget. A call with no recorded reply counts at that worst case. Once a budget is used up the advisor stays off for every later plan of the engagement, the record says which budget, when and why, and planning goes on with the rules.
+
 ## Measuring a model as the advisor
 
 [Decision 0017](decisions/0017-model-providers-and-advisor.md) (point 12) measures a candidate advisor with promptfoo before any model is recommended. The harness is built. Gemma 4 E4B is measured and listed under the `cpu_laptop` tier; the other tiers in [config/models.toml](../config/models.toml) still say "to be filled by the benchmark".
@@ -197,7 +272,7 @@ These are starting points chosen on license, size, policy and the vendor's state
 
 ## How Knight records the model
 
-Every run writes the model configuration into `run.json` and into the first entry of the audit chain, before the first model call:
+Built for the advisor: see [What gets recorded](#what-gets-recorded). The design below, for every role, is planned. Every run writes the model configuration into `run.json` and into the first entry of the audit chain, before the first model call:
 
 ```json
 {

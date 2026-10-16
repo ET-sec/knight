@@ -1,6 +1,6 @@
 # 0005: Provider SDKs plus one OpenAI-compatible endpoint, no model router
 
-Status: accepted, 2026-10-13
+Status: accepted, 2026-10-13. Amended 2026-10-16: the advisor's first adapters, Anthropic and Ollama, speak HTTP through the Python standard library, because Knight does not pin a provider SDK yet; Ollama is reached at its own chat endpoint, not the OpenAI-compatible one ([decision 0017, As built](0017-model-providers-and-advisor.md#as-built-2026-10-16)). No router is a dependency.
 
 Acronyms: software development kit (SDK), application programming interface (API), continuous integration and continuous delivery (CI/CD), Python Package Index (PyPI), Coordinated Universal Time (UTC), continuous integration (CI).
 
