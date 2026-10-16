@@ -54,6 +54,7 @@ Write timestamps in quotes so YAML keeps them as strings.
 | `standing_approvals` | list of objects | no | Approvals signed once with the scope. They count only at autonomy level `standing` or `autonomous`. See "Standing approvals". |
 | `autonomy` | object | no | How much exploit and capture work runs without a signature per call. Missing means level `ask`. See "Autonomy and never-auto effects". |
 | `resolved` | map of hostname to list of addresses | no | Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names. |
+| `osint` | object | no | Organization-level open source intelligence: the subjects the `osint` lane may ask about, by kind, the sources it may ask, whether outside sources may be asked at all, and what happens to personal data. The gate refuses every `osint` call without it. See "OSINT subjects and sources". |
 
 The gate refuses every call when `excluded` or `flagged_decoys` is missing or not a list, or when any entry in them or in `resolved` is not a hostname, IP address or valid range, since these lists can only take calls away. The schema rejects unknown fields, so a typo such as `targt` fails the check instead of being ignored.
 
@@ -203,6 +204,39 @@ knowledge:
 ```
 
 The gate enforces the level's shape today. The planner (`knight plan`) does not use provided material yet, and the lanes that read source code or binaries arrive in M6 and M7.
+
+### OSINT subjects and sources
+
+The `osint` lane asks third parties what an organization exposes ([osint.md](osint.md), [decision 0018](decisions/0018-osint-lane.md), [tools/osint.md](tools/osint.md)). A call names a subject, never a target, and the gate refuses it unless the subject and the source are both listed here. The block is signed with the rest of the scope, so nothing a source returns can add a subject or a source.
+
+```yaml
+osint:
+  subjects:
+    domains: [example.com]          # apex domains; a hostname under one counts as a hostname subject
+    hostnames: [mail.example.net]
+    organizations: ["Example Corp"]
+    asns: [AS64500]
+    ip_ranges: []                   # addresses and ranges, written at their network address
+    code_orgs: [example-corp]
+    cloud_accounts: []
+  sources: [crtsh, rdap, mail_posture]
+  third_party_lookups: allowed      # or offline_only for a covert engagement
+  personal_data: redact             # or drop
+  keep_raw: false
+  dkim_selectors:
+    example.com: [selector1]
+```
+
+| Field | Type | Required | Meaning |
+|-------|------|----------|---------|
+| `subjects` | map of kind to list | yes | What the lane may ask about. The kinds are `domains`, `hostnames`, `organizations`, `asns`, `ip_ranges`, `code_orgs` and `cloud_accounts`; there is no kind for a person, an email address, a username, a phone number or a social media handle, and the schema refuses any other key. Subjects match as targets do: lower-cased, trailing dot removed, ASCII only, ranges as networks. A hostname counts when it is listed or sits under a listed domain; a range counts when it sits inside a listed range. |
+| `sources` | list of catalog ids | yes | The sources the lane may ask. A source not listed is refused. |
+| `third_party_lookups` | `allowed` or `offline_only` | yes | `allowed` lets each listed source be asked, and each one sees the subject, the operator's IP address and any API key used; Knight announces nothing to anyone. `offline_only` keeps a covert engagement to data bundled with Knight and refuses every outside source. The field has no default, so the signed scope always says which. |
+| `personal_data` | `redact` or `drop` | yes | What parsers do with a person-identifying field in a reply: a token keyed per engagement plus a category, or nothing. Counts survive either way. |
+| `keep_raw` | boolean | no | Keep each source's full original reply, before redaction, encrypted under a key for the engagement. Off when unset. |
+| `dkim_selectors` | map of domain to list of selectors | no | The DomainKeys Identified Mail (DKIM) selectors `mail_posture` checks for each domain. It checks no others. |
+
+The gate also refuses an `osint` call that carries a `target`, one whose subject the scope excludes or flags as a decoy, one to a source that does not take the subject's kind, one whose destination is not an endpoint the catalog lists for that source, and one whose destination resolves to a private, loopback, link-local, shared, multicast or reserved address. Passive lookups need no owner's proof, even in `letter` mode (decision 0018, owner decision 6). Every lookup, refused ones included, is recorded in the audit chain, and a subject the scope does not list is recorded as withheld.
 
 ## Where the halt flag lives
 

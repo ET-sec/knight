@@ -1,8 +1,8 @@
 # OSINT lane: organization-level open source intelligence
 
-Status: design only. Nothing on this page is built. The lane is accepted as a design in [decision 0018](decisions/0018-osint-lane.md), which records the hard lines and the owner's decisions of 2026-10-15. No tool named here is in [catalog/tools.yaml](../catalog/tools.yaml) except subfinder, which is listed as `proposed`, so the gate refuses every call described below until a tool is promoted through [maintenance.md](maintenance.md#attaching-a-tool).
+Status: slice 1 is built ([section 12](#12-slice-1-as-built)): the scope's `osint` block, the gate rules, and three sources, `crtsh`, `rdap` and `mail_posture`, with `status: current` in [catalog/tools.yaml](../catalog/tools.yaml). [tools/osint.md](tools/osint.md) describes what runs. The rest of this page is the design accepted in [decision 0018](decisions/0018-osint-lane.md), which records the hard lines and the owner's decisions of 2026-10-15; every other source named here is not in the catalog, or is `proposed` (subfinder), so the gate refuses it until it is promoted through [maintenance.md](maintenance.md#attaching-a-tool).
 
-Acronyms: open source intelligence (OSINT), architecture decision record (ADR), application programming interface (API), Domain Name System (DNS), certificate transparency (CT), Registration Data Access Protocol (RDAP), autonomous system number (ASN), Border Gateway Protocol (BGP), Internet Protocol (IP), Transport Layer Security (TLS), Hypertext Transfer Protocol Secure (HTTPS), Uniform Resource Locator (URL), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Sender Policy Framework (SPF), DomainKeys Identified Mail (DKIM), Domain-based Message Authentication, Reporting, and Conformance (DMARC), SMTP Mail Transfer Agent Strict Transport Security (MTA-STS), Simple Mail Transfer Protocol (SMTP), General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), California Privacy Rights Act (CPRA), Computer Fraud and Abuse Act (CFAA), Computer Misuse Act (CMA), Penetration Testing Execution Standard (PTES), Open Source Security Testing Methodology Manual (OSSTMM), National Institute of Standards and Technology (NIST), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Threat Intelligence-based Ethical Red Teaming (TIBER-EU), Targeted Threat Intelligence Report (TTIR), Have I Been Pwned (HIBP), continuous integration (CI), Request for Comments (RFC), Public Suffix List (PSL), Secure Hash Algorithm 256 (SHA-256), content delivery network (CDN), Open Policy Agent (OPA), Open Worldwide Application Security Project (OWASP), Completely Automated Public Turing test to tell Computers and Humans Apart (CAPTCHA), Common Vulnerabilities and Exposures (CVE), GNU Affero General Public License (AGPL), GNU General Public License (GPL), CBEST, the Bank of England's threat intelligence-led testing framework, whose name is not an abbreviation, WHOIS, the domain registration lookup protocol, whose name reads as "who is" and is not an abbreviation, American Standard Code for Information Interchange (ASCII), Computer Incident Response Center Luxembourg (CIRCL), capture index (CDX), representational state transfer (REST), Réseaux IP Européens Network Coordination Centre (RIPE NCC), Malware Information Sharing Platform (MISP).
+Acronyms: open source intelligence (OSINT), architecture decision record (ADR), application programming interface (API), Domain Name System (DNS), certificate transparency (CT), Registration Data Access Protocol (RDAP), autonomous system number (ASN), Border Gateway Protocol (BGP), Internet Protocol (IP), Transport Layer Security (TLS), Hypertext Transfer Protocol Secure (HTTPS), Uniform Resource Locator (URL), JavaScript Object Notation (JSON), YAML Ain't Markup Language (YAML), Sender Policy Framework (SPF), DomainKeys Identified Mail (DKIM), Domain-based Message Authentication, Reporting, and Conformance (DMARC), SMTP Mail Transfer Agent Strict Transport Security (MTA-STS), Simple Mail Transfer Protocol (SMTP), General Data Protection Regulation (GDPR), California Consumer Privacy Act (CCPA), California Privacy Rights Act (CPRA), Computer Fraud and Abuse Act (CFAA), Computer Misuse Act (CMA), Penetration Testing Execution Standard (PTES), Open Source Security Testing Methodology Manual (OSSTMM), National Institute of Standards and Technology (NIST), MITRE Adversarial Tactics, Techniques, and Common Knowledge (ATT&CK), Threat Intelligence-based Ethical Red Teaming (TIBER-EU), Targeted Threat Intelligence Report (TTIR), Have I Been Pwned (HIBP), continuous integration (CI), Request for Comments (RFC), Public Suffix List (PSL), Secure Hash Algorithm 256 (SHA-256), content delivery network (CDN), Open Policy Agent (OPA), Open Worldwide Application Security Project (OWASP), Completely Automated Public Turing test to tell Computers and Humans Apart (CAPTCHA), Common Vulnerabilities and Exposures (CVE), GNU Affero General Public License (AGPL), GNU General Public License (GPL), CBEST, the Bank of England's threat intelligence-led testing framework, whose name is not an abbreviation, WHOIS, the domain registration lookup protocol, whose name reads as "who is" and is not an abbreviation, American Standard Code for Information Interchange (ASCII), Computer Incident Response Center Luxembourg (CIRCL), capture index (CDX), representational state transfer (REST), Réseaux IP Européens Network Coordination Centre (RIPE NCC), Malware Information Sharing Platform (MISP), Internet Assigned Numbers Authority (IANA), DNS over HTTPS (DoH), hash-based message authentication code (HMAC).
 
 ## 1. What this lane is for
 
@@ -61,7 +61,7 @@ Classification: **passive** means Knight's request goes to a third party and nev
 | gitleaks on cloned public repositories [31] | Secrets committed to the organization's public code | MIT License | Clone only public repositories of a `code_org` in scope | Passive | The code host sees ordinary clones |
 | TruffleHog [32] | Secret scanning with live verification | AGPL 3.0 | Its verification signs in to services with found secrets, which is a `credential_use` step under hard line 3: scanning runs with verification off, and verification runs only as an approved never-auto call | Passive (scan); verification touches the credential's provider | As for gitleaks; the provider sees the verification request |
 | Wayback Machine CDX API [33] | URLs the organization has published over time | Free | Published limits vary (60 a minute in one source; a maintained client lowered its default to 24 a minute to match the servers); Knight stays at or below 20 a minute and stops on 429 | Passive | The domain queried |
-| SPF, DMARC, DKIM, MTA-STS records [35][36][37] | Mail authentication and transport security posture | Free | DNS queries through the same resolvers the owner's proof uses; SPF evaluation stops at 10 DNS-querying mechanisms and 2 void lookups (RFC 7208); DKIM selectors are only checked from a short list of common names | Passive through a resolver | Resolvers and the target's name servers see the queries |
+| SPF, DMARC, DKIM, MTA-STS records [35][36][37] | Mail authentication and transport security posture | Free | DNS queries through the same resolvers the owner's proof uses; SPF evaluation stops at 10 DNS-querying mechanisms and 2 void lookups (RFC 7208); DKIM selectors are checked only where the scope lists them | Passive through a resolver | Resolvers and the target's name servers see the queries |
 | MTA-STS policy file [35] | The published mail transport policy at `https://mta-sts.<domain>/.well-known/mta-sts.txt` | Free | Target-owned host | Active (web lane, one fetch) | The target sees one HTTPS request |
 | Careers page and public documents on the target's site | Technology stack named in job posts, software and versions in document metadata | Free | Target-owned site, read through the web lane `fetch` profile; metadata author fields redacted at parse time | Active | The target sees ordinary page requests |
 | Third-party job boards | Job posts | n/a | Knight does not scrape them: LinkedIn's user agreement forbids scraping, and in hiQ v. LinkedIn the court held that clause enforceable, with a $500,000 consent judgment [38]. The operator may paste a job post into a text file, which Knight records as operator-supplied | Not collected | n/a |
@@ -107,9 +107,11 @@ osint:
   third_party_lookups: allowed        # allowed, or offline_only for a covert engagement
   personal_data: redact               # redact or drop
   keep_raw: false                     # true keeps each source's full original reply, encrypted, until purge
+  dkim_selectors:                     # DKIM selectors mail_posture checks, per domain; no others
+    example.com: [selector1]
 ```
 
-The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `third_party_lookups` says whether the lane may ask outside sources at all. With `allowed` (the default), each listed source is queried and sees the domain asked about, the operator's IP address and any API key used. With `offline_only`, the lane uses only data bundled with Knight (cloud provider ranges, the PSL), and mail posture checks are off too, because they go through public resolvers. Setup asks for every new engagement whether it is covert and sets `offline_only` on yes; `default_third_party_lookups` in `$KNIGHT_HOME/knight.toml` answers the question once for operators who always work one way.
+The block is signed with the rest of the scope, so a planted instruction cannot add a subject or a source. Subjects are matched after the same canonicalization the gate already uses for targets (lowercase, trailing dot removed, ASCII only). `third_party_lookups` says whether the lane may ask outside sources at all. It has no default in the signed scope (setup writes the answer, see below), so the scope always says which. With `allowed`, each listed source is queried and sees the domain asked about, the operator's IP address and any API key used. With `offline_only`, the lane uses only data bundled with Knight (cloud provider ranges, the PSL), and mail posture checks are off too, because they go through public resolvers. Setup asks for every new engagement whether it is covert and sets `offline_only` on yes; `default_third_party_lookups` in `$KNIGHT_HOME/knight.toml` answers the question once for operators who always work one way.
 
 ### Gate
 
@@ -120,6 +122,8 @@ OSINT calls are class `recon` in the catalog. The gate gains these checks for la
 - the tool's source id is in `osint.sources`
 - with `third_party_lookups: offline_only`, the source is marked `offline: true` in the catalog
 - the call's network destination (filled by the harness) is one of the endpoints the catalog lists for that source
+
+Slice 1 adds four more, each with a test: the subject's kind is one the source takes (the catalog's `subject_kinds`); the call carries no `target`; a subject the scope excludes or flags as a decoy is refused; and the address the destination resolves to may not be private, loopback, link-local, shared, multicast, reserved, or an IPv6 form that carries an IPv4 address. OSINT calls are `recon` class only. Passive lookups need no owner's proof, even in `letter` mode (owner decision 6).
 
 Active OSINT (the MTA-STS fetch, the careers page, public documents) is not lane `osint`. It runs in the web lane against a host in `targets` and passes every existing check, including the owner's proof in `letter` mode.
 
@@ -133,19 +137,19 @@ Each request is an audit entry with the fields in hard line 6. Responses go to t
 
 ## 7. Proposed catalog entries and profiles
 
-These are text only. Each enters the catalog as `proposed` and is promoted only with a profile, a parser, a policy test and fixtures.
+`crtsh`, `rdap` and `mail_posture` are `current`, with the profiles below, the parsers `crtsh_json_v1`, `rdap_json_v1` and `mail_posture_v1`, policy tests and fixtures. The rest are text only: each enters the catalog as `proposed` and is promoted only with a profile, a parser, a policy test and fixtures.
 
 | Catalog id | Origin | Profile files | Notes |
 |---|---|---|---|
-| `crtsh` | in_house | `profiles/osint/crtsh.yaml` | JSON query by domain; client-side wait of at least 12 seconds between requests |
+| `crtsh` | in_house | `profiles/osint/crtsh.yaml` | JSON query by domain; client-side wait of at least 12 seconds between requests (built) |
 | `certspotter` | in_house | `profiles/osint/certspotter.yaml` | Operator's own free account key from the vault |
-| `rdap` | in_house | `profiles/osint/rdap.yaml` | Reuses the bootstrap files the owner's proof already bundles |
+| `rdap` | in_house | `profiles/osint/rdap.yaml` | Reuses the bootstrap files the owner's proof already bundles, plus IANA's DNS bootstrap file (built) |
 | `ripestat` | in_house | `profiles/osint/ripestat.yaml` | Sends `sourceapp=knight`; at most 4 concurrent requests |
 | `wayback` | in_house | `profiles/osint/wayback.yaml` | CDX query by domain, collapsed by URL key |
 | `github` | in_house | `profiles/osint/github.repos.yaml`, `github.code_search.yaml` | Repository metadata and code search for the organization's own domains; commit author fields are never requested |
 | `gitleaks` | third_party | `profiles/osint/gitleaks.public.yaml` | Clones public repositories of a `code_org`; reports secret type, path, commit and value hash |
 | `cloud_ranges` | in_house | `profiles/osint/cloud_ranges.yaml` | Offline lookup against bundled files |
-| `mail_posture` | in_house | `profiles/osint/mail_posture.yaml` | SPF, DMARC, DKIM (common selectors) and the MTA-STS TXT record through the owner's-proof resolvers |
+| `mail_posture` | in_house | `profiles/osint/mail_posture.yaml` | SPF, DMARC, DKIM (only the selectors the scope lists) and the MTA-STS TXT record through the first owner's-proof resolver the catalog lists |
 | `subfinder` | third_party | `profiles/osint/subfinder.keyless.yaml`, `subfinder.with_keys.yaml` | Already `proposed` in the scout lane; would move to `osint` or list both lanes |
 | `amass` | third_party | `profiles/osint/amass.passive.yaml` | Passive mode only |
 | `shodan` | third_party | `profiles/osint/shodan.host.yaml` | Bring your own Freelancer or higher key; host lookup only for addresses in `targets` |
@@ -181,7 +185,7 @@ This section states what the sources say. It is not legal advice, and [LIMITATIO
 
 ## 10. Test plan
 
-No test calls a live third-party service in CI. The CI runner blocks outbound sockets for these tests.
+No test calls a live third-party service in CI. [tests/test_osint.py](../tests/test_osint.py) blocks every outbound socket and name lookup for its whole module. Slice 1 covers items 1 to 4, 6 and 7 for its three sources; item 5 is covered as far as slice 1 reaches (a found name never enters the attack graph or the scope); items 8 to 10 wait for the sources and commands they test; item 11 was run once by hand.
 
 1. **Recorded fixtures.** Each source gets response fixtures built from synthetic data under `example.com`, `example.net` and documentation ranges, including empty answers, malformed JSON, 403, 429, oversized bodies and truncated streams.
 2. **Parser tests.** Every field mapping, basis and provenance; a version from a scan database comes out `inferred`.
@@ -197,7 +201,27 @@ No test calls a live third-party service in CI. The CI runner blocks outbound so
 
 ## 11. Where it sits on the roadmap
 
-Design in M2, build in M3 alongside the web lane, because the active parts (MTA-STS, careers page, documents) reuse the web lane's `fetch` profile and its egress handling. The owner's decisions are in [decision 0018](decisions/0018-osint-lane.md).
+Design in M2, build in M3 alongside the web lane, because the active parts (MTA-STS, careers page, documents) reuse the web lane's `fetch` profile and its egress handling. The owner's decisions are in [decision 0018](decisions/0018-osint-lane.md). Slice 1 is built; the [roadmap](roadmap.md) lists what remains.
+
+## 12. Slice 1 as built
+
+What runs: the scope's `osint` block in the schema ([scope.md](scope.md#osint-subjects-and-sources)); the gate rules in section 6 at 100% policy coverage; three sources, `crtsh`, `rdap` and `mail_posture`, each a typed fetch by Knight's own image ([osint/](../osint/)) in a hardened container behind the egress guard, open only to the address the gate approved for the catalog endpoint; parsers that tokenize or drop person-identifying fields before anything is written; every query in the audit chain; candidate facts in records the chain vouches for; and `knight osint run`, `list` and `queries`. [tools/osint.md](tools/osint.md) has the detail.
+
+Choices slice 1 made that the decision left open:
+
+- **A container, not a fetch in the harness.** The sources are plain HTTPS, but the destination comes from data (a bootstrap entry, a registry's redirect, a configured resolver), so the fetch runs behind the egress guard like every tool ([tools/osint.md](tools/osint.md#why-a-container-and-not-a-fetch-in-the-harness)).
+- **`third_party_lookups` and `personal_data` are required** in the signed scope rather than defaulting, so a scope never asks outside sources by omission.
+- **The audit chain holds only subjects the scope lists.** A refused lookup about anything else, a person included, is recorded as withheld, in the entry and its reasons.
+- **Registries the catalog lists.** The IANA bootstrap names several hundred RDAP servers; the catalog lists nine (the com and net, org, Google and Identity Digital registries, and the five regional registries), and the gate refuses the rest until one is added. A redirect is followed once, as a second gated call, and only to a host a bundled bootstrap file names.
+- **Rates.** crt.sh at 5 a minute as its maintainer stated; RDAP, which has no common published rate, at one every 10 seconds; the DoH resolver at one question a second. Each wait is counted from the audit chain, so it holds across calls. A 403 or 429 stops that source for the rest of the run.
+- **Who is a person.** Registrar names, IANA IDs and the owner of an address block the registry itself marks as an organization are kept; every other contact's name, organization field, email address, phone number and postal address is tokenized, and only a country survives. A certificate subject of two to five words is treated as a person's name. A value the registry already withheld is counted, never tokenized.
+- **Tokens.** HMAC-SHA-256 of the lower-cased value under a random key per engagement, cut to twelve hex digits, so one value gives one token across sources in an engagement.
+- **Basis.** Everything slice 1 reads is `derived`: a log entry, registry data or a DNS record that a third party published. `inferred` waits for scan databases.
+- **DKIM.** Only the selectors the scope lists under `dkim_selectors`; no list of common names is guessed.
+- **One resolver.** Mail posture asks the first resolver in `config/knight.toml` that the catalog lists, not every resolver, since nothing is proved from the answer.
+- **No User-Agent.** The fetcher sends no User-Agent, cookie or key, so it names neither Knight nor the operator to the source.
+- **Public suffixes refused.** A domain subject that is a public suffix (from the bundled list) is refused before the gate, so a scope cannot ask crt.sh about all of a country code domain.
+
 
 ## Sources
 

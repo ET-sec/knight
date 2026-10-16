@@ -30,7 +30,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [scope.md](scope.md) | Every field of the scope file, which ones the gate reads today, and which are planned |
 | [passkeys.md](passkeys.md) | Optional passkey signatures on scopes, approvals and plan batches: setup, synced or device-bound, the pin, and what a passkey does not prove |
 | [trust/](trust/README.md) | Every way to approve, sign in and prove the target's owner agreed: what each method proves, whether it is phishing resistant, what leaves the machine, and which are built or planned |
-| [osint.md](osint.md) | Design for the organization-level open source intelligence (OSINT) lane: sources, terms, hard lines on personal data, and how findings stay candidates until signed into scope |
+| [osint.md](osint.md) | Design for the organization-level open source intelligence (OSINT) lane, and what is built: sources, terms, hard lines on personal data, and how findings stay candidates until signed into scope |
 | [decisions/](decisions/README.md) | Why each major choice was made and what lost |
 | [security-checklist.md](security-checklist.md) | Every security property, how it is verified, and from which milestone |
 | [standards.md](standards.md) | Standards Knight supports and claims it never makes |

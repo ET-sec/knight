@@ -88,8 +88,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
 | `policy_tests` | 259 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
-| `catalog_tools` | 33 | count of catalog_tools |
-| `catalog_current` | 15 | count of catalog_status:current |
+| `catalog_tools` | 36 | count of catalog_tools |
+| `catalog_current` | 18 | count of catalog_status:current |
 | `catalog_proposed` | 18 | count of catalog_status:proposed |
 | `catalog_lanes` | 11 | count of catalog_lanes |
 | `catalog_in_house` | 3 | count of catalog_origin:in_house |
@@ -157,10 +157,11 @@ Files you will touch:
 1. **Catalog entry.** Add the tool to `catalog/tools.yaml`.
    - Fields: lanes, class, status, license, upstream and `last_reviewed`.
    - Origin: `third_party` for someone else's tool, with `upstream` naming its repository, or `in_house` for a tool written for Knight, with `upstream` pointing at this repository.
-   - Wrapper: if Knight wraps a third-party tool in its own code, name that folder under `wrapper`.
+   - Wrapper: if Knight wraps a third-party tool in its own code, name that folder under `wrapper`. An `in_house` tool whose image Knight builds names its folder under `code` instead (the osint sources name `osint/`).
+   - OSINT sources: a source in the `osint` lane carries an `osint` map with `subject_kinds`, `endpoints`, `offline`, `rate` and `sees` ([tools/osint.md](tools/osint.md)).
    - Profiles: give each mode with its own risk one line under `profiles`.
    - Never-auto tags: tag never-auto effects under `never_auto` or `profile_never_auto` (privilege escalation, credential use, persistence, data change).
-   - What the repo checker refuses: an unknown origin, an `in_house` tool whose `upstream` is not exactly `https://github.com/ET-sec/knight` (or a `third_party` tool whose upstream is), a wrapper that is not an existing folder around a third-party tool, a profile file whose `class` differs from the catalog's class for its catalog profile, and a profile file whose `build` folder is not the tool's wrapper.
+   - What the repo checker refuses: an unknown origin, an `in_house` tool whose `upstream` is not exactly `https://github.com/ET-sec/knight` (or a `third_party` tool whose upstream is), a wrapper that is not an existing folder around a third-party tool, a `code` folder that is not an existing folder of an `in_house` tool, a profile file whose `class` differs from the catalog's class for its catalog profile, a profile file whose `build` folder is not the tool's wrapper or code folder, and an osint source whose `osint` map is incomplete, takes a kind outside the seven, lists no endpoint while asking an outside service, or is not `recon` class.
 
    Scrapling's entry:
 

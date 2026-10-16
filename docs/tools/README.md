@@ -1,6 +1,6 @@
 # Tools by lane
 
-Status: four<!--fact:tool_profiles--> tools run today, the naabu port sweep and the nmap service scan in the scout lane and the Scrapling `fetch` crawl and the ZAP `baseline` scan in the web lane, each with a profile, a parser and tests (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
+Status: four<!--fact:tool_profiles--> tools run today, the naabu port sweep and the nmap service scan in the scout lane, the Scrapling `fetch` crawl and the ZAP `baseline` scan in the web lane, and the crtsh, rdap and mail_posture lookups in the osint lane, each with a profile, a parser and tests (see [roadmap.md](../roadmap.md)). Every other tool profile, parser and lane container described here is the planned design. `knight tools list` shows every catalog tool with its origin and the profiles the harness can run.
 
 Knight runs every tool inside a lane: one container, one Model Context Protocol (MCP) server, one identity and one family of tools. The planner model never calls a tool. It proposes a typed action, the harness fills a fixed argument template from that action, the Open Policy Agent (OPA) gate in [policy/gate.rego](../../policy/gate.rego) allows or refuses the call, and the harness runs the tool with no shell. See [architecture.md](../architecture.md) sections 3, 10 and 24 and [how-knight-decides.md](../how-knight-decides.md).
 
@@ -20,8 +20,9 @@ Each page below covers one lane: what it tests, the free default tools, paid alt
 | re | REA, Ghidra | Binaries, apps and firmware, inside a disposable virtual machine | [reverse-engineering.md](reverse-engineering.md) |
 | cicd and cloud-audit | zizmor, poutine, Gato-X (enumeration only), Prowler, kubescape | Pipeline workflows, runners, cloud accounts and Kubernetes configuration, read-only | [cicd-and-cloud.md](cicd-and-cloud.md) |
 | capture | tshark, Zeek | Traffic on segments the scope lists under `capture:` | [capture.md](capture.md) |
+| osint | crtsh, rdap and mail_posture, Knight's own lookups | What an organization exposes, asked of third parties: names from certificate transparency (CT) logs, registration data, mail posture; never people | [osint.md](osint.md) |
 
-A planned `osint` lane for organization-level open source intelligence (OSINT) is designed in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md). It joins this table when its first tool enters the catalog.
+The `osint` lane for organization-level open source intelligence (OSINT) is designed in [osint.md](../osint.md) and [decision 0018](../decisions/0018-osint-lane.md); slice 1 runs its first three sources.
 
 ## Risk classes
 
