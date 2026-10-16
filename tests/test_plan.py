@@ -16,7 +16,7 @@ EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
 # A change to the rules, the formula, the weights or the plan's shape changes this value; update it on purpose, never by accident.
-PINNED_LAB_PLAN = "ba40e310332c37cde217bdaaf87278a361b3c70376facb29edbc8f419ac21128"
+PINNED_LAB_PLAN = "3316c70b6199fb7be70fdb65c9ecc300f6f6afd5c69beec09e3ca08575dae05c"
 # The lab scan finds HTTP on port 3000 (nmap's HTTP probe got an HTTP answer), so rule web.first-crawl plans this.
 CRAWL = f"web/scrapling/http/{TARGET}/3000"
 

@@ -86,14 +86,14 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 259 | count of policy_tests |
+| `policy_tests` | 340 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
 | `catalog_current` | 18 | count of catalog_status:current |
 | `catalog_proposed` | 18 | count of catalog_status:proposed |
-| `catalog_lanes` | 11 | count of catalog_lanes |
-| `catalog_in_house` | 3 | count of catalog_origin:in_house |
-| `tool_profiles` | four | count of profiles |
+| `catalog_lanes` | 12 | count of catalog_lanes |
+| `catalog_in_house` | 6 | count of catalog_origin:in_house |
+| `tool_profiles` | seven | count of profiles |
 <!-- facts:index:end -->
 
 ## What runs automatically
