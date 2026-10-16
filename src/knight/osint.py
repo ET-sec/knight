@@ -345,17 +345,42 @@ def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
     return audit.append(call["engagement"], QUERY, body)
 
 
-@contextlib.contextmanager
-def source_lock(tool: str) -> Iterator[None]:
-    """One holder at a time per source, across processes, from reading the chain for the rate to recording the reply.
+class SourceLock:
+    """The held lock for one source. Its file also holds when the source was last asked, by any engagement."""
 
-    Without it two runs read the same last query, both decide no wait is due, and both ask at once.
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+
+    def last_sent(self, now: float) -> float | None:
+        """The epoch second of the last send, or `now` when the file holds something else, so the full wait applies."""
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        text = os.read(self._fd, 64).decode("ascii", "replace").strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return now
+
+    def sent(self, when: float) -> None:
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        os.ftruncate(self._fd, 0)
+        os.write(self._fd, f"{when:.6f}".encode("ascii"))
+        os.fsync(self._fd)
+
+
+@contextlib.contextmanager
+def source_lock(tool: str) -> Iterator[SourceLock]:
+    """One holder at a time per source, across processes and engagements, from reading when it was last asked to recording the reply.
+
+    Without it two runs read the same last query, both decide no wait is due, and both ask at once. The lock
+    file under KNIGHT_HOME also records the last send, so two engagements cannot ask one source back to back.
     """
     folder = run._private_dir(run.knight_home() / "osint-locks")
     fd = os.open(folder / f"{tool}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield SourceLock(fd)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
@@ -508,12 +533,17 @@ def execute(
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
-    with source_lock(call["tool"]):
+    with source_lock(call["tool"]) as held:
         entries = chain(call["engagement"])
         halted_status = stopped_by(entries, call["run_id"], call["tool"])
         if halted_status is not None:
             return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
-        wait = wait_needed(entries, call["tool"], interval, now())
+        # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
+        at = now()
+        wait = wait_needed(entries, call["tool"], interval, at)
+        last = held.last_sent(at.timestamp())
+        if last is not None:
+            wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
             sleep(wait)
         if audit.halted(call["engagement"]):
@@ -527,7 +557,11 @@ def execute(
             if audit.halted(call["engagement"]):
                 return refuse(["engagement halted by kill switch before the fetch started"], "halted")
             try:
-                proc = run._container(cmd, name, prof.timeout_seconds)
+                try:
+                    proc = run._container(cmd, name, prof.timeout_seconds)
+                finally:
+                    # The container ran, so questions may have gone out, whatever came of it.
+                    held.sent(now().timestamp())
             except run.RunError as exc:
                 # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
                 _query(call, sent=True, status="failed", reasons=[f"the fetch was cut off: {exc}"])

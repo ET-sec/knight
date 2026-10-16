@@ -55,13 +55,17 @@ SELECTOR = re.compile(r"[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?")
 class Pinned(http.client.HTTPSConnection):
     """An HTTPS connection to one fixed address that checks the certificate against the endpoint's name."""
 
-    def __init__(self, host: str, address: str, context: ssl.SSLContext) -> None:
+    def __init__(self, host: str, address: str, context: ssl.SSLContext, deadline: float | None = None) -> None:
         super().__init__(host, 443, timeout=SOCKET_SECONDS, context=context)
         self._address = address
+        self._deadline = deadline
+        # The raw TCP socket, kept from the moment it exists, so the watchdog can end a slow handshake too.
+        self.raw: socket.socket | None = None
 
     def connect(self) -> None:
-        sock = socket.create_connection((self._address, 443), SOCKET_SECONDS)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        wait = SOCKET_SECONDS if self._deadline is None else max(0.01, min(SOCKET_SECONDS, self._deadline - time.monotonic()))
+        self.raw = socket.create_connection((self._address, 443), wait)
+        self.sock = self._context.wrap_socket(self.raw, server_hostname=self.host)
 
 
 def wire(name: str, qtype: str) -> bytes:
@@ -95,25 +99,34 @@ def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float 
     sent = f"{q['method']} {q['path']} HTTP/1.1\r\nHost: {host}\r\nAccept-Encoding: identity\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
     out = {"question": q["question"], "method": q["method"], "path": q["path"], "started": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "request_bytes": len(sent.encode()) + len(body or b""), "status": None}
     deadline = time.monotonic() + DEADLINE_SECONDS
-    if until is not None:
-        deadline = min(deadline, until)
-    conn = Pinned(host, address, context)
+    # Which bound ends this question, so a cut-off names its real cause.
+    why = f"the reply took longer than the {DEADLINE_SECONDS} second deadline for one question and was cut off"
+    if until is not None and until < deadline:
+        deadline = until
+        why = f"the run's {RUN_SECONDS} second budget ran out during this question, which was cut off"
+    conn = Pinned(host, address, context, deadline)
     cut = threading.Event()
 
     def watchdog() -> None:
-        # A reply that drips one byte at a time never trips the socket timeout; this ends it at the deadline.
+        # A reply that drips one byte at a time never trips the socket timeout; this ends it at the deadline,
+        # during the connection and the handshake too, through the raw socket.
         cut.set()
-        if conn.sock is not None:
-            try:
-                conn.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        for sock in (getattr(conn, "raw", None), conn.sock):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     timer = threading.Timer(max(0.0, deadline - time.monotonic()), watchdog)
     timer.daemon = True
     timer.start()
     data = bytearray()
     try:
+        conn.connect()
+        if cut.is_set():
+            # The deadline passed while connecting: nothing is sent.
+            raise TimeoutError("cut off before the request was sent")
         conn.request(q["method"], q["path"], body=body, headers=headers)
         resp = conn.getresponse()
         out.update(status=resp.status, location=resp.getheader("Location"), content_type=resp.getheader("Content-Type"))
@@ -131,7 +144,7 @@ def ask(host: str, address: str, q: dict, context: ssl.SSLContext, until: float 
         timer.cancel()
         conn.close()
     if (cut.is_set() or time.monotonic() > deadline) and "error" not in out:
-        out["error"] = f"the reply took longer than {DEADLINE_SECONDS} seconds and was cut off"
+        out["error"] = why
     data = bytes(data[:MAX_BODY])
     out.update(response_bytes=len(data), body_b64=base64.b64encode(data).decode("ascii"))
     return out

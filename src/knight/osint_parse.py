@@ -349,9 +349,10 @@ RDAP_STATUS = frozenset(
 )
 # The entity roles RDAP registers (RFC 9083 section 10.2.4). A role outside them is counted, never kept.
 RDAP_ROLES = frozenset("registrant technical administrative abuse billing registrar reseller sponsor proxy notifications noc".split())
-# A registry handle or a network's name: one identifier with no spaces. A value of letters alone in mixed or
-# lower case (Jane.Doe, jane-doe) could be a person's name and is dropped; registries write names in capitals.
-IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}")
+# A network's handle is kept only in a form a registry gives it: ARIN's NET- or NET6- handles of hex groups,
+# or an address range or prefix (RIPE NCC, APNIC, AFRINIC, LACNIC). Anything else, and a network name that is
+# not the owner organization already kept, could be a person's name (JANE-DOE, JDOE1) and is tokenized.
+ARIN_HANDLE = re.compile(r"NET6?-[0-9A-F]{1,8}(-[0-9A-F]{1,8}){1,16}")
 # The words registries use in a network's type (ARIN, RIPE NCC, APNIC, LACNIC, AFRINIC).
 NETWORK_TYPE_WORDS = frozenset(
     "ALLOCATION ALLOCATED ASSIGNMENT ASSIGNED DIRECT REALLOCATION REALLOCATED REASSIGNMENT REASSIGNED PORTABLE NON-PORTABLE "
@@ -360,12 +361,39 @@ NETWORK_TYPE_WORDS = frozenset(
 )
 
 
-def _ident(value: Any) -> str | None:
-    if not isinstance(value, str) or not IDENT.fullmatch(value):
+def _registry_handle(value: Any) -> str | None:
+    if not isinstance(value, str) or len(value) > 100:
         return None
-    if not any(c.isdigit() for c in value) and value != value.upper():
+    if ARIN_HANDLE.fullmatch(value):
+        return value
+    parts = [x.strip() for x in value.split(" - ")]
+    try:
+        if len(parts) == 2:
+            first, last = ipaddress.ip_address(parts[0]), ipaddress.ip_address(parts[1])
+            return f"{first} - {last}" if first.version == last.version and first <= last else None
+        return str(ipaddress.ip_network(value, strict=True))
+    except ValueError:
         return None
-    return value
+
+
+def _same_org(a: str, b: str | None) -> bool:
+    def norm(x: str) -> str:
+        return "".join(c for c in x.casefold() if c.isalnum())
+
+    return b is not None and bool(norm(a)) and norm(a) == norm(b)
+
+
+def _network_label(doc: dict[str, Any], owner: str | None, red: Redactor) -> tuple[str | None, str | None, list[dict[str, str]]]:
+    """The network's handle and name as kept, and tokens for any that could name a person."""
+    people = []
+    handle = _registry_handle(doc.get("handle"))
+    if handle is None and (t := red.person(doc.get("handle"), "network handle")) is not None:
+        people.append(t)
+    raw_name = doc.get("name")
+    name = clean(raw_name) if isinstance(raw_name, str) and _same_org(raw_name, owner) else None
+    if name is None and (t := red.person(raw_name, "network name")) is not None:
+        people.append(t)
+    return handle, name, people
 
 
 def _network_type(value: Any) -> str | None:
@@ -419,12 +447,14 @@ def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[st
         if not any(asked.version == ipaddress.ip_network(b).version and asked.subnet_of(ipaddress.ip_network(b)) for b in blocks):
             raise ParseError("the RDAP reply's network does not contain the range asked about")
         owner = next((c["organization"] for c in contacts if "registrant" in c["roles"] and c["organization"]), None)
+        handle, name, named = _network_label(doc, owner, red)
         facts.append({
             "kind": "network",
             "value": subject,
             "basis": "derived",
-            "handle": _ident(doc.get("handle")),
-            "name": _ident(doc.get("name")),
+            "handle": handle,
+            "name": name,
+            "people": named,
             "type": _network_type(doc.get("type")),
             "country": clean(doc.get("country")) if isinstance(doc.get("country"), str) and re.fullmatch(r"[A-Za-z]{2}", doc["country"]) else None,
             "owner": owner,
@@ -529,7 +559,7 @@ def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: l
 
     `answers` maps each question ("TXT _dmarc.example.com") to its reply body, or None when it went unanswered.
     """
-    posture: dict[str, Any] = {"kind": "mail_posture", "value": subject, "basis": "derived", "unanswered": []}
+    posture: dict[str, Any] = {"kind": "mail_posture", "value": subject, "basis": "derived", "unanswered": [], "unparseable": []}
     facts: list[dict[str, Any]] = []
 
     def ask(qtype: str, name: str) -> tuple[str, list[Any]] | None:
@@ -537,7 +567,13 @@ def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: l
         if body is None:
             posture["unanswered"].append(f"{qtype} {name}")
             return None
-        return _answer(body, name, qtype)
+        try:
+            return _answer(body, name, qtype)
+        except ParseError:
+            # One reply cut off or answering another question costs only that question; nothing from it is used.
+            posture["unanswered"].append(f"{qtype} {name}")
+            posture["unparseable"].append(f"{qtype} {name}")
+            return None
 
     mx = ask("MX", subject)
     if mx is not None:
@@ -565,4 +601,4 @@ def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: l
         keys = [_tags(r) for r in _txt(got[1]) if "p=" in r.replace(" ", "")]
         dkim[sel] = "absent" if not keys else ("revoked" if not keys[0].get("p") else "present")
     posture["dkim"] = dkim
-    return {"facts": [posture, *facts], "counts": {"questions": 4 + len(selectors), "unanswered": len(posture["unanswered"])}}
+    return {"facts": [posture, *facts], "counts": {"questions": 4 + len(selectors), "unanswered": len(posture["unanswered"]), "unparseable": len(posture["unparseable"])}}

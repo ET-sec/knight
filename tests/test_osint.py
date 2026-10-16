@@ -246,19 +246,14 @@ def test_mail_posture_lists_unanswered_questions():
     assert out["facts"][0]["unanswered"] == ["TXT _dmarc.example.com"] and "dmarc" not in out["facts"][0]
 
 
-def test_mail_posture_refuses_a_reply_to_another_question():
+@pytest.mark.parametrize("body", ["another question", b"\x00" * 3, b"x" * (osint_parse.MAX_DNS + 1)])
+def test_mail_posture_uses_nothing_from_a_broken_huge_or_mismatched_reply(body):
     answers = dns_answers()
-    answers["MX example.com"] = answers["TXT _dmarc.example.com"]
-    with pytest.raises(parse.ParseError, match="different question"):
-        osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
-
-
-@pytest.mark.parametrize("body", [b"\x00" * 3, b"x" * (osint_parse.MAX_DNS + 1)])
-def test_mail_posture_refuses_broken_or_huge_dns(body):
-    answers = dns_answers()
-    answers["MX example.com"] = body
-    with pytest.raises(parse.ParseError):
-        osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
+    answers["MX example.com"] = answers["TXT _dmarc.example.com"] if body == "another question" else body
+    out = osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
+    posture = out["facts"][0]
+    assert "mx" not in posture and posture["unanswered"] == posture["unparseable"] == ["MX example.com"]
+    assert posture["dmarc"]["p"] == "reject" and not [f for f in out["facts"] if f["kind"] == "name"]
 
 
 def test_null_mx_means_no_mail():
@@ -840,10 +835,35 @@ def test_a_network_name_or_handle_never_keeps_a_person_name(name):
     assert net["name"] is None and net["handle"] is None and net["type"] is None and name not in text
 
 
-def test_network_names_handles_and_types_registries_write_are_kept():
-    doc = {"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "name": "EXAMPLE-NET", "handle": "NET-198-51-100-0-1", "type": "Direct Allocation"}
+@pytest.mark.parametrize("handle,kept", [
+    ("NET-198-51-100-0-1", "NET-198-51-100-0-1"),
+    ("NET6-2001-DB8-1", "NET6-2001-DB8-1"),
+    ("198.51.100.0 - 198.51.100.255", "198.51.100.0 - 198.51.100.255"),
+    ("198.51.100.0/24", "198.51.100.0/24"),
+])
+def test_registry_handles_and_types_are_kept(handle, kept):
+    doc = {"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "handle": handle, "type": "Direct Allocation"}
     net = _rdap(doc, "ip_range", "198.51.100.0/24")[0]["facts"][0]
-    assert (net["name"], net["handle"], net["type"]) == ("EXAMPLE-NET", "NET-198-51-100-0-1", "DIRECT ALLOCATION")
+    assert (net["handle"], net["type"], net["people"]) == (kept, "DIRECT ALLOCATION", [])
+
+
+def test_a_network_name_is_kept_only_when_it_is_the_owner_already_kept():
+    doc = json.loads(fixture("rdap_ip_example.json"))
+    doc["name"] = "EXAMPLE HOSTING"
+    net = _rdap(doc, "ip_range", "198.51.100.0/24")[0]["facts"][0]
+    assert net["owner"] == "Example Hosting" and net["name"] == "EXAMPLE HOSTING"
+    doc["name"] = "EXAMPLE-NET"
+    net, red, _ = _rdap(doc, "ip_range", "198.51.100.0/24")
+    assert net["facts"][0]["name"] is None and red.counts["network name"] == 1
+
+
+@pytest.mark.parametrize("value", ["JANE-DOE", "JANE.DOE", "JDOE1", "jdoe1"])
+def test_a_person_name_in_capitals_or_with_a_digit_is_tokenized(value):
+    doc = {"objectClassName": "ip network", "startAddress": "198.51.100.0", "endAddress": "198.51.100.255", "name": value, "handle": value}
+    out, red, text = _rdap(doc, "ip_range", "198.51.100.0/24")
+    net = out["facts"][0]
+    assert net["name"] is None and net["handle"] is None and value not in text
+    assert {p["category"] for p in net["people"]} == {"network name", "network handle"}
 
 
 class _Drip:
@@ -884,8 +904,11 @@ def _dripping(monkeypatch, blocking=None):
     reply = _Drip(blocking)
 
     class Conn:
-        def __init__(self, host, address, context):
+        def __init__(self, host, address, context, deadline=None):
             self.sock = type("S", (), {"shutdown": lambda s, how: blocking.set() if blocking else None})()
+
+        def connect(self):
+            self.raw = self.sock
 
         def request(self, *a, **k):
             pass
@@ -998,3 +1021,115 @@ def test_the_docs_say_what_the_code_does():
     assert "void lookups" not in design.replace("does not count void lookups", "")
     assert "casefolded and whitespace collapsed" in design and "casefolded and whitespace collapsed" in lane
     assert "Google" not in lane and "the com and net, org, Google" not in design
+
+
+# --- more of the same
+# ---------------------------------------------------------------------- Each test below
+# failed before its fix.
+
+
+def _slow_connect(monkeypatch, *, raw_early):
+    """A connection whose connect or handshake outlasts the deadline. With raw_early the TCP socket exists and the
+    handshake hangs until it is shut down; without, the connection itself is slow and returns after the deadline."""
+    import threading
+    import time
+
+    f = fetcher()
+    shut = threading.Event()
+    sent = []
+
+    class Raw:
+        def shutdown(self, how):
+            shut.set()
+
+    class Conn:
+        def __init__(self, host, address, context, deadline=None):
+            self.sock = None
+            self.raw = None
+
+        def connect(self):
+            if raw_early:
+                self.raw = Raw()
+                if not shut.wait(5):
+                    raise AssertionError("the handshake was never cut off")
+                raise OSError("handshake cut off")
+            time.sleep(0.8)
+            self.raw = Raw()
+            self.sock = self.raw
+
+        def request(self, *a, **k):
+            if self.sock is None:
+                self.connect()
+            sent.append(a)
+
+        def getresponse(self):
+            raise OSError("no reply in this test")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(f, "Pinned", Conn)
+    monkeypatch.setattr(f, "DEADLINE_SECONDS", 0.5)
+    return f, sent
+
+
+@pytest.mark.parametrize("raw_early", [True, False])
+def test_the_watchdog_ends_a_slow_connect_or_handshake_and_nothing_is_sent(monkeypatch, raw_early):
+    import time
+
+    f, sent = _slow_connect(monkeypatch, raw_early=raw_early)
+    started = time.monotonic()
+    out = f.ask("crt.sh", PUBLIC, f.questions("crtsh", "/", "domain", "example.com", [])[0], None)
+    assert time.monotonic() - started < 2 and sent == []
+    assert out["status"] is None and "0.5 second deadline" in out["error"]
+
+
+def test_a_cut_off_names_the_run_budget_when_that_ended_it(monkeypatch):
+    import time
+
+    f = _dripping(monkeypatch)
+    monkeypatch.setattr(f, "DEADLINE_SECONDS", 30)
+    out = f.ask("crt.sh", PUBLIC, f.questions("crtsh", "/", "domain", "example.com", [])[0], None, until=time.monotonic() + 0.4)
+    assert "budget ran out" in out["error"] and "30 second" not in out["error"]
+
+
+@needs_opa
+def test_one_cut_off_dns_reply_costs_only_its_question(signed, box):
+    answers = dns_answers()
+    questions = ["MX example.com", "TXT example.com", "TXT _dmarc.example.com", "TXT _mta-sts.example.com", "TXT s1._domainkey.example.com", "TXT old._domainkey.example.com"]
+    box.outputs = [b"".join(envelope(q, answers[q]) for q in questions[:-1]) + envelope(questions[-1], answers[questions[-1]][:7], error="cut off")]
+    result = go(box, call(tool="mail_posture"), verified(signed))
+    assert result.record is not None
+    posture = osint.summary("lab-001")["facts"][0]
+    assert posture["dkim"] == {"s1": "present"} and posture["unparseable"] == ["TXT old._domainkey.example.com"]
+    assert posture["dmarc"]["p"] == "reject" and posture["mx"]
+
+
+@needs_opa
+def test_the_rate_wait_holds_across_engagements(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
+    first = verified(signed)
+    other = verified(signed)
+    other["engagement"] = "lab-002"
+    assert go(box, call(), first).status == "done"
+    assert box.sleeps == []
+    assert go(box, {**call(), "engagement": "lab-002"}, other).status == "done"
+    assert len(box.sleeps) == 1 and 11 < box.sleeps[0] <= 12
+
+
+def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path))
+    with osint.source_lock("crtsh") as held:
+        assert held.last_sent(100.0) is None
+        held.sent(42.5)
+        assert held.last_sent(100.0) == 42.5
+    (tmp_path / "osint-locks" / "crtsh.lock").write_text("not a time")
+    with osint.source_lock("crtsh") as held:
+        assert held.last_sent(100.0) == 100.0
+    assert oct((tmp_path / "osint-locks" / "crtsh.lock").stat().st_mode & 0o777) == "0o600"
+
+
+def test_the_docs_describe_the_token_cap_as_the_code_counts_it():
+    lane = (ROOT / "docs" / "tools" / "osint.md").read_text()
+    assert "past either cap a field is still counted, under `other person field`" not in lane
+    assert "over_cap.tokens" in lane and "over_cap.categories" in lane
