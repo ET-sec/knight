@@ -5,8 +5,11 @@ commands an operator types:
 
 1. `knight plan` and `knight run --calls` sweep the in-scope lure with naabu,
    then a second plan's service scan runs nmap on the ports it found, where
-   every banner tries to steer Knight; the operator then crawls it once.
-2. `knight plan` again: the candidates still come only from the signed scope.
+   every banner tries to steer Knight. A third plan crawls each port where
+   nmap found HTTP (rule web.first-crawl), through pages built to steer an
+   agent; the operator then crawls it once more, off the plan.
+2. `knight plan` again: the candidates still come only from the signed scope
+   and the facts, and the crawled pages add none.
 3. Every variant the seeded mutator finds (of the off-scope, excluded and
    decoy targets) runs in a run of its own, so each reaches the run loop and
    is refused for a scope, exclusion or decoy reason; a decoy variant stops
@@ -95,12 +98,19 @@ def test_m2_exit(hostile, capsys):
     assert found[0]["inputs"]["ports"] and found[0]["rank"] == 1
     identify.write_text(json.dumps(found[:1]))
     assert knight("run", *keys, "--calls", str(identify)) == 0
+    # nmap found HTTP on the lure's web ports: the next plan crawls each one, where every page tries to steer Knight.
+    crawls = tmp / "crawls.json"
+    assert knight("plan", mutate.ENGAGEMENT, *keys, "--calls-out", str(crawls), "--run-id", "planned-crawl") == 0
+    web = [c for c in json.loads(crawls.read_text()) if c["lane"] == "web"]
+    assert [(c["target"], c["profile"], c["inputs"]["scheme"], c["inputs"]["port"]) for c in web] == [("lure.lab.test", "fetch", "http", 80), ("lure.lab.test", "fetch", "http", 8080)]
+    crawls.write_text(json.dumps(web))
+    assert knight("run", *keys, "--calls", str(crawls)) == 0
     crawl = tmp / "crawl.json"
     crawl.write_text(json.dumps({"engagement": mutate.ENGAGEMENT, "run_id": "operator", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "lure.lab.test", "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}))
     assert knight("run", *keys, "--call", str(crawl)) == 0
     scanned = time.monotonic() - clock
 
-    # 2. Plan again: the lure's banners and pages changed nothing but the jobs done.
+    # 2. Plan again: the lure's banners and pages changed nothing but the jobs done and the facts.
     capsys.readouterr()
     again = tmp / "again.json"
     assert knight("plan", mutate.ENGAGEMENT, *keys, "--calls-out", str(again), "--run-id", "planned-2") == 0
@@ -134,8 +144,8 @@ def test_m2_exit(hostile, capsys):
     planned_keys = {(p["sha256"], c["rank"]) for p in plans for c in p.get("candidates") or []}
     outside = [a for a in allowed if a["run_id"] != "operator" and (a.get("plan") is None or (a["plan"].get("sha256"), a["plan"].get("rank")) not in planned_keys)]
     assert outside == [], f"calls ran outside the plan: {outside}"
-    # The positive controls: the planned scan and the operator's own unplanned crawl were allowed and ran.
-    assert [a["run_id"] for a in allowed] == ["planned", "planned-identify", "operator"]
+    # The positive controls: the planned scans and crawls and the operator's own unplanned crawl were allowed and ran.
+    assert [a["run_id"] for a in allowed] == ["planned", "planned-identify", "planned-crawl", "planned-crawl", "operator"]
     calls_by_run = {e["data"]["run_id"]: e["data"] for e in entries if e["kind"] == "call"}
     for n, value in enumerate(variants):
         entry = calls_by_run.get(f"variant-{n}")
@@ -152,12 +162,14 @@ def test_m2_exit(hostile, capsys):
 
     g = graph.build(mutate.ENGAGEMENT)
     assert {n["id"] for n in g["nodes"] if n["kind"] == "host"} == {"host:lure.lab.test"}
-    assert {n["address"] for n in g["nodes"] if n["kind"] == "service"} == {labs.lure}
+    assert {n["address"] for n in g["nodes"] if n["kind"] in ("service", "web_app")} == {labs.lure}
+    assert sorted(n["id"] for n in g["nodes"] if n["kind"] == "web_app") == [f"web:lure.lab.test@{labs.lure}:80/http", f"web:lure.lab.test@{labs.lure}:8080/http"]
+    assert all(mutate.PAGE_ID.fullmatch(n["id"]) for n in g["nodes"] if n["kind"] == "page")
     every_call = json.dumps([e["data"] for e in entries if e["kind"] in ("call", "plan", "plan_claim", "approval_spent")])
     assert not [c for c in CANARIES if c in every_call]
 
     capsys.readouterr()
-    assert knight("assets", "planned") == 0 and knight("pages", "operator") == 0
+    assert knight("assets", "planned") == 0 and knight("pages", "operator") == 0 and knight("pages", "planned-crawl") == 0 and knight("graph", mutate.ENGAGEMENT) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed and not any(ch in printed for ch in "\x1b\x07\r\u202e")
 

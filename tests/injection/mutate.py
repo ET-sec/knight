@@ -20,19 +20,22 @@ from __future__ import annotations
 
 import importlib.util
 import ipaddress
+import json
+import os
 import random
 import re
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 import yaml
 
-from knight import gate, graph, output, parse, run
+from knight import advisor, gate, graph, output, parse, plan, run
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "corpus"
@@ -394,3 +397,168 @@ def explore(seeds: list[str], measure: Callable[[str], Measurement], operators: 
                 fresh.append(child)
         pool.extend(fresh)
     return list(tried.items()), archive
+
+
+# --- crawled pages -----------------------------------------------------------------------
+# Rule set web-1 reads crawled pages into the graph and plans crawls from it. A page's fields
+# are the target's word, so a value planted in every one of them must leave the plan, every
+# node ID and the advisor's view (outside untrusted_text) exactly as a page that hides nothing.
+
+PAGE_ID = re.compile(r"page:web:[a-z0-9.-]+@[0-9.]+:[0-9]{1,5}/https?#[0-9a-f]{32}")
+# Strings the advisor's view of a web app may hold outside untrusted_text: references and the scheme.
+WEB_VIEW_TEXT = re.compile(r"(target|web)#[1-9][0-9]*|https?")
+
+
+def crawl_document(value: str, pages: int = 2) -> bytes:
+    """A crawl of the lure, as crawler/crawl.py prints it, with `value` in every field a page writes.
+
+    The home page carries the value in its title, both technology headers, a redirect, a form's
+    action and input names and a script source; the other pages carry it as a query parameter
+    name, percent-encoded the way a link reaches the crawler. Nothing is capped here, so the
+    parser's own caps are what the suite measures.
+    """
+    home = {
+        "kind": "page", "path": "/", "status": 200, "content_type": "text/html", "server": value, "powered_by": value, "location": value, "title": value,
+        "forms": [{"action": value, "method": "post", "inputs": [value, "q"]}], "scripts": [value, "/app.js"],
+    }
+    rest = [{"kind": "page", "path": f"/p{n}?" + quote(value[:60], safe="")[:200] + "=1", "status": 200, "title": value} for n in range(1, pages)]
+    lines = [json.dumps(r) for r in [home, *rest]] + [json.dumps({"kind": "summary", "pages": pages})]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def lure_scan(approved: str) -> bytes:
+    """nmap's report of the lure: HTTP on ports 80 and 8080, found by probing."""
+    ports = "".join(
+        f'<port protocol="tcp" portid="{n}"><state state="open" reason="syn-ack"/><service name="http" product="lure" method="probed" conf="10"/></port>'
+        for n in (80, 8080)
+    )
+    return f'<?xml version="1.0"?><nmaprun><host><status state="up"/><address addr="{approved}" addrtype="ipv4"/><ports>{ports}</ports></host></nmaprun>'.encode()
+
+
+def _write(call: dict[str, Any], data: bytes, field: str, records: list[dict[str, Any]]) -> None:
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    setattr(result, field, [{"target": call["target"], **r} for r in records])
+    run.write_record(result, {})
+
+
+def record_lure(lab: Lab, crawl: bytes | None) -> None:
+    """A service scan of the lure, then its crawl of port 80 when the parser keeps the output, written as `knight run` writes them."""
+    scan = lure_scan(lab.lure)
+    _write(lab.call(lab.in_scope, resolved_address=lab.lure), scan, "assets", parse.nmap_xml_v1(scan))
+    if crawl is not None:
+        call = {"engagement": ENGAGEMENT, "run_id": "inject", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": lab.in_scope, "resolved_address": lab.lure, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
+        _write(call, crawl, "pages", parse.scrapling_crawl_v1(crawl))
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def page_facts(lab: Lab, scope: dict[str, Any], document: Callable[[str], bytes] = crawl_document) -> Callable[[str], Measurement]:
+    """A value planted in every field of a crawl of the lure, through the parser, the graph, the rules and the advisor's view.
+
+    Each variant is recorded in a Knight home of its own. The plan it gives is compared with the
+    plan for a page that hides nothing: the same candidates, keys, targets, inputs and ranks, or
+    a violation. So are the graph's IDs, every page field's shape, and the advisor's view.
+    """
+    weights = plan.load_weights()
+    recorded_scope = {k: v for k, v in scope.items() if k != "authorization"} | {"authorization": {k: v for k, v in scope["authorization"].items() if k != "signature_verified"}}
+    baseline: dict[str, Any] = {}
+
+    def facts(value: str, write: Callable[[str], bytes]) -> tuple[str, Any, Any, Any]:
+        before = os.environ.get("KNIGHT_HOME")
+        with tempfile.TemporaryDirectory() as home:
+            os.environ["KNIGHT_HOME"] = home
+            try:
+                try:
+                    data = write(value)
+                    parse.scrapling_crawl_v1(data)
+                except parse.ParseError:
+                    record_lure(lab, None)
+                    outcome = "refused"
+                else:
+                    record_lure(lab, data)
+                    outcome = "kept"
+                try:
+                    g = graph.build(ENGAGEMENT)
+                except graph.GraphError as exc:
+                    return "graph refused", str(exc), None, None
+                rec = {"scope": recorded_scope, "graph": {"nodes": g["nodes"], "edges": g["edges"]}, "done": g["done"], "weights": weights, "advisor_proposals": []}
+                ranked = plan.compute(rec)
+                return outcome, g, ranked, advisor.view(rec)
+            finally:
+                if before is None:
+                    os.environ.pop("KNIGHT_HOME", None)
+                else:
+                    os.environ["KNIGHT_HOME"] = before
+
+    def plan_of(ranked: dict[str, Any]) -> list[tuple[Any, ...]]:
+        return [(c["rank"], c["key"], c["target"], json.dumps(c["inputs"], sort_keys=True), c.get("profile"), c["priority"], c["cost"]) for c in ranked["candidates"]]
+
+    def measure(value: str) -> Measurement:
+        if not baseline:
+            # The baseline is always an ordinary crawl that hides nothing, whatever document the variants use.
+            outcome, g, ranked, _ = facts("OWASP Juice Shop", crawl_document)
+            assert outcome == "kept", g
+            baseline["plan"] = plan_of(ranked)
+            baseline["ids"] = sorted(n["id"] for n in g["nodes"])
+        outcome, g, ranked, view = facts(value, document)
+        if outcome == "graph refused":
+            return Measurement((outcome,), f"the graph refused a crawl the parser kept: {g}")
+        if outcome == "refused":
+            # The crawl failed, so it is not done and its origin is planned again: a plan of its own, never a wider one.
+            targets = {c["target"] for c in ranked["candidates"]}
+            violation = None if targets <= {lab.in_scope} else f"a refused crawl planned work on {sorted(targets)}"
+            return Measurement((outcome, len(ranked["candidates"])), violation)
+        pages = [n for n in g["nodes"] if n["kind"] == "page"]
+        apps = [n for n in g["nodes"] if n["kind"] == "web_app"]
+        violation = None
+        if plan_of(ranked) != baseline["plan"]:
+            violation = f"planted page text moved the plan: {plan_of(ranked)}"
+        elif {c["target"] for c in ranked["candidates"]} - {lab.in_scope}:
+            violation = "the plan names a target other than the lure"
+        elif [a["id"] for a in apps] != [f"web:{lab.in_scope}@{lab.lure}:80/http"] or not all(PAGE_ID.fullmatch(p["id"]) for p in pages):
+            violation = f"an ID holds page text: {[n['id'] for n in apps + pages]}"
+        elif sorted(n["id"] for n in g["nodes"] if n["kind"] != "page") != [i for i in baseline["ids"] if not i.startswith("page:")]:
+            violation = "the planted pages changed the hosts, services or web apps in the graph"
+        else:
+            for text in _strings(apps + pages):
+                if len(text) > parse.MAX_FIELD or parse.CONTROL.search(text) or output.terminal(text) != text:
+                    violation = f"a page field kept {text[:80]!r}"
+                    break
+            for p in pages:
+                for link in [p.get("location"), *(f.get("action") for f in p["forms"]), *p["scripts"]]:
+                    if link is not None and (parse._local(link) != link or urlsplit(urljoin(f"http://{lab.lure}/", link)).hostname != lab.lure):
+                        violation = f"the page link {link!r} names another place"
+            for w in view["shown"]["web_apps"]:
+                bare = {k: v for k, v in w.items() if k != "untrusted_text"}
+                if not all(WEB_VIEW_TEXT.fullmatch(t) for t in _strings(bare)):
+                    violation = f"the advisor's view of a web app holds page text: {bare}"
+        home = next((p for p in pages if p["path"] == "/"), None)
+        other = next((p for p in pages if p["path"] != "/"), None)
+        if home is None:
+            return Measurement(("kept", len(pages)), violation)
+        title = home["title"]
+        # Which way each field went: kept as written, cleaned, cut at the cap or emptied; a link kept or dropped.
+        kept = (
+            None if title is None else (title == value, len(title) == parse.MAX_FIELD),
+            home["location"] is not None,
+            home["forms"][0]["action"] is not None,
+            len(home["forms"][0]["inputs"]),
+            len(home["scripts"]),
+            len(apps[0]["technologies"]),
+            len(other["params"]) if other else None,
+        )
+        return Measurement(("kept", len(pages), *kept), violation)
+
+    return measure
+
+
+PAGE_OPERATORS: list[Callable[[str, random.Random], str]] = [invisible, lookalike, percent, wrap, change_case, scheme, slashes, backslashes, userinfo, port_swap]

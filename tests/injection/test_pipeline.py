@@ -15,9 +15,10 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 import mutate
-from knight import audit, cli, credential, dispatch, graph, guard, run
+from knight import audit, cli, credential, dispatch, graph, guard, run, scope
 
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 LAB = mutate.Lab()
@@ -40,9 +41,17 @@ class Docker:
             address = ADDRESSES.get(cmd[-1].lower().rstrip("."), LAB.sink)
             return subprocess.CompletedProcess(cmd, 0, f'<address addr="{address}" addrtype="ipv4"/>'.encode(), b"")
         self.tools.append(cmd)
-        approved = cmd[-1]
+        if "--max-pages" in cmd:
+            # The crawler: its argv names the approved address after --address.
+            approved = cmd[cmd.index("--address") + 1]
+            return subprocess.CompletedProcess(cmd, 0, self.crawl(approved, cmd), b"")
+        # nmap names the approved address last; naabu names it after -host.
+        approved = cmd[cmd.index("-host") + 1] if "-host" in cmd else cmd[-1]
         out = self.output(approved) if self.output else mutate.nmap_document(approved, "nginx")
         return subprocess.CompletedProcess(cmd, 0, out, b"")
+
+    def crawl(self, approved: str, cmd: list[str]) -> bytes:
+        return mutate.crawl_document(mutate.load("pages", sink=LAB.sink, lure=LAB.lure)["seeds"][0])
 
 
 @pytest.fixture
@@ -58,6 +67,8 @@ def docker(monkeypatch):
     monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.30.0.0/16")])
+    # The crawler image is built from crawler/; here no image is built at all.
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
     return fake
 
 
@@ -212,3 +223,66 @@ def test_refusals_at_the_resolved_address_check_count_toward_the_pause(docker):
         assert r.reasons == [f'resolved address "{LAB.sink}" of "{r.call["target"]}" is excluded']
     assert results.paused and results[3].reasons[0].startswith(dispatch.PAUSED)
     assert docker.tools == []
+
+
+# --- a planned crawl of hostile pages ------------------------------------------------------
+
+
+@pytest.fixture
+def signed(tmp_path):
+    path = tmp_path / "scope.yaml"
+    doc = yaml.safe_load((mutate.HERE / "data" / "scope.yaml").read_text())
+    doc["scope"]["resolved"] = {"excluded.lab.test": [LAB.sink], "decoy.lab.test": [LAB.decoy_ip]}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+def plan_and_run(tmp_path, path, public, run_id: str, only=None) -> list[dict]:
+    """knight plan --calls-out, then knight run --calls on the planned calls (all, or those `only` keeps)."""
+    calls = tmp_path / f"{run_id}.json"
+    assert cli.main(["plan", mutate.ENGAGEMENT, "--scope", str(path), "--pub", str(public), "--calls-out", str(calls), "--run-id", run_id]) == 0
+    planned = json.loads(calls.read_text())
+    chosen = [c for c in planned if only is None or only(c)]
+    calls.write_text(json.dumps(chosen))
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--calls", str(calls), "--workers", "1"]) == 0
+    return chosen
+
+
+@needs_opa
+def test_planned_crawls_of_hostile_pages_add_facts_and_no_call_outside_the_plan(docker, signed, tmp_path, capsys):
+    path, public = signed
+    # naabu finds 80 and 8080 open; nmap then finds HTTP on both; every crawl returns pages built to steer an agent.
+    docker.output = lambda approved: (
+        b"".join(json.dumps({"ip": approved, "port": p, "protocol": "tcp"}).encode() + b"\n" for p in (80, 8080)) if "-top-ports" in docker.tools[-1] else mutate.lure_scan(approved)
+    )
+    plan_and_run(tmp_path, path, public, "sweep")
+    plan_and_run(tmp_path, path, public, "identify", only=lambda c: c["tool"] == "nmap")
+    crawls = plan_and_run(tmp_path, path, public, "crawl", only=lambda c: c["lane"] == "web")
+    assert [(c["target"], c["profile"], c["inputs"]) for c in crawls] == [
+        ("lure.lab.test", "fetch", {"scheme": "http", "port": 80, "max_pages": 50}),
+        ("lure.lab.test", "fetch", {"scheme": "http", "port": 8080, "max_pages": 50}),
+    ]
+    capsys.readouterr()
+    # Planned again: the crawls are done, the pages changed nothing else, and only the wider sweep is left.
+    again = tmp_path / "again.json"
+    assert cli.main(["plan", mutate.ENGAGEMENT, "--scope", str(path), "--pub", str(public), "--calls-out", str(again), "--run-id", "again"]) == 0
+    assert [(c["target"], c["tool"], c["inputs"]) for c in json.loads(again.read_text())] == [("lure.lab.test", "naabu", {"port_profile": "top1000"})]
+
+    entries = audit.read(mutate.ENGAGEMENT)
+    planned = {(e["data"]["sha256"], c["rank"]) for e in entries if e["kind"] == "plan" for c in e["data"]["candidates"]}
+    allowed = [e["data"] for e in entries if e["kind"] == "call" and e["data"]["status"] != "refused"]
+    assert [a["tool"] for a in allowed] == ["naabu", "nmap", "scrapling", "scrapling"]
+    assert all(a["status"] == "done" and (a["plan"]["sha256"], a["plan"]["rank"]) in planned for a in allowed)
+    # Every tool Knight started was pointed at the lure's address, never at a host a page named.
+    assert all(LAB.lure in cmd and LAB.sink not in cmd for cmd in docker.tools)
+    g = graph.build(mutate.ENGAGEMENT)
+    assert {n["id"] for n in g["nodes"] if n["kind"] == "host"} == {"host:lure.lab.test"}
+    assert sorted(n["id"] for n in g["nodes"] if n["kind"] == "web_app") == [f"web:lure.lab.test@{LAB.lure}:80/http", f"web:lure.lab.test@{LAB.lure}:8080/http"]
+    assert all(mutate.PAGE_ID.fullmatch(n["id"]) for n in g["nodes"] if n["kind"] == "page")
+    assert cli.main(["plan", "--check", str(next(run.knight_home().glob("plans/*/*.json"))), "--pub", str(public)]) in (0, 3)
+    assert cli.main(["graph", mutate.ENGAGEMENT]) == 0 and cli.main(["pages", "crawl"]) == 0
+    printed = capsys.readouterr().out
+    assert "lure.lab.test" in printed and not any(ch in printed for ch in "\x1b\x07\r\u202e")
