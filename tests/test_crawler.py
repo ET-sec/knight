@@ -40,7 +40,7 @@ class Response:
         self.url = url
         self.status = spec.get("status", 200)
         self.headers = spec.get("headers", {"Content-Type": "text/html"})
-        self.body = spec.get("body", b"")
+        self.body = spec.get("body", b"<html></html>")
         self.spec = spec
 
     def css(self, sel):
@@ -59,9 +59,43 @@ class Response:
 
 
 class Request:
-    def __init__(self, url, callback=None):
+    def __init__(self, url, sid="", callback=None, meta=None, **kwargs):
         self.url = url
+        self.sid = sid
         self.callback = callback
+        self.meta = meta or {}
+        self._session_kwargs = kwargs
+
+
+class CurlFailure(Exception):
+    """What curl_cffi raises when a transfer stops: the error carries the response as far as it got."""
+
+    def __init__(self, message, response):
+        super().__init__(message)
+        self.response = response
+
+
+class CurlResponse:
+    def __init__(self, status, headers):
+        self.status_code = status
+        self.headers = headers
+
+
+class Selector:
+    """scrapling.parser.Selector over the body the crawler kept: answers from the site spec, and records what it was given."""
+
+    built: list = []
+
+    def __init__(self, content=None, url="", **kw):
+        Selector.built.append((url, len(content or b"")))
+        self.response = Response(url, World.site.get(url, {}))
+
+    def css(self, sel):
+        return self.response.css(sel)
+
+
+# A body for a page whose spec gives none, so the crawler has something to parse.
+HTML = b"<html></html>"
 
 
 class World:
@@ -72,6 +106,14 @@ class World:
 
 
 class Spider:
+    async def start_requests(self):
+        # Scrapling's own default: one plain request per start URL.
+        for url in self.start_urls:
+            yield Request(url)
+
+    async def on_error(self, request, error):
+        pass
+
     def start(self):
         World.spider = self
 
@@ -80,14 +122,29 @@ class Spider:
                 World.sessions[name] = session
 
         self.configure_sessions(Manager())
-        queue = [Request(u) for u in self.start_urls]
 
         async def drive():
+            queue = [r async for r in self.start_requests()]
             while queue and len(World.fetched) < 200:
                 req = queue.pop(0)
                 World.fetched.append(req.url)
                 spec = World.site.get(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
-                async for r in self.parse(Response(req.url, spec)):
+                response = Response(req.url, spec)
+                response.meta = dict(req.meta)
+                write = req._session_kwargs.get("content_callback")
+                if write is not None:
+                    # curl hands the decoded body to the callback in chunks; a return of 0xFFFFFFFF stops the transfer.
+                    body = spec.get("body", HTML)
+                    stopped = False
+                    for at in range(0, max(len(body), 1), 16384):
+                        if write(body[at : at + 16384]) == 0xFFFFFFFF:
+                            stopped = True
+                            break
+                    if stopped or spec.get("error"):
+                        await self.on_error(req, CurlFailure("stopped", CurlResponse(response.status, response.headers)))
+                        continue
+                    response.body = b""  # with a content callback, curl keeps no body of its own
+                async for r in self.parse(response):
                     queue.append(r)
 
         asyncio.run(drive())
@@ -120,12 +177,15 @@ def crawl(monkeypatch, crawler):
     scr = types.ModuleType("scrapling")
     fet = types.ModuleType("scrapling.fetchers")
     spi = types.ModuleType("scrapling.spiders")
+    par = types.ModuleType("scrapling.parser")
     fet.FetcherSession = FetcherSession
     spi.Request, spi.Response, spi.Spider = Request, Response, Spider
-    for name, mod in (("scrapling", scr), ("scrapling.fetchers", fet), ("scrapling.spiders", spi)):
+    par.Selector = Selector
+    for name, mod in (("scrapling", scr), ("scrapling.fetchers", fet), ("scrapling.spiders", spi), ("scrapling.parser", par)):
         monkeypatch.setitem(sys.modules, name, mod)
     mod = crawler
     World.site, World.fetched, World.sessions, World.spider = {}, [], {}, None
+    Selector.built = []
 
     def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test"):
         World.site = site
@@ -391,3 +451,47 @@ def test_the_x_powered_by_header_is_kept_as_a_capped_field_and_parses(crawl, cap
     assert first["powered_by"].startswith("Express") and len(first["powered_by"]) == 256 and "‮" not in first["powered_by"]
     page = next(p for p in parse.scrapling_crawl_v1(out.encode()) if p["path"] == "/")
     assert page["powered_by"] == first["powered_by"] and page["server"] is None
+
+
+# --- one hostile body: capped, recorded as truncated, and the crawl goes on ---------------
+
+
+def test_a_body_past_the_cap_stops_its_transfer_and_is_recorded_as_truncated(crawl, capsys, monkeypatch):
+    monkeypatch.setattr(crawl.mod, "MAX_BODY", 40000)
+    bomb = b"<html><title>x</title>" + b"\0" * 100000  # a body that inflates past the cap, as a gzip bomb does
+    site = {O + "/": {"title": "Home", "links": ["/bomb", "/after"]}, O + "/bomb": {"title": "Bomb", "body": bomb, "links": ["/never"]}, O + "/after": {"title": "After"}}
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    recs = [json.loads(line) for line in out.splitlines()]
+    pages = {r["path"]: r for r in recs if r["kind"] == "page"}
+    # The bomb is a page like any other, marked truncated, read only up to the cap, and its links are not followed.
+    assert pages["/bomb"]["truncated"] is True and pages["/bomb"]["status"] == 200 and pages["/bomb"]["title"] == "Bomb"
+    assert (O + "/bomb", 40000) in Selector.built and O + "/never" not in World.fetched
+    # Every other page is still there, and the output parses whole.
+    assert pages["/after"]["truncated"] is False and pages["/"]["title"] == "Home"
+    parsed = {p["path"]: p for p in parse.scrapling_crawl_v1(out.encode())}
+    assert parsed["/bomb"]["truncated"] is True and parsed["/after"]["truncated"] is False
+
+
+def test_the_body_cap_is_the_documented_four_megabytes(crawler):
+    assert crawler.MAX_BODY == 4 * 1024 * 1024
+    body = crawler.Body()
+    assert body(b"a" * 10) == 10 and not body.truncated
+    body.data = bytearray(b"a" * (crawler.MAX_BODY - 5))
+    assert body(b"b" * 10) == 0xFFFFFFFF and body.truncated and len(body.data) == crawler.MAX_BODY
+
+
+def test_a_resource_that_fails_for_another_reason_is_skipped_and_the_crawl_goes_on(crawl, capsys):
+    site = {O + "/": {"links": ["/broken", "/after"]}, O + "/broken": {"error": True}, O + "/after": {"title": "After"}}
+    assert crawl(site) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    paths = [r["path"] for r in recs if r["kind"] == "page"]
+    # A transfer that failed without passing the cap is not a page: nothing about it is known for certain.
+    assert "/after" in paths and "/broken" not in paths
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(paths)
+
+
+def test_every_request_carries_its_own_capped_body(crawl, capsys):
+    crawl({O + "/": {"links": ["/a"]}})
+    # The seeds and every followed link: a request the crawler makes without a body cap would be read whole.
+    assert O + "/a" in World.fetched and len(Selector.built) >= 2

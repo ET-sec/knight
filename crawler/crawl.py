@@ -10,6 +10,13 @@ Scrapling does the fetching (its HTTP fetcher), the link following and the
 backoff: AutoThrottle slows the crawl down when the site answers slowly or
 starts blocking, and the crawl never sends faster than the scope's rate.
 
+Every response body is read through a cap: curl hands each decoded chunk to
+`Body`, which keeps at most MAX_BODY bytes and stops the transfer past it, so
+a compressed body that inflates to gigabytes ends one request, never the
+crawl. That page is recorded with `truncated: true`, read up to the cap, and
+its links are not followed. A request that fails for any other reason is not
+recorded, and the crawl goes on.
+
 Output is JSON Lines on stdout, one record per fetched page, then one summary
 record. Every value is capped here and again by Knight's parser, which treats
 the whole output as untrusted. Logs go to stderr only.
@@ -29,6 +36,9 @@ MAX_FIELD = 256
 MAX_LIST = 64
 MAX_LINKS = 256  # links read from one page
 MAX_OUTPUT = 8 * 1024 * 1024  # bytes this crawler writes in all; it stops at the cap
+MAX_BODY = 4 * 1024 * 1024  # decoded bytes kept from one response; past it the transfer stops
+# What a curl write callback returns to stop the transfer (curl's CURL_WRITEFUNC_ERROR).
+STOP = 0xFFFFFFFF
 UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\u061c]")
 # The discovery files first: with one request at a time, the links they list are queued before the
 # home page's links can fill the request budget.
@@ -58,6 +68,23 @@ def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
     return path + (f"?{parts.query}" if parts.query else "")
 
 
+class Body:
+    """One response body, collected as curl decodes it. Past MAX_BODY it keeps the first MAX_BODY bytes and stops the transfer."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.truncated = False
+
+    def __call__(self, chunk: bytes) -> int:
+        room = MAX_BODY - len(self.data)
+        if len(chunk) > room:
+            self.data += chunk[: max(room, 0)]
+            self.truncated = True
+            return STOP
+        self.data += chunk
+        return len(chunk)
+
+
 def args() -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="crawl")
     p.add_argument("--address", required=True)
@@ -72,6 +99,7 @@ def args() -> argparse.Namespace:
 def main() -> int:
     # Imported here so the origin check can be tested without Scrapling installed.
     from scrapling.fetchers import FetcherSession
+    from scrapling.parser import Selector
     from scrapling.spiders import Request, Response, Spider
 
     a = args()
@@ -128,7 +156,7 @@ def main() -> int:
                     impersonate=None,
                     stealthy_headers=False,
                     # Compressed bodies stay allowed: asking for identity broke real servers (Juice Shop's /ftp
-                    # listing). A body that inflates past the container's memory limit ends this crawl, never Knight.
+                    # listing). Each request reads its body through a Body, so a body that inflates stops at MAX_BODY.
                     headers={"Host": host, "User-Agent": "knight-crawler (authorized security test)"},
                     verify=False,
                     follow_redirects=False,
@@ -137,61 +165,93 @@ def main() -> int:
                 ),
             )
 
+        def request(self, url: str) -> Request:
+            """A request whose body curl hands to a fresh Body, so no response is held past MAX_BODY."""
+            body = Body()
+            return Request(url, sid="default", callback=self.parse, meta={"knight_body": body}, content_callback=body)
+
+        async def start_requests(self):
+            for url in self.start_urls:
+                yield self.request(url)
+
         async def parse(self, response: Response):
-            nonlocal pages
-            path = same_origin(str(response.url))
-            if path is None or path in seen or pages >= a.max_pages:
-                return
-            seen.add(path)
-            pages += 1
-            headers = {k.lower(): v for k, v in (response.headers or {}).items()}
-            record = {
-                "kind": "page",
-                "path": cap(path),
-                "status": int(response.status),
-                "content_type": cap(headers.get("content-type")),
-                "server": cap(headers.get("server")),
-                "powered_by": cap(headers.get("x-powered-by")),
-                "location": cap(headers.get("location")),
-                "title": cap(response.css("title::text").get() if "html" in headers.get("content-type", "") else ""),
-                "forms": [],
-                "scripts": [],
-            }
-            links: list[str] = []
-            if "html" in headers.get("content-type", ""):
-                for form in response.css("form")[:MAX_LIST]:
-                    record["forms"].append({
-                        "action": cap(form.attrib.get("action")),
-                        "method": cap((form.attrib.get("method") or "get").lower()),
-                        "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
-                    })
-                record["scripts"] = [cap(s) for s in response.css("script::attr(src)").getall()[:MAX_LIST]]
-                links = (response.css("a::attr(href), link::attr(href)").getall() + record["scripts"])[:MAX_LINKS]
-            elif path == "/robots.txt" and response.status == 200:
-                for line in response.body.decode("utf-8", "replace").splitlines()[:MAX_LINKS]:
-                    key, _, value = line.partition(":")
-                    if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
-                        links.append(value.strip())
-            elif path == "/sitemap.xml" and response.status == 200:
-                links = response.css("loc::text").getall()[:MAX_LINKS]
-            if headers.get("location"):
-                links.append(headers["location"])
-            if not emit(record):
-                # The output budget is spent: record nothing more and queue nothing more.
-                pages -= 1
-                a.max_pages = 0
-                return
-            for link in links:
-                try:
-                    url = urljoin(origin + path, link.strip().split("#")[0])
-                except ValueError:
-                    continue
-                target = same_origin(url)
-                # max_pages bounds requests, not just records: every queued URL counts.
-                if target is None or target in seen or target in queued or len(queued) + 1 > a.max_pages:
-                    continue
-                queued.add(target)
-                yield Request(url, callback=self.parse)
+            body = (getattr(response, "meta", None) or {}).get("knight_body")
+            content = bytes(body.data) if isinstance(body, Body) else (response.body or b"")
+            for link in record(str(response.url), int(response.status), response.headers or {}, content, False):
+                yield self.request(link)
+
+        async def on_error(self, request, error: Exception) -> None:
+            # A body stopped at the cap is still a page: curl's error carries the status and headers it read.
+            body = request.meta.get("knight_body") if isinstance(getattr(request, "meta", None), dict) else None
+            answer = getattr(error, "response", None)
+            status = getattr(answer, "status_code", None)
+            if isinstance(body, Body) and body.truncated and type(status) is int and 100 <= status <= 599:
+                # Its links are not followed: on_error cannot queue requests, and a page cut short is not read for more.
+                record(request.url, status, getattr(answer, "headers", None) or {}, bytes(body.data), True)
+
+    def record(url: str, status: int, raw_headers, content: bytes, truncated: bool) -> list[str]:
+        """Record one page and return the same-origin URLs to queue next."""
+        nonlocal pages
+        path = same_origin(url)
+        if path is None or path in seen or pages >= a.max_pages:
+            return []
+        seen.add(path)
+        pages += 1
+        headers = {str(k).lower(): v for k, v in dict(raw_headers).items()}
+        html = "html" in str(headers.get("content-type", ""))
+        doc = Selector(content=content, url=url) if html and content else None
+        page = {
+            "kind": "page",
+            "path": cap(path),
+            "status": status,
+            "content_type": cap(headers.get("content-type")),
+            "server": cap(headers.get("server")),
+            "powered_by": cap(headers.get("x-powered-by")),
+            "location": cap(headers.get("location")),
+            "title": cap(doc.css("title::text").get() if doc is not None else ""),
+            "forms": [],
+            "scripts": [],
+            "truncated": truncated,
+        }
+        links: list[str] = []
+        if doc is not None:
+            for form in doc.css("form")[:MAX_LIST]:
+                page["forms"].append({
+                    "action": cap(form.attrib.get("action")),
+                    "method": cap((form.attrib.get("method") or "get").lower()),
+                    "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
+                })
+            page["scripts"] = [cap(s) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
+            links = (doc.css("a::attr(href), link::attr(href)").getall() + page["scripts"])[:MAX_LINKS]
+        elif path == "/robots.txt" and status == 200:
+            for line in content.decode("utf-8", "replace").splitlines()[:MAX_LINKS]:
+                key, _, value = line.partition(":")
+                if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
+                    links.append(value.strip())
+        elif path == "/sitemap.xml" and status == 200 and content:
+            links = Selector(content=content, url=url).css("loc::text").getall()[:MAX_LINKS]
+        if headers.get("location"):
+            links.append(str(headers["location"]))
+        if not emit(page):
+            # The output budget is spent: record nothing more and queue nothing more.
+            pages -= 1
+            a.max_pages = 0
+            return []
+        if truncated:
+            return []
+        out = []
+        for link in links:
+            try:
+                full = urljoin(origin + path, link.strip().split("#")[0])
+            except ValueError:
+                continue
+            target = same_origin(full)
+            # max_pages bounds requests, not just records: every queued URL counts.
+            if target is None or target in seen or target in queued or len(queued) + 1 > a.max_pages:
+                continue
+            queued.add(target)
+            out.append(full)
+        return out
 
     queued.update(s for s in SEEDS[: a.max_pages])
     Crawl().start()

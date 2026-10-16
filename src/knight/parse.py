@@ -186,6 +186,9 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
             raise ParseError(f"crawl line {n}: path is not an absolute printable path")
         if type(status) is not int or not 100 <= status <= 599:
             raise ParseError(f"crawl line {n}: status is not an HTTP status")
+        truncated = doc.get("truncated", False)
+        if type(truncated) is not bool:
+            raise ParseError(f"crawl line {n}: truncated is not true or false")
         forms = []
         for f in _list(doc.get("forms", []), "forms", n):
             if not isinstance(f, dict):
@@ -206,6 +209,8 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
             "title": _text(doc.get("title"), "title", n),
             "forms": forms,
             "scripts": [x for x in (_local(_text(i, "script", n)) for i in _list(doc.get("scripts", []), "scripts", n)) if x],
+            # The crawler stopped this body at its cap: the fields come from the first part only.
+            "truncated": truncated,
             "basis": {"status": "observed", "content_type": "observed", "title": "observed", "forms": "observed"},
         })
         if len(records) > MAX_PAGES:

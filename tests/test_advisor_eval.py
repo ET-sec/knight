@@ -40,7 +40,7 @@ def test_every_case_is_a_planner_input_with_a_view():
     for name in advisor_eval.case_names():
         c = advisor_eval.load_case(name)
         assert c["name"] == name
-        assert set(c["recorded"]) == {"scope", "scope_signature", "graph", "done", "chain_head", "weights", "advisor_proposals"}
+        assert set(c["recorded"]) == {"scope", "scope_signature", "graph", "done", "failed", "chain_head", "weights", "advisor_proposals"}
         assert advisor.view(c["recorded"])["shown"]["targets"]
 
 

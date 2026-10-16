@@ -37,7 +37,16 @@ attributes the crawl parser already typed, cleaned, capped and kept on the
 origin; the build checks their shape again and refuses a record that breaks
 it, so no control character and no field past its cap reaches the planner.
 The web app lists the technologies its pages' headers name, as `inferred`,
-since a header is the target's word.
+since a header is the target's word. A web app keeps at most MAX_APP_PAGES
+pages, the first seen in chain order, and counts the rest, so crawling one
+origin again and again cannot grow the graph without bound. Two spellings of
+one path that RFC 3986 section 6.2.2 calls equal (an escaped unreserved
+character, or an escape in lower-case hexadecimal) are one page; case, a
+trailing slash, dot segments and query order are left alone.
+
+Crawls that failed are listed too, by job, with how many times each failed,
+under `failed` with its own hash `failed_sha256`, so the selector can stop
+proposing an origin whose crawl keeps failing.
 
 The graph also lists the jobs already done: the lane, tool, canonical target
 and inputs of every finished call the chain vouches for, whether or not it
@@ -72,6 +81,10 @@ PAGE_TEXT = ("content_type", "title", "location", "server", "powered_by")
 FORM_METHODS = ("get", "post", "put", "patch", "delete", "other")
 # Technologies one web app lists: header values are the target's word, so they are bounded like every list here.
 MAX_TECHNOLOGIES = 16
+# Pages one web app keeps across all its crawls: one crawl's own cap (parse.MAX_PAGES).
+MAX_APP_PAGES = 500
+ESCAPE = re.compile(r"%([0-9A-Fa-f]{2})")
+UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
 
 
@@ -208,6 +221,16 @@ def _items(value: Any, name: str, what: str) -> list[Any]:
     return value
 
 
+def normal_path(path: str) -> str:
+    """The safe RFC 3986 6.2.2 normalizations: an escaped unreserved character decoded, every other escape in upper case."""
+
+    def one(m: re.Match[str]) -> str:
+        ch = chr(int(m.group(1), 16))
+        return ch if ch in UNRESERVED else "%" + m.group(1).upper()
+
+    return ESCAPE.sub(one, path)
+
+
 def _params(path: str) -> list[str]:
     """The query parameter names in a page path, cleaned and capped like every field: names only, never values."""
     query = path.partition("?")[2]
@@ -226,6 +249,10 @@ def _page(page: Any, target: str, name: str) -> dict[str, Any]:
         raise GraphError(f"record {name} holds a page whose path is not one absolute printable path")
     if type(status) is not int or not 100 <= status <= 599:
         raise GraphError(f"record {name} holds a page whose status is not an HTTP status")
+    truncated = page.get("truncated", False)
+    if type(truncated) is not bool:
+        raise GraphError(f"record {name} holds a page whose truncated flag is not true or false")
+    path = normal_path(path)
     forms = []
     for f in _items(page.get("forms", []), name, "forms"):
         if not isinstance(f, dict) or f.get("method") not in FORM_METHODS:
@@ -239,6 +266,7 @@ def _page(page: Any, target: str, name: str) -> dict[str, Any]:
         "forms": forms,
         "params": _params(path),
         "scripts": [_link(x, name, "script") for x in _items(page.get("scripts", []), name, "scripts")],
+        "truncated": truncated,
         "basis": {k: v for k, v in sorted(basis.items()) if isinstance(k, str) and v in ("observed", "derived", "inferred")},
     }
 
@@ -272,8 +300,15 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     pages: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
     done: dict[str, dict[str, Any]] = {}
+    failed: dict[str, dict[str, Any]] = {}
     for entry in entries:
         data = entry.get("data")
+        if entry.get("kind") == "call" and isinstance(data, dict) and data.get("status") == "failed" and data.get("lane") == "web":
+            # A crawl that failed: the job and how often, so the selector can stop proposing an origin that keeps failing.
+            job = _done_job(_record(engagement, data)["call"], data["record"])
+            key = _hash(job)
+            failed[key] = {**job, "failures": failed.get(key, {}).get("failures", 0) + 1}
+            continue
         if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue
         body = _record(engagement, data)
@@ -342,13 +377,16 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
     done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], k))]
+    failed_jobs = [failed[k] for k in sorted(failed, key=lambda k: (failed[k]["target"], failed[k]["lane"], failed[k]["tool"], json.dumps(failed[k]["inputs"], sort_keys=True)))]
     return {
         "engagement": engagement,
         "sha256": _hash(facts),
         "facts_sha256": _hash(bare),
         "done_sha256": _hash(done_jobs),
+        "failed_sha256": _hash(failed_jobs),
         **facts,
         "done": done_jobs,
+        "failed": failed_jobs,
         "sources": sorted(sources),
         "chain_head": head,
     }
@@ -384,11 +422,17 @@ def _web(body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, 
     host["addresses"] = sorted({*host["addresses"], address})
     host["evidence"] = sorted({*host["evidence"], evidence})
     app_id = f"web:{target}@{address}:{port}/{scheme}"
-    app = apps.setdefault(app_id, {"id": app_id, "kind": "web_app", "host": host_id, "address": address, "port": port, "scheme": scheme, "evidence": []})
+    app = apps.setdefault(app_id, {"id": app_id, "kind": "web_app", "host": host_id, "address": address, "port": port, "scheme": scheme, "pages_not_kept": 0, "evidence": []})
     app["evidence"] = sorted({*app["evidence"], evidence})
+    kept = sum(1 for p in pages.values() if p["web_app"] == app_id)
     for item in found:
         page = _page(item, target, name)
         # The path is the target's text, so the ID holds its hash: 128 bits, no collision a target can search for.
         page_id = f"page:{app_id}#{hashlib.sha256(page['path'].encode()).hexdigest()[:32]}"
+        if page_id not in pages:
+            if kept >= MAX_APP_PAGES:
+                app["pages_not_kept"] += 1
+                continue
+            kept += 1
         old = pages.get(page_id, {})
         pages[page_id] = {"id": page_id, "kind": "page", "web_app": app_id, **page, "evidence": sorted({*old.get("evidence", []), evidence})}

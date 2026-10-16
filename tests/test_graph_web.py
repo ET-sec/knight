@@ -22,7 +22,7 @@ APP = f"web:{TARGET}@{ADDRESS}:3000/http"
 # The planned crawl of Juice Shop in the lab, as the crawler printed it on 2026-10-16.
 CRAWL_FIXTURE = Path(__file__).parent / "fixtures" / "scrapling" / "juice-shop.jsonl"
 # A change to the web graph's shape or hashing changes this value; update it on purpose, never by accident.
-PINNED_WEB_FACTS = "5a439ed201d34cf5c63f60877c26beddfadca3e7126f4b9bb5af9ed04837c34f"
+PINNED_WEB_FACTS = "3921d17957b227e66fd4c81fc52cbacb3092747aff0c85ef2d8fb9276abd37fb"
 
 
 def lines(*pages: dict) -> bytes:
@@ -71,7 +71,7 @@ def test_a_crawl_becomes_a_web_app_with_its_pages(home):
     evidence = run.store_evidence(SHOP)
     app = g["nodes"][2]
     assert app == {
-        "id": APP, "kind": "web_app", "host": f"host:{TARGET}", "address": ADDRESS, "port": 3000, "scheme": "http",
+        "id": APP, "kind": "web_app", "host": f"host:{TARGET}", "address": ADDRESS, "port": 3000, "scheme": "http", "pages_not_kept": 0,
         "technologies": [{"header": "server", "value": "nginx/1.25.3", "basis": "inferred"}, {"header": "x-powered-by", "value": "Express", "basis": "inferred"}],
         "evidence": [evidence],
     }
@@ -306,3 +306,97 @@ def test_cli_prints_each_apps_pages_under_it(home, capsys):
     out = capsys.readouterr().out
     first, second = out.index(f"web:{TARGET}@{ADDRESS}:80/http"), out.index(f"web:{TARGET}@{ADDRESS}:8080/http")
     assert first < out.index("    200 /a") < second < out.index("    200 /b")
+
+
+# --- Failed crawls, a cap per web app, path normalization, truncated bodies ---------
+
+
+def failed_crawl(port: int = 3000, scheme: str = "http", target: str = TARGET, run_id: str = "rf", lane: str = "web", tool: str = "scrapling"):
+    """Write a crawl that failed, as `knight run` writes one: no pages, the tool's exit in the reasons."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": tool, "profile": "fetch", "target": target, "resolved_address": ADDRESS, "inputs": {"scheme": scheme, "port": port, "max_pages": 50}}
+    result = run.Result(status="failed", call=call, reasons=["tool exited with 137 (killed: usually its memory limit, or output over the cap)"])
+    return run.write_record(result, {})
+
+
+def test_failed_crawls_are_listed_with_how_many_times_each_failed(home):
+    failed_crawl()
+    failed_crawl(run_id="rf2")
+    failed_crawl(port=8080, run_id="rf3")
+    g = graph.build("lab-001")
+    job = {"lane": "web", "tool": "scrapling", "target": TARGET}
+    assert g["failed"] == [
+        {**job, "inputs": {"max_pages": 50, "port": 3000, "scheme": "http"}, "failures": 2},
+        {**job, "inputs": {"max_pages": 50, "port": 8080, "scheme": "http"}, "failures": 1},
+    ]
+    assert g["failed_sha256"] == graph._hash(g["failed"])
+    # A failed call adds no fact and is not a job done.
+    assert g["nodes"] == [] and g["done"] == []
+
+
+def test_failed_calls_outside_the_web_lane_are_not_listed(home):
+    record(nmap(port(80)), status="failed")
+    assert graph.build("lab-001")["failed"] == []
+
+
+def test_a_failed_crawl_record_the_chain_does_not_vouch_for_stops_the_build(home):
+    path = failed_crawl()
+    path.write_text(path.read_text().replace("3000", "3001"))
+    with pytest.raises(graph.GraphError, match="does not match the hash"):
+        graph.build("lab-001")
+
+
+def test_a_web_app_keeps_at_most_its_page_cap_and_counts_the_rest(home, monkeypatch):
+    monkeypatch.setattr(graph, "MAX_APP_PAGES", 3)
+    crawl(lines(*[{"path": f"/p{n}", "title": "first"} for n in range(5)]))
+    crawl(lines({"path": "/p0", "title": "again"}, {"path": "/new"}), run_id="r2")
+    g = graph.build("lab-001")
+    pages = {n["path"]: n for n in g["nodes"] if n["kind"] == "page"}
+    # The first pages seen are kept; a page already kept is still updated by a later crawl.
+    assert sorted(pages) == ["/p0", "/p1", "/p2"] and pages["/p0"]["title"] == "again"
+    app = next(n for n in g["nodes"] if n["kind"] == "web_app")
+    assert app["pages_not_kept"] == 3
+
+
+def test_the_page_cap_holds_across_many_crawls_of_one_origin(home):
+    for r in range(4):
+        crawl(lines(*[{"path": f"/r{r}/{i}"} for i in range(200)]), run_id=f"r{r}")
+    g = graph.build("lab-001")
+    assert sum(1 for n in g["nodes"] if n["kind"] == "page") == graph.MAX_APP_PAGES == 500
+    assert next(n for n in g["nodes"] if n["kind"] == "web_app")["pages_not_kept"] == 300
+
+
+@pytest.mark.parametrize(
+    "spellings, stored",
+    [
+        (["/a", "/%61", "/%61"], "/a"),
+        (["/~x", "/%7ex", "/%7Ex"], "/~x"),
+        (["/a%2fb", "/a%2Fb"], "/a%2Fb"),
+        (["/caf%c3%a9", "/caf%C3%A9"], "/caf%C3%A9"),
+        (["/x?q=%41", "/x?q=A"], "/x?q=A"),
+    ],
+)
+def test_spellings_rfc_3986_calls_equal_are_one_page(home, spellings, stored):
+    crawl(lines(*[{"path": p} for p in spellings]))
+    pages = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "page"]
+    assert [p["path"] for p in pages] == [stored] and pages[0]["id"] == page_id(stored)
+
+
+def test_only_the_safe_normalizations_apply(home):
+    # Case, a trailing slash, query order and dot segments are left alone: a server may read each one differently.
+    paths = ["/a", "/A", "/a/", "/a?x=1&y=2", "/a?y=2&x=1", "/./a", "/%2e/a"]
+    crawl(lines(*[{"path": p} for p in paths]))
+    kept = sorted(n["path"] for n in graph.build("lab-001")["nodes"] if n["kind"] == "page")
+    assert kept == sorted(["/a", "/A", "/a/", "/a?x=1&y=2", "/a?y=2&x=1", "/./a"])
+
+
+def test_a_truncated_page_says_so(home):
+    crawl(lines({"path": "/big", "truncated": True}, {"path": "/small"}))
+    pages = {n["path"]: n for n in graph.build("lab-001")["nodes"] if n["kind"] == "page"}
+    assert pages["/big"]["truncated"] is True and pages["/small"]["truncated"] is False
+
+
+def test_a_truncated_flag_that_is_not_a_boolean_stops_the_build(home):
+    body = _crawl_body()
+    plant(dict(body, pages=[dict(body["pages"][0], truncated="yes")]))
+    with pytest.raises(graph.GraphError, match="truncated"):
+        graph.build("lab-001")

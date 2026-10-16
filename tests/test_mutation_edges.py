@@ -64,6 +64,9 @@ def test_a_link_with_a_broken_ipv6_host_is_skipped(crawl, capsys):
 
 
 def _yielded(crawl, url, spec):
+    # The crawler parses the body it kept; the fake Selector answers from the site spec for that URL.
+    World.site[url] = spec
+
     async def collect():
         return [r.url async for r in World.spider.parse(Response(url, spec))]
     return asyncio.run(collect())

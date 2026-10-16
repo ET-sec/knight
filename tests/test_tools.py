@@ -217,7 +217,7 @@ def test_the_parser_keeps_typed_fields_only():
     records = parse.parse("scrapling_crawl_v1", jsonl(page(forms=[form], scripts=["/main.js"], title="Hi\x1b[31m", extra="dropped")))
     assert records == [{
         "path": "/", "status": 200, "content_type": "text/html", "server": None, "powered_by": None, "location": None, "title": "Hi[31m",
-        "forms": [{"action": "/login", "method": "other", "inputs": ["email", "password"]}], "scripts": ["/main.js"],
+        "forms": [{"action": "/login", "method": "other", "inputs": ["email", "password"]}], "scripts": ["/main.js"], "truncated": False,
         "basis": {"status": "observed", "content_type": "observed", "title": "observed", "forms": "observed"},
     }]
     assert parse.parse("scrapling_crawl_v1", jsonl(page(forms=[{"method": "post"}])))[0]["forms"][0]["method"] == "post"

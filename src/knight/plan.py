@@ -78,6 +78,10 @@ SWEEPS = ("top100", "top1000")
 MAX_LISTED = 1000
 # The crawl rule's page budget: the fetch profile's default, written into every planned crawl so a plan says what it runs.
 CRAWL_MAX_PAGES = 50
+# Crawls of one target in one plan; the rest wait for the next plan, as nmap's listed ports do (MAX_LISTED).
+MAX_CRAWLS = 16
+# A crawl of one origin that failed this many times is not proposed again; the operator runs it by hand to retry.
+CRAWL_MAX_FAILURES = 2
 # nmap's names for a service that speaks HTTP. A name nmap found inside TLS reads ssl/<name> (parse.py), and two
 # names mean TLS on their own. Only a name nmap derived by probing counts; a guess from its port table does not.
 HTTP_NAMES = ("http", "http-alt", "http-proxy", "https", "https-alt")
@@ -344,20 +348,35 @@ def _http_scheme(node: dict[str, Any]) -> str | None:
     return "https" if tls or name in TLS_NAMES else "http"
 
 
-def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _crawl_failures(target: str, failed: list[dict[str, Any]]) -> dict[tuple[str, int], int]:
+    """How many times a crawl of each origin on this target failed, whatever its page budget."""
+    out: dict[tuple[str, int], int] = {}
+    for j in failed:
+        if isinstance(j, dict) and j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target and type(j.get("failures")) is int:
+            where = graph.origin(j.get("inputs"))
+            if where is not None:
+                out[where] = out.get(where, 0) + j["failures"]
+    return out
+
+
+def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Rule web.first-crawl: one same-origin crawl of each open TCP port where nmap found HTTP or HTTPS.
 
     A finished crawl of the same scheme and port on the target counts, whatever
     its page budget and whoever ran it, so an origin is crawled once. Refused
-    and failed crawls are not in the jobs done, so they do not count. The same
-    port on two addresses of one target is one origin: the crawler connects to
-    the address the gate approves when it runs.
+    crawls are not in the jobs done, so they do not count; a crawl that failed
+    CRAWL_MAX_FAILURES times is not proposed again, with the reason in the
+    plan's skipped list. The same port on two addresses of one target is one
+    origin: the crawler connects to the address the gate approves when it runs.
+    At most MAX_CRAWLS crawls of one target go in one plan, lowest port first;
+    the rest wait for the next plan. Returns the jobs and the skipped notes.
     """
     crawled = {
         graph.origin(j.get("inputs"))
         for j in done
         if j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target
     }
+    failures = _crawl_failures(target, failed)
     found = sorted(
         {
             (scheme, n["port"])
@@ -373,6 +392,17 @@ def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any
         },
         key=lambda o: (o[1], o[0]),
     )
+    notes: list[dict[str, str]] = []
+    todo = []
+    for scheme, port in found:
+        if (scheme, port) in crawled:
+            continue
+        if failures.get((scheme, port), 0) >= CRAWL_MAX_FAILURES:
+            notes.append({"entry": target, "why": f"the crawl of {scheme} port {port} failed {failures[(scheme, port)]} times, so no rule plans it again; run it by hand to retry"})
+            continue
+        todo.append((scheme, port))
+    if len(todo) > MAX_CRAWLS:
+        notes.append({"entry": target, "why": f"{len(todo) - MAX_CRAWLS} more HTTP origins wait for the next plan"})
     return [
         {
             "rule": "web.first-crawl",
@@ -384,12 +414,11 @@ def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any
             "suffix": f"/{port}",
             "why": f"port {port} speaks {scheme.upper()} and no crawl of that origin has finished",
         }
-        for scheme, port in found
-        if (scheme, port) not in crawled
-    ]
+        for scheme, port in todo[:MAX_CRAWLS]
+    ], notes
 
 
-def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]], failed: list[dict[str, Any]] = ()) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Rule set web-1 for one target: the scout-2 rules, then web.first-crawl.
 
     naabu sweeps for open ports, and nmap identifies the services on the ports
@@ -400,7 +429,8 @@ def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, An
     Each job names its rule, lane, tool, catalog profile (None for the scout
     tools, which have none), mode (the profile input that picks the argument
     template, and so the cost key), inputs, a key suffix that keeps two jobs of
-    one tool on one target apart, and why.
+    one tool on one target apart, and why. The skipped notes come back beside
+    the jobs.
     """
     swept = {
         (j.get("inputs") or {}).get("port_profile", DEFAULT_PORT_PROFILE)
@@ -421,7 +451,8 @@ def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, An
         {"rule": rule, "lane": "scout", "tool": tool, "profile": None, "mode": inputs["port_profile"], "inputs": inputs, "suffix": "", "why": why}
         for rule, tool, inputs, why in scout
     ]
-    return jobs + _web_jobs(target, done, nodes)
+    web, notes = _web_jobs(target, done, nodes, failed)
+    return jobs + web, notes
 
 
 # --- scoring and ranking ---------------------------------------------------------
@@ -452,7 +483,8 @@ def compute(recorded: dict[str, Any]) -> dict[str, Any]:
     try:
         with localcontext(CONTEXT):
             nodes = (recorded.get("graph") or {}).get("nodes") or []
-            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [])
+            failed = recorded.get("failed") or []
+            return _rank(recorded["scope"], recorded["done"], recorded["weights"], nodes if isinstance(nodes, list) else [], recorded.get("advisor_proposals") or [], failed if isinstance(failed, list) else [])
     except graph.GraphError as exc:
         # A scope entry the graph cannot put in canonical form, such as a non-ASCII name.
         raise PlanError(str(exc)) from exc
@@ -528,14 +560,16 @@ def _advisor_rows(proposals: Any, sc: dict[str, Any], w: dict[str, Any]) -> list
     return rows
 
 
-def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = ()) -> dict[str, Any]:
+def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nodes: list[dict[str, Any]], proposals: Any = (), failed: list[dict[str, Any]] = ()) -> dict[str, Any]:
     refused = _gate_refuses_scope(sc)
     if refused:
         raise PlanError(f"the gate refuses every call against this scope: {refused}")
     targets, skipped = _targets(sc)
     rows = []
     for target in targets:
-        for job in _rule_jobs(target, done, nodes):
+        jobs, notes = _rule_jobs(target, done, nodes, failed)
+        skipped = skipped + notes
+        for job in jobs:
             cost_key = f"{job['lane']}/{job['tool']}/{job['mode']}"
             if cost_key not in w["cost"]:
                 raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
@@ -564,7 +598,7 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nod
         raise PlanError("two candidates share a job key, so the order would not be total")
     rows.sort(key=lambda r: (-Decimal(r["priority"]), r["cost"], ORIGINS[r["origin"]], r["key"]))
     candidates = [{"rank": n, **r} for n, r in enumerate(rows, start=1)]
-    return {"candidates": candidates, "skipped": skipped, "selected": candidates[0]["key"] if candidates else None}
+    return {"candidates": candidates, "skipped": sorted(skipped, key=lambda s: (s["entry"], s["why"])), "selected": candidates[0]["key"] if candidates else None}
 
 
 # --- plans -----------------------------------------------------------------------
@@ -575,6 +609,7 @@ def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
         "scope_sha256": hashlib.sha256(scope.canonical_bytes(recorded["scope"])).hexdigest(),
         "graph_sha256": _hash({"nodes": recorded["graph"]["nodes"], "edges": recorded["graph"]["edges"]}),
         "done_sha256": _hash(recorded["done"]),
+        "failed_sha256": _hash(recorded["failed"]),
         "weights_sha256": _hash(recorded["weights"]),
         "advisor_proposals_sha256": _hash(recorded["advisor_proposals"]),
         # No rule in web-1 reads vulnerability data, so there is no snapshot to pin yet.
@@ -627,7 +662,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         raise PlanError(f"now is outside the signed window {window['start']} to {window['end']}; no call could run")
     if not audit.chain_path(engagement).exists():
         # No call has run yet: plan from the scope alone.
-        g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "chain_head": None}
+        g: dict[str, Any] = {"nodes": [], "edges": [], "done": [], "failed": [], "chain_head": None}
     else:
         try:
             g = graph.build(engagement)
@@ -638,6 +673,7 @@ def make(engagement: str, scope_path: Path, pub: Path, weights_path: Path | None
         "scope_signature": signature,
         "graph": {"nodes": g["nodes"], "edges": g["edges"]},
         "done": g["done"],
+        "failed": g["failed"],
         "chain_head": g["chain_head"],
         "weights": load_weights(weights_path),
         "advisor_proposals": [],
@@ -794,7 +830,7 @@ def check(doc: Any, pub: Path) -> list[str]:
     if doc.get("sha256") != _hash(_body(doc)):
         problems.append("the plan's sha256 does not match its contents")
     recorded = doc.get("recorded")
-    needed = ("scope", "scope_signature", "graph", "done", "chain_head", "weights", "advisor_proposals")
+    needed = ("scope", "scope_signature", "graph", "done", "failed", "chain_head", "weights", "advisor_proposals")
     if not isinstance(recorded, dict) or not all(k in recorded for k in needed):
         return [*problems, "the plan holds no recorded inputs"]
     try:
@@ -907,7 +943,7 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     except (audit.AuditError, OSError, UnicodeDecodeError) as exc:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     if head is None:
-        if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"]:
+        if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"] or recorded["failed"]:
             return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": _moved(entries), "newer": []}
         return {"problems": _advisor_chain(entries, recorded), "behind": _moved(entries), "newer": _newer(entries)}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
@@ -923,6 +959,8 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         problems.append("the recorded graph differs from the graph the audit chain gives at the plan's head")
     if g["done"] != recorded["done"]:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
+    if g["failed"] != recorded["failed"]:
+        problems.append("the recorded failed crawls differ from those the audit chain gives at the plan's head")
     newer = entries[head["seq"] + 1 :]
     return {"problems": problems + _advisor_chain(entries, recorded), "behind": _moved(newer), "newer": _newer(newer)}
 

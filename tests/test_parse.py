@@ -210,3 +210,21 @@ def test_a_service_nmap_found_inside_tls_is_named_the_way_nmap_prints_it():
     assert record["service"] == "ssl/http"
     [other] = parse.parse("nmap_xml_v1", nmap('<port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="none" method="probed"/></port>'))
     assert other["service"] == "http"
+
+
+
+def crawl_lines(*pages):
+    import json
+
+    return ("".join(json.dumps({"kind": "page", "status": 200, **p}) + "\n" for p in pages) + json.dumps({"kind": "summary", "pages": len(pages)}) + "\n").encode()
+
+
+def test_a_crawled_page_says_whether_its_body_was_cut_at_the_cap():
+    pages = parse.scrapling_crawl_v1(crawl_lines({"path": "/a", "truncated": True}, {"path": "/b", "truncated": False}, {"path": "/c"}))
+    assert [p["truncated"] for p in pages] == [True, False, False]
+
+
+@pytest.mark.parametrize("value", ["true", 1, None, [True]])
+def test_truncated_must_be_a_boolean(value):
+    with pytest.raises(parse.ParseError, match="truncated"):
+        parse.scrapling_crawl_v1(crawl_lines({"path": "/a", "truncated": value}))

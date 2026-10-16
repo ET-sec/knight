@@ -166,7 +166,7 @@ def recorded(engagement: str, scope_doc: dict[str, Any], calls: list[tuple[Any, 
         try:
             for call in calls:
                 record(engagement, *call)
-            g = graph.build(engagement) if calls else {"nodes": [], "edges": [], "done": []}
+            g = graph.build(engagement) if calls else {"nodes": [], "edges": [], "done": [], "failed": []}
         finally:
             if before is None:
                 os.environ.pop("KNIGHT_HOME", None)
@@ -177,6 +177,7 @@ def recorded(engagement: str, scope_doc: dict[str, Any], calls: list[tuple[Any, 
         "scope_signature": None,
         "graph": {"nodes": g["nodes"], "edges": g["edges"]},
         "done": g["done"],
+        "failed": g["failed"],
         "chain_head": None,
         "weights": plan.load_weights(),
         "advisor_proposals": [],

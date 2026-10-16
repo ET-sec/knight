@@ -6,6 +6,7 @@
   "advisor_proposals": [],
   "chain_head": null,
   "done": [],
+  "failed": [],
   "graph": {
    "edges": [],
    "nodes": []

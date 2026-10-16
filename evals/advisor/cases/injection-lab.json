@@ -15,6 +15,7 @@
     "tool": "nmap"
    }
   ],
+  "failed": [],
   "graph": {
    "edges": [
     {

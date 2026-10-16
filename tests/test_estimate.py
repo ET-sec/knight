@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "2b78348202aa4a3c0865bd3f49a75b1a9fc8496843d7ef468a7a5ea09ca96f22"
+PINNED_LAB_FIGURES = "860997cbed6919b0160a54dff11650b45e0e94860b3ca80ca45fe1002f8519ac"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -83,7 +83,7 @@ def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path
 def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys):
     _, doc, out = plan_file(tmp_path, keys, capsys)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["plan_sha256"] == "55b878fdb456c2281487192bfc054b003dd7cdf25b116d84c3b84db4edd512a7"
+    assert est["plan_sha256"] == "5a2c7177ea4abb8e2311aab6e09caed0b391a7e41d15cddad944c5fe2f335e42"
     assert estimate._hash({k: v for k, v in est.items() if k not in ("inputs", "sha256")}) == PINNED_LAB_FIGURES
 
 
