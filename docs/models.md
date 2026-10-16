@@ -237,6 +237,15 @@ Use it only after the local model works, with your own Anthropic API key, never 
 
 Knight calls `https://api.anthropic.com/v1/messages` with thinking off, `max_tokens` from the configuration, no fallback model and no retry. It never follows a redirect, never reads a proxy from the environment, and verifies TLS with the system's certificates. The timeout covers the whole exchange, from the name lookup to the last byte read. The plan printout says plainly that typed data about the client's systems went to Anthropic.
 
+### First live runs, 2026-10-16
+
+Both runs planned engagement `lab-001` from a freshly signed lab scope, before any scan, so each model saw one target and no services.
+
+- **Gemma 4 E4B** (`gemma4:e4b`) on a CPU-only server, reached through an SSH tunnel at `http://127.0.0.1:11435`: answered in about 2 minutes, 1,212 tokens in and 261 out. Proposal 2 was accepted. Proposal 1 was dropped as a repeat of a rule candidate, and proposals 3 and 4 (Scrapling over http and https) were dropped because `[planner.cost]` holds no cost for a crawl.
+- **Claude Sonnet 5** (`claude-sonnet-5`), called once: 1,476 tokens in and 278 out. Proposals 1 (an nmap top 100 service scan) and 2 (a naabu top 1000 sweep) were accepted, and proposal 3 (Scrapling) was dropped for no cost.
+
+In both plans the rule candidate, a naabu top 100 sweep, ranked first, because it tied with an advisor candidate and ties go to rule candidates. `knight plan --check` reproduced both plans rank for rank, and no API key appeared anywhere under `KNIGHT_HOME`. The crawl cost stays out of `config/knight.toml` until the web lane lands in M3, so crawl proposals are dropped until then.
+
 ### What gets recorded
 
 The plan's recorded inputs hold the provider, the exact model ID asked for and the one the provider returned, the raw reply (up to 65,536 characters), the proposals accepted and those dropped with their reasons, any refusal or error, and the tokens used. The audit chain holds an `advisor_call` entry written before the call, with the hash of the prompt and the most the call could use, and an `advisor_reply` entry with what it used and the hash of the reply. `knight plan --check` reads the recorded reply again with no model call and recomputes the plan byte for byte. It fails when the reply is not the one the chain recorded, when the prompt built again from the plan's own facts does not hash to the one the chain recorded for the call (so a real reply cannot be moved onto another plan), and when a plan holds advisor candidates while naming no advisor or holding no answered advisor record. `knight audit decisions` shows the advisor's candidates and every dropped proposal.
