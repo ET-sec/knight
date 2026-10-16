@@ -142,13 +142,14 @@ def test_real_guard_pinned_to_one_port_drops_every_other_port_on_the_address():
     from knight import lab, run
 
     lab.up()
-    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", "lab-001")
-    other = guard.start(address, "knight-lab", "knight-test-guard-other", "g", "lab-001", port=3001)
+    eng = livelab.engagement("guard-port")
+    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
+    other = guard.start(address, "knight-lab", f"knight-test-guard-other-{eng}", "g", eng, port=3001)
     try:
         assert "3000/tcp open" not in _scan(other, address, "3000")
     finally:
         guard.stop(other)
-    pinned = guard.start(address, "knight-lab", "knight-test-guard-pinned", "g", "lab-001", port=3000)
+    pinned = guard.start(address, "knight-lab", f"knight-test-guard-pinned-{eng}", "g", eng, port=3000)
     try:
         assert "3000/tcp open" in _scan(pinned, address, "3000")
     finally:

@@ -17,6 +17,8 @@ import pytest
 from knight import audit, cli, findings, gate, parse, profile, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
+import livelab
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
@@ -558,14 +560,16 @@ def test_owasp_categories_come_from_the_published_cwe_lists():
 
 
 @live
-def test_a_real_baseline_of_the_lab_gives_candidate_findings(verified, home):
+def test_a_real_baseline_of_the_lab_gives_candidate_findings(home):
     from knight import lab
 
     lab.up()
+    eng = livelab.engagement("zap")
+    _, public, scope_doc = livelab.signed(home.parent, eng)
     started = time.monotonic()
-    result = run.execute(dict(SCAN), verified[0], verified[2])
+    result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
     assert result.status == "done", result.reasons
-    found = findings.collect("lab-001")
+    found = findings.collect(eng)
     assert found and all(f["status"] == "candidate" and findings.problems(f) == [] for f in found)
     assert all(f["target"] == "juice-shop.lab.test" for f in found)
     assert time.monotonic() - started < profile.load("web", "zap", catalog_profile="baseline").timeout_seconds
@@ -689,6 +693,8 @@ def test_the_hostile_report_holds_alerts_for_another_port():
 def test_a_report_with_alerts_for_another_port_is_not_used(verified, home, docker, monkeypatch):
     result = scan_through_the_loop(verified, docker, monkeypatch, body=OTHER_PORT.read_bytes())
     assert result.status == "failed" and "http://juice-shop.lab.test:8001" in result.reasons[0] and result.alerts is None
+    # The target's doing, as the graph counts failures (run.FAILURES).
+    assert json.loads(result.record.read_text())["failure"] == "parser"
     assert findings.collect("lab-001") == []
 
 
@@ -837,3 +843,29 @@ def test_programs_anywhere_outside_the_allow_list_are_found(tmp_path):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_bytes(data)
     assert h.stray_programs(str(tmp_path)) == ["/usr/lib/gnupg/dirmngr", "/usr/lib/systemd/systemd-executor", "/var/lib/dpkg/info/x.postinst"]
+
+
+@needs_opa
+def test_the_records_reader_counts_done_calls_as_the_graph_does(verified, home, docker, monkeypatch):
+    from knight import graph, records
+
+    scan_through_the_loop(verified, docker, monkeypatch)
+    # A crawl that fails for the target's own reason, and a scan that fails the same way.
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    docker.stdout = b"not json"
+    crawl = run.execute({"engagement": "lab-001", "run_id": "w9", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "max_pages": 20}}, verified[0], verified[2])
+    failed_scan = scan_through_the_loop(verified, docker, monkeypatch, body=b"not json", run_id="z9")
+    assert crawl.status == failed_scan.status == "failed"
+    g = graph.build("lab-001")
+    _, done = records.vouched_records("lab-001")
+    done = list(done)
+    assert [d["status"] for _, d, _ in done] == ["done"] and len(g["done"]) == len(done)
+    assert {(j["lane"], j["tool"]) for j in g["done"]} == {(b["call"]["lane"], b["call"]["tool"]) for _, _, b in done}
+    head, every = records.vouched_records("lab-001", statuses=("done", "failed"))
+    failures = {b["call"]["tool"]: b["failure"] for _, d, b in every if d["status"] == "failed"}
+    assert failures == {"scrapling": "parser", "zap": "parser"} and head == g["chain_head"]
+    # The graph counts each failed web job against its origin, by job; findings ignore both failures.
+    assert [(f["tool"], f["failures"]) for f in g["failed"]] == [("scrapling", 1), ("zap", 1)]
+    assert len(findings.collect("lab-001")) == 15
+    with pytest.raises(records.RecordError, match="statuses must name"):
+        records.vouched_records("lab-001", statuses=("refused",))

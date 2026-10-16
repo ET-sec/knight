@@ -611,6 +611,7 @@ def execute(
                 if others:
                     # An alert about another host or port speaks for a place this call never reached, so the report is the target's word alone.
                     result.status = "failed"
+                    extra["failure"] = "parser"
                     result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
                 else:
                     result.alerts = named

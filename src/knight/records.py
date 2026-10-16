@@ -102,8 +102,16 @@ def read_record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
 Vouched = Iterator[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]
 
 
-def vouched_records(engagement: str, upto: int | None = None) -> tuple[dict[str, Any] | None, Vouched]:
-    """The chain head counted and the (chain entry, entry data, record body) of every finished call the chain vouches for.
+STATUSES = ("done", "failed")
+
+
+def vouched_records(engagement: str, upto: int | None = None, statuses: tuple[str, ...] = ("done",)) -> tuple[dict[str, Any] | None, Vouched]:
+    """The chain head counted and the (chain entry, entry data, record body) of every call in `statuses` the chain vouches for.
+
+    By default only finished calls (`done`), the graph's rule for facts and
+    jobs done. A reader that tracks failures, as the graph does for crawls,
+    asks for `("done", "failed")` and reads each failed record's `failure`
+    field (run.FAILURES) itself.
 
     Both come from one read of the chain, so a reader that records the head
     (the graph does, as `chain_head`) names exactly the entries it read. The
@@ -111,6 +119,8 @@ def vouched_records(engagement: str, upto: int | None = None) -> tuple[dict[str,
     chain. With `upto`, only entries up to and including that sequence number
     count. Records are read as the iterator is consumed.
     """
+    if not statuses or not set(statuses) <= set(STATUSES):
+        raise RecordError(f"statuses must name call outcomes from {list(STATUSES)}")
     entries = chain(engagement)
     if upto is not None:
         if type(upto) is not int or not 0 <= upto < len(entries):
@@ -121,7 +131,7 @@ def vouched_records(engagement: str, upto: int | None = None) -> tuple[dict[str,
     def records() -> Vouched:
         for entry in entries:
             data = entry.get("data")
-            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
+            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") not in statuses:
                 continue
             yield entry, data, read_record(engagement, data)
 
