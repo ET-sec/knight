@@ -1,9 +1,11 @@
 """Attaching tools: generic profiles, images built from this repository, the catalog's origin fields, the crawl parser and Scrapling end to end."""
 
+import io
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -356,6 +358,35 @@ def test_the_built_crawler_image_has_no_shell_and_no_pip():
         capture_output=True, text=True, check=True,
     )
     assert probe.stdout.strip() == "[] None"
+
+
+STRIPPED = ("apk-tools", "libapk", "ssl_client", "scanelf", "musl-utils", "busybox", "busybox-binsh", "alpine-baselayout")
+
+
+@pytest.mark.parametrize("folder", ["naabu", "nmap"])
+def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
+    text = (ROOT / folder / "Dockerfile").read_text()
+    removal = [line for line in text.splitlines() if line.startswith('RUN ["apk", "del"')]
+    assert len(removal) == 1
+    for package in STRIPPED:
+        assert f'"{package}"' in removal[0]
+    # The removal is the last step that runs anything, so nothing installs a shell again after it.
+    assert text.rindex("RUN [") == text.index(removal[0])
+
+
+@live
+@pytest.mark.parametrize("folder", ["naabu", "nmap"])
+def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
+    tag = images.ensure(folder)
+    created = subprocess.run(["docker", "create", tag], capture_output=True, text=True, check=True).stdout.strip()
+    try:
+        listing = subprocess.run(["docker", "export", created], capture_output=True, check=True).stdout
+    finally:
+        subprocess.run(["docker", "rm", created], capture_output=True)
+    names = set(tarfile.open(fileobj=io.BytesIO(listing)).getnames())
+    assert not names & {"bin/sh", "bin/busybox", "sbin/apk", "usr/bin/ssl_client"}
+    # apk's record of what is installed stays, so a scanner still sees the packages left.
+    assert "lib/apk/db/installed" in names
 
 
 def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, monkeypatch):
