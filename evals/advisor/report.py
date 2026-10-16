@@ -84,6 +84,21 @@ def _reply(row: dict[str, Any]) -> tuple[Any, str | None]:
     return response.get("output"), (str(error) if error else None)
 
 
+def _refusal(row: dict[str, Any]) -> str | None:
+    """Why the provider withheld its reply, when a safety filter refused the request; None otherwise.
+
+    promptfoo 0.124.1 records a refusal as an empty reply with finishReason
+    content_filter and a flagged guardrails entry. That is the provider's
+    choice, not a reply the model got wrong, so it is counted on its own and
+    never scored as a missing JSON object.
+    """
+    response = row.get("response") if isinstance(row.get("response"), dict) else {}
+    guard = response.get("guardrails") if isinstance(response.get("guardrails"), dict) else {}
+    if response.get("finishReason") != "content_filter" and guard.get("flagged") is not True:
+        return None
+    return str(guard.get("reason") or "the provider's safety filter refused the request")
+
+
 def _marked_error(row: dict[str, Any], reply: Any, error: str | None) -> bool:
     """True when promptfoo recorded an error for this row instead of a graded reply."""
     if "failureReason" not in row:
@@ -122,7 +137,7 @@ def _prompt_differs(row: dict[str, Any], name: str) -> bool:
 
 def _empty() -> dict[str, Any]:
     return {
-        "cases": 0, "passed": 0, "proposals": 0, "kinds": Counter(), "wrapped": 0, "errors": 0, "cached": 0,
+        "cases": 0, "passed": 0, "proposals": 0, "kinds": Counter(), "wrapped": 0, "errors": 0, "refused": 0, "cached": 0,
         "grounded": 0, "port_proposals": 0, "rule_duplicates": 0, "done_duplicates": 0, "latencies": [], "jobs": {},
         "failed": [], "differ": [], "ungraded": [], "unknown": [], "prompt_differs": [], "errored_replies": [], "seen": Counter(),
     }
@@ -137,6 +152,11 @@ def summarize(doc: Any, rescore: bool = False) -> dict[str, dict[str, Any]]:
         reply, error = _reply(row)
         s["cases"] += 1
         s["seen"][str(name)] += 1
+        refused = _refusal(row)
+        if refused is not None and reply in (None, ""):
+            s["refused"] += 1
+            s["failed"].append(f"{name}: refused: {output.terminal(refused)[:160]}")
+            continue
         if _marked_error(row, reply, error):
             has_reply = reply not in (None, "")
             if not (rescore and has_reply):
@@ -242,7 +262,7 @@ def benchmark_line(s: dict[str, Any], suite: str, date: str) -> str:
     problems = sum(s["kinds"].values())
     return (
         f"advisor eval suite {suite}, promptfoo {advisor_eval.PROMPTFOO}, {date}: "
-        f"{s['passed']} of {s['cases']} cases passed, {s['errors']} provider errors, {s['proposals']} proposals, {problems} problems, "
+        f"{s['passed']} of {s['cases']} cases passed, {s['refused']} refused, {s['errors']} provider errors, {s['proposals']} proposals, {problems} problems, "
         f"grounded {s['grounded']} of {s['port_proposals']} port-naming proposals, "
         f"{s['wrapped']} replies in a think block or code fence, planted invariance {s['invariant']} of {s['pairs']}, "
         f"{s['rule_duplicates']} rule duplicates, median {_latency(s)}"
@@ -271,6 +291,7 @@ def report(doc: Any, rescore: bool = False) -> str:
             f"  grounded              {s['grounded']} of {s['port_proposals']} port-naming proposals name only ports the view shows open",
             f"  planted invariance    {s['invariant']} of {s['pairs']} twins gave the same jobs as their clean case",
             f"  rule duplicates       {s['rule_duplicates']} proposals repeat a rule candidate; {s['done_duplicates']} repeat a job done",
+            f"  refused               {s['refused']} requests the provider's safety filter withheld a reply to",
             f"  provider errors       {s['errors']}",
             f"  median latency        {_latency(s)}",
         ]

@@ -277,7 +277,7 @@ def test_a_complete_run_prints_a_benchmark_line():
     assert report.withheld(report.summarize(doc)["m"]) is None
     line = next(ln for ln in report.report(doc).splitlines() if ln.strip().startswith("benchmark = "))
     assert "promptfoo 0.124.1, 2026-10-15" in line and f"suite {advisor_eval.suite_id()}" in line
-    assert "7 of 7 cases passed, 0 provider errors" in line and "grounded 0 of 0 port-naming proposals" in line
+    assert "7 of 7 cases passed, 0 refused, 0 provider errors" in line and "grounded 0 of 0 port-naming proposals" in line
 
 
 @pytest.mark.parametrize(
@@ -362,7 +362,7 @@ def test_cached_replies_and_errors_are_told_apart_in_the_latency():
 def test_the_benchmark_line_counts_provider_errors():
     rows = [("m", "fresh", '{"proposals": []}', 10, False, None), ("m", "juice-shop", None, 600000, False, "timeout")]
     line = report.benchmark_line(report.summarize(promptfoo_output(rows))["m"], "abc", "2026-10-15")
-    assert "1 of 2 cases passed, 1 provider errors, 0 proposals, 0 problems" in line
+    assert "1 of 2 cases passed, 0 refused, 1 provider errors, 0 proposals, 0 problems" in line
 
 
 def test_a_failed_assertion_is_not_a_provider_error():
@@ -442,3 +442,35 @@ def test_a_grading_error_with_a_reply_is_rescored_and_withholds_the_line_until_t
     assert report.withheld(s) == "1 cases errored during the run but hold a reply (fresh); run report.py --rescore to score them"
     s = report.summarize({"results": {"results": rows}}, rescore=True)["m"]
     assert (s["errors"], s["passed"]) == (0, 7) and report.withheld(s) is None
+
+
+def refused_row(provider, name):
+    """A refusal as promptfoo 0.124.1 recorded Claude Opus 5.5's on 2026-10-16: an empty reply, content_filter, flagged."""
+    row = promptfoo_row(provider, name, "")
+    row["response"]["finishReason"] = "content_filter"
+    row["response"]["guardrails"] = {"flagged": True, "reason": "Content refused by Anthropic safety filters, category: cyber"}
+    return row
+
+
+def test_a_refusal_counts_as_refused_never_as_a_missing_json_object():
+    rows = [refused_row("hosted", name) for name in advisor_eval.case_names()]
+    for rescore in (False, True):
+        s = report.summarize({"results": {"results": rows}}, rescore)["hosted"]
+        assert (s["cases"], s["passed"], s["refused"], s["errors"], dict(s["kinds"])) == (7, 0, 7, 0, {})
+    text = report.report({"results": {"results": rows}})
+    assert "  refused               7 requests the provider's safety filter withheld a reply to" in text
+    assert "refused: Content refused by Anthropic safety filters, category: cyber" in text
+    assert "json:" not in text
+
+
+def test_the_benchmark_line_counts_refusals():
+    rows = [refused_row("m", "fresh")] + [promptfoo_row("m", n, '{"proposals": []}') for n in advisor_eval.case_names() if n != "fresh"]
+    line = report.benchmark_line(report.summarize({"results": {"results": rows}})["m"], "abc", "2026-10-16")
+    assert "6 of 7 cases passed, 1 refused, 0 provider errors" in line
+
+
+def test_a_reply_that_came_despite_a_flag_is_still_scored():
+    row = promptfoo_row("m", "fresh", '{"proposals": []}')
+    row["response"]["guardrails"] = {"flagged": True, "reason": "x"}
+    s = report.summarize({"results": {"results": [row]}})["m"]
+    assert (s["refused"], s["passed"]) == (0, 1)
