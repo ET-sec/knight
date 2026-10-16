@@ -279,6 +279,10 @@ def test_a_pinned_digest_that_ollama_does_not_serve_stops_the_call(tmp_path, key
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert kinds.count("advisor_call") == 1 and kinds.count("advisor_reply") == 1
     assert rec["call_entry"] is not None and rec["usage"] == {"input_tokens": 0, "output_tokens": 0, "counted": "none"}
+    # It counts as one advisor call and one window request, though the model was never asked (docs/models.md, budgets).
+    later = Fake()
+    again = make(tmp_path, keys, later, config={**GEMMA, "digest": "d" * 64}, limits={"model_calls_max": 1, "model_requests_per_window": {"requests": 5, "window": "1h"}})
+    assert later.calls == [] and again["recorded"]["advisor"]["reason"].startswith("model_calls_max 1 is used up")
 
 
 def test_the_digest_check_runs_inside_the_reserved_call_and_counts_against_its_time(tmp_path, keys):
@@ -404,6 +408,15 @@ def test_a_real_reply_grafted_onto_a_plan_made_from_other_facts_fails_against_th
     grafted = {**grafted, **plan._assemble("lab-001", grafted["recorded"])}
     assert advisor_candidates(grafted)
     assert plan.against_chain(grafted)["problems"] == ["the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"]
+
+
+def test_a_catalog_change_after_an_advised_plan_says_plan_again_and_not_forgery(tmp_path, keys, monkeypatch):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job()))
+    assert plan.against_chain(doc)["problems"] == []
+    real = advisor.menu
+    monkeypatch.setattr(advisor, "menu", lambda root=None: real(root) + [{"lane": "scout", "tool": "newtool", "profile": None, "class": "passive", "inputs": {}}])
+    assert plan.against_chain(doc)["problems"] == ["the catalog or profiles changed since this plan was made, so the advisor's prompt cannot be checked against them; plan again"]
 
 
 def test_advisor_entries_in_the_chain_never_make_a_plan_stale(tmp_path, keys):

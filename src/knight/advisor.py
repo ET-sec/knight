@@ -24,8 +24,10 @@ the contract the planner holds a reply to:
   removing at most one leading `<think>` block and one surrounding code fence.
 - `intake` takes one reply into a plan: each proposal is accepted with its
   real target, or dropped with its reasons.
-- `prompt_sha256` names a prompt in the audit chain, so `knight plan --check`
-  can tell a reply was given for this plan's facts and no other's.
+- `prompt_hashes` names a prompt in the audit chain, with its facts and its
+  menu hashed apart, so `knight plan --check` can tell a reply was given for
+  this plan's facts and no other's, and say so plainly when only the catalog
+  or the profiles changed since.
 - `review` and `lines` turn an advisor record into the decision record's
   summary and the printouts.
 
@@ -602,9 +604,24 @@ def messages(v: dict[str, Any]) -> list[dict[str, str]]:
 # --- reading a record -------------------------------------------------------------
 
 
+def _sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def prompt_sha256(prompt: list[dict[str, str]]) -> str:
     """The hash of a prompt as the audit chain records it for an advisor call."""
-    return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode("utf-8")).hexdigest()
+    return _sha256(prompt)
+
+
+def prompt_hashes(v: dict[str, Any]) -> dict[str, str]:
+    """The hashes an advisor call entry records for its view: the whole prompt, the facts shown, and the menu.
+
+    The facts come from the plan's recorded inputs; the menu comes from the
+    catalog and the profiles on this machine. Keeping them apart lets a check
+    tell a reply moved onto other facts from a catalog that changed since.
+    """
+    facts = {k: val for k, val in v["shown"].items() if k != "menu"}
+    return {"prompt_sha256": prompt_sha256(messages(v)), "facts_sha256": _sha256(facts), "menu_sha256": _sha256(v["shown"]["menu"])}
 
 
 def review(record: dict[str, Any]) -> dict[str, Any]:

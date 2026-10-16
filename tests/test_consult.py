@@ -350,6 +350,24 @@ def test_a_slow_body_is_cut_at_the_deadline():
 # --- the HTTP exchange against a server on the loopback address ---------------------
 
 
+def request(conn):
+    """One whole request: the head, then as many body bytes as its Content-Length says. The client may send them in separate segments."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return data
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n") if line.lower().startswith(b"content-length:")), 0)
+    while len(body) < length:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    return head + b"\r\n\r\n" + body
+
+
 def serve(handle):
     """A one-connection server on 127.0.0.1 that runs `handle(conn)`; returns its port and the requests it read."""
     srv = socket.socket()
@@ -366,7 +384,7 @@ def serve(handle):
         with conn:
             conn.settimeout(10)
             try:
-                seen.append(conn.recv(65536))
+                seen.append(request(conn))
                 handle(conn)
             except OSError:
                 pass
@@ -415,6 +433,52 @@ def test_a_name_lookup_that_hangs_is_inside_the_timeout(monkeypatch):
     assert took < 1.1
 
 
+def test_nothing_is_sent_once_the_timeout_passed_during_a_name_lookup(monkeypatch):
+    real = socket.getaddrinfo
+
+    def slow(*args, **kwargs):
+        time.sleep(1.5)
+        return real(*args, **kwargs)
+
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    monkeypatch.setattr(socket, "getaddrinfo", slow)
+    err, took = timed("POST", f"http://127.0.0.1:{port}/api/chat", {"x-api-key": "k"}, b"{}", 0.5)
+    assert isinstance(err, providers.ProviderError) and err.kind == "timeout" and took < 1.1
+    # Let the abandoned exchange finish its lookup, then see whether anything reached the server.
+    for worker in [t for t in threading.enumerate() if t.name == "knight-advisor-exchange"]:
+        worker.join(5)
+    srv.settimeout(0.3)
+    with pytest.raises(socket.timeout):
+        srv.accept()
+    srv.close()
+
+
+def test_a_body_shorter_than_its_stated_length_is_a_broken_reply():
+    def short(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b'{"message":{"content":"x"}}')
+        conn.shutdown(socket.SHUT_WR)
+        # Keep the socket open a moment, so the client sees a clean end of stream and not a reset.
+        time.sleep(0.5)
+
+    port, _ = serve(short)
+    err, _ = timed("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 3)
+    assert isinstance(err, providers.ProviderError) and err.kind == "connection" and "broke off" in str(err)
+
+
+def test_a_chunked_body_cut_short_is_a_broken_reply():
+    def short(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1b\r\n" + b'{"message":{"content":"x"}}' + b"\r\n")
+        conn.shutdown(socket.SHUT_WR)
+        time.sleep(0.5)
+
+    port, _ = serve(short)
+    err, _ = timed("POST", f"http://127.0.0.1:{port}/api/chat", {}, b"{}", 3)
+    assert isinstance(err, providers.ProviderError) and err.kind == "connection"
+
+
 def test_a_whole_reply_inside_the_timeout_is_read():
     def answer(conn):
         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"ok\": true}")
@@ -461,12 +525,14 @@ def test_tls_is_verified_with_the_system_store(monkeypatch):
             built.append({"host": host, "port": port, "context": context})
             self.sock = None
 
-        def request(self, *args, **kwargs):
+        def connect(self):
             raise OSError("stop here")
 
         def close(self):
             pass
 
+    # No name is looked up for real in a test.
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 443))])
     monkeypatch.setattr(providers.http.client, "HTTPSConnection", Connection)
     with pytest.raises(providers.ProviderError, match="cannot reach the provider"):
         REAL_SEND("POST", "https://api.anthropic.com/v1/messages", {}, b"{}", 5)

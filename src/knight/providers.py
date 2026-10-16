@@ -22,9 +22,12 @@ Layer Security (TLS) verified with the system's certificate store, and at most
 MAX_BODY bytes read. The timeout covers the whole exchange: the name lookup,
 the connection, the TLS handshake, sending the request and every read run in
 one worker thread, and `send` waits for it only until the deadline. Past the
-deadline the connection is shut down and `send` reports a timeout, so a server
+deadline the exchange is cancelled and its connection shut down, and `send`
+reports a timeout. The thread checks for that after the name lookup and after
+connecting, so a request is never sent once `send` has given up, and a server
 that answers one byte at a time, or a lookup that hangs, cannot hold the call
-past its timeout. Each read is also given only the time left. Tests replace
+past its timeout. Each read is also given only the time left, and a body that
+ends before its stated length is an error, never a reply. Tests replace
 `send`, so no test reaches the network.
 """
 
@@ -89,6 +92,9 @@ def _read(resp: Any, deadline: float, sock: socket.socket | None = None) -> byte
             sock.settimeout(left)
         chunk = resp.read1(CHUNK)
         if not chunk:
+            # A connection closed before the stated Content-Length gives a short read with no error; never take it as the whole reply.
+            if isinstance(getattr(resp, "length", None), int) and resp.length > 0:
+                raise ProviderError("connection", f"the provider's reply broke off {resp.length} bytes before its stated length")
             return data
         data += chunk
         if len(data) > MAX_BODY:
@@ -103,13 +109,23 @@ def _exchange(method: str, url: str, headers: dict[str, str], body: bytes | None
     def left() -> float:
         return max(0.001, deadline - time.monotonic())
 
+    def still_wanted(step: str) -> None:
+        # Once send has given up, or the deadline has passed, nothing more goes out: no connection, no request.
+        if held.get("cancelled") or time.monotonic() >= deadline:
+            raise ProviderError("timeout", f"the exchange was abandoned at the timeout after {step}, so nothing was sent")
+
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+    still_wanted("the name lookup")
     if parts.scheme == "https":
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(parts.hostname, parts.port or 443, timeout=left(), context=ssl.create_default_context())
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(parts.hostname, port, timeout=left(), context=ssl.create_default_context())
     else:
-        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=left())
+        conn = http.client.HTTPConnection(parts.hostname, port, timeout=left())
     held["conn"] = conn
     try:
         target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        conn.connect()
+        still_wanted("the connection")
         conn.request(method, target, body=body, headers=headers)
         if conn.sock is not None:
             conn.sock.settimeout(left())
@@ -121,9 +137,10 @@ def _exchange(method: str, url: str, headers: dict[str, str], body: bytes | None
         conn.close()
 
 
-def _abort(conn: Any) -> None:
-    """Shut down a connection the worker thread still holds, so its blocked read ends."""
-    sock = getattr(conn, "sock", None)
+def _abort(held: dict[str, Any]) -> None:
+    """Stop the worker thread's exchange: nothing more is sent, and a connection it holds is shut down so its blocked read ends."""
+    held["cancelled"] = True
+    sock = getattr(held.get("conn"), "sock", None)
     if sock is None:
         return
     try:
@@ -151,7 +168,7 @@ def send(method: str, url: str, headers: dict[str, str], body: bytes | None, tim
     worker.start()
     worker.join(max(0.0, deadline - time.monotonic()))
     if worker.is_alive():
-        _abort(held.get("conn"))
+        _abort(held)
         raise ProviderError("timeout", f"the provider did not finish the exchange within {timeout:g} seconds")
     exc = held.get("error")
     if exc is None:

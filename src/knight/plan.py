@@ -869,11 +869,21 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     from knight import advisor
 
     try:
-        prompt = advisor.messages(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}))
+        now = advisor.prompt_hashes(advisor.view({k: recorded[k] for k in ("scope", "graph", "done", "weights")} | {"advisor_proposals": []}))
     except Exception as exc:  # noqa: BLE001 - a prompt that cannot be built again is a reason the plan does not check out
         return [f"the plan's advisor prompt cannot be built again: {type(exc).__name__}: {exc}"]
-    if (call.get("data") or {}).get("prompt_sha256") != advisor.prompt_sha256(prompt):
-        return ["the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"]
+    asked = call.get("data") or {}
+    forged = "the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"
+    if "facts_sha256" in asked and "menu_sha256" in asked:
+        # The facts come from the plan's own recorded inputs; the menu from this machine's catalog and profiles.
+        if asked["facts_sha256"] != now["facts_sha256"]:
+            return [forged]
+        if asked["menu_sha256"] != now["menu_sha256"]:
+            return ["the catalog or profiles changed since this plan was made, so the advisor's prompt cannot be checked against them; plan again"]
+        if asked.get("prompt_sha256") != now["prompt_sha256"]:
+            return ["the advisor's prompt text changed since this plan was made, in another version of Knight; plan again"]
+    elif asked.get("prompt_sha256") != now["prompt_sha256"]:
+        return [forged]
     reply = entries[back] if type(back) is int and 0 <= back < len(entries) else None
     data = (reply or {}).get("data") or {}
     if reply is None or reply.get("kind") != "advisor_reply" or data.get("call") != seq or data.get("reply_sha256") != rec.get("reply_sha256") or data.get("status") != rec.get("status"):

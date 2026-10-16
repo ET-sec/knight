@@ -418,7 +418,7 @@ def consult(engagement: str, recorded: dict[str, Any], config: dict[str, Any], r
         held["calls"] = calls
         return None
 
-    data = {"provider": config["provider"], "model": config["model"], "endpoint": endpoint(config), "sent_to": HOSTED.get(config["provider"]), "prompt_sha256": advisor.prompt_sha256(prompt), "worst": worst}
+    data = {"provider": config["provider"], "model": config["model"], "endpoint": endpoint(config), "sent_to": HOSTED.get(config["provider"]), **advisor.prompt_hashes(v), "worst": worst}
     try:
         call = audit.append(engagement, CALL, data, check=reserve)
     except audit.AuditError as exc:
