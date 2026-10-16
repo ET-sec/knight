@@ -352,6 +352,14 @@
               "evidence_sha256": {
                 "type": "string",
                 "pattern": "^[0-9a-f]{64}$"
+              },
+              "by": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "verifier"
+                  }
+                }
               }
             }
           }
@@ -501,7 +509,7 @@
       }
     },
     "verification": {
-      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why.",
+      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why. Only the verifier reports a replay (reproduced or not_reproduced); only the tester of record rejects.",
       "type": [
         "object",
         "null"
@@ -566,7 +574,52 @@
           ],
           "maxLength": 512
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "const": "rejected"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "by": {
+                "properties": {
+                  "kind": {
+                    "const": "tester"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "result": {
+                "enum": [
+                  "reproduced",
+                  "not_reproduced"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "by": {
+                "properties": {
+                  "kind": {
+                    "const": "verifier"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

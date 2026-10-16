@@ -342,7 +342,7 @@ test_non_ascii_decoy_refuses_the_scope if {
 
 zap := object.union(recon, {"lane": "web", "tool": "zap"})
 
-test_zap_baseline_runs_without_approval if allowed(object.union(zap, {"profile": "baseline"}))
+test_zap_baseline_runs_without_approval if allowed(object.union(zap, {"profile": "baseline", "egress_port": 3000}))
 
 test_zap_active_needs_approval if not allowed(object.union(zap, {"profile": "active"}))
 
@@ -357,6 +357,32 @@ test_zap_baseline_decoy_denied if not allowed(object.union(zap_baseline, {"targe
 
 test_zap_baseline_stays_in_the_web_lane if not allowed(object.union(zap_baseline, {"lane": "scout"}))
 
+# One-port profiles carry the port the egress guard opens; every other call carries none.
+zap_baseline_port := object.union(zap_baseline, {"egress_port": 3000})
+
+test_one_port_profile_with_its_port_runs if allowed(zap_baseline_port)
+
+test_one_port_profile_without_a_port_denied if not allowed(zap_baseline)
+
+test_one_port_profile_needs_a_whole_port_in_range if {
+	not allowed(object.union(zap_baseline, {"egress_port": 0}))
+	not allowed(object.union(zap_baseline, {"egress_port": 65536}))
+	not allowed(object.union(zap_baseline, {"egress_port": 80.5}))
+	not allowed(object.union(zap_baseline, {"egress_port": "80"}))
+}
+
+test_reason_one_port_profile_without_a_port if {
+	"profile \"baseline\" of \"zap\" reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard" in reasons(zap_baseline)
+}
+
+test_many_port_tool_refuses_an_egress_port if {
+	allowed(recon)
+	not allowed(object.union(recon, {"egress_port": 80}))
+	"\"nmap\" may reach the whole address, so egress_port 80 is refused; only single_port profiles carry one" in reasons(object.union(recon, {"egress_port": 80}))
+}
+
+test_scrapling_fetch_is_one_port if data.catalog.tools.scrapling.single_port == ["fetch"]
+
 test_unknown_profile_denied if not allowed(object.union(zap, {"profile": "turbo"}))
 
 test_profiled_tool_without_profile_denied if not allowed(zap)
@@ -367,7 +393,7 @@ test_jwt_live_needs_approval if not allowed(object.union(recon, {"lane": "identi
 
 scrapling := object.union(recon, {"lane": "web", "tool": "scrapling"})
 
-test_scrapling_fetch_is_recon_and_runs if allowed(object.union(scrapling, {"profile": "fetch"}))
+test_scrapling_fetch_is_recon_and_runs if allowed(object.union(scrapling, {"profile": "fetch", "egress_port": 3000}))
 
 test_scrapling_needs_a_profile if not allowed(scrapling)
 

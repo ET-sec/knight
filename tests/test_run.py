@@ -90,7 +90,8 @@ def docker(monkeypatch):
     fake.guard_lanes = []
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or name)
+    fake.guard_ports = []
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
     monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
@@ -267,7 +268,7 @@ def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_pa
     result = run.execute(dict(SCAN, target="10.20.0.5"), s, tmp_path / "unused.pub")
     assert result.status == "done", result.reasons
     assert docker.guards[0][:2] == ("10.20.0.5", "knight-egress")
-    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5"}
+    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5", "port": None}
 
 
 @needs_opa
@@ -357,7 +358,7 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
-    monkeypatch.setattr(run.guard, "start", lambda *a: a[2])
+    monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
     stopped = []
     monkeypatch.setattr(run.guard, "stop", stopped.append)
     killed = []

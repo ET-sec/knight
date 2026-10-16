@@ -157,9 +157,15 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 want = (t.get("profiles") or {}).get(cp) if cp else t["class"]
                 if data.get("class") != want:
                     errors.append(f"catalog: {f.relative_to(ROOT)} has class {data.get('class')}, the catalog says {want}")
+                # The gate reads single_port from the catalog and the harness reads egress_port from the file; they must agree.
+                if ("egress_port" in data) != (cp is not None and cp in (t.get("single_port") or [])):
+                    errors.append(f"catalog: {f.relative_to(ROOT)} egress_port and {name}'s single_port list disagree; a one-port profile needs both, any other profile neither")
                 if "build" in data and str(t.get("wrapper", "")).rstrip("/") != data["build"]:
                     errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s wrapper folder")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
+        single = t.get("single_port", [])
+        if not isinstance(single, list) or not set(single) <= set(t.get("profiles") or {}):
+            errors.append(f"catalog: {name} single_port must list profiles the tool's profiles map names")
         # A profile listed under planned_profiles is classed for the gate but has no file yet, and must not have one.
         planned = t.get("planned_profiles", [])
         if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):

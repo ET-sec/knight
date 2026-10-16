@@ -25,6 +25,12 @@
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code
 #         around a third-party tool (for example crawler/ around Scrapling).
+# single_port: optional list of profiles that reach one port of the target.
+#         Their profile file names the port input under egress_port; the gate
+#         refuses a call to one without the port the harness read from it
+#         (egress_port), and the egress guard opens only that port. Every
+#         other profile reaches the whole approved address, as nmap and
+#         naabu need.
 # planned_profiles: optional list of catalog profiles that are classed but
 #         have no profile file yet, so knight run refuses them. Every other
 #         profile of a current tool needs its file.
@@ -74,8 +80,9 @@ catalog:
       profile_never_auto:
         active: [data_change]
       planned_profiles: [active]
+      single_port: [baseline]
       last_reviewed: 2026-10-16
-      notes: Knight runs ZAP 2.17.0 inside its own image (zap/baseline.py), spider and passive scanner only, with the active scan rules removed from the image. The active profile is classed here so the gate refuses it without an approval, and has no profile file yet, so knight run refuses it too
+      notes: Knight runs ZAP 2.17.0 inside its own image (zap/baseline.py), spider and passive scanner only, sending only GET and HEAD to one origin. The image keeps an allow list of add-ons (zap/harden.py), so no active scan rule and no API definition importer is in it. The active profile is classed here so the gate refuses it without an approval, and has no profile file yet, so knight run refuses it too
     playwright:
       lanes: [web, ai, identity]
       class: scan
@@ -95,6 +102,7 @@ catalog:
       upstream: https://github.com/D4Vinci/Scrapling
       profiles:
         fetch: recon
+      single_port: [fetch]
       last_reviewed: 2026-10-14
       notes: Knight runs Scrapling's HTTP fetcher and spider inside its own crawler image (crawler/crawl.py), one host per job, no browser, no proxy rotation and no MCP server. Browser and stealth profiles are planned; what stays out is listed in docs/red-armory.md
     burp:

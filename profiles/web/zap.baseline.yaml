@@ -26,6 +26,9 @@ upstream: https://github.com/zaproxy/zaproxy
 license: Apache-2.0
 attack: [T1595.002, T1594]
 mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port, default: 80}

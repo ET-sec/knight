@@ -1,7 +1,8 @@
 """The egress guard: one firewall per call, open to one address.
 
 Before a tool starts, the harness starts a guard container on the right
-network and gives it the address the gate approved. The guard sets its
+network and gives it the address the gate approved, and for a one-port
+profile (catalog `single_port`) the one TCP port the call may reach there. The guard sets its
 firewall to drop everything except loopback and that address, prints
 `ready`, and waits. The tool then runs inside the guard's network namespace
 (`--network container:<guard>`) with no capabilities, so it cannot change
@@ -56,8 +57,10 @@ def ensure_egress_network() -> None:
         subprocess.run([docker, "network", "create", EGRESS_NETWORK], capture_output=True, check=False)
 
 
-def start(address: str, network: str, name: str, run_id: str, engagement: str, lane: str = "") -> str:
-    """Start a guard open only to `address`; return its name once its firewall is in place."""
+def start(address: str, network: str, name: str, run_id: str, engagement: str, lane: str = "", port: int | None = None) -> str:
+    """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place."""
+    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+        raise GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
     docker, tag = _docker(), ensure_image()
     if network == EGRESS_NETWORK:
         ensure_egress_network()
@@ -73,7 +76,7 @@ def start(address: str, network: str, name: str, run_id: str, engagement: str, l
             "--security-opt", "no-new-privileges:true",
             "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
             "--memory", "32m", "--pids-limit", "16",
-            tag, address,
+            tag, address, *([str(port)] if port is not None else []),
         ],
         capture_output=True, text=True, timeout=60, check=False,
     )

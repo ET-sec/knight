@@ -209,10 +209,18 @@ def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]
     return sorted({str(r.get("address")) for r in records if "address" in r and not same_address(r.get("address"), approved)})
 
 
-def foreign_hosts(records: list[dict[str, Any]], target: str, approved: str) -> list[str]:
-    """Hosts parsed alerts name other than the call's target or the address the gate approved, sorted; empty when all match."""
+def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, origin: dict[str, Any]) -> list[str]:
+    """Origins parsed alerts name other than the call's own, sorted; empty when all match.
+
+    The call's own origin is its target or the address the gate approved, on the scheme and port its typed inputs gave.
+    """
     name = gate_canonical(target)
-    return sorted({str(r.get("host")) for r in records if str(r.get("host")) != name and not same_address(r.get("host"), approved)})
+    out = set()
+    for r in records:
+        host_ok = str(r.get("host")) == name or same_address(r.get("host"), approved)
+        if not host_ok or (r.get("scheme"), r.get("port")) != (origin.get("scheme"), origin.get("port")):
+            out.add(f"{r.get('scheme')}://{r.get('host')}:{r.get('port')}")
+    return sorted(out)
 
 
 def lab_subnets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -351,7 +359,7 @@ def execute(
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned")}
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port")}
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)
@@ -384,6 +392,9 @@ def execute(
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
         template = prof.argv(inputs, slots)
+        # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
+        egress_port = prof.egress_port(inputs)
+        values = prof.values(inputs)
     except profile.ProfileError as exc:
         result = Result("refused", call, reasons=[str(exc)])
         if not dry_run:
@@ -393,6 +404,8 @@ def execute(
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest
+    if egress_port is not None:
+        call["egress_port"] = egress_port
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref}
     if dry_run:
         return Result("dry_run", call, argv=template)
@@ -528,10 +541,10 @@ def execute(
     name = f"knight-{secrets.token_hex(6)}"
     guard_name = f"{name}-guard"
     try:
-        guard.start(address, network, guard_name, call["run_id"], call["engagement"], call["lane"])
+        guard.start(address, network, guard_name, call["run_id"], call["engagement"], call["lane"], port=egress_port)
     except guard.GuardError as exc:
         return refuse([str(exc)])
-    extra["egress"] = {"network": network, "allowed": address}
+    extra["egress"] = {"network": network, "allowed": address, "port": egress_port}
     # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
     halted_why = run_stopped() if run_stopped else None
     stopped_why = lane_stopped() if lane_stopped else None
@@ -592,11 +605,13 @@ def execute(
             if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
                 result.pages = named
             elif parse.RECORD_FIELD.get(prof.data["parser"]) == "alerts":
-                others = foreign_hosts(records, call["target"], address)
+                origin = {"scheme": values.get("scheme"), "port": values.get("port")}
+                extra["origin"] = origin
+                others = foreign_origins(records, call["target"], address, origin)
                 if others:
-                    # An alert about another host speaks for a place this call never reached, so the report is the target's word alone.
+                    # An alert about another host or port speaks for a place this call never reached, so the report is the target's word alone.
                     result.status = "failed"
-                    result.reasons = [f"the scanner's report names {', '.join(others[:3])}, a host the gate did not approve for this call; nothing from it is used"]
+                    result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
                 else:
                     result.alerts = named
             elif foreign:

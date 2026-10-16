@@ -50,7 +50,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, authorize, gate, graph, run, scope
+from knight import audit, authorize, gate, graph, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -773,6 +773,8 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     for c in doc["candidates"]:
         # The candidates are the plan, so the gate sees them as planned, as it will when they run.
         call = {"engagement": doc["engagement"], "run_id": "plan-preflight", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | _profile(c)
+        # A one-port profile carries the port its run will open, as the run loop hands it to the gate.
+        call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
         advised = c.get("origin") == "advisor" and refused_advisor is not None
         try:
             decision = gate.ask(call, prover.attach(verified, c["target"]))

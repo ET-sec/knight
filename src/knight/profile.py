@@ -71,6 +71,16 @@ class Profile:
         return self.data["class"]
 
     @property
+    def egress_port_input(self) -> str | None:
+        """The typed port input a one-port profile reaches, or None for a tool that needs many ports."""
+        return self.data.get("egress_port")
+
+    def egress_port(self, inputs: dict[str, Any]) -> int | None:
+        """The one port the egress guard opens for this call, from the profile's typed port input; None means the whole address."""
+        name = self.egress_port_input
+        return None if name is None else self.values(inputs)[name]
+
+    @property
     def tmp_mb(self) -> int:
         """Megabytes of the in-memory /tmp, the tool's only writable place; it counts against the memory limit."""
         return int(self.data.get("tmp_mb", DEFAULT_TMP_MB))
@@ -135,6 +145,22 @@ class Profile:
 
     def resolve_argv(self, target: str) -> list[str]:
         return fill(self.data["resolve_argv"], {"target": target})
+
+
+def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root: Path | None = None) -> dict[str, Any]:
+    """`{"egress_port": n}` for a call to a one-port profile, from its typed port input; `{}` for every other call.
+
+    Everything that asks the gate on behalf of a call (the run loop, the
+    planner's preflight, `knight gate check`) adds this, so the gate sees the
+    port the egress guard will open. A call this cannot read (no profile file,
+    bad inputs) gets nothing, and the gate refuses it if its profile is one-port.
+    """
+    try:
+        prof = load(str(lane), str(tool), root, catalog_profile=catalog_profile or None)
+        port = prof.egress_port(inputs if isinstance(inputs, dict) else {})
+    except (ProfileError, TypeError):
+        return {}
+    return {} if port is None else {"egress_port": port}
 
 
 def fill(template: list[str], slots: dict[str, str]) -> list[str]:
@@ -232,6 +258,14 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
+    # A one-port profile names the port input its command uses, and every template must pass that input,
+    # so the port the gate and the egress guard read is the port the tool is told to reach.
+    if "egress_port" in data:
+        name = data["egress_port"]
+        if not isinstance(name, str) or specs.get(name, {}).get("type") != "port":
+            raise ProfileError(f"egress_port {name!r} must name an input of type port")
+        if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+            raise ProfileError(f"egress_port {name} must be passed in every argument template")
     tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
     if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
         raise ProfileError(f"tmp_mb {tmp!r} must be a whole number of megabytes from 1 to {MAX_TMP_MB}")

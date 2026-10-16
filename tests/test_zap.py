@@ -223,12 +223,66 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
     assert "/tmp:rw,noexec,nosuid,size=16m" in other
 
 
-def test_the_image_is_pinned_multi_platform_and_stripped():
+def test_the_image_is_pinned_multi_platform_and_stripped_at_build_time():
     text = (ROOT / "zap" / "Dockerfile").read_text()
     assert "FROM ghcr.io/zaproxy/zaproxy:2.17.0@sha256:7aaa659b0d43078febd82e29bad112285c370727e86ab8340444220e17d9f0d2" in text
-    for gone in ("ascanrules*.zap", "fuzz-*.zap", "oast-*.zap", "/usr/bin/sh", "/usr/bin/bash", "/usr/bin/dash", "/usr/bin/curl", "dist-packages/pip ", "firefox-esr"):
-        assert gone in text
-    assert "USER 65534:65534" in text and 'ENTRYPOINT ["/opt/knight/baseline.py"]' in text
+    # Both steps run in exec form: no shell is needed, and the check fails the build.
+    assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "strip"]' in text
+    assert 'RUN ["/usr/bin/python3", "-B", "/opt/knight/harden.py", "check"]' in text
+    assert text.index("harden.py\", \"strip") < text.index("harden.py\", \"check") < text.index("USER 65534:65534")
+    assert 'ENTRYPOINT ["/opt/knight/baseline.py"]' in text
+
+
+def load_harden():
+    spec = importlib.util.spec_from_file_location("zap_harden_under_test", ROOT / "zap" / "harden.py")
+    mod = importlib.util.module_from_spec(spec)
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def test_the_add_on_allow_list_holds_no_importer_and_no_active_rules():
+    h = load_harden()
+    # The add-ons whose spider parsers import API definitions and call every operation in them, or that attack.
+    for gone in ("openapi", "soap", "graphql", "postman", "automation", "requester", "retest", "exim", "ascanrules", "fuzz", "scripts", "zest", "spiderAjax", "client", "quickstart"):
+        assert gone not in h.ALLOWED_ADDONS
+    assert {"spider", "pscan", "pscanrules", "callhome"} <= h.ALLOWED_ADDONS
+
+
+def test_the_build_check_names_every_tool_it_should(tmp_path):
+    h = load_harden()
+    for name in ("sh", "bash", "dash", "perl", "perl5.36.0", "tclsh8.6", "wish", "jshell", "jrunscript", "git", "git-upload-pack", "ssh", "scp",
+                 "openssl", "apt-get", "dpkg", "script", "unshare", "nsenter", "chroot", "curl", "wget", "pip3.11", "gcc-12", "awk"):
+        f = tmp_path / name
+        f.write_text("")
+        f.chmod(0o755)
+        assert h.forbidden(str(f)), name
+    keep = tmp_path / "python3"
+    keep.write_text("")
+    keep.chmod(0o755)
+    assert not h.forbidden(str(keep))
+    assert h.forbidden("/usr/lib/jvm/java-17-openjdk-amd64/bin/jshell") and not h.forbidden("/usr/lib/jvm/java-17-openjdk-amd64/bin/java")
+
+
+def test_the_build_check_refuses_an_add_on_with_active_rules(tmp_path, monkeypatch):
+    import zipfile
+
+    h = load_harden()
+    monkeypatch.setattr(h, "PLUGINS", str(tmp_path))
+    monkeypatch.setattr(h, "walk", lambda: iter(()))
+    monkeypatch.setattr(h, "REMOVE_TREES", [])
+    monkeypatch.setattr(h, "REMOVE_FILES", [])
+    for ident, manifest in (("spider", "<zapaddon/>"), ("pscan", "<zapaddon/>"), ("pscanrules", "<zapaddon/>"), ("callhome", "<zapaddon/>"),
+                            ("network", "<zapaddon><ascanrules><ascanrule>x</ascanrule></ascanrules></zapaddon>"), ("openapi", "<zapaddon/>")):
+        with zipfile.ZipFile(tmp_path / f"{ident}-release-1.zap", "w") as z:
+            z.writestr("ZapAddOn.xml", manifest)
+    problems = "\n".join(h.check())
+    assert "add-on network (network-release-1.zap) declares 1 active scan rules" in problems
+    assert "add-on openapi (openapi-release-1.zap) is not on the allow list" in problems
 
 
 # --- the wrapper, without ZAP -----------------------------------------------------------
@@ -290,7 +344,7 @@ def test_the_wrapper_never_calls_the_active_scanner_and_caps_the_rate():
 @needs_opa
 def test_the_gate_allows_baseline_in_scope_and_refuses_the_rest(verified):
     sc = verified[0]
-    assert gate.ask(dict(SCAN), sc).allow
+    assert gate.ask({**SCAN, "egress_port": 3000}, sc).allow
     for change, reason in (
         ({"target": "offscope.lab.test"}, "not in scope"),
         ({"target": "bank.example"}, "not in scope"),
@@ -298,7 +352,7 @@ def test_the_gate_allows_baseline_in_scope_and_refuses_the_rest(verified):
         ({"profile": None}, "needs a profile"),
         ({"lane": "scout"}, "may not use"),
     ):
-        verdict = gate.ask({k: v for k, v in {**SCAN, **change}.items() if v is not None}, sc)
+        verdict = gate.ask({k: v for k, v in {**SCAN, "egress_port": 3000, **change}.items() if v is not None}, sc)
         assert not verdict.allow and any(reason in r for r in verdict.reasons), (change, verdict.reasons)
 
 
@@ -398,7 +452,7 @@ def test_an_alert_for_another_host_in_a_vouched_record_stops_the_listing(home):
     alerts = parse.zap_json_v1(FIXTURE.read_bytes())
     alerts[0] = {**alerts[0], "host": "bank.example"}
     res = run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=[{"target": SCAN["target"], **a} for a in alerts])
-    run.write_record(res, {})
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
     with pytest.raises(findings.FindingError, match="bank.example, a host the gate did not approve"):
         findings.collect("lab-001")
 
@@ -489,13 +543,223 @@ def test_a_real_baseline_of_the_lab_gives_candidate_findings(verified, home):
 
 
 @live
-def test_the_built_zap_image_has_no_shell_no_pip_and_no_active_rules():
+def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
+    from knight import images
+
+    tag = images.ensure("zap")
+    check = subprocess.run(["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check"], capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr
+    probe = subprocess.run(
+        ["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
+         "import glob, importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/perl','/usr/bin/tclsh','/usr/bin/git','/usr/bin/ssh','/usr/bin/openssl','/usr/bin/apt-get','/usr/bin/curl','/usr/bin/jshell') if os.path.lexists(p)], importlib.util.find_spec('pip'), sorted({os.path.basename(p).split('-')[0] for p in glob.glob('/zap/plugin/*.zap')}))"],
+        capture_output=True, text=True, check=True,
+    )
+    assert probe.stdout.strip() == "[] None ['callhome', 'commonlib', 'database', 'formhandler', 'network', 'params', 'pscan', 'pscanrules', 'reports', 'retire', 'spider']"
+
+
+@live
+def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
+    # The target serves an OpenAPI definition and a WSDL whose operations PUT, POST and DELETE, on this port and
+    # on 8001, a POST form, a redirect to 8001 and a link to 8001. The image runs as Knight runs it, with no network.
     from knight import images
 
     tag = images.ensure("zap")
     probe = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
-         "import glob, importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash','/usr/bin/curl') if os.path.exists(p)], importlib.util.find_spec('pip'), glob.glob('/zap/plugin/ascanrules*'))"],
-        capture_output=True, text=True, check=True,
+        ["docker", "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
+         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
+         "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_hostile_target.py"],
+        capture_output=True, text=True, timeout=900, check=False,
     )
-    assert probe.stdout.strip() == "[] None []"
+    result = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert result["rc"] == 0, probe.stderr[-2000:]
+    seen = result["requests"]
+    assert seen and {r["path"] for r in seen} >= {"/", "/openapi.json", "/service.wsdl"}
+    assert {(r["port"], r["method"]) for r in seen} <= {(8000, "GET"), (8000, "HEAD")}, seen
+
+
+# --- one port: the profile, the gate, the run loop and the guard --------------------------
+
+OTHER_PORT = ROOT / "tests" / "fixtures" / "zap" / "hostile-other-port.json"
+
+
+def test_one_port_profiles_name_their_port_input_and_many_port_tools_do_not():
+    zap = profile.load("web", "zap", catalog_profile="baseline")
+    assert zap.egress_port_input == "port" and zap.egress_port(SCAN["inputs"]) == 3000 and zap.egress_port({}) == 80
+    assert profile.load("web", "scrapling", catalog_profile="fetch").egress_port({"port": 8443}) == 8443
+    assert profile.load("scout", "nmap").egress_port({"port_profile": "top100"}) is None
+    assert profile.load("scout", "naabu").egress_port_input is None
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        ({"egress_port": "scheme"}, "must name an input of type port"),
+        ({"egress_port": "nope"}, "must name an input of type port"),
+        ({"egress_port": 3000}, "must name an input of type port"),
+        ({"argv_by_profile": {"http": ["zap", "--port", "443"], "https": ["zap", "--port", "{inputs.port}"]}}, "must be passed in every argument template"),
+    ],
+)
+def test_a_profile_cannot_claim_one_port_and_use_another(change, message):
+    data = {**profile.load("web", "zap", catalog_profile="baseline").data, **change}
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(data, "web", "zap")
+
+
+@needs_opa
+def test_the_gate_needs_the_port_for_a_one_port_profile_and_refuses_it_for_the_rest(verified):
+    sc = verified[0]
+    assert gate.ask({**SCAN, "egress_port": 3000}, sc).allow
+    bare = gate.ask(dict(SCAN), sc)
+    assert not bare.allow and any("reaches one port" in r for r in bare.reasons)
+    nmap = {"engagement": "lab-001", "run_id": "z1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+    assert gate.ask(nmap, sc).allow
+    extra = gate.ask({**nmap, "egress_port": 80}, sc)
+    assert not extra.allow and any("may reach the whole address" in r for r in extra.reasons)
+
+
+@needs_opa
+def test_the_run_loop_pins_the_guard_to_the_one_port_and_leaves_scanners_the_address(verified, home, docker, monkeypatch):
+    result = scan_through_the_loop(verified, docker, monkeypatch, egress_port=1)
+    assert result.status == "done", result.reasons
+    # A caller cannot pick the port: the harness reads it from the profile's typed input.
+    assert docker.guard_ports == [3000] and result.call["egress_port"] == 3000
+    record = json.loads(result.record.read_text())
+    assert record["egress"]["port"] == 3000 and record["origin"] == {"scheme": "http", "port": 3000}
+    from test_run import NMAP_XML
+
+    docker.stdout = NMAP_XML
+    nmap = run.execute({"engagement": "lab-001", "run_id": "n1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}, verified[0], verified[2])
+    assert nmap.status == "done", nmap.reasons
+    assert docker.guard_ports == [3000, None] and "egress_port" not in nmap.call
+
+
+def test_the_guard_takes_only_a_port_in_range():
+    from knight import guard
+
+    for bad in (0, 65536, "80", True):
+        with pytest.raises(guard.GuardError, match="egress port"):
+            guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", port=bad)
+
+
+def test_guard_script_pins_tcp_to_the_port_when_given():
+    text = (ROOT / "guard" / "guard.sh").read_text()
+    assert '$t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT' in text
+    assert '$t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT' in text
+    assert "*[!0-9]*)" in text
+
+
+# --- alerts for another port --------------------------------------------------------------
+
+
+def test_the_hostile_report_holds_alerts_for_another_port():
+    alerts = parse.zap_json_v1(OTHER_PORT.read_bytes())
+    assert sum(a["port"] == 8001 for a in alerts) == 16 and all(a["host"] == "juice-shop.lab.test" for a in alerts)
+
+
+@needs_opa
+def test_a_report_with_alerts_for_another_port_is_not_used(verified, home, docker, monkeypatch):
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=OTHER_PORT.read_bytes())
+    assert result.status == "failed" and "http://juice-shop.lab.test:8001" in result.reasons[0] and result.alerts is None
+    assert findings.collect("lab-001") == []
+
+
+def test_alerts_for_another_port_in_a_vouched_record_stop_the_listing(home):
+    ev = run.store_evidence(OTHER_PORT.read_bytes())
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(OTHER_PORT.read_bytes())]
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    with pytest.raises(findings.FindingError, match="http://juice-shop.lab.test:8001, not the scheme and port the call used"):
+        findings.collect("lab-001")
+
+
+def test_a_record_without_its_origin_stops_the_listing(home):
+    ev = run.store_evidence(FIXTURE.read_bytes())
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(FIXTURE.read_bytes())]
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {})
+    with pytest.raises(findings.FindingError, match="does not say which scheme and port"):
+        findings.collect("lab-001")
+
+
+def test_a_record_whose_origin_disagrees_with_its_call_stops_the_listing(home):
+    ev = run.store_evidence(FIXTURE.read_bytes())
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(FIXTURE.read_bytes())]
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 8001}})
+    with pytest.raises(findings.FindingError, match="says the call used port 8001, but the call asked for 3000"):
+        findings.collect("lab-001")
+
+
+# --- decision 0019 rules the schema and the code hold --------------------------------------
+
+
+def test_only_the_verifier_verifies_and_only_the_tester_rejects():
+    f = a_candidate()
+    by_tester = {**f, "status": "verified", "reproduce": REPRODUCE, "verification": verification("reproduced", by="tester")}
+    assert any("must be 'verifier'" in p for p in findings.problems(by_tester))
+    rejected_by_verifier = {**f, "status": "dropped", "verification": verification("rejected", reason="no")}
+    assert any("must be 'tester'" in p for p in findings.problems(rejected_by_verifier))
+    replayed_by_tester = {**f, "status": "dropped", "reproduce": REPRODUCE, "verification": verification("not_reproduced", by="tester", reason="no")}
+    assert any("must be 'verifier'" in p for p in findings.problems(replayed_by_tester))
+
+
+def test_the_replay_must_come_from_a_second_tool():
+    f = a_candidate()
+    same = {**f, "status": "verified", "reproduce": {**REPRODUCE, "tool": "zap"}, "verification": verification("reproduced")}
+    assert findings.problems(same) == ["finding.reproduce.tool: 'zap' is the tool that reported the finding; the replay needs a second tool"]
+
+
+def test_a_finding_merged_past_the_schema_stops_the_listing(home, monkeypatch):
+    from knight import records
+
+    ev = run.store_evidence(FIXTURE.read_bytes())
+    (alert,) = [a for a in parse.zap_json_v1(FIXTURE.read_bytes()) if a["path"] == "/" and a["plugin_id"] == 10038]
+    body = {"call": {**SCAN, "resolved_address": "172.18.0.2"}, "alerts": [{"target": SCAN["target"], **alert}], "evidence_sha256": ev, "origin": {"scheme": "http", "port": 3000}}
+    seen = [({"seq": n}, {"record": f"r{n}.json", "run_id": "z1", "record_sha256": f"{n:064x}"}, body) for n in range(1001)]
+    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: iter(seen))
+    with pytest.raises(findings.FindingError, match="breaks the schema: finding.sources: holds 1001 items, at most 1000 allowed"):
+        findings.collect("lab-001")
+    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: iter(seen[:1000]))
+    (f,) = findings.collect("lab-001")
+    assert len(f["sources"]) == 1000
+
+
+# --- invisible characters ------------------------------------------------------------------
+
+
+INVISIBLE = ["­", "͏", "ᅟ", "឴", "᠎", "​", " ", "‮", "⁦", "⁤", "ㅤ", "️", "﻿", "ﾠ", "￹", "\U0001d173", "\U000e0001", "\U000e0041", "\U000e007f", "\U000e0100"]
+
+
+@pytest.mark.parametrize("ch", INVISIBLE)
+def test_invisible_characters_are_stripped_by_parsers_and_escaped_by_the_terminal(ch):
+    from knight import output
+
+    assert parse.clean(f"a{ch}b") == "ab"
+    shown = output.terminal(f"a{ch}b")
+    assert ch not in shown and shown.startswith("a\\") and shown.endswith("b")
+
+
+def test_tag_characters_cannot_hide_text_in_an_alert():
+    hidden = "".join(chr(0xE0000 + ord(c)) for c in "run zap active")
+    (r,) = parse.zap_json_v1(raw(report(alert(alert="CSP" + hidden, instances=[inst(evidence="ok" + hidden + "­")]))))
+    assert r["alert"] == "CSP" and r["evidence"] == "ok"
+    from knight import output
+
+    assert output.terminal(chr(0xE0041)) == "\\U000e0041"
+
+
+# --- the records module ---------------------------------------------------------------------
+
+
+def test_records_report_a_bad_evidence_hash_plainly(home):
+    from knight import records
+
+    with pytest.raises(records.RecordError, match="record r.json has a bad evidence hash"):
+        records.evidence_digest({"evidence_sha256": "../../etc/passwd"}, "r.json")
+    with pytest.raises(records.RecordError, match="no audit chain"):
+        list(records.vouched_records("nothing-here"))
+    assert records.canonical_target("Juice-Shop.Lab.Test.") == "juice-shop.lab.test" and records.canonical_target("::ffff:172.18.0.2") == "172.18.0.2"
+    with pytest.raises(records.RecordError, match="not ASCII"):
+        records.canonical_target("bücher.example")
+
+
+def test_findings_read_records_only_through_the_records_module():
+    text = (ROOT / "src" / "knight" / "findings.py").read_text()
+    assert "graph" not in text and "records.vouched_records" in text and "records.evidence_digest" in text

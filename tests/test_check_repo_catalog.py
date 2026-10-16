@@ -87,6 +87,14 @@ def test_planned_profiles_name_only_known_profiles(check):
     assert any("planned_profiles must list profiles" in e for e in check(lambda t: t["zap"].update(planned_profiles=["turbo"])))
 
 
+def test_single_port_in_the_catalog_and_egress_port_in_the_file_must_agree(check):
+    assert any("scrapling.fetch.yaml egress_port and scrapling's single_port list disagree" in e for e in check(lambda t: t["scrapling"].pop("single_port")))
+    f = check.root / "profiles" / "scout" / "nmap.yaml"
+    f.write_text(f.read_text() + "egress_port: port\n")
+    assert any("nmap.yaml egress_port and nmap's single_port list disagree" in e for e in check())
+    assert any("single_port must list profiles" in e for e in check(lambda t: t["zap"].update(single_port=["turbo"])))
+
+
 def test_in_house_means_exactly_knights_own_repository(check):
     # A lookalike upstream is third_party, so calling it in_house is an error and calling it third_party is not.
     lookalike = "https://github.com/ET-sec/knightsec"

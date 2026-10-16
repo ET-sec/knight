@@ -135,6 +135,35 @@ def test_real_guard_allows_only_the_approved_address():
         guard.stop(name)
 
 
+@live
+def test_real_guard_pinned_to_one_port_drops_every_other_port_on_the_address():
+    # A one-port profile's guard opens the approved address on that TCP port only; a guard pinned to 3001 shows
+    # Juice Shop's 3000 as closed to the tool, and a guard pinned to 3000 lets it through.
+    from knight import lab, run
+
+    lab.up()
+    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", "lab-001")
+    other = guard.start(address, "knight-lab", "knight-test-guard-other", "g", "lab-001", port=3001)
+    try:
+        assert "3000/tcp open" not in _scan(other, address, "3000")
+    finally:
+        guard.stop(other)
+    pinned = guard.start(address, "knight-lab", "knight-test-guard-pinned", "g", "lab-001", port=3000)
+    try:
+        assert "3000/tcp open" in _scan(pinned, address, "3000")
+    finally:
+        guard.stop(pinned)
+
+
+def test_guard_passes_the_port_only_when_one_is_given(fake):
+    fake = fake()
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "web", port=3000)
+    assert next(c for c in fake.calls if c[1] == "run")[-2:] == ["172.18.0.2", "3000"]
+    fake.calls.clear()
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout")
+    assert next(c for c in fake.calls if c[1] == "run")[-1] == "172.18.0.2"
+
+
 def test_the_dns_drop_comes_before_the_loopback_accept():
     # Docker's embedded resolver listens on 127.0.0.11, a loopback address, so an accept for lo placed first would
     # let a tool's DNS through, and Docker would forward it out past the firewall.

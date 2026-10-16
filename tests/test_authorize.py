@@ -1095,7 +1095,7 @@ def lab(tmp_path, monkeypatch):
     fake = FakeDocker()
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="": name)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None: name)
     monkeypatch.setattr(run.guard, "stop", lambda name: None)
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))

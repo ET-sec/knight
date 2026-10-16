@@ -18,6 +18,9 @@ upstream: https://github.com/D4Vinci/Scrapling
 license: BSD-3-Clause
 attack: [T1594, T1592]
 mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
 inputs:
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port, default: 80}

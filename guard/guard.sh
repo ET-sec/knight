@@ -1,5 +1,6 @@
 #!/bin/sh
-# guard.sh ADDRESS: allow loopback and traffic to and from ADDRESS, drop the rest.
+# guard.sh ADDRESS [PORT]: allow loopback and traffic to and from ADDRESS, or
+# only TCP to and from PORT on ADDRESS when PORT is given; drop the rest.
 # Then wait. `guard.sh` is run once per call; `drop` is exec'd on halt.
 set -eu
 if [ "${1:-}" = "drop" ]; then
@@ -9,6 +10,12 @@ if [ "${1:-}" = "drop" ]; then
   exit 0
 fi
 addr="$1"
+port="${2:-}"
+case "$port" in
+  "") ;;
+  *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
+  *) if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then echo "port out of range" >&2; exit 2; fi ;;
+esac
 for t in iptables ip6tables; do
   $t -P OUTPUT DROP
   $t -P INPUT DROP
@@ -27,7 +34,12 @@ case "$addr" in
   *:*) t=ip6tables ;;
   *) t=iptables ;;
 esac
-$t -A OUTPUT -d "$addr" -j ACCEPT
-$t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+if [ -n "$port" ]; then
+  $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
+  $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+else
+  $t -A OUTPUT -d "$addr" -j ACCEPT
+  $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+fi
 echo ready
 exec sleep 2147483647

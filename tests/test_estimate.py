@@ -405,6 +405,8 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     """The estimate reads the gate's rules the way the planner does; the gate itself is the check."""
     verified = scope.verify(signed(tmp_path, keys, **fields), keys[1])
     call = {"engagement": "lab-001", "run_id": "est", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | ({"profile": c["profile"]} if c.get("profile") else {})
+    # The run loop hands the gate a one-port profile's port; the gate check here does the same.
+    call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
     decision = gate.ask(call, verified)
     basis = approval_of(c, **fields)["basis"]
     if basis in ("none", "standing", "autonomous"):

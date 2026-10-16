@@ -20,10 +20,13 @@ import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from knight import output
+
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
-# Control, format, zero-width, separator and direction characters: none belongs in a field a person reads.
-CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+# Control, format, zero-width, separator, direction and tag characters: none belongs in a field a person
+# reads. One list, kept in output.py, so what a parser strips is what a renderer would escape.
+CONTROL = output.UNSAFE
 
 
 class ParseError(Exception):

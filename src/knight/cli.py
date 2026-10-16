@@ -202,6 +202,9 @@ def _check(args: argparse.Namespace) -> int:
     # so is `planned`, which only `knight run` sets for a claimed plan call.
     call.pop("approval", None)
     call.pop("planned", None)
+    # The egress port is the harness's to read from the profile, as `knight run` does.
+    call.pop("egress_port", None)
+    call |= profile.egress_fields(call.get("lane"), call.get("tool"), call.get("profile"), call.get("inputs"))
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)

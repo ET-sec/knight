@@ -6,11 +6,12 @@ the verifier or the tester of record moves it to `dropped`, each with the
 evidence decision 0019 asks for (docs/decisions/0019-finding-record.md).
 Nothing here sets either status yet: the verifier is the next step of M3.
 
-The engagement's audit chain is the index, as it is for the attack graph
-(graph.py). The chain is read once and verified, and only the run records
-its finished calls name are read; a record whose bytes no longer match the
-chain, or whose evidence file no longer matches its hash, stops the listing.
-A planted record the chain does not name is never read.
+The engagement's audit chain is the index: findings come only from the run
+records it vouches for, read through records.py, so a planted record the
+chain does not name is never read, and a record or evidence file whose bytes
+no longer match their hashes stops the listing. An alert counts only for the
+origin the call was approved for: the target, or the address the gate
+approved, on the scheme and port the run record says the call used.
 
 A finding's id is stable: a hash of the engagement, the target as the gate
 approved it, the place (scheme, port, method, path, parameter) and the
@@ -30,7 +31,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from knight import audit, graph, schema
+from knight import records, schema
 from knight.gate import repo_root
 
 SCHEMA_ID = "knight.finding/1"
@@ -68,10 +69,15 @@ def finding_schema(root: Path | None = None) -> dict[str, Any]:
 
 
 def problems(finding: Any) -> list[str]:
-    """Every way a finding breaks schemas/finding.schema.json; empty when it fits."""
+    """Every way a finding breaks schemas/finding.schema.json or a rule of decision 0019 the schema cannot state; empty when it fits."""
     s = finding_schema()
     out: list[str] = []
     schema.validate(finding, s, s, "finding", out)
+    # The replay must come from a second tool, never the scanner that reported the finding.
+    if isinstance(finding, dict):
+        rep, by = finding.get("reproduce"), finding.get("found_by")
+        if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
+            out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
     return out
 
 
@@ -99,7 +105,7 @@ def _url(alert: dict[str, Any]) -> str:
 
 def candidate(engagement: str, call: dict[str, Any], alert: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
     """One candidate finding from one parsed alert and the chain entry that vouches for it."""
-    target = graph.canonical_target(call["target"])
+    target = records.canonical_target(call["target"])
     return {
         "schema": SCHEMA_ID,
         "id": finding_id(engagement, target, alert),
@@ -136,66 +142,66 @@ def candidate(engagement: str, call: dict[str, Any], alert: dict[str, Any], sour
     }
 
 
+def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
+    """The scheme and port the call used, as its run record states them; the call's own inputs must agree."""
+    origin = body.get("origin")
+    if not isinstance(origin, dict) or origin.get("scheme") not in ("http", "https") or type(origin.get("port")) is not int or not 1 <= origin["port"] <= 65535:
+        raise FindingError(f"record {name} does not say which scheme and port its call used")
+    inputs = body["call"].get("inputs") or {}
+    for key in ("scheme", "port"):
+        if key in inputs and inputs[key] != origin[key]:
+            raise FindingError(f"record {name} says the call used {key} {origin[key]!r}, but the call asked for {inputs[key]!r}")
+    return origin["scheme"], origin["port"]
+
+
 def collect(engagement: str) -> list[dict[str, Any]]:
     """Every candidate finding from the run records the engagement's audit chain vouches for, ordered by id."""
-    try:
-        text = audit.read_text(engagement)
-    except (OSError, UnicodeDecodeError, audit.AuditError) as exc:
-        raise FindingError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
-    if text is None:
-        raise FindingError(f"no audit chain for {engagement!r}")
-    try:
-        entries = audit.verified_entries(text)
-    except audit.AuditError as exc:
-        raise FindingError(f"audit chain for {engagement!r} is broken: {exc}") from exc
     found: dict[str, dict[str, Any]] = {}
-    for entry in entries:
-        data = entry.get("data")
-        if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
-            continue
-        try:
-            body = graph._record(engagement, data)
-        except graph.GraphError as exc:
-            raise FindingError(str(exc)) from exc
-        alerts = body.get("alerts")
-        if alerts is None:
-            continue
-        name = data["record"]
-        call = body["call"]
-        if call.get("tool") not in ALERT_PARSERS or not isinstance(alerts, list):
-            raise FindingError(f"record {name} holds alerts from a tool that reports none")
-        if not alerts:
-            continue
-        try:
-            evidence = graph._evidence(body.get("evidence_sha256"), name)
-            target = graph.canonical_target(call["target"])
-        except graph.GraphError as exc:
-            raise FindingError(str(exc)) from exc
-        approved = call.get("resolved_address")
-        source = {
-            "run_id": data["run_id"],
-            "chain_seq": entry["seq"],
-            "record": name,
-            "record_sha256": data["record_sha256"],
-            "evidence_sha256": evidence,
-            "resolved_address": approved,
-        }
-        for alert in alerts:
-            if not isinstance(alert, dict) or not isinstance(alert.get("host"), str):
-                raise FindingError(f"record {name} holds an alert that is not a mapping with a host")
-            # An alert speaks only for the target the gate approved, or the address it approved for this call.
-            if alert["host"] != target and alert["host"] != approved:
-                raise FindingError(f"record {name} holds an alert for {alert['host']}, a host the gate did not approve for this call")
-            try:
-                f = candidate(engagement, call, alert, source)
-            except (KeyError, TypeError) as exc:
-                raise FindingError(f"record {name} holds an alert without the fields a finding needs: {exc}") from exc
-            if f["id"] in found:
-                if source not in found[f["id"]]["sources"]:
-                    found[f["id"]]["sources"].append(source)
+    try:
+        for entry, data, body in records.vouched_records(engagement):
+            alerts = body.get("alerts")
+            if alerts is None:
                 continue
-            wrong = problems(f)
-            if wrong:
-                raise FindingError(f"record {name} gives a finding the schema refuses: {wrong[0]}")
-            found[f["id"]] = f
+            name = data["record"]
+            call = body["call"]
+            if call.get("tool") not in ALERT_PARSERS or not isinstance(alerts, list):
+                raise FindingError(f"record {name} holds alerts from a tool that reports none")
+            if not alerts:
+                continue
+            evidence = records.evidence_digest(body, name)
+            scheme, port = _origin(body, name)
+            target = records.canonical_target(call["target"])
+            approved = call.get("resolved_address")
+            source = {
+                "run_id": data["run_id"],
+                "chain_seq": entry["seq"],
+                "record": name,
+                "record_sha256": data["record_sha256"],
+                "evidence_sha256": evidence,
+                "resolved_address": approved,
+            }
+            for alert in alerts:
+                if not isinstance(alert, dict) or not isinstance(alert.get("host"), str):
+                    raise FindingError(f"record {name} holds an alert that is not a mapping with a host")
+                # An alert speaks only for the origin the gate approved: its target or address, on the call's scheme and port.
+                if alert["host"] not in (target, approved):
+                    raise FindingError(f"record {name} holds an alert for {alert['host']}, a host the gate did not approve for this call")
+                if (alert.get("scheme"), alert.get("port")) != (scheme, port):
+                    raise FindingError(f"record {name} holds an alert for {alert.get('scheme')}://{alert['host']}:{alert.get('port')}, not the scheme and port the call used ({scheme}, {port})")
+                try:
+                    f = candidate(engagement, call, alert, source)
+                except (KeyError, TypeError) as exc:
+                    raise FindingError(f"record {name} holds an alert without the fields a finding needs: {exc}") from exc
+                if f["id"] in found:
+                    if source not in found[f["id"]]["sources"]:
+                        found[f["id"]]["sources"].append(source)
+                    continue
+                found[f["id"]] = f
+    except records.RecordError as exc:
+        raise FindingError(str(exc)) from exc
+    # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
+    for f in found.values():
+        wrong = problems(f)
+        if wrong:
+            raise FindingError(f"finding {f['id']} breaks the schema: {wrong[0]}")
     return [found[k] for k in sorted(found)]

@@ -36,6 +36,7 @@ checks_but_approval if {
 	not target_is_decoy
 	not target_translated
 	address_ok
+	port_ok
 	in_window
 	autonomy_sound
 }
@@ -94,6 +95,33 @@ call_class := tools[input.tool].class if {
 	tool_runnable
 	not tools[input.tool].profiles
 	object.get(input, "profile", "") == ""
+}
+
+# A profile the catalog lists under single_port reaches one port of the
+# target. The harness reads that port from the profile's typed port input and
+# hands it over as `egress_port`, the same value the egress guard opens; the
+# gate refuses such a call without it, and refuses `egress_port` on any other
+# call, so a profile cannot claim one port and the harness open another.
+one_port_profile if {
+	tool_runnable
+	input.profile in object.get(tools[input.tool], "single_port", [])
+}
+
+valid_port(p) if {
+	is_number(p)
+	p == round(p)
+	p >= 1
+	p <= 65535
+}
+
+port_ok if {
+	not one_port_profile
+	not "egress_port" in object.keys(input)
+}
+
+port_ok if {
+	one_port_profile
+	valid_port(input.egress_port)
 }
 
 free_classes := {"recon", "scan", "analyze", "verify"}
@@ -788,6 +816,18 @@ deny contains msg if {
 }
 
 deny contains "scope excluded, flagged_decoys or resolved is missing or holds an entry the gate cannot parse" if not scope_lists_sound
+
+deny contains msg if {
+	one_port_profile
+	not valid_port(object.get(input, "egress_port", null))
+	msg := sprintf("profile %q of %q reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard", [input.profile, input.tool])
+}
+
+deny contains msg if {
+	not one_port_profile
+	"egress_port" in object.keys(input)
+	msg := sprintf("%q may reach the whole address, so egress_port %v is refused; only single_port profiles carry one", [input.tool, input.egress_port])
+}
 
 deny contains msg if {
 	tool_runnable
