@@ -93,6 +93,21 @@
     "level": "black_box"
    },
    "operator": "operator-1",
+   "osint": {
+    "keep_raw": false,
+    "personal_data": "redact",
+    "sources": [
+     "crtsh",
+     "rdap",
+     "mail_posture"
+    ],
+    "subjects": {
+     "domains": [
+      "example.com"
+     ]
+    },
+    "third_party_lookups": "allowed"
+   },
    "standing_approvals": [],
    "targets": [
     "juice-shop.lab.test",

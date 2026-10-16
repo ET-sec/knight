@@ -191,6 +191,7 @@
             }
           }
         },
+        "osint": { "$ref": "#/$defs/osint" },
         "resolved": {
           "description": "Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names.",
           "type": "object",
@@ -212,6 +213,62 @@
               "contact": { "$ref": "#/$defs/nonempty" },
               "role": { "$ref": "#/$defs/nonempty" }
             }
+          }
+        }
+      }
+    },
+    "osint_name": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\\.?$"
+    },
+    "osint_label": { "type": "string", "minLength": 1, "maxLength": 256 },
+    "osint": {
+      "description": "Organization-level open source intelligence (decision 0018, docs/osint.md). The gate reads it for every call in lane osint: the subject must be listed here by kind, and the source by catalog id. No subject kind names a person.",
+      "type": "object",
+      "required": ["subjects", "sources", "third_party_lookups", "personal_data"],
+      "additionalProperties": false,
+      "properties": {
+        "subjects": {
+          "description": "What the lane may ask about, by kind. A hostname counts when it is listed under hostnames or sits under a listed domain.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "domains": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/osint_name" } },
+            "hostnames": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/osint_name" } },
+            "organizations": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/osint_label" } },
+            "asns": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[Aa][Ss][0-9]{1,10}$" } },
+            "ip_ranges": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/entry" } },
+            "code_orgs": { "type": "array", "uniqueItems": true, "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$" } },
+            "cloud_accounts": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/osint_label" } }
+          }
+        },
+        "sources": {
+          "description": "Catalog ids of the sources the lane may ask, such as crtsh, rdap and mail_posture.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-z0-9_-]{1,64}$" }
+        },
+        "third_party_lookups": {
+          "description": "allowed: each listed source is asked and sees the subject, the operator's IP address and any API key used. offline_only: only data bundled with Knight, for a covert engagement; every outside source is refused.",
+          "enum": ["allowed", "offline_only"]
+        },
+        "personal_data": {
+          "description": "What parsers do with person-identifying fields in a reply: redact replaces each with a token keyed per engagement and a category; drop removes it. Counts survive either way.",
+          "enum": ["redact", "drop"]
+        },
+        "keep_raw": {
+          "description": "Keep each source's full original reply, encrypted under a key for this engagement, as evidence. Off when unset.",
+          "type": "boolean"
+        },
+        "dkim_selectors": {
+          "description": "DKIM selectors to check per listed domain. mail_posture checks only these, never a list of common names.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "uniqueItems": true,
+            "maxItems": 16,
+            "items": { "type": "string", "pattern": "^[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?$" }
           }
         }
       }

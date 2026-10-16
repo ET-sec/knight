@@ -17,9 +17,19 @@ allow if {
 	class_ok
 }
 
+# An OSINT call names a subject the signed scope lists, never a target, and
+# goes to a third-party source the catalog lists (decision 0018). Its checks
+# are at the end of this file.
+allow if {
+	osint_call
+	osint_checks
+}
+
 # Every check but the risk class approval. Kept as one rule so `allow` and
 # `needs_signature` can never disagree about what else a call must pass.
+# An OSINT call never passes here, whatever target it carries.
 checks_but_approval if {
+	not osint_call
 	well_formed
 	authorized
 	owner_proven
@@ -156,7 +166,10 @@ class_ok if {
 
 # --- input shape -----------------------------------------------------------
 
-required_fields := ["engagement", "run_id", "lane", "tool", "target"]
+# An OSINT call names its subject in place of a target.
+required_fields := ["engagement", "run_id", "lane", "tool", "subject_kind", "subject"] if {
+	osint_call
+} else := ["engagement", "run_id", "lane", "tool", "target"]
 
 well_formed if {
 	every f in required_fields {
@@ -1027,4 +1040,320 @@ deny contains msg if {
 	call_class == "capture"
 	not class_ok
 	msg := sprintf("%q captures traffic and needs an approval and a segment listed under capture", [input.tool])
+}
+
+# --- OSINT lane (decision 0018) -----------------------------------------------
+
+# Organization-level open source intelligence. A call asks one outside source
+# (crt.sh, a registry's RDAP server, a DNS over HTTPS resolver) about one
+# subject. The subject is typed, and no kind names a person: there is no kind
+# for an email address, a personal name, a username, a phone number or a
+# social media handle. The subject must be listed in the signed scope's
+# `osint` block, and so must the source. The network destination is checked
+# on its own, against the endpoints the catalog lists for the source, because
+# the call reaches the source and never the subject. Passive lookups need no
+# owner's proof, even in letter mode (decision 0018, owner decision 6).
+osint_call if input.lane == "osint"
+
+osint_checks if {
+	well_formed
+	authorized
+	scope_lists_sound
+	knowledge_sound
+	not halted
+	engagement_matches
+	lane_may_use_tool
+	in_window
+	autonomy_sound
+	call_class == "recon"
+	not "target" in object.keys(input)
+	osint_sound
+	osint_subject_ok
+	not osint_subject_excluded
+	osint_source_ok
+	osint_destination_ok
+}
+
+osint := o if {
+	o := data.scope.osint
+	is_object(o)
+} else := {}
+
+# Each subject kind and the key it is listed under in osint.subjects.
+osint_kinds := {
+	"domain": "domains",
+	"hostname": "hostnames",
+	"organization": "organizations",
+	"asn": "asns",
+	"ip_range": "ip_ranges",
+	"code_org": "code_orgs",
+	"cloud_account": "cloud_accounts",
+}
+
+osint_subject_keys := {k | some _, k in osint_kinds}
+
+# The block is signed with the scope. One the gate cannot read refuses every
+# OSINT call, so a typo never widens what is asked or where.
+osint_sound if {
+	subjects := osint.subjects
+	is_object(subjects)
+	every k, v in subjects {
+		k in osint_subject_keys
+		is_array(v)
+	}
+	is_array(osint.sources)
+	osint.third_party_lookups in {"allowed", "offline_only"}
+	osint.personal_data in {"redact", "drop"}
+	is_boolean(object.get(osint, "keep_raw", false))
+}
+
+osint_listed(key) := l if {
+	l := osint.subjects[key]
+	is_array(l)
+} else := []
+
+# Subjects match the way targets do: lower-cased, trailing dot removed, ASCII
+# only, address ranges as networks. A hostname counts when it is listed
+# itself or sits under a listed domain.
+osint_subject_ok if {
+	input.subject_kind == "domain"
+	ascii(input.subject)
+	hostname(canonical(input.subject))
+	some d in osint_listed("domains")
+	is_string(d)
+	canonical(d) == canonical(input.subject)
+}
+
+osint_subject_ok if {
+	input.subject_kind == "hostname"
+	ascii(input.subject)
+	hostname(canonical(input.subject))
+	osint_host_listed(canonical(input.subject))
+}
+
+osint_subject_ok if {
+	input.subject_kind == "ip_range"
+	ascii(input.subject)
+	n := net_of(canonical(input.subject))
+	net.cidr_is_valid(n)
+	some r in osint_listed("ip_ranges")
+	is_string(r)
+	ascii(r)
+	net.cidr_is_valid(net_of(canonical(r)))
+	net.cidr_contains(net_of(canonical(r)), n)
+}
+
+osint_subject_ok if {
+	input.subject_kind == "asn"
+	regex.match(`^AS[0-9]{1,10}$`, upper(input.subject))
+	some a in osint_listed("asns")
+	is_string(a)
+	upper(a) == upper(input.subject)
+}
+
+osint_subject_ok if {
+	input.subject_kind in {"organization", "code_org", "cloud_account"}
+	nonempty(input.subject)
+	some n in osint_listed(osint_kinds[input.subject_kind])
+	is_string(n)
+	lower(trim_space(n)) == lower(trim_space(input.subject))
+}
+
+osint_host_listed(s) if {
+	some h in osint_listed("hostnames")
+	is_string(h)
+	canonical(h) == s
+}
+
+osint_host_listed(s) if {
+	some d in osint_listed("domains")
+	is_string(d)
+	endswith(s, concat("", [".", canonical(d)]))
+}
+
+# A subject the scope also excludes or flags as a decoy is refused: the scope
+# contradicts itself, and the gate takes the narrower reading.
+osint_subject_excluded if {
+	input.subject_kind in {"domain", "hostname"}
+	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	canonical(e) == canonical(input.subject)
+}
+
+osint_subject_excluded if {
+	input.subject_kind == "ip_range"
+	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	is_ip(split(canonical(e), "/")[0])
+	net.cidr_intersects(net_of(canonical(e)), net_of(canonical(input.subject)))
+}
+
+# What the catalog says about the source: the subject kinds it takes, its
+# endpoints, and whether it works offline from data bundled with Knight.
+osint_source := object.get(tools[input.tool], "osint", {})
+
+osint_offline if osint_source.offline == true
+
+osint_endpoints := {canonical(e) | some e in object.get(osint_source, "endpoints", []); is_string(e)}
+
+osint_source_ok if {
+	input.tool in osint.sources
+	input.subject_kind in object.get(osint_source, "subject_kinds", [])
+	osint_lookups_ok
+}
+
+# offline_only keeps a covert engagement to data bundled with Knight: every
+# source that asks an outside service is refused.
+osint_lookups_ok if osint_offline
+
+osint_lookups_ok if {
+	not osint_offline
+	osint.third_party_lookups == "allowed"
+}
+
+# An offline source reaches nothing, so its call names no destination. Every
+# other call names the endpoint the harness chose; the harness asks again with
+# the address it resolved, and the egress guard opens that address only.
+osint_destination_ok if {
+	osint_offline
+	not "destination" in object.keys(input)
+	not "destination_address" in object.keys(input)
+}
+
+osint_destination_ok if {
+	not osint_offline
+	present("destination")
+	ascii(input.destination)
+	canonical(input.destination) in osint_endpoints
+	osint_address_ok
+}
+
+osint_address_ok if not "destination_address" in object.keys(input)
+
+osint_address_ok if {
+	a := destination_address
+	not osint_bad_address(a)
+}
+
+destination_address := a if {
+	is_string(input.destination_address)
+	a := canonical(input.destination_address)
+	is_ip(a)
+}
+
+# A catalog endpoint is a public service. A name that resolves to a private,
+# loopback, link-local, shared, multicast or reserved address, or to one that
+# carries another IPv4 address inside it, is refused, so a poisoned answer
+# cannot point a source at the operator's own network. 224.0.0.0/3 is
+# multicast and the reserved space above it, broadcast included.
+non_public_ranges := [
+	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3",
+	"::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+]
+
+osint_bad_address(a) if translated(a)
+
+osint_bad_address(a) if {
+	some r in non_public_ranges
+	net.cidr_contains(r, a)
+}
+
+# --- OSINT reasons -------------------------------------------------------------
+
+deny contains "an OSINT call names a subject, never a target; remove target" if {
+	osint_call
+	"target" in object.keys(input)
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not call_class == "recon"
+	msg := sprintf("OSINT calls are recon class only, and %q is not", [input.tool])
+}
+
+deny contains "the scope's osint block is missing or malformed: it needs subjects listed by kind, sources, third_party_lookups (allowed or offline_only) and personal_data (redact or drop); fix it and re-sign the scope" if {
+	osint_call
+	not osint_sound
+}
+
+deny contains msg if {
+	osint_call
+	present("subject_kind")
+	not input.subject_kind in object.keys(osint_kinds)
+	msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org or cloud_account; no kind names a person", [input.subject_kind])
+}
+
+deny contains msg if {
+	osint_call
+	input.subject_kind in object.keys(osint_kinds)
+	present("subject")
+	not osint_subject_ok
+	msg := sprintf("subject %q is not listed under osint.subjects.%s in the signed scope", [input.subject, osint_kinds[input.subject_kind]])
+}
+
+deny contains msg if {
+	osint_call
+	osint_subject_excluded
+	msg := sprintf("subject %q is excluded or flagged as a decoy in the scope", [input.subject])
+}
+
+deny contains msg if {
+	osint_call
+	present("tool")
+	not input.tool in object.get(osint, "sources", [])
+	msg := sprintf("source %q is not listed under osint.sources in the signed scope", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	input.subject_kind in object.keys(osint_kinds)
+	not input.subject_kind in object.get(osint_source, "subject_kinds", [])
+	msg := sprintf("source %q does not take subject kind %q", [input.tool, input.subject_kind])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	osint.third_party_lookups == "offline_only"
+	msg := sprintf("third_party_lookups is offline_only, so source %q, which asks an outside service, is refused", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	not present("destination")
+	msg := sprintf("source %q needs the destination the harness fills from the catalog", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	present("destination")
+	not canonical(input.destination) in osint_endpoints
+	msg := sprintf("destination %q is not an endpoint the catalog lists for source %q", [input.destination, input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_offline
+	some f in ["destination", "destination_address"]
+	f in object.keys(input)
+	msg := sprintf("source %q works offline and reaches nothing, so its call names no destination", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	"destination_address" in object.keys(input)
+	not destination_address
+	msg := sprintf("destination_address %v is not an IP address", [input.destination_address])
+}
+
+deny contains msg if {
+	osint_call
+	osint_bad_address(destination_address)
+	msg := sprintf("destination address %q of %q is not a public address, which a catalog endpoint never is", [destination_address, input.destination])
 }

@@ -17,6 +17,7 @@ def check(tmp_path, monkeypatch):
         shutil.copytree(REPO / d, tmp_path / d)
     (tmp_path / "crawler").mkdir()
     (tmp_path / "zap").mkdir()
+    (tmp_path / "osint").mkdir()
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -124,3 +125,27 @@ def test_a_profile_must_build_its_tool_wrapper_folder(check):
     assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
     errors = check(lambda t: t["scrapling"].pop("wrapper"))
     assert "catalog: profiles/web/scrapling.fetch.yaml builds crawler/, which is not scrapling's wrapper folder" in errors
+
+
+def test_an_in_house_tool_builds_from_its_code_folder(check):
+    def no_code(tools):
+        del tools["crtsh"]["code"]
+
+    assert "catalog: profiles/osint/crtsh.yaml builds osint/, which is not crtsh's code folder" in check(no_code)
+
+    def missing(tools):
+        tools["rdap"]["code"] = "nowhere/"
+
+    assert "catalog: rdap code nowhere/ must be an existing folder holding an in_house tool's code" in check(missing)
+
+    def third_party_code(tools):
+        tools["scrapling"]["code"] = "osint/"
+
+    assert "catalog: scrapling code osint/ must be an existing folder holding an in_house tool's code" in check(third_party_code)
+
+
+def test_an_osint_source_needs_its_osint_map(check):
+    def bare(tools):
+        del tools["mail_posture"]["osint"]
+
+    assert "catalog: mail_posture is an osint source only when it lists lane osint alone and carries an osint map" in check(bare)

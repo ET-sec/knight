@@ -148,6 +148,11 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         wrapper = t.get("wrapper")
         if wrapper is not None and (t["origin"] != "third_party" or not (ROOT / str(wrapper)).is_dir()):
             errors.append(f"catalog: {name} wrapper {wrapper} must be an existing folder around a third_party tool")
+        code = t.get("code")
+        if code is not None and (t["origin"] != "in_house" or not (ROOT / str(code)).is_dir()):
+            errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
+        if "osint" in t["lanes"] or "osint" in t:
+            check_osint_source(errors, name, t)
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
@@ -160,8 +165,10 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 # The gate reads single_port from the catalog and the harness reads egress_port from the file; they must agree.
                 if ("egress_port" in data) != (cp is not None and cp in (t.get("single_port") or [])):
                     errors.append(f"catalog: {f.relative_to(ROOT)} egress_port and {name}'s single_port list disagree; a one-port profile needs both, any other profile neither")
-                if "build" in data and str(t.get("wrapper", "")).rstrip("/") != data["build"]:
-                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s wrapper folder")
+                # A third-party tool's image is built from its wrapper folder, an in-house tool's from its code folder.
+                key = "code" if t["origin"] == "in_house" else "wrapper"
+                if "build" in data and str(t.get(key, "")).rstrip("/") != data["build"]:
+                    errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s {key} folder")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
         single = t.get("single_port", [])
         if not isinstance(single, list) or not set(single) <= set(t.get("profiles") or {}):
@@ -205,6 +212,40 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if tool_docs and name.replace("_", " ") not in tool_docs and name not in tool_docs:
             warnings.append(f"catalog: {name} is not described in docs/tools/")
     check_lane_index(errors, lanes)
+
+
+# The subject kinds the osint lane takes (decision 0018); none names a person.
+OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account"}
+OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees"}
+ENDPOINT = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
+
+
+def check_osint_source(errors: list[str], name: str, t: dict) -> None:
+    """An osint lane source says which subject kinds it takes, where it goes, how often, and what the provider sees."""
+    o = t.get("osint")
+    if t["lanes"] != ["osint"] or not isinstance(o, dict):
+        errors.append(f"catalog: {name} is an osint source only when it lists lane osint alone and carries an osint map")
+        return
+    if set(o) != OSINT_KEYS:
+        errors.append(f"catalog: {name} osint fields: {_difference(set(o), OSINT_KEYS)}")
+        return
+    if t["class"] != "recon" or t.get("profiles"):
+        errors.append(f"catalog: {name} is an osint source, which is recon class with no profiles")
+    kinds = o["subject_kinds"]
+    if not isinstance(kinds, list) or not kinds or not set(kinds) <= OSINT_KINDS or len(set(kinds)) != len(kinds):
+        errors.append(f"catalog: {name} osint subject_kinds must list some of {', '.join(sorted(OSINT_KINDS))}, each once")
+    if not isinstance(o["offline"], bool):
+        errors.append(f"catalog: {name} osint offline must be true or false")
+    ends = o["endpoints"]
+    if not isinstance(ends, list) or not all(isinstance(e, str) and ENDPOINT.fullmatch(e) for e in ends) or len(set(ends)) != len(ends):
+        errors.append(f"catalog: {name} osint endpoints must be lower-case host names, each once")
+    elif bool(ends) == (o["offline"] is True):
+        errors.append(f"catalog: {name} osint endpoints must be empty for an offline source and listed for any other")
+    rate = o["rate"]
+    if not isinstance(rate, dict) or set(rate) != {"requests", "per_seconds"} or not all(type(v) is int and v >= 1 for v in rate.values()):
+        errors.append(f"catalog: {name} osint rate must be {{requests, per_seconds}}, whole numbers of at least 1")
+    if not isinstance(o["sees"], str) or not o["sees"].strip():
+        errors.append(f"catalog: {name} osint sees must say what the provider learns from each query")
 
 
 def check_lane_index(errors: list[str], lanes: set[str]) -> None:

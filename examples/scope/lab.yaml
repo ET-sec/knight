@@ -26,3 +26,15 @@ scope:
   flagged_decoys: []
   capture: []
   standing_approvals: []
+  # Organization-level open source intelligence (docs/osint.md). The gate
+  # refuses an osint call whose subject or source is not listed here. Subjects
+  # are asked about, never tested: nothing found becomes a target until it is
+  # added under targets and the scope is signed again. example.com is a
+  # documentation domain; list the client's own domains instead.
+  osint:
+    subjects:
+      domains: [example.com]
+    sources: [crtsh, rdap, mail_posture]
+    third_party_lookups: allowed  # offline_only for a covert engagement
+    personal_data: redact         # or drop
+    keep_raw: false

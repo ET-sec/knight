@@ -36,3 +36,13 @@ version = "2024-11-01T22:00:01Z"
 fetched = "2026-10-14"
 license = "public data from IANA"
 sha256 = "3292eb71787b903f7a6798ff31f7f2239fb61ce346be142a3719ffa26deaf080"
+
+# Read by the osint lane's rdap source (src/knight/osint.py) to find the
+# registry for a domain. The gate refuses a registry the catalog does not list.
+[rdap_dns]
+file = "rdap-dns.json"
+source = "https://data.iana.org/rdap/dns.json"
+version = "2026-09-30T23:00:03Z"
+fetched = "2026-10-16"
+license = "public data from IANA"
+sha256 = "e3419eb0b28dcc3a68dd3bb0e64429cb0d376c3883ca4c42317aea65fc0ab471"
