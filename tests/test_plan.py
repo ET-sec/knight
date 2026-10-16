@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import livelab
-from knight import audit, cli, graph, parse, plan, profile, run, scope
+from knight import audit, cli, graph, parse, paths, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -807,7 +807,7 @@ def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys)
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir(mode=0o700)
-    run._private_dir(home / "plans")
+    paths.private_dir(home / "plans")
     (home / "plans" / "lab-001").symlink_to(elsewhere)
     with pytest.raises(plan.PlanError, match="symbolic link"):
         plan.write(doc)
@@ -968,7 +968,7 @@ def test_any_one_resolved_address_is_enough_to_exclude():
 @pytest.mark.parametrize("mode", [0o755, 0o705, 0o750])
 def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys, mode):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    run._private_dir(home)
+    paths.private_dir(home)
     (home / "plans").mkdir(mode=0o700)
     (home / "plans").chmod(mode)
     with pytest.raises(plan.PlanError, match="owner-only"):
@@ -977,7 +977,7 @@ def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys
 
 def test_a_plans_folder_that_is_a_symlink_is_refused(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    run._private_dir(home)
+    paths.private_dir(home)
     (tmp_path / "other").mkdir(mode=0o700)
     (home / "plans").symlink_to(tmp_path / "other")
     with pytest.raises(plan.PlanError, match="symbolic link"):
@@ -1110,7 +1110,7 @@ def test_the_planner_proposes_a_target_exactly_when_the_gate_allows_it(target, c
 
 def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    run._private_dir(home)
+    paths.private_dir(home)
     (home / "plans").write_text("not a folder")
     with pytest.raises(plan.PlanError, match="cannot open"):
         plan.write(doc)

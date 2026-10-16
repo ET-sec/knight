@@ -68,11 +68,11 @@ facts:
 
   # Run loop limits
   harness_output_cap_mb:
-    source: {python: src/knight/run.py, name: MAX_OUTPUT, divide_by: 1048576}
+    source: {python: src/knight/container.py, name: MAX_OUTPUT, divide_by: 1048576}
     untagged:
       - 'standard output passes (\d+) MB'
   harness_stderr_cap_mb:
-    source: {python: src/knight/run.py, name: MAX_STDERR, divide_by: 1048576}
+    source: {python: src/knight/container.py, name: MAX_STDERR, divide_by: 1048576}
     untagged:
       - 'standard error passes (\d+) MB'
   parser_input_cap_mb:

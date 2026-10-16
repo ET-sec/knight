@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import livelab
-from knight import audit, cli, dispatch, run, scope
+from knight import audit, cli, container, dispatch, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -283,8 +283,8 @@ def test_stop_containers_can_filter_by_lane(monkeypatch):
     class Proc:
         stdout = ""
 
-    monkeypatch.setattr(audit.shutil, "which", lambda name: "/usr/bin/docker")
-    monkeypatch.setattr(audit.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    monkeypatch.setattr(container.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
     audit.stop_containers("lab-001", "scout")
     audit.stop_containers("lab-001")
     assert seen[0][-4:] == ["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]
@@ -385,8 +385,8 @@ def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(monkeypa
     class Proc:
         stdout = ""
 
-    monkeypatch.setattr(audit.shutil, "which", lambda name: "/usr/bin/docker")
-    monkeypatch.setattr(audit.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    monkeypatch.setattr(container.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
     audit.stop_containers("lab-001", "")
     assert seen[0][-2:] == ["--filter", "label=knight.lane="]
 

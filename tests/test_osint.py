@@ -396,9 +396,9 @@ def verified(signed, **osint_changes):
 @pytest.fixture
 def box(monkeypatch):
     fake = Fetcher([])
-    monkeypatch.setattr(osint.run, "_container", fake.container)
+    monkeypatch.setattr(osint.container, "_container", fake.container)
     monkeypatch.setattr(osint.run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
-    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, lane)) or name)
+    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, lane)) or name)
     monkeypatch.setattr(osint.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(osint.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr("knight.images.ensure", lambda name, root=None: f"knight-{name}:test")
@@ -943,12 +943,12 @@ def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, bo
         box.cmds.append(cmd)
         raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
 
-    monkeypatch.setattr(osint.run, "_container", killed)
+    monkeypatch.setattr(osint.container, "_container", killed)
     result = go(box, call(), verified(signed))
     q = entries(osint.QUERY)[-1]
     assert result.status == "failed" and q["sent"] is True
     box.outputs = [envelope("certificates for %.example.com", b"[]")]
-    monkeypatch.setattr(osint.run, "_container", box.container)
+    monkeypatch.setattr(osint.container, "_container", box.container)
     go(box, call(run_id="r2"), verified(signed))
     assert len(box.sleeps) == 1 and box.sleeps[0] > 11
 
@@ -979,7 +979,7 @@ def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch):
         time.sleep(0.3)
         return subprocess.CompletedProcess(cmd, 0, envelope("certificates for %.example.com", b"[]"), b"")
 
-    monkeypatch.setattr(osint.run, "_container", slow)
+    monkeypatch.setattr(osint.container, "_container", slow)
     s = verified(signed)
     threads = [threading.Thread(target=go, args=(box, call(run_id=f"c{i}"), s)) for i in range(3)]
     for t in threads:
@@ -1159,7 +1159,7 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch)
         box.cmds.append(cmd)
         raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
 
-    monkeypatch.setattr(osint.run, "_container", killed)
+    monkeypatch.setattr(osint.container, "_container", killed)
     results += [go(box, call(run_id=r), verified(signed)) for r in ("o2", "o3")]
     assert [r.status for r in results] == ["done", "failed", "halted"]
     parity.check("osint", {
@@ -1170,3 +1170,13 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch)
         "sleeps": box.sleeps,
         "chain": audit.chain_path("lab-001").read_text(),
     })
+
+
+@needs_opa
+def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(signed, box, monkeypatch):
+    # No resolve container runs first, so the guard itself makes the egress network exist.
+    started = []
+    monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed)).status == "done"
+    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": False}]

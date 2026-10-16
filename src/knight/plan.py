@@ -50,7 +50,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, authorize, gate, graph, profile, run, scope
+from knight import audit, authorize, gate, graph, paths, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -800,7 +800,7 @@ def write(doc: dict[str, Any]) -> Path:
     O_NOFOLLOW, so a symbolic link swapped in between a check and the write
     cannot redirect it, and an existing path is read only if it is a regular file.
     """
-    home = run._private_dir(run.knight_home())
+    home = paths.private_dir(run.knight_home())
     plans, folder = home / "plans", home / "plans" / audit._safe(doc["engagement"])
     # The same plan can rest on recorded inputs that differ outside its hash (a
     # new signature over the same scope, a chain head moved by a refused call),
@@ -1043,7 +1043,7 @@ def _newer(entries: list[dict[str, Any]]) -> list[str]:
 
 def calls(doc: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
     """The plan's candidates as calls for `knight run --calls`, each naming its plan and rank, so they start in plan order and are claimed against the recorded plan."""
-    if not graph.RUN_ID.fullmatch(run_id) or run_id in (".", ".."):
+    if not paths.safe_id(run_id):
         raise PlanError(f"run id {run_id!r} must be letters, digits, dot, dash or underscore")
     return [
         {"engagement": doc["engagement"], "run_id": run_id, "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "rank": c["rank"], "plan_sha256": doc["sha256"]} | _profile(c)

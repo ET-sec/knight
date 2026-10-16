@@ -421,8 +421,8 @@ def test_the_bounded_reader_kills_a_tool_that_floods_stdout_and_keeps_only_the_c
 
     monkeypatch.setattr(run.subprocess, "Popen", lambda *a, **k: procs.append(real_popen(*a, **k)) or procs[-1])
     monkeypatch.setattr(run.subprocess, "run", kill)
-    monkeypatch.setattr(run, "MAX_OUTPUT", 1000)
-    result = run._capture([sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 4096)"], "knight-flood", 30)
+    monkeypatch.setattr(run.container, "MAX_OUTPUT", 1000)
+    result = run.container._capture([sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 4096)"], "knight-flood", 30)
     assert len(result.stdout) == 1001  # the cap plus one byte, so the caller sees it went over
     assert killed == [["kill", "knight-flood"]]
 
@@ -430,9 +430,9 @@ def test_the_bounded_reader_kills_a_tool_that_floods_stdout_and_keeps_only_the_c
 def test_the_bounded_reader_caps_stderr_and_returns_normal_output_whole():
     import sys
 
-    result = run._capture([sys.executable, "-c", "import sys; sys.stdout.write('ok'); sys.stderr.write('e' * (2 * 1024 * 1024))"], "knight-x", 30)
+    result = run.container._capture([sys.executable, "-c", "import sys; sys.stdout.write('ok'); sys.stderr.write('e' * (2 * 1024 * 1024))"], "knight-x", 30)
     assert result.returncode == 0 and result.stdout == b"ok"
-    assert len(result.stderr) == run.MAX_STDERR
+    assert len(result.stderr) == run.container.MAX_STDERR
 
 
 def test_the_bounded_reader_times_out():
@@ -440,7 +440,7 @@ def test_the_bounded_reader_times_out():
     import sys
 
     with pytest.raises(sp.TimeoutExpired):
-        run._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1)
+        run.container._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1)
 
 
 def test_an_out_of_scope_call_never_builds_an_image(verified, home, docker, monkeypatch):

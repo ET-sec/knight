@@ -49,8 +49,8 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `attest_min_prefix_v4` | 16 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V4` |
 | `attest_min_prefix_v6` | 48 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V6` |
 | `proof_min_resolvers` | 2 | `src/knight/authorize.py` `MIN_RESOLVERS` |
-| `harness_output_cap_mb` | 64 | `src/knight/run.py` `MAX_OUTPUT` |
-| `harness_stderr_cap_mb` | 1 | `src/knight/run.py` `MAX_STDERR` |
+| `harness_output_cap_mb` | 64 | `src/knight/container.py` `MAX_OUTPUT` |
+| `harness_stderr_cap_mb` | 1 | `src/knight/container.py` `MAX_STDERR` |
 | `parser_input_cap_mb` | 16 | `src/knight/parse.py` `MAX_INPUT` |
 | `field_cap` | 256 | `src/knight/parse.py` `MAX_FIELD` |
 | `list_cap` | 64 | `src/knight/parse.py` `MAX_ITEMS` |

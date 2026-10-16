@@ -24,10 +24,9 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
-from knight import audit, run
+from knight import audit, paths, run
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
-RUN_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -76,7 +75,7 @@ def read_record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(name, str) or not RECORD_NAME.fullmatch(name):
         raise RecordError(f"audit chain names a record that is not a plain file name: {name!r}")
     run_id = data.get("run_id")
-    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or run_id in (".", ".."):
+    if not isinstance(run_id, str) or not paths.safe_id(run_id):
         raise RecordError(f"audit chain names a run id that cannot name a directory: {run_id!r}")
     path = run.knight_home() / "runs" / run_id / name
     try:

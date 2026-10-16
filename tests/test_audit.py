@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, cli, run, scope
+from knight import audit, cli, container, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -132,8 +132,8 @@ def test_halt_kills_labelled_containers(home, monkeypatch):
         calls.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "abc\ndef\n" if "ps" in cmd else "", "")
 
-    monkeypatch.setattr(audit.shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(audit.subprocess, "run", fake)
+    monkeypatch.setattr(container.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", fake)
     doc = audit.halt("lab-001", "drill", "tester")
     assert doc["containers_killed"][:2] == ["abc", "def"]
     assert "label=knight.engagement=lab-001" in calls[0]
@@ -142,7 +142,7 @@ def test_halt_kills_labelled_containers(home, monkeypatch):
 
 
 def test_halt_without_docker_still_blocks_new_calls(home, monkeypatch):
-    monkeypatch.setattr(audit.shutil, "which", lambda n: None)
+    monkeypatch.setattr(container.shutil, "which", lambda n: None)
     assert audit.halt("lab-001", "drill", "tester")["containers_killed"] == []
     assert audit.halted("lab-001")
 

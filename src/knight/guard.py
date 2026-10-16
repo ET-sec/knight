@@ -57,12 +57,27 @@ def ensure_egress_network() -> None:
         subprocess.run([docker, "network", "create", EGRESS_NETWORK], capture_output=True, check=False)
 
 
-def start(address: str, network: str, name: str, run_id: str, engagement: str, lane: str = "", port: int | None = None) -> str:
-    """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place."""
+def start(
+    address: str,
+    network: str,
+    name: str,
+    run_id: str,
+    engagement: str,
+    lane: str = "",
+    port: int | None = None,
+    image: str | None = None,
+    network_ready: bool = False,
+) -> str:
+    """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
+
+    `image` is the guard image the caller already made ready, and `network_ready` says the caller already made
+    the egress network exist, so one call checks each once (container.py). Without them start does both itself.
+    """
     if port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
-    docker, tag = _docker(), ensure_image()
-    if network == EGRESS_NETWORK:
+    docker = _docker()
+    tag = image or ensure_image()
+    if network == EGRESS_NETWORK and not network_ready:
         ensure_egress_network()
     proc = subprocess.run(
         [

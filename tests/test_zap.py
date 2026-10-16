@@ -219,9 +219,9 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
         with pytest.raises(profile.ProfileError, match="tmp_mb"):
             profile.validate({**data, "tmp_mb": bad}, "web", "zap")
     monkeypatch.setattr(run.shutil, "which", only_docker)
-    cmd = run.container_argv(profile.Profile(data), ["zap", "--x"], "none", "n", "r", "e", "web", image="img")
+    cmd = run.container.container_argv(profile.Profile(data), ["zap", "--x"], "none", "n", "r", "e", "web", image="img")
     assert "/tmp:rw,noexec,nosuid,size=512m" in cmd and "--read-only" in cmd and cmd[cmd.index("--user") + 1] == "65534:65534"
-    other = run.container_argv(profile.load("scout", "nmap"), ["nmap"], "none", "n", "r", "e", image="img")
+    other = run.container.container_argv(profile.load("scout", "nmap"), ["nmap"], "none", "n", "r", "e", image="img")
     assert "/tmp:rw,noexec,nosuid,size=16m" in other
 
 

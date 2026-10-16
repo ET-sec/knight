@@ -27,7 +27,8 @@ Order matters, and every step fails closed:
    traffic reach only the approved address, then start the tool inside the
    guard's network: a container with no shell, the binary as entrypoint, no
    capabilities, a read-only root, a non-root user and memory, process and
-   time limits.
+   time limits. The container pipeline in container.py does this step for
+   this lane and the osint lane alike.
 7. Store the output under its SHA-256 and write a run record. Refusals are
    recorded too, with the gate's reasons.
 
@@ -39,13 +40,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import secrets
 import shutil
 import subprocess
-import threading
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,7 +52,8 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, authorize, batch, decision, doctor, gate, guard, images, lab, parse, passkey, profile
+from knight import approval, audit, authorize, batch, container, decision, doctor, gate, guard, images, lab, parse, passkey, paths, profile
+from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
 GATED_CLASSES = {"exploit", "capture"}
@@ -63,12 +62,7 @@ GATED_CLASSES = {"exploit", "capture"}
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
-MAX_OUTPUT = 64 * 1024 * 1024
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
-
-
-class RunError(Exception):
-    """The call cannot run, for a reason the run record names."""
 
 
 @dataclass
@@ -95,32 +89,17 @@ def knight_home() -> Path:
     return approval.default_ledger().parent
 
 
-def _private_dir(path: Path) -> Path:
-    """Create each missing level owner-only; mkdir's mode covers only the last one otherwise."""
-    for level in reversed([path, *path.parents]):
-        if not level.exists():
-            # Another writer may create it between the check and the mkdir.
-            level.mkdir(mode=0o700, exist_ok=True)
-    return path
-
-
-def _write_private(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-
-
 def store_evidence(data: bytes) -> str:
     """Keep tool output under its SHA-256. Identical output is stored once."""
     digest = hashlib.sha256(data).hexdigest()
-    path = _private_dir(knight_home() / "evidence") / digest
+    path = paths.private_dir(knight_home() / "evidence") / digest
     if not path.exists():
-        _write_private(path, data)
+        paths.write_private(path, data)
     return digest
 
 
 def write_record(result: Result, extra: dict[str, Any]) -> Path:
-    run_dir = _private_dir(knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", result.call["run_id"]))
+    run_dir = paths.private_dir(knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", result.call["run_id"]))
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = run_dir / f"{stamp}-{result.call['tool']}-{result.status}.json"
     call = {k: v for k, v in result.call.items() if k != "approval"}
@@ -138,7 +117,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         **({"alerts": result.alerts} if result.alerts is not None else {}),
         **extra,
     }
-    _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    paths.write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
     audit.append(
         result.call["engagement"],
         "call",
@@ -248,93 +227,24 @@ def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
 
 
-def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None) -> list[str]:
-    docker = shutil.which("docker")
-    if docker is None:
-        raise RunError("`docker` is not on PATH")
-    cmd = [
-        docker, "run", "--rm", "--name", name,
-        "--label", f"knight.run={run_id}",
-        "--label", f"knight.engagement={engagement}",
-        "--label", f"knight.lane={lane}",
-        "--network", network,
-        "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges:true",
-        "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof.tmp_mb}m",
-        "--user", "65534:65534",
-        "--memory", str(prof.data.get("memory", "512m")),
-        "--pids-limit", str(prof.data.get("pids", 128)),
-        "--cpus", "1",
-    ]
-    for cap in prof.data.get("capabilities") or []:
-        cmd += ["--cap-add", cap]
-    # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
-    return cmd + ["--entrypoint", prof.binary, image or prof.image, *argv[1:]]
-
-
-MAX_STDERR = 1024 * 1024
-
-
-def _capture(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
-    """Run a container and read at most MAX_OUTPUT + 1 bytes of stdout and MAX_STDERR of stderr.
-
-    A tool that writes more is killed as soon as it passes the limit, so a
-    compromised or hostile tool cannot make Knight hold more than the caps in
-    memory. The extra byte lets the caller see that stdout went over.
-    """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    killed = threading.Event()
-
-    def read(stream: Any, limit: int, out: bytearray) -> None:
-        while chunk := stream.read(65536):
-            room = limit - len(out)
-            if room > 0:
-                out.extend(chunk[:room])
-            if len(chunk) > room and not killed.is_set():
-                killed.set()
-                subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
-
-    out, err = bytearray(), bytearray()
-    readers = [threading.Thread(target=read, args=(proc.stdout, MAX_OUTPUT + 1, out), daemon=True), threading.Thread(target=read, args=(proc.stderr, MAX_STDERR, err), daemon=True)]
-    for r in readers:
-        r.start()
-    try:
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise
-    for r in readers:
-        r.join()
-    return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
-
-
-def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
-    try:
-        return _capture(cmd, name, timeout)
-    except subprocess.TimeoutExpired as exc:
-        subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
-        raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
-
-
 def resolver(prof: profile.Profile) -> profile.Profile:
     """The profile whose list scan resolves names for this one: its own, or the scout lane's nmap."""
     return prof if "resolve_argv" in prof.data else profile.load("scout", "nmap")
 
 
-def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str, image: str | None = None) -> str:
+def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str, image: str | None = None, backend: container.Backend | None = None) -> str:
     """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target.
 
     A profile without its own resolve step resolves with the scout lane's nmap list scan. `image` is the
-    resolver's image when the caller already built or found it.
+    resolver's image when the caller already built or found it, and `backend` the one the call runs on.
     """
     if gate.is_ip_literal(target):
         return target
     prof = resolver(prof)
-    if network == guard.EGRESS_NETWORK:
-        guard.ensure_egress_network()
     name = f"knight-resolve-{secrets.token_hex(4)}"
     # execute() passes the image it built or found before any claim, so resolving never starts a build.
-    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement, image=image), name, 60)
+    box = backend or container.backend()
+    proc = box.run(prof, prof.resolve_argv(target), image, container.Isolation(network, run_id, engagement), name=name, timeout=60).proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
         raise RunError(f"cannot resolve {target!r} on the {network} network")
@@ -382,7 +292,7 @@ def execute(
     if missing:
         raise RunError(f"call is missing {', '.join(missing)}")
     for key in ("engagement", "run_id"):
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", call[key]) or call[key] in (".", ".."):
+        if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
     # A halt file overrides the signed scope's initial value.
     verified_scope = audit.apply_halt(verified_scope)
@@ -423,6 +333,7 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
+    box = container.backend()
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
     from_batch = False
@@ -462,12 +373,12 @@ def execute(
         # A hostname is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
         # step of its own), and nmap is built from a folder too, so that image is ready here as well.
         try:
-            image = prof.image
+            image = box.image(prof)
             resolve_image = None
             if not gate.is_ip_literal(call["target"]):
                 found = resolver(prof)
-                resolve_image = image if found is prof else found.image
-            guard.ensure_image()
+                resolve_image = image if found is prof else box.image(found)
+            guard_image = box.guard_image()
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
             return refuse([str(exc)])
         extra["image"] = image
@@ -501,7 +412,7 @@ def execute(
                     return refuse([f"{prof.tool_class} class work needs a rootless runtime: {runtime.detail}"])
                 extra["rootful_override"] = True
         try:
-            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image)
+            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box)
         except RunError as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
@@ -538,60 +449,61 @@ def execute(
         ledger.close()
 
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
-    if audit.halted(call["engagement"]):
-        return refuse(["engagement halted by kill switch before the tool started"])
-    # The last check before anything reaches the network: a run or lane stopped while this call waited does not start.
-    halted_why = run_stopped() if run_stopped else None
-    if halted_why:
-        # The stop was decided once, by the run; this call only follows it.
-        extra["run_stopped"] = True
-        return refuse([halted_why])
-    stopped_why = lane_stopped() if lane_stopped else None
-    if stopped_why:
-        # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
-        extra["lane_stopped"] = True
-        return refuse([stopped_why])
-    name = f"knight-{secrets.token_hex(6)}"
-    guard_name = f"{name}-guard"
+
+    def stopped(guard_up: bool) -> str | None:
+        if not guard_up:
+            if audit.halted(call["engagement"]):
+                return "engagement halted by kill switch before the tool started"
+            # The last check before anything reaches the network: a run or lane stopped while this call waited does not start.
+            halted_why = run_stopped() if run_stopped else None
+            if halted_why:
+                # The stop was decided once, by the run; this call only follows it.
+                extra["run_stopped"] = True
+                return halted_why
+            stopped_why = lane_stopped() if lane_stopped else None
+            if stopped_why:
+                # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
+                extra["lane_stopped"] = True
+                return stopped_why
+            return None
+        # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
+        halted_why = run_stopped() if run_stopped else None
+        stopped_why = lane_stopped() if lane_stopped else None
+        if audit.halted(call["engagement"]) or halted_why or stopped_why:
+            extra["run_stopped"] = bool(halted_why)
+            extra["lane_stopped"] = bool(stopped_why) and not halted_why
+            return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
+        return None
+
+    egress = {"network": network, "allowed": address, "port": egress_port}
+    isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
     try:
-        guard.start(address, network, guard_name, call["run_id"], call["engagement"], call["lane"], port=egress_port)
+        outcome = box.run(prof, argv, image, isolation, stopped=stopped)
     except guard.GuardError as exc:
         return refuse([str(exc)])
-    extra["egress"] = {"network": network, "allowed": address, "port": egress_port}
-    # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
-    halted_why = run_stopped() if run_stopped else None
-    stopped_why = lane_stopped() if lane_stopped else None
-    if audit.halted(call["engagement"]) or halted_why or stopped_why:
-        guard.stop(guard_name)
-        extra["run_stopped"] = bool(halted_why)
-        extra["lane_stopped"] = bool(stopped_why) and not halted_why
-        return refuse([halted_why or stopped_why or "engagement halted by kill switch before the tool started"])
-    started = time.monotonic()
-    try:
-        proc = _container(
-            container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], call["lane"], image),
-            name,
-            prof.timeout_seconds,
-        )
     except RunError as exc:
+        extra["egress"] = egress
         result = Result("failed", call, reasons=[str(exc)], argv=argv)
         # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
         extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
         result.record = write_record(result, extra)
         return result
-    finally:
-        guard.stop(guard_name)
-    extra["seconds"] = round(time.monotonic() - started, 3)
+    if outcome.guarded:
+        extra["egress"] = egress
+    if outcome.stopped:
+        return refuse([outcome.stopped])
+    proc = outcome.proc
+    extra["seconds"] = outcome.seconds
     stopped_why = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or stopped_why:
         why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
         result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode)
         if proc.stdout:
-            result.evidence_sha256 = store_evidence(proc.stdout[:MAX_OUTPUT])
+            result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
         result.record = write_record(result, extra)
         return result
-    if len(proc.stdout) > MAX_OUTPUT:
-        result = Result("failed", call, reasons=[f"output larger than {MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
+    if len(proc.stdout) > container.MAX_OUTPUT:
+        result = Result("failed", call, reasons=[f"output larger than {container.MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result

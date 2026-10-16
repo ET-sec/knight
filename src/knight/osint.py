@@ -55,7 +55,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, gate, guard, images, osint_parse, parse, profile, run, tools
+from knight import audit, authorize, container, gate, guard, images, osint_parse, parse, paths, profile, run, tools
 
 LANE = "osint"
 KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")
@@ -63,7 +63,6 @@ STOP_STATUSES = (403, 429)
 REDIRECTS = (301, 302, 303, 307, 308)
 # Fields a call may carry. The destination and its address are the harness's to fill.
 CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"}
-SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 MAX_SUBJECT = 253
 MAX_LINES = 64
 MAX_QUESTION = 300
@@ -95,16 +94,16 @@ class Result:
 
 
 def engagement_dir(engagement: str) -> Path:
-    if not SAFE_ID.fullmatch(engagement) or engagement in (".", ".."):
+    if not paths.safe_id(engagement):
         raise OsintError(f"engagement id {engagement!r} cannot name a folder")
-    return run._private_dir(run.knight_home() / "osint" / engagement)
+    return paths.private_dir(run.knight_home() / "osint" / engagement)
 
 
 def _key(engagement: str, name: str) -> bytes:
     """A 32-byte key for this engagement, made on first use, owner-only. The purge at engagement close deletes it."""
     path = engagement_dir(engagement) / name
     try:
-        run._write_private(path, secrets.token_bytes(32))
+        paths.write_private(path, secrets.token_bytes(32))
     except FileExistsError:
         pass
     key = path.read_bytes()
@@ -119,12 +118,12 @@ def token_key(engagement: str) -> bytes:
 
 def keep_raw(engagement: str, digest: str, data: bytes) -> str:
     """Store one raw reply encrypted (AES-256-GCM) under the engagement's raw key; returns the file name."""
-    folder = run._private_dir(engagement_dir(engagement) / "raw")
+    folder = paths.private_dir(engagement_dir(engagement) / "raw")
     path = folder / digest
     if not path.exists():
         nonce = secrets.token_bytes(12)
         sealed = AESGCM(_key(engagement, "raw.key")).encrypt(nonce, data, f"{engagement}:{digest}".encode())
-        run._write_private(path, nonce + sealed)
+        paths.write_private(path, nonce + sealed)
     return path.name
 
 
@@ -376,7 +375,7 @@ def source_lock(tool: str) -> Iterator[SourceLock]:
     Without it two runs read the same last query, both decide no wait is due, and both ask at once. The lock
     file under KNIGHT_HOME also records the last send, so two engagements cannot ask one source back to back.
     """
-    folder = run._private_dir(run.knight_home() / "osint-locks")
+    folder = paths.private_dir(run.knight_home() / "osint-locks")
     fd = os.open(folder / f"{tool}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -459,7 +458,7 @@ def _check_call(call: Any) -> dict[str, Any]:
     if call["lane"] != LANE:
         raise OsintError(f"an osint call is in lane {LANE}, not {call['lane']!r}")
     for key in ("engagement", "run_id"):
-        if not SAFE_ID.fullmatch(call[key]) or call[key] in (".", ".."):
+        if not paths.safe_id(call[key]):
             raise OsintError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
     return dict(call)
 
@@ -516,6 +515,7 @@ def execute(
         return refuse(verdict.reasons)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
+    box = container.backend()
     try:
         prof = profile.load(LANE, call["tool"])
         argv = prof.argv({}, {
@@ -526,12 +526,15 @@ def execute(
             "osint.dkim_selectors": ",".join(selectors) or ".",
             "resolved_ip": call["destination_address"],
         })
-        image = prof.image
-        guard.ensure_image()
+        image = box.image(prof)
+        guard_image = box.guard_image()
     except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
         return refuse([str(exc)], "failed")
-    name = f"knight-{secrets.token_hex(6)}"
-    guard_name = f"{name}-guard"
+
+    def halted(guard_up: bool) -> str | None:
+        # Asked before the guard starts and again once it is up.
+        return "engagement halted by kill switch before the fetch started" if audit.halted(call["engagement"]) else None
+
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
     with source_lock(call["tool"]) as held:
         entries = chain(call["engagement"])
@@ -546,30 +549,20 @@ def execute(
             wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
             sleep(wait)
-        if audit.halted(call["engagement"]):
-            return refuse(["engagement halted by kill switch before the fetch started"], "halted")
+        isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], guard_image=guard_image)
         try:
-            cmd = run.container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], LANE, image)
-            guard.start(call["destination_address"], guard.EGRESS_NETWORK, guard_name, call["run_id"], call["engagement"], LANE)
-        except (run.RunError, guard.GuardError) as exc:
+            # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
+            outcome = box.run(prof, argv, image, isolation, stopped=halted, ran=lambda: held.sent(now().timestamp()))
+        except guard.GuardError as exc:
             return refuse([str(exc)], "failed")
-        try:
-            if audit.halted(call["engagement"]):
-                return refuse(["engagement halted by kill switch before the fetch started"], "halted")
-            try:
-                try:
-                    proc = run._container(cmd, name, prof.timeout_seconds)
-                finally:
-                    # The container ran, so questions may have gone out, whatever came of it.
-                    held.sent(now().timestamp())
-            except run.RunError as exc:
-                # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
-                _query(call, sent=True, status="failed", reasons=[f"the fetch was cut off: {exc}"])
-                result.status, result.reasons, result.queries = "failed", [str(exc)], 1
-                return result
-        finally:
-            guard.stop(guard_name)
-        recorded = _record(call, verified_scope, proc, result)
+        except container.RunError as exc:
+            # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
+            _query(call, sent=True, status="failed", reasons=[f"the fetch was cut off: {exc}"])
+            result.status, result.reasons, result.queries = "failed", [str(exc)], 1
+            return result
+        if outcome.stopped:
+            return refuse([outcome.stopped], "halted")
+        recorded = _record(call, verified_scope, outcome.proc, result)
     if recorded is None:
         return result
     envs, hashes = recorded
@@ -589,7 +582,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     try:
-        envs = envelopes(proc.stdout[: run.MAX_OUTPUT])
+        envs = envelopes(proc.stdout[: container.MAX_OUTPUT])
     except parse.ParseError as exc:
         _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"])
         result.status, result.reasons, result.queries = "failed", [str(exc)], 1
@@ -667,9 +660,9 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "people": people,
     }
     raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
-    folder = run._private_dir(engagement_dir(engagement) / "records")
+    folder = paths.private_dir(engagement_dir(engagement) / "records")
     path = folder / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json"
-    run._write_private(path, raw)
+    paths.write_private(path, raw)
     evidence = run.store_evidence(raw)
     candidates = sum(f["candidate"] for f in facts)
     audit.append(engagement, FACTS, {

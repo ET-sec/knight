@@ -91,11 +91,11 @@ def docker(monkeypatch):
     monkeypatch.setattr(run.shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
     fake.guard_ports = []
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
     monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
-    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     # nmap and naabu are built from folders in the repository; here no image is built at all.
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
@@ -380,7 +380,7 @@ def test_a_failing_tool_is_recorded_as_failed(verified, home, docker):
 
 @needs_opa
 def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run, "MAX_OUTPUT", 10)
+    monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
     assert not (home / "evidence").exists()
@@ -389,7 +389,7 @@ def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
 @needs_opa
 def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run.shutil, "which", only_docker)
-    monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
@@ -562,7 +562,7 @@ def test_unsafe_engagement_or_run_ids_are_refused(verified, home):
 def test_containers_carry_the_engagement_label(verified, home, docker):
     from knight import profile as prof_mod
 
-    cmd = run.container_argv(prof_mod.load("scout", "nmap"), ["nmap", "-n"], "knight-lab", "n", "r1", "lab-001")
+    cmd = run.container.container_argv(prof_mod.load("scout", "nmap"), ["nmap", "-n"], "knight-lab", "n", "r1", "lab-001")
     assert "knight.engagement=lab-001" in cmd
 
 
@@ -754,7 +754,7 @@ def test_a_failed_call_records_whether_the_tool_or_docker_failed(verified, home,
 
 @needs_opa
 def test_knights_own_output_cap_is_its_own_kind_of_failure(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run, "MAX_OUTPUT", 10)
+    monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
     assert _failure(run.execute(dict(SCAN), verified[0], verified[2])) == "output_cap"
 
 
@@ -768,14 +768,14 @@ def test_a_parser_refusal_is_its_own_kind_of_failure(verified, home, docker):
 @needs_opa
 @pytest.mark.parametrize(("raised", "kind"), [(subprocess.TimeoutExpired(["docker"], 900), "knight_timeout"), (run.RunError("`docker` is not on PATH"), "harness")])
 def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verified, home, docker, monkeypatch, raised, kind):
-    real = run._capture
+    real = run.container._capture
 
     def boom(cmd, name, timeout):
         if "-sL" in cmd:  # the name lookup before the tool still answers
             return real(cmd, name, timeout)
         raise raised
 
-    monkeypatch.setattr(run, "_capture", boom)
+    monkeypatch.setattr(run.container, "_capture", boom)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == kind
 
@@ -815,3 +815,55 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, monk
         "guards": guards.events,
         "chain": audit.chain_path("lab-001").read_text(),
     })
+
+
+@needs_opa
+def test_one_call_makes_the_guard_image_and_the_egress_network_ready_once(verified, home, docker, monkeypatch):
+    # The guard image is made ready before any claim and the guard starts from that tag; the resolve step makes
+    # the egress network exist, so the guard does not check it a second time.
+    ensured = []
+    monkeypatch.setattr(run.guard, "ensure_image", lambda: ensured.append("image") or "knight-guard:test")
+    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: ensured.append("network"))
+    monkeypatch.setattr(run, "network_for", lambda target: run.guard.EGRESS_NETWORK)
+    started = []
+    monkeypatch.setattr(run.guard, "start", lambda *a, **k: started.append(k) or a[2])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert ensured == ["image", "network"]
+    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": True}]
+
+
+@needs_opa
+def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, monkeypatch):
+    # The seam a gVisor, Firecracker or VM backend would plug into: images, a run under an isolation spec, a kill.
+    from knight import container
+
+    class Recorder:
+        def __init__(self):
+            self.runs = []
+
+        def image(self, prof):
+            return f"img-{prof.binary.rsplit('/', 1)[-1]}"
+
+        def guard_image(self):
+            return "guard-img"
+
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
+            self.runs.append((argv[0], image, isolation, timeout))
+            if isolation.allowed is None:
+                return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""))
+            assert stopped(False) is None and stopped(True) is None
+            return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML, b""), guarded=True, seconds=0.0)
+
+        def kill(self, engagement, lane=None):
+            return []
+
+    box = Recorder()
+    monkeypatch.setattr(container, "backend", lambda: box)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert box.runs == [
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001"), 60),
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), None),
+    ]
+    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}

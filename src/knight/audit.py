@@ -20,16 +20,13 @@ import fcntl
 import hashlib
 import json
 import os
-import re
-import shutil
-import subprocess
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval
+from knight import approval, paths
 
 GENESIS = "0" * 64
 SECOND_SWEEP_SECONDS = 1.0
@@ -44,17 +41,9 @@ def _home() -> Path:
 
 
 def _safe(name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) or name in (".", ".."):
+    if not paths.safe_id(name):
         raise AuditError(f"engagement id {name!r} cannot name a file")
     return name
-
-
-def _private_dir(path: Path) -> Path:
-    for level in reversed([path, *path.parents]):
-        if not level.exists():
-            # Another writer may create it between the check and the mkdir.
-            level.mkdir(mode=0o700, exist_ok=True)
-    return path
 
 
 def _one_case(name: str) -> str:
@@ -101,7 +90,7 @@ def append(
     The check may fill in `data` from what it read; the entry is built after it.
     """
     path = chain_path(engagement)
-    _private_dir(path.parent)
+    paths.private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -192,26 +181,15 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
 
 def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
     """Kill every running container labelled with this engagement, or with this engagement and lane. Returns their ids."""
-    docker = shutil.which("docker")
-    if docker is None:
-        return []
-    filters = ["--filter", f"label=knight.engagement={engagement}"]
-    if lane is not None:
-        filters += ["--filter", f"label=knight.lane={lane}"]
-    found = subprocess.run(
-        [docker, "ps", "-q", *filters],
-        capture_output=True, text=True, timeout=10, check=False,
-    )
-    ids = found.stdout.split()
-    if ids:
-        subprocess.run([docker, "kill", *ids], capture_output=True, timeout=10, check=False)
-    return ids
+    from knight import container
+
+    return container.backend().kill(engagement, lane)
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then kill what is running."""
     path = halt_path(engagement)
-    _private_dir(path.parent)
+    paths.private_dir(path.parent)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(doc), encoding="utf-8")

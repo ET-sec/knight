@@ -203,3 +203,11 @@ def test_real_guard_on_the_egress_network_blocks_dns():
         assert "Address" not in blocked.stdout.split("example.com", 1)[-1]
     finally:
         guard.stop(name)
+
+
+def test_a_guard_given_its_image_and_a_ready_network_checks_neither(fake, monkeypatch):
+    f = fake()
+    monkeypatch.setattr(guard, "ensure_image", lambda: pytest.fail("the guard image was checked a second time"))
+    guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", image="knight-guard:given", network_ready=True)
+    assert not any(c[1:3] == ["network", "inspect"] for c in f.calls)
+    assert next(c for c in f.calls if c[1] == "run")[-2:] == ["knight-guard:given", "192.0.2.10"]
