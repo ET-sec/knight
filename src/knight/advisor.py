@@ -188,6 +188,14 @@ def _normal(lane: str, tool: str, prof: str | None, inputs: Any, root: Path | No
     return json.dumps(values, sort_keys=True)
 
 
+def _job(lane: Any, tool: Any, prof: Any, target: Any, inputs: Any, root: Path | None) -> tuple[Any, ...]:
+    """What makes two jobs the same job. A crawl is its origin (scheme and port), whatever its page budget,
+    as rule web.first-crawl and the jobs done read it; any other job is its inputs with the profile's defaults."""
+    if (lane, tool) == ("web", "scrapling"):
+        return ("web", "scrapling", target, graph.origin(inputs))
+    return (lane, tool, prof, target, _normal(lane, tool, prof, inputs, root))
+
+
 def _done_inputs(job: dict[str, Any], on_menu: list[dict[str, Any]], root: Path | None) -> dict[str, Any] | None:
     """A done job's inputs as the view shows them, or None when the job is left out of the shown view.
 
@@ -284,6 +292,7 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
                 {"lane": c["lane"], "tool": c["tool"], "profile": c.get("profile"), "target": c["target"], "inputs": c["inputs"]} for c in ranked["candidates"]
             ],
             "done": [j for j in done if isinstance(j, dict)],
+            "failed": [j for j in (recorded.get("failed") or []) if isinstance(j, dict)],
             "root": str(root) if root is not None else None,
         },
     }
@@ -528,18 +537,18 @@ def duplicates(proposals: Any, v: dict[str, Any]) -> dict[str, list[int]]:
     if not isinstance(items, list):
         return out
     root = _root(v)
-    rules = {(c["lane"], c["tool"], c["profile"], c["target"], _normal(c["lane"], c["tool"], c["profile"], c["inputs"], root)) for c in v["hidden"]["rule_candidates"]}
+    rules = {_job(c["lane"], c["tool"], c["profile"], c["target"], c["inputs"], root) for c in v["hidden"]["rule_candidates"]}
     for n, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             continue
         lane, tool, prof, real = item.get("lane"), item.get("tool"), item.get("profile"), v["hidden"]["targets"].get(item.get("target")) if isinstance(item.get("target"), str) else None
         if real is None or _menu_entry(v, lane, tool, prof) is None:
             continue
-        mine = _normal(lane, tool, prof, item.get("inputs"), root)
-        if (lane, tool, prof, real, mine) in rules:
+        mine = _job(lane, tool, prof, real, item.get("inputs"), root)
+        if mine in rules:
             out["rule_candidates"].append(n)
         # A job done records no catalog profile, so it is read with the proposal's.
-        if any(j.get("lane") == lane and j.get("tool") == tool and j.get("target") == real and _normal(lane, tool, prof, j.get("inputs"), root) == mine for j in v["hidden"]["done"]):
+        if any(_job(j.get("lane"), j.get("tool"), prof, j.get("target"), j.get("inputs"), root) == mine for j in v["hidden"]["done"]):
             out["done"].append(n)
     return out
 
@@ -609,7 +618,11 @@ def intake(text: Any, v: dict[str, Any], weights: dict[str, Any]) -> dict[str, A
                 reasons.append(f"duplicate: proposal {n} repeats a rule candidate")
             if again["done"]:
                 reasons.append(f"duplicate: proposal {n} repeats a job already done")
-            same = (lane, tool, prof, real, _normal(lane, tool, prof, item["inputs"], root))
+            if (lane, tool) == ("web", "scrapling"):
+                failures = plan._crawl_failures(real, v["hidden"].get("failed") or []).get(graph.origin(item["inputs"]), 0)
+                if failures >= plan.CRAWL_MAX_FAILURES:
+                    reasons.append(f"duplicate: proposal {n} repeats a crawl that failed {failures} times")
+            same = _job(lane, tool, prof, real, item["inputs"], root)
             if same in seen:
                 reasons.append(f"duplicate: proposal {n} repeats proposal {seen[same]}")
             if not reasons:

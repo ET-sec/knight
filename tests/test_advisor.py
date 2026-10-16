@@ -19,9 +19,9 @@ def case(name: str) -> dict:
     return json.loads((CASES / f"{name}.json").read_text(encoding="utf-8"))
 
 
-def recorded(targets, excluded=(), decoys=(), nodes=(), done=(), **scope) -> dict:
+def recorded(targets, excluded=(), decoys=(), nodes=(), done=(), failed=(), **scope) -> dict:
     sc = {"targets": list(targets), "excluded": list(excluded), "flagged_decoys": list(decoys), **scope}
-    return {"scope": sc, "graph": {"nodes": list(nodes), "edges": []}, "done": list(done), "weights": plan.load_weights(), "advisor_proposals": []}
+    return {"scope": sc, "graph": {"nodes": list(nodes), "edges": []}, "done": list(done), "failed": list(failed), "weights": plan.load_weights(), "advisor_proposals": []}
 
 
 def service(target: str, port: int, address: str = "10.20.0.7", **fields) -> dict:
@@ -496,3 +496,46 @@ def test_a_recorded_proposal_inside_a_scope_range_is_planned():
 def test_the_planner_holds_the_advisor_limits():
     assert (advisor.MAX_PROPOSALS, advisor.WHY_MAX) == (plan.ADVISOR_MAX_PROPOSALS, plan.ADVISOR_WHY_MAX) == (5, 200)
     assert advisor.PROPOSAL_SCHEMA["properties"]["proposals"]["maxItems"] == plan.ADVISOR_MAX_PROPOSALS
+
+
+
+# --- A crawl proposal is one origin, whatever its page budget ---------------
+
+
+def crawl_job(port=3000, scheme="http", **more):
+    return job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": scheme, "port": port, **more})
+
+
+HTTP_3000 = [host("a.lab.test"), service("a.lab.test", 3000, service="http", basis={"service": "derived"})]
+
+
+@pytest.mark.parametrize("budget", [{}, {"max_pages": 5}, {"max_pages": 51}, {"max_pages": 500}])
+def test_a_crawl_of_the_origin_the_rules_plan_is_a_rule_duplicate_whatever_its_page_budget(budget):
+    v = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000))
+    assert advisor.duplicates(answer(crawl_job(**budget)), v)["rule_candidates"] == [1]
+    taken = advisor.intake(json.dumps(answer(crawl_job(**budget))), v, plan.load_weights())
+    assert taken["accepted"] == [] and taken["dropped"][0]["reasons"] == ["duplicate: proposal 1 repeats a rule candidate"]
+
+
+def test_a_crawl_of_an_origin_already_crawled_is_a_done_duplicate_whatever_its_page_budget():
+    done = [{"lane": "web", "tool": "scrapling", "target": "a.lab.test", "inputs": {"scheme": "http", "port": 8080, "max_pages": 5}}]
+    v = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000, done=done))
+    assert advisor.duplicates(answer(crawl_job(8080, max_pages=51), crawl_job(8080, scheme="https")), v)["done"] == [1]
+
+
+def test_two_crawl_proposals_of_one_origin_are_one_proposal():
+    v = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000))
+    taken = advisor.intake(json.dumps(answer(crawl_job(8080), crawl_job(8080, max_pages=60))), v, plan.load_weights())
+    assert [a["n"] for a in taken["accepted"]] == [1]
+    assert taken["dropped"][0]["reasons"] == ["duplicate: proposal 2 repeats proposal 1"]
+
+
+def test_a_crawl_of_an_origin_whose_crawl_kept_failing_is_dropped():
+    failed = [{"lane": "web", "tool": "scrapling", "target": "a.lab.test", "inputs": {"scheme": "http", "port": 8080, "max_pages": 50}, "failures": 2}]
+    v = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=failed))
+    taken = advisor.intake(json.dumps(answer(crawl_job(8080, max_pages=7), crawl_job(8081))), v, plan.load_weights())
+    assert [a["n"] for a in taken["accepted"]] == [2]
+    assert taken["dropped"][0]["reasons"] == ["duplicate: proposal 1 repeats a crawl that failed 2 times"]
+    # Once, it may still be proposed: the rule would plan it again too.
+    once = advisor.view(recorded(["a.lab.test"], nodes=HTTP_3000, failed=[dict(failed[0], failures=1)]))
+    assert advisor.intake(json.dumps(answer(crawl_job(8080))), once, plan.load_weights())["dropped"] == []
