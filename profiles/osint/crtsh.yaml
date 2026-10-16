@@ -1,0 +1,33 @@
+# crt.sh certificate transparency lookup for the osint lane. Field reference:
+# docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# Built by Knight from osint/ (fetch.py, standard library only, base image by
+# digest). One question per call: crt.sh's JSON output for %.<domain>. The
+# fetcher connects to {resolved_ip}, the address the gate approved for crt.sh,
+# and checks crt.sh's certificate; the egress guard drops anything else. The
+# harness fills {osint.url} from the catalog endpoint and {osint.interval_seconds}
+# from the catalog rate. crt.sh sees the domain and the operator's address.
+id: crtsh.names
+tool: crtsh
+lane: osint
+class: recon
+build: osint
+binary: /opt/knight/fetch.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1596.003]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [names], default: names}
+argv_by_profile:
+  names: [crtsh, --source, crtsh, --address, "{resolved_ip}", --url, "{osint.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}", --dkim-selectors, "."]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 150
+memory: 256m
+pids: 32
+parser: crtsh_json_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): one request per call.
+estimate:
+  requests_at_least: {names: 1}

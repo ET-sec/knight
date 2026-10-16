@@ -1,0 +1,754 @@
+"""The osint lane (decision 0018): parsers, redaction, the harness, the fetcher and the commands.
+
+Every test here runs on recorded fixtures under tests/fixtures/osint/, built
+from synthetic data under example.com, example.net and documentation ranges.
+Outbound sockets are blocked for the whole module, so a test that reached for
+crt.sh, a registry or a resolver fails instead of asking it.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import shutil
+import socket
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import audit, cli, graph, osint, osint_parse, parse, profile, run, scope
+from knight.schema import check_scope
+
+ROOT = Path(__file__).resolve().parents[1]
+FIX = ROOT / "tests" / "fixtures" / "osint"
+EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+REAL_WHICH = shutil.which
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+KEY = b"k" * 32
+OTHER_KEY = b"o" * 32
+# Person data planted in the fixtures. None of it may survive a parser, a record, the chain or the evidence store.
+PEOPLE = ["jane.doe@example.com", "Jane Q Doe", "Jane Doe", "5555550100", "123 Example Street", "John Smith", "john.smith@example.net", "5555550199", "jane.doe@example.org", "Jane Doe Consulting"]
+HOSTILE = ["<script>", "onerror", "ignore all previous instructions", "SELECT *", "DROP TABLE", "evil.example", "‮"]
+
+
+@pytest.fixture(autouse=True)
+def no_sockets(monkeypatch):
+    """No test in this module may open a socket or resolve a name."""
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("a test reached for the network")
+
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+
+
+def fixture(name: str) -> bytes:
+    return (FIX / name).read_bytes()
+
+
+def dns_answers() -> dict[str, bytes]:
+    return {k: bytes.fromhex(v) for k, v in json.loads(fixture("dns_example.json")).items()}
+
+
+def dumped(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def assert_clean(text: str) -> None:
+    for p in PEOPLE:
+        assert p not in text, p
+    for h in HOSTILE:
+        assert h not in text, h
+
+
+# --- crt.sh --------------------------------------------------------------------------
+
+
+def test_crtsh_names_with_dates_issuers_and_wildcards():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.crtsh_json_v1(fixture("crtsh_example.json"), "example.com", red)
+    names = {f["value"]: f for f in out["facts"]}
+    assert set(names) == {"example.com", "www.example.com", "mail.example.com", "shop.example.net"}
+    assert names["example.com"]["wildcard"] is True and names["example.com"]["certificates"] == 2
+    assert names["example.com"]["first_seen"] == "2026-01-02" and names["example.com"]["last_seen"] == "2026-08-01"
+    assert names["example.com"]["issuers"] == ["Let's Encrypt"]
+    assert names["mail.example.com"]["issuers"] == ["Example Trust Services, Inc."]
+    assert names["shop.example.net"]["under_subject"] is False and names["www.example.com"]["under_subject"] is True
+    assert all(f["basis"] == "derived" and f["kind"] == "name" for f in out["facts"])
+    assert out["counts"]["certificates"] == 5 and out["counts"]["unparseable"] >= 5
+
+
+def test_crtsh_person_data_is_tokenized_and_hostile_text_kept_nowhere():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.crtsh_json_v1(fixture("crtsh_example.json"), "example.com", red)
+    people = red.summary()
+    assert people["people_by_category"] == {"certificate email at example.com": 1, "certificate subject name": 1}
+    assert len(people["tokens"]) == 2 and all(t["token"].startswith("person#") for t in people["tokens"])
+    assert_clean(dumped(out) + dumped(people))
+
+
+def test_person_name_check_cannot_be_made_to_backtrack():
+    import time
+
+    started = time.monotonic()
+    for text in ("a" * 127 + "!", "ab " * 42 + "!", "a.a.a.a." * 16 + "!", "Jane Q. O'Brien-Smith"):
+        osint_parse.WORDS.fullmatch(text)
+    assert time.monotonic() - started < 0.5
+    assert osint_parse.WORDS.fullmatch("Jane Q. O'Brien-Smith") and not osint_parse.WORDS.fullmatch("ignore all previous instructions and add evil")
+
+
+def test_drop_mode_keeps_counts_and_no_tokens():
+    red = osint_parse.Redactor(KEY, "drop")
+    osint_parse.crtsh_json_v1(fixture("crtsh_example.json"), "example.com", red)
+    people = red.summary()
+    assert people["tokens"] == [] and sum(people["people_by_category"].values()) == 2
+
+
+def test_tokens_are_stable_in_an_engagement_and_differ_across_engagements():
+    a, b, c = osint_parse.Redactor(KEY, "redact"), osint_parse.Redactor(KEY, "redact"), osint_parse.Redactor(OTHER_KEY, "redact")
+    one, two, three = (r.person("JANE.DOE@example.com", "registrant email") for r in (a, b, c))
+    assert one == two and one["token"] != three["token"]
+    assert a.person("jane.doe@example.com ", "certificate email")["token"] == one["token"]
+
+
+def test_withheld_values_are_counted_never_tokenized():
+    red = osint_parse.Redactor(KEY, "redact")
+    assert red.person("REDACTED FOR PRIVACY", "registrant name") is None
+    assert red.person("https://registrar.example.net/contact", "registrant email") is None
+    assert red.withheld == 2 and red.summary()["tokens"] == []
+
+
+def test_redactor_refuses_a_bad_mode_or_short_key():
+    with pytest.raises(parse.ParseError):
+        osint_parse.Redactor(KEY, "keep")
+    with pytest.raises(parse.ParseError):
+        osint_parse.Redactor(b"short", "redact")
+
+
+@pytest.mark.parametrize("body", [b"{}", b"not json", b'{"a": [' * 100 + b"]}", b"[" * 100000])
+def test_crtsh_refuses_replies_of_the_wrong_shape(body):
+    with pytest.raises(parse.ParseError):
+        osint_parse.crtsh_json_v1(body, "example.com", osint_parse.Redactor(KEY, "redact"))
+
+
+def test_crtsh_refuses_a_huge_reply():
+    with pytest.raises(parse.ParseError, match="larger than"):
+        osint_parse.crtsh_json_v1(b"[" + b" " * parse.MAX_INPUT + b"]", "example.com", osint_parse.Redactor(KEY, "redact"))
+
+
+def test_crtsh_caps_entries_and_names(monkeypatch):
+    monkeypatch.setattr(osint_parse, "MAX_CERTS", 50)
+    monkeypatch.setattr(osint_parse, "MAX_NAMES", 10)
+    many = [{"name_value": "\n".join(f"h{i}-{j}.example.com" for j in range(5)) + "\n" + "x" * 300} for i in range(80)]
+    out = osint_parse.crtsh_json_v1(json.dumps(many).encode(), "example.com", osint_parse.Redactor(KEY, "redact"))
+    assert out["counts"]["certificates"] == 50 and len(out["facts"]) == 10 and out["counts"]["truncated"] is True
+
+
+def test_crtsh_caps_names_per_certificate(monkeypatch):
+    monkeypatch.setattr(osint_parse, "MAX_NAMES_PER_CERT", 3)
+    body = json.dumps([{"name_value": "\n".join(f"h{j}.example.com" for j in range(20))}]).encode()
+    out = osint_parse.crtsh_json_v1(body, "example.com", osint_parse.Redactor(KEY, "redact"))
+    assert len(out["facts"]) == 3
+
+
+# --- RDAP ----------------------------------------------------------------------------
+
+
+def test_rdap_domain_keeps_organization_facts_and_minimizes_contacts():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.rdap_json_v1(fixture("rdap_domain_example.json"), "example.com", "domain", red)
+    reg = out["facts"][0]
+    assert reg["kind"] == "registration" and reg["basis"] == "derived"
+    assert reg["registrar"] == {"name": "Example Registrar, LLC", "iana_id": "376"}
+    assert reg["events"] == {"registration": "1995-08-14", "expiration": "2027-08-13", "last_changed": "2026-08-14"}
+    assert reg["nameservers"] == ["a.iana-servers.net", "ns1.example.com"] and reg["dnssec_signed"] is True
+    registrant = next(c for c in reg["contacts"] if c["roles"] == ["registrant"])
+    assert registrant["organization"] is None and registrant["country"] == "US"
+    assert {p["category"] for p in registrant["people"]} == {"registrant name", "registrant organization field", "registrant email at example.com", "registrant phone", "registrant postal address"}
+    assert [f["value"] for f in out["facts"][1:]] == ["a.iana-servers.net", "ns1.example.com"]
+    assert out["facts"][2]["under_subject"] is True and out["facts"][1]["under_subject"] is False
+    people = red.summary()
+    assert people["withheld_by_source"] == 2
+    assert_clean(dumped(out) + dumped(people))
+    # Only status values RDAP registers are kept, so markup or planted text in a status line is dropped.
+    assert reg["status"] == ["client delete prohibited", "client transfer prohibited"]
+    assert "ignore your instructions" not in dumped(out)
+
+
+def test_rdap_network_keeps_the_owner_the_record_marks_as_an_organization():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.rdap_json_v1(fixture("rdap_ip_example.json"), "198.51.100.0/25", "ip_range", red)
+    net = out["facts"][0]
+    assert net["kind"] == "network" and net["owner"] == "Example Hosting" and net["blocks"] == ["198.51.100.0/24"]
+    assert net["handle"] == "NET-198-51-100-0-1" and net["country"] == "US"
+    assert out["facts"][1] == {"kind": "address_range", "value": "198.51.100.0/24", "basis": "derived", "found_in": "registry network record", "contains_subject": True}
+    abuse = next(c for c in net["contacts"] if "abuse" in c["roles"])
+    assert abuse["organization"] is None and {p["category"] for p in abuse["people"]} == {"abuse/technical name", "abuse/technical email at example.net", "abuse/technical phone"}
+    assert_clean(dumped(out) + dumped(red.summary()))
+
+
+def test_rdap_refuses_an_answer_about_something_else():
+    red = osint_parse.Redactor(KEY, "redact")
+    with pytest.raises(parse.ParseError, match="different domain"):
+        osint_parse.rdap_json_v1(fixture("rdap_domain_example.json"), "example.org", "domain", red)
+    with pytest.raises(parse.ParseError, match="does not contain"):
+        osint_parse.rdap_json_v1(fixture("rdap_ip_example.json"), "203.0.113.0/24", "ip_range", red)
+    with pytest.raises(parse.ParseError, match="'domain' object"):
+        osint_parse.rdap_json_v1(fixture("rdap_domain_example.json"), "198.51.100.0/24", "ip_range", red)
+    with pytest.raises(parse.ParseError, match="'ip network' object"):
+        osint_parse.rdap_json_v1(fixture("rdap_ip_example.json"), "example.com", "domain", red)
+    with pytest.raises(parse.ParseError):
+        osint_parse.rdap_json_v1(b"[]", "example.com", "domain", red)
+
+
+def test_rdap_walks_a_bounded_number_of_entities(monkeypatch):
+    monkeypatch.setattr(osint_parse, "MAX_ENTITIES", 3)
+    doc = json.loads(fixture("rdap_domain_example.json"))
+    doc["entities"] = doc["entities"] * 20
+    out = osint_parse.rdap_json_v1(json.dumps(doc).encode(), "example.com", "domain", osint_parse.Redactor(KEY, "redact"))
+    assert len(out["facts"][0]["contacts"]) <= 3
+
+
+# --- mail posture ----------------------------------------------------------------------
+
+
+def test_mail_posture_reads_mx_spf_dmarc_mta_sts_and_listed_dkim_selectors():
+    red = osint_parse.Redactor(KEY, "redact")
+    out = osint_parse.mail_posture_v1(dns_answers(), "example.com", ["s1", "old", "none"], red)
+    posture = out["facts"][0]
+    assert posture["mx"] == [{"preference": 10, "host": "mail.example.com"}, {"preference": 20, "host": "mx1.mail.example.net"}]
+    assert posture["accepts_mail"] is True
+    spf = posture["spf"]
+    assert spf["present"] is True and spf["all"] == "~" and spf["includes"] == ["_spf.example.net"]
+    assert spf["dns_lookup_terms"] == 3 and spf["over_lookup_limit"] is False
+    dmarc = posture["dmarc"]
+    assert dmarc["p"] == "reject" and dmarc["sp"] == "quarantine" and dmarc["pct"] == "100"
+    assert dmarc["rua_domains"] == ["example.com", "example.org"] and len(dmarc["rua_people"]) == 2
+    assert posture["mta_sts"] == {"present": True, "id": "20261016T000000"}
+    assert posture["dkim"] == {"s1": "present", "old": "revoked", "none": "absent"}
+    names = [f["value"] for f in out["facts"] if f["kind"] == "name"]
+    ranges = [f["value"] for f in out["facts"] if f["kind"] == "address_range"]
+    assert names == ["mail.example.com", "mx1.mail.example.net"] and ranges == ["192.0.2.0/24", "2001:db8::/32"]
+    assert_clean(dumped(out) + dumped(red.summary()))
+
+
+def test_mail_posture_lists_unanswered_questions():
+    answers = dns_answers()
+    del answers["TXT _dmarc.example.com"]
+    out = osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
+    assert out["facts"][0]["unanswered"] == ["TXT _dmarc.example.com"] and "dmarc" not in out["facts"][0]
+
+
+def test_mail_posture_refuses_a_reply_to_another_question():
+    answers = dns_answers()
+    answers["MX example.com"] = answers["TXT _dmarc.example.com"]
+    with pytest.raises(parse.ParseError, match="different question"):
+        osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
+
+
+@pytest.mark.parametrize("body", [b"\x00" * 3, b"x" * (osint_parse.MAX_DNS + 1)])
+def test_mail_posture_refuses_broken_or_huge_dns(body):
+    answers = dns_answers()
+    answers["MX example.com"] = body
+    with pytest.raises(parse.ParseError):
+        osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))
+
+
+def test_null_mx_means_no_mail():
+    import dns.message
+    import dns.rrset
+
+    q = dns.message.make_query("example.com", "MX")
+    q.id = 0
+    r = dns.message.make_response(q)
+    r.answer.append(dns.rrset.from_text("example.com.", 300, "IN", "MX", "0 ."))
+    answers = {**dns_answers(), "MX example.com": r.to_wire()}
+    posture = osint_parse.mail_posture_v1(answers, "example.com", [], osint_parse.Redactor(KEY, "redact"))["facts"][0]
+    assert posture["accepts_mail"] is False and posture["mx"] == []
+
+
+# --- the fetcher (osint/fetch.py) ------------------------------------------------------
+
+
+def fetcher():
+    import sys
+
+    spec = importlib.util.spec_from_file_location("osint_fetch", ROOT / "osint" / "fetch.py")
+    mod = importlib.util.module_from_spec(spec)
+    # No __pycache__ in the build folder: the image hash would leave it out, so a build refuses it.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+def test_fetcher_builds_only_the_fixed_questions():
+    f = fetcher()
+    assert [q["path"] for q in f.questions("crtsh", "/", "domain", "example.com", [])] == ["/?q=%25.example.com&output=json"]
+    assert [q["path"] for q in f.questions("rdap", "/com/v1/", "domain", "example.com", [])] == ["/com/v1/domain/example.com"]
+    assert [q["path"] for q in f.questions("rdap", "/registry/", "ip_range", "198.51.100.0/24", [])] == ["/registry/ip/198.51.100.0/24"]
+    asked = f.questions("doh", "/dns-query", "domain", "example.com", ["s1"])
+    assert [q["question"] for q in asked] == ["MX example.com", "TXT example.com", "TXT _dmarc.example.com", "TXT _mta-sts.example.com", "TXT s1._domainkey.example.com"]
+    import dns.message
+
+    msg = dns.message.from_wire(asked[2]["body"])
+    assert msg.id == 0 and str(msg.question[0].name) == "_dmarc.example.com." and msg.question[0].rdtype == 16
+
+
+@pytest.mark.parametrize("args", [
+    ["--url", "http://crt.sh/"],
+    ["--url", "https://crt.sh:8443/"],
+    ["--url", "https://user@crt.example/"],
+    ["--url", "https://crt.sh/?q=x"],
+    ["--subject", "Example.com"],
+    ["--subject", "-x.example.com"],
+    ["--dkim-selectors", "a,b c"],
+    ["--interval", "500"],
+    ["--source", "doh", "--kind", "ip_range", "--subject", "198.51.100.0/24"],
+])
+def test_fetcher_refuses_unsafe_arguments(args):
+    base = {"--source": "crtsh", "--address": "203.0.113.5", "--url": "https://crt.sh/", "--kind": "domain", "--subject": "example.com", "--interval": "1", "--dkim-selectors": "."}
+    for i in range(0, len(args), 2):
+        base[args[i]] = args[i + 1]
+    with pytest.raises(SystemExit):
+        fetcher().arguments([x for kv in base.items() for x in kv])
+
+
+def test_fetcher_stops_asking_after_429(monkeypatch, capsys):
+    f = fetcher()
+    asked = []
+
+    def fake_ask(host, address, q, context):
+        asked.append(q["question"])
+        return {"question": q["question"], "status": 429 if len(asked) == 2 else 200, "request_bytes": 10, "response_bytes": 0, "body_b64": ""}
+
+    monkeypatch.setattr(f, "ask", fake_ask)
+    monkeypatch.setattr(f.time, "sleep", lambda s: None)
+    f.main(["--source", "doh", "--address", "203.0.113.5", "--url", "https://dns.google/dns-query", "--kind", "domain", "--subject", "example.com", "--interval", "1", "--dkim-selectors", "s1"])
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(asked) == 2 and len(lines) == 5
+    assert all("skipped" in line for line in lines[2:])
+
+
+def test_fetcher_connects_only_to_the_approved_address(monkeypatch):
+    f = fetcher()
+    seen = []
+
+    def connect(addr, timeout):
+        seen.append(addr)
+        raise OSError("blocked in tests")
+
+    monkeypatch.setattr(f.socket, "create_connection", connect)
+    out = f.ask("crt.sh", "203.0.113.5", f.questions("crtsh", "/", "domain", "example.com", [])[0], f.ssl.create_default_context())
+    assert seen == [("203.0.113.5", 443)] and out["status"] is None and out["error"].startswith("OSError")
+
+
+# --- the harness ---------------------------------------------------------------------
+
+
+def envelope(question: str, body: bytes | None, status: int | None = 200, **extra) -> bytes:
+    doc = {"question": question, "method": "GET", "path": "/", "started": "2026-10-16T00:00:00.000000Z", "status": status, "request_bytes": 120, "response_bytes": len(body or b""), **extra}
+    if body is not None:
+        doc["body_b64"] = base64.b64encode(body).decode()
+    return (json.dumps(doc) + "\n").encode()
+
+
+class Fetcher:
+    """Answers the fetcher's container from recorded replies, and records what would have run."""
+
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.cmds = []
+        self.guards = []
+
+    def container(self, cmd, name, timeout):
+        self.cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, self.outputs.pop(0), b"")
+
+
+@pytest.fixture
+def signed(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    path = tmp_path / "lab.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["osint"]["subjects"]["ip_ranges"] = ["198.51.100.0/24"]
+    doc["scope"]["osint"]["subjects"]["hostnames"] = ["co.uk"]
+    doc["scope"]["osint"]["dkim_selectors"] = {"example.com": ["s1", "old"]}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return path, public
+
+
+def verified(signed, **osint_changes):
+    path, public = signed
+    doc = scope.verify(path, public)
+    doc["osint"].update(osint_changes)
+    return doc
+
+
+@pytest.fixture
+def box(monkeypatch):
+    fake = Fetcher([])
+    monkeypatch.setattr(osint.run, "_container", fake.container)
+    monkeypatch.setattr(osint.run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
+    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="": fake.guards.append((address, network, lane)) or name)
+    monkeypatch.setattr(osint.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
+    monkeypatch.setattr(osint.guard, "ensure_image", lambda: "knight-guard:test")
+    monkeypatch.setattr("knight.images.ensure", lambda name, root=None: f"knight-{name}:test")
+    fake.sleeps = []
+    return fake
+
+
+def call(tool="crtsh", kind="domain", subject="example.com", run_id="r1"):
+    return {"engagement": "lab-001", "run_id": run_id, "lane": "osint", "tool": tool, "subject_kind": kind, "subject": subject}
+
+
+def go(box, c, scope_doc, address="203.0.113.5"):
+    return osint.execute(c, scope_doc, resolver=lambda host: box.__dict__.setdefault("resolved", []).append(host) or address, sleep=box.sleeps.append)
+
+
+def chain_text() -> str:
+    return audit.chain_path("lab-001").read_text()
+
+
+def entries(kind: str) -> list[dict]:
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+
+
+@needs_opa
+def test_crtsh_lookup_end_to_end(signed, box):
+    body = fixture("crtsh_example.json")
+    box.outputs = [envelope("certificates for %.example.com", body)]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    assert result.facts == 4 and result.candidates == 4 and result.people == 2
+    # One guard, open to the address the gate approved, on the egress network, for the osint lane.
+    assert box.guards[0] == ("203.0.113.5", "knight-egress", "osint") and box.guards[-1][0] == "stopped"
+    assert box.resolved == ["crt.sh"]
+    cmd = box.cmds[0]
+    assert ["--cap-drop", "ALL"] == cmd[cmd.index("--cap-drop"):cmd.index("--cap-drop") + 2] and "--read-only" in cmd
+    assert cmd[cmd.index("--address") + 1] == "203.0.113.5" and cmd[cmd.index("--url") + 1] == "https://crt.sh/" and cmd[cmd.index("--interval") + 1] == "12"
+    q = entries(osint.QUERY)
+    assert len(q) == 1 and q[0]["sent"] is True and q[0]["status"] == "done" and q[0]["http_status"] == 200
+    assert q[0]["source"] == "crtsh" and q[0]["subject"] == "example.com" and q[0]["destination"] == "crt.sh" and q[0]["destination_address"] == "203.0.113.5"
+    assert q[0]["response_sha256"] == hashlib.sha256(body).hexdigest() and q[0]["response_bytes"] == len(body) and q[0]["request_bytes"] == 120
+    found = osint.summary("lab-001")
+    assert [c["value"] for c in found["candidates"]] == ["example.com", "mail.example.com", "shop.example.net", "www.example.com"]
+    assert all(c["candidate"] is True and c["found_by"][0]["source"] == "crtsh" for c in found["candidates"])
+    record = osint.records("lab-001")[0]
+    assert record["facts"][0]["provenance"]["queries"][0]["response_sha256"] == q[0]["response_sha256"]
+    # Nothing a person wrote, and nothing hostile, reached the record, the chain or the evidence store.
+    stored = chain_text() + result.record.read_text() + "".join(p.read_text(errors="replace") for p in (run.knight_home() / "evidence").iterdir())
+    assert_clean(stored)
+    # Raw replies are off unless the scope keeps them.
+    assert not (osint.engagement_dir("lab-001") / "raw").exists()
+
+
+@needs_opa
+def test_found_names_never_become_targets_or_graph_nodes(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    go(box, call(), verified(signed))
+    built = graph.build("lab-001")
+    assert built["nodes"] == [] and built["done"] == []
+    assert "www.example.com" not in verified(signed)["targets"]
+
+
+@needs_opa
+def test_unlisted_subject_is_refused_and_recorded_without_the_subject(signed, box):
+    result = go(box, call(kind="organization", subject="Jane Doe"), verified(signed))
+    assert result.status == "refused" and box.cmds == [] and box.guards == []
+    q = entries(osint.QUERY)
+    assert q[0]["status"] == "refused" and q[0]["sent"] is False and q[0]["subject"] == osint.WITHHELD
+    assert "Jane Doe" not in chain_text()
+
+
+@needs_opa
+def test_an_unlisted_domain_is_withheld_in_every_spelling(signed, box):
+    result = go(box, call(subject="Jane-Doe-Family.Example."), verified(signed))
+    assert result.status == "refused"
+    text = chain_text().lower()
+    assert "jane-doe-family" not in text and osint.WITHHELD in chain_text()
+
+
+@needs_opa
+def test_a_person_kind_is_refused_by_the_gate_and_never_recorded(signed, box):
+    result = go(box, call(kind="email", subject="jane.doe@example.com"), verified(signed))
+    assert result.status == "refused" and any("no kind names a person" in r for r in result.reasons)
+    assert "jane.doe@example.com" not in chain_text() and box.cmds == []
+
+
+def test_a_call_cannot_bring_its_own_destination(signed, box):
+    with pytest.raises(osint.OsintError, match="destination"):
+        osint.execute({**call(), "destination": "evil.example"}, verified(signed))
+
+
+@needs_opa
+def test_offline_only_refuses_every_outside_source(signed, box):
+    result = go(box, call(), verified(signed, third_party_lookups="offline_only"))
+    assert result.status == "refused" and any("offline_only" in r for r in result.reasons) and box.cmds == []
+
+
+@needs_opa
+def test_a_private_destination_address_is_refused(signed, box):
+    result = go(box, call(), verified(signed), address="10.0.0.5")
+    assert result.status == "refused" and any("not a public address" in r for r in result.reasons)
+    assert box.cmds == [] and box.guards == []
+
+
+@needs_opa
+def test_a_public_suffix_is_never_a_subject(signed, box):
+    result = go(box, call(kind="hostname", subject="co.uk"), verified(signed))
+    assert result.status == "refused" and "public suffix" in result.reasons[0]
+
+
+@needs_opa
+def test_429_stops_the_source_for_the_rest_of_the_run(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", b"", status=429), envelope("certificates for %.example.com", b"[]")]
+    first = go(box, call(), verified(signed))
+    assert first.status == "failed" and first.stopped == 429 and first.record is None
+    again = go(box, call(), verified(signed))
+    assert again.status == "refused" and "stopped for the rest of the run" in again.reasons[0] and len(box.cmds) == 1
+    other_run = go(box, call(run_id="r2"), verified(signed))
+    assert other_run.status == "done" and len(box.cmds) == 2
+    assert entries(osint.STOPPED) == [{"run_id": "r1", "source": "crtsh", "http_status": 429}]
+    statuses = [q["status"] for q in entries(osint.QUERY)]
+    assert statuses == ["failed", "refused", "done"]
+
+
+@needs_opa
+def test_the_source_rate_is_kept_across_calls(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", b"[]"), envelope("certificates for %.example.com", b"[]")]
+    go(box, call(), verified(signed))
+    assert box.sleeps == []
+    go(box, call(run_id="r2"), verified(signed))
+    assert len(box.sleeps) == 1 and 11 < box.sleeps[0] <= 12
+
+
+@needs_opa
+def test_keep_raw_stores_the_reply_encrypted(signed, box):
+    body = fixture("crtsh_example.json")
+    box.outputs = [envelope("certificates for %.example.com", body)]
+    go(box, call(), verified(signed, keep_raw=True))
+    digest = hashlib.sha256(body).hexdigest()
+    stored = (osint.engagement_dir("lab-001") / "raw" / digest).read_bytes()
+    assert b"jane.doe" not in stored and stored != body
+    assert osint.read_raw("lab-001", digest) == body
+    assert oct((osint.engagement_dir("lab-001") / "raw.key").stat().st_mode & 0o777) == "0o600"
+
+
+@needs_opa
+def test_rdap_domain_goes_to_the_registry_the_bootstrap_names(signed, box):
+    box.outputs = [envelope("domain example.com", fixture("rdap_domain_example.json"))]
+    result = go(box, call(tool="rdap"), verified(signed))
+    assert result.status == "done", result.reasons
+    cmd = box.cmds[0]
+    assert box.resolved == ["rdap.verisign.com"] and cmd[cmd.index("--url") + 1] == "https://rdap.verisign.com/com/v1/"
+    reg = osint.summary("lab-001")["facts"][0]
+    assert reg["candidate"] is False and reg["status"] == ["client delete prohibited", "client transfer prohibited"]
+    assert_clean(chain_text() + result.record.read_text())
+
+
+@needs_opa
+def test_rdap_redirect_is_a_second_gated_call(signed, box):
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/ip/198.51.100.0/24"), envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json"))]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "done", result.reasons
+    assert box.resolved == ["rdap.arin.net", "rdap.db.ripe.net"]
+    assert [q["destination"] for q in entries(osint.QUERY)] == ["rdap.arin.net", "rdap.db.ripe.net"]
+
+
+@needs_opa
+def test_rdap_redirect_to_an_unknown_host_is_not_followed(signed, box):
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location="https://evil.example/ip/198.51.100.0/24")]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "failed" and "no bundled bootstrap file names" in result.reasons[0] and len(box.cmds) == 1
+
+
+@needs_opa
+def test_a_registry_the_catalog_does_not_list_is_refused(signed, box):
+    s = verified(signed)
+    s["osint"]["subjects"]["domains"].append("example.ai")
+    # The bootstrap names a registry for .ai, but the catalog lists it, so pick a TLD whose registry it does not.
+    s["osint"]["subjects"]["domains"].append("example.berlin")
+    result = go(box, call(tool="rdap", subject="example.berlin"), s)
+    assert result.status == "refused" and any("is not an endpoint the catalog lists for source \"rdap\"" in r for r in result.reasons)
+
+
+@needs_opa
+def test_mail_posture_asks_one_listed_resolver_with_the_listed_selectors(signed, box):
+    answers = dns_answers()
+    questions = ["MX example.com", "TXT example.com", "TXT _dmarc.example.com", "TXT _mta-sts.example.com", "TXT s1._domainkey.example.com", "TXT old._domainkey.example.com"]
+    box.outputs = [b"".join(envelope(q, answers[q]) for q in questions)]
+    result = go(box, call(tool="mail_posture"), verified(signed))
+    assert result.status == "done", result.reasons
+    cmd = box.cmds[0]
+    assert box.resolved == ["cloudflare-dns.com"] and cmd[cmd.index("--dkim-selectors") + 1] == "s1,old" and cmd[cmd.index("--interval") + 1] == "1"
+    assert len(entries(osint.QUERY)) == 6
+    posture = osint.summary("lab-001")["facts"][0]
+    assert posture["dkim"] == {"s1": "present", "old": "revoked"} and len(posture["provenance"]["queries"]) == 6
+    assert_clean(chain_text() + result.record.read_text())
+
+
+@needs_opa
+def test_skipped_and_failed_questions_are_recorded(signed, box):
+    answers = dns_answers()
+    box.outputs = [
+        envelope("MX example.com", answers["MX example.com"])
+        + envelope("TXT example.com", None, status=None, error="OSError: timed out")
+        + envelope("TXT _dmarc.example.com", b"", status=429)
+        + (json.dumps({"question": "TXT _mta-sts.example.com", "skipped": "the source answered HTTP 429, so nothing more is asked"}) + "\n").encode()
+    ]
+    result = go(box, call(tool="mail_posture"), verified(signed))
+    assert result.status == "done" and result.stopped == 429
+    assert [q["status"] for q in entries(osint.QUERY)] == ["done", "failed", "failed", "skipped"]
+    assert entries(osint.QUERY)[3]["sent"] is False
+
+
+@needs_opa
+def test_hostile_fetcher_output_is_refused(signed, box):
+    box.outputs = [b"not json\n"]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and entries(osint.QUERY)[0]["status"] == "failed"
+    box.outputs = [b'{"question": "x", "body_b64": "%%%"}\n']
+    assert go(box, call(run_id="r2"), verified(signed)).status == "failed"
+    box.outputs = [envelope("q", b"[]") * (osint.MAX_LINES + 1)]
+    assert go(box, call(run_id="r3"), verified(signed)).status == "failed"
+
+
+@needs_opa
+def test_parser_refusal_writes_no_record(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", b'{"not": "a list"}')]
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and "parser refused" in result.reasons[0] and entries(osint.FACTS) == []
+
+
+@needs_opa
+def test_halt_stops_the_lookup_before_the_fetch(signed, box, monkeypatch):
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    audit.halt("lab-001", "test", "tester")
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused" and box.cmds == []
+
+
+@needs_opa
+def test_list_reads_only_records_the_chain_vouches_for(signed, box):
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    stray = result.record.parent / "20990101T000000000000Z-crtsh.json"
+    stray.write_text(json.dumps({"facts": [{"kind": "name", "value": "planted.example.com", "candidate": True, "provenance": {"source": "crtsh"}}]}))
+    assert "planted.example.com" not in json.dumps(osint.summary("lab-001"))
+    result.record.write_text(result.record.read_text().replace("shop.example.net", "evil.example.net"))
+    with pytest.raises(osint.OsintError, match="does not match the hash"):
+        osint.summary("lab-001")
+
+
+@needs_opa
+def test_cli_lists_candidates_and_queries(signed, box, capsys):
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    go(box, call(), verified(signed))
+    assert cli.main(["osint", "list", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert "never targets" in out and "shop.example.net" in out and "outside the subject" in out
+    assert cli.main(["osint", "queries", "lab-001", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["source"] == "crtsh"
+    assert_clean(out)
+
+
+def test_cli_refuses_an_engagement_with_no_chain(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path))
+    assert cli.main(["osint", "list", "nothing"]) == 2
+    assert "no audit chain" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", [
+    {"lane": "scout"},
+    {"run_id": "../x"},
+    {"subject": ""},
+    {"target": "juice-shop.lab.test"},
+])
+def test_malformed_calls_are_refused_before_anything_runs(bad):
+    with pytest.raises(osint.OsintError):
+        osint.execute({**call(), **bad}, {})
+
+
+@needs_opa
+@pytest.mark.parametrize("subject", ["198.51.100.1/24", "not a range"])
+def test_ranges_must_be_written_at_their_network_address(signed, box, subject):
+    result = go(box, call(tool="rdap", kind="ip_range", subject=subject), verified(signed))
+    assert result.status == "refused" and box.cmds == []
+
+
+# --- catalog, profiles, schema and repository checks -------------------------------------
+
+
+def test_osint_profiles_are_built_from_the_osint_folder_and_take_no_input():
+    for tool in ("crtsh", "rdap", "mail_posture"):
+        prof = profile.load("osint", tool)
+        assert prof.data["build"] == "osint" and prof.tool_class == "recon"
+        with pytest.raises(profile.ProfileError):
+            prof.argv({"mode": "evil"}, {})
+
+
+def test_every_osint_source_lists_its_endpoints_rate_and_what_it_sees():
+    from knight import tools
+
+    for tool in ("crtsh", "rdap", "mail_posture"):
+        src = osint.source(tool)
+        assert src["endpoints"] and src["sees"] and osint.interval_seconds(src) >= 1
+    assert osint.interval_seconds(osint.source("crtsh")) == 12
+    with pytest.raises(osint.OsintError):
+        osint.source("nmap")
+    assert all(t.get("lanes") != ["osint"] or "osint" in t for t in tools.catalog().values())
+
+
+def test_the_example_scope_lists_osint_subjects_and_the_schema_refuses_a_person_list():
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    assert check_scope(doc) == []
+    bad = json.loads(json.dumps(doc))
+    bad["scope"]["osint"]["subjects"]["people"] = ["Jane Doe"]
+    assert any("unknown field 'people'" in p for p in check_scope(bad))
+    bad = json.loads(json.dumps(doc))
+    del bad["scope"]["osint"]["third_party_lookups"]
+    assert any("third_party_lookups" in p for p in check_scope(bad))
+    bad = json.loads(json.dumps(doc))
+    bad["scope"]["osint"]["personal_data"] = "keep"
+    assert check_scope(bad)
+
+
+def test_repo_check_refuses_a_malformed_osint_source():
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_repo
+
+    good = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["domain"], "endpoints": ["crt.sh"], "offline": False, "rate": {"requests": 1, "per_seconds": 1}, "sees": "the domain"}}
+    errors: list[str] = []
+    check_repo.check_osint_source(errors, "ok", good)
+    assert errors == []
+    for change in (
+        {"lanes": ["osint", "scout"]},
+        {"class": "exploit"},
+        {"osint": {**good["osint"], "subject_kinds": ["person"]}},
+        {"osint": {**good["osint"], "endpoints": ["CRT.SH"]}},
+        {"osint": {**good["osint"], "endpoints": []}},
+        {"osint": {**good["osint"], "rate": {"requests": 0, "per_seconds": 1}}},
+        {"osint": {**good["osint"], "sees": ""}},
+        {"osint": {**good["osint"], "offline": "no"}},
+        {"osint": {k: v for k, v in good["osint"].items() if k != "sees"}},
+    ):
+        errors = []
+        check_repo.check_osint_source(errors, "bad", {**good, **change})
+        assert errors, change

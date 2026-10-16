@@ -1,0 +1,638 @@
+"""The osint lane: one passive lookup about one subject the signed scope lists (decision 0018).
+
+A call names a source (a catalog id such as `crtsh`), a subject kind and a
+subject. It never names a target, and nothing it finds becomes one. The run
+for one call, failing closed at every step:
+
+1. Check the call's shape and pick the destination: the source's endpoint,
+   chosen from the catalog (crt.sh), from the bundled IANA bootstrap files
+   (the registry for an RDAP lookup) or from `config/knight.toml` (the first
+   DNS over HTTPS resolver the catalog lists, for mail posture). A domain that
+   is a public suffix is refused here, and so is a source this run already
+   stopped after a 403 or 429.
+2. Ask the gate with the destination's name, resolve the name, and ask again
+   with the address. The gate checks the subject against the scope's
+   `osint` block and the destination against the catalog, separately.
+3. Wait out the source's catalog rate, counted from the last query to it that
+   the audit chain holds, then start an egress guard open to that one address
+   and run Knight's fetcher (osint/fetch.py) inside it, the same hardened
+   container every tool gets.
+4. Record every query in the audit chain: source, subject, time, bytes sent
+   and received and the SHA-256 of the reply, and refused, skipped and failed
+   ones too. A 403 or 429 stops the source for the rest of the run.
+5. Parse each reply with the source's parser (osint_parse.py), which turns
+   person-identifying fields into keyed tokens or drops them before anything
+   is written. A raw reply is kept only when the scope sets `keep_raw`, and
+   then encrypted under a key for this engagement.
+6. Write the facts as a record the audit chain vouches for. `knight osint
+   list` reads only such records. Names and address ranges are candidates.
+
+Keys and raw replies live under `$KNIGHT_HOME/osint/<engagement>/`. The
+planned `knight engagement close` destroys them; until it exists, deleting
+that folder is the purge.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import time
+import urllib.parse
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from knight import audit, authorize, gate, guard, images, osint_parse, parse, profile, run, tools
+
+LANE = "osint"
+KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")
+STOP_STATUSES = (403, 429)
+REDIRECTS = (301, 302, 303, 307, 308)
+# Fields a call may carry. The destination and its address are the harness's to fill.
+CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"}
+SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+MAX_SUBJECT = 253
+MAX_LINES = 64
+MAX_QUESTION = 300
+ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
+QUERY, FACTS, STOPPED = "osint_query", "osint_facts", "osint_source_stopped"
+
+
+class OsintError(Exception):
+    """The call cannot be run or read, for the reason given."""
+
+
+@dataclass
+class Result:
+    status: str  # "done", "refused", "failed" or "halted"
+    call: dict[str, Any]
+    reasons: list[str] = field(default_factory=list)
+    queries: int = 0
+    facts: int = 0
+    candidates: int = 0
+    people: int = 0
+    record: Path | None = None
+    stopped: int | None = None
+
+
+# --- where things live ----------------------------------------------------------
+
+
+def engagement_dir(engagement: str) -> Path:
+    if not SAFE_ID.fullmatch(engagement) or engagement in (".", ".."):
+        raise OsintError(f"engagement id {engagement!r} cannot name a folder")
+    return run._private_dir(run.knight_home() / "osint" / engagement)
+
+
+def _key(engagement: str, name: str) -> bytes:
+    """A 32-byte key for this engagement, made on first use, owner-only. The purge at engagement close deletes it."""
+    path = engagement_dir(engagement) / name
+    try:
+        run._write_private(path, secrets.token_bytes(32))
+    except FileExistsError:
+        pass
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise OsintError(f"{path} does not hold a 32-byte key")
+    return key
+
+
+def token_key(engagement: str) -> bytes:
+    return _key(engagement, "token.key")
+
+
+def keep_raw(engagement: str, digest: str, data: bytes) -> str:
+    """Store one raw reply encrypted (AES-256-GCM) under the engagement's raw key; returns the file name."""
+    folder = run._private_dir(engagement_dir(engagement) / "raw")
+    path = folder / digest
+    if not path.exists():
+        nonce = secrets.token_bytes(12)
+        sealed = AESGCM(_key(engagement, "raw.key")).encrypt(nonce, data, f"{engagement}:{digest}".encode())
+        run._write_private(path, nonce + sealed)
+    return path.name
+
+
+def read_raw(engagement: str, digest: str) -> bytes:
+    """A kept raw reply, decrypted and checked against its hash."""
+    blob = (engagement_dir(engagement) / "raw" / digest).read_bytes()
+    data = AESGCM(_key(engagement, "raw.key")).decrypt(blob[:12], blob[12:], f"{engagement}:{digest}".encode())
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise OsintError(f"raw reply {digest} does not match its hash")
+    return data
+
+
+# --- the source and its destination ---------------------------------------------
+
+
+def source(tool: str) -> dict[str, Any]:
+    """The catalog's osint map for a source, or OsintError when the tool is not an osint source."""
+    entry = tools.catalog().get(tool)
+    if not isinstance(entry, dict) or entry.get("lanes") != [LANE] or not isinstance(entry.get("osint"), dict):
+        raise OsintError(f"{tool!r} is not an osint source in the catalog")
+    return entry["osint"]
+
+
+def interval_seconds(src: dict[str, Any]) -> float:
+    rate = src.get("rate") or {}
+    requests, per = rate.get("requests"), rate.get("per_seconds")
+    if type(requests) is not int or type(per) is not int or requests < 1 or per < 1:
+        raise OsintError("the catalog gives the source no usable rate")
+    return per / requests
+
+
+def canonical_subject(kind: str, subject: str) -> str:
+    """The subject as the gate and the fetcher read it. Raises OsintError for one no kind can hold."""
+    if not isinstance(subject, str) or not subject.strip() or len(subject) > MAX_SUBJECT or parse.CONTROL.search(subject):
+        raise OsintError("the subject must be text of at most 253 characters with no control characters")
+    if kind in ("domain", "hostname"):
+        return subject.strip().lower().rstrip(".")
+    if kind == "ip_range":
+        try:
+            net = ipaddress.ip_network(subject.strip(), strict=True)
+        except ValueError as exc:
+            raise OsintError(f"subject {subject!r} is not an address or a range written at its network address") from exc
+        return str(net.network_address) if net.num_addresses == 1 and "/" not in subject else str(net)
+    return subject.strip()
+
+
+def _bootstrap_domain(domain: str) -> str:
+    doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+    best: tuple[int, str] | None = None
+    for suffixes, urls in doc.get("services") or []:
+        good = [u for u in urls if isinstance(u, str) and u.startswith("https://")]
+        for suffix in suffixes:
+            if good and (domain == suffix or domain.endswith("." + suffix)) and (best is None or len(suffix) > best[0]):
+                best = (len(suffix), good[0])
+    if best is None:
+        raise OsintError(f"the bundled RDAP bootstrap lists no registry for {domain}")
+    return best[1] if best[1].endswith("/") else best[1] + "/"
+
+
+def rdap_bases() -> set[str]:
+    """Every registry base URL the bundled bootstrap files name, for domains and for addresses."""
+    doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+    bases = {u if u.endswith("/") else u + "/" for _, urls in doc.get("services") or [] for u in urls if isinstance(u, str) and u.startswith("https://")}
+    return bases | authorize._registries()
+
+
+def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: dict[str, Any], via: str | None = None) -> tuple[str, str]:
+    """(endpoint host, URL) for this call. The gate, not this function, decides whether the host may be reached."""
+    if via is not None:
+        url = via
+    elif tool == "rdap":
+        url = _bootstrap_domain(subject) if kind == "domain" else authorize._rdap_base(str(ipaddress.ip_network(subject).network_address))
+    elif tool == "mail_posture":
+        listed = set(src.get("endpoints") or [])
+        url = next((r for r in authorize.resolvers() if urllib.parse.urlsplit(r).hostname in listed), None)
+        if url is None:
+            raise OsintError("no resolver under [authorization] in config/knight.toml is a mail_posture endpoint in the catalog")
+    else:
+        ends = src.get("endpoints") or []
+        if not ends:
+            raise OsintError(f"the catalog lists no endpoint for {tool}")
+        url = f"https://{ends[0]}/"
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        raise OsintError(f"{url!r} names no host")
+    return host, url
+
+
+def resolve_host(host: str) -> str:
+    """The address the fetcher will connect to: the first IPv4 address the system resolver gives, else IPv6."""
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise OsintError(f"cannot resolve {host}: {exc}") from exc
+    found = [i[4][0] for i in infos]
+    v4 = [a for a in found if ipaddress.ip_address(a).version == 4]
+    if not found:
+        raise OsintError(f"{host} has no address")
+    return (v4 or found)[0]
+
+
+def dkim_selectors(scope: dict[str, Any], subject: str) -> list[str]:
+    listed = ((scope.get("osint") or {}).get("dkim_selectors") or {}) if isinstance(scope.get("osint"), dict) else {}
+    for domain, sels in listed.items() if isinstance(listed, dict) else []:
+        if isinstance(domain, str) and domain.lower().rstrip(".") == subject and isinstance(sels, list):
+            return [s for s in sels if isinstance(s, str) and re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9_-]{0,61}[A-Za-z0-9])?", s)][:16]
+    return []
+
+
+# --- what the chain says about this run -----------------------------------------
+
+
+def chain(engagement: str) -> list[dict[str, Any]]:
+    text = audit.read_text(engagement)
+    return audit.verified_entries(text) if text else []
+
+
+def stopped_by(entries: list[dict[str, Any]], run_id: str, tool: str) -> int | None:
+    """The HTTP status that stopped this source in this run, or None."""
+    for e in entries:
+        d = e.get("data") or {}
+        if e.get("kind") == STOPPED and d.get("run_id") == run_id and d.get("source") == tool:
+            return d.get("http_status")
+    return None
+
+
+def wait_needed(entries: list[dict[str, Any]], tool: str, interval: float, now: datetime) -> float:
+    """Seconds until the source may be asked again, counted from the last query to it the chain records."""
+    sent = [e["time"] for e in entries if e.get("kind") == QUERY and (e.get("data") or {}).get("source") == tool and (e.get("data") or {}).get("sent")]
+    if not sent:
+        return 0.0
+    last = datetime.strptime(max(sent), "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    return max(0.0, interval - (now - last).total_seconds())
+
+
+WITHHELD = "(not listed in the scope; withheld)"
+
+
+def listed(scope: dict[str, Any], kind: str, subject: str) -> bool:
+    """Whether the signed scope lists this subject under its kind, read the way the gate reads it.
+
+    The audit chain records a subject only when this holds, so it never holds a name or an address the
+    signed scope did not already name: a refused call about anything else is recorded as withheld.
+    """
+    block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
+    subjects = block.get("subjects") if isinstance(block.get("subjects"), dict) else {}
+
+    def items(key: str) -> list[str]:
+        value = subjects.get(key)
+        return [v for v in value if isinstance(v, str)] if isinstance(value, list) else []
+
+    low = subject.strip().lower().rstrip(".")
+    if kind == "domain":
+        return low in {d.lower().rstrip(".") for d in items("domains")}
+    if kind == "hostname":
+        return low in {h.lower().rstrip(".") for h in items("hostnames")} or any(low.endswith("." + d.lower().rstrip(".")) for d in items("domains"))
+    if kind == "ip_range":
+        try:
+            net = ipaddress.ip_network(low, strict=False)
+            return any(net.version == (r := ipaddress.ip_network(x.lower(), strict=False)).version and net.subnet_of(r) for x in items("ip_ranges"))
+        except ValueError:
+            return False
+    if kind == "asn":
+        return subject.upper() in {a.upper() for a in items("asns")}
+    key = {"organization": "organizations", "code_org": "code_orgs", "cloud_account": "cloud_accounts"}.get(kind)
+    return key is not None and subject.strip().lower() in {x.strip().lower() for x in items(key)}
+
+
+def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
+    body = {
+        "run_id": call["run_id"],
+        "source": call["tool"],
+        "subject_kind": parse.clean(call["subject_kind"][:64]),
+        "subject": call["subject"],
+        "destination": call.get("destination"),
+        "destination_address": call.get("destination_address"),
+        "question": None,
+        "sent": False,
+        "status": None,
+        "http_status": None,
+        "started": None,
+        "request_bytes": 0,
+        "response_bytes": 0,
+        "response_sha256": None,
+        "reasons": [],
+        **data,
+    }
+    return audit.append(call["engagement"], QUERY, body)
+
+
+# --- the fetcher's output --------------------------------------------------------
+
+
+def envelopes(stdout: bytes) -> list[dict[str, Any]]:
+    """The fetcher's JSON lines, each checked for shape; the reply bodies decoded. Raises ParseError."""
+    out = []
+    lines = stdout.decode("utf-8", "replace").splitlines()
+    if len(lines) > MAX_LINES:
+        raise parse.ParseError(f"the fetcher wrote more than {MAX_LINES} lines")
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError as exc:
+            raise parse.ParseError("the fetcher wrote a line that is not JSON") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("question"), str) or len(doc["question"]) > MAX_QUESTION:
+            raise parse.ParseError("the fetcher wrote a line with no question")
+        env: dict[str, Any] = {"question": parse.clean(doc["question"]), "skipped": parse.clean(doc["skipped"]) if isinstance(doc.get("skipped"), str) else None}
+        status = doc.get("status")
+        env["status"] = status if type(status) is int and 100 <= status <= 599 else None
+        for k in ENVELOPE_INT_FIELDS:
+            v = doc.get(k, 0)
+            env[k] = v if type(v) is int and v >= 0 else 0
+        env["started"] = doc.get("started") if isinstance(doc.get("started"), str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z", doc["started"]) else None
+        env["error"] = parse.clean(doc["error"]) if isinstance(doc.get("error"), str) else None
+        env["location"] = doc.get("location") if isinstance(doc.get("location"), str) and len(doc["location"]) <= 2048 else None
+        body = doc.get("body_b64")
+        try:
+            env["body"] = base64.b64decode(body, validate=True) if isinstance(body, str) else None
+        except (binascii.Error, ValueError) as exc:
+            raise parse.ParseError("the fetcher wrote a reply body that is not base64") from exc
+        if env["body"] is not None:
+            env["response_bytes"] = len(env["body"])
+        out.append(env)
+    return out
+
+
+def _facts(tool: str, envs: list[dict[str, Any]], subject: str, kind: str, selectors: list[str], red: osint_parse.Redactor) -> dict[str, Any]:
+    answered = {e["question"]: e["body"] for e in envs if e["status"] == 200 and e["body"] is not None and not e["error"]}
+    if tool == "mail_posture":
+        return osint_parse.mail_posture_v1(answered, subject, selectors, red)
+    if not answered:
+        return {"facts": [], "counts": {}}
+    body = next(iter(answered.values()))
+    if tool == "crtsh":
+        return osint_parse.crtsh_json_v1(body, subject, red)
+    return osint_parse.rdap_json_v1(body, subject, kind, red)
+
+
+# --- one call --------------------------------------------------------------------
+
+
+def _check_call(call: Any) -> dict[str, Any]:
+    if not isinstance(call, dict):
+        raise OsintError("a call is a mapping")
+    extra = sorted(set(call) - CALL_FIELDS)
+    if extra:
+        raise OsintError(f"an osint call takes only {', '.join(sorted(CALL_FIELDS))}; {extra[0]!r} is not one of them")
+    missing = [f for f in sorted(CALL_FIELDS) if not isinstance(call.get(f), str) or not call[f]]
+    if missing:
+        raise OsintError(f"call is missing {', '.join(missing)}")
+    if call["lane"] != LANE:
+        raise OsintError(f"an osint call is in lane {LANE}, not {call['lane']!r}")
+    for key in ("engagement", "run_id"):
+        if not SAFE_ID.fullmatch(call[key]) or call[key] in (".", ".."):
+            raise OsintError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
+    return dict(call)
+
+
+def execute(
+    call: dict[str, Any],
+    verified_scope: dict[str, Any],
+    *,
+    resolver: Callable[[str], str] = resolve_host,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    via: str | None = None,
+    redirects: int = 1,
+) -> Result:
+    """Check and run one osint call, record every query, and keep what it found as candidate facts."""
+    call = _check_call(call)
+    kind = call["subject_kind"]
+    result = Result("refused", call)
+    asked = call["subject"]
+
+    def refuse(reasons: list[str], status: str = "refused") -> Result:
+        # Only a subject the signed scope lists reaches the chain, in the record or in a reason.
+        if not (kind in KINDS and listed(verified_scope, kind, asked)):
+            for spelling in sorted({asked, call["subject"], asked.strip().lower().rstrip(".")} - {""}, key=len, reverse=True):
+                reasons = [r.replace(spelling, WITHHELD) for r in reasons]
+            call["subject"] = WITHHELD
+        _query(call, status=status, reasons=reasons)
+        result.status, result.reasons, result.queries = status, reasons, 1
+        return result
+
+    if kind in KINDS:
+        try:
+            call["subject"] = canonical_subject(kind, asked)
+        except OsintError as exc:
+            return refuse([str(exc)])
+    verified_scope = audit.apply_halt(verified_scope)
+    entries = chain(call["engagement"])
+    halted_status = stopped_by(entries, call["run_id"], call["tool"])
+    if halted_status is not None:
+        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
+    src: dict[str, Any] = {}
+    if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
+        return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"])
+    url = ""
+    if kind in KINDS:
+        try:
+            src = source(call["tool"])
+            if src.get("offline"):
+                raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
+            call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
+        except (OsintError, authorize.AuthorizationError, ValueError) as exc:
+            return refuse([str(exc)])
+    verdict = gate.ask(call, verified_scope)
+    if not verdict.allow or "destination" not in call:
+        return refuse(verdict.reasons or ["the call has no destination"])
+    try:
+        call["destination_address"] = resolver(call["destination"])
+    except OsintError as exc:
+        return refuse([str(exc)], "failed")
+    verdict = gate.ask(call, verified_scope)
+    if not verdict.allow:
+        return refuse(verdict.reasons)
+    interval = interval_seconds(src)
+    wait = wait_needed(chain(call["engagement"]), call["tool"], interval, now())
+    if wait > 0:
+        sleep(wait)
+    if audit.halted(call["engagement"]):
+        return refuse(["engagement halted by kill switch before the fetch started"], "halted")
+    selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
+    try:
+        prof = profile.load(LANE, call["tool"])
+        argv = prof.argv({}, {
+            "subject": call["subject"],
+            "subject_kind": kind,
+            "osint.url": url,
+            "osint.interval_seconds": f"{interval:g}",
+            "osint.dkim_selectors": ",".join(selectors) or ".",
+            "resolved_ip": call["destination_address"],
+        })
+        image = prof.image
+        guard.ensure_image()
+    except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
+        return refuse([str(exc)], "failed")
+    name = f"knight-{secrets.token_hex(6)}"
+    guard_name = f"{name}-guard"
+    try:
+        guard.start(call["destination_address"], guard.EGRESS_NETWORK, guard_name, call["run_id"], call["engagement"], LANE)
+    except guard.GuardError as exc:
+        return refuse([str(exc)], "failed")
+    try:
+        if audit.halted(call["engagement"]):
+            return refuse(["engagement halted by kill switch before the fetch started"], "halted")
+        proc = run._container(run.container_argv(prof, argv, f"container:{guard_name}", name, call["run_id"], call["engagement"], LANE, image), name, prof.timeout_seconds)
+    except run.RunError as exc:
+        return refuse([str(exc)], "failed")
+    finally:
+        guard.stop(guard_name)
+    return _finish(call, verified_scope, proc, kind, selectors, result, resolver, sleep, now, redirects)
+
+
+def _finish(call: dict[str, Any], scope: dict[str, Any], proc: Any, kind: str, selectors: list[str], result: Result,
+            resolver: Callable[[str], str], sleep: Callable[[float], None], now: Callable[[], datetime], redirects: int) -> Result:
+    engagement = call["engagement"]
+    block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
+    try:
+        envs = envelopes(proc.stdout[: run.MAX_OUTPUT])
+    except parse.ParseError as exc:
+        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"])
+        result.status, result.reasons, result.queries = "failed", [str(exc)], 1
+        return result
+    if not envs:
+        why = f"the fetcher exited with {proc.returncode} and asked nothing"
+        _query(call, status="failed", reasons=[why])
+        result.status, result.reasons, result.queries = "failed", [why], 1
+        return result
+    hashes: dict[str, dict[str, Any]] = {}
+    stop = None
+    for env in envs:
+        body = env["body"]
+        digest = hashlib.sha256(body).hexdigest() if body is not None else None
+        if body is not None and block.get("keep_raw") is True and digest:
+            keep_raw(engagement, digest, body)
+        if env["skipped"]:
+            status, reasons = "skipped", [env["skipped"]]
+        elif env["error"] or env["status"] is None:
+            status, reasons = "failed", [env["error"] or "no HTTP status"]
+        else:
+            status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
+        entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
+                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons)
+        hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
+        if env["status"] in STOP_STATUSES and stop is None:
+            stop = env["status"]
+    result.queries = len(envs)
+    if stop is not None:
+        audit.append(engagement, STOPPED, {"run_id": call["run_id"], "source": call["tool"], "http_status": stop})
+        result.stopped = stop
+    first = envs[0]
+    if call["tool"] == "rdap" and first["status"] in REDIRECTS and redirects > 0:
+        nxt = _redirect_base(first["location"])
+        if nxt is None:
+            result.status, result.reasons = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"]
+            return result
+        again = {k: call[k] for k in CALL_FIELDS}
+        return execute(again, scope, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
+    if not any(e["status"] == 200 and e["body"] is not None and not e["error"] for e in envs):
+        result.status = "failed"
+        result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in envs]
+        return result
+    red = osint_parse.Redactor(token_key(engagement), block.get("personal_data", "redact"))
+    try:
+        parsed = _facts(call["tool"], envs, call["subject"], kind, selectors, red)
+    except parse.ParseError as exc:
+        result.status, result.reasons = "failed", [f"parser refused the reply: {exc}"]
+        return result
+    facts = []
+    for fact in parsed["facts"]:
+        question = fact.pop("question", None)
+        asked = [question] if question else ([q for q in hashes if hashes[q]["response_sha256"]] if call["tool"] == "mail_posture" else [envs[0]["question"]])
+        # Names and address ranges are candidates: found, never targets until the scope lists them and is signed again.
+        fact["candidate"] = fact["kind"] in ("name", "address_range")
+        fact["provenance"] = {
+            "source": call["tool"],
+            "subject_kind": kind,
+            "subject": call["subject"],
+            "destination": call["destination"],
+            "queries": [{"question": q, **hashes[q]} for q in asked if q in hashes],
+        }
+        facts.append(fact)
+    people = red.summary()
+    record = {
+        "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        "engagement": engagement,
+        "run_id": call["run_id"],
+        "source": call["tool"],
+        "subject_kind": kind,
+        "subject": call["subject"],
+        "destination": call["destination"],
+        "destination_address": call["destination_address"],
+        "facts": facts,
+        "counts": parsed["counts"],
+        "people": people,
+    }
+    raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+    folder = run._private_dir(engagement_dir(engagement) / "records")
+    path = folder / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json"
+    run._write_private(path, raw)
+    evidence = run.store_evidence(raw)
+    candidates = sum(f["candidate"] for f in facts)
+    audit.append(engagement, FACTS, {
+        "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
+        "record": path.name, "record_sha256": hashlib.sha256(raw).hexdigest(), "evidence_sha256": evidence,
+        "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
+    })
+    failed = [e for e in envs if e["status"] != 200]
+    result.status = "failed" if failed and not facts else "done"
+    result.reasons = [f"{e['question']}: {e['skipped'] or e['error'] or ('HTTP ' + str(e['status']))}" for e in failed]
+    result.facts, result.candidates, result.people, result.record = len(facts), candidates, sum(people["people_by_category"].values()), path
+    return result
+
+
+def _redirect_base(location: str | None) -> str | None:
+    """The bundled registry base for a redirect's host, so the next call is built and gated like the first."""
+    if not location:
+        return None
+    host = urllib.parse.urlsplit(location).hostname
+    return next((b for b in sorted(rdap_bases()) if urllib.parse.urlsplit(b).hostname == host), None)
+
+
+# --- reading back ------------------------------------------------------------------
+
+
+def records(engagement: str) -> list[dict[str, Any]]:
+    """Every facts record the audit chain vouches for, checked against the hash the chain holds."""
+    text = audit.read_text(engagement)
+    if text is None:
+        raise OsintError(f"no audit chain for {engagement!r}")
+    out = []
+    for e in audit.verified_entries(text):
+        if e.get("kind") != FACTS:
+            continue
+        d = e["data"]
+        name = d.get("record")
+        if not isinstance(name, str) or not re.fullmatch(r"[0-9TZ]+-[a-z0-9_-]+\.json", name):
+            raise OsintError(f"audit entry {e['seq']} names no usable record")
+        path = engagement_dir(engagement) / "records" / name
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise OsintError(f"record {name} named by audit entry {e['seq']} cannot be read: {exc}") from exc
+        if hashlib.sha256(raw).hexdigest() != d.get("record_sha256"):
+            raise OsintError(f"record {name} does not match the hash audit entry {e['seq']} holds; it was changed after it was written")
+        out.append({"seq": e["seq"], **json.loads(raw)})
+    return out
+
+
+def summary(engagement: str) -> dict[str, Any]:
+    """Candidates merged by kind and value with every source that found them, the other facts, and people counts."""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    facts, people = [], 0
+    for rec in records(engagement):
+        people += sum((rec.get("people") or {}).get("people_by_category", {}).values())
+        for f in rec.get("facts") or []:
+            if f.get("candidate") is not True:
+                facts.append(f)
+                continue
+            key = (f["kind"], f["value"])
+            have = merged.setdefault(key, {**f, "found_by": []})
+            have["found_by"].append({"source": f["provenance"]["source"], "found_in": f.get("found_in"), "record": rec["seq"]})
+    candidates = [merged[k] for k in sorted(merged)]
+    for c in candidates:
+        c.pop("provenance", None)
+    return {"candidates": candidates, "facts": facts, "people": people}
+
+
+def queries(engagement: str) -> list[dict[str, Any]]:
+    text = audit.read_text(engagement)
+    if text is None:
+        raise OsintError(f"no audit chain for {engagement!r}")
+    return [{"seq": e["seq"], "time": e["time"], **e["data"]} for e in audit.verified_entries(text) if e.get("kind") == QUERY]
+

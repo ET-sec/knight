@@ -8,9 +8,10 @@ running checked calls with `knight run`, the owner's proof of
 authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
 ranking the next jobs with `knight plan` (which records each plan in the
-audit chain), the kill switch, and reading the audit chain with `knight
-audit verify`, `show`, `decisions` and `attempts`. Only `knight run` runs a
-tool.
+audit chain), the kill switch, reading the audit chain with `knight
+audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
+passive lookups with `knight osint run`, `list` and `queries`. Only `knight
+run` and `knight osint run` start a container.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, findings, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, findings, gate, graph, images, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -735,6 +736,52 @@ def _plan(args: argparse.Namespace) -> int:
     return 0 if doc["candidates"] else 1
 
 
+def _osint_run(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    call = {"engagement": str(verified.get("engagement")), "run_id": args.run_id, "lane": osint.LANE, "tool": args.source, "subject_kind": args.kind, "subject": args.subject}
+    result = osint.execute(call, verified)
+    print(result.status)
+    for reason in result.reasons:
+        print(f"  - {t(reason)}")
+    print(f"queries recorded: {result.queries}")
+    if result.stopped:
+        print(f"source {t(args.source)} answered HTTP {result.stopped}; it is stopped for the rest of run {t(args.run_id)}")
+    if result.record is not None:
+        print(f"facts: {result.facts}, candidates: {result.candidates}, person fields minimized: {result.people} (knight osint list {t(call['engagement'])})")
+    return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
+
+
+def _osint_list(args: argparse.Namespace) -> int:
+    found = osint.summary(args.engagement)
+    if args.json:
+        print(json.dumps(found, indent=2, sort_keys=True))
+        return 0
+    print(f"candidates (found, never targets: add one under targets and sign the scope again to test it): {len(found['candidates'])}")
+    for c in found["candidates"]:
+        where = ", ".join(sorted({f"{b['source']} ({b['found_in']})" for b in c["found_by"]}))
+        mark = "" if c.get("under_subject", c.get("contains_subject", True)) else "  outside the subject"
+        print(f"  {t(c['kind']):<13} {t(c['value'])}  {t(c['basis'])}  {t(where)}{mark}")
+    print(f"facts about listed subjects: {len(found['facts'])}")
+    for f in found["facts"]:
+        print(f"  {t(f['kind']):<13} {t(f['value'])}  {t(f['basis'])}  {t(f['provenance']['source'])}")
+    print(f"person-identifying fields minimized at parse time: {found['people']}")
+    return 0
+
+
+def _osint_queries(args: argparse.Namespace) -> int:
+    rows = osint.queries(args.engagement)
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0
+    for q in rows:
+        sha = (q.get("response_sha256") or "")[:12] or "-"
+        print(f"{q['seq']:>4}  {q['time']}  {t(q.get('status')):<8} {t(q.get('source'))} {t(q.get('subject_kind'))} {t(q.get('subject'))}  via {t(q.get('destination') or '-')}  "
+              f"HTTP {q.get('http_status') or '-'}  out {q.get('request_bytes')} in {q.get('response_bytes')}  {sha}  {t(q.get('question') or '')}")
+        for reason in q.get("reasons") or []:
+            print(f"{'':>6}- {t(reason)}")
+    return 0
+
+
 def _lab_up(args: argparse.Namespace) -> int:
     lab.up(injection=args.injection)
     print(f"lab is up: juice-shop.lab.test:3000 on the {lab.NETWORK} network (internal, no internet)")
@@ -936,6 +983,25 @@ def build_parser() -> argparse.ArgumentParser:
     chk.add_argument("--pub", required=True, help="the operator's public key")
     chk.set_defaults(func=_authorize_check)
 
+    osint_cmd = sub.add_parser("osint", help="organization-level OSINT: ask a listed source about a listed subject, and list what was found")
+    osint_sub = osint_cmd.add_subparsers(dest="osint_cmd", required=True)
+    orun = osint_sub.add_parser("run", help="verify the scope, then ask one source about one subject the scope lists")
+    orun.add_argument("--scope", required=True)
+    orun.add_argument("--pub", required=True, help="the operator's public key")
+    orun.add_argument("--run-id", required=True, help="the run this lookup belongs to; a source that answers 403 or 429 stops for the rest of it")
+    orun.add_argument("--source", required=True, help="catalog id of the source, such as crtsh, rdap or mail_posture")
+    orun.add_argument("--kind", required=True, help="subject kind: domain, hostname, organization, asn, ip_range, code_org or cloud_account")
+    orun.add_argument("--subject", required=True, help="the subject, as listed under osint.subjects in the scope")
+    orun.set_defaults(func=_osint_run)
+    olist = osint_sub.add_parser("list", help="list the candidates and facts in records the audit chain vouches for")
+    olist.add_argument("engagement")
+    olist.add_argument("--json", action="store_true", help="print the merged candidates, facts and counts")
+    olist.set_defaults(func=_osint_list)
+    oq = osint_sub.add_parser("queries", help="list every outbound query recorded, refused, skipped and failed ones included")
+    oq.add_argument("engagement")
+    oq.add_argument("--json", action="store_true")
+    oq.set_defaults(func=_osint_queries)
+
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
     doc.set_defaults(func=_doctor)
@@ -954,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

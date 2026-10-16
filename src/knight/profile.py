@@ -33,6 +33,9 @@ from knight.gate import repo_root
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
 # timeout_seconds is the profile's own timeout, for a tool that keeps its own deadline inside it.
 KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target", "timeout_seconds"}
+# The osint lane's slots (osint.py): the listed subject, the source's URL the harness chose from the catalog
+# endpoints, the wait between questions from the catalog rate, and the DKIM selectors the scope lists.
+KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds", "osint.dkim_selectors"}
 NAME = re.compile(r"[a-z0-9_-]+")
 INPUT_TYPES = {"enum", "port", "int", "port_list"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")

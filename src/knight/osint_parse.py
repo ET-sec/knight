@@ -1,0 +1,523 @@
+"""Parsers for the osint lane: a source's reply in, typed facts out, with people taken out first.
+
+A reply comes from a third party and can carry anything, so it is untrusted
+the way tool output is (parse.py): a parser reads only the fields it names,
+caps every string and list, strips control characters, and refuses a reply
+that is too large or the wrong shape. The planner and the operator see the
+facts, never the reply.
+
+Person-identifying fields are minimized here, at parse time, before anything
+is written (decision 0018, point 5): registrant and contact names, email
+addresses, phone numbers and street addresses in RDAP, email addresses and
+person-like subject names in certificates, and the report addresses in a
+DMARC record. With `personal_data: redact` each becomes a token keyed per
+engagement plus a category, such as `person#1f0c9a2be47d (registrant email
+at example.com)`; with `drop` it is removed. Counts survive either way. A
+value a registry already withheld ("REDACTED FOR PRIVACY") is counted as
+withheld and never tokenized.
+
+Every fact carries a basis: `derived` for what a third party's authoritative
+record says (a certificate log entry, registry data, a DNS record), which is
+everything but a scan database's answer; `inferred` is kept for scan databases
+and job posts. New names and address ranges are candidates. They never become
+targets.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import re
+from collections import Counter
+from typing import Any
+
+import dns.exception
+import dns.message
+import dns.name
+import dns.rcode
+import dns.rdatatype
+
+from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean
+
+# Certificate entries read from one crt.sh reply, and distinct names kept from it.
+MAX_CERTS = 50_000
+MAX_NAMES = 5_000
+# Characters of one certificate's name list, and names taken from one certificate.
+MAX_NAME_FIELD = 64 * 1024
+MAX_NAMES_PER_CERT = 1_000
+# Bytes of one DNS reply, and entities walked in one RDAP reply.
+MAX_DNS = 65_535
+MAX_ENTITIES = 64
+# Labels may start with an underscore, as service names such as _spf do.
+HOST = re.compile(r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?(\.[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?)+")
+DATE = re.compile(r"(\d{4}-\d{2}-\d{2})(T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?")
+# A subject name of two to five words of letters: it could be a person's name, so it is treated as one.
+# Each separator inside a word is required, never optional, so the match cannot backtrack without end.
+_WORD = r"[^\W\d_]+(?:['.-][^\W\d_]+)*\.?"
+WORDS = re.compile(rf"{_WORD}(?: {_WORD}){{1,4}}")
+# What registries print in place of data they withhold; never a person, never tokenized.
+WITHHELD = re.compile(r"redact|privacy|withheld|not disclosed|data protected|masking|gdpr|non-public|contact the registrar|registrar of record|please query|^https?://", re.IGNORECASE)
+TOKEN_HEX = 12
+
+
+class Redactor:
+    """Turns person-identifying values into keyed tokens with a category, or drops them, and counts both."""
+
+    def __init__(self, key: bytes, mode: str) -> None:
+        if mode not in ("redact", "drop"):
+            raise ParseError(f"personal_data {mode!r} is not redact or drop")
+        if len(key) < 32:
+            raise ParseError("the token key is shorter than 32 bytes")
+        self._key = key
+        self.mode = mode
+        self.counts: Counter[str] = Counter()
+        self.withheld = 0
+        self.people: dict[str, set[str]] = {}
+
+    def person(self, value: Any, category: str) -> dict[str, str] | None:
+        """The token and category for one person-identifying value, None when dropped or withheld."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        if WITHHELD.search(value):
+            self.withheld += 1
+            return None
+        self.counts[category] += 1
+        if self.mode == "drop":
+            return None
+        normal = " ".join(value.casefold().split())
+        token = "person#" + hmac.new(self._key, normal.encode("utf-8"), hashlib.sha256).hexdigest()[:TOKEN_HEX]
+        self.people.setdefault(token, set()).add(category)
+        return {"token": token, "category": category}
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "personal_data": self.mode,
+            "people_by_category": dict(sorted(self.counts.items())),
+            "withheld_by_source": self.withheld,
+            "tokens": [{"token": t, "categories": sorted(c)} for t, c in sorted(self.people.items())],
+        }
+
+
+def _host(value: Any) -> str | None:
+    """A lower-case host name, or None. Wildcards and anything else are not names."""
+    if not isinstance(value, str) or len(value) > 253 or not value.isascii():
+        return None
+    name = value.strip().lower().rstrip(".")
+    return name if HOST.fullmatch(name) else None
+
+
+def _under(name: str, subject: str) -> bool:
+    return name == subject or name.endswith("." + subject)
+
+
+def _email_category(value: str, what: str) -> str:
+    domain = _host(value.rsplit("@", 1)[-1]) if "@" in value else None
+    return f"{what} at {domain}" if domain else what
+
+
+def _date(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    m = DATE.fullmatch(value.strip())
+    return m.group(1) if m else None
+
+
+def _json(body: bytes, what: str) -> Any:
+    if len(body) > MAX_INPUT:
+        raise ParseError(f"the {what} reply is larger than {MAX_INPUT} bytes")
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise ParseError(f"the {what} reply is not JSON") from exc
+
+
+# --- crt.sh --------------------------------------------------------------------
+
+
+def _issuer(dn: Any) -> str | None:
+    """The organization (O=) in a certificate authority's distinguished name: an organization, never a person."""
+    if not isinstance(dn, str):
+        return None
+    m = re.search(r'(?:^|,\s*)O=(?:"([^"]{1,256})"|([^,]{1,256}))', dn[:2048])
+    return clean(m.group(1) or m.group(2)) if m else None
+
+
+def crtsh_json_v1(body: bytes, subject: str, red: Redactor) -> dict[str, Any]:
+    """Names from crt.sh's JSON reply: one fact per distinct host name, with its certificates' dates and issuers.
+
+    An email address in a certificate is a person's and is tokenized or dropped. A subject name made of words
+    could be a person's name and is treated as one. Anything else that is not a host name (markup, planted
+    instructions, binary) is counted as unparseable and kept nowhere.
+    """
+    doc = _json(body, "crt.sh")
+    if not isinstance(doc, list):
+        raise ParseError("the crt.sh reply is not a JSON array")
+    names: dict[str, dict[str, Any]] = {}
+    certs = unparseable = 0
+    for entry in doc[:MAX_CERTS]:
+        if not isinstance(entry, dict):
+            unparseable += 1
+            continue
+        certs += 1
+        found: set[str] = set()
+        for field in ("common_name", "name_value"):
+            value = entry.get(field)
+            if isinstance(value, str):
+                found.update(value[:MAX_NAME_FIELD].splitlines()[:MAX_NAMES_PER_CERT])
+        first, last, issuer = _date(entry.get("not_before")), _date(entry.get("not_after")), _issuer(entry.get("issuer_name"))
+        counted: set[str] = set()
+        for raw in sorted(found):
+            text = raw.strip()
+            if not text:
+                continue
+            if "@" in text:
+                red.person(text, _email_category(text, "certificate email"))
+                continue
+            wildcard = text.startswith("*.")
+            name = _host(text[2:] if wildcard else text)
+            if name is None:
+                if len(text) <= 128 and WORDS.fullmatch(text):
+                    red.person(text, "certificate subject name")
+                else:
+                    unparseable += 1
+                continue
+            if name not in names and len(names) >= MAX_NAMES:
+                continue
+            fact = names.setdefault(name, {"certificates": 0, "wildcard": False, "first_seen": None, "last_seen": None, "issuers": set()})
+            # A certificate for *.example.com and example.com counts once for example.com.
+            fact["certificates"] += name not in counted
+            counted.add(name)
+            fact["wildcard"] = fact["wildcard"] or wildcard
+            if first and (fact["first_seen"] is None or first < fact["first_seen"]):
+                fact["first_seen"] = first
+            if last and (fact["last_seen"] is None or last > fact["last_seen"]):
+                fact["last_seen"] = last
+            if issuer and len(fact["issuers"]) < 8:
+                fact["issuers"].add(issuer)
+    facts = [
+        {
+            "kind": "name",
+            "value": name,
+            "basis": "derived",
+            "found_in": "certificate transparency log",
+            "under_subject": _under(name, subject),
+            "wildcard": f["wildcard"],
+            "certificates": f["certificates"],
+            "first_seen": f["first_seen"],
+            "last_seen": f["last_seen"],
+            "issuers": sorted(f["issuers"]),
+        }
+        for name, f in sorted(names.items())
+    ]
+    counts = {"certificates": certs, "names": len(facts), "unparseable": unparseable, "truncated": len(doc) > MAX_CERTS or len(names) >= MAX_NAMES}
+    return {"facts": facts, "counts": counts}
+
+
+# --- RDAP ----------------------------------------------------------------------
+
+
+def _vcard(entity: dict[str, Any]) -> dict[str, list[Any]]:
+    """The properties of an entity's jCard (RFC 7095), by name, each a list of values."""
+    out: dict[str, list[Any]] = {}
+    card = entity.get("vcardArray")
+    if not (isinstance(card, list) and len(card) == 2 and isinstance(card[1], list)):
+        return out
+    for prop in card[1][:MAX_ITEMS]:
+        if isinstance(prop, list) and len(prop) >= 4 and isinstance(prop[0], str):
+            out.setdefault(prop[0].lower(), []).append(prop[3])
+    return out
+
+
+def _entities(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every entity in a reply, nested ones included, at most MAX_ENTITIES and three levels deep."""
+    out: list[dict[str, Any]] = []
+    level = [e for e in doc.get("entities") or [] if isinstance(e, dict)] if isinstance(doc.get("entities"), list) else []
+    for _ in range(3):
+        nxt = []
+        for ent in level:
+            if len(out) >= MAX_ENTITIES:
+                return out
+            out.append(ent)
+            if isinstance(ent.get("entities"), list):
+                nxt += [e for e in ent["entities"] if isinstance(e, dict)]
+        level = nxt
+    return out
+
+
+def _country(values: list[Any]) -> str | None:
+    """A two-letter country from a jCard adr value (the last of its seven parts); the rest of an address is a person's."""
+    for v in values:
+        if isinstance(v, list) and v and isinstance(v[-1], str) and re.fullmatch(r"[A-Za-z]{2}", v[-1].strip()):
+            return v[-1].strip().upper()
+    return None
+
+
+def _contact(ent: dict[str, Any], roles: list[str], red: Redactor) -> dict[str, Any]:
+    """One non-registrar entity: an organization's name is kept only when the record itself marks it an organization."""
+    card = _vcard(ent)
+    role = "/".join(roles) or "contact"
+    org_kind = any(isinstance(k, str) and k.lower() == "org" for k in card.get("kind", []))
+    out: dict[str, Any] = {"roles": roles, "organization": None, "country": _country(card.get("adr", [])), "people": []}
+    for name in card.get("fn", []):
+        if org_kind and isinstance(name, str) and not WITHHELD.search(name):
+            out["organization"] = clean(name)
+        elif (t := red.person(name, f"{role} name")) is not None:
+            out["people"].append(t)
+    for org in card.get("org", []) if not org_kind else []:
+        value = org[0] if isinstance(org, list) and org else org
+        if (t := red.person(value, f"{role} organization field")) is not None:
+            out["people"].append(t)
+    for email in card.get("email", []):
+        if isinstance(email, str) and (t := red.person(email, _email_category(email, f"{role} email"))) is not None:
+            out["people"].append(t)
+    for tel in card.get("tel", []):
+        if (t := red.person(tel, f"{role} phone")) is not None:
+            out["people"].append(t)
+    for adr in card.get("adr", []):
+        parts = [p for p in (adr[:-1] if isinstance(adr, list) else []) if isinstance(p, str) and p.strip()]
+        if parts and (t := red.person(" ".join(parts), f"{role} postal address")) is not None:
+            out["people"].append(t)
+    return out
+
+
+def _registrar(ent: dict[str, Any]) -> dict[str, Any]:
+    card = _vcard(ent)
+    name = next((clean(n) for n in card.get("fn", []) if isinstance(n, str)), None)
+    iana = next(
+        (str(p.get("identifier")) for p in ent.get("publicIds") or [] if isinstance(p, dict) and p.get("type") == "IANA Registrar ID" and re.fullmatch(r"\d{1,8}", str(p.get("identifier")))),
+        None,
+    )
+    return {"name": name, "iana_id": iana}
+
+
+def _events(doc: dict[str, Any]) -> dict[str, str]:
+    out = {}
+    for ev in doc.get("events") or [] if isinstance(doc.get("events"), list) else []:
+        if isinstance(ev, dict) and ev.get("eventAction") in ("registration", "expiration", "last changed") and (d := _date(ev.get("eventDate"))):
+            out[ev["eventAction"].replace(" ", "_")] = d
+    return out
+
+
+def _blocks(doc: dict[str, Any]) -> list[str]:
+    blocks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    try:
+        start, end = ipaddress.ip_address(doc["startAddress"]), ipaddress.ip_address(doc["endAddress"])
+        if start.version == end.version and start <= end:
+            blocks += list(ipaddress.summarize_address_range(start, end))[:MAX_ITEMS]
+    except (KeyError, TypeError, ValueError):
+        pass
+    for cidr in (doc.get("cidr0_cidrs") or [])[:MAX_ITEMS] if isinstance(doc.get("cidr0_cidrs"), list) else []:
+        try:
+            prefix = cidr.get("v4prefix") or cidr.get("v6prefix")
+            blocks.append(ipaddress.ip_network(f"{prefix}/{int(cidr['length'])}"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return sorted({str(b) for b in blocks})
+
+
+# The status values RDAP registers (RFC 9083 section 10.2.2 and the IANA RDAP JSON values registry); any other is counted, never kept.
+RDAP_STATUS = frozenset(
+    "validated|renew prohibited|update prohibited|transfer prohibited|delete prohibited|proxy|private|removed|obscured|associated|"
+    "active|inactive|locked|pending create|pending renew|pending transfer|pending update|pending delete|add period|auto renew period|"
+    "client delete prohibited|client hold|client renew prohibited|client transfer prohibited|client update prohibited|pending restore|"
+    "redemption period|renew period|server delete prohibited|server renew prohibited|server transfer prohibited|server update prohibited|"
+    "server hold|transfer period".split("|")
+)
+# A registry handle, a network's name or type: an identifier, never prose.
+IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/-]{0,63}")
+
+
+def _ident(value: Any) -> str | None:
+    return value if isinstance(value, str) and IDENT.fullmatch(value) else None
+
+
+def rdap_json_v1(body: bytes, subject: str, kind: str, red: Redactor) -> dict[str, Any]:
+    """Registration data for a domain or an address range: organization facts kept, contacts minimized."""
+    doc = _json(body, "RDAP")
+    if not isinstance(doc, dict):
+        raise ParseError("the RDAP reply is not a JSON object")
+    cls = doc.get("objectClassName")
+    registrar, contacts = None, []
+    for ent in _entities(doc):
+        roles = sorted({clean(r) for r in ent.get("roles") or [] if isinstance(r, str) and clean(r)}) if isinstance(ent.get("roles"), list) else []
+        if "registrar" in roles:
+            registrar = registrar or _registrar(ent)
+        else:
+            contacts.append(_contact(ent, roles, red))
+    facts: list[dict[str, Any]] = []
+    if kind == "domain":
+        if cls != "domain":
+            raise ParseError(f"the RDAP reply for a domain is a {clean(str(cls))!r} object")
+        if _host(doc.get("ldhName")) != subject:
+            raise ParseError("the RDAP reply is for a different domain than the one asked about")
+        servers = sorted({h for ns in (doc.get("nameservers") or [])[:MAX_ITEMS] if isinstance(ns, dict) and (h := _host(ns.get("ldhName")))}) if isinstance(doc.get("nameservers"), list) else []
+        secure = doc.get("secureDNS") if isinstance(doc.get("secureDNS"), dict) else {}
+        facts.append({
+            "kind": "registration",
+            "value": subject,
+            "basis": "derived",
+            "status": sorted({v.lower() for v in doc.get("status") or [] if isinstance(v, str) and v.lower() in RDAP_STATUS}) if isinstance(doc.get("status"), list) else [],
+            "events": _events(doc),
+            "registrar": registrar,
+            "nameservers": servers,
+            "dnssec_signed": secure.get("delegationSigned") if isinstance(secure.get("delegationSigned"), bool) else None,
+            "contacts": contacts,
+        })
+        facts += [{"kind": "name", "value": h, "basis": "derived", "found_in": "registry name server list", "under_subject": _under(h, subject)} for h in servers]
+    else:
+        if cls != "ip network":
+            raise ParseError(f"the RDAP reply for an address range is a {clean(str(cls))!r} object")
+        blocks = _blocks(doc)
+        asked = ipaddress.ip_network(subject, strict=False)
+        if not any(asked.version == ipaddress.ip_network(b).version and asked.subnet_of(ipaddress.ip_network(b)) for b in blocks):
+            raise ParseError("the RDAP reply's network does not contain the range asked about")
+        owner = next((c["organization"] for c in contacts if "registrant" in c["roles"] and c["organization"]), None)
+        facts.append({
+            "kind": "network",
+            "value": subject,
+            "basis": "derived",
+            "handle": _ident(doc.get("handle")),
+            "name": _ident(doc.get("name")),
+            "type": _ident(doc.get("type")),
+            "country": clean(doc.get("country")) if isinstance(doc.get("country"), str) and re.fullmatch(r"[A-Za-z]{2}", doc["country"]) else None,
+            "owner": owner,
+            "blocks": blocks,
+            "events": _events(doc),
+            "contacts": contacts,
+        })
+        facts += [{"kind": "address_range", "value": b, "basis": "derived", "found_in": "registry network record", "contains_subject": True} for b in blocks]
+    return {"facts": facts, "counts": {"contacts": len(contacts)}}
+
+
+# --- mail posture ----------------------------------------------------------------
+
+# The questions mail_posture asks, by what they are for.
+DNS_LOOKUP_TERMS = {"include", "a", "mx", "ptr", "exists", "redirect"}
+SPF_TERM = re.compile(r"([+?~-]?)(all|include|a|mx|ptr|ip4|ip6|exists|redirect|exp)(?:([:=/])(\S*))?", re.IGNORECASE)
+
+
+def _answer(body: bytes, qname: str, qtype: str) -> tuple[str, list[Any]]:
+    """The rcode and the rdata of type `qtype` in one DNS reply, after checking it answers the question asked."""
+    if len(body) > MAX_DNS:
+        raise ParseError(f"a DNS reply is larger than {MAX_DNS} bytes")
+    try:
+        msg = dns.message.from_wire(body)
+    except (dns.exception.DNSException, ValueError) as exc:
+        raise ParseError(f"a DNS reply for {qtype} {qname} does not parse") from exc
+    want = dns.name.from_text(qname)
+    rdtype = dns.rdatatype.from_text(qtype)
+    if len(msg.question) != 1 or msg.question[0].name != want or msg.question[0].rdtype != rdtype:
+        raise ParseError(f"a DNS reply answers a different question than {qtype} {qname}")
+    rcode = dns.rcode.to_text(msg.rcode())
+    return rcode, [rd for rrset in msg.answer if rrset.rdtype == rdtype for rd in rrset][:MAX_ITEMS]
+
+
+def _txt(rdatas: list[Any]) -> list[str]:
+    return [b"".join(rd.strings).decode("utf-8", "replace")[:4096] for rd in rdatas]
+
+
+def _tags(record: str) -> dict[str, str]:
+    out = {}
+    for part in record.split(";")[:MAX_ITEMS]:
+        key, sep, value = part.partition("=")
+        if sep and re.fullmatch(r"\s*[A-Za-z]{1,16}\s*", key):
+            out[key.strip().lower()] = value.strip()
+    return out
+
+
+def _spf(records: list[str]) -> tuple[dict[str, Any], list[str]]:
+    spf = [r for r in records if r.lower().startswith("v=spf1") and (len(r) == 6 or r[6] == " ")]
+    if not spf:
+        return {"present": False}, []
+    out: dict[str, Any] = {"present": True, "records": len(spf), "all": None, "includes": [], "dns_lookup_terms": 0, "unparseable_terms": 0}
+    ranges: list[str] = []
+    for term in spf[0].split()[1:MAX_ITEMS * 4]:
+        m = SPF_TERM.fullmatch(term)
+        if m is None:
+            out["unparseable_terms"] += 1
+            continue
+        qualifier, name, value = m.group(1) or "+", m.group(2).lower(), m.group(4) or ""
+        if name in DNS_LOOKUP_TERMS:
+            out["dns_lookup_terms"] += 1
+        if name == "all":
+            out["all"] = qualifier
+        elif name in ("include", "redirect") and (h := _host(value)) and len(out["includes"]) < MAX_ITEMS:
+            out["includes"].append(h)
+        elif name in ("ip4", "ip6"):
+            try:
+                ranges.append(str(ipaddress.ip_network(value, strict=False)))
+            except ValueError:
+                out["unparseable_terms"] += 1
+    # RFC 7208 section 4.6.4 allows 10 terms that cause DNS lookups; Knight counts the top record only.
+    out["over_lookup_limit"] = out["dns_lookup_terms"] > 10
+    return out, sorted(set(ranges))[:MAX_ITEMS]
+
+
+def _dmarc(records: list[str], red: Redactor) -> dict[str, Any]:
+    found = [r for r in records if r.replace(" ", "").lower().startswith("v=dmarc1")]
+    if not found:
+        return {"present": False}
+    tags = _tags(found[0])
+    out: dict[str, Any] = {"present": True, "records": len(found)}
+    for key in ("p", "sp", "pct", "adkim", "aspf", "fo"):
+        if key in tags and re.fullmatch(r"[A-Za-z0-9:]{1,16}", tags[key]):
+            out[key] = tags[key].lower()
+    for key in ("rua", "ruf"):
+        domains, people = set(), []
+        for uri in tags.get(key, "").split(",")[:MAX_ITEMS]:
+            address = uri.strip()
+            if address.lower().startswith("mailto:"):
+                address = address[7:].split("!", 1)[0]
+                if (d := _host(address.rsplit("@", 1)[-1])) is not None:
+                    domains.add(d)
+                if (t := red.person(address, _email_category(address, "DMARC report address"))) is not None:
+                    people.append(t)
+        out[f"{key}_domains"] = sorted(domains)
+        out[f"{key}_people"] = people
+    return out
+
+
+def mail_posture_v1(answers: dict[str, bytes | None], subject: str, selectors: list[str], red: Redactor) -> dict[str, Any]:
+    """MX, SPF, DMARC, the MTA-STS TXT record and DKIM selector presence from the resolver's replies.
+
+    `answers` maps each question ("TXT _dmarc.example.com") to its reply body, or None when it went unanswered.
+    """
+    posture: dict[str, Any] = {"kind": "mail_posture", "value": subject, "basis": "derived", "unanswered": []}
+    facts: list[dict[str, Any]] = []
+
+    def ask(qtype: str, name: str) -> tuple[str, list[Any]] | None:
+        body = answers.get(f"{qtype} {name}")
+        if body is None:
+            posture["unanswered"].append(f"{qtype} {name}")
+            return None
+        return _answer(body, name, qtype)
+
+    mx = ask("MX", subject)
+    if mx is not None:
+        hosts = sorted({(rd.preference, rd.exchange.to_text().rstrip(".").lower()) for rd in mx[1]})
+        posture["accepts_mail"] = not (len(hosts) == 1 and hosts[0][1] in ("", "."))
+        posture["mx"] = [{"preference": p, "host": h} for p, h in hosts if _host(h)]
+        facts += [{"kind": "name", "value": h["host"], "basis": "derived", "found_in": "MX record", "under_subject": _under(h["host"], subject), "question": f"MX {subject}"} for h in posture["mx"]]
+    apex = ask("TXT", subject)
+    if apex is not None:
+        posture["spf"], ranges = _spf(_txt(apex[1]))
+        facts += [{"kind": "address_range", "value": r, "basis": "derived", "found_in": "SPF record", "question": f"TXT {subject}"} for r in ranges]
+    dmarc = ask("TXT", f"_dmarc.{subject}")
+    if dmarc is not None:
+        posture["dmarc"] = _dmarc(_txt(dmarc[1]), red)
+    sts = ask("TXT", f"_mta-sts.{subject}")
+    if sts is not None:
+        found = [_tags(r) for r in _txt(sts[1]) if r.replace(" ", "").lower().startswith("v=stsv1")]
+        sid = found[0].get("id", "") if found else ""
+        posture["mta_sts"] = {"present": bool(found), "id": sid if re.fullmatch(r"[A-Za-z0-9]{1,32}", sid) else None}
+    dkim = {}
+    for sel in selectors:
+        got = ask("TXT", f"{sel}._domainkey.{subject}")
+        if got is None:
+            continue
+        keys = [_tags(r) for r in _txt(got[1]) if "p=" in r.replace(" ", "")]
+        dkim[sel] = "absent" if not keys else ("revoked" if not keys[0].get("p") else "present")
+    posture["dkim"] = dkim
+    return {"facts": [posture, *facts], "counts": {"questions": 4 + len(selectors), "unanswered": len(posture["unanswered"])}}

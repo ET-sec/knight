@@ -138,10 +138,13 @@ def _input_menu(p: profile.Profile) -> dict[str, Any]:
 
 
 def menu(root: Path | None = None) -> list[dict[str, Any]]:
-    """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run."""
+    """The jobs the advisor may propose: every current catalog tool with a profile file the harness can run.
+
+    The osint lane is left out: its calls name a subject, never a target, and reach the planner in a later slice.
+    """
     items = []
     for name, entry in sorted(tools.catalog(root).items()):
-        if entry.get("status") != "current":
+        if entry.get("status") != "current" or "osint" in (entry.get("lanes") or []):
             continue
         for p in tools.runnable(name, entry, root):
             prof = p.data.get("catalog_profile")

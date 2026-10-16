@@ -4,6 +4,7 @@ graft profiles
 graft guard
 graft crawler
 graft zap
+graft osint
 graft lab
 graft schemas
 graft examples/scope

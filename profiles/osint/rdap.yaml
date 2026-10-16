@@ -1,0 +1,32 @@
+# RDAP registration lookup for the osint lane. Field reference:
+# docs/tools/osint.md. Design: docs/osint.md and decision 0018.
+#
+# Built by Knight from osint/. One question per call: the domain or the
+# address range at the registry the bundled IANA bootstrap names for it
+# (config/authorization/rdap-dns.json, rdap-ipv4.json, rdap-ipv6.json). The
+# gate refuses a registry the catalog does not list. The fetcher follows no
+# redirect; a registry that points to another one is asked in a second call
+# the gate checks again. The registry sees the subject and the operator's address.
+id: rdap.registration
+tool: rdap
+lane: osint
+class: recon
+build: osint
+binary: /opt/knight/fetch.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1596.002]
+mode_input: mode
+inputs:
+  mode: {type: enum, values: [registration], default: registration}
+argv_by_profile:
+  registration: [rdap, --source, rdap, --address, "{resolved_ip}", --url, "{osint.url}", --kind, "{subject_kind}", --subject, "{subject}", --interval, "{osint.interval_seconds}", --dkim-selectors, "."]
+forbidden_flags: []
+capabilities: []
+timeout_seconds: 150
+memory: 256m
+pids: 32
+parser: rdap_json_v1
+evidence: [stdout_jsonl]
+estimate:
+  requests_at_least: {registration: 1}

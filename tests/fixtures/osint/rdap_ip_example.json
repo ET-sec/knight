@@ -1,0 +1,114 @@
+{
+ "objectClassName": "ip network",
+ "handle": "NET-198-51-100-0-1",
+ "startAddress": "198.51.100.0",
+ "endAddress": "198.51.100.255",
+ "cidr0_cidrs": [
+  {
+   "v4prefix": "198.51.100.0",
+   "length": 24
+  }
+ ],
+ "name": "EXAMPLE-NET",
+ "type": "ASSIGNMENT",
+ "country": "US",
+ "parentHandle": "NET-198-0-0-0-0",
+ "events": [
+  {
+   "eventAction": "registration",
+   "eventDate": "2010-01-01T00:00:00-05:00"
+  }
+ ],
+ "entities": [
+  {
+   "objectClassName": "entity",
+   "roles": [
+    "registrant"
+   ],
+   "handle": "EXAMPLE-1",
+   "vcardArray": [
+    "vcard",
+    [
+     [
+      "version",
+      {},
+      "text",
+      "4.0"
+     ],
+     [
+      "fn",
+      {},
+      "text",
+      "Example Hosting"
+     ],
+     [
+      "kind",
+      {},
+      "text",
+      "org"
+     ],
+     [
+      "adr",
+      {
+       "label": "1 Example Way\nSpringfield"
+      },
+      "text",
+      [
+       "",
+       "",
+       "1 Example Way",
+       "Springfield",
+       "IL",
+       "62701",
+       "US"
+      ]
+     ]
+    ]
+   ],
+   "entities": [
+    {
+     "objectClassName": "entity",
+     "roles": [
+      "abuse",
+      "technical"
+     ],
+     "vcardArray": [
+      "vcard",
+      [
+       [
+        "version",
+        {},
+        "text",
+        "4.0"
+       ],
+       [
+        "fn",
+        {},
+        "text",
+        "John Smith"
+       ],
+       [
+        "kind",
+        {},
+        "text",
+        "individual"
+       ],
+       [
+        "email",
+        {},
+        "text",
+        "john.smith@example.net"
+       ],
+       [
+        "tel",
+        {},
+        "text",
+        "+1.5555550199"
+       ]
+      ]
+     ]
+    }
+   ]
+  }
+ ]
+}
