@@ -778,3 +778,40 @@ def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verifie
     monkeypatch.setattr(run, "_capture", boom)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed" and _failure(result) == kind
+
+
+# --- one container pipeline: what a call leaves behind ----------------------------------
+
+
+@needs_opa
+def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, monkeypatch):
+    # The docker commands, guard starts and stops, run records and audit chain of a call that finishes, one whose
+    # tool Knight kills at its timeout, and one halted while its guard starts, held against a file written before
+    # run.py and osint.py moved onto one container pipeline (tests/parity.py).
+    import parity
+
+    parity.freeze(monkeypatch, run, audit)
+    fake = run.subprocess.run
+
+    def answer(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and cmd[1] == "ps":
+            docker.calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[0] == "/usr/bin/docker" and cmd[1] == "run" and "knight.run=p2" in cmd and "-sL" not in cmd:
+            docker.calls.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        return fake(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", answer)
+    guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and audit.halt("lab-001", "drill", "tester"))
+    monkeypatch.setattr(run.guard, "start", guards.start)
+    monkeypatch.setattr(run.guard, "stop", guards.stop)
+    results = [run.execute(dict(SCAN, run_id=r), verified[0], verified[2]) for r in ("p1", "p2", "p3")]
+    assert [r.status for r in results] == ["done", "failed", "refused"]
+    parity.check("run", {
+        "results": [{"status": r.status, "reasons": r.reasons, "argv": r.argv, "evidence_sha256": r.evidence_sha256, "exit_code": r.exit_code, "record": r.record.name} for r in results],
+        "records": [r.record.read_text() for r in results],
+        "docker": docker.calls,
+        "guards": guards.events,
+        "chain": audit.chain_path("lab-001").read_text(),
+    })

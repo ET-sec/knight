@@ -1,0 +1,67 @@
+"""What one call leaves behind, captured so a refactor of the runner can be checked byte for byte.
+
+A parity test runs a few calls against the fake Docker fixtures with the
+clock, the container names and the monotonic timer held still, then compares
+the docker commands, the guard starts and stops, the run or facts records and
+the audit chain with a file under tests/fixtures/runner/. That file was
+written before run.py and osint.py moved onto one container pipeline, so a
+difference is a change in what a call does, not in how the code is laid out.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "runner"
+GUARD_ARGS = ("address", "network", "name", "run_id", "engagement", "lane", "port")
+
+
+class Frozen(datetime):
+    """A clock that always reads the same instant."""
+
+    @classmethod
+    def now(cls, tz=None):  # noqa: ANN001, ANN206 - the signature datetime.now has
+        return datetime(2026, 10, 16, 12, 0, 0, 123456, tzinfo=tz)
+
+
+def freeze(monkeypatch, *modules: Any) -> None:
+    """Hold the wall clock in each module, number container names in order, fix the keys, and stop the monotonic timer."""
+    for module in modules:
+        monkeypatch.setattr(module, "datetime", Frozen)
+    count = iter(range(10_000))
+    monkeypatch.setattr(secrets, "token_hex", lambda n=32: f"{next(count):0{2 * n}x}")
+    monkeypatch.setattr(secrets, "token_bytes", lambda n=32: bytes([7]) * n)
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+
+
+class GuardLog:
+    """Stands in for guard.start and guard.stop and keeps what each was asked, by the names guard.start gives its arguments."""
+
+    def __init__(self, on_start=None) -> None:
+        self.events: list[Any] = []
+        self.on_start = on_start
+
+    def start(self, *args: Any, **kwargs: Any) -> str:
+        got = dict(zip(GUARD_ARGS, args))
+        got.update({k: v for k, v in kwargs.items() if k in GUARD_ARGS})
+        got.setdefault("lane", "")
+        got.setdefault("port", None)
+        self.events.append({"start": got})
+        if self.on_start:
+            self.on_start(got)
+        return got["name"]
+
+    def stop(self, name: str) -> None:
+        self.events.append({"stop": name})
+
+
+def check(name: str, captured: dict[str, Any]) -> None:
+    """Compare what was captured with the file written before the refactor."""
+    expected = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    got = json.loads(json.dumps(captured))
+    assert got == expected

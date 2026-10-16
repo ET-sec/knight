@@ -1133,3 +1133,40 @@ def test_the_docs_describe_the_token_cap_as_the_code_counts_it():
     lane = (ROOT / "docs" / "tools" / "osint.md").read_text()
     assert "past either cap a field is still counted, under `other person field`" not in lane
     assert "over_cap.tokens" in lane and "over_cap.categories" in lane
+
+
+# --- one container pipeline: what a call leaves behind ----------------------------------
+
+
+@needs_opa
+def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch):
+    # The fetcher's command, guard starts and stops, the facts record, the waits and the audit chain of a lookup
+    # that finishes, one whose fetch is cut off, and one halted while its guard starts, held against a file written
+    # before run.py and osint.py moved onto one container pipeline (tests/parity.py).
+    import parity
+
+    parity.freeze(monkeypatch, osint, audit, run)
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "o3" and audit.halt("lab-001", "drill", "tester"))
+    monkeypatch.setattr(osint.guard, "start", guards.start)
+    monkeypatch.setattr(osint.guard, "stop", guards.stop)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    results = [go(box, call(run_id="o1"), verified(signed))]
+
+    def killed(cmd, name, timeout):
+        box.cmds.append(cmd)
+        raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
+
+    monkeypatch.setattr(osint.run, "_container", killed)
+    results += [go(box, call(run_id=r), verified(signed)) for r in ("o2", "o3")]
+    assert [r.status for r in results] == ["done", "failed", "halted"]
+    parity.check("osint", {
+        "results": [{"status": r.status, "reasons": r.reasons, "queries": r.queries, "facts": r.facts, "candidates": r.candidates, "people": r.people, "stopped": r.stopped, "record": r.record.name if r.record else None} for r in results],
+        "record": results[0].record.read_text(),
+        "docker": box.cmds,
+        "guards": guards.events,
+        "sleeps": box.sleeps,
+        "chain": audit.chain_path("lab-001").read_text(),
+    })
