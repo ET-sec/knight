@@ -99,29 +99,33 @@ For many calls at once, put them in a JSON array or JSON Lines file and pass `--
 It prints `done`, the evidence hash, the number of port records and the run record path under `~/.knight` (or `$KNIGHT_HOME`). `knight assets r1` then prints the inventory:
 
 ```text
-juice-shop.lab.test (172.18.0.2)     3000/tcp   open      ppp  [service inferred]
+juice-shop.lab.test (172.18.0.2)     3000/tcp   open      http  [service derived]
 ```
 
-The service is marked inferred because nmap only matched the port number; the record also flags that nmap kept a fingerprint it could not match, which tells the planner to look closer.
+nmap matched no product on port 3000 and its port table calls it `ppp`, but its own HTTP probe got an HTTP status line back, so the parser records `http` with the method `fingerprint`; the record also flags that nmap kept a fingerprint it could not match, which tells the planner to look closer.
 
 `knight graph lab-001` then shows what the engagement knows, built only from records the audit chain vouches for:
 
 ```text
 graph lab-001  sha256 <64 hex characters>  from 1 record
   host:juice-shop.lab.test                         172.18.0.2
-  service:juice-shop.lab.test@172.18.0.2:3000/tcp  open      ppp  [service inferred]
+  service:juice-shop.lab.test@172.18.0.2:3000/tcp  open      http  [service derived]
   host:juice-shop.lab.test -exposes-> service:juice-shop.lab.test@172.18.0.2:3000/tcp
   vantage -reaches-> service:juice-shop.lab.test@172.18.0.2:3000/tcp
 ```
 
-`knight plan lab-001 --scope lab.yaml --pub op.pub` ranks what to do next. After one top 100 scan it proposes the wider one, and prints every factor so the score can be checked by hand:
+`knight plan lab-001 --scope lab.yaml --pub op.pub` ranks what to do next. After one top 100 scan it proposes the wider sweep and a crawl of the HTTP port it found, and prints every factor so the score can be checked by hand:
 
 ```text
-plan lab-001  sha256 <64 hex characters>  rules scout-1  advisor off
-    1  0.333334  cost 5   scout/nmap/top1000/juice-shop.lab.test
+plan lab-001  sha256 <64 hex characters>  rules web-1  advisor off
+    1  0.333334  cost 3   scout/naabu/top1000/juice-shop.lab.test
        0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.wider-ports: only the top 100 ports have been scanned
+    2  0.333334  cost 4   web/scrapling/http/juice-shop.lab.test/3000
+       0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; web.first-crawl: port 3000 speaks HTTP and no crawl of that origin has finished
 record: ~/.knight/plans/lab-001/<plan sha256>-<inputs hash>.json
 ```
+
+Once the crawl has run, `knight graph lab-001` lists a web app node for `http://juice-shop.lab.test:3000` with each page it fetched under it, and the next plan no longer proposes the crawl.
 
 `knight plan --check <that record> --pub op.pub` recomputes it from the inputs stored inside and, when this machine holds the engagement's audit chain, compares its graph and jobs done with it; `reproduces` prints only if everything matches.
 

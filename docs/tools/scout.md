@@ -33,8 +33,8 @@ out:                              # one record per port
   port: 443
   protocol: tcp
   state: open                     # basis: observed
-  service: https
-  service_method: probed          # probed gives basis derived; table gives basis inferred
+  service: ssl/http               # a service nmap found inside TLS reads ssl/<name>, as nmap prints it
+  service_method: probed          # probed and fingerprint give basis derived; table gives basis inferred
   product: nginx
   version: "1.25.3"               # basis: inferred, read from a banner
   conf: 10
@@ -42,6 +42,8 @@ out:                              # one record per port
 ```
 
 Version from a banner is `inferred`, which sets confidence to 0.5 in the priority formula ([how-knight-decides.md](../how-knight-decides.md)).
+
+When nmap matches no product, it names the port from its port table (`method="table"`) and keeps a fingerprint of the answers its probes got. If one of its own HTTP probes (`GetRequest`, `HTTPOptions` or `FourOhFourRequest`) got an HTTP/1.x status line back, the parser reports the service as `http` (or `ssl/http` when nmap spoke TLS to the port) with `service_method: fingerprint` and basis `derived`: nmap sent an HTTP request and an HTTP server answered. Juice Shop in the lab is such a port; nmap's table calls port 3000 `ppp`. nmap writes every quote and backslash in an answer escaped, so a target cannot write a probe record of its own into another probe's answer. A table guess with no such answer stays `inferred`. Rule `web.first-crawl` reads only services with a `derived` basis ([how-knight-decides.md](../how-knight-decides.md#built-today)).
 
 ### naabu
 
