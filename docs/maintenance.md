@@ -86,7 +86,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 253 | count of policy_tests |
+| `policy_tests` | 259 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 33 | count of catalog_tools |
 | `catalog_current` | 15 | count of catalog_status:current |
@@ -188,6 +188,7 @@ Files you will touch:
    - `resolve_argv` is optional. Without it, the harness resolves a hostname with the scout lane's nmap list scan, which sends nothing to the target.
    - `estimate` says what `knight plan --estimate` counts ([decision 0017](decisions/0017-model-providers-and-advisor.md)). Give exactly one of `requests_at_least`, a whole number per mode for a tool whose request count has a floor (nmap's `top100` sends at least 100 connection attempts), or for a mode that scans a `port_list` input the name of that input, whose length is the floor (nmap's `listed` mode), or `requests_at_most`, the name of an `int` input that caps the requests (Scrapling's `max_pages`). `more_when` is optional text naming what can add requests, and `bytes_out_per_request_max` is optional and allowed only with `requests_at_most`, since only a cap on requests times a cap on each request bounds the total. A profile without `estimate` is refused.
    - `timeout_seconds` is how long the harness lets the tool run before it kills the container, a whole number of seconds (default 1800). The estimate caps each job's wall time with it.
+   - `egress_port` names the typed `port` input of a profile that reaches one port of the target (ZAP's `baseline`, Scrapling's `fetch`). Every argument template must pass that input. The harness reads the port from it, hands it to the gate as `egress_port` and opens the egress guard on that TCP port only; the catalog lists the profile under `single_port`, the gate refuses a call to it without the port and refuses `egress_port` on any other call, and the repo checker fails when the file and the catalog disagree. Scanners that need many ports (nmap, naabu) leave it out and reach the whole approved address.
    - `tmp_mb` is the size of the in-memory `/tmp`, the tool's only writable place, mounted `noexec`, in whole megabytes from 1 to 1024 (default 16). It counts against `memory`. ZAP asks for 512 for its home folder and session database; the root filesystem stays read-only.
    - `cleanup` is optional text saying how the step is undone. The Skeptic notes an exploit or capture step whose profile has none, and the Defender calls a step reversible when its profile has one and it carries no data change or persistence effect.
 
