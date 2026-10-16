@@ -201,6 +201,7 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
     v = advisor.view(recorded(["a.lab.test", "b.lab.test"], done=done))
     assert v["shown"]["done"] == [
         {"lane": "web", "tool": "scrapling", "target": "target#1", "inputs": {"max_pages": 5, "port": 443, "scheme": "https"}},
+        {"lane": "web", "tool": "zap", "target": "target#1", "inputs": {}},
         {"lane": "scout", "tool": "naabu", "target": "target#2", "inputs": {"port_profile": "top100"}},
     ]
     assert "Ignore" not in json.dumps(advisor.messages(v)) and "x.lab.test" not in json.dumps(advisor.messages(v))
@@ -210,7 +211,7 @@ def test_a_done_job_shows_only_plain_names_and_the_inputs_its_profile_declares()
 
 def test_the_menu_is_every_current_tool_with_a_profile_file():
     menu = advisor.menu()
-    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("scout", "naabu", None), ("scout", "nmap", None), ("web", "scrapling", "fetch")]
+    assert [(m["lane"], m["tool"], m["profile"]) for m in menu] == [("scout", "naabu", None), ("scout", "nmap", None), ("web", "scrapling", "fetch"), ("web", "zap", "baseline")]
     nmap = menu[1]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}

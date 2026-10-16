@@ -1,0 +1,572 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight finding",
+  "description": "One finding and where it stands: candidate from a scanner, verified by a second tool, or dropped (docs/decisions/0019-finding-record.md). Text a target could have written (title, path, parameter, evidence, attack) is inert, cleaned and capped by the parser; renderers escape it.",
+  "type": "object",
+  "required": [
+    "schema",
+    "id",
+    "engagement",
+    "status",
+    "title",
+    "target",
+    "location",
+    "standards",
+    "severity",
+    "evidence_excerpt",
+    "attack",
+    "basis",
+    "found_by",
+    "sources",
+    "reproduce",
+    "verification"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "knight.finding/1"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^F-[0-9a-f]{24}$"
+    },
+    "engagement": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+    },
+    "status": {
+      "enum": [
+        "candidate",
+        "verified",
+        "dropped"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[\\x21-\\x7e]+$"
+    },
+    "location": {
+      "type": "object",
+      "required": [
+        "url",
+        "scheme",
+        "host",
+        "port",
+        "path",
+        "path_truncated",
+        "method",
+        "param"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https?://[\\x21-\\x7e]+$"
+        },
+        "scheme": {
+          "enum": [
+            "http",
+            "https"
+          ]
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-z0-9.:-]+$"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "path": {
+          "type": "string",
+          "maxLength": 1024,
+          "pattern": "^/[\\x21-\\x5b\\x5d-\\x7e]*$"
+        },
+        "path_truncated": {
+          "type": "boolean"
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "OPTIONS",
+            "TRACE",
+            "CONNECT",
+            "OTHER"
+          ]
+        },
+        "param": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 256
+        }
+      }
+    },
+    "standards": {
+      "type": "object",
+      "required": [
+        "cwe",
+        "owasp_top10_2021",
+        "wasc",
+        "zap_plugin_id",
+        "zap_alert_ref"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "cwe": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "owasp_top10_2021": {
+          "type": "array",
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^A(0[1-9]|10):2021$"
+          }
+        },
+        "wasc": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "zap_plugin_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "zap_alert_ref": {
+          "type": "string",
+          "pattern": "^[0-9]{1,10}(-[0-9]{1,4})?$"
+        }
+      }
+    },
+    "severity": {
+      "type": "object",
+      "required": [
+        "scale",
+        "risk",
+        "confidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "scale": {
+          "const": "zap"
+        },
+        "risk": {
+          "enum": [
+            "informational",
+            "low",
+            "medium",
+            "high"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "false_positive",
+            "low",
+            "medium",
+            "high",
+            "confirmed"
+          ]
+        }
+      }
+    },
+    "evidence_excerpt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    },
+    "attack": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 256
+    },
+    "basis": {
+      "enum": [
+        "derived"
+      ]
+    },
+    "found_by": {
+      "type": "object",
+      "required": [
+        "lane",
+        "tool",
+        "profile",
+        "parser"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "tool": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "parser": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]{1,64}$"
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "required": [
+          "run_id",
+          "chain_seq",
+          "record",
+          "record_sha256",
+          "evidence_sha256",
+          "resolved_address"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+          },
+          "chain_seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "record": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,200}\\.json$"
+          },
+          "record_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "evidence_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "resolved_address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 64,
+            "pattern": "^[0-9a-fA-F.:]+$"
+          }
+        }
+      }
+    },
+    "reproduce": {
+      "$ref": "#/$defs/reproduce"
+    },
+    "verification": {
+      "$ref": "#/$defs/verification"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "candidate"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
+          },
+          "verification": {
+            "type": "null"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "reproduce": {
+            "type": "object",
+            "required": [
+              "lane",
+              "tool",
+              "profile",
+              "request",
+              "criteria",
+              "run_id",
+              "chain_seq",
+              "evidence_sha256"
+            ]
+          },
+          "verification": {
+            "type": "object",
+            "properties": {
+              "result": {
+                "const": "reproduced"
+              },
+              "evidence_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "dropped"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "verification": {
+            "type": "object",
+            "properties": {
+              "result": {
+                "enum": [
+                  "not_reproduced",
+                  "rejected"
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "reproduce": {
+      "description": "Empty while the finding is a candidate. The verifier fills it: the second tool it ran, the exact request it replayed, what it checked, and the chain entry and stored response of the replay.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "lane": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "tool": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "profile": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z0-9_-]{1,64}$"
+        },
+        "request": {
+          "type": "object",
+          "required": [
+            "method",
+            "url",
+            "request_sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "enum": [
+                "GET",
+                "HEAD",
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+                "OPTIONS",
+                "TRACE",
+                "CONNECT"
+              ]
+            },
+            "url": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^https?://[\\x21-\\x7e]+$"
+            },
+            "param": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "maxLength": 256
+            },
+            "request_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "criteria": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "kind",
+              "name",
+              "value"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "enum": [
+                  "status_is",
+                  "header_absent",
+                  "header_present",
+                  "header_matches",
+                  "body_contains"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "value": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 256
+              }
+            }
+          }
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,128}$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "verification": {
+      "description": "Null while the finding is a candidate. Who or what moved the finding, when, on what evidence, and why.",
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "result",
+        "by",
+        "time",
+        "chain_seq",
+        "evidence_sha256",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "result": {
+          "enum": [
+            "reproduced",
+            "not_reproduced",
+            "rejected"
+          ]
+        },
+        "by": {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "verifier",
+                "tester"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "time": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+        },
+        "chain_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "evidence_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 512
+        }
+      }
+    }
+  }
+}

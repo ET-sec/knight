@@ -38,6 +38,9 @@ INPUT_TYPES = {"enum", "port", "int", "port_list"}
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
+# The tool's only writable place is a /tmp in memory, mounted noexec; a profile may ask for more than the default.
+DEFAULT_TMP_MB = 16
+MAX_TMP_MB = 1024
 # What `knight plan --estimate` may read from a profile (docs/decisions/0017-model-providers-and-advisor.md).
 ESTIMATE_KEYS = {"requests_at_least", "requests_at_most", "more_when", "bytes_out_per_request_max"}
 
@@ -66,6 +69,11 @@ class Profile:
     @property
     def tool_class(self) -> str:
         return self.data["class"]
+
+    @property
+    def tmp_mb(self) -> int:
+        """Megabytes of the in-memory /tmp, the tool's only writable place; it counts against the memory limit."""
+        return int(self.data.get("tmp_mb", DEFAULT_TMP_MB))
 
     @property
     def timeout_seconds(self) -> int:
@@ -224,6 +232,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
+    tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
+    if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
+        raise ProfileError(f"tmp_mb {tmp!r} must be a whole number of megabytes from 1 to {MAX_TMP_MB}")
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")

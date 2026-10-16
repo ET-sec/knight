@@ -88,6 +88,7 @@ class Result:
     record: Path | None = None
     assets: list[dict[str, Any]] | None = None
     pages: list[dict[str, Any]] | None = None
+    alerts: list[dict[str, Any]] | None = None
 
 
 def knight_home() -> Path:
@@ -133,6 +134,8 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         "exit_code": result.exit_code,
         "assets": result.assets,
         "pages": result.pages,
+        # Only scanners that report alerts add the field, so every other record keeps its shape.
+        **({"alerts": result.alerts} if result.alerts is not None else {}),
         **extra,
     }
     _write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -206,6 +209,12 @@ def foreign_addresses(records: list[dict[str, Any]], approved: str) -> list[str]
     return sorted({str(r.get("address")) for r in records if "address" in r and not same_address(r.get("address"), approved)})
 
 
+def foreign_hosts(records: list[dict[str, Any]], target: str, approved: str) -> list[str]:
+    """Hosts parsed alerts name other than the call's target or the address the gate approved, sorted; empty when all match."""
+    name = gate_canonical(target)
+    return sorted({str(r.get("host")) for r in records if str(r.get("host")) != name and not same_address(r.get("host"), approved)})
+
+
 def lab_subnets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     docker = shutil.which("docker")
     if docker is None:
@@ -243,7 +252,7 @@ def container_argv(prof: profile.Profile, argv: list[str], network: str, name: s
         "--network", network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
-        "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
+        "--read-only", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={prof.tmp_mb}m",
         "--user", "65534:65534",
         "--memory", str(prof.data.get("memory", "512m")),
         "--pids-limit", str(prof.data.get("pids", 128)),
@@ -582,6 +591,14 @@ def execute(
             foreign = foreign_addresses(records, address)
             if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
                 result.pages = named
+            elif parse.RECORD_FIELD.get(prof.data["parser"]) == "alerts":
+                others = foreign_hosts(records, call["target"], address)
+                if others:
+                    # An alert about another host speaks for a place this call never reached, so the report is the target's word alone.
+                    result.status = "failed"
+                    result.reasons = [f"the scanner's report names {', '.join(others[:3])}, a host the gate did not approve for this call; nothing from it is used"]
+                else:
+                    result.alerts = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"

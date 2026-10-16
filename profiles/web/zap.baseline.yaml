@@ -1,0 +1,53 @@
+# ZAP baseline profile for the web lane: ZAP's spider plus its passive
+# scanner against one origin, no attacks. Field reference: docs/tools/web.md.
+#
+# Built by Knight from zap/ (ZAP's own image pinned by the digest of its
+# multi-platform index, so it runs on arm64 and amd64, with the active scan
+# rules, fuzzer, browsers, script runners and every shell removed). The
+# wrapper, zap/baseline.py, is the entrypoint: no shell runs. It hands Java a
+# hosts file that maps the in-scope name to {resolved_ip}, the address the
+# gate approved, so ZAP sends the right Host header and the egress guard
+# still drops anything to another address. ZAP's API listens on loopback only
+# with a key made for the run. The spider never submits a POST form.
+#
+# The root filesystem is read-only like every Knight tool. ZAP needs a
+# writable home for its configuration and session database, so this profile
+# asks for a larger in-memory /tmp (tmp_mb), which counts against the memory
+# limit; the JVM heap is capped at 1 GB inside the wrapper.
+id: zap.baseline
+tool: zap
+lane: web
+catalog_profile: baseline
+class: scan
+build: zap
+binary: /opt/knight/baseline.py
+version: "2.17.0"
+upstream: https://github.com/zaproxy/zaproxy
+license: Apache-2.0
+attack: [T1595.002, T1594]
+mode_input: scheme
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port, default: 80}
+  spider_minutes: {type: int, min: 1, max: 10, default: 2}
+  max_depth: {type: int, min: 1, max: 10, default: 5}
+argv_by_profile:
+  http: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, http, --spider-minutes, "{inputs.spider_minutes}", --max-depth, "{inputs.max_depth}", --rate, "{limits.requests_per_second_per_target}"]
+  https: [zap, --address, "{resolved_ip}", --host, "{target}", --port, "{inputs.port}", --scheme, https, --spider-minutes, "{inputs.spider_minutes}", --max-depth, "{inputs.max_depth}", --rate, "{limits.requests_per_second_per_target}"]
+forbidden_flags: []
+capabilities: []
+# ZAP takes up to four minutes to start on one CPU, the spider up to ten, the
+# passive scanner up to five more to finish its backlog, then the report.
+timeout_seconds: 1500
+memory: 2048m
+tmp_mb: 512
+pids: 512
+parser: zap_json_v1
+evidence: [stdout_json, stderr_summary]
+# What `knight plan --estimate` counts (decision 0017): the spider's first
+# request at the least. It sends one request per page it finds, for at most
+# spider_minutes, at the scope's rate capped at 10 a second by a ZAP rate
+# limit rule; it has no request budget of its own.
+estimate:
+  requests_at_least: {http: 1, https: 1}
+  more_when: the spider sends one request per page it finds, for at most spider_minutes, at the scope's rate capped at 10 a second

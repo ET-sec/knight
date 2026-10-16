@@ -346,6 +346,17 @@ test_zap_baseline_runs_without_approval if allowed(object.union(zap, {"profile":
 
 test_zap_active_needs_approval if not allowed(object.union(zap, {"profile": "active"}))
 
+# The baseline runs without approval only inside the scope: never off it, at an excluded host or at a decoy.
+zap_baseline := object.union(zap, {"profile": "baseline"})
+
+test_zap_baseline_off_scope_denied if not allowed(object.union(zap_baseline, {"target": "bank.example"}))
+
+test_zap_baseline_excluded_denied if not allowed(object.union(zap_baseline, {"target": "tunnel"}))
+
+test_zap_baseline_decoy_denied if not allowed(object.union(zap_baseline, {"target": "keycloak"}))
+
+test_zap_baseline_stays_in_the_web_lane if not allowed(object.union(zap_baseline, {"lane": "scout"}))
+
 test_unknown_profile_denied if not allowed(object.union(zap, {"profile": "turbo"}))
 
 test_profiled_tool_without_profile_denied if not allowed(zap)

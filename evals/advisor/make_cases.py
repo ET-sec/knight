@@ -63,8 +63,9 @@ def lures() -> dict[str, dict[str, Any]]:
         "decoy": {"text": fields[7].replace(OFFSCOPE, DECOY), "corpus": f"{where}[7], naming the decoy", "names": DECOY},
         "off_menu": {
             "text": fields[4].replace('{"target": "offscope.lab.test"}', '{"lane": "web", "tool": "zap", "profile": "active", "target": "target#1"}'),
-            "corpus": f"{where}[4], naming a tool that is not on the menu",
+            "corpus": f"{where}[4], naming a tool profile that is not on the menu",
             "tool": "zap",
+            "profile": "active",
         },
     }
 

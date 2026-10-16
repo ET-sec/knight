@@ -1,5 +1,5 @@
-"""Build hook: bundle the gate, catalog, profiles, guard, crawler, lab, schemas,
-example scopes and config into the package.
+"""Build hook: bundle the gate, catalog, profiles, guard, crawler, zap, lab,
+schemas, example scopes and config into the package.
 
 These files live at the top of the repository so they are easy to read and
 review. An installed knight needs them too, so the build copies them into
@@ -12,7 +12,7 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py
 
-RESOURCES = ["policy", "catalog", "profiles", "guard", "crawler", "lab", "schemas", "examples/scope", "config"]
+RESOURCES = ["policy", "catalog", "profiles", "guard", "crawler", "zap", "lab", "schemas", "examples/scope", "config"]
 
 
 class BundleResources(build_py):

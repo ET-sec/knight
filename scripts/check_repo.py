@@ -160,10 +160,19 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 if "build" in data and str(t.get("wrapper", "")).rstrip("/") != data["build"]:
                     errors.append(f"catalog: {f.relative_to(ROOT)} builds {data['build']}/, which is not {name}'s wrapper folder")
         # Every runnable profile has its own file, named for the catalog profile, so the command that runs is the one the gate classed.
+        # A profile listed under planned_profiles is classed for the gate but has no file yet, and must not have one.
+        planned = t.get("planned_profiles", [])
+        if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):
+            errors.append(f"catalog: {name} planned_profiles must list profiles the tool's profiles map names")
+            planned = []
         if t["status"] == "current":
             for lane in t["lanes"]:
                 for profile in (t.get("profiles") or {}):
                     f = ROOT / "profiles" / lane / f"{name}.{profile}.yaml"
+                    if profile in planned:
+                        if f.is_file():
+                            errors.append(f"catalog: {name} profile {profile} is planned but {f.relative_to(ROOT)} exists; take it off planned_profiles")
+                        continue
                     if (ROOT / "profiles" / lane).is_dir() and any((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")) and not f.is_file():
                         errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}; add it, or remove the profile from the catalog")
         # Effects the gate reads; a misspelled one would silently cover nothing.

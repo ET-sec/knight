@@ -175,6 +175,25 @@ facts:
     source: {yaml: profiles/web/scrapling.fetch.yaml, path: timeout_seconds, divide_by: 60}
     untagged:
       - 'processes and a (\d+) minute timeout'
+  # ZAP baseline (web lane)
+  zap_spider_minutes_max:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: inputs.spider_minutes.max}
+    copies:
+      - {python: zap/baseline.py, name: MAX_MINUTES}
+  zap_depth_max:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: inputs.max_depth.max}
+    copies:
+      - {python: zap/baseline.py, name: MAX_DEPTH}
+  zap_rate_cap:
+    source: {python: zap/baseline.py, name: MAX_RATE}
+  zap_timeout_minutes:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: timeout_seconds, divide_by: 60}
+  zap_tmp_mb:
+    source: {yaml: profiles/web/zap.baseline.yaml, path: tmp_mb}
+  zap_alert_cap:
+    source: {python: src/knight/parse.py, name: MAX_ALERTS}
+  zap_path_cap:
+    source: {python: src/knight/parse.py, name: MAX_URL}
   scrapling_version:
     format: version
     source: {file: crawler/requirements.in, regex: '^scrapling\[fetchers\]==(\S+)$'}

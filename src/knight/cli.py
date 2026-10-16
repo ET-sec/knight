@@ -6,7 +6,7 @@ about one call against a verified scope and approval, starting and
 stopping the bundled lab, checking the machine with `knight doctor`,
 running checked calls with `knight run`, the owner's proof of
 authorization with `knight authorize token`, `record` and `check`,
-showing the attack graph,
+showing the attack graph, listing candidate findings with `knight findings`,
 ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, and reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`. Only `knight run` runs a
@@ -24,7 +24,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, findings, gate, graph, images, lab, notes, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -597,6 +597,27 @@ def _graph(args: argparse.Namespace) -> int:
     return 0
 
 
+def _findings(args: argparse.Namespace) -> int:
+    rows = findings.collect(args.engagement)
+    if args.status:
+        rows = [f for f in rows if f["status"] == args.status]
+    if args.json:
+        print(json.dumps(rows, indent=2, sort_keys=True))
+        return 0 if rows else 1
+    if not rows:
+        print("no findings recorded")
+        return 1
+    for f in rows:
+        loc, std, sev = f["location"], f["standards"], f["severity"]
+        cwe = f"CWE-{std['cwe']}" if std["cwe"] else "no CWE"
+        owasp = " ".join(std["owasp_top10_2021"]) or "no OWASP 2021 category"
+        param = f" param {t(loc['param'])}" if loc["param"] else ""
+        seen = len(f["sources"])
+        print(f"{f['id']}  {f['status']:<9} {sev['risk']:<13} {sev['confidence']:<14} {t(f['title'])}")
+        print(f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}")
+    return 0
+
+
 def _read_plan(path: str) -> dict:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -850,6 +871,12 @@ def build_parser() -> argparse.ArgumentParser:
     graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
     graph_cmd.set_defaults(func=_graph)
 
+    findings_cmd = sub.add_parser("findings", help="list the candidate findings from an engagement's chain-verified scanner records")
+    findings_cmd.add_argument("engagement")
+    findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
+    findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
+    findings_cmd.set_defaults(func=_findings)
+
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")
     plan_cmd.add_argument("--scope", help="the signed scope for this engagement")
@@ -924,7 +951,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

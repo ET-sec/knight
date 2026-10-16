@@ -16,6 +16,7 @@ def check(tmp_path, monkeypatch):
     for d in ("catalog", "profiles", "docs/tools"):
         shutil.copytree(REPO / d, tmp_path / d)
     (tmp_path / "crawler").mkdir()
+    (tmp_path / "zap").mkdir()
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -72,6 +73,18 @@ def test_each_current_profile_needs_its_file_once_the_tool_has_any(check):
     (check.root / "profiles" / "web" / "scrapling.fetch.yaml").unlink()
     # A tool with no profile file yet is listed as "no profile yet", not an error.
     assert check(two) == []
+
+
+def test_a_planned_profile_needs_no_file_and_may_not_have_one(check):
+    # ZAP's active profile is classed for the gate and has no file, so knight run refuses it.
+    assert check() == []
+    assert any("zap profile active has no file profiles/web/zap.active.yaml" in e for e in check(lambda t: t["zap"].pop("planned_profiles")))
+    (check.root / "profiles" / "web" / "zap.active.yaml").write_text("class: exploit\ncatalog_profile: active\n")
+    assert any("zap profile active is planned but profiles/web/zap.active.yaml exists" in e for e in check())
+
+
+def test_planned_profiles_name_only_known_profiles(check):
+    assert any("planned_profiles must list profiles" in e for e in check(lambda t: t["zap"].update(planned_profiles=["turbo"])))
 
 
 def test_in_house_means_exactly_knights_own_repository(check):

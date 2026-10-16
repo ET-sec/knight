@@ -21,5 +21,5 @@ def test_every_bundled_resource_exists_and_ships_in_the_sdist():
 
 def test_everything_the_code_reads_from_repo_root_is_bundled():
     bundled = set(_resources())
-    for needed in ("policy", "catalog", "profiles", "guard", "crawler", "lab", "schemas", "examples/scope", "config"):
+    for needed in ("policy", "catalog", "profiles", "guard", "crawler", "zap", "lab", "schemas", "examples/scope", "config"):
         assert needed in bundled

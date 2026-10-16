@@ -25,6 +25,9 @@
 #         in_house (written for Knight; upstream is this repository).
 # wrapper: optional folder in this repository holding Knight's own code
 #         around a third-party tool (for example crawler/ around Scrapling).
+# planned_profiles: optional list of catalog profiles that are classed but
+#         have no profile file yet, so knight run refuses them. Every other
+#         profile of a current tool needs its file.
 # never_auto: optional list of never-auto effects the tool has in every
 #         profile.
 # profile_never_auto: optional map of profile name to the never-auto
@@ -62,14 +65,17 @@ catalog:
       class: scan
       status: current
       origin: third_party
+      wrapper: zap/
       license: Apache-2.0
-      upstream: https://www.zaproxy.org
+      upstream: https://github.com/zaproxy/zaproxy
       profiles:
         baseline: scan
         active: exploit
       profile_never_auto:
         active: [data_change]
-      last_reviewed: 2026-10-13
+      planned_profiles: [active]
+      last_reviewed: 2026-10-16
+      notes: Knight runs ZAP 2.17.0 inside its own image (zap/baseline.py), spider and passive scanner only, with the active scan rules removed from the image. The active profile is classed here so the gate refuses it without an approval, and has no profile file yet, so knight run refuses it too
     playwright:
       lanes: [web, ai, identity]
       class: scan

@@ -13,10 +13,12 @@ probing, and `inferred` for what it read from a banner or guessed.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
@@ -274,9 +276,141 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     return [seen[k] for k in sorted(seen)]
 
 
-PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1}
-# Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed `knight pages`.
-RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets"}
+MAX_ALERTS = 5000  # alert instances in one report
+MAX_URL = 1024  # characters of path and query kept per instance
+ZAP_RISK = ("informational", "low", "medium", "high")
+ZAP_CONFIDENCE = ("false_positive", "low", "medium", "high", "confirmed")
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT")
+HOSTNAME = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+# What a path may hold after percent-encoding: printable ASCII, no space and no backslash.
+PATH_SAFE = "!#$%&'()*+,-./:;=?@[]^_`{|}~"
+
+
+def _code(value: Any, low: int, high: int, name: str, where: str) -> int:
+    """A number ZAP writes as a string of digits ("2"), within its range."""
+    text = value if isinstance(value, str) else None
+    if type(value) is int:
+        text = str(value)
+    if text is None or not re.fullmatch(r"-?\d{1,10}", text) or not low <= int(text) <= high:
+        raise ParseError(f"{where}: {name} is not a whole number from {low} to {high}")
+    return int(text)
+
+
+def _zap_text(value: Any, name: str, where: str) -> str | None:
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ParseError(f"{where}: {name} is not text")
+    return clean(value)
+
+
+def _zap_location(uri: Any, where: str) -> dict[str, Any]:
+    """The scheme, host, port and path of an instance's URI, every part checked and the path percent-encoded.
+
+    A host must be a plain DNS name or an IP address, so a target cannot
+    smuggle another name, a user name or a password into the location.
+    """
+    if not isinstance(uri, str) or not uri or len(uri) > 16 * MAX_URL:
+        raise ParseError(f"{where}: uri is missing or too long")
+    try:
+        parts = urlsplit(uri)
+        port = parts.port
+    except ValueError as exc:
+        raise ParseError(f"{where}: uri does not parse") from exc
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in ("http", "https") or parts.username is not None or parts.password is not None:
+        raise ParseError(f"{where}: uri is not a plain http or https URL")
+    literal = host.strip("[]")
+    try:
+        ip = ipaddress.ip_address(literal)
+        # An IPv4-mapped IPv6 address names the IPv4 host, as the gate reads it.
+        host = (getattr(ip, "ipv4_mapped", None) or ip).compressed
+    except ValueError:
+        if not HOSTNAME.fullmatch(host):
+            raise ParseError(f"{where}: uri host is not a DNS name or an IP address") from None
+    # Percent-encoding leaves only printable ASCII; a backslash or a second leading slash could name another host.
+    path = quote(CONTROL.sub("", parts.path or "/"), safe=PATH_SAFE)
+    query = quote(CONTROL.sub("", parts.query), safe=PATH_SAFE)
+    full = path + (f"?{query}" if query else "")
+    if not full.startswith("/") or full.startswith("//"):
+        full = "/" + full.lstrip("/")
+    return {
+        "scheme": parts.scheme,
+        "host": host,
+        "port": port or (443 if parts.scheme == "https" else 80),
+        "path": full[:MAX_URL],
+        "path_truncated": len(full) > MAX_URL,
+    }
+
+
+def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per alert instance from ZAP's traditional JSON report.
+
+    The report repeats what the target sent (evidence, parameters, URLs), so
+    every field is taken by name, typed, cleaned and capped. ZAP's own HTML
+    fields (desc, solution, reference, otherinfo) are never read: the
+    standard ids carry what they say, and no field a parser returns holds
+    markup to render. A wrong type, a code out of range or a URL that is not
+    plain http or https refuses the whole report, so nothing half-read is used.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"ZAP report is larger than {MAX_INPUT} bytes")
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise ParseError("ZAP report is not UTF-8 JSON") from exc
+    if not isinstance(doc, dict) or doc.get("@programName") != "ZAP" or not isinstance(doc.get("site", []), list):
+        raise ParseError("not a ZAP traditional JSON report")
+    records: list[dict[str, Any]] = []
+    for s, site in enumerate(doc.get("site", [])):
+        if not isinstance(site, dict) or not isinstance(site.get("alerts", []), list):
+            raise ParseError(f"site {s} is not a mapping with a list of alerts")
+        for a, alert in enumerate(site.get("alerts", [])):
+            where = f"site {s} alert {a}"
+            if not isinstance(alert, dict) or not isinstance(alert.get("instances"), list):
+                raise ParseError(f"{where} is not a mapping with a list of instances")
+            plugin = _code(alert.get("pluginid"), 0, 2**31 - 1, "pluginid", where)
+            ref = alert.get("alertRef", str(plugin))
+            if not isinstance(ref, str) or not re.fullmatch(r"\d{1,10}(-\d{1,4})?", ref) or ref.split("-")[0] != str(plugin):
+                raise ParseError(f"{where}: alertRef is not the plugin id with an optional variant")
+            name = _zap_text(alert.get("alert", alert.get("name")), "alert", where)
+            if name is None:
+                raise ParseError(f"{where} has no name")
+            cwe = _code(alert.get("cweid", "-1"), -1, 2**31 - 1, "cweid", where)
+            wasc = _code(alert.get("wascid", "-1"), -1, 2**31 - 1, "wascid", where)
+            base = {
+                "plugin_id": plugin,
+                "alert_ref": ref,
+                "alert": name,
+                "risk": ZAP_RISK[_code(alert.get("riskcode"), 0, 3, "riskcode", where)],
+                "confidence": ZAP_CONFIDENCE[_code(alert.get("confidence"), 0, 4, "confidence", where)],
+                "cwe": cwe if cwe > 0 else None,
+                "wasc": wasc if wasc > 0 else None,
+            }
+            for i, inst in enumerate(alert["instances"]):
+                at = f"{where} instance {i}"
+                if not isinstance(inst, dict):
+                    raise ParseError(f"{at} is not a mapping")
+                method = _zap_text(inst.get("method"), "method", at)
+                records.append({
+                    **base,
+                    **_zap_location(inst.get("uri"), at),
+                    "method": method.upper() if method and method.upper() in HTTP_METHODS else "OTHER",
+                    "param": _zap_text(inst.get("param"), "param", at),
+                    "attack": _zap_text(inst.get("attack"), "attack", at),
+                    "evidence": _zap_text(inst.get("evidence"), "evidence", at),
+                    # A scanner's verdict from what it saw; the verifier must reproduce it with a second tool.
+                    "basis": {"alert": "derived", "location": "observed"},
+                })
+                if len(records) > MAX_ALERTS:
+                    raise ParseError(f"ZAP report holds more than {MAX_ALERTS} alert instances")
+    return records
+
+
+PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1, "zap_json_v1": zap_json_v1}
+# Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
+# `knight pages`, and alerts feed `knight findings` (findings.py).
+RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts"}
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:
