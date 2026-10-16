@@ -282,3 +282,19 @@ def test_a_stale_cooldown_or_add_on_count_is_found_unmarked(name, phrase, value)
     import yaml
     patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"][name]["untagged"]
     assert any((m := re.search(p, phrase, re.IGNORECASE)) and m.group(1) == value for p in patterns)
+
+
+def test_copies_of_mixed_types_are_refused_not_a_crash(repo):
+    (repo / "d.yml").write_text("updates:\n  - {cooldown: {default-days: 7}}\n  - {cooldown: {default-days: '7'}}\n")
+    add_fact(repo, "cool:\n  source: {yaml: d.yml, path: updates.*.cooldown.default-days}\n")
+    errors = []
+    facts.load(errors)
+    assert errors == ['d.yml: updates.*.cooldown.default-days finds different values ["7", 7]']
+
+
+def test_the_length_of_a_number_is_refused_not_a_crash(repo):
+    add_fact(repo, "n:\n  source: {python: src/a.py, name: TTL, len: true}\n")
+    errors = []
+    facts.load(errors)
+    assert errors == ["src/a.py: TTL has no length"]
+    assert "facts.yaml" not in str(facts.run())  # run() reports, it does not raise

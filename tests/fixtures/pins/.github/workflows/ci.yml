@@ -16,4 +16,6 @@ jobs:
       - name: Install an unchecked binary
         env:
           VERSION: 0.9.0
-        run: curl -sSLo u.tgz "https://github.com/example/unchecked/releases/download/v${VERSION}/unchecked.tar.gz"
+        run: |
+          curl -sSLo u.tgz "https://github.com/example/unchecked/releases/download/v${VERSION}/unchecked.tar.gz"
+          echo "${SHA256}  u.tgz" | sha256sum -c -

@@ -25,7 +25,9 @@ jobs:
     name: check
     runs-on: ubuntu-latest
     # Each build has 15 minutes and each scan 7, so a stuck one costs its own
-    # row; this caps the whole run.
+    # row. The scan step stops starting rows after 60 minutes and writes its
+    # report, and the step limits below add up to less than this cap, so the
+    # report is uploaded before the job could be cancelled.
     timeout-minutes: 90
     permissions:
       contents: read # check out the repository
@@ -37,7 +39,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r scripts/requirements.txt
+        timeout-minutes: 3
       - name: Install Grype (version and checksum pinned)
+        timeout-minutes: 3
         env:
           VERSION: 0.120.1
           SHA256: 0a9ee97ef5ae2ee953b0a80098105052e846cdbe319a57d808b519c33cd1343d
@@ -46,11 +50,13 @@ jobs:
           echo "${SHA256}  grype.tgz" | sha256sum -c -
           tar -xzf grype.tgz grype
       - name: Find every pin and ask upstream about it
+        timeout-minutes: 8
         env:
           # Read-only, for the GitHub release lookups. Only this step has it.
           GITHUB_TOKEN: ${{ github.token }}
         run: python scripts/tool_freshness.py lookups --out freshness
       - name: Build each folder and scan it, and scan each image that runs as it is
+        timeout-minutes: 70
         # No token in this step's environment: the builds and the scanner run
         # third-party code and need none to pull public images.
         run: |
@@ -64,12 +70,13 @@ jobs:
           if-no-files-found: error
 
   # The only job that can write, and only to issues. It runs no third-party
-  # code: it re-renders the report and calls gh. It runs even when the check
-  # job failed, so a crash is said on the issue instead of leaving stale content.
+  # code: it re-renders the report and calls gh. It runs whatever happened to
+  # the check job, and a check that failed, timed out or was cancelled is said
+  # on the issue instead of leaving stale content.
   issue:
     name: issue
     needs: check
-    if: always() && needs.check.result != 'cancelled'
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

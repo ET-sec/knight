@@ -215,10 +215,23 @@ def test_everything_current_closes_the_issue(monkeypatch):
     assert fake.verbs() == ["comment", "close"]
 
 
+def test_failed_checks_reopen_a_closed_issue_instead_of_leaving_it_clean(monkeypatch):
+    did, fake = sync(monkeypatch, [issue(3, state="CLOSED")], report([row()], errors=["x: upstream check failed"]))
+    assert did == "reopened #3"
+    assert fake.verbs() == ["reopen", "comment"]
+    assert "x: upstream check failed" in fake.calls[-1][-1]
+
+
+def test_failed_checks_open_an_issue_when_there_is_none(monkeypatch):
+    did, fake = sync(monkeypatch, [], report([row()], errors=["x: upstream check failed"]))
+    assert did.startswith("opened")
+    assert fake.verbs() == ["create"]
+
+
 def test_a_failed_lookup_never_closes_the_issue(monkeypatch):
     did, fake = sync(monkeypatch, [issue(7)], report([row()], errors=["x: upstream check failed"]))
-    assert did.startswith("left alone")
-    assert fake.verbs() == []
+    assert did == "commented on #7"
+    assert fake.verbs() == ["comment"]
 
 
 # --- fail closed: the issue closes only when every check ran and found nothing -------------------------
@@ -228,23 +241,23 @@ def test_an_unscanned_image_with_no_reason_never_closes_the_issue(monkeypatch):
     r = tf.vet(report([row(scanned=False)]))
     assert any("not scanned" in e for e in r["errors"])
     did, fake = sync(monkeypatch, [issue(7)], r)
-    assert did.startswith("left alone")
-    assert fake.verbs() == []
+    assert did == "commented on #7"
+    assert fake.verbs() == ["comment"]
 
 
 def test_a_report_with_no_rows_never_closes_the_issue(monkeypatch):
     r = tf.vet(report([]))
     assert r["errors"] == ["no pins were found, so nothing was checked"]
     did, fake = sync(monkeypatch, [issue(7)], r)
-    assert did.startswith("left alone")
-    assert fake.verbs() == []
+    assert did == "commented on #7"
+    assert fake.verbs() == ["comment"]
 
 
 def test_a_row_whose_upstream_was_never_read_never_closes_the_issue(monkeypatch):
     r = tf.vet(report([row(latest="")]))
     assert any("upstream was not checked" in e for e in r["errors"])
     did, _ = sync(monkeypatch, [issue(7)], r)
-    assert did.startswith("left alone")
+    assert did == "commented on #7"
 
 
 @pytest.mark.parametrize("field, value", [
@@ -316,7 +329,7 @@ def fail(*args, **kwargs):
     raise RuntimeError("upstream is down")
 
 
-def test_check_records_every_failure_and_the_issue_is_left_alone(tmp_path, monkeypatch):
+def test_check_records_every_failure_and_the_issue_says_so(tmp_path, monkeypatch):
     monkeypatch.setattr(tf, "find_pins", StubPins([image_pin(), release_pin()]))
     monkeypatch.setattr(tf, "Registry", fail)
     monkeypatch.setattr(tf, "github", fail)
@@ -327,8 +340,8 @@ def test_check_records_every_failure_and_the_issue_is_left_alone(tmp_path, monke
     assert any("scan failed" in e for e in r["errors"])
     assert json.loads((tmp_path / "report.json").read_text())["errors"] == r["errors"]
     did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
-    assert did.startswith("left alone")
-    assert fake.verbs() == []
+    assert did == "commented on #7"
+    assert fake.verbs() == ["comment"]
 
 
 def test_a_run_without_the_scanner_never_reads_clean(tmp_path, monkeypatch):
@@ -338,7 +351,7 @@ def test_a_run_without_the_scanner_never_reads_clean(tmp_path, monkeypatch):
     assert r["findings"] is False
     assert any("not scanned" in e for e in r["errors"])
     did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
-    assert did.startswith("left alone")
+    assert did == "commented on #7"
 
 
 def test_a_check_that_finds_no_pins_never_reads_clean(tmp_path, monkeypatch):
@@ -395,6 +408,23 @@ def test_days_behind_counts_from_the_first_newer_release_after_the_pin():
                        dates={D1: dt.date(2026, 9, 17), "3.23.0": dt.date(2025, 12, 3), "3.23.6": dt.date(2026, 9, 30)})
     got = tf.check_image(image_pin(repository="library/alpine", tag="3.22.6"), {"docker.io": reg}, TODAY)
     assert (got["latest"], got["newer"], got["days_behind"]) == ("3.23.6", 2, 16)
+
+
+def test_days_behind_takes_the_earliest_date_after_the_pin_whatever_the_version_order(monkeypatch):
+    # Version order says May first; the earliest release after the January pin is the February one.
+    monkeypatch.setattr(tf, "github", lambda path: [
+        {"tag_name": "v1.15.2", "published_at": "2026-01-10T00:00:00Z"},
+        {"tag_name": "v1.16.0", "published_at": "2026-05-01T00:00:00Z"},
+        {"tag_name": "v1.15.3", "published_at": "2025-10-01T00:00:00Z"},
+        {"tag_name": "v1.17.0", "published_at": "2026-02-01T00:00:00Z"}])
+    got = tf.check_release(release_pin(), TODAY)
+    assert got["days_behind"] == (TODAY - dt.date(2026, 2, 1)).days
+
+
+def test_days_behind_is_unknown_when_the_pin_has_no_date():
+    reg = FakeRegistry(tags=["3.22.6", "3.23.6"], dates={"3.23.6": dt.date(2026, 9, 30)})
+    got = tf.check_image(image_pin(repository="library/alpine", tag="3.22.6"), {"docker.io": reg}, TODAY)
+    assert (got["behind"], got["days_behind"]) == (True, None)
 
 
 def test_days_behind_for_a_release_counts_from_the_first_newer_release_after_the_pin(monkeypatch):
@@ -462,7 +492,7 @@ def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_
     built = next(x for x in r["rows"] if x["kind"] == "build")
     assert built["scanned"] is False
     did, fake = sync(monkeypatch, [issue(7)], tf.vet(r))
-    assert did.startswith("left alone")
+    assert did == "commented on #7"
 
 
 def test_no_builder_on_the_machine_is_an_error(tmp_path, monkeypatch, fakes):
@@ -557,3 +587,36 @@ def test_a_malformed_report_is_reported_and_changes_nothing_else(monkeypatch, tm
     assert code == 1
     assert fake.verbs() == ["comment"]
     assert "<img" not in fake.calls[-1][-1]
+
+
+def test_the_scan_step_stops_before_its_deadline_and_says_what_it_skipped(tmp_path, monkeypatch, fakes):
+    monkeypatch.setattr(tf, "find_pins", StubPins([image_pin()], builds=[("guard", "guard/Dockerfile")]))
+    monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["1.2.3"]))
+    # Room for one scan, not for a build: the build is not started, and is an error.
+    r = tf.finish(tf.scan_rows(tf.lookups(TODAY), fakes["grype"], fakes["docker"], budget=500), tmp_path)
+    rows = {x["kind"]: x for x in r["rows"]}
+    assert rows["image"]["scanned"] is True
+    assert rows["build"]["scanned"] is False
+    assert any("guard/Dockerfile: not built or scanned: the scan step's" in e for e in r["errors"])
+    assert "docker build" not in fakes["log"].read_text()
+    assert (tmp_path / "report.json").exists()
+
+
+def test_the_scan_budget_and_the_step_timeouts_fit_inside_the_job():
+    import yaml
+    wf = yaml.safe_load((REPO / ".github/workflows/tool-freshness.yml").read_text())
+    check, issue_job = wf["jobs"]["check"], wf["jobs"]["issue"]
+    steps = {s.get("name", ""): s for s in check["steps"]}
+    scan = next(s for n, s in steps.items() if n.startswith("Build each folder"))
+    assert tf.SCAN_BUDGET / 60 < scan["timeout-minutes"]
+    assert sum(s.get("timeout-minutes", 0) for s in check["steps"]) < check["timeout-minutes"]
+    assert all("timeout-minutes" in s for s in check["steps"] if "run" in s)
+    # A cancelled or timed-out check still reaches the issue job, which treats it as a failure.
+    assert issue_job["if"] == "always()"
+
+
+def test_a_cancelled_check_job_is_reported_on_the_issue(monkeypatch, tmp_path):
+    code, fake = run_issue(monkeypatch, tmp_path, [issue(7)], report([row()]), check_result="cancelled")
+    assert code == 1
+    assert fake.verbs() == ["comment"]
+    assert "cancelled" in fake.calls[-1][-1]

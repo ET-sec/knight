@@ -139,7 +139,8 @@ def walk(data, path: str, file: str):
                 raise FactError(f"{file}: no key {path}") from None
             distinct = {json.dumps(v, sort_keys=True) for v in values}
             if len(distinct) > 1:
-                raise FactError(f"{file}: {path} finds different values {sorted(json.loads(v) for v in distinct)}")
+                # Sorted as JSON text, so values of different types (7 and "7") are listed, not compared.
+                raise FactError(f"{file}: {path} finds different values [{', '.join(sorted(distinct))}]")
             return values[0]
         if isinstance(data, list) and part.isdigit() and int(part) < len(data):
             data = data[int(part)]
@@ -175,6 +176,8 @@ def read_source(src: dict):
     if "python" in src:
         value = python_constant(src["python"], src["name"])
         if src.get("len"):
+            if not isinstance(value, (list, dict, str)):
+                raise FactError(f"{src['python']}: {src['name']} has no length")
             value = len(value)
     elif "yaml" in src:
         value = walk(yaml.safe_load((ROOT / src["yaml"]).read_text(encoding="utf-8")), src["path"], src["yaml"])
@@ -194,7 +197,10 @@ def read_source(src: dict):
         raise FactError(f"source {src} names no kind")
     scale = src.get("divide_by")
     if scale:
-        value = value / scale
+        try:
+            value = value / scale
+        except TypeError as exc:
+            raise FactError(f"{describe(src)} holds {value!r}, which cannot be divided by {scale}") from exc
     if isinstance(value, float) and value.is_integer():
         value = int(value)
     return value
@@ -227,6 +233,9 @@ def load(errors: list[str]) -> dict[str, dict]:
             f["value"] = read_source(f["source"])
         except FactError as e:
             errors.append(str(e))
+            continue
+        except TypeError as e:  # a source of a shape the registry did not expect is a finding, never a crash
+            errors.append(f"facts.yaml: {name}: {e}")
             continue
         facts[name] = f
     return facts
@@ -357,7 +366,7 @@ def check_copies(facts: dict, errors: list[str]) -> None:
         for src in fact.get("copies", []):
             try:
                 v = read_source(src)
-            except FactError as e:
+            except (FactError, TypeError) as e:
                 errors.append(f"{name}: {e}")
                 continue
             if not same(fact, str(v)):

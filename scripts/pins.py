@@ -9,9 +9,11 @@ What it reads, with no list to keep up to date:
 - every compose file's service images (compose.yaml, compose.override.yaml,
   docker-compose.dev.yml and the like), skipping images the file builds itself
 - every workflow's job containers, service containers and `docker://` steps
-- every workflow step that downloads with curl or wget: it needs a `VERSION`
-  (on the step, the job or the workflow), a GitHub release URL, a `SHA256`,
-  and a `sha256sum -c` or `shasum -a 256 -c` in the same `run:`
+- every URL a workflow step downloads with curl or wget, one pin each: the
+  URL must be a GitHub release, its version is read from the URL itself
+  (after `${VERSION}` and other env values are filled in), and the file it is
+  saved to needs a `sha256sum -c` or `shasum -a 256 -c` of its own in the same
+  `run:`, against a SHA-256 written there or held in the env
 - the setup actions in SETUP_ACTIONS, which need a fixed `version`
 
 A new profile, a new build folder or a new compose service is picked up the
@@ -30,6 +32,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -41,7 +44,8 @@ SKIP_DIRS = {"node_modules", "tests", "__pycache__", "site-packages"}
 COMPOSE_NAME = re.compile(r"^(docker-)?compose(\.[\w.-]+)?\.ya?ml$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
-RELEASE_URL = re.compile(r"github\.com/([\w.-]+/[\w.-]+)/releases/download/")
+RELEASE_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/releases/download/([^/]+)/")
+LATEST_URL = re.compile(r"^https://github\.com/([\w.-]+/[\w.-]+)/releases/latest/")
 DOWNLOAD = re.compile(r"\b(curl|wget)\b")
 URL = re.compile(r"https?://[^\s\"']+")
 # A checksum check in the same run: sha256sum -c, or shasum -a 256 -c, either flag spelled long or short.
@@ -172,10 +176,15 @@ def build_files(root: Path = ROOT) -> list[tuple[str, str]]:
     return [(str(p.parent.relative_to(root)) or ".", str(p.relative_to(root))) for p in _files(root, is_build_file)]
 
 
-def _arg_defaults(words: list[str], args: dict[str, str | None]) -> None:
+def _arg_defaults(words: list[str], args: dict[str, str | None], inherit: dict[str, str | None]) -> None:
+    """ARG NAME=value sets a default. A bare ARG NAME keeps the default NAME already has, here or before the
+    first FROM, the way a stage takes in a global ARG."""
     for w in words:
         name, eq, value = w.partition("=")
-        args[name] = value.strip("\"'") if eq else None
+        if eq:
+            args[name] = value.strip("\"'")
+        else:
+            args[name] = args.get(name, inherit.get(name))
 
 
 def _resolve(ref: str, args: dict[str, str | None]) -> str:
@@ -204,24 +213,29 @@ def dockerfile_pins(root: Path) -> list[Pin]:
     pins = []
     for folder, rel in build_files(root):
         stages: set[str] = set()
-        args: dict[str, str | None] = {}
+        global_args: dict[str, str | None] = {}  # declared before the first FROM: the only ones FROM can use
+        stage_args: dict[str, str | None] | None = None  # None until the first FROM
         for n, inst in _instructions((root / rel).read_text(encoding="utf-8")):
             words = inst.split()
             if not words:
                 continue
             verb = words[0].upper()
             if verb == "ARG":
-                _arg_defaults(words[1:], args)
+                if stage_args is None:
+                    _arg_defaults(words[1:], global_args, {})
+                else:
+                    _arg_defaults(words[1:], stage_args, global_args)
                 continue
             if verb == "FROM":
                 rest = [w for w in words[1:] if not w.startswith("--")]
-                refs = rest[:1]
+                refs, scope = rest[:1], global_args
+                stage_args = {}
             elif verb in ("COPY", "RUN"):
-                rest, refs = [], _from_option(words[1:])
+                rest, refs, scope = [], _from_option(words[1:]), stage_args or {}
             else:
                 continue
             for ref in refs:
-                ref = _resolve(ref, args)
+                ref = _resolve(ref, scope)
                 # A stage built earlier in the file, by name or by number, is not an image to pin.
                 if ref.lower() != "scratch" and ref.lower() not in stages and not ref.isdigit():
                     pin = image_pin(f"{folder} base", rel, n, ref)
@@ -259,25 +273,105 @@ def _container_refs(job: dict) -> list[str]:
     return refs
 
 
-def _download_pin(rel: str, line: int, run: str, env: dict) -> Pin:
-    """One pin for a run: that downloads with curl or wget, with what keeps it from being a pin."""
-    m = RELEASE_URL.search(run)
-    upstream = m.group(1) if m else ""
-    url = URL.search(run)
-    version = str(env.get("VERSION", "")) if "VERSION" in env else ""
-    if not version:
-        ref = url.group(0) if url else run.strip().splitlines()[0]
-        return Pin("release", upstream.split("/")[1] if upstream else "download", rel, line, ref, upstream=upstream,
-                   problem="downloaded with curl or wget and no VERSION, so nothing can say what runs")
-    pin = Pin("release", upstream.split("/")[1] if upstream else "download", rel, line,
-              f"{upstream or (url.group(0) if url else 'download')}@{version}", upstream=upstream, version=version)
-    if not upstream:
-        pin.problem = "downloaded from somewhere other than a GitHub release, so nothing can say how far behind it is"
-    elif not SHA256.match(str(env.get("SHA256", ""))):
-        pin.problem = "downloaded without a SHA256 to check it against"
-    elif not CHECKSUM.search(run):
-        pin.problem = "downloaded without a checksum check (sha256sum -c or shasum -a 256 -c) in the same step"
-    return pin
+def _fill(text: str, env: dict) -> str:
+    """`text` with ${NAME} and $NAME replaced by the env values a step sees; unknown names stay."""
+    return VARIABLE.sub(lambda m: str(env.get(m.group(1) or m.group(2), m.group(0))), text)
+
+
+def _words(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=False)
+    except ValueError:
+        return segment.split()
+
+
+def _saved_to(words: list[str], url: str) -> str | None:
+    """The file curl or wget writes `url` to, or None when it goes to standard output."""
+    tool = next((w for w in words if DOWNLOAD.fullmatch(os.path.basename(w))), "curl")
+    name = os.path.basename(url.split("?", 1)[0])
+    out = None if tool.endswith("curl") else name  # curl writes to stdout unless told otherwise; wget to a file
+    for i, w in enumerate(words):
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if w in ("-o", "--output", "-O", "--output-document") and nxt is not None and (tool.endswith("wget") or w in ("-o", "--output")):
+            out = nxt
+        elif w.startswith(("--output=", "--output-document=")):
+            out = w.split("=", 1)[1]
+        elif w in ("-O", "--remote-name") and tool.endswith("curl"):
+            out = name
+        elif re.fullmatch(r"-[A-Za-z]+", w) and len(w) > 2:  # bundled short flags, such as -sSLo or -qO
+            last = w[-1]
+            if (last == "o" and tool.endswith("curl")) or (last == "O" and tool.endswith("wget")):
+                out = nxt
+            elif last == "O" and tool.endswith("curl"):
+                out = name
+    return None if out in (None, "-") else out
+
+
+def _checked(segments: list[str], file: str, env: dict) -> tuple[bool, bool]:
+    """Whether a sha256sum -c or shasum -a 256 -c names `file`, and whether that check has a SHA-256 to use."""
+    named = re.compile(r"(?<![\w./-])" + re.escape(file) + r"(?![\w.-])")
+    found = False
+    for seg in segments:
+        if not CHECKSUM.search(seg) or not named.search(seg):
+            continue
+        found = True
+        values = [seg] + [str(env.get(m.group(1) or m.group(2), "")) for m in VARIABLE.finditer(seg)]
+        if any(re.search(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", v) for v in values):
+            return True, True
+    return found, False
+
+
+def download_pins(rel: str, text: str, at: int, run: str, env: dict) -> tuple[list[Pin], int]:
+    """One pin for each URL a run: fetches with curl or wget, with what keeps it from being a pin."""
+    # One command per piece; a pipe stays inside its piece, so `echo ... | sha256sum -c -` is one check.
+    logical = run.replace("\\\n", " ")
+    segments = [seg for line in logical.splitlines() for seg in re.split(r"&&|\|\||;", line)]
+    pins = []
+    for seg in segments:
+        if not DOWNLOAD.search(seg):
+            continue
+        raw_urls = URL.findall(seg)
+        at = _line_of(text, raw_urls[0] if raw_urls else seg.strip(), at)
+        if not raw_urls:
+            pins.append(Pin("release", "download", rel, at, seg.strip(),
+                            problem="set by a variable, so nothing can check what runs"))
+            continue
+        words = _words(_fill(seg, env))
+        for raw in raw_urls:
+            at = _line_of(text, raw, at)
+            url = _fill(raw, env)
+            m, latest = RELEASE_URL.match(url), LATEST_URL.match(url)
+            upstream = (m or latest).group(1) if (m or latest) else ""
+            name = upstream.split("/")[1] if upstream else "download"
+            if "$" in url:
+                pins.append(Pin("release", name, rel, at, url, upstream=upstream,
+                                problem="set by a variable, so nothing can check what runs"))
+                continue
+            if latest:
+                pins.append(Pin("release", name, rel, at, f"{upstream}@latest", upstream=upstream, version="latest",
+                                problem="takes whatever release is newest instead of a fixed version"))
+                continue
+            if not m:
+                pins.append(Pin("release", name, rel, at, url,
+                                problem="downloaded from somewhere other than a GitHub release, so nothing can say what runs"))
+                continue
+            # The version is what the URL fetches, whatever VERSION says.
+            tag = m.group(2)
+            version = tag[1:] if re.fullmatch(r"v\d.*", tag) else tag
+            pin = Pin("release", name, rel, at, f"{upstream}@{version}", upstream=upstream, version=version)
+            saved = _saved_to(words, url)
+            if not FIXED_VERSION.match(version):
+                pin.problem = "takes whatever release is newest instead of a fixed version"
+            elif saved is None:
+                pin.problem = "written to standard output, so no checksum check can run on it"
+            else:
+                checked, hashed = _checked(segments, saved, env)
+                if not checked:
+                    pin.problem = f"downloaded to {saved} with no sha256sum -c or shasum -a 256 -c of that file in the same step"
+                elif not hashed:
+                    pin.problem = "downloaded without a SHA256 to check it against"
+            pins.append(pin)
+    return pins, at
 
 
 def workflow_pins(root: Path) -> list[Pin]:
@@ -302,9 +396,8 @@ def workflow_pins(root: Path) -> list[Pin]:
                     at = _line_of(text, uses, at)
                     pins.append(image_pin(f"{job_id} step", rel, at, ref))
                 if DOWNLOAD.search(run):
-                    first = next(ln.strip() for ln in run.splitlines() if DOWNLOAD.search(ln))
-                    at = _line_of(text, first, at)
-                    pins.append(_download_pin(rel, at, run, env))
+                    found, at = download_pins(rel, text, at, run, env)
+                    pins += found
                 action = uses.split("@", 1)[0]
                 if action in SETUP_ACTIONS:
                     upstream = SETUP_ACTIONS[action]

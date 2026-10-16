@@ -65,7 +65,7 @@ def test_every_pin_in_the_tree_is_found(tree):
         ("ops/docker-compose.dev.yml", 3, "image", f"example/dev:1.0.0@{D1}", True),
         (".github/workflows/ci.yml", 8, "release", "open-policy-agent/opa@1.15.2", True),
         (".github/workflows/ci.yml", 14, "release", "example/checked@8.30.1", True),
-        (".github/workflows/ci.yml", 19, "release", "example/unchecked@0.9.0", False),
+        (".github/workflows/ci.yml", 20, "release", "example/unchecked@0.9.0", False),
         # Job containers, service containers and docker:// steps.
         (".github/workflows/more.yml", 5, "image", f"example/runner:1.0.0@{D1}", True),
         (".github/workflows/more.yml", 8, "image", f"example/db:16@{D2}", True),
@@ -79,6 +79,11 @@ def test_every_pin_in_the_tree_is_found(tree):
         (".github/workflows/more.yml", 28, "release", "example/joblevel@1.4.0", True),
         (".github/workflows/more.yml", 34, "release", "example/nocheck@2.0.0", False),
         (".github/workflows/more.yml", 39, "release", "https://example.test/tool.tgz", False),
+        # One pin per URL, its version read from the URL; each needs a check of its own file.
+        (".github/workflows/more.yml", 48, "release", "example/grype@0.100.0", True),
+        (".github/workflows/more.yml", 49, "release", "example/syft@1.0.0", False),
+        (".github/workflows/more.yml", 51, "release", "example/newest@latest", False),
+        (".github/workflows/more.yml", 52, "release", "example/piped@0.120.1", False),
     }
 
 
@@ -101,9 +106,27 @@ def test_unpinned_pins_say_why(tree):
         "open-policy-agent/opa@latest": newest,
         "open-policy-agent/opa@unset": newest,
         "example/unchecked@0.9.0": "downloaded without a SHA256 to check it against",
-        "example/nocheck@2.0.0": "downloaded without a checksum check (sha256sum -c or shasum -a 256 -c) in the same step",
-        "https://example.test/tool.tgz": "downloaded with curl or wget and no VERSION, so nothing can say what runs",
+        "example/nocheck@2.0.0": "downloaded to n.tgz with no sha256sum -c or shasum -a 256 -c of that file in the same step",
+        "https://example.test/tool.tgz": "downloaded from somewhere other than a GitHub release, so nothing can say what runs",
+        "example/syft@1.0.0": "downloaded to s.tgz with no sha256sum -c or shasum -a 256 -c of that file in the same step",
+        "example/newest@latest": newest,
+        "example/piped@0.120.1": "written to standard output, so no checksum check can run on it",
     }
+
+
+def test_a_download_takes_its_version_from_the_url_not_from_VERSION(tree):
+    grype = next(p for p in pins.discover(tree) if p.upstream == "example/grype")
+    assert (grype.version, grype.pinned) == ("0.100.0", True)
+
+
+def test_a_bare_arg_in_a_stage_keeps_the_global_default(tmp_path):
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "Dockerfile").write_text(
+        f"ARG BASE=example/base:1.0.0@{D1}\nFROM ${{BASE}} AS one\nARG BASE\nCOPY --from=${{BASE}} /a /a\n"
+        f"ARG OTHER=example/loose:1\nFROM ${{BASE}}\n")
+    got = [(p.line, p.ref, p.pinned) for p in pins.discover(tmp_path)]
+    assert got == [(2, f"example/base:1.0.0@{D1}", True), (4, f"example/base:1.0.0@{D1}", True),
+                   (6, f"example/base:1.0.0@{D1}", True)]
 
 
 def test_only_images_a_build_starts_from_or_copies_are_base_images(tree):

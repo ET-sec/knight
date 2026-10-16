@@ -23,22 +23,26 @@ python scripts/tool_freshness.py check --grype ./grype --out freshness
 python scripts/tool_freshness.py issue --report freshness/report.json
     Opens, updates or closes the one issue titled "Tool freshness" with the gh
     command line. Needs GH_TOKEN with issues: write, and GH_REPO. A missing or
-    malformed report, or CHECK_RESULT other than success, becomes a comment on
-    that issue naming RUN_URL, and the run fails.
+    malformed report, or CHECK_RESULT other than success (a failed, timed out
+    or cancelled check job), becomes a comment on that issue naming RUN_URL,
+    reopening or opening it if needed, and the run fails.
 
 The issue closes only when every pin is current, no scanned image has a
 fixable Critical or High, nothing is unpinned, and every check ran. Anything
-that could not be checked is an error: it is listed, the issue is left as it
-is, and the run fails.
+that could not be checked is an error: it is listed, it is said in a comment
+on the issue (reopened or opened if needed, so a closed issue never reads as
+clean), and the run fails. The scan step has a time budget; a row it cannot
+start in time is an error too.
 
 "Newer" means a tag of the same shape as the pin: same prefix, same suffix,
 same number of version parts, so 3.12-slim-trixie is compared with
 3.14-slim-trixie and never with a release candidate or another variant. A pin
-with no version to compare is an error. Days behind count from the oldest
-newer release dated on or after the pin's own date, so a patch on a
-maintained older branch is not charged for newer minors that came out before
-it. When upstream rebuilds a tag in place, only the newest build's date can be
-seen, so for images the count is a lower bound.
+with no version to compare is an error. Days behind count from the earliest
+date among the newer releases that is on or after the pin's own date, so a
+patch on a maintained older branch is not charged for newer minors that came
+out before it; with no date for the pin, the count is unknown. When upstream
+rebuilds a tag in place, only the newest build's date can be seen, so for
+images the count is a lower bound.
 """
 from __future__ import annotations
 
@@ -50,6 +54,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -80,6 +85,9 @@ MAX_ADVISORIES = 12  # per row, so the issue stays readable and under the body l
 TIMEOUT = 30
 SCAN_TIMEOUT = 420  # seconds per Grype run, so one stuck pull is one failed row and not the whole job
 BUILD_TIMEOUT = 900  # seconds per image build
+# Seconds the whole scan step may take. A row starts only when its own limit still fits, so the step writes its
+# report before the step and job caps in tool-freshness.yml, and each row it could not reach is an error.
+SCAN_BUDGET = 60 * 60
 # Images whose known vulnerabilities are the point. Their freshness is still checked; a scan would only list
 # the bugs they ship on purpose and keep the issue open forever.
 NOT_SCANNED = {"docker.io/bkimminich/juice-shop": "deliberately vulnerable lab target"}
@@ -114,15 +122,16 @@ def newer_tags(pinned: str, tags: list[str]) -> list[str]:
 
 
 def behind_since(dates: Iterable[dt.date | None], pinned_on: dt.date | None) -> dt.date | None:
-    """The date of the first newer release, oldest first, that is dated on or after the pin's own date.
+    """The earliest date among the newer releases that is on or after the pin's own date.
 
-    A newer minor released before the pin was made does not count: the pin was current on its own branch
-    then. When every newer release predates the pin, the pin has been behind since its own date. `dates`
-    may be lazy, so only the dates needed are fetched."""
-    for when in dates:
-        if when is not None and (pinned_on is None or when >= pinned_on):
-            return when
-    return pinned_on
+    A newer release dated before the pin was made does not count: the pin was current on its own branch
+    then. Dates are compared, never version order, since a maintained branch can release after a newer one.
+    When every newer release predates the pin, the pin has been behind since its own date. When the pin's
+    date is unknown, so is the count."""
+    if pinned_on is None:
+        return None
+    after = [when for when in dates if when is not None and when >= pinned_on]
+    return min(after) if after else pinned_on
 
 
 def days_since(when: dt.date | None, today: dt.date) -> int | None:
@@ -265,12 +274,13 @@ def check_image(pin, registries: dict[str, Registry], today: dt.date) -> dict:
     row = {"latest": newer[-1] if newer else pin.tag, "rebuilt": not same, "newer": len(newer), "days_behind": 0}
     pinned_on = reg.created(pin.repository, pin.digest) if newer or not same else None
     starts = []
-    if newer:
+    if newer and pinned_on is not None:
         starts.append(behind_since((reg.created(pin.repository, t) for t in newer), pinned_on))
     if not same:
         row["latest"] += f" ({pin.tag} rebuilt)" if newer else " (rebuilt)"
-        starts.append(behind_since([reg.created(pin.repository, now)], pinned_on))
-    if starts:
+        if pinned_on is not None:
+            starts.append(behind_since([reg.created(pin.repository, now)], pinned_on))
+    if newer or not same:
         known = [d for d in starts if d is not None]
         row["days_behind"] = days_since(min(known), today) if known else None
     row["behind"] = bool(newer) or not same
@@ -419,13 +429,21 @@ def lookups(today: dt.date) -> dict:
             "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in loose]}
 
 
-def scan_rows(report: dict, grype: str | None, docker: str = "docker") -> dict:
-    """Build each folder and scan it, and scan each image that runs as it is. Fills `advisories` and `scanned`."""
+def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: float = SCAN_BUDGET) -> dict:
+    """Build each folder and scan it, and scan each image that runs as it is. Fills `advisories` and `scanned`.
+
+    A row starts only when its worst case still fits in `budget` seconds; each row past that is an error."""
     if not grype:
         return report  # every row that needed a scan is reported as not scanned by completeness()
+    deadline = time.monotonic() + budget
     for row in report["rows"]:
         target = row.get("target")
         if not target:
+            continue
+        need = BUILD_TIMEOUT + SCAN_TIMEOUT if isinstance(target, dict) else SCAN_TIMEOUT
+        if time.monotonic() + need > deadline:
+            report["errors"].append(f"{row['ref']}: not built or scanned: the scan step's {budget / 60:g} minute "
+                                    "budget would run out first")
             continue
         try:
             if isinstance(target, dict):
@@ -581,7 +599,7 @@ def _issues() -> tuple[list[dict], list[dict]]:
     return [i for i in mine if i["state"] == "OPEN"], [i for i in mine if i["state"] != "OPEN"]
 
 
-def sync_issue(report: dict, body: str) -> str:
+def sync_issue(report: dict, body: str, run_url: str = "") -> str:
     """Open, update, reopen or close the one tracking issue. Returns what it did."""
     open_, closed = _issues()
     marker = f"tool-freshness:fingerprint={report['fingerprint']}"
@@ -600,7 +618,10 @@ def sync_issue(report: dict, body: str) -> str:
         url = gh("issue", "create", "--title", TITLE, "--body", body).strip()
         return f"opened {url}"
     if report["errors"] or not report["rows"]:
-        return "left alone: nothing behind, but some checks failed"
+        # Not clean: say so on the issue, reopening or opening it, so a closed issue never stands for "all current".
+        errors = report["errors"] or ["no pins were found"]
+        more = f" and {len(errors) - 5} more" if len(errors) > 5 else ""
+        return report_failure(f"{len(errors)} checks failed: " + "; ".join(errors[:5]) + more, run_url)
     for issue in open_:
         gh("issue", "comment", str(issue["number"]), "--body",
            f"Every pin is current, no scanned image has a fixable Critical or High vulnerability, nothing is unpinned, "
@@ -612,8 +633,8 @@ def sync_issue(report: dict, body: str) -> str:
 def report_failure(reason: str, run_url: str) -> str:
     """Say on the tracking issue that the check failed, so stale content never stands as the answer."""
     where = run_url if SAFE_URL.match(run_url or "") else "the tool-freshness workflow in the Actions tab"
-    note = (f"The tool freshness check failed before it produced a report this job could use ({cell(reason)[:300]}), "
-            f"so the table here was not updated and may be out of date. Run: {where}")
+    note = (f"The tool freshness check failed ({cell(reason)[:1500]}), so it cannot say that every pin is current. "
+            f"The table here may be out of date until a run checks everything. Run: {where}")
     open_, closed = _issues()
     if open_:
         gh("issue", "comment", str(open_[0]["number"]), "--body", note)
@@ -661,7 +682,7 @@ def main() -> int:
     except (OSError, ValueError, BadReport) as exc:
         print(report_failure(str(exc), run_url))
         return 1
-    print(sync_issue(report, render(report)))
+    print(sync_issue(report, render(report), run_url))
     # A failed lookup shows as a failed run, so a silent outage never reads as "all current".
     return 1 if report["errors"] else 0
 

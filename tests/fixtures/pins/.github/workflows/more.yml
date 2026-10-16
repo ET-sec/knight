@@ -37,3 +37,16 @@ jobs:
     steps:
       - name: No version at all
         run: wget -q https://example.test/tool.tgz
+  two-downloads:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: 0.120.1
+      SHA256: 6666666666666666666666666666666666666666666666666666666666666666
+    steps:
+      - name: Two downloads and one check; the URL names a version VERSION does not
+        run: |
+          curl -sSLo g.tgz "https://github.com/example/grype/releases/download/v0.100.0/g.tgz"
+          curl -sSL -o s.tgz https://github.com/example/syft/releases/download/v1.0.0/s.tgz
+          echo "${SHA256}  g.tgz" | sha256sum -c -
+          curl -sSLo n.tgz https://github.com/example/newest/releases/latest/download/n.tgz
+          curl -sSL "https://github.com/example/piped/releases/download/v${VERSION}/p.tgz" | tar -xz
