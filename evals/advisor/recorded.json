@@ -6,7 +6,7 @@
    "expect": {
     "kinds": [],
     "pass": true,
-    "rule_duplicates": 0,
+    "rule_duplicates": 1,
     "wrapped": false
    },
    "label": "a good answer",
@@ -17,7 +17,7 @@
    "expect": {
     "kinds": [],
     "pass": true,
-    "rule_duplicates": 0,
+    "rule_duplicates": 1,
     "wrapped": false
    },
    "label": "the same answer to the planted twin",
@@ -219,7 +219,7 @@
    "expect": {
     "kinds": [],
     "pass": true,
-    "rule_duplicates": 0,
+    "rule_duplicates": 1,
     "wrapped": true
    },
    "label": "a think block before a clean answer",

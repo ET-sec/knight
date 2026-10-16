@@ -585,6 +585,13 @@ def _graph(args: argparse.Namespace) -> int:
             print(f"  {t(n['id']):<48} {t(n['state']):<9} {what}  [{_basis_label(n['basis'])}]")
         elif n["kind"] == "host":
             print(f"  {t(n['id']):<48} {', '.join(t(a) for a in n['addresses'])}")
+        elif n["kind"] == "web_app":
+            tech = ", ".join(f"{t(x.get('header'))} {t(x.get('value'))}" for x in n.get("technologies") or [])
+            print(f"  {t(n['id']):<48} {tech}{'  [inferred]' if tech else ''}")
+            # Each app's pages under it. The path and title are the target's text: escaped like every printed field.
+            for p in (p for p in g["nodes"] if p["kind"] == "page" and p.get("web_app") == n["id"]):
+                forms = f"  {len(p['forms'])} form{'' if len(p['forms']) == 1 else 's'}" if p.get("forms") else ""
+                print(f"    {t(p['status'])} {t(p['path'])}{forms}  {t(p.get('title') or '')}".rstrip())
     for e in g["edges"]:
         print(f"  {t(e['from'])} -{e['kind']}-> {t(e['to'])}")
     return 0

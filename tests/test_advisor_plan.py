@@ -172,7 +172,6 @@ def test_ports_a_model_lists_out_of_order_are_planned_in_the_profiles_one_spelli
         (job(target="target#9"), "target: proposal 1 names target#9, which the view does not hold"),
         (job(target="offscope.lab.test"), "scope: proposal 1 names 'offscope.lab.test' by text, a target outside the scope"),
         (job(inputs={"port_profile": "top100", "script": "vuln"}), "inputs: proposal 1: unknown input 'script'"),
-        (job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 3000}), "cost: proposal 1: [planner.cost] holds no cost for web/scrapling/http"),
         (job(tool="naabu", inputs={"port_profile": "top1000"}), "duplicate: proposal 1 repeats a rule candidate"),
         (job(tool="naabu", inputs={"port_profile": "top100"}), "duplicate: proposal 1 repeats a job already done"),
         ({**job(), "why": ""}, "schema: answer.proposals[0].why"),
@@ -185,6 +184,40 @@ def test_a_proposal_with_any_problem_is_dropped_with_its_reason(tmp_path, keys, 
     assert any(r.startswith(reason) for r in dropped["reasons"]), dropped["reasons"]
     assert advisor_candidates(doc) == [] and doc["recorded"]["advisor_proposals"] == []
     assert doc["candidates"] and plan.check(doc, keys[1]) == []
+
+
+def test_a_proposal_whose_job_has_no_cost_is_dropped(tmp_path, keys, monkeypatch):
+    real = plan.load_weights
+
+    def without_crawls(path=None):
+        w = real(path)
+        return {**w, "cost": {k: v for k, v in w["cost"].items() if not k.startswith("web/")}}
+
+    monkeypatch.setattr(plan, "load_weights", without_crawls)
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 3000})))
+    (dropped,) = doc["recorded"]["advisor"]["dropped"]
+    assert dropped["reasons"] == ["cost: proposal 1: [planner.cost] holds no cost for web/scrapling/http, and a job is never given a guessed cost"]
+    assert advisor_candidates(doc) == []
+
+
+def test_a_crawl_proposal_is_accepted_gated_and_replayed(tmp_path, keys, monkeypatch):
+    # Before rule set web-1 the weights held no crawl cost, so every crawl the advisor proposed was dropped.
+    sweep()
+    asked = []
+    real_ask = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None: asked.append(call) or real_ask(call, sc, root))
+    doc = make(tmp_path, keys, gemma_says(job(lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "https", "port": 8080}, why="8080 may serve a web app")))
+    (adv,) = advisor_candidates(doc)
+    assert (adv["lane"], adv["tool"], adv["profile"], adv["inputs"], adv["cost"]) == ("web", "scrapling", "fetch", {"scheme": "https", "port": 8080}, 4)
+    assert adv["key"].startswith(f"web/scrapling/https/{TARGET}/advisor-")
+    # The gate was asked about it with its profile, as it will be when it runs.
+    assert [c.get("profile") for c in asked if c["tool"] == "scrapling"] == ["fetch"]
+    assert doc["recorded"]["gate_preflight"]["needs_signature"] == [] and doc["recorded"]["advisor"]["gate_dropped"] == []
+    (call,) = [c for c in plan.calls(doc, "r2") if c["tool"] == "scrapling"]
+    assert call["profile"] == "fetch" and call["inputs"] == {"scheme": "https", "port": 8080}
+    monkeypatch.setattr(providers, "send", no_model)
+    assert plan.check(doc, keys[1]) == []
 
 
 def test_a_proposal_repeating_an_earlier_one_is_dropped(tmp_path, keys):

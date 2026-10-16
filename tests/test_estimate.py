@@ -8,7 +8,7 @@ import yaml
 
 from knight import cli, estimate, gate, plan, profile, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
-from test_plan import scan
+from test_plan import crawled, scan
 
 pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = "juice-shop.lab.test"
 # A change to the estimate's shape or figures, or to the lab plan, changes this value; update it on purpose.
 # The file hashes are left out, so editing the catalog for another tool does not move it.
-PINNED_LAB_FIGURES = "3d847e4e5e3a8e71311218a315dae3bc6df52edd8c887d3014dd6a521392c0cd"
+PINNED_LAB_FIGURES = "2b78348202aa4a3c0865bd3f49a75b1a9fc8496843d7ef468a7a5ea09ca96f22"
 
 
 def plan_file(tmp_path, keys, capsys, **changes):
@@ -83,7 +83,7 @@ def test_the_same_files_give_the_same_estimate_on_another_machine(home, tmp_path
 def test_the_lab_estimate_hash_is_pinned(home, tmp_path, keys, capsys):
     _, doc, out = plan_file(tmp_path, keys, capsys)
     est = estimate.estimate(json.loads(out.read_text()), keys[1])
-    assert est["plan_sha256"] == "5282678febb23a3827d4f0747091e48e32675fecc870816da5f962c1d354a4d9"
+    assert est["plan_sha256"] == "55b878fdb456c2281487192bfc054b003dd7cdf25b116d84c3b84db4edd512a7"
     assert estimate._hash({k: v for k, v in est.items() if k not in ("inputs", "sha256")}) == PINNED_LAB_FIGURES
 
 
@@ -116,6 +116,7 @@ def test_the_floors_are_the_ports_each_command_scans(tool, option):
 def test_an_empty_plan_estimates_nothing(home, tmp_path, keys, capsys):
     scan("top100")
     scan("top1000")
+    crawled()
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--json"]) == 1
     out = tmp_path / "plan.json"

@@ -50,9 +50,20 @@ def test_a_crown_jewel_and_a_never_auto_effect_are_named(home, tmp_path, keys):
     assert "credential_use" in n["skeptic"][2]["says"]
 
 
+# Port 3000 named from nmap's port table only, with no fingerprint to read: its service basis is inferred.
+GUESSED = (
+    b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports>'
+    b'<port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port>'
+    b"</ports></host></nmaprun>"
+)
+
+
+def last(doc):
+    return str(doc["candidates"][-1]["rank"])
+
+
 def test_a_host_known_only_by_guesses_is_called_out(home, tmp_path, keys):
-    # The lab scan names port 3000 from the port table only: its service basis is inferred.
-    scan("top100")
+    scan("top100", output=GUESSED)
     n = notes.for_plan(with_candidate(lab_plan(tmp_path, keys), **METASPLOIT))["2"]
     assert checks(n, "skeptic") == ["no_rollback", "inferred_only"]
 
@@ -63,7 +74,7 @@ def test_a_probed_service_is_not_inferred_only(home, tmp_path, keys):
     for node in doc["recorded"]["graph"]["nodes"]:
         if node.get("kind") == "service":
             node["basis"] = {**node["basis"], "service": "derived"}
-    assert "inferred_only" not in checks(notes.for_plan(doc)["2"], "skeptic")
+    assert "inferred_only" not in checks(notes.for_plan(doc)[last(doc)], "skeptic")
 
 
 def test_the_defender_names_rank_one_and_a_standing_approval(home, tmp_path, keys):
@@ -197,7 +208,7 @@ def test_versions_read_from_banners_are_called_out(home, tmp_path, keys):
         if node.get("kind") == "service":
             node["basis"] = {**node["basis"], "service": "derived", "version": "inferred"}
             node["version"] = "19.0.0"
-    n = notes.for_plan(doc)["2"]
+    n = notes.for_plan(doc)[last(doc)]
     assert n["skeptic"][1] == {"check": "inferred_only", "says": "what is known of this host rests on inferred facts: its versions were read from banners"}
 
 

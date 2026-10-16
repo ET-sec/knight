@@ -15,7 +15,9 @@ EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
 # A change to the rules, the formula, the weights or the plan's shape changes this value; update it on purpose, never by accident.
-PINNED_LAB_PLAN = "1cb80b2e96cb4ac9ec41fce31112eeb46e301c7a9f8a3270b725543d4cab00ab"
+PINNED_LAB_PLAN = "8246ba0c24eff5ffb9f52a8a306c9b91f588bd010808c4c169cc6033e40e56e0"
+# The lab scan finds HTTP on port 3000 (nmap's HTTP probe got an HTTP answer), so rule web.first-crawl plans this.
+CRAWL = f"web/scrapling/http/{TARGET}/3000"
 
 
 @pytest.fixture
@@ -82,6 +84,17 @@ def keys_of(doc) -> list[str]:
     return [c["key"] for c in doc["candidates"]]
 
 
+def crawled(scheme: str = "http", port: int = 3000, target: str = TARGET, run_id: str = "rc", inputs: dict | None = None) -> None:
+    """Record a finished crawl of one origin that fetched the home page."""
+    call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": target, "resolved_address": "172.18.0.2"}
+    call["inputs"] = inputs if inputs is not None else {"scheme": scheme, "port": port, "max_pages": 50}
+    data = b'{"kind": "page", "path": "/", "status": 200}\n{"kind": "summary", "pages": 1}\n'
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    result.pages = [{"target": target, **p} for p in parse.scrapling_crawl_v1(data)]
+    run.write_record(result, {})
+
+
 # --- the rules -------------------------------------------------------------------
 
 
@@ -97,13 +110,13 @@ def test_a_fresh_engagement_gets_a_first_look_at_every_target(home, tmp_path, ke
 def test_after_a_top100_scan_the_next_job_widens_the_ports(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
+    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
     assert doc["candidates"][0]["rule"] == "scout.wider-ports"
 
 
 def test_a_call_with_no_port_profile_counts_as_the_profile_default(home, tmp_path, keys):
     scan(None)
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
     # The rule's default must be what both scanners actually run.
     for tool in ("nmap", "naabu"):
         assert profile.load("scout", tool).data["inputs"]["port_profile"]["default"] == plan.DEFAULT_PORT_PROFILE
@@ -112,6 +125,8 @@ def test_a_call_with_no_port_profile_counts_as_the_profile_default(home, tmp_pat
 def test_once_both_scans_ran_there_is_nothing_left(home, tmp_path, keys, capsys):
     scan("top100")
     scan("top1000")
+    # Both scans found HTTP on port 3000; once its origin is crawled, every rule is satisfied.
+    crawled()
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert doc["candidates"] == [] and doc["selected"] is None
     path = signed(tmp_path, keys)
@@ -121,7 +136,8 @@ def test_once_both_scans_ran_there_is_nothing_left(home, tmp_path, keys, capsys)
 
 def test_only_a_top1000_scan_is_enough(home, tmp_path, keys):
     scan("top1000")
-    assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["candidates"] == []
+    # Enough for the sweeps: what is left is the crawl of the HTTP port it found.
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [CRAWL]
 
 
 def test_a_scan_that_found_nothing_is_not_proposed_again(home, tmp_path, keys):
@@ -147,7 +163,7 @@ def test_refused_and_failed_calls_do_not_count_as_a_scan(home, tmp_path, keys):
 def test_spellings_of_one_target_are_one_job(home, tmp_path, keys):
     scan("top100", target="JUICE-SHOP.lab.test.")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "Juice-Shop.Lab.Test"]), keys[1])
-    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
+    assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
 def test_ports_a_sweep_found_get_a_service_scan_of_those_ports_only(home, tmp_path, keys):
@@ -165,21 +181,22 @@ def test_ports_a_sweep_found_get_a_service_scan_of_those_ports_only(home, tmp_pa
 def test_a_port_a_service_scan_reported_on_is_not_asked_about_again(home, tmp_path, keys):
     sweep("top100", ports=(3000,))
     listed([3000])
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
 def test_a_port_the_service_scan_left_out_of_its_output_is_not_asked_about_again(home, tmp_path, keys):
     sweep("top100", ports=(3000, 4000))
     # nmap reported 3000 only; 4000 was named in the scan and closed before nmap reached it.
     listed([3000, 4000])
-    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}"]
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
 def test_a_port_nmap_reported_before_the_sweep_is_already_identified(home, tmp_path, keys):
     scan("top100")
     sweep("top1000", ports=(3000,), run_id="r2")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert doc["candidates"] == []
+    # No scout job left: the crawl of the HTTP port nmap identified is all.
+    assert keys_of(doc) == [CRAWL]
     (service,) = [n for n in doc["recorded"]["graph"]["nodes"] if n["kind"] == "service"]
     # The sweep found the door open again; what nmap identified there stays.
     assert service["service"] is not None and service["basis"]["service"] in ("derived", "inferred")
@@ -190,7 +207,7 @@ def test_new_ports_from_the_wider_sweep_are_identified_too(home, tmp_path, keys)
     listed([3000])
     sweep("top1000", ports=(3000, 9000), run_id="r3")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert keys_of(doc) == [f"scout/nmap/listed/{TARGET}"]
+    assert keys_of(doc) == [f"scout/nmap/listed/{TARGET}", CRAWL]
     assert doc["candidates"][0]["inputs"]["ports"] == [9000]
     assert doc["candidates"][0]["why"] == "1 open port found that no service scan has looked at"
 
@@ -207,7 +224,7 @@ def test_a_service_scan_names_at_most_a_thousand_ports(home, tmp_path, keys):
 def test_a_sweep_by_either_tool_counts_once(home, tmp_path, keys):
     scan("top100")
     sweep("top1000", ports=(), run_id="r2")
-    assert plan.make("lab-001", signed(tmp_path, keys), keys[1])["candidates"] == []
+    assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [CRAWL]
 
 
 def test_nodes_of_any_shape_never_stop_the_rules():
@@ -327,7 +344,7 @@ def test_inputs_are_fingerprinted(home, tmp_path, keys):
     assert doc["inputs"]["weights_sha256"] == plan._hash(plan.load_weights())
     assert doc["inputs"]["advisor_proposals_sha256"] == plan._hash([])
     assert doc["inputs"]["knowledge_base"] is None
-    assert (doc["rules"], doc["advisor"], doc["format"]) == ("scout-2", "off", "knight-plan/1")
+    assert (doc["rules"], doc["advisor"], doc["format"]) == ("web-1", "off", "knight-plan/1")
 
 
 def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys):
@@ -349,7 +366,7 @@ def test_a_plan_reproduces_from_its_recorded_inputs(home, tmp_path, keys, capsys
     assert record.name == f"{stored['sha256']}-{plan._hash(stored['recorded'])[:16]}.json"
     assert oct(record.stat().st_mode & 0o777) == "0o600"
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 0
-    assert "reproduces: 1 candidates, rank for rank" in capsys.readouterr().out
+    assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
 
 
 def test_check_needs_no_live_state(home, tmp_path, keys):
@@ -397,7 +414,7 @@ def test_an_edited_priority_fails_even_with_a_fresh_plan_hash(made):
 def test_a_dropped_candidate_fails_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["candidates"].pop()), keys[1])
-    assert "recomputing gives 2 candidates, the plan holds 1" in problems
+    assert "recomputing gives 3 candidates, the plan holds 2" in problems
 
 
 @pytest.mark.parametrize(
@@ -474,7 +491,7 @@ def test_the_shipped_weights_are_canonical():
     w = plan.load_weights()
     assert w == plan.validate_weights({"planner": w})
     assert w["tiers"] == {"crown_jewel": "3", "standard": "2", "low": "1"}
-    assert w["cost"] == {"scout/nmap/top100": 1, "scout/nmap/top1000": 5, "scout/naabu/top100": 1, "scout/naabu/top1000": 3, "scout/nmap/listed": 2}
+    assert w["cost"] == {"scout/nmap/top100": 1, "scout/nmap/top1000": 5, "scout/naabu/top100": 1, "scout/naabu/top1000": 3, "scout/nmap/listed": 2, "web/scrapling/http": 4, "web/scrapling/https": 4}
 
 
 @pytest.mark.parametrize(
@@ -584,7 +601,7 @@ def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
     out = capsys.readouterr().out
-    assert "rules scout-2  advisor off" in out
+    assert "rules web-1  advisor off" in out
     assert f"    1  0.333334  cost 1   scout/naabu/top100/{TARGET}" in out
     assert "0.666667 reach (standard, 2 hops) x 0.500000 x 1.000000 x 1.000000; scout.first-look: no port scan of this target yet" in out
     assert "skipped lure.lab.test: flagged as a decoy by the scope" in out
@@ -1275,7 +1292,10 @@ def test_newer_lists_exactly_the_entries_after_the_head_with_halt_reasons(home, 
 def test_written_calls_carry_the_candidate_inputs(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
-    assert [c["inputs"] for c in plan.calls(doc, "r1")] == [{"port_profile": "top1000"}]
+    calls = plan.calls(doc, "r1")
+    assert [c["inputs"] for c in calls] == [{"port_profile": "top1000"}, {"scheme": "http", "port": 3000, "max_pages": 50}]
+    # The crawl names its catalog profile, which the gate and the claim both read; the scout tools have none.
+    assert ["profile" in c for c in calls] == [False, True] and calls[1]["profile"] == "fetch"
 
 
 @pytest.mark.parametrize("extra", [["--calls-out", "c.json"], ["--run-id", "r1"]])
@@ -1289,7 +1309,7 @@ def test_a_plan_from_another_rule_set_says_so(home, tmp_path, keys):
     old = dict(doc, rules="scout-1")
     problems = plan.check(old, keys[1])
     assert "rules differs when recomputed" in problems
-    assert "the plan was made with rule set 'scout-1' and this version runs 'scout-2'; make a new plan" in problems
+    assert "the plan was made with rule set 'scout-1' and this version runs 'web-1'; make a new plan" in problems
 
 
 def test_the_plan_printout_names_the_ports_a_service_scan_will_scan(home, tmp_path, keys, capsys):

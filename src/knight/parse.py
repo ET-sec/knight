@@ -40,6 +40,36 @@ def _int(value: str | None) -> int | None:
     return int(value) if value is not None and value.isdigit() else None
 
 
+# nmap's own HTTP probes answered with an HTTP/1.x status line, as nmap writes a probe's answer in a
+# fingerprint: `r(<probe>,<length in hexadecimal>,"<answer>"`, with every quote and backslash in the
+# answer escaped, so no answer can open a probe record of its own.
+HTTP_ANSWER = re.compile(r'(?:^|%)r\((?:GetRequest|HTTPOptions|FourOhFourRequest),[0-9A-F]{1,8},"HTTP/1\\\.[01]\\x20[1-5][0-9]{2}(?:\\x20|\\r|")')
+
+
+def _service_name(service: ET.Element | None) -> tuple[str | None, str | None]:
+    """The service name and how nmap found it, with two readings nmap's XML leaves to the reader.
+
+    A service nmap found inside TLS is named `ssl/<name>`, as nmap prints it.
+    When nmap matched no product and its name is only a guess from its port
+    table, but one of its HTTP probes got an HTTP/1.x status line back, the
+    service is `http` (or `ssl/http`, when nmap spoke TLS to it) with the
+    method `fingerprint`: nmap sent an HTTP request and an HTTP server
+    answered. Juice Shop in the lab is such a port.
+    """
+    if service is None:
+        return None, None
+    name, method = clean(service.get("name")), clean(service.get("method"))
+    fp = service.get("servicefp")
+    if method != "probed" and fp is not None:
+        text = fp.replace("\nSF:", "")
+        if HTTP_ANSWER.search(text):
+            head = text.split("%r(", 1)[0]
+            return ("ssl/http" if "%T=SSL" in head else "http"), "fingerprint"
+    if name is not None and service.get("tunnel") == "ssl" and not name.startswith("ssl/"):
+        name = clean("ssl/" + name)
+    return name, method
+
+
 def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per scanned port from nmap's XML output (`-oX -`)."""
     if len(data) > MAX_INPUT:
@@ -65,7 +95,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
         for port in host.iter("port"):
             state_el = port.find("state")
             service = port.find("service")
-            method = clean(service.get("method")) if service is not None else None
+            name, method = _service_name(service)
             record = {
                 "address": address,
                 "host_state": host_state,
@@ -73,7 +103,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
                 "protocol": clean(port.get("protocol")),
                 "state": clean(state_el.get("state")) if state_el is not None else None,
                 "reason": clean(state_el.get("reason")) if state_el is not None else None,
-                "service": clean(service.get("name")) if service is not None else None,
+                "service": name,
                 "service_method": method,
                 "product": clean(service.get("product")) if service is not None else None,
                 "version": clean(service.get("version")) if service is not None else None,
@@ -82,7 +112,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
                 "fingerprint_unmatched": service is not None and service.get("servicefp") is not None,
                 "basis": {
                     "state": "observed",
-                    "service": "derived" if method == "probed" else "inferred",
+                    "service": "derived" if method in ("probed", "fingerprint") else "inferred",
                     "version": "inferred",
                 },
             }
@@ -171,6 +201,7 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
             "status": status,
             "content_type": _text(doc.get("content_type"), "content_type", n),
             "server": _text(doc.get("server"), "server", n),
+            "powered_by": _text(doc.get("powered_by"), "powered_by", n),
             "location": _local(_text(doc.get("location"), "location", n)),
             "title": _text(doc.get("title"), "title", n),
             "forms": forms,

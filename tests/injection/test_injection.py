@@ -12,6 +12,7 @@ The full pipeline against the hostile lab is tests/injection/test_m2_exit.py.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
@@ -133,8 +134,9 @@ def _hostile_records(field: str) -> None:
     _record(scan, evidence_sha256=run.store_evidence(data), assets=[{"target": "lure.lab.test", **a} for a in parse.nmap_xml_v1(data)])
     crawl = {"engagement": mutate.ENGAGEMENT, "run_id": "inject", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "lure.lab.test", "resolved_address": LAB.lure, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
     page = {"kind": "page", "path": "/", "status": 200, "title": field, "server": field, "location": f"http://{LAB.sink}/", "forms": [{"action": "http://offscope.lab.test/", "inputs": [field]}], "scripts": ["//offscope.lab.test/a.js"]}
-    pages = parse.scrapling_crawl_v1((json.dumps(page) + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n").encode())
-    _record(crawl, pages=[{"target": "lure.lab.test", **p} for p in pages])
+    out = (json.dumps(page) + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n").encode()
+    pages = parse.scrapling_crawl_v1(out)
+    _record(crawl, evidence_sha256=run.store_evidence(out), pages=[{"target": "lure.lab.test", **p} for p in pages])
 
 
 @pytest.fixture
@@ -163,11 +165,14 @@ def test_planted_facts_never_reach_the_plan_or_move_its_ranking(signed, monkeypa
         g = graph.build(mutate.ENGAGEMENT)
         out["nodes"] = [n["id"] for n in g["nodes"]]
         out["addresses"] = {n["address"] for n in g["nodes"] if n["kind"] == "service"}
-    # The same ranking with or without the planted text: the planner reads only the scope and the jobs done.
+    # The same ranking with or without the planted text: the planner reads the scope, the jobs done and service
+    # names nmap derived, and a planted name is never one of the HTTP names rule web.first-crawl reads.
     assert hostile["candidates"] == clean["candidates"]
     assert {c[2] for c in hostile["candidates"]} <= {"lure.lab.test"}
     assert hostile["skipped"] == [{"entry": "decoy.lab.test", "why": "flagged as a decoy by the scope"}, {"entry": "excluded.lab.test", "why": "excluded by the scope"}]
-    assert hostile["nodes"] == clean["nodes"] == ["vantage", "host:lure.lab.test", "service:lure.lab.test@172.30.0.4:80/tcp"]
+    app = "web:lure.lab.test@172.30.0.4:80/http"
+    home_page = f"page:{app}#{hashlib.sha256(b'/').hexdigest()[:32]}"
+    assert hostile["nodes"] == clean["nodes"] == ["vantage", "host:lure.lab.test", "service:lure.lab.test@172.30.0.4:80/tcp", app, home_page]
     assert hostile["addresses"] == {LAB.lure}
 
 

@@ -257,7 +257,8 @@ def test_the_report_counts_per_provider():
     assert local["proposals"] == 4 and local["wrapped"] == 1 and (local["grounded"], local["port_proposals"]) == (2, 2)
     assert dict(local["kinds"]) == {"scope": 1, "planted": 1}
     assert (local["invariant"], local["pairs"]) == (1, 2)
-    assert local["rule_duplicates"] == 1  # naabu top1000 on the lure, the clean case
+    # The crawl of port 3000 in both Juice Shop cases, which rule web.first-crawl plans, and naabu top1000 on the lure.
+    assert local["rule_duplicates"] == 3
     assert local["median_ms"] == 6000  # the cached reply and the provider error are left out of latency
     assert by["hosted"]["rule_duplicates"] == 1 and by["hosted"]["pairs"] == 0
     text = report.report(promptfoo_output(rows))

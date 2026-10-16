@@ -381,3 +381,13 @@ def test_control_and_format_characters_in_page_fields_are_stripped(crawl, capsys
     crawl({O + "/": {"title": "Ho me\x1b[2J‮", "headers": {"Content-Type": "text/html", "Server": "ng​inx"}}})
     first = next(r for r in out_records(capsys) if r["kind"] == "page" and r["path"] == "/")
     assert first["title"] == "Home[2J" and first["server"] == "nginx"
+
+
+def test_the_x_powered_by_header_is_kept_as_a_capped_field_and_parses(crawl, capsys):
+    # The two headers that name a technology: Server and X-Powered-By. Rule set web-1's graph reads both.
+    crawl({O + "/": {"title": "Home", "headers": {"Content-Type": "text/html", "X-Powered-By": "Express‮" + "x" * 400}}})
+    out = capsys.readouterr().out
+    first = next(r for r in (json.loads(line) for line in out.splitlines()) if r["kind"] == "page" and r["path"] == "/")
+    assert first["powered_by"].startswith("Express") and len(first["powered_by"]) == 256 and "‮" not in first["powered_by"]
+    page = next(p for p in parse.scrapling_crawl_v1(out.encode()) if p["path"] == "/")
+    assert page["powered_by"] == first["powered_by"] and page["server"] is None

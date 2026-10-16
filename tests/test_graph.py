@@ -13,7 +13,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
 LAB = f"service:{TARGET}@172.18.0.2:3000/tcp"
 # A change to the graph's shape or hashing changes this value; update it on purpose, never by accident.
-PINNED_FACTS = "a5ef841c4fc4ba8e0a1eccf0b5f3c5e969b733c7a37c140964d6d127183e7f3f"
+PINNED_FACTS = "d080717d5eeb1b9831dad59545f283bab7a70504f32f4fc10be9c91363b13929"
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running",
@@ -95,13 +95,14 @@ def test_lab_scan_becomes_host_service_and_edges(home):
         "protocol": "tcp",
         "state": "open",
         "reason": "syn-ack",
-        "service": "ppp",
-        "service_method": "table",
+        # nmap's port table said ppp; its HTTP probe got an HTTP answer, so the parser reads http (test_parse.py).
+        "service": "http",
+        "service_method": "fingerprint",
         "product": None,
         "version": None,
         "conf": 3,
         "fingerprint_unmatched": True,
-        "basis": {"state": "observed", "service": "inferred", "version": "inferred"},
+        "basis": {"state": "observed", "service": "derived", "version": "inferred"},
         "evidence": [evidence],
     }
     assert [(e["from"], e["kind"], e["to"]) for e in g["edges"]] == [
@@ -486,13 +487,16 @@ def test_a_real_lab_scan_builds_a_graph(tmp_path, monkeypatch):
 
 def test_a_finished_crawl_with_whole_number_inputs_counts_as_done(home):
     # The crawl profile types its port and page budget as whole numbers; a finished crawl once stopped every later plan.
-    call = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}, "resolved_address": "172.18.0.2"}
     result = run.Result(status="done", call=call)
-    result.pages = [{"target": TARGET, "path": "/", "status": 200}]
+    data = b'{"kind": "page", "path": "/", "status": 200}\n{"kind": "summary", "pages": 1}\n'
+    result.evidence_sha256 = run.store_evidence(data)
+    result.pages = [{"target": TARGET, **p} for p in parse.scrapling_crawl_v1(data)]
     run.write_record(result, {})
     g = graph.build("lab-001")
     assert g["done"] == [{"lane": "web", "tool": "scrapling", "target": TARGET, "inputs": {"max_pages": 50, "port": 80, "scheme": "http"}}]
-    assert g["nodes"] == [] and g["edges"] == []
+    # Its page is a fact now too (tests/test_graph_web.py).
+    assert [n["kind"] for n in g["nodes"]] == ["vantage", "host", "web_app", "page"]
 
 
 def test_an_asset_for_an_address_the_gate_did_not_approve_stops_the_build(home):

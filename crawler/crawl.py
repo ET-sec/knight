@@ -151,6 +151,7 @@ def main() -> int:
                 "status": int(response.status),
                 "content_type": cap(headers.get("content-type")),
                 "server": cap(headers.get("server")),
+                "powered_by": cap(headers.get("x-powered-by")),
                 "location": cap(headers.get("location")),
                 "title": cap(response.css("title::text").get() if "html" in headers.get("content-type", "") else ""),
                 "forms": [],

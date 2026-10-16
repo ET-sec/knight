@@ -54,7 +54,7 @@ from knight import audit, authorize, gate, graph, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
-RULES = "scout-2"
+RULES = "web-1"
 ADVISOR = "off"
 ORIGINS = {"rule": 0, "advisor": 1}
 # The advisor's limits (docs/how-knight-decides.md, "The advisor's limits"); advisor.py reads them from here.
@@ -76,6 +76,12 @@ DEFAULT_PORT_PROFILE = "top100"
 # The port sweeps either scanner can run, and the most ports one nmap `listed` scan names (its profile's max_items).
 SWEEPS = ("top100", "top1000")
 MAX_LISTED = 1000
+# The crawl rule's page budget: the fetch profile's default, written into every planned crawl so a plan says what it runs.
+CRAWL_MAX_PAGES = 50
+# nmap's names for a service that speaks HTTP. A name nmap found inside TLS reads ssl/<name> (parse.py), and two
+# names mean TLS on their own. Only a name nmap derived by probing counts; a guess from its port table does not.
+HTTP_NAMES = ("http", "http-alt", "http-proxy", "https", "https-alt")
+TLS_NAMES = ("https", "https-alt")
 # The gate's own patterns (policy/gate.rego), so the planner proposes only what the gate could allow.
 GATE_IPV4 = re.compile(r"\d{1,3}(\.\d{1,3}){3}")
 GATE_IPV6 = re.compile(r"[0-9a-f:.]+")
@@ -325,29 +331,97 @@ def _unidentified(target: str, nodes: list[dict[str, Any]], done: list[dict[str,
     )
 
 
-def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[tuple[str, str, str, dict[str, Any], str]]:
-    """Rule set scout-2: (rule, lane, tool, inputs, why) for one target.
+def _http_scheme(node: dict[str, Any]) -> str | None:
+    """The scheme a service node speaks when nmap found HTTP there by probing it, or None."""
+    name = node.get("service")
+    basis = node.get("basis") if isinstance(node.get("basis"), dict) else {}
+    if not isinstance(name, str) or basis.get("service") != "derived":
+        return None
+    tls = name.startswith("ssl/")
+    name = name[len("ssl/") :] if tls else name
+    if name not in HTTP_NAMES:
+        return None
+    return "https" if tls or name in TLS_NAMES else "http"
+
+
+def _web_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rule web.first-crawl: one same-origin crawl of each open TCP port where nmap found HTTP or HTTPS.
+
+    A finished crawl of the same scheme and port on the target counts, whatever
+    its page budget and whoever ran it, so an origin is crawled once. Refused
+    and failed crawls are not in the jobs done, so they do not count. The same
+    port on two addresses of one target is one origin: the crawler connects to
+    the address the gate approves when it runs.
+    """
+    crawled = {
+        graph.origin(j.get("inputs"))
+        for j in done
+        if j.get("lane") == "web" and j.get("tool") == "scrapling" and j.get("target") == target
+    }
+    found = sorted(
+        {
+            (scheme, n["port"])
+            for n in nodes
+            if isinstance(n, dict)
+            and n.get("kind") == "service"
+            and n.get("host") == f"host:{target}"
+            and n.get("protocol") == "tcp"
+            and n.get("state") == "open"
+            and type(n.get("port")) is int
+            and 1 <= n["port"] <= 65535
+            and (scheme := _http_scheme(n)) is not None
+        },
+        key=lambda o: (o[1], o[0]),
+    )
+    return [
+        {
+            "rule": "web.first-crawl",
+            "lane": "web",
+            "tool": "scrapling",
+            "profile": "fetch",
+            "mode": scheme,
+            "inputs": {"scheme": scheme, "port": port, "max_pages": CRAWL_MAX_PAGES},
+            "suffix": f"/{port}",
+            "why": f"port {port} speaks {scheme.upper()} and no crawl of that origin has finished",
+        }
+        for scheme, port in found
+        if (scheme, port) not in crawled
+    ]
+
+
+def _rule_jobs(target: str, done: list[dict[str, Any]], nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rule set web-1 for one target: the scout-2 rules, then web.first-crawl.
 
     naabu sweeps for open ports, and nmap identifies the services on the ports
     a sweep found and nothing else. A sweep by either tool counts, so a target
-    nmap already swept is not swept again at the same width.
+    nmap already swept is not swept again at the same width. Each port nmap
+    found HTTP or HTTPS on gets one crawl of its origin (`_web_jobs`).
+
+    Each job names its rule, lane, tool, catalog profile (None for the scout
+    tools, which have none), mode (the profile input that picks the argument
+    template, and so the cost key), inputs, a key suffix that keeps two jobs of
+    one tool on one target apart, and why.
     """
     swept = {
         (j.get("inputs") or {}).get("port_profile", DEFAULT_PORT_PROFILE)
         for j in done
         if j.get("lane") == "scout" and j.get("tool") in ("naabu", "nmap") and j.get("target") == target
     } & set(SWEEPS)
-    jobs = []
+    scout: list[tuple[str, str, dict[str, Any], str]] = []
     found = _unidentified(target, nodes, done)
     if found:
         more = f"; the other {len(found) - MAX_LISTED} wait for the next plan" if len(found) > MAX_LISTED else ""
         ports = "1 open port" if len(found) == 1 else f"{len(found)} open ports"
-        jobs.append(("scout.identify-services", "scout", "nmap", {"port_profile": "listed", "ports": found[:MAX_LISTED]}, f"{ports} found that no service scan has looked at{more}"))
+        scout.append(("scout.identify-services", "nmap", {"port_profile": "listed", "ports": found[:MAX_LISTED]}, f"{ports} found that no service scan has looked at{more}"))
     if not swept:
-        jobs.append(("scout.first-look", "scout", "naabu", {"port_profile": "top100"}, "no port scan of this target yet"))
+        scout.append(("scout.first-look", "naabu", {"port_profile": "top100"}, "no port scan of this target yet"))
     elif swept == {"top100"}:
-        jobs.append(("scout.wider-ports", "scout", "naabu", {"port_profile": "top1000"}, "only the top 100 ports have been scanned"))
-    return jobs
+        scout.append(("scout.wider-ports", "naabu", {"port_profile": "top1000"}, "only the top 100 ports have been scanned"))
+    jobs = [
+        {"rule": rule, "lane": "scout", "tool": tool, "profile": None, "mode": inputs["port_profile"], "inputs": inputs, "suffix": "", "why": why}
+        for rule, tool, inputs, why in scout
+    ]
+    return jobs + _web_jobs(target, done, nodes)
 
 
 # --- scoring and ranking ---------------------------------------------------------
@@ -461,25 +535,27 @@ def _rank(sc: dict[str, Any], done: list[dict[str, Any]], w: dict[str, Any], nod
     targets, skipped = _targets(sc)
     rows = []
     for target in targets:
-        for rule, lane, tool, inputs, why in _rule_jobs(target, done, nodes):
-            cost_key = f"{lane}/{tool}/{inputs['port_profile']}"
+        for job in _rule_jobs(target, done, nodes):
+            cost_key = f"{job['lane']}/{job['tool']}/{job['mode']}"
             if cost_key not in w["cost"]:
                 raise PlanError(f"no cost for {cost_key} in the weights; a job is never given a guessed cost")
             priority, factors = _score(target, sc, w)
             rows.append(
                 {
-                    "key": f"{cost_key}/{target}",
-                    "lane": lane,
-                    "tool": tool,
-                    "inputs": inputs,
+                    "key": f"{cost_key}/{target}{job['suffix']}",
+                    "lane": job["lane"],
+                    "tool": job["tool"],
+                    "inputs": job["inputs"],
                     "target": target,
                     "origin": "rule",
-                    "rule": rule,
-                    "why": why,
+                    "rule": job["rule"],
+                    "why": job["why"],
                     "factors": factors,
                     "priority": _text(priority),
                     "cost": w["cost"][cost_key],
                 }
+                # A rule names a profile only for a tool the catalog splits into profiles; the claim and the gate compare it.
+                | ({"profile": job["profile"]} if job["profile"] else {})
             )
     if proposals:
         rows += _advisor_rows(proposals, sc, w)
@@ -501,7 +577,7 @@ def _inputs(recorded: dict[str, Any]) -> dict[str, Any]:
         "done_sha256": _hash(recorded["done"]),
         "weights_sha256": _hash(recorded["weights"]),
         "advisor_proposals_sha256": _hash(recorded["advisor_proposals"]),
-        # No rule in scout-2 reads vulnerability data, so there is no snapshot to pin yet.
+        # No rule in web-1 reads vulnerability data, so there is no snapshot to pin yet.
         "knowledge_base": None,
     }
 

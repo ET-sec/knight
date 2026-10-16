@@ -19,8 +19,9 @@ def test_real_lab_scan_parses_to_one_open_port():
     [record] = parse.parse("nmap_xml_v1", FIXTURE.read_bytes())
     assert record["address"] == "172.18.0.2"
     assert (record["port"], record["protocol"], record["state"]) == (3000, "tcp", "open")
-    assert record["service_method"] == "table"
-    assert record["basis"] == {"state": "observed", "service": "inferred", "version": "inferred"}
+    # nmap's port table guessed ppp; its HTTP probe got an HTTP answer (test_the_lab_scan_reads_as_http_...).
+    assert record["service_method"] == "fingerprint"
+    assert record["basis"] == {"state": "observed", "service": "derived", "version": "inferred"}
     assert record["fingerprint_unmatched"] is True
 
 
@@ -142,3 +143,70 @@ def test_real_naabu_output_parses_to_one_open_port():
     # naabu v2.6.1, -scan-type c with every capability dropped, against a server on port 3000.
     data = (Path(__file__).parent / "fixtures" / "naabu" / "connect-scan.jsonl").read_bytes()
     assert parse.parse("naabu_json_v1", data) == [{"address": "172.21.0.2", "port": 3000, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}}]
+
+
+# --- HTTP from nmap's fingerprint and its TLS tunnel (rule set web-1 reads these) ------------
+
+
+def fingerprint(*responses: tuple[str, str], tls: bool = False) -> str:
+    """A servicefp attribute as nmap writes one: its header, then each probe's answer in nmap's escaped text."""
+    head = "SF-Port3000-TCP:V=7.98%I=7%D=10/13%Time=6ACE4C4A%P=aarch64-unknown-linux-gnu" + ("%T=SSL" if tls else "")
+    return head + "".join(f'%r({probe},{len(text):X},"{text}")' for probe, text in responses)
+
+
+def unmatched(fp: str, name: str = "ppp", method: str = "table") -> bytes:
+    from xml.sax.saxutils import quoteattr
+
+    return nmap(f'<port protocol="tcp" portid="3000"><state state="open" reason="syn-ack"/><service name="{name}" method="{method}" conf="3" servicefp={quoteattr(fp)}/></port>')
+
+
+def test_the_lab_scan_reads_as_http_because_nmaps_http_probe_got_an_http_answer():
+    # nmap matched no product, so it guessed ppp from its port table; its GetRequest probe got "HTTP/1.1 200 OK" back.
+    [record] = parse.parse("nmap_xml_v1", FIXTURE.read_bytes())
+    assert (record["service"], record["service_method"]) == ("http", "fingerprint")
+    assert record["basis"]["service"] == "derived"
+    assert record["fingerprint_unmatched"] is True and record["product"] is None
+
+
+@pytest.mark.parametrize("probe", ["GetRequest", "HTTPOptions", "FourOhFourRequest"])
+def test_any_of_nmaps_http_probes_answered_with_a_status_line_counts(probe):
+    [record] = parse.parse("nmap_xml_v1", unmatched(fingerprint((probe, r"HTTP/1\.0\x20404\x20Not\x20Found\r\n"))))
+    assert record["service"] == "http"
+
+
+def test_a_tls_fingerprint_reads_as_http_inside_tls():
+    [record] = parse.parse("nmap_xml_v1", unmatched(fingerprint(("GetRequest", r"HTTP/1\.1\x20200\x20OK\r\n"), tls=True)))
+    assert record["service"] == "ssl/http"
+
+
+@pytest.mark.parametrize(
+    "fp",
+    [
+        # Another probe's answer, even one that looks like HTTP, says nothing about an HTTP request.
+        fingerprint(("NULL", r"HTTP/1\.1\x20200\x20OK\r\n"), ("RTSPRequest", r"HTTP/1\.1\x20200\x20OK\r\n")),
+        # An answer to the HTTP probe that is not an HTTP status line.
+        fingerprint(("GetRequest", r"SSH-2\.0-OpenSSH_9\.6\r\n")),
+        fingerprint(("GetRequest", r"HTTP/2\x20200\r\n")),
+        fingerprint(("GetRequest", r"HTTP/1\.1\x20999\x20Odd\r\n")),
+        # A target that writes a probe name into its own answer: the text sits inside another probe's quotes.
+        fingerprint(("NULL", r'x%r(GetRequest,1C,\"HTTP/1\.1\x20200\x20OK')),
+        "",
+    ],
+)
+def test_nothing_else_reads_as_http(fp):
+    [record] = parse.parse("nmap_xml_v1", unmatched(fp))
+    assert (record["service"], record["service_method"]) == ("ppp", "table")
+
+
+def test_a_probed_service_keeps_nmaps_name_whatever_its_fingerprint_says():
+    [record] = parse.parse("nmap_xml_v1", unmatched(fingerprint(("GetRequest", r"HTTP/1\.1\x20200\x20OK\r\n")), name="rtsp", method="probed"))
+    assert (record["service"], record["service_method"]) == ("rtsp", "probed")
+
+
+def test_a_service_nmap_found_inside_tls_is_named_the_way_nmap_prints_it():
+    [record] = parse.parse("nmap_xml_v1", nmap(
+        '<port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="ssl" product="nginx" method="probed" conf="10"/></port>'
+    ))
+    assert record["service"] == "ssl/http"
+    [other] = parse.parse("nmap_xml_v1", nmap('<port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="none" method="probed"/></port>'))
+    assert other["service"] == "http"

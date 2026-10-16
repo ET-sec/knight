@@ -27,6 +27,18 @@ selector records as one of its inputs; `facts_sha256` leaves the evidence
 hashes out, so the same facts give the same hash even when two scans differ
 only in timestamps.
 
+A finished crawl adds a web app node for the origin it crawled (scheme, the
+call's target, the approved address and the port, all from the call, never
+from a page) and one page node per path it fetched. A page's ID is the hash
+of its path, so a path a target chose shapes no ID either. Page fields
+(status, content type, title, redirect, the Server and X-Powered-By headers,
+forms with their input names, query parameter names and script paths) are
+attributes the crawl parser already typed, cleaned, capped and kept on the
+origin; the build checks their shape again and refuses a record that breaks
+it, so no control character and no field past its cap reaches the planner.
+The web app lists the technologies its pages' headers name, as `inferred`,
+since a header is the target's word.
+
 The graph also lists the jobs already done: the lane, tool, canonical target
 and inputs of every finished call the chain vouches for, whether or not it
 found anything. The selector reads this list so a scan that found nothing is
@@ -42,6 +54,7 @@ import ipaddress
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qsl
 
 from knight import audit, parse, run
 
@@ -52,6 +65,14 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-z0-9_-]{1,64}")
 PROTOCOLS = ("tcp", "udp", "sctp")
 SERVICE_FIELDS = ("state", "reason", "service", "service_method", "product", "version", "conf", "fingerprint_unmatched", "basis")
+# The crawl profile's schemes and the defaults it fills when a call names none (profiles/web/scrapling.fetch.yaml).
+SCHEMES = ("http", "https")
+WEB_DEFAULTS = {"scheme": "http", "port": 80}
+PAGE_TEXT = ("content_type", "title", "location", "server", "powered_by")
+FORM_METHODS = ("get", "post", "put", "patch", "delete", "other")
+# Technologies one web app lists: header values are the target's word, so they are bounded like every list here.
+MAX_TECHNOLOGIES = 16
+TECH_HEADERS = {"server": "server", "powered_by": "x-powered-by"}
 
 
 class GraphError(Exception):
@@ -155,6 +176,73 @@ def _hash(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def origin(inputs: Any) -> tuple[str, int] | None:
+    """The scheme and port a crawl's inputs name, with the profile's defaults, or None when they name no origin."""
+    inputs = inputs if isinstance(inputs, dict) else {}
+    scheme, port = inputs.get("scheme", WEB_DEFAULTS["scheme"]), inputs.get("port", WEB_DEFAULTS["port"])
+    if scheme not in SCHEMES or type(port) is not int or not 1 <= port <= 65535:
+        return None
+    return scheme, port
+
+
+def _field(value: Any, name: str, what: str) -> str | None:
+    """A text field as the crawl parser left it: None, or text within the cap that holds no control character."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > parse.MAX_FIELD or parse.CONTROL.search(value):
+        raise GraphError(f"record {name} holds a page {what} that is not capped, cleaned text")
+    return value
+
+
+def _link(value: Any, name: str, what: str) -> str | None:
+    """A link a page holds, kept only on its own origin, as the crawl parser keeps it."""
+    text = _field(value, name, what)
+    if text is not None and parse._local(text) != text:
+        raise GraphError(f"record {name} holds a page {what} that names another place")
+    return text
+
+
+def _items(value: Any, name: str, what: str) -> list[Any]:
+    if not isinstance(value, list) or len(value) > parse.MAX_ITEMS:
+        raise GraphError(f"record {name} holds page {what} that are not a list of at most {parse.MAX_ITEMS}")
+    return value
+
+
+def _params(path: str) -> list[str]:
+    """The query parameter names in a page path, cleaned and capped like every field: names only, never values."""
+    query = path.partition("?")[2]
+    names = {parse.clean(k) for k, _ in parse_qsl(query, keep_blank_values=True)} if query else set()
+    return sorted(n for n in names if n)[: parse.MAX_ITEMS]
+
+
+def _page(page: Any, target: str, name: str) -> dict[str, Any]:
+    """One page record in the graph's form, or GraphError when its shape is not what the crawl parser writes."""
+    if not isinstance(page, dict):
+        raise GraphError(f"record {name} holds a page that is not a mapping")
+    if not isinstance(page.get("target"), str) or canonical_target(page["target"]) != target:
+        raise GraphError(f"record {name} holds a page for another target")
+    path, status = page.get("path"), page.get("status")
+    if not isinstance(path, str) or len(path) > parse.MAX_FIELD or not parse.PATH.fullmatch(path):
+        raise GraphError(f"record {name} holds a page whose path is not one absolute printable path")
+    if type(status) is not int or not 100 <= status <= 599:
+        raise GraphError(f"record {name} holds a page whose status is not an HTTP status")
+    forms = []
+    for f in _items(page.get("forms", []), name, "forms"):
+        if not isinstance(f, dict) or f.get("method") not in FORM_METHODS:
+            raise GraphError(f"record {name} holds a form that is not a mapping with a known method")
+        forms.append({"action": _link(f.get("action"), name, "form action"), "method": f["method"], "inputs": [_field(i, name, "form input") for i in _items(f.get("inputs", []), name, "form inputs")]})
+    basis = page.get("basis") if isinstance(page.get("basis"), dict) else {}
+    return {
+        "path": path,
+        "status": status,
+        **{k: (_link if k == "location" else _field)(page.get(k), name, k) for k in PAGE_TEXT},
+        "forms": forms,
+        "params": _params(path),
+        "scripts": [_link(x, name, "script") for x in _items(page.get("scripts", []), name, "scripts")],
+        "basis": {k: v for k, v in sorted(basis.items()) if isinstance(k, str) and v in ("observed", "derived", "inferred")},
+    }
+
+
 def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     """Build the engagement's graph. Raises GraphError rather than build from records it cannot trust.
 
@@ -180,6 +268,8 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
 
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
+    apps: dict[str, dict[str, Any]] = {}
+    pages: dict[str, dict[str, Any]] = {}
     sources: list[str] = []
     done: dict[str, dict[str, Any]] = {}
     for entry in entries:
@@ -190,6 +280,10 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
         name = data["record"]
         job = _done_job(body["call"], name)
         done[_hash(job)] = job
+        if body.get("pages") is not None:
+            _web(body, job, name, hosts, apps, pages)
+            if body["pages"]:
+                sources.append(data["record_sha256"])
         assets = body.get("assets")
         if assets is None:
             continue
@@ -232,7 +326,19 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
         edges.append({"from": s["host"], "to": s["id"], "kind": "exposes", "evidence": s["evidence"]})
         if s["state"] == "open":
             edges.append({"from": VANTAGE, "to": s["id"], "kind": "reaches", "evidence": s["evidence"]})
-    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services else []) + [hosts[k] for k in sorted(hosts)] + ordered
+    web = sorted(apps.values(), key=lambda a: (a["host"], a["address"], a["port"], a["scheme"]))
+    for a in web:
+        a["technologies"] = _technologies([p for p in pages.values() if p["web_app"] == a["id"]])
+        edges.append({"from": a["host"], "to": a["id"], "kind": "exposes", "evidence": a["evidence"]})
+        edges.append({"from": VANTAGE, "to": a["id"], "kind": "reaches", "evidence": a["evidence"]})
+        service = f"service:{a['host'][len('host:'):]}@{a['address']}:{a['port']}/tcp"
+        if service in services:
+            # The crawl spoke HTTP to a port a scan saw; both observations stand behind the edge.
+            edges.append({"from": service, "to": a["id"], "kind": "serves", "evidence": sorted({*services[service]["evidence"], *a["evidence"]})})
+    paged = sorted(pages.values(), key=lambda p: (p["web_app"], p["path"]))
+    for p in paged:
+        edges.append({"from": p["web_app"], "to": p["id"], "kind": "contains", "evidence": p["evidence"]})
+    nodes = ([{"id": VANTAGE, "kind": "vantage"}] if services or web else []) + [hosts[k] for k in sorted(hosts)] + ordered + web + paged
     facts = {"nodes": nodes, "edges": edges}
     bare = {k: [{f: v for f, v in item.items() if f != "evidence"} for item in items] for k, items in facts.items()}
     done_jobs = [done[k] for k in sorted(done, key=lambda k: (done[k]["target"], done[k]["lane"], done[k]["tool"], k))]
@@ -246,3 +352,43 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
         "sources": sorted(sources),
         "chain_head": head,
     }
+
+
+def _technologies(app_pages: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """What the Server and X-Powered-By headers of an app's pages name, once each, sorted, at most MAX_TECHNOLOGIES."""
+    seen = {(header, p[field]) for p in app_pages for field, header in TECH_HEADERS.items() if p.get(field)}
+    return [{"header": h, "value": v, "basis": "inferred"} for h, v in sorted(seen)[:MAX_TECHNOLOGIES]]
+
+
+def _web(body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, Any], apps: dict[str, Any], pages: dict[str, Any]) -> None:
+    """A finished crawl's pages as a web app node and page nodes. Raises GraphError on any record it cannot trust."""
+    found = body["pages"]
+    if not isinstance(found, list) or len(found) > parse.MAX_PAGES:
+        raise GraphError(f"record {name} holds pages that are not a list of at most {parse.MAX_PAGES}")
+    if not found:
+        return
+    if job["lane"] != "web":
+        raise GraphError(f"record {name} holds pages from the {job['lane']} lane; only the web lane crawls")
+    where = origin(job["inputs"])
+    if where is None:
+        raise GraphError(f"record {name} is a crawl whose inputs name no scheme from {list(SCHEMES)} and port")
+    evidence = _evidence(body.get("evidence_sha256"), name)
+    approved = body["call"].get("resolved_address")
+    address = _ip(approved) if isinstance(approved, str) else None
+    if address is None:
+        raise GraphError(f"record {name} holds pages but no address the gate approved for the crawl")
+    scheme, port = where
+    target = job["target"]
+    host_id = f"host:{target}"
+    host = hosts.setdefault(host_id, {"id": host_id, "kind": "host", "target": target, "addresses": [], "evidence": []})
+    host["addresses"] = sorted({*host["addresses"], address})
+    host["evidence"] = sorted({*host["evidence"], evidence})
+    app_id = f"web:{target}@{address}:{port}/{scheme}"
+    app = apps.setdefault(app_id, {"id": app_id, "kind": "web_app", "host": host_id, "address": address, "port": port, "scheme": scheme, "evidence": []})
+    app["evidence"] = sorted({*app["evidence"], evidence})
+    for item in found:
+        page = _page(item, target, name)
+        # The path is the target's text, so the ID holds its hash: 128 bits, no collision a target can search for.
+        page_id = f"page:{app_id}#{hashlib.sha256(page['path'].encode()).hexdigest()[:32]}"
+        old = pages.get(page_id, {})
+        pages[page_id] = {"id": page_id, "kind": "page", "web_app": app_id, **page, "evidence": sorted({*old.get("evidence", []), evidence})}

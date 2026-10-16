@@ -139,7 +139,9 @@
     "scout/naabu/top1000": 3,
     "scout/nmap/listed": 2,
     "scout/nmap/top100": 1,
-    "scout/nmap/top1000": 5
+    "scout/nmap/top1000": 5,
+    "web/scrapling/http": 4,
+    "web/scrapling/https": 4
    },
    "exploration_weight": "0.5",
    "recon_confidence": "1",

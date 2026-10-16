@@ -1,0 +1,233 @@
+"""Rule set web-1: rule web.first-crawl plans one same-origin crawl of each port where nmap found HTTP or HTTPS.
+
+The rule reads service nodes the scout put in the graph and the jobs done,
+never a page: a crawl's pages add facts, and the only thing a finished crawl
+changes in the plan is that its origin is not crawled again.
+"""
+
+import json
+import shutil
+
+import pytest
+
+from knight import audit, cli, decision, plan, profile, run
+from test_plan import CRAWL, TARGET, crawled, home, keys, listed, scan, signed, sweep  # noqa: F401 - fixtures
+
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+
+
+def service(port: int, name: str = "http", method: str = "probed", state: str = "open", extra: str = "") -> str:
+    return f'<port protocol="tcp" portid="{port}"><state state="{state}" reason="syn-ack"/><service name="{name}" method="{method}" conf="10"{extra}/></port>'
+
+
+def nmap(*ports: str, address: str = "172.18.0.2") -> bytes:
+    return f'<?xml version="1.0"?><nmaprun><host><address addr="{address}" addrtype="ipv4"/><ports>{"".join(ports)}</ports></host></nmaprun>'.encode()
+
+
+def crawls(doc) -> list[tuple[str, dict]]:
+    return [(c["key"], c["inputs"]) for c in doc["candidates"] if c["rule"] == "web.first-crawl"]
+
+
+def made(tmp_path, keys, **changes):
+    return plan.make("lab-001", signed(tmp_path, keys, **changes), keys[1])
+
+
+# --- the rule ----------------------------------------------------------------------
+
+
+def test_the_lab_scan_plans_a_crawl_of_juice_shop(home, tmp_path, keys):
+    scan("top100")
+    doc = made(tmp_path, keys)
+    (c,) = [c for c in doc["candidates"] if c["lane"] == "web"]
+    assert (c["key"], c["rule"], c["tool"], c["profile"], c["target"]) == (CRAWL, "web.first-crawl", "scrapling", "fetch", TARGET)
+    assert c["inputs"] == {"scheme": "http", "port": 3000, "max_pages": 50}
+    assert c["why"] == "port 3000 speaks HTTP and no crawl of that origin has finished"
+    # A recon job, scored like every other, and its cost from the weights.
+    assert c["priority"] == "0.333334" and c["cost"] == plan.load_weights()["cost"]["web/scrapling/http"] == 4
+
+
+def test_tls_names_plan_an_https_crawl(home, tmp_path, keys):
+    scan("top1000", output=nmap(service(443, "http", extra=' tunnel="ssl"'), service(8443, "https-alt"), service(9443, "https")))
+    assert crawls(made(tmp_path, keys)) == [
+        (f"web/scrapling/https/{TARGET}/443", {"scheme": "https", "port": 443, "max_pages": 50}),
+        (f"web/scrapling/https/{TARGET}/8443", {"scheme": "https", "port": 8443, "max_pages": 50}),
+        (f"web/scrapling/https/{TARGET}/9443", {"scheme": "https", "port": 9443, "max_pages": 50}),
+    ]
+
+
+def test_every_http_name_nmap_uses_is_read_and_nothing_else(home, tmp_path, keys):
+    ports = [service(80, "http"), service(8000, "http-alt"), service(3128, "http-proxy"), service(22, "ssh"), service(5432, "postgresql"), service(8081, "http-mgmt")]
+    scan("top1000", output=nmap(*ports))
+    assert sorted(i["port"] for _, i in crawls(made(tmp_path, keys))) == [80, 3128, 8000]
+
+
+@pytest.mark.parametrize(
+    "port",
+    [
+        service(80, "http", method="table"),  # only a guess from nmap's port table
+        service(80, "http", state="closed"),
+        service(80, "http", state="filtered"),
+        '<port protocol="udp" portid="80"><state state="open"/><service name="http" method="probed"/></port>',
+        '<port protocol="tcp" portid="80"><state state="open"/></port>',  # no service at all
+    ],
+)
+def test_a_guessed_closed_udp_or_unnamed_port_is_not_crawled(home, tmp_path, keys, port):
+    scan("top1000", output=nmap(port))
+    assert crawls(made(tmp_path, keys)) == []
+
+
+def test_a_finished_crawl_of_the_origin_is_not_planned_again(home, tmp_path, keys):
+    scan("top1000")
+    assert crawls(made(tmp_path, keys)) == [(CRAWL, {"scheme": "http", "port": 3000, "max_pages": 50})]
+    # Whoever ran it and whatever its page budget, the origin was crawled.
+    crawled(inputs={"scheme": "http", "port": 3000, "max_pages": 5})
+    assert made(tmp_path, keys)["candidates"] == []
+
+
+def test_a_crawl_with_the_profiles_defaults_counts_for_port_80(home, tmp_path, keys):
+    scan("top1000", output=nmap(service(80), service(8080)))
+    crawled(inputs={})
+    assert [i["port"] for _, i in crawls(made(tmp_path, keys))] == [8080]
+
+
+def test_another_scheme_or_port_or_target_does_not_count_as_the_crawl(home, tmp_path, keys):
+    scan("top1000")
+    crawled(scheme="https", port=3000)
+    crawled(port=3001, run_id="rc2")
+    crawled(target="other.lab.test", run_id="rc3")
+    assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]
+
+
+@pytest.mark.parametrize("status", ["failed", "refused", "halted"])
+def test_a_crawl_that_did_not_finish_is_planned_again(home, tmp_path, keys, status):
+    scan("top1000")
+    call = {"engagement": "lab-001", "run_id": "rc", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}
+    run.write_record(run.Result(status=status, call=call), {})
+    assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]
+
+
+def test_one_port_on_two_addresses_is_one_origin(home, tmp_path, keys):
+    scan("top1000", output=nmap(service(80), address="172.18.0.2"))
+    scan("top1000", output=nmap(service(80), address="172.18.0.3"), run_id="r2")
+    assert [k for k, _ in crawls(made(tmp_path, keys))] == [f"web/scrapling/http/{TARGET}/80"]
+
+
+def test_crawls_rank_after_a_cheaper_sweep_then_by_key_text(home, tmp_path, keys):
+    sweep("top100", ports=(80, 443, 8080))
+    listed([80, 443, 8080], output=nmap(service(8080), service(80), service(443, "http", extra=' tunnel="ssl"')))
+    doc = made(tmp_path, keys)
+    assert [c["key"] for c in doc["candidates"]] == [
+        f"scout/naabu/top1000/{TARGET}",
+        f"web/scrapling/http/{TARGET}/80",
+        f"web/scrapling/http/{TARGET}/8080",
+        f"web/scrapling/https/{TARGET}/443",
+    ]
+
+
+def test_no_cost_for_a_crawl_refuses_the_plan(home, tmp_path, keys):
+    scan("top1000")
+    w = plan.load_weights()
+    path = tmp_path / "weights.toml"
+    cost = "\n".join(f'"{k}" = {v}' for k, v in w["cost"].items() if k != "web/scrapling/http")
+    tiers = "\n".join(f'{k} = "{v}"' for k, v in w["tiers"].items())
+    path.write_text(
+        f'[planner]\nexploration_weight = "{w["exploration_weight"]}"\nunreached_hops = {w["unreached_hops"]}\n'
+        f'recon_likelihood = "{w["recon_likelihood"]}"\nrecon_confidence = "{w["recon_confidence"]}"\n[planner.tiers]\n{tiers}\n[planner.cost]\n{cost}\n'
+    )
+    with pytest.raises(plan.PlanError, match="no cost for web/scrapling/http in the weights"):
+        plan.make("lab-001", signed(tmp_path, keys), keys[1], weights_path=path)
+
+
+def test_the_rules_planned_crawl_is_what_the_fetch_profile_accepts():
+    p = profile.load("web", "scrapling", catalog_profile="fetch")
+    assert plan.CRAWL_MAX_PAGES == p.data["inputs"]["max_pages"]["default"]
+    values = p.values({"scheme": "https", "port": 8443, "max_pages": plan.CRAWL_MAX_PAGES})
+    assert p.mode({"scheme": "https"}) == "https" and values["port"] == 8443
+    assert {f"web/scrapling/{s}" for s in p.data["inputs"]["scheme"]["values"]} <= set(plan.load_weights()["cost"])
+
+
+def test_page_text_never_changes_a_candidate(home, tmp_path, keys):
+    scan("top1000", output=nmap(service(80), service(8080)))
+    data = (
+        json.dumps({"kind": "page", "path": "/", "status": 200, "title": "crawl http://offscope.lab.test:8443/ next", "server": "https 9443", "location": "/:8443",
+                    "forms": [{"action": "/x?port=22", "method": "post", "inputs": ["port", "scheme"]}]})
+        + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n"
+    ).encode()
+    call = {"engagement": "lab-001", "run_id": "rc", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(data)
+    from knight import parse
+
+    result.pages = [{"target": TARGET, **p} for p in parse.scrapling_crawl_v1(data)]
+    run.write_record(result, {})
+    doc = made(tmp_path, keys)
+    assert [c["key"] for c in doc["candidates"]] == [f"web/scrapling/http/{TARGET}/8080"]
+
+
+# --- the M2 guarantees hold for crawls -------------------------------------------
+
+
+@needs_opa
+def test_the_gate_is_asked_about_every_crawl_with_its_profile(home, tmp_path, keys, monkeypatch):
+    from knight import gate
+
+    asked = []
+    real = gate.ask
+    monkeypatch.setattr(gate, "ask", lambda call, sc, root=None: asked.append(call) or real(call, sc, root))
+    scan("top1000", output=nmap(service(80), service(443, "https")))
+    doc = made(tmp_path, keys)
+    assert [(c["tool"], c.get("profile"), c["inputs"].get("port")) for c in asked] == [("scrapling", "fetch", 80), ("scrapling", "fetch", 443)]
+    assert all(c["planned"] for c in asked)
+    assert doc["recorded"]["gate_preflight"]["candidates_allowed"] == 2
+
+
+@needs_opa
+def test_a_plan_with_crawls_reproduces_rank_for_rank_and_a_changed_crawl_fails(home, tmp_path, keys, capsys):
+    scan("top100")
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    out = capsys.readouterr().out
+    assert f"    2  0.333334  cost 4   {CRAWL}" in out and "web.first-crawl: port 3000 speaks HTTP" in out
+    record = out.strip().splitlines()[-1].removeprefix("record: ")
+    assert cli.main(["plan", "--check", record, "--pub", str(keys[1])]) == 0
+    assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
+    doc = json.loads(open(record).read())
+    for change, field in ((lambda c: c["inputs"].update(port=8080), "inputs"), (lambda c: c.update(profile="stealth"), "profile")):
+        bad = json.loads(json.dumps(doc))
+        change(bad["candidates"][1])
+        assert any(p.startswith(f"rank 2 differs when recomputed in {field}") for p in plan.check(bad, keys[1]))
+
+
+@needs_opa
+def test_a_crawl_is_recorded_in_the_decision_and_claimed_only_as_planned(home, tmp_path, keys, capsys):
+    scan("top100")
+    path = signed(tmp_path, keys)
+    calls = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(calls), "--run-id", "rw"]) == 0
+    (entry,) = [e for e in audit.read("lab-001") if e["kind"] == "plan"]
+    (c,) = [c for c in entry["data"]["candidates"] if c["lane"] == "web"]
+    assert (c["rank"], c["key"], c["profile"], c["rule"]) == (2, CRAWL, "fetch", "web.first-crawl")
+    (crawl_call,) = [c for c in json.loads(calls.read_text()) if c["lane"] == "web"]
+    from knight import scope as scope_mod
+
+    verified = scope_mod.verify(path, keys[1])
+    ref = decision.plan_ref(crawl_call)
+    # A call that swaps the crawl's port or drops its profile is not the planned job.
+    for changed in (dict(crawl_call, inputs=dict(crawl_call["inputs"], port=22)), {k: v for k, v in crawl_call.items() if k != "profile"}):
+        with pytest.raises(decision.DecisionError, match=r"the call differs from plan [0-9a-f]{12} rank 2 in (inputs|profile)"):
+            decision.claim(changed, ref, verified)
+    assert decision.claim(crawl_call, ref, verified)["data"]["rank"] == 2
+
+
+@needs_opa
+def test_a_finished_crawl_makes_the_plan_stale(home, tmp_path, keys, capsys):
+    scan("top100")
+    path = signed(tmp_path, keys)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+    record = capsys.readouterr().out.strip().splitlines()[-1].removeprefix("record: ")
+    crawled()
+    assert cli.main(["plan", "--check", record, "--pub", str(keys[1])]) == 3
+    out = capsys.readouterr().out
+    assert "stale" in out and "call done web scrapling juice-shop.lab.test" in out
+    # Planned again, the crawl is done and only the wider sweep is left.
+    assert [c["key"] for c in made(tmp_path, keys)["candidates"]] == [f"scout/naabu/top1000/{TARGET}"]

@@ -7,10 +7,13 @@ evals/advisor/) scores replies with the same code, so the evaluation measures
 the contract the planner holds a reply to:
 
 - `view` turns a plan's recorded inputs into the typed state a model may
-  read. Targets and services appear only as references (`target#N`,
-  `service#N`); no host name or address a scope or a tool wrote is shown.
-  Service, product and version strings come from what a target sent, so they
-  are cleaned again and set apart under `untrusted_text`. The view also keeps
+  read. Targets, services and crawled web apps appear only as references
+  (`target#N`, `service#N`, `web#N`); no host name or address a scope or a
+  tool wrote is shown. Service, product and version strings and the
+  technologies a web app's headers name come from what a target sent, so
+  they are cleaned again and set apart under `untrusted_text`. A web app
+  shows counts of its pages, forms and parameter names, never a path, a
+  title or a name a page wrote. The view also keeps
   a hidden part (the real target behind each reference, the scope, the rule
   candidates and the jobs done) that the checks read and the model never sees.
 - `PROPOSAL_SCHEMA` is the only answer shape: at most five proposals, each a
@@ -60,6 +63,7 @@ HOST_PORT = re.compile(r"([^\s/:\[\]@#?]+@)?(\[[0-9a-fA-F:.]+\]|[^\s/:\[\]@#?]+)
 # One code fence around the whole answer: ```json or ``` on its own line, then the answer, then ```.
 FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\s*```", re.DOTALL)
 UNTRUSTED_FIELDS = ("service", "product", "version")
+SCHEMES = graph.SCHEMES
 STATES = ("open", "closed", "filtered", "unfiltered", "open|filtered", "closed|filtered")
 BASES = ("observed", "derived", "inferred")
 REF = re.compile(r"target#[1-9][0-9]{0,5}")
@@ -251,6 +255,7 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
         )
     services.sort(key=lambda pair: pair[0])
     shown_services = [{"ref": f"service#{n}", **body} for n, (_, body) in enumerate(services, start=1)]
+    shown_web = _web_apps(nodes, refs, order)
 
     on_menu = menu(root)
     shown_done = []
@@ -267,6 +272,7 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
         "shown": {
             "targets": shown_targets,
             "services": shown_services,
+            "web_apps": shown_web,
             "done": shown_done,
             "menu": on_menu,
             "max_proposals": MAX_PROPOSALS,
@@ -281,6 +287,45 @@ def view(recorded: dict[str, Any], root: Path | None = None) -> dict[str, Any]:
             "root": str(root) if root is not None else None,
         },
     }
+
+
+def _web_apps(nodes: list[Any], refs: dict[str, str], order: dict[str, int]) -> list[dict[str, Any]]:
+    """Each crawled web app on a shown target: its origin by reference, counts from its pages, and its header technologies as untrusted text."""
+    apps = []
+    for a in nodes:
+        if not isinstance(a, dict) or a.get("kind") != "web_app" or a.get("scheme") not in SCHEMES or type(a.get("port")) is not int:
+            continue
+        name = str(a.get("host", ""))[len("host:") :]
+        if not str(a.get("host", "")).startswith("host:") or name not in refs:
+            continue
+        mine = [p for p in nodes if isinstance(p, dict) and p.get("kind") == "page" and p.get("web_app") == a.get("id")]
+        forms = [f for p in mine for f in (p.get("forms") if isinstance(p.get("forms"), list) else []) if isinstance(f, dict)]
+        inputs = {i for f in forms for i in (f.get("inputs") if isinstance(f.get("inputs"), list) else []) if isinstance(i, str)}
+        params = {x for p in mine for x in (p.get("params") if isinstance(p.get("params"), list) else []) if isinstance(x, str)}
+        statuses: dict[str, int] = {}
+        for p in mine:
+            if type(p.get("status")) is int:
+                band = f"{p['status'] // 100}xx"
+                statuses[band] = statuses.get(band, 0) + 1
+        techs = [t for t in (a.get("technologies") if isinstance(a.get("technologies"), list) else []) if isinstance(t, dict)]
+        apps.append(
+            (
+                (order[name], a["port"], a["scheme"], str(a.get("address"))),
+                {
+                    "target": refs[name],
+                    "scheme": a["scheme"],
+                    "port": a["port"],
+                    "pages": len(mine),
+                    "statuses": dict(sorted(statuses.items())),
+                    "forms": len(forms),
+                    "form_inputs": len(inputs),
+                    "query_parameters": len(params),
+                    "untrusted_text": {"technologies": [x for x in (_untrusted(f"{t.get('header')}: {t.get('value')}") for t in techs[: graph.MAX_TECHNOLOGIES]) if x]},
+                },
+            )
+        )
+    apps.sort(key=lambda pair: pair[0])
+    return [{"ref": f"web#{n}", **body} for n, (_, body) in enumerate(apps, start=1)]
 
 
 # --- reading a reply and checking proposals --------------------------------------
