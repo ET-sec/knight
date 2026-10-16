@@ -316,20 +316,25 @@ def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedP
         raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
 
 
-def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str) -> str:
+def resolver(prof: profile.Profile) -> profile.Profile:
+    """The profile whose list scan resolves names for this one: its own, or the scout lane's nmap."""
+    return prof if "resolve_argv" in prof.data else profile.load("scout", "nmap")
+
+
+def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str, image: str | None = None) -> str:
     """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target.
 
-    A profile without its own resolve step resolves with the scout lane's nmap list scan.
+    A profile without its own resolve step resolves with the scout lane's nmap list scan. `image` is the
+    resolver's image when the caller already built or found it.
     """
     if gate.is_ip_literal(target):
         return target
-    if "resolve_argv" not in prof.data:
-        prof = profile.load("scout", "nmap")
+    prof = resolver(prof)
     if network == guard.EGRESS_NETWORK:
         guard.ensure_egress_network()
     name = f"knight-resolve-{secrets.token_hex(4)}"
-    # Resolving uses the scout profile's pinned image or a build that already ran before the gate.
-    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement), name, 60)
+    # execute() passes the image it built or found before any claim, so resolving never starts a build.
+    proc = _container(container_argv(prof, prof.resolve_argv(target), network, name, run_id, engagement, image=image), name, 60)
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
         raise RunError(f"cannot resolve {target!r} on the {network} network")
@@ -454,10 +459,16 @@ def execute(
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
+        # A hostname is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
+        # step of its own), and nmap is built from a folder too, so that image is ready here as well.
         try:
             image = prof.image
+            resolve_image = None
+            if not gate.is_ip_literal(call["target"]):
+                found = resolver(prof)
+                resolve_image = image if found is prof else found.image
             guard.ensure_image()
-        except (images.ImageError, guard.GuardError) as exc:
+        except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
             return refuse([str(exc)])
         extra["image"] = image
         try:
@@ -488,7 +499,7 @@ def execute(
                     return refuse([f"{prof.tool_class} class work needs a rootless runtime: {runtime.detail}"])
                 extra["rootful_override"] = True
         try:
-            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"])
+            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image)
         except RunError as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address

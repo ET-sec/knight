@@ -151,8 +151,10 @@ def test_runnable_looks_in_every_lane(monkeypatch):
 def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
     cli.main(["tools", "list"])
     lines = capsys.readouterr().out.splitlines()
+    playwright = next(i for i, l in enumerate(lines) if l.startswith("playwright "))
+    assert "wrapped by" not in lines[playwright]
     nmap = next(i for i, l in enumerate(lines) if l.startswith("nmap "))
-    assert "wrapped by" not in lines[nmap]
+    assert "wrapped by nmap/" in lines[nmap]
     burp = next(i for i, l in enumerate(lines) if l.startswith("burp "))
     assert lines[burp + 1].strip() == "runs as: nothing yet (no profile file)"
 
@@ -248,7 +250,9 @@ def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    assert calls == ["crawler"] and "knight-crawler:1" in docker.calls[-1]
+    # The crawler's own image and nmap's, whose list scan resolves the crawl's hostname: each once.
+    assert calls == ["crawler", "nmap"] and "knight-crawler:1" in docker.calls[-1]
+    assert "-sL" in docker.calls[0] and "knight-nmap:2" in docker.calls[0]
 
     def broken(folder, root=None):
         raise images.ImageError("no")
@@ -340,12 +344,39 @@ def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(ve
 
 def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker, allow_all, monkeypatch):
     order = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: order.append("build") or "knight-crawler:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: order.append(f"build {folder}") or f"knight-{folder}:x")
     monkeypatch.setattr(run.gate, "ask", lambda call, s: order.append("gate") or run.gate.Decision(True, []))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    assert order[:2] == ["gate", "build"] and order.count("build") == 1
+    assert order[:3] == ["gate", "build crawler", "build nmap"] and len(order) == 4  # the second gate check, after resolving
+
+
+def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified, home, docker, allow_all, monkeypatch):
+    # A crawl of a hostname resolves it with nmap's list scan, and nmap is built from nmap/ too: that build
+    # happens with the crawler's, before any claim, and a failure starts nothing.
+    claims = []
+    monkeypatch.setattr(run.decision, "claim", lambda *a, **k: claims.append(a))
+
+    def nmap_breaks(folder, root=None):
+        if folder == "nmap":
+            raise images.ImageError("cannot build nmap: no network")
+        return f"knight-{folder}:x"
+
+    monkeypatch.setattr(run.images, "ensure", nmap_breaks)
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["cannot build nmap: no network"]
+    assert docker.calls == [] and docker.guards == [] and claims == []
+    assert json.loads(result.record.read_text())["image"] == "build:crawler"
+
+
+def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_all, monkeypatch):
+    built = []
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: built.append(folder) or f"knight-{folder}:x")
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL, target="172.18.0.2"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert built == ["crawler"] and not any("-sL" in c for c in docker.calls)
 
 
 def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):

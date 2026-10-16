@@ -70,6 +70,8 @@ def docker(monkeypatch):
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    # nmap and naabu are built from folders in the repository; here no image is built at all.
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
 
     return seen
 

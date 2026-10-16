@@ -97,6 +97,8 @@ def docker(monkeypatch):
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    # nmap and naabu are built from folders in the repository; here no image is built at all.
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
 
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
     return fake
@@ -105,11 +107,27 @@ def docker(monkeypatch):
 # --- profiles -----------------------------------------------------------------
 
 
-def test_nmap_profile_is_pinned_and_never_resolves_names():
+def test_nmap_profile_is_built_by_knight_and_never_resolves_names():
     prof = profile.load("scout", "nmap")
-    assert "@sha256:" in prof.image
+    assert prof.data["build"] == "nmap" and "image" not in prof.data
     for argv in prof.data["argv_by_profile"].values():
         assert "-n" in argv and argv[-1] == "{resolved_ip}"
+
+
+def test_the_scout_images_are_built_from_the_releases_their_profiles_name():
+    # The upstream nmap and naabu images carried fixable Critical and High bugs, so Knight builds both itself.
+    nmap = profile.load("scout", "nmap").data
+    naabu = profile.load("scout", "naabu").data
+    assert naabu["build"] == "naabu" and "image" not in naabu
+    dockerfile = (ROOT / "nmap" / "Dockerfile").read_text()
+    assert f"https://nmap.org/dist/nmap-{nmap['version']}.tar.bz2" in dockerfile
+    assert "ADD --checksum=sha256:" in dockerfile
+    assert f"\tgithub.com/projectdiscovery/naabu/v2 v{naabu['version']} " in (ROOT / "naabu" / "go.mod").read_text()
+    for folder, binary in (("nmap", nmap["binary"]), ("naabu", naabu["binary"])):
+        text = (ROOT / folder / "Dockerfile").read_text()
+        # Every stage starts from an image pinned by digest, the tool runs as nobody, and from the profile's path.
+        assert all("@sha256:" in line for line in text.splitlines() if line.startswith("FROM "))
+        assert "USER 65534:65534" in text and f'ENTRYPOINT ["{binary}"]' in text
 
 
 def test_slot_values_cannot_become_flags():
@@ -136,7 +154,6 @@ def _write(tmp_path, data):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"image": "instrumentisto/nmap:latest"}, "not pinned"),
         ({"argv_by_profile": {"top100": ["nmap", "--script", "x", "{resolved_ip}"]}}, "forbidden flag"),
         ({"argv_by_profile": {"top100": ["nmap", "--script=x", "{resolved_ip}"]}}, "forbidden flag"),
         ({"argv_by_profile": {"top100": ["nmap", "{shell}"]}}, "unknown slot"),
@@ -149,6 +166,18 @@ def _write(tmp_path, data):
 def test_unsafe_profiles_are_refused(tmp_path, change, message):
     data = dict(profile.load("scout", "nmap").data, **change)
     with pytest.raises(profile.ProfileError, match=message):
+        profile.load("scout", "nmap", root=_write(tmp_path, data))
+
+
+def test_an_image_that_is_not_pinned_by_digest_is_refused(tmp_path):
+    data = {k: v for k, v in profile.load("scout", "nmap").data.items() if k != "build"}
+    with pytest.raises(profile.ProfileError, match="not pinned"):
+        profile.load("scout", "nmap", root=_write(tmp_path, dict(data, image="example.test/nmap:latest")))
+
+
+def test_a_profile_naming_both_an_image_and_a_build_is_refused(tmp_path):
+    data = dict(profile.load("scout", "nmap").data, image="example.test/nmap@sha256:" + "0" * 64)
+    with pytest.raises(profile.ProfileError, match="exactly one of image"):
         profile.load("scout", "nmap", root=_write(tmp_path, data))
 
 
@@ -204,7 +233,9 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     assert evidence.stat().st_mode & 0o077 == 0
     record = json.loads(result.record.read_text())
     assert record["call"]["resolved_address"] == "172.18.0.2"
-    assert record["image"].startswith("instrumentisto/nmap")
+    assert record["image"] == "knight-nmap:test"
+    # nmap resolves its own target, so its one image serves the list scan and the scan.
+    assert "knight-nmap:test" in resolve_cmd and "knight-nmap:test" in tool_cmd
     assert record["assets"][0]["target"] == "juice-shop.lab.test"
     assert run.assets("r1")[0]["port"] == 3000
 
@@ -359,6 +390,7 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
     stopped = []
     monkeypatch.setattr(run.guard, "stop", stopped.append)
     killed = []

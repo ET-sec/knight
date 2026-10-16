@@ -30,5 +30,6 @@ OPA status on 2026-10-13: Apache 2.0, a graduated CNCF project, latest release v
 ## Notes
 
 - Note, 2026-10-13: CI pins OPA 1.15.2 (`.github/workflows/ci.yml`), so that is the version the gate is tested on, not the v1.21.2 release cited above.
+- Note, 2026-10-16: CI now pins OPA 1.21.2, a security release (built with Go 1.27.2, and an encoded-slash mismatch in basic authorization policy input fixed). It came out on 2026-10-12, inside the 7-day cooldown; the owner approved taking it early on 2026-10-16.
 - Note, 2026-10-13: Knight's tests run with `opa test policy catalog` only; `conftest` is not used in the repository or in CI.
 - Note, 2026-10-13: the gate now canonicalizes targets itself (lowercase, trailing dot removed) and matches IP targets against scope entries as networks, so any spelling of an address matches. Each call must name exactly one host; ranges are scope-only. The gate also checks the authorization mode and the harness-verified scope signature, reads risk class per tool profile from `catalog/tools.yaml`, and accepts standing approvals from the signed scope ([architecture.md sections 21 and 25](../architecture.md)).

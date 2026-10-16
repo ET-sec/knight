@@ -12,7 +12,7 @@ Anything that changes over time is stored once, as data, and everything else rea
 |------|---------------|---------|
 | Tools, their lanes, risk class (per profile where a tool has profiles), status, origin, upstream, wrapper, license, last review date | `catalog/tools.yaml` | The policy gate; `knight tools list`; the repo checker, which also checks the lane names in `docs/tools/README.md` against it and that every profile of a current tool with profile files has its file |
 | How each tool runs: image or build folder, binary, typed inputs, argument templates, parser | `profiles/<lane>/<tool>.<profile>.yaml`, or `profiles/<lane>/<tool>.yaml` for a tool with no catalog profiles | The harness (`src/knight/profile.py`) |
-| Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`), each with a Dockerfile that pins its base by digest. Only `crawler/` has a lock file with hashes; `guard/` installs iptables from Alpine's package index with no version pins | `src/knight/images.py`, which tags each image by a hash over every file in its folder and stores the full hash in the image label `knight.src` |
+| Images Knight builds itself | One folder per image at the top of the repository (`crawler/`, `guard/`, `naabu/`, `nmap/`, `osint/`, `zap/`), each with a Dockerfile that pins its base by digest. `crawler/` has a lock file with hashes, `naabu/` pins its Go modules by hash in `go.sum`, `nmap/` pins its source tarball by SHA-256, and `guard/`, `naabu/` and `nmap/` install Alpine packages by exact version | `src/knight/images.py`, which tags each image by a hash over every file in its folder and stores the full hash in the image label `knight.src` |
 | Scope file format | [scope.md](scope.md) and `schemas/scope.schema.json` | The repo checker, which validates every example scope against the schema |
 | What an engagement may touch | `examples/scope/lab.yaml` for the lab, and each user's own scope | The policy tests (`opa test policy catalog examples/scope` loads the example at `data.scope`); the harness at runtime |
 | Policy rules | `policy/gate.rego` | The harness, through OPA |
@@ -78,9 +78,10 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `zap_alert_cap` | 5000 | `src/knight/parse.py` `MAX_ALERTS` |
 | `zap_path_cap` | 1024 | `src/knight/parse.py` `MAX_URL` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
-| `nmap_version` | 7.98 | `profiles/scout/nmap.yaml` `version` |
+| `nmap_version` | 7.992 | `profiles/scout/nmap.yaml` `version` |
+| `naabu_version` | 2.6.1 | `profiles/scout/naabu.yaml` `version` |
 | `juice_shop_version` | 20.3.0 | `lab/compose.yaml` |
-| `opa_version` | 1.15.2 | `.github/workflows/ci.yml` |
+| `opa_version` | 1.21.2 | `.github/workflows/ci.yml` |
 | `gitleaks_version` | 8.30.1 | `.github/workflows/ci.yml` |
 | `python_min` | 3.11 | `pyproject.toml` |
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
@@ -196,8 +197,8 @@ Files you will touch:
    [profiles/web/scrapling.fetch.yaml](../profiles/web/scrapling.fetch.yaml) takes `scheme` (enum `http` or `https`, the mode input), `port` and `max_pages` (int, 5 to 500, so the four discovery files and the home page always fit), has no `resolve_argv`, and declares `estimate: {requests_at_most: max_pages}`, because every request, the seeds included, counts against `max_pages` and a blocked request is never retried.
 
 3. **Image.**
-   - Pick one: a profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest, as nmap uses. `build` names one folder at the top of this repository holding a Dockerfile.
-   - What `build` does: Knight builds the folder and tags it `knight-<folder>:<first 16 hexadecimal characters of a hash over every file in the folder>`, so any change to the Dockerfile, a script or the lock file gives a new tag. The full hash goes in the image label `knight.src`. Before reusing a local image under that tag, Knight reads the label and rebuilds unless it carries the full hash, so a short-tag collision or an image someone tagged by hand never runs. The folder should pin its base image by digest and its packages by version and hash; `crawler/` does both, while `guard/` pins only its base and installs iptables from Alpine without version pins.
+   - Pick one: a profile names exactly one of `image` or `build`. `image` is an upstream image pinned by `sha256` digest. `build` names one folder at the top of this repository holding a Dockerfile.
+   - What `build` does: Knight builds the folder and tags it `knight-<folder>:<first 16 hexadecimal characters of a hash over every file in the folder>`, so any change to the Dockerfile, a script or the lock file gives a new tag. The full hash goes in the image label `knight.src`. Before reusing a local image under that tag, Knight reads the label and rebuilds unless it carries the full hash, so a short-tag collision or an image someone tagged by hand never runs. The folder should pin its base image by digest and its packages by version and hash; `crawler/` does both, `naabu/` and `nmap/` build their tool from source pinned by hash (Go modules in `go.sum`, the nmap tarball by SHA-256), and `guard/`, `naabu/` and `nmap/` pin Alpine packages by version, which Alpine cannot serve by hash. How to raise the naabu and nmap pins is in [tools/scout.md](tools/scout.md#built-images-and-their-pins).
    - What is refused: a folder without a Dockerfile, a folder that is itself a symbolic link, a folder holding a symbolic link, and a folder holding `__pycache__` or `.dockerignore`, because Docker would read files the hash leaves out. Delete cached bytecode before a build.
    - Scrapling builds from [crawler/](../crawler/README.md): the base is `python:3.12-slim-trixie` by digest, `requirements.txt` pins `scrapling[fetchers]==0.4.15` and every dependency with hashes and is installed with `--require-hashes`, then pip (the command and the package) and every shell (`sh`, `bash`, `dash`, `rbash`) are removed, and the image runs as user 65534. `scrapling[fetchers]` brings the playwright and patchright Python packages and their Node.js drivers, but no browser binaries.
    - Upgrading a release: change the version in `requirements.in`, run `uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt`, review the upstream changes, then run the crawler tests and the live lab test.

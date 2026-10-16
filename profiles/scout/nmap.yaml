@@ -2,16 +2,21 @@
 #
 # The harness fills only the {slots} below, each as a whole argument, so no
 # value can add a flag. {resolved_ip} is the address the harness resolved and
-# the gate approved; nmap never resolves names itself (-n). The image is the
-# upstream instrumentisto build, pinned by digest; change tag and digest
-# together.
+# the gate approved; nmap never resolves names itself (-n).
+#
+# Built by Knight from nmap/: nmap 7.992 compiled from nmap.org's signed
+# source tarball, pinned by SHA-256, on patched Alpine, running as nobody.
+# Only nmap itself is built. The instrumentisto image Knight ran before
+# stopped at 7.98 and carried fixable Critical and High bugs in its Alpine
+# packages. How to raise the pins is in docs/tools/scout.md.
 id: nmap.service_scan
 tool: nmap
 lane: scout
 class: recon
-image: instrumentisto/nmap:7.98-r2@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827
+build: nmap
 binary: /usr/bin/nmap
-version: "7.98"
+version: "7.992"
+upstream: https://nmap.org
 license: NPSL-0.95
 attack: [T1046, T1595.001]
 inputs:

@@ -1,0 +1,31 @@
+# naabu for the scout lane, built by Knight. ProjectDiscovery's own image
+# (projectdiscovery/naabu) ships old Alpine packages and a binary built with an
+# old Go, so a scan finds fixable Critical and High bugs in it even on the
+# newest release. This folder rebuilds the same naabu release from source.
+# Upstream: https://github.com/projectdiscovery/naabu (MIT).
+#
+# go.mod names the naabu release as a tool and go.sum pins every module by
+# hash; -mod=readonly refuses anything go.sum does not already list, and
+# GOTOOLCHAIN=local keeps Go from fetching another toolchain. go.mod also
+# raises golang.org/x/net past the release's own pin to pick up its fixes.
+# Bump naabu with `go get -tool github.com/projectdiscovery/naabu/v2/cmd/naabu@<tag>`
+# then `go mod tidy`, inside the builder image below. Dependabot (gomod)
+# proposes the same bumps.
+#
+# Both bases are pinned by the digest of their multi-platform index, so this
+# builds on arm64 and amd64. Alpine packages are pinned by version; Alpine
+# keeps only the newest build of each package in a release branch, so when a
+# fix lands the old version disappears, this build fails loudly, and the pin
+# is raised by hand (docs/tools/scout.md, "Built images and their pins").
+FROM golang:1.26.9-alpine3.24@sha256:3082400e369fa24d5fc60bca20edab3f6d604e0c5a690ec66b295eff4dd87ade AS build
+RUN ["apk", "add", "--no-cache", "build-base=0.5-r4", "libpcap-dev=1.10.7-r0"]
+WORKDIR /src
+COPY go.mod go.sum ./
+ENV CGO_ENABLED=1 GOFLAGS=-mod=readonly GOTOOLCHAIN=local
+RUN ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", "/out/naabu", "github.com/projectdiscovery/naabu/v2/cmd/naabu"]
+
+FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
+RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1"]
+COPY --from=build --chmod=0555 /out/naabu /usr/local/bin/naabu
+USER 65534:65534
+ENTRYPOINT ["/usr/local/bin/naabu"]

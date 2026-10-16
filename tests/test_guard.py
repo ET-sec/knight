@@ -5,13 +5,17 @@ import subprocess
 import pytest
 
 import livelab
-from knight import guard
+from knight import guard, profile
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running",
 )
-NMAP = "instrumentisto/nmap:7.98-r2@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827"
+
+
+def nmap_image() -> str:
+    """The nmap image Knight builds from nmap/, built on first use."""
+    return profile.load("scout", "nmap").image
 
 
 class Fake:
@@ -106,7 +110,7 @@ def test_no_docker(monkeypatch):
 def _scan(guard_name, address, ports):
     return subprocess.run(
         ["docker", "run", "--rm", "--network", f"container:{guard_name}", "--cap-drop", "ALL", "--user", "65534:65534",
-         "--read-only", "--entrypoint", "nmap", NMAP, "-n", "-Pn", "-sT", "-p", ports, "--max-retries", "0", "--host-timeout", "8s", address],
+         "--read-only", "--entrypoint", "nmap", nmap_image(), "-n", "-Pn", "-sT", "-p", ports, "--max-retries", "0", "--host-timeout", "8s", address],
         capture_output=True, text=True, check=False,
     ).stdout
 

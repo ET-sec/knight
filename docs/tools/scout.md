@@ -12,11 +12,11 @@ Coverage maps to MITRE Adversarial Tactics, Techniques, and Common Knowledge (AT
 
 ### nmap
 
-**What it does.** Port scanning and service and version detection. Knight runs nmap 7.98<!--fact:nmap_version-->, the version pinned by digest in [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml) (`instrumentisto/nmap:7.98-r2`). Version 7.991, released on 2026-08-06, is newer upstream and is not pinned yet [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
+**What it does.** Port scanning and service and version detection. Knight runs nmap 7.992<!--fact:nmap_version-->, which it builds itself from nmap.org's signed source in [nmap/](../../nmap/Dockerfile) (`build: nmap` in [profiles/scout/nmap.yaml](../../profiles/scout/nmap.yaml); see [Built images and their pins](#built-images-and-their-pins)). Version 7.992 came out on 2026-10-15; the owner approved pinning it inside the 7-day cooldown on 2026-10-16 [1]. Its Extensible Markup Language (XML) output (`-oX`) gives each `host` an `address` and `ports`; each `port` has `protocol` and `portid`, a `state`, and a `service` element with `name`, `product`, `version`, `method` and `conf`. `method` is `table` when the name was only looked up from the port number and `probed` when version detection confirmed it; `conf` runs from 1 to 10 [2].
 
 **Why this one.** It is the reference scanner, its XML output is stable and documented, and it tells Knight how sure it is about each service through `method` and `conf`, which maps straight onto Knight's basis labels. masscan and RustScan are faster but report open ports with no service detail, so they would still need nmap afterward.
 
-**License note.** nmap is under the Nmap Public Source License (NPSL) v0.95, not a standard open source license. It forbids use inside proprietary products, and its annotated text says that a program "designed specifically to execute Covered Software and parse the results" is covered [3][4]. A paid Nmap original equipment manufacturer (OEM) license exists for proprietary use [5]. Knight is Apache 2.0 open source and does not ship nmap inside its own package; the user's runner pulls an nmap image. Whether Knight's nmap adapter is itself covered by the NPSL has not been reviewed; it is listed as a known limit in [LIMITATIONS.md](../../LIMITATIONS.md). Anyone building a closed product or hosted service on Knight should read the NPSL and the OEM terms with counsel.
+**License note.** nmap is under the Nmap Public Source License (NPSL) v0.95, not a standard open source license. It forbids use inside proprietary products, and its annotated text says that a program "designed specifically to execute Covered Software and parse the results" is covered [3][4]. A paid Nmap original equipment manufacturer (OEM) license exists for proprietary use [5]. Knight is Apache 2.0 open source and does not ship nmap inside its own package or publish an nmap image; the user's machine builds the image from nmap.org's source. Whether Knight's nmap adapter is itself covered by the NPSL has not been reviewed; it is listed as a known limit in [LIMITATIONS.md](../../LIMITATIONS.md). Anyone building a closed product or hosted service on Knight should read the NPSL and the OEM terms with counsel.
 
 **Gate class.** `recon`.
 
@@ -47,17 +47,30 @@ When nmap matches no product, it names the port from its port table (`method="ta
 
 ### naabu
 
-**What it does.** Fast open port discovery, from ProjectDiscovery. Version 2.6.1 (2026-05-05), MIT License [24][25]. It finds which ports answer and leaves service and version detection to another tool; its documentation describes it as designed to be used with other tools.
+**What it does.** Fast open port discovery, from ProjectDiscovery. Version 2.6.1<!--fact:naabu_version--> (2026-05-05), MIT License [24][25]. It finds which ports answer and leaves service and version detection to another tool; its documentation describes it as designed to be used with other tools.
 
 **Why this one.** nmap's Nmap Public Source License is unusual and has not had legal review for Knight (see the nmap license note above), so the lane should not depend on nmap alone. naabu finds open ports and hands them to nmap for service detection, which also shortens nmap runs on wide port lists. It comes from the same maintainer as subfinder and dnsx, so output formats line up. If the NPSL question ever went against Knight, naabu would keep port discovery working while a service detection replacement was chosen.
 
 **Gate class.** `recon`, `status: current` in the catalog.
 
-**How it runs.** Profile [profiles/scout/naabu.yaml](../../profiles/scout/naabu.yaml), ProjectDiscovery's own image pinned by digest. A TCP connect scan (`-scan-type c`), so it needs no raw sockets in a rootless container; host discovery off (`-Pn`), update check off (`-duc`), at the scope's per-target rate. Every flag that reads or writes files, reaches a third party, runs nmap, or sends anything beyond a connect is forbidden in the profile.
+**How it runs.** Profile [profiles/scout/naabu.yaml](../../profiles/scout/naabu.yaml), in an image Knight builds from the same release's source in [naabu/](../../naabu/Dockerfile) (see [Built images and their pins](#built-images-and-their-pins)). A TCP connect scan (`-scan-type c`), so it needs no raw sockets in a rootless container; host discovery off (`-Pn`), update check off (`-duc`), at the scope's per-target rate. Every flag that reads or writes files, reaches a third party, runs nmap, or sends anything beyond a connect is forbidden in the profile.
 
 **Typed action and parsed fields.** In: `target_ref`, `port_profile` (`top100` or `top1000`, as for nmap). Parser `naabu_json_v1` reads one JSON line per open port and keeps only `address`, `port`, `protocol`, `state: open` and `basis: {state: observed}`, each port once. Rule `scout.identify-services` turns the ports found into the `ports` list of an nmap scan in `listed` mode (`-p` with exactly those ports), so nmap identifies services there and nowhere else. A sweep never erases what nmap recorded about a port: the graph keeps every field the sweep leaves out, unless the port's state changed, in which case nothing said about the old state carries over. Limits: a target that resolves to several addresses has its ports pooled by target, and the service scan runs at whichever address the target resolves to then, so a port found at one address may stay "service not identified yet" at that address. A port named in a finished service scan is not asked about again, even if a later sweep finds it open after nmap saw it closed; it then reads "service not identified yet".
 
 **Not planned (considered).** RustScan (GNU General Public License v3) finds open ports quickly but still calls nmap for service detection, so it removes nothing from the nmap dependency [26]. masscan (GNU Affero General Public License v3) scans at internet scale, which Knight does not need for one host per call [27].
+
+### Built images and their pins
+
+Knight builds the nmap and naabu images itself, from `nmap/` and `naabu/`, the same way it builds the crawler and ZAP images ([maintenance.md](../maintenance.md#attaching-a-tool)). The upstream images it ran before, `instrumentisto/nmap:7.98-r2` and `projectdiscovery/naabu:v2.6.1`, carried fixable Critical and High vulnerabilities in their Alpine packages and, for naabu, in the Go it was built with: Grype 0.120.1 found 55 in the nmap image and 103 in the naabu image on 2026-10-16, and none in either built image. Both builds run on Alpine 3.24 pinned by digest, install their Alpine packages by exact version, and run as user 65534. Only nmap itself is built from the nmap source (no Zenmap, Ndiff, Nping or Ncat).
+
+To raise a pin:
+
+- **naabu or its Go modules.** Inside the builder image named on the first `FROM` line of `naabu/Dockerfile`, in the `naabu/` folder, run `go get -tool github.com/projectdiscovery/naabu/v2/cmd/naabu@<tag>` and then `go mod tidy`, and commit `go.mod` and `go.sum`. The build uses `-mod=readonly`, so a module that `go.sum` does not list fails the build instead of being fetched. A dependency raised past naabu's own pin for a fix, such as `golang.org/x/net`, is raised the same way with `go get <module>@<version>`. Change `version` in the profile with the tag.
+- **nmap.** Download the new tarball and its `.asc` signature from nmap.org, check it with `gpg --verify nmap-<version>.tar.bz2.asc nmap-<version>.tar.bz2` against the Nmap Project Signing Key, then put the tarball's SHA-256 in the `ADD --checksum` line of `nmap/Dockerfile`, the version in the tarball name and the `cd` line, and the profile's `version`. `python scripts/facts.py --check` fails until all of them agree. Wait 7 days after a release before pinning it, unless the owner approves an earlier pin.
+- **The nmap patch.** 7.992 reads `errno` after `strtol` and `strtod` in its `--top-ports` and `--port-ratio` checks without clearing it first, so on Alpine's musl every value fails with "--top-ports should be an integer between 1 and 65535". `nmap/Dockerfile` clears `errno` before both calls with `sed`, and the build fails if the source stops matching, so the patch is removed once a release fixes it.
+- **Alpine packages.** Alpine keeps only the newest build of each package in a release branch, so when a fixed package lands the pinned version disappears and the build fails with an `apk` error naming it. Raise the pin to the version the error or `apk policy <package>` shows, in the builder and runtime stages alike. A new Alpine release means a new digest on every `FROM` line.
+
+After any change, `knight tools build` builds the new image, and the live lab tests (`KNIGHT_LAB_TESTS=1`) run it against Juice Shop under Knight's real flags.
 
 ### subfinder
 
@@ -122,7 +135,7 @@ tool: nmap
 lane: scout
 class: recon
 image: <registry>/knight-nmap@sha256:<digest>
-version: "7.98"
+version: "7.992"
 license: NPSL-0.95
 attack: [T1046, T1595.001]
 inputs:
@@ -143,7 +156,7 @@ evidence: [stdout_xml]
 To add or replace a tool:
 
 1. Write the profile with fixed arguments and typed slots only. List flags that must never appear under `forbidden_flags`.
-2. Pin the image by digest and record version and license.
+2. Pin the image by digest, or name a build folder in this repository that pins its own sources, and record version and license.
 3. Write the parser with a recorded fixture, plus malformed, oversized and hostile fixtures (for example a banner containing instructions or control characters) that it must reject or neutralize.
 4. Add or change the tool's entry in `catalog/tools.yaml`: `lanes: [scout]`, `class` (or `profiles` when modes differ in risk), `status`, `license`, `upstream` and `last_reviewed`. A new tool enters as `proposed`. `current` means the gate may allow it; `knight run` also needs its profile file, and today only nmap and the Scrapling fetch crawl have one, so the other current tools wait for theirs. The gate reads lanes and class from the catalog, so `policy/gate.rego` itself does not change ([maintenance.md](../maintenance.md)).
 5. Add policy tests to `policy/gate_test.rego`. The allow test passes only after the tool is promoted to `current`:

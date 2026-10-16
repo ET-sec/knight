@@ -207,11 +207,16 @@ facts:
     format: version
     source: {yaml: profiles/scout/nmap.yaml, path: version}
     copies:
-      - {file: profiles/scout/nmap.yaml, regex: 'instrumentisto/nmap:(\d+\.\d+)-'}
-      - {file: docs/tools/scout.md, regex: 'instrumentisto/nmap:(\d+\.\d+)-r'}
+      - {file: profiles/scout/nmap.yaml, regex: 'from nmap/: nmap (\S+) compiled'}
+      - {file: nmap/Dockerfile, regex: 'nmap-(\d+\.\d+)\b'}
       - {file: docs/tools/scout.md, regex: '^version: "(\S+)"$'}
     untagged:
       - 'runs nmap (\d+\.\d+)'
+  naabu_version:
+    format: version
+    source: {yaml: profiles/scout/naabu.yaml, path: version}
+    copies:
+      - {file: naabu/go.mod, regex: 'github\.com/projectdiscovery/naabu/v2 v(\S+) '}
   juice_shop_version:
     format: version
     source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}

@@ -18,6 +18,8 @@ def check(tmp_path, monkeypatch):
     (tmp_path / "crawler").mkdir()
     (tmp_path / "zap").mkdir()
     (tmp_path / "osint").mkdir()
+    (tmp_path / "naabu").mkdir()
+    (tmp_path / "nmap").mkdir()
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

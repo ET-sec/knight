@@ -194,7 +194,8 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert "runs as: scout/nmap" in out
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
-    assert rows["scrapling"]["builds"] == ["crawler"] and rows["nmap"]["builds"] == []
+    assert rows["scrapling"]["builds"] == ["crawler"] and rows["nmap"]["builds"] == ["nmap"] and rows["naabu"]["builds"] == ["naabu"]
+    assert rows["nmap"]["wrapper"] == "nmap/" and rows["naabu"]["wrapper"] == "naabu/"
     assert rows["mcp-fuzz"]["origin"] == "in_house"
     assert rows["crtsh"]["builds"] == ["osint"] and rows["crtsh"]["runnable"] == ["osint/crtsh"]
 
@@ -204,7 +205,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once.
-    assert built == ["crawler", "guard", "osint", "zap"]
+    assert built == ["crawler", "guard", "naabu", "nmap", "osint", "zap"]
     assert "crawler: knight-crawler:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])

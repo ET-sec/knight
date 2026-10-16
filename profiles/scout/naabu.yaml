@@ -5,14 +5,19 @@
 # the {slots} below, each as a whole argument. {resolved_ip} is the address
 # the harness resolved and the gate approved. The scan is a TCP connect scan
 # (-scan-type c), which works without raw sockets under rootless containers;
-# host discovery is skipped (-Pn) and the update check is off (-duc). The image
-# is ProjectDiscovery's own, pinned by its multi-platform index digest; change
-# tag and digest together.
+# host discovery is skipped (-Pn) and the update check is off (-duc).
+#
+# Built by Knight from naabu/: the same naabu release compiled from source
+# with a current Go on patched Alpine, every Go module pinned by hash in
+# go.sum, running as nobody. ProjectDiscovery's own image carried fixable
+# Critical and High bugs in its Alpine packages and in the Go it was built
+# with, even on the newest release. How to raise the pins is in
+# docs/tools/scout.md.
 id: naabu.port_discovery
 tool: naabu
 lane: scout
 class: recon
-image: projectdiscovery/naabu:v2.6.1@sha256:0b7efcd6eb4bf7be2c5cfb2bbfe091a132df0e442e549267bca818a4cef15ea4
+build: naabu
 binary: /usr/local/bin/naabu
 version: "2.6.1"
 license: MIT
