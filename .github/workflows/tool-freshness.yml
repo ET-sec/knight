@@ -1,0 +1,78 @@
+name: tool-freshness
+
+# Daily: find every pinned image and tool version (scripts/pins.py), compare
+# each with upstream, scan each pinned image with Grype for Critical and High
+# vulnerabilities that have a fix, and keep one issue titled "Tool freshness"
+# current. It never changes a pin and never merges anything: a bump is a pull
+# request that the lab tests and a human review (docs/tool-freshness.md).
+on:
+  schedule:
+    - cron: "41 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: tool-freshness
+  cancel-in-progress: false
+
+jobs:
+  # Reads registries, GitHub releases and the vulnerability database, and runs
+  # the scanner, so it holds a read-only token and writes nothing but an artifact.
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read # check out the repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: pip install --require-hashes -r scripts/requirements.txt
+      - name: Install Grype (version and checksum pinned)
+        env:
+          VERSION: 0.120.1
+          SHA256: 0a9ee97ef5ae2ee953b0a80098105052e846cdbe319a57d808b519c33cd1343d
+        run: |
+          curl -sSLo grype.tgz "https://github.com/anchore/grype/releases/download/v${VERSION}/grype_${VERSION}_linux_amd64.tar.gz"
+          echo "${SHA256}  grype.tgz" | sha256sum -c -
+          tar -xzf grype.tgz grype
+      - name: Find every pin, compare it with upstream, scan each pinned image
+        env:
+          # Read-only, for the GitHub release lookups; the script does not hand it to the scanner.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/tool_freshness.py check --grype ./grype --out freshness
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freshness
+          path: freshness/
+          retention-days: 14
+          if-no-files-found: error
+
+  # The only job that can write, and only to issues. It runs no third-party
+  # code: it re-renders the report and calls gh.
+  issue:
+    name: issue
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the script that renders the issue
+      issues: write # open, edit, reopen, comment on and close the one tracking issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freshness
+          path: freshness
+      - name: Open, update or close the one "Tool freshness" issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: python3 scripts/tool_freshness.py issue --report freshness/report.json

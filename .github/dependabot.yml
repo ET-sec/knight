@@ -1,4 +1,8 @@
 version: 2
+# Every update waits out a 7-day cooldown and arrives as a pull request that the
+# lab tests in CI and a human reviews. Nothing merges itself (docs/tool-freshness.md).
+# The image pins inside profiles/*.yaml are not a format Dependabot reads; the
+# daily tool-freshness workflow covers them.
 updates:
   - package-ecosystem: github-actions
     directory: /
@@ -8,11 +12,24 @@ updates:
     directory: /scripts
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+  # The crawler's lock file, compiled from requirements.in with hashes (crawler/README.md).
+  - package-ecosystem: pip
+    directory: /crawler
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
   - package-ecosystem: docker-compose
     directory: /lab
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+  # One line per folder with a Dockerfile. A new build folder (zap/, osint/) is one more line here.
+  - package-ecosystem: docker
+    directories:
+      - /crawler
+      - /guard
+      - /lab/lure
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }

@@ -1,0 +1,17 @@
+on: push
+jobs:
+  a:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: open-policy-agent/setup-opa@0000000000000000000000000000000000000000 # v2
+        with:
+          version: 1.15.2
+      - name: Install a checked binary
+        env:
+          VERSION: 8.30.1
+          SHA256: 1111111111111111111111111111111111111111111111111111111111111111
+        run: curl -sSLo t.tgz "https://github.com/example/checked/releases/download/v${VERSION}/checked_${VERSION}_linux_x64.tar.gz"
+      - name: Install an unchecked binary
+        env:
+          VERSION: 0.9.0
+        run: curl -sSLo u.tgz "https://github.com/example/unchecked/releases/download/v${VERSION}/unchecked.tar.gz"

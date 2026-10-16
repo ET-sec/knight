@@ -29,6 +29,7 @@ from knight.schema import validate  # noqa: E402  the checker and the harness sh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import facts  # noqa: E402
+import pins  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = [p for p in ROOT.rglob("*.md") if "node_modules" not in p.parts]
@@ -609,6 +610,13 @@ def check_workflows(errors: list[str]) -> None:
                 errors.append(f"{rel(path)}:{n}: '{m.group(1)}' is not pinned to a commit SHA")
 
 
+def check_pins(errors: list[str]) -> None:
+    """Every image a profile, a Dockerfile or a compose file names is pinned by digest, and every
+    release binary a workflow downloads is checked by SHA-256 (scripts/pins.py finds them)."""
+    for pin in pins.unpinned(pins.discover(ROOT)):
+        errors.append(f"{pin.file}:{pin.line}: {pin.ref} is {pin.problem}; pin it so the tool freshness check and the lab test what runs")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -633,6 +641,7 @@ def main() -> int:
     check_models(errors)
     check_benchmark_suites(warnings)
     check_workflows(errors)
+    check_pins(errors)
     for w in warnings:
         print("warning:", w)
     for e in errors:

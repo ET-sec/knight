@@ -1,0 +1,11 @@
+services:
+  target:
+    image: registry.example.test:5000/team/target:v1.0.0@sha256:3333333333333333333333333333333333333333333333333333333333333333
+  loose:
+    image: example/loose-target:latest
+  local-build:
+    build: lure
+    image: lab-lure:local
+  local-only:
+    image: lab-lure:local
+    pull_policy: never

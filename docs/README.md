@@ -40,6 +40,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [threats/](threats/README.md) | Threats by industry, MCP compromise, attacks on AI agents |
 | [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
 | [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
+| [tool-freshness.md](tool-freshness.md) | How stale pins and known vulnerabilities in pinned tools are found, and how an update reaches `main` with no automatic merge |
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
 | [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
