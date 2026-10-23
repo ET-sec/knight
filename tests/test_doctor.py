@@ -105,7 +105,49 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "docker", "rootless", "lab_health", "state_dir", "passkeys"):
+    for name in ("python", "opa", "gate_tests", "docker", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
-    assert [c.name for c in doctor.run_all()][-1] == "passkeys"
+    assert [c.name for c in doctor.run_all()][-1] == "re_runtimes"
     assert doctor.run_all(tmp_path / "k")[-1].name == "signing key"
+
+
+INST = {"status": "Running", "dir": "/x/knight-re", "hostAgentPID": 4242, "config": {}}
+
+
+@pytest.fixture
+def confined(monkeypatch):
+    """A knight-re that passes every check; each test breaks one."""
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.confine, "instance", lambda: INST)
+    for name in ("config_problems", "host_agent_problems", "profile_problems", "master_problems",
+                 "listener_problems", "log_problems"):
+        monkeypatch.setattr(doctor.confine, name, lambda *a, **k: [])
+    monkeypatch.setattr(doctor.confine, "host_agent_profile", lambda inst: "run")
+    monkeypatch.setattr(doctor.confine, "guest_alive", lambda inst: True)
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: False)
+    monkeypatch.setattr(doctor.confine, "filevault_on", lambda: True)
+    return monkeypatch
+
+
+def test_a_confined_knight_re_is_ok(confined):
+    assert doctor.re_vm() == doctor.Check("knight-re", doctor.OK, doctor.RE_VM_OK)
+
+
+@pytest.mark.parametrize(("name", "value", "phrase"), [
+    ("config_problems", ["host folders are mounted"], "mounted"),
+    ("host_agent_problems", ["process 4242 is not this instance's limactl host agent"], "not this instance's"),
+    ("host_agent_profile", "none", "not sandboxed"),
+    ("host_agent_profile", "build", "build profile"),
+    ("host_agent_profile", "unknown", "cannot be identified"),
+    ("profile_problems", ["it can start a shell"], "start a shell"),
+    ("master_problems", ["Lima's ssh master (pid 7) is not under the run profile"], "ssh master"),
+    ("listener_problems", ["the host agent listens on TCP 127.0.0.1:17890 (LISTEN)"], "17890"),
+    ("log_problems", ["the instance logs hold 2048 MiB"], "2048 MiB"),
+    ("guest_alive", False, "does not answer"),
+    ("docker_desktop_vm_running", True, "Docker Desktop"),
+    ("filevault_on", False, "FileVault"),
+])
+def test_every_broken_check_fails_knight_re(confined, name, value, phrase):
+    confined.setattr(doctor.confine, name, lambda *a, **k: value)
+    check = doctor.re_vm()
+    assert check.status == doctor.FAIL and phrase in check.detail, check

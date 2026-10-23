@@ -25,6 +25,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0017](0017-model-providers-and-advisor.md) | Model providers by mode with a local default (Ollama for solo, vLLM for team and enterprise), pinned models, a recommended local model list Knight never downloads on its own, rule-based Skeptic and Defender notes, and `knight plan --estimate` | Accepted, design only |
 | [0018](0018-osint-lane.md) | An organization-level OSINT lane: typed subjects with no person type, sources and subjects listed in the signed scope, personal data redacted at parse time, no breach data, verifying a found secret is a never-auto step, findings stay candidates until signed into scope | Accepted, design only |
 | [0019](0019-finding-record.md) | One finding record with a stable id; a finding starts as a candidate from a scanner, only the verifier makes it verified after a second tool reproduces it, and the verifier or the signed tester of record drops it, with state read from the audit chain | Proposed, partly built |
+| [0020](0020-knight-re-confined-vm.md) | Artifact calls run only in knight-re, a Knight-only Lima VM confined from the Mac's side: a macOS sandbox profile around the whole limactl tree, two layers against guest listeners, doctor checks the live host agent, recreated never repaired | Proposed, slice 3.1 built |
 
 ## Format
 

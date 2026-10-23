@@ -50,10 +50,12 @@ jobs:
   # Every live test against the real lab on a clean runner: the lab, real
   # nmap scans behind the egress guard, the audit chain, parallel runs, a
   # timed halt, the M1 exit test and the M2 exit test against the hostile
-  # lure, decoy and sink. Docker is preinstalled on the runner.
+  # lure, decoy and sink, then gVisor's own kernel, capabilities and limits
+  # (the same tests run on the Mac against knight-re). Docker is
+  # preinstalled on the runner; runsc is added beside runc, which stays the default.
   lab:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,11 +67,28 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Install gVisor runsc on systrap (release and checksum pinned)
+        env:
+          RELEASE: 20261019.0
+          SHA512: 7cbc2aeeee809dcccfb40e612504a1b76f2c119790cee59e482f7b35428cccc4f71705e7e322442d07d1f7d29b5d9e72e31319fc3088d6dcbec9fc7c1f0d8881
+        run: |
+          curl -sSLo gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${RELEASE}/x86_64/gvisor.tar.bz2"
+          echo "${SHA512}  gvisor.tar.bz2" | sha512sum -c -
+          tar -xjf gvisor.tar.bz2 runsc
+          sudo install -m 0755 runsc /usr/bin/runsc
+          sudo /usr/bin/runsc install -- --platform=systrap
+          sudo systemctl restart docker
+          rm -f gvisor.tar.bz2 runsc
       - name: Live tests against the bundled lab, including the M1 and M2 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
         run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py
+      - name: gVisor runtime tests
+        env:
+          PYTHONPATH: src
+          KNIGHT_RUNSC_TESTS: "1"
+        run: python -m pytest -q -rs tests/test_runsc.py
       - name: Take the lab down
         if: always()
         run: docker compose -p knight-lab -f lab/compose.yaml --profile injection down --remove-orphans

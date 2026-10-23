@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from knight import approval, lab, passkey
+from knight import approval, confine, lab, passkey
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -144,8 +144,81 @@ def passkeys() -> Check:
     return Check("passkeys", OK, "none enrolled; optional, knight approver add sets one up, Knight works fully without it, and nothing about you leaves this machine")
 
 
+def _re_instance() -> tuple[dict | None, Check | None]:
+    """The knight-re instance when it is running, or the check that says why it cannot be used."""
+    if sys.platform != "darwin":
+        return None, Check("knight-re", OK, "not macOS; artifact calls need the knight-re VM, which is built for macOS hosts")
+    try:
+        inst = confine.instance()
+    except confine.ConfineError as exc:
+        return None, Check("knight-re", WARN, f"{exc}; artifact calls are refused until knight-re runs")
+    if inst is None:
+        return None, Check("knight-re", WARN, "not created; vm/knight-re.sh create, build, then start (artifact calls are refused until then)")
+    problems = confine.config_problems(inst)
+    if problems:
+        return None, Check("knight-re", FAIL, "; ".join(problems))
+    if inst.get("status") != "Running":
+        return None, Check("knight-re", WARN, f"{inst.get('status', 'unknown').lower()}; vm/knight-re.sh start runs it confined")
+    return inst, None
+
+
+RE_VM_OK = ("basis confined_vm: no mounts, no forwards, one listener (SSH on 127.0.0.1), no agent, "
+            "no IP route, no DNS, no home files, clean environment, guest alive, FileVault on")
+
+
+def re_vm() -> Check:
+    """The VM artifact calls run in: no mounts or forwards, its host agent under the run sandbox profile (basis confined_vm).
+
+    Checks the live host agent as well as the config: the 2026-10-23 escape hunt found
+    a forward open while the config check passed.
+    """
+    inst, early = _re_instance()
+    if early is not None:
+        return early
+    assert inst is not None
+    try:
+        problems = confine.host_agent_problems(inst)
+        if problems:
+            return Check("knight-re", FAIL, "; ".join(problems))
+        profile = confine.host_agent_profile(inst)
+    except confine.ConfineError as exc:
+        return Check("knight-re", FAIL, str(exc))
+    if profile != "run":
+        why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
+               "build": "it runs under the build profile, which allows the internet; restart it with vm/knight-re.sh start"}
+        return Check("knight-re", FAIL, why.get(profile, "the host agent's sandbox profile cannot be identified"))
+    problems = (confine.profile_problems(inst) + confine.master_problems(inst)
+                + confine.listener_problems(inst) + confine.log_problems(inst))
+    if problems:
+        return Check("knight-re", FAIL, "; ".join(problems) + "; restart it with vm/knight-re.sh start")
+    if not confine.guest_alive(inst):
+        return Check("knight-re", FAIL, "limactl says it runs but the guest does not answer; vm/knight-re.sh stop, then start")
+    if confine.docker_desktop_vm_running():
+        return Check("knight-re", FAIL, "Docker Desktop's VM runs beside knight-re; quit it (both do not fit in memory)")
+    if confine.filevault_on() is not True:
+        return Check("knight-re", FAIL, "FileVault is not on; artifact calls need it")
+    return Check("knight-re", OK, RE_VM_OK)
+
+
+def re_runtimes() -> Check:
+    """The runtimes inside knight-re: runc and runsc, runsc on systrap with no flag that drops limits."""
+    inst, early = _re_instance()
+    if early is not None:
+        return Check("re runtimes", early.status if early.status != FAIL else WARN, "skipped: knight-re is not usable")
+    assert inst is not None
+    try:
+        info = confine.docker_info(inst)
+    except confine.ConfineError as exc:
+        return Check("re runtimes", FAIL, str(exc))
+    problems = confine.runtime_problems(info)
+    names = sorted(n for n in (info.get("Runtimes") or {}) if n in ("runc", "runsc"))
+    if problems:
+        return Check("re runtimes", FAIL, "; ".join(problems))
+    return Check("re runtimes", OK, f"[{', '.join(names)}], runsc systrap, logs off, docker {info.get('ServerVersion', 'unknown')}")
+
+
 def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, rootless, lab_health, state_dir, passkeys]
+    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
     if key is not None:
         checks.append(lambda: signing_key(key))
     return [check() for check in checks]

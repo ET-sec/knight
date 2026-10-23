@@ -1,0 +1,13 @@
+(version 1)
+; knight-re build phase: packages may download, but the host's own services may not be reached.
+; sandbox-common.sb adds the rest: no listeners, no exec, no home files, no outside sockets.
+(allow default)
+(import (string-append (param "VM_DIR") "/sandbox-common.sb"))
+(deny network-outbound (remote ip "localhost:*"))
+; Lima's SSH forwarder on the pinned port, TCP only.
+(allow network-outbound (remote tcp "localhost:60022"))
+; apt resolves names through the servers vm/knight-re.yaml names, over plain IP, so
+; mDNSResponder's socket stays denied in this phase too (sandbox-common.sb).
+; Marker: vm/knight-re.sh creates run.marker and build.marker in the resolved instance folder;
+; doctor asks sandbox_check which of the two this process may not read, which names the loaded profile.
+(deny file-read* (literal (string-append (param "INSTANCE_DIR") "/build.marker")))
