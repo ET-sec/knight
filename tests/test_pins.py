@@ -213,7 +213,9 @@ def test_check_repo_fails_on_a_profile_image_without_a_digest(tmp_path, monkeypa
     assert errors == []
     nmap = root / "profiles" / "scout" / "nmap.yaml"
     text = nmap.read_text()
-    nmap.write_text(text.replace(text.split("image: ", 1)[1].split("\n", 1)[0], "instrumentisto/nmap:7.98-r2"))
+    # Knight builds nmap now, so the old tag-only image pin is planted in place of the build line.
+    assert "\nbuild: nmap\n" in text
+    nmap.write_text(text.replace("\nbuild: nmap\n", "\nimage: instrumentisto/nmap:7.98-r2\n"))
     check_repo.check_pins(errors)
     assert len(errors) == 1
     assert errors[0].startswith("profiles/scout/nmap.yaml:")

@@ -22,6 +22,11 @@ updates:
     directory: /crawler
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
+  # naabu is built from source against this module file (naabu/Dockerfile).
+  - package-ecosystem: gomod
+    directory: /naabu
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: weekly }
@@ -38,6 +43,8 @@ updates:
       - /crawler
       - /guard
       - /lab/lure
+      - /naabu
+      - /nmap
       - /osint
       - /zap
     schedule: { interval: weekly }
