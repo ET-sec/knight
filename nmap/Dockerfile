@@ -20,7 +20,7 @@
 # (docs/tools/scout.md, "Built images and their pins").
 FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6 AS build
 RUN apk add --no-cache build-base=0.5-r4 linux-headers=7.0.0-r1 libpcap-dev=1.10.7-r0 \
-      openssl-dev=3.5.9-r0 libssh2-dev=1.11.1-r3 zlib-dev=1.3.2-r1
+      openssl-dev=3.5.9-r0 libssh2-dev=1.11.1-r4 zlib-dev=1.3.2-r1
 ADD --checksum=sha256:0c12660eddbf7eabeff6996cb0c044a4eadf2bb0c6fbcb340d6cf72b1caee402 \
     https://nmap.org/dist/nmap-7.992.tar.bz2 /src/nmap.tar.bz2
 WORKDIR /src
@@ -43,7 +43,7 @@ RUN tar -xjf nmap.tar.bz2 && cd nmap-7.992 \
  && strip /out/usr/bin/nmap
 
 FROM alpine:3.24.2@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
-RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r3", \
+RUN ["apk", "add", "--no-cache", "--upgrade", "libpcap=1.10.7-r0", "libssh2=1.11.1-r4", \
      "libcrypto3=3.5.9-r0", "libssl3=3.5.9-r0", "zlib=1.3.2-r1", "libstdc++=15.2.0-r5", "libgcc=15.2.0-r5"]
 COPY --from=build /out/usr/bin/nmap /usr/bin/nmap
 COPY --from=build /out/usr/share/nmap /usr/share/nmap
