@@ -69,11 +69,13 @@ jobs:
       - run: pip install --require-hashes -r requirements-dev.txt
       - name: Install gVisor runsc on systrap (release and checksum pinned)
         env:
-          RELEASE: "20261019.0"
-          SHA512: 7cbc2aeeee809dcccfb40e612504a1b76f2c119790cee59e482f7b35428cccc4f71705e7e322442d07d1f7d29b5d9e72e31319fc3088d6dcbec9fc7c1f0d8881
+          # gVisor's GitHub release carries the same archive as its storage bucket (same SHA-256 and SHA-512),
+          # and a GitHub release is what the tool freshness check can follow.
+          RELEASE: release-20261019.0
+          SHA256: 1298e8ed9c3fee900f00d2ea96ec2d79d80ed93f2175812f29b7e7da718041a3
         run: |
-          curl -sSLo gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${RELEASE}/x86_64/gvisor.tar.bz2"
-          echo "${SHA512}  gvisor.tar.bz2" | sha512sum -c -
+          curl -sSLo gvisor.tar.bz2 "https://github.com/google/gvisor/releases/download/${RELEASE}/gvisor-x86_64.tar.bz2"
+          echo "${SHA256}  gvisor.tar.bz2" | sha256sum -c -
           # runsc and its sidecars from the pinned archive; never an unpinned download.
           sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
           sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap

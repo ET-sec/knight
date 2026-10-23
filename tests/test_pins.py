@@ -119,6 +119,14 @@ def test_a_download_takes_its_version_from_the_url_not_from_VERSION(tree):
     assert (grype.version, grype.pinned) == ("0.100.0", True)
 
 
+def test_a_release_tag_with_a_word_before_its_version_is_a_fixed_version():
+    run = ('curl -sSLo g.tbz "https://github.com/google/gvisor/releases/download/${VERSION}/gvisor-x86_64.tar.bz2"\n'
+           'echo "${SHA256}  g.tbz" | sha256sum -c -\n')
+    found, _ = pins.download_pins("ci.yml", run, 0, run, {"VERSION": "release-20261019.0", "SHA256": "1" * 64})
+    assert [(p.name, p.upstream, p.version, p.problem) for p in found] == [
+        ("gvisor", "google/gvisor", "release-20261019.0", "")]
+
+
 def test_a_bare_arg_in_a_stage_keeps_the_global_default(tmp_path):
     (tmp_path / "b").mkdir()
     (tmp_path / "b" / "Dockerfile").write_text(

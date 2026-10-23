@@ -51,7 +51,8 @@ URL = re.compile(r"https?://[^\s\"']+")
 # A checksum check in the same run: sha256sum -c, or shasum -a 256 -c, either flag spelled long or short.
 CHECKSUM = re.compile(r"\bsha256sum\b[^\n;&|]*\s(?:-c|--check)\b"
                       r"|\bshasum\b(?=[^\n;&|]*\s(?:-a\s*|--algorithm[ =])256\b)[^\n;&|]*\s(?:-c|--check)\b")
-FIXED_VERSION = re.compile(r"^v?\d+(\.\d+)*$")
+# A fixed version: 1.2.3, v1.2.3, or a word and a hyphen before it, as in gVisor's release-20261019.0.
+FIXED_VERSION = re.compile(r"^(?:v|[a-z]+-)?\d+(\.\d+)*$")
 VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 # Setup actions that install a tool at the version given in `with: version:`, and where that tool is released.
 SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}

@@ -13,7 +13,7 @@ Acronyms used in this file: continuous integration (CI), Open Policy Agent (OPA)
 | Node packages in `package.json` | Dependabot | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Base images in the Dockerfiles of `crawler/`, `guard/`, `lab/lure/`, `osint/` and `zap/` | Dependabot (`docker`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
 | Juice Shop in `lab/compose.yaml` | Dependabot (`docker-compose`) | Weekly, 7<!--fact:dependabot_cooldown_days--> day cooldown |
-| Every pin above, plus the upstream images in `profiles/*/*.yaml` and the release binaries the workflows download (OPA, gitleaks, Grype), and the image each build folder builds | The tool freshness workflow | Daily |
+| Every pin above, plus the upstream images in `profiles/*/*.yaml` and the release binaries the workflows download (OPA, gitleaks, Grype, gVisor's runsc), and the image each build folder builds | The tool freshness workflow | Daily |
 
 Dependabot cannot read a tool profile, so the image pins in `profiles/` are watched only by the tool freshness workflow. It reads every pin again, including the ones Dependabot covers, so one issue shows the whole picture.
 

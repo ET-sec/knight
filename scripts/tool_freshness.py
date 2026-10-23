@@ -74,7 +74,7 @@ MANIFEST_TYPES = (
     "application/vnd.docker.distribution.manifest.v2+json",
 )
 ACCEPT = ", ".join(INDEX_TYPES + MANIFEST_TYPES)
-TAG = re.compile(r"^(?P<prefix>[A-Za-z]*?)(?P<num>\d+(?:\.\d+)*)(?:-r(?P<rev>\d+))?(?P<suffix>(?:-[A-Za-z][\w.-]*)?)$")
+TAG = re.compile(r"^(?P<prefix>(?:[A-Za-z]+-)?[A-Za-z]*?)(?P<num>\d+(?:\.\d+)*)(?:-r(?P<rev>\d+))?(?P<suffix>(?:-[A-Za-z][\w.-]*)?)$")
 SAFE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~%/?#=&:+-]*)?$")
 # An advisory id safe to put in link text as it is: CVE-, GHSA-, ALAS2-, ALAS2023- and the like.
 ADVISORY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9._:-]+$")
