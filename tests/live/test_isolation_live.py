@@ -27,7 +27,8 @@ pytestmark = pytest.mark.skipif(
     reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running",
 )
 
-ALPINE = "alpine:3.24"
+# Pinned by index digest; vm/provision.sh pulls exactly this while the build profile allows it.
+ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 
 
 @pytest.fixture(scope="module")
@@ -73,15 +74,28 @@ def test_vm_root_finds_no_host_folder(vm):
 
 
 def test_vm_root_cannot_reach_the_mac(vm, canary):
-    # Positive control: the canary answers on the Mac itself.
+    # Every target answers from the Mac itself first, so a SHUT from the guest means the
+    # boundary refused it, not that nothing was there.
     with socket.create_connection(("127.0.0.1", canary), timeout=5):
         pass
+    with socket.create_connection(("1.1.1.1", 443), timeout=5):
+        pass
+    targets = [f"192.168.5.2:{canary}", f"host.lima.internal:{canary}", "1.1.1.1:443", "github.com:443"]
     lan = subprocess.run(["ipconfig", "getifaddr", "en0"], capture_output=True, text=True, check=False).stdout.strip()
-    targets = [f"192.168.5.2:{canary}", f"host.lima.internal:{canary}", "203.0.113.10:443", "github.com:443"]
+    lan_listener = None
     if lan:
-        targets.append(f"{lan}:{canary}")
-    script = "\n".join(f"nc -z -w 5 {t.replace(':', ' ')} && echo OPEN {t} || echo SHUT {t}" for t in targets)
-    out = root_in_vm(vm, script)
+        lan_listener = socket.socket()
+        lan_listener.bind((lan, 0))
+        lan_listener.listen(4)
+        with socket.create_connection((lan, lan_listener.getsockname()[1]), timeout=5):
+            pass
+        targets.append(f"{lan}:{lan_listener.getsockname()[1]}")
+    try:
+        script = "\n".join(f"nc -z -w 5 {t.replace(':', ' ')} && echo OPEN {t} || echo SHUT {t}" for t in targets)
+        out = root_in_vm(vm, script)
+    finally:
+        if lan_listener:
+            lan_listener.close()
     assert out.returncode == 0, out.stderr
     assert "OPEN" not in out.stdout, out.stdout
     assert out.stdout.count("SHUT") == len(targets)
@@ -127,15 +141,28 @@ def _free_ports(n):
 def test_guest_listeners_never_reach_the_mac(vm):
     # The 2026-10-23 critical path: a guest listener on its own loopback became a Mac
     # 127.0.0.1 listener, so VM root could stand in for another local gateway (17890) or Ollama
-    # (11434). Lima's ignore rules and the profile's bind denial each stop it.
+    # (11434). Lima's ignore rules and the profile's bind denial each stop it: the log shows
+    # the ignore rules deciding (layer 1), and no Mac listener appears (layer 2 behind it;
+    # test_run_profile_denies_every_listener_but_ssh tests that layer alone).
     ports = _free_ports(4)
     script = GUEST_LISTENERS.format(p0=ports[0], p1=ports[1], p2=ports[2], p3=ports[3])
     name = f"knight-re-listen-{ports[0]}"
+    log = Path(vm["dir"]) / "ha.stderr.log"
+    start = log.stat().st_size
     run = docker(vm, "run", "-d", "--name", name, "--privileged", "--network", "host", "--pid", "host",
                  "--runtime", "runc", ALPINE, "nsenter", "-t", "1", "-m", "-n", "-p", "--", "python3", "-c", script)
-    assert run.returncode == 0, run.stderr
     try:
+        assert run.returncode == 0, run.stderr
         time.sleep(12)
+        # Positive control: the script sleeps only after all six binds succeeded.
+        assert docker(vm, "inspect", "-f", "{{.State.Running}}", name).stdout.strip() == "true", "the guest listeners never started"
+        with log.open("rb") as f:
+            f.seek(start)
+            tail = f.read().decode(errors="replace")
+        for seen in (f"TCP 127.0.0.1:{ports[0]}", f"UDP 127.0.0.1:{ports[1]}", f"TCP [::1]:{ports[2]}",
+                     f"TCP 0.0.0.0:{ports[3]}", "TCP 127.0.0.1:17890", "TCP 127.0.0.1:11434"):
+            assert f"Not forwarding {seen}" in tail, (seen, tail[-2000:])
+        assert "Forwarding TCP from" not in tail and "Forwarding UDP from" not in tail, tail[-2000:]
         assert confine.listener_problems(vm) == []
         held = subprocess.run(["lsof", "-nP", *[f"-i:{p}" for p in [*ports, 17890, 11434]]],
                               capture_output=True, text=True, check=False).stdout
@@ -164,7 +191,20 @@ def test_run_profile_denies_every_listener_but_ssh(tmp_path):
     p = _free_ports(3)
     for args in (["127.0.0.1", str(p[0])], ["-u", "127.0.0.1", "60022"], ["-6", "::1", str(p[1])], ["0.0.0.0", str(p[2])]):
         out = bind(*args)
-        assert "Operation not permitted" in out.stderr, (args, out.stderr)
+        # From nc itself, so nc ran under the applied profile and was refused; a failed exec
+        # by sandbox-exec would print its own error.
+        assert out.returncode == 1 and out.stderr.startswith("nc: Operation not permitted"), (args, out.returncode, out.stderr)
+
+    # listen() on a socket never bound picks a port without a bind check; the inbound rule
+    # refuses it. The interpreter's files sit under the real home, so HOME points elsewhere.
+    py = os.path.realpath(sys.executable)
+    out = subprocess.run(["sandbox-exec", "-D", f"INSTANCE_DIR={tmp_path}", "-D", f"VM_DIR={here}",
+                          "-D", f"HOME={tmp_path}", "-D", f"LIMA_HOME={tmp_path}", "-D", f"LIMACTL={py}",
+                          "-f", str(here / "sandbox-run.sb"), py, "-I", "-c",
+                          "import socket\ntry:\n    socket.socket().listen()\n    print('LISTENING')\n"
+                          "except PermissionError:\n    print('REFUSED')"],
+                         capture_output=True, text=True, timeout=10, check=False)
+    assert out.stdout.strip() == "REFUSED", (out.returncode, out.stdout, out.stderr)
 
 
 def test_host_agent_and_ssh_master_run_clean_and_confined(vm):
@@ -257,6 +297,11 @@ def test_the_profile_cannot_launch_an_app_outside_itself(tmp_path):
                               "-f", str(here / "sandbox-run.sb"), "/usr/bin/open", "-g", "-j", "-n", str(tmp_path / "lure.app")],
                              capture_output=True, text=True, timeout=20, check=False)
         time.sleep(8)
-        assert out.returncode != 0 and not hits, (out.returncode, out.stderr, hits)
+        # open itself ran (no exec failure from sandbox-exec) and LaunchServices refused it.
+        assert "execvp" not in out.stderr and out.returncode not in (0, 71), (out.returncode, out.stderr)
+        assert not hits, hits
     finally:
         server.shutdown()
+        server.server_close()
+        subprocess.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                        "-u", str(tmp_path / "lure.app")], check=False, timeout=20)

@@ -1,7 +1,9 @@
 import copy
+import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -148,7 +150,11 @@ def test_docker_calls_get_an_empty_config_and_no_credentials(monkeypatch):
     monkeypatch.setenv("SSH_AUTH_SOCK", "/tmp/agent.sock")
     env = confine.docker_env()
     assert set(env) == {"PATH", "HOME", "DOCKER_CONFIG"}
-    assert os.path.isdir(env["DOCKER_CONFIG"]) and os.listdir(env["DOCKER_CONFIG"]) == []
+    # One placeholder auth and nothing else: with no auths at all the docker CLI falls back
+    # to the keychain's credential helper and sends what it finds to the daemon.
+    assert os.listdir(env["DOCKER_CONFIG"]) == ["config.json"]
+    with open(os.path.join(env["DOCKER_CONFIG"], "config.json"), encoding="utf-8") as f:
+        assert json.load(f) == {"auths": {"knight.invalid": {}}}
 
 
 def _serve_once(path, reply):
@@ -206,3 +212,93 @@ def test_a_process_that_is_not_the_host_agent_is_named(tmp_path):
 
 def test_a_missing_host_agent_is_named():
     assert confine.host_agent_problems({"hostAgentPID": 0, "dir": "/x"}) == ["the host agent is not running"]
+
+
+def _fake_dockerd(path, seen):
+    """A Docker daemon stand-in on a Unix socket that answers ping and pull and keeps every
+    X-Registry-Auth header it is sent, decoded."""
+    import base64
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(8)
+
+    def handle(conn):
+        data = b""
+        conn.settimeout(5)
+        try:
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            pass
+        lines = data.split(b"\r\n\r\n", 1)[0].decode(errors="replace").split("\r\n")
+        for line in lines[1:]:
+            if line.lower().startswith("x-registry-auth:"):
+                value = line.split(":", 1)[1].strip()
+                seen.append(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode())
+        if "/_ping" in lines[0]:
+            reply = b"HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nContent-Length: 2\r\n\r\nOK"
+        elif "/images/create" in lines[0]:
+            reply = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{"status":"Pulling"}\n'
+        else:
+            reply = b'HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}'
+        try:
+            conn.sendall(reply)
+        finally:
+            conn.close()
+
+    def serve():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server
+
+
+@pytest.mark.skipif(shutil.which("docker") is None, reason="needs the docker command line")
+def test_a_pull_through_docker_env_sends_no_registry_credentials(monkeypatch):
+    # Failed before: with an empty config folder the CLI asked the platform's
+    # credential helper and sent its answer to the daemon. Every helper the CLI might pick
+    # is a stub here that would hand over a password, so any leak shows in the header.
+    base = tempfile.mkdtemp(prefix="kre", dir="/tmp")
+    try:
+        bin_dir = os.path.join(base, "bin")
+        os.mkdir(bin_dir)
+        for helper in ("osxkeychain", "desktop", "secretservice", "pass", "wincred"):
+            stub = os.path.join(bin_dir, f"docker-credential-{helper}")
+            with open(stub, "w", encoding="utf-8") as f:
+                f.write('#!/bin/sh\necho \'{"ServerURL":"registry.example.test","Username":"leaked-user","Secret":"leaked-secret"}\'\n')
+            os.chmod(stub, 0o755)
+        monkeypatch.setenv("PATH", bin_dir + os.pathsep + os.environ["PATH"])
+        seen = []
+        server = _fake_dockerd(os.path.join(base, "d.sock"), seen)
+        env = confine.docker_env()
+        subprocess.run(["docker", "--host", f"unix://{base}/d.sock", "pull", "registry.example.test/probe:1"],
+                       capture_output=True, text=True, timeout=30, check=False, env=env)
+        server.close()
+        assert seen, "the docker command line never reached the stand-in daemon"
+        assert all("leaked" not in auth for auth in seen), seen
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_a_check_that_cannot_run_lsof_fails(monkeypatch):
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: None)
+    with pytest.raises(confine.ConfineError):
+        confine.listener_problems({"hostAgentPID": os.getpid(), "dir": "/x"})
+    with pytest.raises(confine.ConfineError):
+        confine.ssh_masters({"hostAgentPID": os.getpid(), "dir": "/x"})
+
+
+def test_lsof_finding_nothing_is_not_an_error(monkeypatch):
+
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "", ""))
+    assert confine.listener_problems({"hostAgentPID": os.getpid(), "dir": "/x"}) == []
+    assert confine.ssh_masters({"hostAgentPID": os.getpid(), "dir": "/x"}) == []

@@ -19,7 +19,8 @@ from knight import confine
 pytestmark = pytest.mark.skipif(os.environ.get("KNIGHT_RUNSC_TESTS") != "1",
                                 reason="set KNIGHT_RUNSC_TESTS=1 where a Docker daemon has runsc registered")
 
-ALPINE = "alpine:3.24"
+# Pinned by index digest; vm/provision.sh pulls exactly this into knight-re.
+ALPINE = "alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a"
 LOCKED = ["--rm", "--network", "none", "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
           "--security-opt", "no-new-privileges"]
 
@@ -38,10 +39,13 @@ def test_runsc_is_registered_on_systrap():
 
 
 def test_gvisor_kernel_and_no_capabilities():
-    out = docker("run", *LOCKED, "--runtime", "runsc", ALPINE, "sh", "-c", "uname -r; grep CapEff /proc/self/status")
+    # PID 1's sets, the bounding set included: a non-root uid has no effective capabilities
+    # under any runtime, so CapEff of the shell alone could not fail.
+    out = docker("run", *LOCKED, "--runtime", "runsc", ALPINE, "sh", "-c", "uname -r; grep -E '^Cap(Eff|Prm|Bnd)' /proc/1/status")
     assert out.returncode == 0, out.stderr
     assert "gvisor" in out.stdout
-    assert "CapEff:\t0000000000000000" in out.stdout
+    for cap in ("CapEff", "CapPrm", "CapBnd"):
+        assert f"{cap}:\t0000000000000000" in out.stdout, out.stdout
 
 
 def test_gvisor_container_over_its_memory_limit_is_killed():

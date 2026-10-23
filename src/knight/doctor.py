@@ -187,8 +187,11 @@ def re_vm() -> Check:
         why = {"none": "its host agent is not sandboxed, so the guest can reach the host and the internet",
                "build": "it runs under the build profile, which allows the internet; restart it with vm/knight-re.sh start"}
         return Check("knight-re", FAIL, why.get(profile, "the host agent's sandbox profile cannot be identified"))
-    problems = (confine.profile_problems(inst) + confine.master_problems(inst)
-                + confine.listener_problems(inst) + confine.log_problems(inst))
+    try:
+        problems = (confine.profile_problems(inst) + confine.master_problems(inst)
+                    + confine.listener_problems(inst) + confine.log_problems(inst))
+    except confine.ConfineError as exc:
+        return Check("knight-re", FAIL, str(exc))
     if problems:
         return Check("knight-re", FAIL, "; ".join(problems) + "; restart it with vm/knight-re.sh start")
     if not confine.guest_alive(inst):

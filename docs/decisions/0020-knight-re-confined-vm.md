@@ -25,7 +25,7 @@ The escape hunt of 2026-10-23, live probes against the first version, showed ele
 
 3. **Two independent layers stop a guest listener reaching the Mac:** ignore rules in the template that cover every guest address, every port, TCP and UDP (`guestIPMustBeZero: false`), and the profile's listener denial. Each is tested alone.
 
-4. **No channel besides the Docker socket.** No mounts, no extra networks, no host resolver (the guest's DNS servers are named and reached over IP, so they answer only under the build profile), no display, no forwarded SSH agent or X11, no `~/.ssh` keys in the guest, no reverse socket forwards. Every Docker call to the VM runs with an empty `DOCKER_CONFIG`.
+4. **No channel besides the Docker socket.** No mounts, no extra networks, no host resolver (the guest's DNS servers are named and reached over IP, so they answer only under the build profile), no display, no forwarded SSH agent or X11, no `~/.ssh` keys in the guest, no reverse socket forwards. Every Docker call to the VM runs with a `DOCKER_CONFIG` holding one placeholder auth and no Docker variables, so the command line never asks a credential helper and hands its answer to a daemon VM root controls.
 
 5. **Doctor checks what runs, not what the files say.** `re_vm` fails unless the live host agent is this instance's, carries only the four expected environment variables, runs the run profile (named by a marker the profile denies, and checked for its content with `sandbox_check`), Lima's ssh master runs the same profile, the tree holds no listener but `127.0.0.1:60022` while nothing else holds port 60022, the instance's logs stay under 1 GiB and the guest answers; and unless Docker Desktop's VM is stopped and FileVault is on. A failing check refuses artifact calls.
 
@@ -58,5 +58,5 @@ The escape hunt of 2026-10-23, live probes against the first version, showed ele
 - Starting the VM with `limactl` by hand starts it unconfined. Doctor catches it, but only when doctor runs; the wrapper is the only supported way in.
 - `runtime_problems` reads what the guest's daemon says. It catches drift and mistakes, never a compromised guest; decision 7 carries that risk.
 - One VM per engagement replaces the promised VM per run, and freed blocks stay inside the sparse VM disk until the VM is deleted.
-- The Docker command line on the Mac still parses replies from a daemon a compromised VM controls; it runs outside the profile, with an empty `DOCKER_CONFIG`, no Docker variables, and no build contexts beyond the files a bake names.
+- The Docker command line on the Mac still parses replies from a daemon a compromised VM controls; it runs outside the profile, with a placeholder-only `DOCKER_CONFIG`, no Docker variables, and no build contexts beyond the files a bake names.
 - The profile runs as the operator's macOS user, so a compromised tree can still read other same-user processes' arguments and environment, and Apple's VM process runs outside the profile with the networking entitlement. The next hardening step is a dedicated macOS user for the limactl tree; [runtime.md](../runtime.md#10-residual-risks) lists every residual with what would close it.

@@ -29,17 +29,28 @@ case "$LIMA_HOME" in
   /Volumes/CyberLab/*) [ -d /Volumes/CyberLab ] || die "the CyberLab volume is not open; run cyberlab open" ;;
 esac
 [ -d "$LIMA_HOME" ] || die "$LIMA_HOME does not exist"
+# Absolute from here on: boot changes to / before it starts Lima.
+LIMA_HOME=$(cd "$LIMA_HOME" && pwd -P)
+export LIMA_HOME
+command -v limactl >/dev/null 2>&1 || die "limactl is not on PATH"
 
 instance_dir() { (cd "$LIMA_HOME/$NAME" && pwd -P); }
 
-# Outside every profile's reach: a run boot leaves this stamp, and build refuses an
-# instance that has run artifact calls until delete and create make a fresh one.
-STATE="${KNIGHT_HOME:-$HOME/.knight}/knight-re"
+# Outside every profile's reach, under the operator's home and keyed on the instance's
+# resolved path: a run boot leaves this stamp, and build refuses an instance that has run
+# artifact calls until delete and create make a fresh one.
+STATE="$HOME/.knight/knight-re"
+stamp() { printf '%s/run-booted.%s' "$STATE" "$(printf %s "$LIMA_HOME/$NAME" | shasum -a 256 | cut -c1-16)"; }
 
-state() { limactl list --format '{{.Status}}' "$NAME" 2>/dev/null || echo Missing; }
+# Missing only when the instance folder is gone; a limactl that cannot answer is not "Missing".
+state() {
+  [ -e "$LIMA_HOME/$NAME" ] || { echo Missing; return; }
+  limactl list --format '{{.Status}}' "$NAME" 2>/dev/null || echo Unknown
+}
 
-# Docker Desktop's VM and knight-re never run together on an 8 GiB Mac.
-desktop_running() { pgrep -qf 'com.docker.virtualization|com.docker.hyperkit|Docker Desktop.app/Contents/MacOS/com.docker.backend'; }
+# Docker Desktop's VM and knight-re never run together on an 8 GiB Mac (the same
+# processes confine.docker_desktop_vm_running looks for).
+desktop_running() { pgrep -qf 'com.docker.virtualization|com.docker.hyperkit|com.docker.krun'; }
 
 # Host agents for this instance: argv[0] is limactl, argv[1] is hostagent, and the
 # pidfile is this instance's. Matching fields, never the whole line, keeps this
@@ -57,7 +68,8 @@ boot() {
   [ -z "$(agents)" ] || die "a host agent from an earlier boot is still running ($(agents | tr '\n' ' ')); run vm/knight-re.sh stop"
   # The profiles allow port 60022 on every address the Mac owns, so the port must be free
   # everywhere, TCP and UDP, before Lima's forwarder takes 127.0.0.1:60022.
-  if lsof -nP -iTCP:60022 -iUDP:60022 >/dev/null 2>&1; then die "something already uses port 60022 (lsof -nP -iTCP:60022 -iUDP:60022)"; fi
+  # lsof's exit status says whether every selector matched, so read its output instead.
+  if [ -n "$(lsof -nP -t -iTCP:60022 -iUDP:60022 2>/dev/null)" ]; then die "something already uses port 60022 (lsof -nP -iTCP:60022 -iUDP:60022)"; fi
   if desktop_running; then die "Docker Desktop is running; quit it first (both VMs do not fit in memory)"; fi
   dir=$(instance_dir)
   lima_home=$(cd "$LIMA_HOME" && pwd -P)
@@ -78,7 +90,10 @@ boot() {
   # Removed first and created with noclobber, so a planted symlink is never followed.
   rm -f "$dir/run.marker" "$dir/build.marker"
   (set -C; : >"$dir/run.marker"; : >"$dir/build.marker")
-  if [ "$profile" = run ]; then mkdir -p "$STATE" && : >"$STATE/run-booted"; fi
+  if [ "$profile" = run ]; then
+    mkdir -p "$STATE"
+    : >"$(stamp)"
+  fi
   cd /
   env -i HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LIMA_HOME="$lima_home" TMPDIR="$dir/tmp" \
     sandbox-exec -D "INSTANCE_DIR=$dir" -D "VM_DIR=$HERE" -D "HOME=$home" \
@@ -110,19 +125,22 @@ case "${1:-}" in
   create)
     [ "$(state)" = Missing ] || die "instance already exists ($(state))"
     limactl create --tty=false --name "$NAME" "$HERE/knight-re.yaml"
-    rm -f "$STATE/run-booted"
+    rm -f "$(stamp)"
     ;;
   build)
     # The build profile allows the internet, so it never boots a disk that has run artifact calls.
-    [ ! -e "$STATE/run-booted" ] || die "knight-re has run artifact calls since it was created; vm/knight-re.sh delete, then create"
+    [ ! -e "$(stamp)" ] || die "knight-re has run artifact calls since it was created; vm/knight-re.sh delete, then create"
+    [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
+    # The VM never stays up under the build profile: every exit stops it, whether
+    # provisioning succeeds, fails, times out or is interrupted.
+    trap 'stop' EXIT
+    trap 'exit 130' INT TERM
     boot build
-    # The build profile allows the internet, so the VM never stays up under it.
-    if ! limactl shell "$NAME" -- sudo sh -s <"$HERE/provision.sh"; then stop; die "provision.sh failed; knight-re stopped"; fi
-    stop
+    limactl shell "$NAME" -- sudo sh -s <"$HERE/provision.sh" || die "provision.sh failed; knight-re stopped"
     ;;
   start) boot run ;;
   stop) stop ;;
-  delete) stop; limactl delete -f "$NAME"; rm -f "$STATE/run-booted" ;;
+  delete) s=$(stamp); stop; limactl delete -f "$NAME"; rm -f "$s" ;;
   update)
     [ "$(state)" = Stopped ] || die "instance is $(state); stop it first"
     # Removed first, so a symlink planted in its place is never written through.
@@ -132,7 +150,7 @@ case "${1:-}" in
     ;;
   status)
     echo "state: $(state)"
-    [ "$(state)" = Running ] && echo "host agent pid: $(cat "$(instance_dir)/ha.pid")"
+    if [ "$(state)" = Running ]; then echo "host agent pid: $(cat "$(instance_dir)/ha.pid")"; fi
     ;;
   *) sed -n '3,10p' "$0" | sed 's/^# //'; exit 2 ;;
 esac

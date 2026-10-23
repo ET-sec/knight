@@ -14,11 +14,13 @@ risks: docs/runtime.md.
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import functools
 import json
 import os
 import platform
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -28,6 +30,8 @@ NAME = "knight-re"
 SSH_PORT = 60022
 DOCKER_SOCKET = "/var/run/docker.sock"
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
+# By absolute path: a check whose tool cannot run must fail, never read as "nothing found".
+LSOF, PGREP = "/usr/sbin/lsof", "/usr/bin/pgrep"
 # The one runsc registration doctor accepts. An exact match, because VM root can rewrite
 # daemon.json: a runsc entry pointing at runc, or carrying --network=host,
 # --host-uds=all, --allow-flag-override or --ignore-cgroups, would pass a denylist.
@@ -202,9 +206,19 @@ def host_agent_problems(inst: dict) -> list[str]:
 
 
 def _host_agent_tree(pid: int) -> list[int]:
-    proc = _run(["pgrep", "-P", str(pid)])
-    children = [int(p) for p in proc.stdout.split()] if proc and proc.returncode == 0 else []
-    return [pid, *children]
+    proc = _run([PGREP, "-P", str(pid)])
+    if proc is None or proc.returncode not in (0, 1):
+        raise ConfineError("could not list the host agent's child processes (pgrep failed)")
+    return [pid, *(int(p) for p in proc.stdout.split())]
+
+
+def _lsof(argv: list[str], what: str) -> list[str]:
+    """lsof's output lines; exit 1 with no output means no match. Anything else is an error,
+    because a listener check that cannot look must not pass."""
+    proc = _run([LSOF, *argv])
+    if proc is None or (proc.returncode != 0 and (proc.returncode != 1 or proc.stdout.strip())):
+        raise ConfineError(f"could not list {what} (lsof failed or timed out)")
+    return proc.stdout.splitlines()
 
 
 def listener_problems(inst: dict) -> list[str]:
@@ -218,8 +232,7 @@ def listener_problems(inst: dict) -> list[str]:
     tree = _host_agent_tree(pid)
     problems = []
     for p in tree:
-        proc = _run(["lsof", "-nP", "-a", "-p", str(p), "-i"])
-        for line in (proc.stdout.splitlines()[1:] if proc else []):
+        for line in _lsof(["-nP", "-a", "-p", str(p), "-i"], "the host agent's sockets")[1:]:
             fields = line.split()
             name = " ".join(fields[8:])
             if "->" in name:
@@ -229,8 +242,7 @@ def listener_problems(inst: dict) -> list[str]:
             problems.append(f"the host agent listens on {fields[7] if len(fields) > 7 else '?'} {name}")
     # Holders of the port itself: TCP listeners and UDP sockets whose local port is 60022.
     # Clients connected to it (Lima's own ssh master) are not holders.
-    proc = _run(["lsof", "-nP", f"-iTCP:{SSH_PORT}", "-sTCP:LISTEN", f"-iUDP:{SSH_PORT}"])
-    for line in (proc.stdout.splitlines()[1:] if proc else []):
+    for line in _lsof(["-nP", f"-iTCP:{SSH_PORT}", "-sTCP:LISTEN", f"-iUDP:{SSH_PORT}"], f"the holders of port {SSH_PORT}")[1:]:
         fields = line.split()
         local = " ".join(fields[8:]).split("->")[0].split(" ")[0]
         if not (len(fields) > 8 and fields[1].isdigit() and local.rsplit(":", 1)[-1] == str(SSH_PORT)):
@@ -273,9 +285,8 @@ def ssh_masters(inst: dict) -> list[int]:
     its place. It parses every guest SSH byte and launchd adopts it, so it sits outside the
     host agent's tree."""
     folder = str(Path(inst["dir"]).resolve()) + "/"
-    proc = _run(["lsof", "-nP", "-U", "-F", "pn"])
     pids, pid = set(), 0
-    for line in (proc.stdout.splitlines() if proc else []):
+    for line in _lsof(["-nP", "-U", "-F", "pn"], "the Unix sockets in the instance folder"):
         if line.startswith("p"):
             pid = int(line[1:])
         elif line.startswith("n") and line[1:].startswith(folder):
@@ -345,7 +356,14 @@ def guest_alive(inst: dict, timeout: float = 5.0) -> bool:
 
 @functools.cache
 def _empty_docker_config() -> str:
-    return tempfile.mkdtemp(prefix="knight-re-docker-")
+    """A config folder with one placeholder auth entry. With no auths at all the docker CLI
+    falls back to the platform credential store (docker-credential-osxkeychain on a Mac with
+    Docker Desktop) and would send keychain credentials to the daemon VM root controls."""
+    path = tempfile.mkdtemp(prefix="knight-re-docker-")
+    atexit.register(shutil.rmtree, path, True)
+    with open(os.path.join(path, "config.json"), "w", encoding="utf-8") as f:
+        json.dump({"auths": {"knight.invalid": {}}}, f)
+    return path
 
 
 def docker_env() -> dict[str, str]:
@@ -396,7 +414,7 @@ def runtime_problems(info: dict) -> list[str]:
 
 
 def docker_desktop_vm_running() -> bool:
-    proc = _run(["pgrep", "-f", "com.docker.virtualization|com.docker.hyperkit|com.docker.krun"])
+    proc = _run([PGREP, "-f", "com.docker.virtualization|com.docker.hyperkit|com.docker.krun"])
     return bool(proc and proc.returncode == 0 and proc.stdout.strip())
 
 

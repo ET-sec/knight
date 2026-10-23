@@ -34,7 +34,7 @@ vm/knight-re.sh update     # after editing vm/knight-re.yaml: copies it over the
 vm/knight-re.sh delete     # the instance and its disk
 ```
 
-`build` stops the VM whether `provision.sh` succeeds or fails, because the build profile allows the internet, and it refuses an instance that has booted under the run profile since it was created: a disk that ran artifact calls never gets the internet again. `start` refuses when Lima's shared `_config/override.yaml` or `default.yaml` exists (Lima merges them into every instance), or when the instance's config differs from `vm/knight-re.yaml`.
+`build` stops the VM on every exit (success, failure, timeout or Ctrl-C), because the build profile allows the internet, and it refuses an instance that has booted under the run profile since it was created: a disk that ran artifact calls never gets the internet again. The record of that boot lives in `~/.knight/knight-re/`, outside every profile's reach, keyed on the instance's path. `build` also pulls the one test image, `alpine:3.24` pinned by digest, while it still has the internet. `start` refuses when Lima's shared `_config/override.yaml` or `default.yaml` exists (Lima merges them into every instance), or when the instance's config differs from `vm/knight-re.yaml`.
 
 Only the wrapper starts the VM inside a profile. `limactl start knight-re` by hand starts it unconfined, and doctor then fails `re_vm` with "its host agent is not sandboxed"; `cyberlab start knight-re` refuses and points here.
 
@@ -92,9 +92,10 @@ log stream --style compact --predicate 'sender == "Sandbox"' | grep -E 'Sandbox:
 | Logs | the instance's logs pass 1 GiB: the guest writes its console into `serialv.log` and drives what the host agent logs. |
 | Liveness | the guest's Docker daemon does not answer `/_ping` (limactl reported Running after the VM died on 2026-10-23). |
 | Neighbours | Docker Desktop's VM runs, or FileVault is off. |
+| Its own tools | `lsof` or `pgrep` cannot run or time out: a check that cannot look fails, never reads as "nothing found". |
 | Runtimes | `runsc` is missing, is not exactly `/usr/bin/runsc --platform=systrap`, the daemon is rootless, or container logs are on. This is what the guest's daemon reports, so it catches drift, never a compromised guest. |
 
-Every Docker call to `knight-re` runs with an empty `DOCKER_CONFIG`, so a daemon VM root controls is never handed registry credentials.
+Every Docker call to `knight-re` runs with only `PATH`, `HOME` and a `DOCKER_CONFIG` folder holding one placeholder auth entry. An empty folder is not enough: with no auths the Docker command line falls back to the platform's credential helper (the keychain's, on a Mac with Docker Desktop) and sends what it returns to the daemon, which VM root controls. `tests/test_confine.py` pulls through a stand-in daemon with a credential helper that would hand over a password, and asserts none arrives.
 
 ## 7. Operator rules
 
@@ -113,7 +114,7 @@ The same day all 44 findings were probed again, live, on the fixed build: 13 clo
 
 | Measure | Result |
 |---|---|
-| gVisor kernel, capabilities | `4.19.0-gvisor`, `CapEff` 0 |
+| gVisor kernel, capabilities | `4.19.0-gvisor`; PID 1's effective, permitted and bounding sets all 0 |
 | `--memory 64m` with 256 MiB allocated | killed, exit 137 |
 | `--pids-limit` under `runsc` | the whole sandbox ends at the limit (exit 2); gVisor holds about 29 host pids idle, so a limit of 20 never starts |
 | AFL++ persistent mode, `runsc` over `runc` | 25.3% over 4 pairs (3,662 against 14,463 executions per second, toy target): a borderline pass of the 25% bar, to re-measure on Xpdf |

@@ -69,16 +69,16 @@ jobs:
       - run: pip install --require-hashes -r requirements-dev.txt
       - name: Install gVisor runsc on systrap (release and checksum pinned)
         env:
-          RELEASE: 20261019.0
+          RELEASE: "20261019.0"
           SHA512: 7cbc2aeeee809dcccfb40e612504a1b76f2c119790cee59e482f7b35428cccc4f71705e7e322442d07d1f7d29b5d9e72e31319fc3088d6dcbec9fc7c1f0d8881
         run: |
           curl -sSLo gvisor.tar.bz2 "https://storage.googleapis.com/gvisor/releases/release/${RELEASE}/x86_64/gvisor.tar.bz2"
           echo "${SHA512}  gvisor.tar.bz2" | sha512sum -c -
-          tar -xjf gvisor.tar.bz2 runsc
-          sudo install -m 0755 runsc /usr/bin/runsc
-          sudo /usr/bin/runsc install -- --platform=systrap
+          # runsc and its sidecars from the pinned archive; never an unpinned download.
+          sudo tar -xjf gvisor.tar.bz2 -C /usr/bin runsc gvisor-bin
+          sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
           sudo systemctl restart docker
-          rm -f gvisor.tar.bz2 runsc
+          rm -f gvisor.tar.bz2
       - name: Live tests against the bundled lab, including the M1 and M2 exit tests
         env:
           PYTHONPATH: src
