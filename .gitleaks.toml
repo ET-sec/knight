@@ -36,7 +36,8 @@ description = "Public IPv4 address (use RFC 5737 documentation ranges or private
 regex = '''\b(?:\d{1,3}\.){3}\d{1,3}\b'''
 [rules.allowlist]
 # IANA special-purpose blocks are never anyone's host; the gate lists them to refuse them.
-regexes = ['''^(10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.|224\.|240\.0\.0\.|192\.0\.0\.|192\.31\.196\.|192\.52\.193\.|192\.88\.99\.|192\.175\.48\.|198\.1[89]\.)''']
+# Cloudflare's and Quad9's public resolvers: knight-re's named DNS servers (vm/knight-re.yaml, docs/runtime.md).
+regexes = ['''^(10\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|255\.|224\.|240\.0\.0\.|192\.0\.0\.|192\.31\.196\.|192\.52\.193\.|192\.88\.99\.|192\.175\.48\.|198\.1[89]\.)''', '''^(1\.1\.1\.1|9\.9\.9\.9)$''']
 # IANA's RDAP bootstrap files list registry address blocks, public third-party data.
 paths = ['''docs/research/''', '''package-lock\.json''', '''^config/authorization/rdap-ipv4\.json$''']
 
