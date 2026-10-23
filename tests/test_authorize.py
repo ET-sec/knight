@@ -2,7 +2,9 @@
 
 DNS answers come from a fake hierarchy with real DNSSEC signatures
 (fakedns.py); web pages and registry lookups from fixed answers. Nothing
-here touches the network.
+here touches the network, and nothing here reads the real clock: every
+clock a test reaches (the prover's, the run credential's, the gate's and
+the security.txt check's) follows the World's, so no test expires.
 """
 
 from __future__ import annotations
@@ -11,7 +13,8 @@ import functools
 import json
 import shutil
 import subprocess
-from datetime import timedelta
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dns.name
@@ -21,7 +24,7 @@ import pytest
 import yaml
 
 import fakedns as f
-from knight import audit, authorize, cli, doh, run, scope
+from knight import audit, authorize, cli, credential, doh, gate, run, scope
 
 LABEL = "engagementlabel0123"
 R1, R2 = "https://r1.test/dns-query", "https://r2.test/dns-query"
@@ -86,6 +89,37 @@ class World:
 
     def queries(self) -> int:
         return sum(len(r.queries) for r in self.resolvers)
+
+
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class GateClock:
+    """The gate's `opa eval`, asked at the test's time.
+
+    The gate takes the time from OPA's own clock (time.now_ns in
+    policy/gate.rego), never from its caller, so these tests mock it the way
+    policy/*_test.rego does: the query runs `with time.now_ns as` the test's
+    clock. Everything else about the call is the real gate's.
+    """
+
+    def __init__(self, now: Callable[[], datetime]) -> None:
+        self.now = now
+
+    def __getattr__(self, name: str):
+        return getattr(subprocess, name)
+
+    def run(self, cmd, **kwargs):
+        # A gate that asks some other way would leave its clock real; stop here instead.
+        assert cmd[1] == "eval" and cmd[-1] == "data.knight.gate", cmd
+        ns = (self.now() - EPOCH) // timedelta(microseconds=1) * 1000
+        return subprocess.run([*cmd[:-1], f"data.knight.gate with time.now_ns as {ns}"], **kwargs)
+
+
+def on_the_clock(monkeypatch, now: Callable[[], datetime]) -> None:
+    """The gate and the run credential read `now`, as the prover a World makes already does."""
+    monkeypatch.setattr(gate, "subprocess", GateClock(now))
+    monkeypatch.setattr(credential, "_now", now)
 
 
 
@@ -448,12 +482,12 @@ def test_a_broken_recheck_setting_stops_the_run_before_any_call(monkeypatch):
 @pytest.mark.parametrize("configured", [None, 15])
 def test_a_deleted_record_stops_a_batch_within_recheck_plus_one_renewal(monkeypatch, configured):
     # The owner's worst case: deleted just after a check, it is noticed once the answer is due, at the next renewal.
-    from knight import credential
-
     killed = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
     sc = letter()
     world = World({rec("app.example.test"): [value(sc)]})
+    # Renewal checks the window too, so the credential renews on the World's clock, inside the window.
+    on_the_clock(monkeypatch, lambda: world.clock[0])
     prover = world.prover(recheck=configured)
     prover.attach(sc, "app.example.test")
     cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
@@ -1028,6 +1062,10 @@ def world_cli(monkeypatch):
         monkeypatch.setattr(authorize, "Prover", functools.partial(real, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors()))
         monkeypatch.setattr(authorize.Prover, "required", real.required, raising=False)
         monkeypatch.setattr(doh, "https", world.web)
+        on_the_clock(monkeypatch, lambda: world.clock[0])
+        # `knight authorize check` hands the security.txt check the real time; here it gets the World's.
+        security_txt = authorize.security_txt
+        monkeypatch.setattr(authorize, "security_txt", lambda fetch, host, now: security_txt(fetch, host, world.clock[0]))
         return world
 
     return install
@@ -1100,6 +1138,8 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr(run, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
+    # The real gate and a batch's credential check the window, so they run at the time every World starts at.
+    on_the_clock(monkeypatch, lambda: f.NOW)
     sc = lab_letter()
     path, pub = write_scope(tmp_path, sc)
     return scope.verify(path, pub), pub, sc
@@ -1161,7 +1201,7 @@ def test_a_run_of_many_calls_checks_the_owner_once(lab):
 @needs_opa
 def test_a_batch_points_the_prover_at_its_run_credential(lab):
     # A call that sees a proof stop holding revokes the credential every worker checks.
-    from knight import credential, dispatch
+    from knight import dispatch
 
     verified, pub, sc = lab
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))

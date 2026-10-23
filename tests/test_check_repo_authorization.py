@@ -9,6 +9,23 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 
+# A day the bundled data was current. Its age against the real date is the scheduled
+# --strict-freshness job's to report (.github/workflows/ci.yml), so these tests read
+# the checker at this day and stay true on any date.
+TODAY = dt.date(2026, 10, 23)
+
+
+class Calendar:
+    """The checker's `datetime` module, with today pinned to TODAY."""
+
+    class date(dt.date):
+        @classmethod
+        def today(cls):
+            return TODAY
+
+    def __getattr__(self, name):
+        return getattr(dt, name)
+
 
 @pytest.fixture
 def check(tmp_path, monkeypatch):
@@ -19,6 +36,7 @@ def check(tmp_path, monkeypatch):
     spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "ROOT", tmp_path)
     monkeypatch.setattr(mod, "AUTHORIZATION_DATA", tmp_path / "config" / "authorization")
+    monkeypatch.setattr(mod, "dt", Calendar())
 
     def run(strict=False):
         errors, warnings = [], []
@@ -50,7 +68,7 @@ def test_a_missing_or_unlisted_file_fails(check):
 
 def test_old_data_warns_and_fails_when_strict(check):
     sources = check.data / "sources.toml"
-    old = (dt.date.today() - dt.timedelta(days=400)).isoformat()
+    old = (TODAY - dt.timedelta(days=400)).isoformat()
     sources.write_text(sources.read_text().replace('fetched = "2026-10-14"', f'fetched = "{old}"', 1))
     errors, warnings = check()
     assert errors == [] and "past the 180 day review" in warnings[0]
