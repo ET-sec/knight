@@ -213,10 +213,11 @@ def _host_agent_tree(pid: int) -> list[int]:
 
 
 def _lsof(argv: list[str], what: str) -> list[str]:
-    """lsof's output lines; exit 1 with no output means no match. Anything else is an error,
-    because a listener check that cannot look must not pass."""
+    """lsof's output lines. Exit 1 means some selector found nothing (with several -i
+    selectors, one empty one is enough), so its output still counts. A missing tool, a
+    timeout or any other status is an error, because a check that cannot look must not pass."""
     proc = _run([LSOF, *argv])
-    if proc is None or (proc.returncode != 0 and (proc.returncode != 1 or proc.stdout.strip())):
+    if proc is None or proc.returncode not in (0, 1):
         raise ConfineError(f"could not list {what} (lsof failed or timed out)")
     return proc.stdout.splitlines()
 

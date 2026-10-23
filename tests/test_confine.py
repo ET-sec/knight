@@ -297,6 +297,25 @@ def test_a_check_that_cannot_run_lsof_fails(monkeypatch):
         confine.ssh_masters({"hostAgentPID": os.getpid(), "dir": "/x"})
 
 
+def test_lsof_exit_1_with_a_partial_match_still_counts(monkeypatch, tmp_path):
+    # Two -i selectors, one of which matched: lsof exits 1 and prints the match.
+    out = ("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+           "python3 4242 et 3u IPv4 0x1 0t0 TCP 127.0.0.1:60022 (LISTEN)\n")
+    def run(argv, timeout=20):
+        if argv[0] == confine.PGREP:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(argv, 1, out if f"-iTCP:{confine.SSH_PORT}" in argv else "", "")
+    monkeypatch.setattr(confine, "_run", run)
+    problems = confine.listener_problems({"hostAgentPID": 1, "dir": str(tmp_path)})
+    assert any("pid 4242" in p and "holds port 60022" in p for p in problems), problems
+
+
+def test_lsof_with_another_status_fails(monkeypatch):
+    monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 2, "", "lsof: bad"))
+    with pytest.raises(confine.ConfineError):
+        confine.listener_problems({"hostAgentPID": os.getpid(), "dir": "/x"})
+
+
 def test_lsof_finding_nothing_is_not_an_error(monkeypatch):
 
     monkeypatch.setattr(confine, "_run", lambda argv, timeout=20: subprocess.CompletedProcess(argv, 1, "", ""))
