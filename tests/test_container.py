@@ -12,6 +12,7 @@ own event log uses.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import shutil
@@ -314,16 +315,16 @@ OTHER = daemons.Daemon("other", "unix:///knight-test/other.sock")
 
 
 class Inspect:
-    """subprocess.Popen for `docker network inspect knight-lab`: `out`, `err` and `code` are its answer, and `hang` makes it never finish."""
+    """subprocess.Popen for `docker network inspect` of `network`: `out`, `err` and `code` are its answer, and `hang` makes it never finish."""
 
-    def __init__(self, out: bytes = b"", err: bytes = b"", code: int = 0, hang: bool = False) -> None:
-        self.out, self.err, self.code, self.hang = out, err, code, hang
+    def __init__(self, out: bytes = b"", err: bytes = b"", code: int = 0, hang: bool = False, network: str = "knight-lab") -> None:
+        self.out, self.err, self.code, self.hang, self.network = out, err, code, hang, network
         self.calls: list[list[str]] = []
         self.processes: list[dockerinfo.Process] = []
 
     def __call__(self, cmd, **kwargs):
-        if dockerargv.args(cmd)[:3] != ["network", "inspect", "knight-lab"]:
-            pytest.fail(f"the network inspect fake answers docker network inspect knight-lab, not {list(cmd)!r}")
+        if dockerargv.args(cmd)[:3] != ["network", "inspect", self.network]:
+            pytest.fail(f"the network inspect fake answers docker network inspect {self.network}, not {list(cmd)!r}")
         self.calls.append(list(cmd))
         proc = dockerinfo.Process(list(cmd), self.out, self.err, self.code, self.hang)
         self.processes.append(proc)
@@ -738,3 +739,21 @@ def test_a_refused_guard_removal_docker_ps_no_longer_lists_ends_the_run_as_done(
     refused_removal(monkeypatch, b"")
     outcome = container.Docker(daemons.lanes()).run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
     assert outcome.proc.returncode == 0 and not outcome.unstopped
+
+
+# --- Knight's own egress network, read for the screen of a name off the lab ---------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize(("answer", "subnets"), [
+    (Inspect(b"172.19.0.0/16 ", network="knight-egress"), ["172.19.0.0/16"]),
+    (Inspect(err=b"Error response from daemon: network knight-egress not found\n", code=1, network="knight-egress"), []),
+], ids=["one-subnet", "not-created-yet"])
+def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, answer, subnets):
+    # An answer inside knight-egress reaches the bridge's gateway, the daemon host itself, so the screen of a name off
+    # the lab reads that network's subnets on the call's own daemon, as it reads the lab's.
+    box, _, _ = backend
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    if isinstance(box, fakebackend.FakeBackend):
+        box.egress = [ipaddress.ip_network(s) for s in subnets]
+    assert [str(n) for n in box.egress_subnets()] == subnets

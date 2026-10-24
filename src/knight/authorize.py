@@ -14,7 +14,8 @@ way only the owner can:
   bundled Public Suffix List, never a domain the scope does not list.
   Knight asks every resolver in `config/knight.toml` (at least two) over
   HTTPS, validates DNSSEC itself (doh.py), and every resolver must give the
-  same answer.
+  same answer. The same resolvers and the same validation look up target
+  names off the lab, below.
 - **A file on one host.** For a host listed under `authorization.well_known`,
   the same value at `https://<host>/.well-known/knight-authorization.txt`,
   over HTTPS with a valid certificate. It covers that host only.
@@ -26,8 +27,11 @@ way only the owner can:
   agrees with; `verified` stays for proofs Knight checks itself.
 
 A name proves nothing about the address it points to, so in `letter` mode
-every address a hostname resolves to must also sit in an attested range
-(`authorization.address_proofs`), or the gate refuses the call.
+the address Knight connects to (the lowest address every resolver returned
+for the name) must also sit in an attested range
+(`authorization.address_proofs`), or the gate refuses the call. The zone
+decides which of its addresses is lowest, so attest every range the name's
+addresses use.
 
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
@@ -48,10 +52,27 @@ The client may also co-sign the authorization summary with OpenSSH
 `_<token>._knight-key.<domain>`. Knight verifies and records the signature;
 it is never required.
 
+Target names off the lab (decision 0023). `knight run` looks every hostname
+target off the lab up here, in every authorization mode, never in a
+container: `Prover.target_address` asks each resolver for the name's A and
+AAAA records over DNS over HTTPS, DNSSEC validated where the zone is signed
+and each CNAME hop validated in its own zone. Every resolver must answer,
+and in each address family the pick is the lowest address in every
+resolver's answer. The call connects over IPv4 alone until slice 3.7, so a
+name with only IPv6 addresses is refused as untested in that family, with
+its addresses recorded. `screen` then matches every address any resolver
+returned, every IPv4 address an AAAA answer carries and every alias against
+the scope's exclusions and decoys, and refuses addresses no target off the
+lab can be, Knight's own networks and private or special-use answers no
+scope range covers. Address facts come from addresses.py.
+
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
-Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access
-Protocol (RDAP), Secure Hash Algorithm 256 (SHA-256), Coordinated Universal
-Time (UTC), Internet Protocol (IP), text record (TXT).
+Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH),
+Registration Data Access Protocol (RDAP), Secure Hash Algorithm 256
+(SHA-256), Coordinated Universal Time (UTC), Internet Protocol (IP), IP
+version 4 and 6 (IPv4, IPv6), text record (TXT), address record (A), IPv6
+address record (AAAA), canonical name record (CNAME), Delegation Signer
+(DS), DNS public key record (DNSKEY).
 """
 
 from __future__ import annotations
@@ -61,15 +82,18 @@ import copy
 import hashlib
 import ipaddress
 import json
+import platform
 import re
 import secrets
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 import urllib.parse
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -81,7 +105,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, doh
+from knight import addresses, audit, container, daemons, doh, guard, lab
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -120,6 +144,20 @@ ATTEST_ONLY = tuple(
 # gate's own list (NAT64, the local NAT64 prefix, 6to4, Teredo, IPv4-compatible) and IPv4-mapped. Letter mode refuses
 # them as ranges and as addresses, but for `::` and `::1`, which carry nothing (_translated).
 TRANSLATED = (*addresses.CARRYING, addresses.MAPPED)
+# No lookup request for a target name off the lab starts after this many seconds, the list scan's old timeout; a
+# request already sent still ends within doh.DEADLINE_SECONDS.
+RESOLVE_SECONDS = 60
+# Names public DNS never answers; each, and every name under it, is refused before any query.
+SPECIAL_USE = ("localhost", "local", "onion", "alt", "internal", "home.arpa", "invalid", "lab.test")
+# Reserved and never delegated (RFC 6761 sections 6.2 and 6.5), so the Public Suffix List leaves them out; allowed,
+# which keeps the fake hierarchy of the tests usable.
+OPEN_TLDS = ("test", "example")
+# Why a target's IPv6 family is looked up, screened and recorded, but never connected to, in this version.
+UNTESTED_V6 = "knight-egress carries IPv4 only until slice 3.7"
+FAMILY_TYPES = {4: "A", 6: "AAAA"}
+# Where this machine's read-only interface commands are looked for, and how long one may take.
+HOST_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+HOST_SECONDS = 10
 
 
 class AuthorizationError(Exception):
@@ -322,11 +360,11 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
 
 
 class Prover:
-    """Checks and remembers owner proofs for one run.
+    """Checks and remembers owner proofs for one run, and looks target names off the lab up (decision 0023).
 
-    An owner's answer older than `recheck_after` is checked again. `fetch` defaults to None, so doh.https is read when
-    each request is made, never when the prover was built: a test or a wrapper that replaces it reaches a default
-    prover too.
+    An owner's answer older than `recheck_after` is checked again. `fetch` and `monotonic` default to None, so
+    doh.https and time.monotonic are read when each request is made, never when the prover was built: a test or a
+    wrapper that replaces either reaches a default prover too.
     """
 
     def __init__(
@@ -337,12 +375,14 @@ class Prover:
         resolver_urls: list[str] | None = None,
         anchors: list[Any] | None = None,
         recheck: int | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.scope_path = scope_path
         # Read once, when the run starts; a broken setting stops the run before any call.
         self.recheck_after = timedelta(minutes=recheck if recheck is not None else recheck_minutes())
         self._anchors = anchors
         self._fetch = fetch
+        self._monotonic = monotonic
         self._now = now
         self._resolvers = resolver_urls
         self._lock = threading.Lock()
@@ -483,6 +523,87 @@ class Prover:
                 raise AuthorizationError(f"the owner's proof for {entry} no longer holds: {after.get('reason')}")
         return scope
 
+    # --- target names off the lab (decision 0023)
+
+    def target_address(self, target: str, family: int = 4, stopped: Callable[[], str | None] | None = None) -> TargetAddress:
+        """Look one target name off the lab up, for its A and AAAA records, through every configured resolver. Never raises.
+
+        `family` is the one the call connects over: IPv4 alone until slice 3.7. A name public DNS never answers is
+        refused before any query (name_problem), and so is every CNAME target it leads to. Resolvers are asked one
+        after another in config order, each for A and then AAAA through one validator, so each zone's DS and DNSKEY
+        step is asked once. Before every request `stopped()` is asked and the budget checked: a reason, or a lookup
+        RESOLVE_SECONDS old, ends it, and since the AAAA answers carry decoy tripwires the call is refused (decision
+        A1). Each family is agreed on its own (agree). The lookup is refused when a resolver fails on either type, or
+        when the call's own family has no pick; a name whose only pick is IPv6 is marked `family_untested`. Every return
+        after the first request carries the record, with what was gathered so far.
+        """
+        name = target.lower().rstrip(".")
+        found = TargetAddress(None, None, None, name=name)
+        if family != 4:
+            found.reason = f"{UNTESTED_V6}, so no call connects over IPv{family}"
+            return found
+        found.reason = name_problem(target)
+        if found.reason:
+            return found
+        lookups: list[dict[str, Any]] = []
+        answers: dict[str, dict[str, doh.Addresses] | str] = {}
+        record: dict[str, Any] = {"via": "doh", "name": name, "resolvers": [], "family": family, "address": None, "dnssec": None,
+                                  "families": {}, "embedded": {"exact": [], "possible": []}, "answers": {}, "lookups": lookups}
+        clock = self._monotonic or time.monotonic
+        started = clock()
+        sent: list[bool] = []
+
+        def check() -> None:
+            # Neither is a DnsError, so neither reads as one resolver's failure, and the reason is given once.
+            why = stopped() if stopped is not None else None
+            if why:
+                raise _Stopped(why)
+            if clock() - started >= RESOLVE_SECONDS:
+                raise _OverBudget(f"the lookup of {target!r} ran past its {RESOLVE_SECONDS} second budget")
+            sent.append(True)
+
+        def hop(alias: dns.name.Name) -> str | None:
+            return name_problem(alias.to_text(omit_final_dot=True))
+
+        reason = None
+        try:
+            qname = dns.name.from_text(name)
+            validators = self._validators(self._now(), lookups, before=check, follow_aliases=True)
+            record["resolvers"] = list(validators)
+
+            def read(url: str, validator: doh.Validator) -> dict[str, doh.Addresses]:
+                got: dict[str, doh.Addresses] = {}
+                # In place before the walk, so a stop during the AAAA walk leaves the A answer in the record.
+                answers[url] = got
+                for rdtype in doh.ADDRESS_TYPES:
+                    got[dns.rdatatype.to_text(rdtype)] = validator.addresses(qname, rdtype, hop)
+                return got
+
+            self._ask_every(validators, read, answers)
+        except (_Stopped, _OverBudget) as exc:
+            reason = str(exc)
+        except (AuthorizationError, doh.DnsError) as exc:
+            reason = f"cannot look up {target!r}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - fail closed: the zone belongs to the target, so anything it causes refuses
+            reason = f"cannot look up {target!r}: {type(exc).__name__}: {exc}"
+        errors = {u: a for u, a in answers.items() if isinstance(a, str)}
+        if reason is None and errors:
+            reason = f"cannot look up {target!r}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items())
+        if sent and not errors:
+            found.families = _families(target, answers, record["resolvers"])
+        found.embedded = _embedded(answers)
+        found.aliases = _aliases(answers)
+        found.reason = reason or _pick(target, found)
+        if sent:
+            found.record = record
+            record.update(address=found.address, families={str(f): fam.shown() for f, fam in found.families.items()}, embedded=found.embedded,
+                          answers={u: _answer_shown(a) for u, a in answers.items()})
+            if found.address is not None:
+                record["dnssec"] = found.families[family].dnssec
+            if found.reason:
+                record["refused"] = found.reason
+        return found
+
     def check(self, scope: dict[str, Any], entry: str) -> dict[str, Any]:
         """Check one entry now and record the result, with every lookup, in the audit chain."""
         lookups: list[dict[str, Any]] = []
@@ -521,15 +642,25 @@ class Prover:
             raise AuthorizationError("the scope has no authorization token; add the one knight authorize token prints under authorization.token and sign the scope again")
         return token
 
-    def _agreeing_txt(self, name: str, validators: dict[str, doh.Validator]) -> doh.Answer:
-        """The TXT answer at `name`, which every resolver must give the same way."""
-        answers: dict[str, doh.Answer | str] = {}
-        qname = dns.name.from_text(name)
-        for url in self._resolver_list():
+    def _ask_every(self, validators: dict[str, doh.Validator], read: Callable[[str, doh.Validator], Any], answers: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Each resolver's answer through `read(url, validator)`, asked one after another in config order.
+
+        A resolver that fails gets `error: <why>` as its answer. A stop or the budget before a request ends the loop
+        where it is: the resolvers not yet asked get no answer, and `answers`, when the caller passes it, keeps what
+        was gathered.
+        """
+        answers = {} if answers is None else answers
+        for url, validator in validators.items():
             try:
-                answers[url] = validators[url].txt(qname)
+                answers[url] = read(url, validator)
             except doh.DnsError as exc:
                 answers[url] = f"error: {exc}"
+        return answers
+
+    def _agreeing_txt(self, name: str, validators: dict[str, doh.Validator]) -> doh.Answer:
+        """The TXT answer at `name`, which every resolver must give the same way."""
+        qname = dns.name.from_text(name)
+        answers: dict[str, doh.Answer | str] = self._ask_every(validators, lambda url, validator: validator.txt(qname))
         errors = {u: a for u, a in answers.items() if isinstance(a, str)}
         if errors:
             raise AuthorizationError(f"{name}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items()))
@@ -541,15 +672,19 @@ class Prover:
             raise AuthorizationError(f"resolvers disagree about {name}: " + "; ".join(f"{u} says {shown(a)}" for u, a in answers.items()))  # type: ignore[arg-type]
         return next(iter(answers.values()))  # type: ignore[return-value]
 
-    def _validators(self, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, doh.Validator]:
+    def _validators(self, now: datetime, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None, follow_aliases: bool = False) -> dict[str, doh.Validator]:
+        """One validator per configured resolver; `before` runs ahead of every request, and `follow_aliases` is for address lookups only."""
         anchors = self._anchors if self._anchors is not None else doh.load_anchors(data_dir() / "root-anchors.xml", now)
         out = {}
         for url in self._resolver_list():
-            out[url] = doh.Validator(self._asker(url, lookups), anchors, now.timestamp())
+            out[url] = doh.Validator(self._asker(url, lookups, before), anchors, now.timestamp(), follow_aliases=follow_aliases)
         return out
 
-    def _asker(self, url: str, lookups: list[dict[str, Any]]) -> Callable[[dns.name.Name, dns.rdatatype.RdataType], Any]:
+    def _asker(self, url: str, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None) -> Callable[[dns.name.Name, dns.rdatatype.RdataType], Any]:
         def asker(name: dns.name.Name, rdtype: dns.rdatatype.RdataType) -> Any:
+            if before is not None:
+                # A stop or the budget raises here, before the request leaves, so what was sent is all that is recorded.
+                before()
             entry = {"via": url, "name": name.to_text(), "type": dns.rdatatype.to_text(rdtype)}
             try:
                 msg = doh.ask(self._fetcher(), url, name, rdtype)
@@ -705,6 +840,465 @@ def ssh_verify(keys: list[str], sig: Path, message: bytes) -> str | None:
     return None if proc.returncode == 0 else f"ssh-keygen refused the signature: {proc.stderr.decode('utf-8', 'replace').strip() or proc.returncode}"
 
 
+# --- target names off the lab (decision 0023) ------------------------------------
+
+
+class _Stopped(Exception):
+    """A halt, a run stop or a lane stop came before a lookup request; never one resolver's failure."""
+
+
+class _OverBudget(Exception):
+    """A lookup reached RESOLVE_SECONDS before a request; never one resolver's failure."""
+
+
+@dataclass
+class Family:
+    """What every resolver's answers say about one address family of a target name.
+
+    `status` is picked, not_found, no_agreement, dnssec_disagree or carried from the agreement; never, own_network or
+    needs_scope from the screen; or not_asked when a stop or the budget came before every resolver answered that
+    type. `connected` is true only for the family the call connects over, once it has a pick.
+    """
+
+    agreed: list[str] = field(default_factory=list)  # in every resolver's answer, by value
+    seen: list[str] = field(default_factory=list)    # in any resolver's answer, by value
+    pick: str | None = None
+    dnssec: str | None = None
+    status: str = "not_asked"
+    why: str | None = None
+    connected: bool = False
+
+    def shown(self) -> dict[str, Any]:
+        """The family as the run record keeps it; every address any resolver returned is in the record's answers."""
+        out: dict[str, Any] = {"agreed": self.agreed, "pick": self.pick, "dnssec": self.dnssec, "status": self.status, "connected": self.connected}
+        if self.why is not None:
+            out["why"] = self.why
+        return out
+
+
+@dataclass
+class TargetAddress:
+    """What looking up one target name off the lab came to.
+
+    `address` is the one the call connects to, or None when the lookup refused and `reason` says why. `record` is
+    the run record's `resolve` field less `network`; it is None exactly when no request left the harness. `family` is
+    the family the call connects over, always 4 until slice 3.7. `embedded` holds the IPv4 addresses every AAAA answer
+    carries, exactly or possibly, and `aliases` every CNAME target any resolver led to. `family_untested` marks a name
+    with only an IPv6 pick, which the run credential does not count.
+    """
+
+    address: str | None
+    reason: str | None
+    record: dict[str, Any] | None
+    family: int = 4
+    families: dict[int, Family] = field(default_factory=dict)
+    embedded: dict[str, list[str]] = field(default_factory=lambda: {"exact": [], "possible": []})
+    aliases: list[str] = field(default_factory=list)
+    family_untested: bool = False
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class OwnNetwork:
+    """One of Knight's own networks: a Docker network of its own (`docker`), one of this machine's addresses
+    (`address`), or a prefix this machine is on (`prefix`). The first two refuse whatever the scope says; a scope
+    target entry inside a prefix that covers the answer opens it, since that names the operator's network on purpose.
+    """
+
+    network: ipaddress.IPv4Network | ipaddress.IPv6Network
+    kind: str
+    name: str = ""  # the Docker network's name
+
+
+def name_problem(name: str) -> str | None:
+    """Why `name` is never sent to a resolver, or None: names only this machine, the lab or no public zone answers."""
+    low = name.lower().rstrip(".")
+    if low == "localhost" or low.endswith(".localhost"):
+        return f"{name!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
+    for suffix in SPECIAL_USE:
+        if low == suffix or low.endswith("." + suffix):
+            if suffix == "lab.test":
+                return f"{name!r} is a lab name; lab names resolve only on the lab network"
+            return f"{name!r} is a special-use name ({suffix}) that public DNS does not answer"
+    if "." not in low:
+        return f"{name!r} is a single-label name, which public DNS does not answer; test it by its address"
+    tld = low.rsplit(".", 1)[1]
+    psl = suffixes()
+    # The bundled list carries onion and arpa, so SPECIAL_USE comes first and this rule adds only what the list leaves out.
+    if tld not in OPEN_TLDS and tld not in psl.rules and tld not in psl.wildcards:
+        return f"{name!r} ends in {tld!r}, a top-level domain the bundled Public Suffix List does not list; update config/authorization/public_suffix_list.dat or test it by its address"
+    return None
+
+
+def agree(target: str, answers: dict[str, dict[str, doh.Addresses] | str], family: int) -> Family:
+    """One family's verdict over every resolver's answers, checked in this order.
+
+    A resolver with no answer of the family's type makes it not_asked. When every resolver says not found, it is
+    not_found; when some found it and some did not, or no address is in every answer, no_agreement; when the DNSSEC
+    verdicts differ, dnssec_disagree. Otherwise the pick is the lowest address in every answer, compared as numbers
+    within the family, with the shared verdict; but an IPv6 family any of whose agreed addresses carries an IPv4
+    address exactly is carried, with no pick, since Knight never connects to such an address as IPv6.
+    """
+    kind = FAMILY_TYPES[family]
+    got: dict[str, doh.Addresses] = {}
+    for url, a in answers.items():
+        if isinstance(a, str) or kind not in a:
+            return Family(status="not_asked", why=f"{url} gave no {kind} answer")
+        got[url] = a[kind]
+    seen = sorted({x for a in got.values() for x in a.addresses}, key=ipaddress.ip_address)
+    if not got or not any(a.found for a in got.values()):
+        return Family(seen=seen, status="not_found", why=f"{target!r} has no IPv{family} address ({kind} record) in public DNS")
+    common = set.intersection(*(set(a.addresses) for a in got.values())) if all(a.found for a in got.values()) else set()
+    if not common:
+        said = "; ".join((f"{u} says {a.dnssec} {a.addresses}" if a.found else f"{u} says no address") for u, a in got.items())
+        return Family(seen=seen, status="no_agreement", why=f"resolvers share no IPv{family} address for {target!r}: {said}; scope one address to test it")
+    agreed = sorted(common, key=ipaddress.ip_address)
+    if len({a.dnssec for a in got.values()}) != 1:
+        said = "; ".join(f"{u} says {a.dnssec}" for u, a in got.items())
+        return Family(agreed, seen, status="dnssec_disagree", why=f"resolvers disagree about whether {target!r} is signed: {said}")
+    dnssec = next(iter(got.values())).dnssec
+    for address in agreed:
+        carried = addresses.embedded_ipv4(address).exact
+        if carried:
+            return Family(agreed, seen, None, dnssec, "carried", f"{address} carries the IPv4 address {carried[0]}, so Knight never connects to it as an IPv6 address")
+    return Family(agreed, seen, agreed[0], dnssec, "picked")
+
+
+def _families(target: str, answers: dict[str, dict[str, doh.Addresses] | str], urls: list[str]) -> dict[int, Family]:
+    """Both families' verdicts; a family some resolver never answered reads not_asked."""
+    return {family: agree(target, {u: answers.get(u, {}) for u in urls}, family) if urls else Family(status="not_asked") for family in FAMILY_TYPES}
+
+
+def _embedded(answers: dict[str, dict[str, doh.Addresses] | str]) -> dict[str, list[str]]:
+    """Every IPv4 address any resolver's AAAA answer carries, exactly or possibly."""
+    exact: set[str] = set()
+    possible: set[str] = set()
+    for a in answers.values():
+        if isinstance(a, dict) and "AAAA" in a:
+            for address in a["AAAA"].addresses:
+                carried = addresses.embedded_ipv4(address)
+                exact.update(carried.exact)
+                possible.update(carried.possible)
+    return {"exact": sorted(exact, key=ipaddress.ip_address), "possible": sorted(possible - exact, key=ipaddress.ip_address)}
+
+
+def _aliases(answers: dict[str, dict[str, doh.Addresses] | str]) -> list[str]:
+    """Every CNAME target any resolver led to, in either type's chain."""
+    return sorted({hop["name"].rstrip(".") for a in answers.values() if isinstance(a, dict) for got in a.values() for hop in got.chain[1:]})
+
+
+def _answer_shown(answer: dict[str, doh.Addresses] | str) -> dict[str, Any]:
+    if isinstance(answer, str):
+        return {"error": answer.removeprefix("error: ")}
+    return {kind: {"found": a.found, "addresses": a.addresses, "dnssec": a.dnssec, "chain": a.chain} for kind, a in answer.items()}
+
+
+def _pick(target: str, found: TargetAddress) -> str | None:
+    """Set the address the call connects to from the agreed families, or say why there is none."""
+    four, six = found.families[4], found.families[6]
+    if six.status == "picked":
+        six.why = UNTESTED_V6
+    if four.pick is not None:
+        four.connected = True
+        found.address = four.pick
+        return None
+    if four.status != "not_found":
+        return four.why
+    if six.status == "not_found":
+        return f"{target!r} has no address (A or AAAA record) in public DNS; a name only a private resolver knows is tested by its address"
+    if six.pick is not None:
+        found.family_untested = True
+        return f"{target!r} has only IPv6 addresses (AAAA) in public DNS ({six.pick}); {UNTESTED_V6}, so its IPv6 family is recorded untested"
+    return f"{target!r} has no IPv4 address (A record) in public DNS, and its IPv6 family reads {six.status}: {six.why}"
+
+
+def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[OwnNetwork]]) -> tuple[str | None, bool]:
+    """(why the call is refused, whether its lane stops), or (None, False), for a lookup that found an address.
+
+    Run before the claim; it only takes calls away. In this order, over both families:
+
+    1. Decoys. Every address any resolver returned, every IPv4 address an AAAA answer carries exactly and every alias
+       is matched against `flagged_decoys` (with `resolved`) the way the gate matches (plan._matches). An IPv4 address
+       an AAAA answer only may carry is matched against single addresses alone, since read against a range a guessed
+       position would refuse by chance. A match stops the lane.
+    2. Exclusions, matched the same way.
+    3. Addresses no target off the lab can be (addresses.never_kind): an agreed one refuses in the call's family and is
+       recorded as `never` in the other, and an IPv4 address an AAAA answer carries exactly refuses.
+    4. Knight's own networks (`own`, normally own_networks): an agreed address equal to one of this machine's own
+       refuses in either family; one inside a Knight Docker network, or inside a prefix this machine is on with no
+       scope target entry inside the prefix covering it, refuses in the call's family and is recorded as
+       `own_network` in the other. Networks that cannot be read refuse the call.
+    5. Private and special-use answers: an agreed address in a row of the gate's special_ranges needs a scope target
+       entry that lies inside that row and covers it; refused in the call's family, recorded as `needs_scope` in the
+       other.
+    """
+    name = found.name
+    if found.address is None:
+        return found.reason or f"{name!r} has no address to screen", False
+    call, other = found.family, 6 if found.family == 4 else 4
+    families = {f: found.families.get(f) or Family() for f in (call, other)}
+    seen = families[call].seen + families[other].seen
+    sixes = families[6].seen
+    resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
+    for key, stop, tail in (("flagged_decoys", True, "which the scope flags as a decoy, lane stops"), ("excluded", False, "which the scope excludes")):
+        hit = _tripwire(seen, sixes, found.aliases, _entries(scope, key), resolved)
+        if hit:
+            return f"{name!r} resolves to or through {hit}, {tail}", stop
+    for address in families[call].agreed:
+        kind = addresses.never_kind(address)
+        if kind:
+            _mark(found, call, "never", f"{address} is {kind}, which no target off the lab can be")
+            return f"{name!r} resolves to {address}, {kind}, which no target off the lab can be; Knight does not connect to it", False
+    for aaaa in sixes:
+        for v4 in addresses.embedded_ipv4(aaaa).exact:
+            kind = addresses.never_kind(v4)
+            if kind:
+                return f"{name!r} resolves to {aaaa}, which carries {v4}, {kind}, which no target off the lab can be; Knight does not connect to it", False
+    for address in families[other].agreed:
+        kind = addresses.never_kind(address)
+        if kind:
+            _mark(found, other, "never", f"{address} is {kind}, which no target off the lab can be")
+    agreed = [(f, a) for f in (call, other) for a in families[f].agreed]
+    scoped = _scope_networks(scope)
+    try:
+        nets = own()
+    except Exception as exc:  # noqa: BLE001 - fail closed: without them an answer inside the operator's network reads as public
+        return f"cannot check {name!r} against Knight's own networks: {exc}", False
+    for f, address in agreed:
+        net = _inside_own(ipaddress.ip_address(address), nets, scoped)
+        if net is None:
+            continue
+        where = _where(net)
+        _mark(found, f, "own_network", f"{address} is {where}")
+        if net.kind == "address" or f == call:
+            tail = "add an IP address or range inside it to the scope's targets to test it" if net.kind == "prefix" else "Knight does not connect to it"
+            return f"{name!r} resolves to {address}, {where}; {tail}", False
+    for f, address in agreed:
+        ip = ipaddress.ip_address(address)
+        row = addresses.special_row(ip)
+        if row is None or any(s.version == row.version and s.subnet_of(row) and ip in s for s in scoped):
+            continue
+        why = f"{address} is a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it"
+        _mark(found, f, "needs_scope", why)
+        if f == call:
+            return f"{name!r} resolves to {address}, a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it", False
+    return None, False
+
+
+def _mark(found: TargetAddress, family: int, status: str, why: str) -> None:
+    """Record a screen verdict on a family the agreement picked from; the first verdict stands."""
+    fam = found.families.get(family)
+    if fam is None or fam.status != "picked":
+        return
+    fam.status, fam.why, fam.connected = status, why, False
+    if found.record is not None:
+        found.record["families"][str(family)] = fam.shown()
+
+
+def _where(net: OwnNetwork) -> str:
+    if net.kind == "address":
+        return "an address of this machine"
+    if net.kind == "docker":
+        return f"inside Knight's own {net.name} network"
+    return f"inside {net.network}, a network this machine is on"
+
+
+def _entries(scope: dict[str, Any], key: str) -> list[str]:
+    found = scope.get(key)
+    return [e for e in found if isinstance(e, str) and e.isascii()] if isinstance(found, list) else []
+
+
+def _tripwire(seen: list[str], sixes: list[str], aliases: list[str], entries: list[str], resolved: dict[str, Any]) -> str | None:
+    """The first answer, carried IPv4 address or alias a scope entry names, as a refusal shows it, or None."""
+    from knight import plan  # plan imports run, which imports this module
+
+    for x in [*seen, *aliases]:
+        if plan._matches(addresses.canonical(x.lower().rstrip(".")), entries, resolved):
+            return x
+    for aaaa in sixes:
+        carried = addresses.embedded_ipv4(aaaa)
+        for v4 in carried.exact:
+            if plan._matches(v4, entries, resolved):
+                return f"{v4} (carried in {aaaa})"
+        for v4 in carried.possible:
+            if _names_one(ipaddress.ip_address(v4), entries, resolved):
+                return f"{v4} (which {aaaa} may carry)"
+    return None
+
+
+def _names_one(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, entries: list[str], resolved: dict[str, Any]) -> bool:
+    """Whether an entry, or an address the scope records for an entry, names exactly this one address."""
+    from knight import plan
+
+    singles = list(entries)
+    for recorded, addrs in resolved.items():
+        if isinstance(recorded, str) and isinstance(addrs, list) and any(plan._gate_canonical(recorded) == plan._gate_canonical(e) for e in entries):
+            singles += [a for a in addrs if isinstance(a, str) and a.isascii()]
+    return any(_single(e) == ip for e in singles)
+
+
+def _single(entry: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The one address an entry names: an IP address or a range of one address; None for anything else."""
+    from knight import plan
+
+    text = _canonical(entry)
+    try:
+        if "/" in text:
+            net = plan._network(text)
+            return net.network_address if net is not None and net.num_addresses == 1 else None
+        return ipaddress.ip_address(addresses.canonical(text))
+    except (ValueError, addresses.AddressError):
+        return None
+
+
+def _scope_networks(scope: dict[str, Any]) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The IP addresses and ranges under the scope's targets, an IPv4-mapped range read as IPv4 as the gate reads it."""
+    from knight import plan
+
+    out = []
+    for entry in _entries(scope, "targets"):
+        text = _canonical(entry)
+        try:
+            net = plan._network(text) if "/" in text else ipaddress.ip_network(addresses.canonical(text))
+        except (ValueError, addresses.AddressError):
+            continue
+        if net is not None:
+            out.append(net)
+    return out
+
+
+def _inside_own(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[OwnNetwork], scoped: list[ipaddress.IPv4Network | ipaddress.IPv6Network]) -> OwnNetwork | None:
+    """The own network an answer sits in that refuses it, this machine's own address first; None when none does."""
+    holding = [n for n in nets if n.network.version == ip.version and ip in n.network]
+    for kind in ("address", "docker"):
+        for n in holding:
+            if n.kind == kind:
+                return n
+    for n in holding:
+        if n.kind == "prefix" and not any(s.version == ip.version and s.subnet_of(n.network) and ip in s for s in scoped):
+            return n
+    return None
+
+
+def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
+    """Knight's own networks for a call on `daemon`: the subnets of knight-egress and knight-lab there, then this
+    machine's own addresses and the prefixes it is on (host_networks). Nothing for knight-re, which carries no egress.
+
+    Raises daemons.DaemonError when the daemon cannot name its networks, and AuthorizationError when this machine's
+    addresses cannot be read; the screen refuses the call on either.
+    """
+    if daemon.on_knight_re:
+        return []
+    box = container.backend(daemon)
+    found = [OwnNetwork(n, "docker", guard.EGRESS_NETWORK) for n in box.egress_subnets()]
+    found += [OwnNetwork(n, "docker", lab.NETWORK) for n in box.lab_subnets()]
+    return found + host_networks()
+
+
+def host_networks() -> list[OwnNetwork]:
+    """This machine's own addresses and the prefixes it is on, read from its interfaces with no packet sent.
+
+    On macOS from ifconfig and `netstat -rn -f inet6`, on Linux from `ip -o addr show scope global` and
+    `ip -6 route show proto kernel`. Loopback and link-local addresses are left to the never-reach lists, which refuse
+    them already. Each IPv6 prefix from /57 to /64 is widened to its /56: a router hands out sibling /64s from one
+    delegated prefix, and Docker NATs container IPv6 through the host by default, so a target learns that prefix from
+    Knight's own source address.
+    """
+    system = platform.system()
+    if system == "Darwin":
+        found = _ifconfig(_local("ifconfig")) + _netstat_prefixes(_local("netstat", "-rn", "-f", "inet6"))
+    elif system == "Linux":
+        found = _ip_addresses(_local("ip", "-o", "addr", "show", "scope", "global")) + _ip_prefixes(_local("ip", "-6", "route", "show", "proto", "kernel"))
+    else:
+        raise AuthorizationError(f"cannot read this machine's own addresses on {system}; Knight reads them on macOS and Linux")
+    out: list[OwnNetwork] = []
+    for item in found:
+        if item.kind == "prefix" and item.network.version == 6 and 56 < item.network.prefixlen <= 64:
+            item = OwnNetwork(item.network.supernet(new_prefix=56), "prefix")
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _local(*argv: str) -> str:
+    """What one of this machine's read-only interface commands prints; AuthorizationError when it cannot be read."""
+    shown = " ".join(argv)
+    path = shutil.which(argv[0], path=HOST_PATH)
+    if path is None:
+        raise AuthorizationError(f"cannot read this machine's own addresses: {argv[0]} is not in {HOST_PATH}")
+    try:
+        proc = subprocess.run([path, *argv[1:]], capture_output=True, encoding="utf-8", errors="replace", timeout=HOST_SECONDS, check=False, env={"PATH": HOST_PATH, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AuthorizationError(f"cannot read this machine's own addresses: {shown}: {exc}") from exc
+    if proc.returncode != 0:
+        raise AuthorizationError(f"cannot read this machine's own addresses: {shown} exited with {proc.returncode}: {proc.stderr.strip()[:200]}")
+    return proc.stdout
+
+
+IFCONFIG_V4 = re.compile(r"^\s*inet (\d+\.\d+\.\d+\.\d+)(?: --> \S+)? netmask 0x([0-9a-fA-F]{8})\b", re.M)
+IFCONFIG_V6 = re.compile(r"^\s*inet6 ([0-9a-fA-F:.]+)(?:%\S+)? prefixlen (\d+)\b", re.M)
+IP_ADDRESS = re.compile(r"\binet6? ([0-9a-fA-F:.]+)(?:/(\d+))?")
+
+
+def _interface(address: str, prefix: str | None) -> list[OwnNetwork]:
+    """An interface address as one of this machine's own, and the prefix it sits on when that holds more than itself."""
+    try:
+        iface = ipaddress.ip_interface(address if prefix is None else f"{address}/{prefix}")
+    except ValueError:
+        return []
+    if iface.ip.is_loopback or iface.ip.is_link_local:
+        return []
+    out = [OwnNetwork(ipaddress.ip_network(iface.ip), "address")]
+    if iface.network.num_addresses > 1:
+        out.append(OwnNetwork(iface.network, "prefix"))
+    return out
+
+
+def _prefix(text: str) -> list[OwnNetwork]:
+    """An on-link prefix, its zone left out; nothing for a loopback, link-local or multicast one."""
+    address, _, length = text.partition("/")
+    try:
+        net = ipaddress.ip_network(f"{address.split('%')[0]}/{length}", strict=False)
+    except ValueError:
+        return []
+    return [] if net.is_loopback or net.is_link_local or net.is_multicast else [OwnNetwork(net, "prefix")]
+
+
+def _ifconfig(text: str) -> list[OwnNetwork]:
+    out = []
+    for m in IFCONFIG_V4.finditer(text):
+        out += _interface(m.group(1), str(ipaddress.IPv4Address(int(m.group(2), 16))))
+    for m in IFCONFIG_V6.finditer(text):
+        out += _interface(m.group(1), m.group(2))
+    return out
+
+
+def _netstat_prefixes(text: str) -> list[OwnNetwork]:
+    # On-link routes name an interface as their gateway (link#6); every other line is a host route or a gateway.
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and "/" in parts[0] and parts[1].startswith("link#"):
+            out += _prefix(parts[0])
+    return out
+
+
+def _ip_addresses(text: str) -> list[OwnNetwork]:
+    out = []
+    for m in IP_ADDRESS.finditer(text):
+        out += _interface(m.group(1), m.group(2))
+    return out
+
+
+def _ip_prefixes(text: str) -> list[OwnNetwork]:
+    out = []
+    for line in text.splitlines():
+        first = line.split(maxsplit=1)[0] if line.strip() else ""
+        if "/" in first:
+            out += _prefix(first)
+    return out
+
+
 # --- RDAP and security.txt ------------------------------------------------------
 
 
@@ -851,3 +1445,4 @@ def confirmation(scope: dict[str, Any]) -> str:
         f"The authorization record we were given has reference {summary_sha256(scope)[:16]}. "
         "If you did not authorize this, reply and delete the record, and no testing will start."
     )
+

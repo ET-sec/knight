@@ -99,8 +99,9 @@ class FakeBackend:
     Docker.run raises, or, with `kill_fails` set, leaves it running and raises the UnstoppedError Docker.run
     raises for a kill its daemon did not confirm, `kill_fails` being why. `remove_fails`, when set, is why a
     guard's removal was not confirmed: the guard stands, and the run ends as Docker.run ends it (container.ended).
-    `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`,
-    `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
+    `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them. `daemon`,
+    `daemon_id`, `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why
+    it does not answer.
     """
 
     def __init__(
@@ -113,10 +114,12 @@ class FakeBackend:
         rootless: bool = False,
         down: str | None = None,
         version: str | None = "28.5.1",
+        egress: list[str] | None = None,
     ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
+        self.egress = [ipaddress.ip_network(s) for s in egress or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
         # Why the daemon, answering who it is, fails `docker network inspect` on the lab network, or None.
@@ -157,6 +160,10 @@ class FakeBackend:
         if self.lab_down is not None:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.lab_down}")
         return list(self.subnets)
+
+    def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        self._answering()
+        return list(self.egress)
 
     def identity(self) -> dict[str, Any]:
         if self.down is not None:

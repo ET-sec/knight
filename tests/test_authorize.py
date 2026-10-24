@@ -25,10 +25,11 @@ import dns.rrset
 import pytest
 import yaml
 
+import fakebackend
 import fakedns as f
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
-from knight import addresses, audit, authorize, cli, credential, doh, gate, run, scope
+from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, scope
 
 LABEL = "engagementlabel0123"
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
@@ -1252,7 +1253,7 @@ def test_a_resolver_address_with_no_host_is_refused(tmp_path):
         authorize.resolvers(path)
 
 
-@pytest.mark.parametrize("path", ["dns", "well_known", "attested"])
+@pytest.mark.parametrize("path", ["dns", "well_known", "attested", "target"])
 def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, path):
     # The default argument held the doh.https of import time, so no patch of it reached a default Prover. The client
     # bound then is cut off here too, so the run before the fix reached no network.
@@ -1267,9 +1268,13 @@ def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, pa
 
     monkeypatch.setattr(doh, "_request", cut)
     monkeypatch.setattr(doh, "https", offline)
-    sc = {"dns": letter(), "well_known": letter(well_known=[NAME]), "attested": attested()}[path]
-    authorize.Prover(now=lambda: f.NOW, recheck=5).attach(sc, "203.0.113.5" if path == "attested" else NAME)
-    first = {"dns": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": RDAP}[path]
+    prover = authorize.Prover(now=lambda: f.NOW, recheck=5)
+    if path == "target":
+        prover.target_address(NAME)
+    else:
+        sc = {"dns": letter(), "well_known": letter(well_known=[NAME]), "attested": attested()}[path]
+        prover.attach(sc, "203.0.113.5" if path == "attested" else NAME)
+    first = {"dns": "https://cloudflare-dns.com/dns-query", "target": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": RDAP}[path]
     assert asked[:1] == [first]
 
 
@@ -1296,3 +1301,501 @@ def test_loopback_attestation_survives_the_carrying_list():
     world = World()
     assert proofs_for(world, sc, "::1")["::1/128"]["attested"]
     assert world.prover().attach_address(sc, "::1")["authorization"]["address_proofs"]["::1"] == {"attested": True, "range": "::1/128"}
+
+
+# --- Target names off the lab, looked up in both families (decision 0023) ---------------
+# Each test below failed before its fix.
+
+# The documentation ranges are private or special use, so a scope here lists every one its answers use.
+SCOPED = (NAME, "203.0.113.0/24", "2001:db8::/32")
+# A Teredo address (RFC 4380 section 4): server 198.51.100.1, cone flag, an obfuscated port, client 192.0.2.66 inverted.
+TEREDO = str(ipaddress.IPv6Address((0x20010000 << 96) | (int(ipaddress.IPv4Address("198.51.100.1")) << 64) | (0x8000 << 48) | (0x63BF << 32) | (int(ipaddress.IPv4Address("192.0.2.66")) ^ 0xFFFFFFFF)))
+UNTESTED = "knight-egress carries IPv4 only until slice 3.7"
+
+
+def named(*ips: str, world: World | None = None, name: str = NAME) -> World:
+    """A World where `name` holds these addresses: an A record for the IPv4 ones, an AAAA record for the IPv6 ones."""
+    world = world or World()
+    world.address(name, *ips)
+    return world
+
+
+def lookup(world: World, name: str = NAME, **kw) -> authorize.TargetAddress:
+    return world.prover(**kw).target_address(name)
+
+
+def scope_of(targets=SCOPED, excluded=(), decoys=(), resolved=None) -> dict:
+    sc = {"targets": list(targets), "excluded": list(excluded), "flagged_decoys": list(decoys)}
+    if resolved is not None:
+        sc["resolved"] = resolved
+    return sc
+
+
+def no_own_networks() -> list:
+    return []
+
+
+def screened(found: authorize.TargetAddress, own=no_own_networks, **kw) -> tuple:
+    return authorize.screen(found, scope_of(**kw), own)
+
+
+def own(network: str, kind: str, name: str = "") -> authorize.OwnNetwork:
+    return authorize.OwnNetwork(ipaddress.ip_network(network), kind, name)
+
+
+def test_a_target_name_resolves_through_every_resolver_and_records_each_answer():
+    # Names off the lab had no lookup at all; the record must show every resolver's answer and every query sent.
+    found = lookup(named("203.0.113.7"))
+    assert found.address == "203.0.113.7" and found.reason is None and found.family == 4
+    rec = found.record
+    assert rec["via"] == "doh" and rec["name"] == NAME and rec["resolvers"] == [R1, R2] and "refused" not in rec
+    assert rec["address"] == "203.0.113.7" and rec["dnssec"] == "validated" and rec["family"] == 4
+    assert rec["answers"][R1]["A"] == {"found": True, "addresses": ["203.0.113.7"], "dnssec": "validated", "chain": [{"name": f"{NAME}.", "dnssec": "validated"}]}
+    assert set(rec["answers"]) == {R1, R2} and {x["via"] for x in rec["lookups"]} == {R1, R2}
+
+
+def test_both_families_are_looked_up_and_recorded_per_resolver():
+    # The owner's direction of 2026-10-24: AAAA answers are asked, screened and kept, though the call connects over
+    # IPv4 alone until slice 3.7.
+    found = lookup(named("203.0.113.7", "2001:db8::7"))
+    assert found.address == "203.0.113.7"
+    for url in (R1, R2):
+        assert found.record["answers"][url]["A"]["addresses"] == ["203.0.113.7"]
+        assert found.record["answers"][url]["AAAA"]["addresses"] == ["2001:db8::7"]
+    assert {(x["via"], x["type"]) for x in found.record["lookups"]} >= {(R1, "A"), (R1, "AAAA"), (R2, "A"), (R2, "AAAA")}
+    assert found.record["families"] == {
+        "4": {"agreed": ["203.0.113.7"], "pick": "203.0.113.7", "dnssec": "validated", "status": "picked", "connected": True},
+        "6": {"agreed": ["2001:db8::7"], "pick": "2001:db8::7", "dnssec": "validated", "status": "picked", "connected": False, "why": UNTESTED},
+    }
+    assert found.record["embedded"] == {"exact": [], "possible": ["0.0.0.7"]}
+    assert named("203.0.113.7").prover().target_address(NAME, family=6).reason == f"{UNTESTED}, so no call connects over IPv6"
+
+
+def test_the_address_is_the_lowest_one_every_resolver_returns():
+    # One lying resolver can only shrink the set the address is chosen from; sorted as text, .10 would come first.
+    world = World(second={})
+    world.address(NAME, "203.0.113.7", "203.0.113.10", "203.0.113.9", resolver=R1)
+    world.address(NAME, "203.0.113.10", "203.0.113.7", resolver=R2)
+    found = lookup(world)
+    assert found.address == "203.0.113.7"
+    assert found.families[4].agreed == ["203.0.113.7", "203.0.113.10"] and found.families[4].seen == ["203.0.113.7", "203.0.113.9", "203.0.113.10"]
+
+
+def test_the_ipv6_pick_is_the_lowest_address_every_resolver_returned_by_value():
+    # Compared as text, 2001:db8::10 sorts before 2001:db8::9.
+    world = World(second={})
+    world.address(NAME, "203.0.113.7", "2001:db8::9", "2001:db8::10", "2001:db8::a", resolver=R1)
+    world.address(NAME, "203.0.113.7", "2001:db8::10", "2001:db8::9", resolver=R2)
+    assert lookup(world).families[6].pick == "2001:db8::9"
+
+
+def test_resolvers_that_share_no_address_refuse_the_name_and_name_each_answer():
+    # A CDN that gives each resolver its own edge has no address every resolver vouches for; the operator scopes one.
+    world = World(second={})
+    world.address(NAME, "203.0.113.7", resolver=R1)
+    world.address(NAME, "203.0.113.8", resolver=R2)
+    found = lookup(world)
+    assert found.address is None
+    assert found.reason == f"resolvers share no IPv4 address for {NAME!r}: {R1} says validated ['203.0.113.7']; {R2} says validated ['203.0.113.8']; scope one address to test it"
+    assert found.record["refused"] == found.reason and found.record["families"]["4"]["status"] == "no_agreement"
+
+
+def test_one_failing_resolver_refuses_the_name():
+    # Every resolver must answer: skipping a failed one would let the others choose alone.
+    def bogus(query, resp):
+        if query.question[0].rdtype == dns.rdatatype.A:
+            resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+        return resp
+
+    found = lookup(named("203.0.113.7", world=World(tampers=(None, bogus))))
+    assert found.address is None and found.reason.startswith(f"cannot look up {NAME!r}: {R2} gave error: ")
+    assert "A carries no signature" in found.reason
+    assert found.record["answers"][R2] == {"error": found.reason.split(f"{R2} gave error: ", 1)[1]}
+
+
+def test_resolvers_that_disagree_on_dnssec_refuse_the_name():
+    # The second resolver's view has no DS record for example.test, so its walk proves the zone unsigned.
+    world = World(second={})
+    del world.h2.zones[f.N("test.")].records[(f.N("example.test."), dns.rdatatype.DS)]
+    world.address(NAME, "203.0.113.7")
+    found = lookup(world)
+    assert found.reason == f"resolvers disagree about whether {NAME!r} is signed: {R1} says validated; {R2} says unsigned"
+
+
+def test_an_ipv6_only_name_is_refused_as_untested_with_its_ipv6_addresses_recorded():
+    # knight-egress carries no IPv6, so the call would be claimed and then die; it is refused before the claim, marked
+    # so the run credential does not count it, with what the resolvers said kept.
+    found = lookup(named("2001:db8::7"))
+    assert found.address is None and found.family_untested is True
+    assert found.reason == f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"
+    assert found.record["refused"] == found.reason and found.record["answers"][R1]["AAAA"]["addresses"] == ["2001:db8::7"]
+    assert found.record["families"]["6"]["pick"] == "2001:db8::7" and found.record["families"]["4"]["status"] == "not_found"
+
+
+def test_a_name_with_neither_family_is_refused_naming_both():
+    found = lookup(World())
+    assert found.reason == f"{NAME!r} has no address (A or AAAA record) in public DNS; a name only a private resolver knows is tested by its address"
+    assert found.family_untested is False
+    # With IPv6 addresses the resolvers do not share, the IPv6 family's own verdict is named.
+    world = World(second={})
+    world.address(NAME, "2001:db8::7", resolver=R1)
+    world.address(NAME, "2001:db8::8", resolver=R2)
+    found = lookup(world)
+    assert found.reason.startswith(f"{NAME!r} has no IPv4 address (A record) in public DNS, and its IPv6 family reads no_agreement: resolvers share no IPv6 address for {NAME!r}: ")
+    assert found.family_untested is False
+
+
+@pytest.mark.parametrize("name", ["localhost", "db.localhost", "printer.local", "x.onion", "x.alt", "host.internal", "x.home.arpa", "a.invalid", "corp", "files.corp", "nas.lan", "1.2.3.4.5", "lab.test", "juice-shop.lab.test"])  # gitleaks:allow an all-numeric name, no address
+def test_special_use_single_label_and_unlisted_names_never_reach_a_resolver(name):
+    # Each would go to three public resolvers for nothing, and a lab name would tell them what the lab holds.
+    world = World()
+    found = world.prover().target_address(name)
+    assert found.address is None and found.record is None and world.queries() == 0
+    assert found.reason == authorize.name_problem(name) is not None
+
+
+def test_each_name_public_dns_never_answers_says_why():
+    # Each refusal tells the operator what to do instead, and a name in a listed or reserved domain is let through.
+    assert authorize.name_problem("db.localhost") == "'db.localhost' names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
+    assert authorize.name_problem("printer.local") == "'printer.local' is a special-use name (local) that public DNS does not answer"
+    assert authorize.name_problem("juice-shop.lab.test") == "'juice-shop.lab.test' is a lab name; lab names resolve only on the lab network"
+    assert authorize.name_problem("corp") == "'corp' is a single-label name, which public DNS does not answer; test it by its address"
+    assert authorize.name_problem("nas.lan") == "'nas.lan' ends in 'lan', a top-level domain the bundled Public Suffix List does not list; update config/authorization/public_suffix_list.dat or test it by its address"
+    for fine in (NAME, "www.example.com", "WWW.Example.COM.", "a.b.ck", "x.example"):
+        assert authorize.name_problem(fine) is None, fine
+
+
+def test_an_alias_into_a_special_use_name_is_refused():
+    # A public zone could alias its name to a local or onion one; each hop meets the same check, and nothing is asked about it.
+    world = World()
+    world.alias("www.example.test", "printer.local")
+    found = world.prover().target_address("www.example.test")
+    assert found.address is None
+    assert f"{R1} gave error: the alias printer.local. of www.example.test.: 'printer.local' is a special-use name (local) that public DNS does not answer" in found.reason
+    assert not [x for x in found.record["lookups"] if x["name"] == "printer.local."]
+
+
+@pytest.mark.parametrize(("bad", "kind"), [
+    ("127.0.0.1", "loopback"), ("169.254.169.254", "link-local"), ("224.0.0.1", "multicast or reserved"), ("0.0.0.0", "this network"),  # gitleaks:allow
+    ("0.1.2.3", "this network"), ("240.0.0.1", "multicast or reserved"), ("100.100.100.200", "a cloud metadata address"),
+    ("168.63.129.16", "a cloud metadata address"), ("192.168.65.254", "Docker Desktop's host network"), ("192.31.196.1", "AS112 anycast"),  # gitleaks:allow Azure's host address
+    ("192.175.48.1", "AS112 anycast"), ("192.88.99.1", "the 6to4 relay anycast"),
+])
+def test_an_address_no_target_off_the_lab_can_have_is_refused(bad, kind):
+    # Whatever the scope says: each one reaches the operator's own machine, a cloud's metadata service or shared
+    # infrastructure, never a client's host, and a zone picks it by publishing it beside a public address.
+    found = lookup(named(bad, "203.0.113.7"))
+    assert found.address is not None
+    why, stop = screened(found, targets=(*SCOPED, f"{bad}/32"))
+    assert why == f"{NAME!r} resolves to {bad}, {kind}, which no target off the lab can be; Knight does not connect to it" and stop is False
+
+
+def test_the_lookup_asks_the_stop_before_every_query():
+    # A halt landed on the harness's own lookup only once the tool's container asked; now each request asks first.
+    world = named("203.0.113.7")
+    asked = []
+
+    def stop():
+        asked.append(1)
+        return "the engagement was halted" if len(asked) > 3 else None
+
+    found = world.prover().target_address(NAME, stopped=stop)
+    assert found.address is None and found.reason == "the engagement was halted" and world.queries() == 3
+    assert len(found.record["lookups"]) == 3 and found.record["refused"] == "the engagement was halted"
+    assert found.record["families"]["4"]["status"] == "not_asked"
+
+
+def test_a_lookup_past_its_budget_is_refused_once_with_no_resolver_errors():
+    # Raised as a DnsError, the budget would read as every resolver's error in turn.
+    world = named("203.0.113.7")
+    ticks = iter(range(0, 10_000, 25))
+    found = lookup(world, monotonic=lambda: next(ticks))
+    budget = f"the lookup of {NAME!r} ran past its 60 second budget"
+    assert found.reason == budget and found.record["refused"] == budget
+    assert world.queries() == 2 and len(found.record["lookups"]) == 2
+    assert not [a for a in found.record["answers"].values() if "error" in a]
+
+
+@pytest.mark.parametrize("broken", ["resolver list", "fetch"])
+def test_a_broken_resolver_list_or_an_unexpected_error_refuses_without_raising(monkeypatch, broken):
+    # The target's zone is hostile ground, so any failure is a refusal with its reason, never an exception out of the
+    # run loop; the record exists exactly when a request left the harness.
+    world = named("203.0.113.7")
+    if broken == "resolver list":
+        def refuse(path=None):
+            raise authorize.AuthorizationError("knight.toml [authorization] resolvers must be a list of https:// addresses")
+
+        monkeypatch.setattr(authorize, "resolvers", refuse)
+        found = authorize.Prover(fetch=world.web, now=lambda: f.NOW, anchors=world.h.anchors(), recheck=5).target_address(NAME)
+        assert found.reason == f"cannot look up {NAME!r}: knight.toml [authorization] resolvers must be a list of https:// addresses" and found.record is None
+        return
+
+    def boom(url, body, headers):
+        raise RuntimeError("boom")
+
+    found = authorize.Prover(fetch=boom, now=lambda: f.NOW, resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=5).target_address(NAME)
+    assert found.reason == f"cannot look up {NAME!r}: RuntimeError: boom"
+    assert found.record["lookups"] == [] and found.record["refused"] == found.reason
+
+
+@pytest.mark.parametrize("address", ["10.0.0.1", "100.64.0.1", "192.168.1.10", "198.18.0.1", "203.0.113.7"])
+def test_a_private_or_special_use_answer_needs_a_scoped_range(address):
+    # In internal mode the gate checks only exclusions and decoys, so a zone could steer the scan at the operator's
+    # own network by publishing a low private address.
+    found = lookup(named(address))
+    row = addresses.special_row(address)
+    why, stop = screened(found, targets=(NAME,))
+    assert why == f"{NAME!r} resolves to {address}, a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it"
+    assert stop is False
+    if address == "10.0.0.1":
+        assert screened(lookup(named(address)), targets=(NAME, "10.0.0.0/8")) == (None, False)
+
+
+def test_an_unscoped_special_use_answer_needs_a_scope_entry_inside_its_row():
+    # A scope entry wider than the row covers the address without naming a private range on purpose.
+    world = named("10.0.0.1", "fd00::1")
+    assert screened(lookup(world), targets=(NAME, "0.0.0.0/0", "fd00::/8"))[0] == f"{NAME!r} resolves to 10.0.0.1, a private or special-use address in 10.0.0.0/8, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it"
+    # An entry inside the row that misses the address does not cover it either.
+    assert screened(lookup(world), targets=(NAME, "10.9.0.0/16", "fd00::/8"))[0] is not None
+    assert screened(lookup(world), targets=(NAME, "10.0.0.0/24", "fd00::/8")) == (None, False)
+    # In the family the call does not connect over, the same answer is recorded, not refused.
+    found = lookup(world)
+    assert screened(found, targets=(NAME, "10.0.0.0/24", "::/0")) == (None, False)
+    assert found.families[6].status == "needs_scope" and found.record["families"]["6"]["status"] == "needs_scope"
+    assert found.record["families"]["6"]["why"] == "fd00::1 is a private or special-use address in fc00::/7, and no IP address or range inside it under the scope's targets covers it"
+
+
+def test_an_answer_inside_knights_own_networks_is_refused_even_when_scoped():
+    # An address inside the lab's or the egress bridge's subnet is one of Knight's own containers or the daemon host,
+    # never a client's host, so a wide scope range cannot open it.
+    found = lookup(named("172.18.0.1"))
+    why, stop = screened(found, own=lambda: [own("172.18.0.0/16", "docker", "knight-lab")], targets=(NAME, "172.16.0.0/12"))
+    assert why == f"{NAME!r} resolves to 172.18.0.1, inside Knight's own knight-lab network; Knight does not connect to it" and stop is False
+
+
+def test_an_excluded_or_decoy_address_anywhere_in_the_answers_refuses():
+    # Only the chosen address meets the gate, so a zone answering {decoy, a lower address} would have the lower one
+    # checked and never trip the decoy stop; 203.0.113.66 here is in one resolver's answer only.
+    world = World(second={})
+    world.address(NAME, "203.0.113.5", "203.0.113.66", resolver=R1)
+    world.address(NAME, "203.0.113.5", resolver=R2)
+    found = lookup(world)
+    assert found.address == "203.0.113.5"
+    assert screened(found, decoys=("203.0.113.66",)) == (f"{NAME!r} resolves to or through 203.0.113.66, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("203.0.113.64/30",)) == (f"{NAME!r} resolves to or through 203.0.113.66, which the scope excludes", False)
+    # A name's recorded addresses count, as the gate reads them.
+    assert screened(found, decoys=("decoy.example.test",), resolved={"decoy.example.test": ["203.0.113.66"]})[1] is True
+
+
+def test_an_alias_through_an_excluded_or_decoy_name_refuses():
+    # An in-scope name that aliases an excluded or decoy name reaches that host whatever address it has now.
+    world = World()
+    world.alias(NAME, "edge.example.test")
+    world.address("edge.example.test", "203.0.113.9")
+    found = lookup(world)
+    assert found.address == "203.0.113.9" and found.aliases == ["edge.example.test"]
+    assert screened(found, decoys=("EDGE.example.test.",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("edge.example.test",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope excludes", False)
+
+
+def test_a_decoy_or_excluded_ipv6_answer_refuses_an_ipv4_call():
+    # The call connects over IPv4, but an AAAA answer still says where the name points; decoys and exclusions are
+    # tripwires in either family.
+    world = named("203.0.113.7", "2001:db8::66", "2001:db8:0:1::5")
+    assert screened(lookup(world), decoys=("2001:db8::66/128",)) == (f"{NAME!r} resolves to or through 2001:db8::66, which the scope flags as a decoy, lane stops", True)
+    assert screened(lookup(world), excluded=("2001:db8:0:1::/64",)) == (f"{NAME!r} resolves to or through 2001:db8:0:1::5, which the scope excludes", False)
+
+
+@pytest.mark.parametrize("aaaa", ["::ffff:192.0.2.66", "64:ff9b::c000:242", "2002:c000:242::1", TEREDO, "2001:db8::5efe:c000:242", "2001:db8::200:5efe:c000:242"])
+def test_an_aaaa_answer_carrying_a_decoy_ipv4_address_stops_the_lane(aaaa):
+    # Each form reaches 192.0.2.66 through a translator or a tunnel, so it is the decoy by another spelling; the
+    # carrying answer is never picked as an IPv6 address either.
+    found = lookup(named("203.0.113.7", aaaa))
+    why, stop = screened(found, decoys=("192.0.2.64/30",))
+    assert stop is True and why.endswith("which the scope flags as a decoy, lane stops")
+    assert "192.0.2.66" in found.record["embedded"]["exact"] and found.families[6].status == "carried" and found.families[6].pick is None
+
+
+@pytest.mark.parametrize(("aaaa", "v4", "kind"), [("64:ff9b::a9fe:a9fe", "169.254.169.254", "link-local"), ("::ffff:127.0.0.1", "127.0.0.1", "loopback")])
+def test_an_aaaa_answer_carrying_an_address_no_target_can_have_refuses_an_ipv4_call(aaaa, v4, kind):
+    # Through a NAT64 relay or a mapped spelling the AAAA answer reaches the cloud metadata service or the loopback,
+    # whichever family the call connects over.
+    found = lookup(named("203.0.113.7", aaaa))
+    shown = str(ipaddress.ip_address(aaaa))
+    assert screened(found) == (f"{NAME!r} resolves to {shown}, which carries {v4}, {kind}, which no target off the lab can be; Knight does not connect to it", False)
+
+
+@pytest.mark.parametrize("aaaa", ["2a00:1098:2b::c000:242", "2001:db8:c000:242::1", "2001:db8::192:0:2:66"])
+def test_a_network_specific_nat64_answer_carrying_a_decoy_address_stops_the_lane(aaaa):
+    # A public NAT64 relay (2a00:1098:2b::/96 is one, https://nat64.net/public-providers) reaches the IPv4 host its
+    # prefix carries; which position holds it depends on a prefix length the answer does not say.
+    found = lookup(named("203.0.113.7", aaaa))
+    assert screened(found, decoys=("192.0.2.66",)) == (f"{NAME!r} resolves to or through 192.0.2.66 (which {aaaa} may carry), which the scope flags as a decoy, lane stops", True)
+    assert screened(found, decoys=("decoy.example.test",), resolved={"decoy.example.test": ["192.0.2.66"]})[1] is True
+    # A possible address meets single addresses only: read against a range, a guessed position would refuse by chance.
+    assert screened(found, decoys=("192.0.2.64/30",)) == (None, False)
+
+
+def test_a_possible_embedded_address_never_matches_an_excluded_range():
+    # The /32 position of 2001:db8:a00:1::5 reads 10.0.0.1; an excluded 10.0.0.0/8 must not refuse it on that guess.
+    world = named("203.0.113.7", "2001:db8:a00:1::5")
+    found = lookup(world)
+    assert found.address == "203.0.113.7" and "10.0.0.1" in found.record["embedded"]["possible"]
+    assert screened(found, excluded=("10.0.0.0/8",)) == (None, False)
+    assert screened(lookup(world), excluded=("10.0.0.1",)) == (f"{NAME!r} resolves to or through 10.0.0.1 (which 2001:db8:a00:1::5 may carry), which the scope excludes", False)
+
+
+@pytest.mark.parametrize(("aaaa", "kind"), [
+    ("::1", "loopback"), ("::", "unspecified"), ("fe80::1", "link-local"), ("fec0::1", "site-local"), ("ff02::1", "multicast"),
+    ("fd00:ec2::254", "a cloud metadata address"), ("fd20:ce::254", "a cloud metadata address"),
+    ("fd00:a9fe:a9fe::1", "a cloud metadata address"), ("2620:4f:8000::1", "AS112 anycast"),
+])
+def test_an_ipv6_answer_no_target_can_have_is_recorded_for_its_family_without_refusing_an_ipv4_call(aaaa, kind):
+    # The call never connects over IPv6 in this version, so the answer is a fact about the name, recorded for slice 3.7.
+    found = lookup(named("203.0.113.7", aaaa))
+    assert found.address == "203.0.113.7" and screened(found) == (None, False)
+    assert found.record["families"]["6"]["status"] == "never"
+    assert found.record["families"]["6"]["why"] == f"{aaaa} is {kind}, which no target off the lab can be"
+
+
+LINUX_ADDR = """1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 198.51.100.20/24 brd 198.51.100.255 scope global dynamic eth0\\       valid_lft 85000sec preferred_lft 85000sec
+2: eth0    inet6 2001:db8:1:100::20/64 scope global dynamic mngtmpaddr \\       valid_lft 86000sec preferred_lft 14000sec
+3: wg0    inet 10.8.0.2 peer 10.8.0.1/32 scope global wg0\\       valid_lft forever preferred_lft forever
+"""
+LINUX_ROUTES = """2001:db8:1:100::/64 dev eth0 proto kernel metric 256 expires 86000sec pref medium
+2001:db8:1:300::/64 dev eth1 proto kernel metric 256 pref medium
+fe80::/64 dev eth0 proto kernel metric 256 pref medium
+"""
+MAC_IFCONFIG = """lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+\tinet6 ::1 prefixlen 128
+\tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet6 fe80::10c3:aaaa:bbbb:cccc%en0 prefixlen 64 secured scopeid 0x6
+\tinet 198.51.100.20 netmask 0xffffff00 broadcast 198.51.100.255
+\tinet6 2001:db8:1:100::20 prefixlen 64 autoconf secured
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 10.8.0.2 --> 10.8.0.2 netmask 0xffffffff
+\tinet6 fd7a:115c:a1e0::1 prefixlen 48
+"""
+MAC_ROUTES = """Routing tables
+
+Internet6:
+Destination                             Gateway                                 Flags               Netif Expire
+default                                 fe80::%utun0                            UGcIg               utun0
+::1                                     ::1                                     UHL                   lo0
+2001:db8:1:100::/64                     link#6                                  UC                    en0
+2001:db8:1:300::/64                     link#6                                  UC                    en0
+fe80::%lo0/64                           fe80::1%lo0                             UcI                   lo0
+ff02::%en0/32                           link#6                                  UmCI                  en0
+"""
+
+
+def on_this_host(monkeypatch, system: str) -> None:
+    """This machine runs `system`, and its interface commands print the samples above."""
+    outputs = {"Linux": {"ip -o addr show scope global": LINUX_ADDR, "ip -6 route show proto kernel": LINUX_ROUTES},
+               "Darwin": {"ifconfig": MAC_IFCONFIG, "netstat -rn -f inet6": MAC_ROUTES}}[system]
+    monkeypatch.setattr(authorize.platform, "system", lambda: system)
+    monkeypatch.setattr(authorize, "_local", lambda *argv: outputs[" ".join(argv)])
+
+
+@pytest.mark.parametrize("system", ["Linux", "Darwin"])
+def test_this_machines_addresses_come_from_its_interfaces_and_each_ipv6_64_widens_to_its_56(monkeypatch, system):
+    # A router hands out sibling /64s from one delegated prefix, and a target learns Knight's /64 from its source
+    # address; read with no packet sent, loopback and link-local left to the lists that already refuse them.
+    on_this_host(monkeypatch, system)
+    got = {(str(n.network), n.kind) for n in authorize.host_networks()}
+    want = {("198.51.100.20/32", "address"), ("198.51.100.0/24", "prefix"), ("2001:db8:1:100::20/128", "address"), ("2001:db8:1:100::/56", "prefix"),
+            ("10.8.0.2/32", "address"), ("2001:db8:1:300::/56", "prefix")}
+    if system == "Darwin":
+        want |= {("fd7a:115c:a1e0::1/128", "address"), ("fd7a:115c:a1e0::/48", "prefix")}
+    assert got == want
+
+
+def test_an_answer_inside_the_hosts_own_prefix_is_refused_unless_the_scope_names_it(monkeypatch):
+    # An IPv6 home or office network is global, so the special-use rule never sees it; this machine's own prefixes,
+    # each /64 widened to its /56, are refused unless a scope entry inside one names the operator's network on purpose.
+    on_this_host(monkeypatch, "Linux")
+    host = authorize.host_networks
+    doc = (NAME, "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
+    # This machine's own address, whatever the scope says.
+    assert screened(lookup(named("198.51.100.20")), own=host, targets=doc)[0] == f"{NAME!r} resolves to 198.51.100.20, an address of this machine; Knight does not connect to it"
+    assert screened(lookup(named("203.0.113.7", "2001:db8:1:100::20")), own=host, targets=doc)[0] == f"{NAME!r} resolves to 2001:db8:1:100::20, an address of this machine; Knight does not connect to it"
+    # Another address in its prefix, unless an entry inside the prefix covers it.
+    assert screened(lookup(named("198.51.100.30")), own=host, targets=(NAME,))[0] == f"{NAME!r} resolves to 198.51.100.30, inside 198.51.100.0/24, a network this machine is on; add an IP address or range inside it to the scope's targets to test it"
+    assert screened(lookup(named("198.51.100.30")), own=host, targets=(NAME, "198.51.100.0/25")) == (None, False)
+    # A sibling /64 in the /56, in the family the call does not connect over, is recorded.
+    found = lookup(named("203.0.113.7", "2001:db8:1:1ff::5"))
+    assert screened(found, own=host, targets=doc) == (None, False)
+    assert found.families[6].status == "own_network" and found.families[6].why == "2001:db8:1:1ff::5 is inside 2001:db8:1:100::/56, a network this machine is on"
+    found = lookup(named("203.0.113.7", "2001:db8:1:1ff::5"))
+    assert screened(found, own=host, targets=(*doc, "2001:db8:1:1ff::/64")) == (None, False) and found.families[6].status == "picked"
+
+
+def test_an_ipv6_answer_inside_a_knight_docker_network_is_recorded_not_reached():
+    # The call does not connect over IPv6 here, so the answer is kept as a fact about the name for slice 3.7.
+    found = lookup(named("203.0.113.7", "fd00:18::5"))
+    assert screened(found, own=lambda: [own("fd00:18::/64", "docker", "knight-lab")], targets=(*SCOPED, "fd00:18::/64")) == (None, False)
+    assert found.families[6].status == "own_network" and found.families[6].why == "fd00:18::5 is inside Knight's own knight-lab network"
+    assert found.record["families"]["6"]["status"] == "own_network"
+
+
+def test_own_networks_are_knights_docker_networks_and_this_machines_addresses(monkeypatch):
+    # Read on the call's own daemon: an answer inside knight-egress reaches the bridge's gateway, the daemon host itself.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(subnets=["172.18.0.0/16"], egress=["172.19.0.0/16"]))
+    monkeypatch.setattr(authorize, "host_networks", lambda: [own("198.51.100.20/32", "address")])
+    assert authorize.own_networks(fake.daemon) == [own("172.19.0.0/16", "docker", "knight-egress"), own("172.18.0.0/16", "docker", "knight-lab"), own("198.51.100.20/32", "address")]
+
+
+def test_the_knight_re_daemon_has_no_own_networks(monkeypatch):
+    # knight-re carries no egress, so nothing a lookup finds is reached from it.
+    monkeypatch.setattr(authorize, "host_networks", lambda: pytest.fail("the host's interfaces were read for knight-re"))
+    assert authorize.own_networks(daemons.Daemon(daemons.KNIGHT_RE, "unix:///nowhere/docker.sock")) == []
+
+
+def test_own_networks_that_cannot_be_read_refuse_the_call(monkeypatch):
+    # The screen cannot tell an answer inside the operator's network from a public one without them, so it fails closed.
+    def unreadable():
+        raise authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1")
+
+    found = lookup(named("203.0.113.7"))
+    assert screened(found, own=unreadable) == (f"cannot check {NAME!r} against Knight's own networks: cannot read this machine's own addresses: ifconfig exited with 1", False)
+    monkeypatch.setattr(authorize.platform, "system", lambda: "Windows")
+    with pytest.raises(authorize.AuthorizationError, match="cannot read this machine's own addresses on Windows"):
+        authorize.host_networks()
+
+
+def test_a_lookup_stopped_before_the_aaaa_walk_finishes_refuses_with_ipv6_not_asked():
+    # Decision A1: the AAAA answers carry decoy tripwires, so a call never goes ahead without them. The stop lands
+    # after the second resolver's A answer, before its AAAA question.
+    world = named("203.0.113.7", "2001:db8::7")
+    found = world.prover().target_address(NAME, stopped=lambda: "the run was stopped" if (f"{NAME}.", "A") in world.resolvers[1].queries else None)
+    assert found.address is None and found.reason == "the run was stopped"
+    assert found.record["families"]["6"]["status"] == "not_asked" and found.record["families"]["4"]["status"] == "picked"
+    assert "AAAA" not in found.record["answers"][R2] and found.record["answers"][R2]["A"]["addresses"] == ["203.0.113.7"]
+
+
+def test_a_resolver_error_on_aaaa_alone_refuses_the_ipv4_call():
+    # Decision A1, pinned: a resolver that fails on AAAA leaves the IPv6 tripwires unread.
+    def bogus(query, resp):
+        if query.question[0].rdtype == dns.rdatatype.AAAA:
+            resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+        return resp
+
+    found = lookup(named("203.0.113.7", "2001:db8::7", world=World(tampers=(None, bogus))))
+    assert found.address is None and found.reason.startswith(f"cannot look up {NAME!r}: {R2} gave error: ") and "AAAA carries no signature" in found.reason
+
+
+# Each test below pins behavior 10b must keep. The owner's record keeps its own agreement texts, which
+# test_resolvers_that_disagree_refuse_and_each_answer_is_named and test_a_resolver_that_fails_refuses_and_is_named pin above.
+
+
+def test_a_cname_above_the_owners_record_still_refuses_the_proof():
+    # Alias following is for address lookups only: an alias on the owner's record path never lets a parent's record
+    # prove a name that is an alias.
+    sc = letter()
+    world = World({rec("example.test"): [value(sc)]})
+    world.alias(NAME, "saas.example.net")
+    proof = proofs_for(world, sc)[NAME]
+    assert not proof["verified"] and "app.example.test. is an alias (CNAME)" in proof["reason"]

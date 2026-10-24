@@ -69,10 +69,10 @@ INFO_SECONDS = 5
 MAX_INFO = 1024 * 1024
 # An engine id as Docker writes one: a UUID on Docker 26 and later, colon-separated base32 groups before.
 DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
-# How long a daemon has to name the lab network's subnets, and Docker's words for a network it does not have (older
-# engines say "No such network", newer ones "network knight-lab not found").
+# How long a daemon has to name one of Knight's networks' subnets, and Docker's words for a network it does not have
+# (older engines say "No such network", newer ones "network knight-lab not found").
 NETWORK_SECONDS = 10
-NO_NETWORK = re.compile(rf"No such network|network {re.escape(lab.NETWORK)} not found")
+NO_NETWORK = "No such network|network {} not found"
 # How long the kill of one container by name may take: a timeout kill or a kill for output over the cap.
 KILL_SECONDS = 10
 
@@ -176,6 +176,10 @@ class Backend(Protocol):
         Raises daemons.DaemonError when the daemon fails, hangs or names a subnet Knight cannot read, so a lab address
         is never sent to the egress network for want of an answer.
         """
+        ...
+
+    def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """The egress network's subnets on this backend, empty before it exists; the screen of a name off the lab refuses answers inside them."""
         ...
 
     def identity(self) -> dict[str, Any]:
@@ -323,10 +327,16 @@ class Docker:
         return guard.ensure_image(daemon=self.daemon)
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return self._subnets(lab.NETWORK, "the lab network")
+
+    def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network")
+
+    def _subnets(self, network: str, shown: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         try:
             proc = daemons.bounded(
-                self.daemon.argv("network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
+                self.daemon.argv("network", "inspect", network, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
                 NETWORK_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env(),
             )
         except subprocess.TimeoutExpired as exc:
@@ -334,9 +344,10 @@ class Docker:
         except OSError as exc:
             raise daemons.DaemonError(f"{where} did not answer: {exc}") from exc
         said = daemons.reason(proc, "docker network inspect") if proc.returncode != 0 else ""
-        # Only Docker's own words for a network it does not have mean no lab: anything else leaves a lab address
-        # unplaced, and a lab address sent to the egress bridge would leave by the host's default route.
-        if proc.returncode != 0 and NO_NETWORK.search(said):
+        # Only Docker's own words for a network it does not have mean no such network: anything else would leave a lab
+        # address unplaced, sent to the egress bridge and out by the host's default route, or an answer inside one of
+        # Knight's own networks unscreened.
+        if proc.returncode != 0 and re.search(NO_NETWORK.format(re.escape(network)), said):
             return []
         if proc.returncode != 0:
             raise daemons.DaemonError(f"{where} did not answer: {said}")
@@ -347,7 +358,7 @@ class Docker:
             try:
                 found.append(ipaddress.ip_network(word))
             except ValueError as exc:
-                raise daemons.DaemonError(f"{where} gave the lab network a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
+                raise daemons.DaemonError(f"{where} gave {shown} a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
         return found
 
     def identity(self) -> dict[str, Any]:
