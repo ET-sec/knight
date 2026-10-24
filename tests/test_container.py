@@ -757,3 +757,17 @@ def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, an
     if isinstance(box, fakebackend.FakeBackend):
         box.egress = [ipaddress.ip_network(s) for s in subnets]
     assert [str(n) for n in box.egress_subnets()] == subnets
+
+
+# --- A name off the lab is never looked up in a container ----------------------------------
+# Each test below failed before its fix.
+
+
+def test_the_fake_fails_a_list_scan_on_any_network_but_the_lab():
+    # Names off the lab are looked up by the harness over DNS over HTTPS, so a list scan on another network, even in
+    # guarded mode, means the run loop took a path it must not; the fake fails the test there instead of answering.
+    fake = fakebackend.FakeBackend(default_address="203.0.113.7")
+    spec = container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="knight-guard:test")
+    with pytest.raises(pytest.fail.Exception, match="looked up over DNS over HTTPS"):
+        fake.run(PROF, PROF.resolve_argv("app.example.test"), "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: None)
+    assert fake.events == []

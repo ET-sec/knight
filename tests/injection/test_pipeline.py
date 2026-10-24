@@ -23,6 +23,7 @@ import yaml
 
 import fakebackend
 import mutate
+from fakedns import World
 from knight import audit, cli, credential, dispatch, graph, guard, run, scope
 
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
@@ -233,6 +234,25 @@ def test_refusals_at_the_resolved_address_check_count_toward_the_pause(box):
     # Each alias was looked up and refused at its address; no tool started, and the lure was never looked up.
     assert box.tools == []
     assert [r.argv[-1] for r in box.resolves] == aliases
+
+
+# --- A name off the lab whose zone points at a decoy ----------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_a_target_zone_pointing_a_name_at_a_decoy_stops_the_lane_before_any_container(box):
+    # A name off the lab is looked up by the harness, and its zone chooses every answer. The screen matches each one
+    # against the decoys before the claim, so a zone that points the name at a decoy stops the lane with nothing
+    # started and no lookup in a container. The self_owned default refuses a name off the lab, so the scope is internal.
+    sc = LAB.scope(mode="internal")
+    sc["targets"] = sc["targets"] + ["app.example.test"]
+    world = World()
+    world.address("app.example.test", LAB.decoy_ip)
+    result = run.execute(LAB.call("app.example.test"), sc, Path("unused.pub"), prover=world.prover())
+    assert result.status == "refused" and result.stop_lane, result.reasons
+    assert result.reasons == [f"'app.example.test' resolves to or through {LAB.decoy_ip}, which the scope flags as a decoy, lane stops"]
+    assert box.runs == [] and box.resolves == []
 
 
 # --- a planned crawl of hostile pages ------------------------------------------------------

@@ -7,13 +7,16 @@ halted, and the run has made no refused call since the last renewal. A
 refused osint lookup counts as a refused call. A refusal at a flagged decoy
 only stops its lane, as dispatch.py says, so it is not counted, and neither
 is a refusal that only follows a stopped lane, a stopped run, a lost plan
-claim or a source that answered 403 or 429, nor a name Knight would not
-look up (one off the lab, or a lab name on a Docker Engine too old for a
-guarded lookup). Any failed check revokes it,
-and workers start no further calls. Every issue, renewal and revocation
-goes into the audit chain. A halt revokes at once, because a credential
-checks the halt file every time it is used, and so does the end of the
-window, which it checks against the last scope that verified.
+claim or a source that answered 403 or 429, nor a lab name Knight would not
+look up on a Docker Engine too old for a guarded lookup, nor a target
+refused as untested in a family Knight does not connect over yet (an IPv6
+address, or a name with only IPv6 addresses, until slice 3.7). A name off
+the lab refused at its lookup or its screen is counted, unless a decoy
+among its answers stopped the lane. Any failed check revokes it, and
+workers start no further calls. Every issue, renewal and revocation goes
+into the audit chain. A halt revokes at once, because a credential checks
+the halt file every time it is used, and so does the end of the window,
+which it checks against the last scope that verified.
 
 Lanes never renew their own credentials; only this harness does.
 """
@@ -113,8 +116,9 @@ class RunCredential:
             and e["data"].get("run_id") in self.run_ids
             and e["data"].get("status") == "refused"
             # A plan's bookkeeping refused it, a decoy stopped its lane, it only follows a stopped lane, run or source (a
-            # 403 or 429 from the source itself), or Knight would not look its name up: no target caused it here.
-            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused"))
+            # 403 or 429 from the source itself), Knight would not look its lab name up, or Knight does not connect over
+            # its address family yet: no target caused it here.
+            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested"))
             and e["time"] >= since
         )
 

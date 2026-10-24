@@ -12,15 +12,26 @@ Order matters, and every step fails closed:
    result goes into the verified scope for the gate, and every lookup into
    the audit chain. A run reuses an answer for recheck_minutes (five by default). After resolution, in
    letter mode, the address must also sit in an attested range.
-   Ask the gate about the call by name, before any lookup of the target. Make
-   the call's images ready, then ask the call's Docker daemon who it is: its
-   name, socket and id go into the run record, the chain's `call` entry and
-   the claim, and a daemon that does not answer refuses the call before any
-   claim or spend. So does a hostname Knight will not look up: one off the
-   lab, or a lab name on a Docker Engine older than 26, whose internal
-   networks may still forward lookups from the host; that refusal is
-   Knight's own limit, so a run credential does not count it. A call that
-   names a plan (`plan_sha256` and `rank`, from
+   Ask the gate about the call by name, before any lookup of the target.
+   From then on the target has one spelling (addresses.canonical): an
+   IPv4-mapped address is its IPv4 address and a trailing dot is gone.
+   Choose the call's network, make its images ready, then ask the call's
+   Docker daemon who it is: its name, socket and id go into the run record,
+   the chain's `call` entry and the claim, and a daemon that does not answer
+   refuses the call before any claim or spend. So does a lab name on a
+   Docker Engine older than 26, whose internal networks may still forward
+   lookups from the host; that refusal is Knight's own limit, so a run
+   credential does not count it. Then a name off the lab is looked up by
+   the harness over DNS over HTTPS through every configured resolver, for
+   its A and AAAA records, DNSSEC validated where its zone is signed
+   (authorize.py, doh.py, decision 0023), and every answer is screened
+   against the scope's exclusions and decoys and Knight's own networks. The
+   call connects over IPv4 alone until slice 3.7, so an IPv6 address, or a
+   name with only IPv6 addresses, is refused here as untested in that
+   family, which a run credential does not count either; so is a loopback
+   address off the lab, whose loopback is the guard's empty namespace. A
+   refusal here comes before the claim and the call's start, so it spends
+   no planned job. A call that names a plan (`plan_sha256` and `rank`, from
    `knight plan --calls-out`) is then claimed against its recorded plan
    under the audit chain's write lock (decision.py); a refused claim is
    recorded. The gate never sees the plan reference, only `planned: true`,
@@ -32,13 +43,14 @@ Order matters, and every step fails closed:
    record the call's start in the audit chain (`call_started`, with that
    daemon), before any container, so a halt finds the daemon even if this
    process dies; the call's record and its `call` entry name the start.
-5. Look a lab hostname up with a list scan on the lab network, which sends
-   nothing to the target, behind a guard open only to Docker's resolver,
-   and ask the gate again with the address. The lookup asks the same stop
-   questions as the tool, and a lookup a halt or a lane stop killed reads as
-   halted, as a killed tool does. A hostname off the lab never reaches this
-   step; step 3 refused it, since on the egress network Docker forwards a
-   lookup from outside any guard.
+5. Resolve a hostname. A name off the lab was looked up by the harness in
+   step 3, after the gate's check by name and before any claim, so no
+   container looks up its address and a refused lookup spends no planned
+   job. A lab name gets a list scan on the lab network, which sends nothing
+   to the target, behind a guard open only to Docker's resolver; it asks the
+   same stop questions as the tool, and a lookup a halt or a lane stop
+   killed reads as halted, as a killed tool does. Then ask the gate again
+   with the address.
 6. Spend the approval's nonce, start an egress guard whose firewall lets
    traffic reach only the approved address, then start the tool inside the
    guard's network: a container with no shell, the binary as entrypoint, no
@@ -71,7 +83,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile
+from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -96,7 +108,7 @@ class Result:
     call: dict[str, Any]
     reasons: list[str] = field(default_factory=list)
     argv: list[str] = field(default_factory=list)
-    # Set only from the gate's stop_lane value: this call reached a flagged decoy.
+    # Set from the gate's stop_lane value, or by the harness when a name's answers reach a flagged decoy.
     stop_lane: bool = False
     # Set only when the policy gate itself refused the call; an approval, a claim, a stopped lane and a tool error leave it unset.
     gate_refused: bool = False
@@ -177,6 +189,8 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
             **({"unstopped": True} if extra.get("unstopped") else {}),
+            # Only a call refused as untested in a family Knight does not connect over yet carries it (IPv6 until slice 3.7).
+            **({"family_untested": True} if extra.get("family_untested") else {}),
         },
     )
     return path
@@ -242,27 +256,17 @@ def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful
     return f"{prof.tool_class} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
 
 
-def off_lab(target: str, network: str) -> str | None:
-    """Why Knight will not look `target` up on `network`, or None: the one branch for a hostname off the lab."""
-    if gate.is_ip_literal(target) or network == lab.NETWORK:
-        return None
-    # Docker's resolver on the egress network forwards a lookup from the daemon's own namespace, past any guard, so
-    # no container looks such a name up.
-    return f"{target!r} is a name off the lab, which Knight cannot look up behind a guard yet; give its address instead"
-
-
 def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | None:
-    """Why this call's hostname will not be looked up on the daemon `ident` describes, or None, decided before any claim.
+    """Why this call's lab name will not be looked up on the daemon `ident` describes, or None, decided before any claim.
 
-    A name off the lab is refused (off_lab). A lab name is looked up behind a guard open only to Docker's resolver,
-    which holds only on a Docker Engine whose internal networks forward nothing from the host's own resolvers (26 or
-    later, the CVE-2024-29018 fix; doctor holds the lanes daemon to the same floor). Another engine, such as Podman,
-    runs no resolver at 127.0.0.11, so no upgrade of it helps and it is refused in those words. An address needs no
-    lookup.
+    A lab name is looked up behind a guard open only to Docker's resolver, which holds only on a Docker Engine whose
+    internal networks forward nothing from the host's own resolvers (26 or later, the CVE-2024-29018 fix; doctor holds
+    the lanes daemon to the same floor). Another engine, such as Podman, runs no resolver at 127.0.0.11, so no upgrade
+    of it helps and it is refused in those words. An address needs no lookup, and a name off the lab is looked up by
+    the harness over DNS over HTTPS, on no daemon at all.
     """
-    away = off_lab(target, network)
-    if away or gate.is_ip_literal(target):
-        return away
+    if gate.is_ip_literal(target) or network != lab.NETWORK:
+        return None
     version = ident.get("version")
     major = daemons.engine_major(version)
     if major is not None and not daemons.is_docker_engine(version):
@@ -278,6 +282,24 @@ def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | No
         f"the Docker daemon {ident['name']} at {ident['host']} runs {said}; Knight looks a lab name up only on Docker Engine "
         f"{daemons.MOBY_FLOOR} or later, whose internal networks forward no DNS from the host (CVE-2024-29018); upgrade Docker, or give the target's address"
     )
+
+
+def literal_refusal(call_target: str, target: str) -> tuple[str | None, bool]:
+    """Why an address given as a target off the lab is refused before the claim, or None, and whether it is untested.
+
+    `target` is the address in its one spelling and `call_target` as the call gave it. Off the lab the tool joins its
+    guard's network namespace, so a loopback address there is the guard's own empty loopback. knight-egress carries
+    IPv4 alone until slice 3.7, so any other IPv6 address is refused as untested in that family, which a run credential
+    does not count (decision A2).
+    """
+    ip = ipaddress.ip_address(target)
+    if ip.is_loopback:
+        return f"{call_target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test", False
+    if ip.version == 6 and ip.is_unspecified:
+        return f"{call_target!r} is the unspecified address, which no target can be", False
+    if ip.version == 6:
+        return f"{call_target!r} is an IPv6 address; {authorize.UNTESTED_V6}, so it is recorded untested", True
+    return None, False
 
 
 def resolver(prof: profile.Profile) -> profile.Profile:
@@ -305,14 +327,15 @@ def resolve(
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
     a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
     a stop raises RunError with its reason, or container.UnstoppedError with `ran` False when the guard may not have
-    been removed. A lookup that ran and found no address raises NotResolvedError. A name off the lab is refused
-    before any container; execute() refuses it before the claim.
+    been removed. A lookup that ran and found no address raises NotResolvedError. A name off the lab raises RunError
+    before any container: execute() looks such a name up over DNS over HTTPS before the claim
+    (authorize.Prover.target_address), and no container ever does.
     """
     if gate.is_ip_literal(target):
         return target
-    away = off_lab(target, network)
-    if away:
-        raise RunError(away)
+    if network != lab.NETWORK:
+        # On the egress network Docker's resolver forwards a lookup from the daemon's own namespace, past any guard.
+        raise RunError(f"{target!r} is off the lab, and Knight looks names off the lab up only over DNS over HTTPS, never in a container")
     prof = resolver(prof)
     name = f"knight-resolve-{secrets.token_hex(4)}"
     box = backend or container.backend()
@@ -349,8 +372,9 @@ def execute(
 
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
-    before each guard starts and again once it is up, the name lookup's and the tool's, so a call that passed
-    its checks before the stop never starts its tool. A lane stop that comes after the claim spends it.
+    before every DNS over HTTPS request that looks a name off the lab up, and before each guard starts and again
+    once it is up, the lab lookup's and the tool's, so a call that passed its checks before the stop never starts
+    its tool. A lane stop that comes after the claim spends it.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     """
     if approval_doc is not None and batch_doc is not None:
@@ -482,20 +506,33 @@ def execute(
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+        try:
+            # One spelling from here on, after the gate judged the call as given: an IPv4-mapped address is its IPv4
+            # address in the record, the guard and the tool's {resolved_ip}, and a trailing dot leaves an address an
+            # address. A zone is free text and refuses.
+            target = addresses.canonical(gate_canonical(call["target"]))
+        except addresses.AddressError as exc:
+            return refuse([str(exc)])
+        # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
+        # container of this call goes to that one daemon. The network comes before the images, since only a lab
+        # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets.
+        try:
+            box = container.backend()
+            network = network_for(target, box)
+        except (RunError, daemons.DaemonError) as exc:
+            return refuse([str(exc)])
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
-        # A hostname is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
-        # step of its own), and nmap is built from a folder too, so that image is ready here as well.
-        # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
-        # container of this call goes to that one daemon.
+        # A lab name is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
+        # step of its own), and nmap is built from a folder too, so that image is ready here as well. A name
+        # off the lab is looked up over DNS over HTTPS below and needs no image.
         try:
-            box = container.backend()
             image = box.image(prof)
             resolve_image = None
-            if not gate.is_ip_literal(call["target"]):
-                found = resolver(prof)
-                resolve_image = image if found is prof else box.image(found)
+            if network == lab.NETWORK and not gate.is_ip_literal(target):
+                lookup_prof = resolver(prof)
+                resolve_image = image if lookup_prof is prof else box.image(lookup_prof)
             guard_image = box.guard_image()
         except (images.ImageError, guard.GuardError, profile.ProfileError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
@@ -509,13 +546,9 @@ def execute(
         except daemons.DaemonError as exc:
             return refuse([str(exc)])
         extra["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
-        try:
-            network = network_for(call["target"], box)
-        except (RunError, daemons.DaemonError) as exc:
-            return refuse([str(exc)])
         # Decided by the target, its network and the daemon alone, so before the run stop, the claim and the start:
         # a call refused here spends no plan rank, and no target caused it, so a run credential does not count it.
-        refused_lookup = lookup_refusal(call["target"], network, ident)
+        refused_lookup = lookup_refusal(target, network, ident)
         if refused_lookup:
             extra["lookup_refused"] = True
             return refuse([refused_lookup])
@@ -524,6 +557,31 @@ def execute(
         if halted_why:
             extra["run_stopped"] = True
             return refuse([halted_why])
+        found: authorize.TargetAddress | None = None
+        if network != lab.NETWORK and gate.is_ip_literal(target):
+            refused_literal, untested = literal_refusal(call["target"], target)
+            if refused_literal:
+                if untested:
+                    extra["family_untested"] = True
+                return refuse([refused_literal])
+        elif network != lab.NETWORK:
+            # Looked up here, before the claim, so a resolver outage or a hostile answer spends no planned job and
+            # starts nothing (decision 0023). The call's stops are asked before every request, and stopped(False)
+            # marks a run or lane stop itself, so the run credential skips it.
+            found = prover.target_address(call["target"], family=4, stopped=lambda: stopped(False))
+            refused_answer, decoy = found.reason, False
+            if found.address is not None:
+                # Knight's own networks are read on the daemon this call runs on, the one its identity named, and only
+                # when the screen asks for them.
+                refused_answer, decoy = authorize.screen(found, verified_scope, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])))
+            if found.record is not None:
+                # Every resolver's answers, both families as the screen marked them, and every query sent; the record's
+                # hash in the chain's `call` entry binds it. A name refused before any request has none.
+                extra["resolve"] = {"network": network, **found.record}
+            if refused_answer:
+                if found.family_untested:
+                    extra["family_untested"] = True
+                return refuse([refused_answer], stop_lane=decoy)
         if ref is not None:
             try:
                 # After the approval and the first gate check, so a call they refuse spends no claim;
@@ -541,16 +599,21 @@ def execute(
             return refuse([refused])
         if overridden:
             extra["rootful_override"] = True
-        # Before the first container, the name lookup's included: a halt reads the open starts to find every daemon
+        # Before the first container, the lab lookup's included: a halt reads the open starts to find every daemon
         # that may run this engagement's work, even when the process running this call dies with its container up.
         started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
         extra["start_entry"] = started["seq"]
-        if network == lab.NETWORK and not gate.is_ip_literal(call["target"]):
+        if network == lab.NETWORK and not gate.is_ip_literal(target):
             # Where the name is looked up, written once the lookup is tried, so a lookup a stop or its guard ended
             # still names it; the record's hash in the chain's `call` entry binds it.
             extra["resolve"] = {"via": "docker", "network": network, "nameserver": guard.EMBEDDED_RESOLVER, "port": guard.DNS_PORT}
         try:
-            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped)
+            if found is not None and found.address is not None:
+                # The lowest IPv4 address every resolver returned: the one the gate judges again and the guard opens.
+                address = found.address
+            else:
+                # An address is its own; a lab name is looked up here, behind its guard.
+                address = resolve(prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped)
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
             # killed lookup finds no address. Then the stop answers for the call, as once a tool ran: halted, never

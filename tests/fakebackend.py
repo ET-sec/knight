@@ -4,11 +4,14 @@ FakeBackend implements container.Backend in container.Docker's order: the
 spec check (container.check_isolation, so a spec Docker refuses is refused
 here in the same words), the stop check, the guard, the stop check again,
 the tool, `ran`, and the guard's removal in a `finally`, whatever came of
-the tool. A name lookup runs behind its own guard in that same order. It
-answers a lookup from a table and a tool run from a function per profile,
-and keeps what each run was handed (the profile, the argv, the image and
-the isolation), so a test reads the address and port a call's guard opened
-instead of the docker argv positions that happened to carry them.
+the tool. A lab name lookup runs behind its own guard in that same order,
+and a list scan on any other network fails the test, since a name off the
+lab is looked up by the harness over DNS over HTTPS and never in a
+container. It answers a lookup from a table and a tool run from a function
+per profile, and keeps what each run was handed (the profile, the argv,
+the image and the isolation), so a test reads the address and port a call's
+guard opened instead of the docker argv positions that happened to carry
+them.
 
 Every container it starts carries the labels Docker's would, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
@@ -43,7 +46,7 @@ from typing import Any
 
 import pytest
 
-from knight import container, daemons, guard, profile
+from knight import container, daemons, guard, lab, profile
 
 REAL_WHICH = shutil.which
 
@@ -185,6 +188,10 @@ class FakeBackend:
         # Docker.run's own first step, so a spec it refuses never reaches the fake daemon either.
         container.check_isolation(isolation)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
+        if run.resolving and isolation.network != lab.NETWORK:
+            # A name off the lab is looked up by the harness over DNS over HTTPS (decision 0023); a list scan anywhere
+            # but the lab, whatever its mode, is a path the run loop must never take.
+            pytest.fail(f"a list scan ran on {isolation.network!r}; a name off the lab is looked up over DNS over HTTPS, never in a container: {run.argv!r}")
         with self._lock:
             self.runs.append(run)
 

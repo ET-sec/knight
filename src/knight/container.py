@@ -25,7 +25,9 @@ scan that looks a lab name up; it runs on the internal lab network alone,
 where Docker answers lab names itself and forwards nothing from the host.
 A spec with no address, a resolve spec on any other network, and one that
 opens anything but Docker's resolver are refused before anything is asked
-or started (`check_isolation`, which tests/fakebackend.py keeps too).
+or started (`check_isolation`, which tests/fakebackend.py keeps too). No
+container looks up the address of a target name off the lab: the harness
+does that over DNS over HTTPS before the claim (run.py, decision 0023).
 
 One Docker backend serves one call, on one daemon (daemons.py): every
 docker command of the call names it with `--host`, the timeout kill and the
