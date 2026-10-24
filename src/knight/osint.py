@@ -12,14 +12,22 @@ for one call, failing closed at every step:
    stopped after a 403 or 429.
 2. Ask the gate with the destination's name, resolve the name, and ask again
    with the address. The gate checks the subject against the scope's
-   `osint` block and the destination against the catalog, separately.
+   `osint` block and the destination against the catalog, separately. A run
+   paused or a lane stopped is asked about after the first gate check, before
+   the name is resolved.
 3. Wait out the source's catalog rate, counted from the last query to it that
-   the audit chain holds, then start an egress guard open to that one address
-   on TCP port 443 only and run Knight's fetcher (osint/fetch.py) inside it,
-   the same hardened container every tool gets.
+   the audit chain holds, and ask about a run or lane stop again, so a stop
+   that came during the wait sends nothing. Then start an egress guard open
+   to that one address on TCP port 443 only and run Knight's fetcher
+   (osint/fetch.py) inside it, the same hardened container every tool gets.
+   A halt, a run stop or a lane stop is asked about just before the guard
+   starts and again once it is up.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
-   ones too. A 403 or 429 stops the source for the rest of the run.
+   ones too. A 403 or 429 stops the source for the rest of the run. A halt or
+   a lane stop while the fetch runs kills the fetcher: its queries are
+   recorded, the call reads as halted, and nothing it found is kept. A run
+   stop lets a fetch already under way finish.
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
    is written. A raw reply is kept only when the scope sets `keep_raw`, and
@@ -480,21 +488,42 @@ def execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
     *,
+    lane_stopped: Callable[[], str | None] | None = None,
+    run_stopped: Callable[[], str | None] | None = None,
     resolver: Callable[[str], str] = resolve_host,
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     via: str | None = None,
     redirects: int = 1,
 ) -> Result:
-    """Check and run one osint call, record every query, and keep what it found as candidate facts."""
+    """Check and run one osint call, record every query, and keep what it found as candidate facts.
+
+    `lane_stopped` and `run_stopped`, when given, are the dispatcher's, as run.execute takes them: each returns
+    why the osint lane or the whole run stopped, or None. Both are asked once the gate passes the destination's
+    name and before the name is resolved, again once the rate wait ends, just before the guard starts and again
+    once it is up. A call that follows either is refused and its query marked; only the kill switch reads as
+    halted. A halt or a lane stop is asked about once more after the fetch, because either kills the lane's
+    containers; a run stop is not, since a call already running its tool finishes (decision 0016 point 6).
+    """
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
 
-    def refuse(reasons: list[str], status: str = "refused") -> Result:
-        _query(call, status=status, reasons=reasons)
+    def refuse(reasons: list[str], status: str = "refused", **marks: bool) -> Result:
+        # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
+        # source_stopped), so a run credential can leave it uncounted. A mark is written only when set, so every
+        # other query entry keeps its shape.
+        _query(call, status=status, reasons=reasons, **{k: True for k, v in marks.items() if v})
         result.status, result.reasons, result.queries = status, reasons, 1
         return result
+
+    def run_or_lane() -> tuple[str, str] | None:
+        # Why the run or the osint lane stopped, and the mark its refusal carries: the run first, as run.execute asks.
+        why = run_stopped() if run_stopped else None
+        if why:
+            return why, "run_stopped"
+        why = lane_stopped() if lane_stopped else None
+        return (why, "lane_stopped") if why else None
 
     if not recordable(verified_scope, kind, call["subject"]):
         # Refused before the gate: the gate would refuse it too, and nothing built from the subject is written.
@@ -504,7 +533,7 @@ def execute(
     verified_scope = audit.apply_halt(verified_scope)
     halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
     if halted_status is not None:
-        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
+        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], source_stopped=True)
     if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
         return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"])
     try:
@@ -519,6 +548,10 @@ def execute(
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
         return refuse(verdict.reasons)
+    # A run paused or a lane stopped since this call was handed over: nothing resolved, no wait, nothing sent.
+    stop = run_or_lane()
+    if stop:
+        return refuse([stop[0]], **{stop[1]: True})
     try:
         call["destination_address"] = resolver(call["destination"])
     except OsintError as exc:
@@ -544,16 +577,25 @@ def execute(
     except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
         return refuse([str(exc)], "failed")
 
-    def halted(guard_up: bool) -> str | None:
-        # Asked before the guard starts and again once it is up.
-        return "engagement halted by kill switch before the fetch started" if audit.halted(call["engagement"]) else None
+    marks: dict[str, bool] = {}
+
+    def stopped(guard_up: bool) -> str | None:
+        # Asked just before the guard starts and again once it is up, in one order: the halt, the run, the lane.
+        if audit.halted(call["engagement"]):
+            return "engagement halted by kill switch before the fetch started"
+        stop = run_or_lane()
+        if stop is None:
+            return None
+        # The stop was decided once, by the run or at the decoy; this call only follows it.
+        marks[stop[1]] = True
+        return stop[0]
 
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
     with source_lock(call["tool"]) as held:
         entries = chain(call["engagement"])
         halted_status = stopped_by(entries, call["run_id"], call["tool"])
         if halted_status is not None:
-            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"])
+            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], source_stopped=True)
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
         wait = wait_needed(entries, call["tool"], interval, at)
@@ -562,11 +604,16 @@ def execute(
             wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
             sleep(wait)
+        # The wait can last the source's whole interval, 12 seconds for crt.sh: a run paused or a lane stopped in
+        # that time reaches no container, and the lock stamps no send.
+        stop = run_or_lane()
+        if stop:
+            return refuse([stop[0]], **{stop[1]: True})
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
         isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
         try:
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
-            outcome = box.run(prof, argv, image, isolation, stopped=halted, ran=lambda: held.sent(now().timestamp()))
+            outcome = box.run(prof, argv, image, isolation, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
         except guard.GuardError as exc:
             return refuse([str(exc)], "failed")
         except container.RunError as exc:
@@ -575,8 +622,16 @@ def execute(
             result.status, result.reasons, result.queries = "failed", [str(exc)], 1
             return result
         if outcome.stopped:
-            return refuse([outcome.stopped], "halted")
+            # A run or lane stop is followed and refused, as run.execute refuses it; only the kill switch reads as halted.
+            return refuse([outcome.stopped], "refused" if marks else "halted", **marks)
         recorded = _record(call, verified_scope, outcome.proc, result)
+    # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
+    # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
+    killed = lane_stopped() if lane_stopped else None
+    if audit.halted(call["engagement"]) or killed:
+        result.status = "halted"
+        result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
+        return result
     if recorded is None:
         return result
     envs, hashes = recorded
@@ -587,7 +642,8 @@ def execute(
             result.status, result.reasons = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"]
             return result
         again = {k: call[k] for k in CALL_FIELDS}
-        return execute(again, verified_scope, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
+        # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops.
+        return execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
 
 

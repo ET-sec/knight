@@ -418,8 +418,8 @@ def call(tool="crtsh", kind="domain", subject="example.com", run_id="r1"):
 PUBLIC = "2606:2800:220:1::1"
 
 
-def go(box, c, scope_doc, address=PUBLIC):
-    return osint.execute(c, scope_doc, resolver=lambda host: box.__dict__.setdefault("resolved", []).append(host) or address, sleep=box.sleeps.append)
+def go(box, c, scope_doc, address=PUBLIC, **stops):
+    return osint.execute(c, scope_doc, resolver=lambda host: box.__dict__.setdefault("resolved", []).append(host) or address, sleep=box.sleeps.append, **stops)
 
 
 def chain_text() -> str:
@@ -1317,3 +1317,176 @@ def test_a_scope_that_lifts_the_effect_by_name_lets_the_lookup_run(signed, box, 
     result = go(box, call(), doc)
     assert result.status == "done", result.reasons
     assert len(box.cmds) == 1
+
+
+# --- Run and lane stops, and a halt while the fetch runs -------------------------
+# Each test below failed before its fix.
+
+LANE_STOP = "lane osint stopped: call 0 reached a flagged decoy (example.org)"
+RUN_STOP = "run paused as likely injection: the gate refused 3"
+MARKS = {"run_stopped", "lane_stopped", "source_stopped"}
+
+
+def crtsh_reply(body: bytes = b"[]") -> bytes:
+    return envelope("certificates for %.example.com", body)
+
+
+@needs_opa
+def test_a_stopped_osint_lane_refuses_the_lookup_before_its_rate_wait(signed, box):
+    # The dispatcher stops a lane once a call in it reaches a flagged decoy. osint.execute took no lane stop, so a
+    # lookup checked after that still resolved its source, waited out the rate and sent its questions.
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    result = go(box, call(run_id="r0"), verified(signed), lane_stopped=lambda: LANE_STOP)
+    assert result.status == "refused" and result.reasons == [LANE_STOP]
+    # Nothing resolved, no wait, no guard and no fetch beyond the first lookup's.
+    assert box.resolved == ["crt.sh"] and box.sleeps == [] and len(box.cmds) == 1 and len(box.guards) == 2
+    q = entries(osint.QUERY)[-1]
+    assert q["lane_stopped"] is True and "run_stopped" not in q and q["sent"] is False and q["status"] == "refused"
+
+
+@needs_opa
+def test_a_stopped_run_refuses_the_lookup_before_its_rate_wait(signed, box):
+    # A run paused as likely injection, or whose run credential was revoked, starts nothing more (decision 0016
+    # point 6). osint.execute took no run stop, so a lookup in such a run still went out.
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    result = go(box, call(run_id="r0"), verified(signed), run_stopped=lambda: RUN_STOP)
+    assert result.status == "refused" and result.reasons == [RUN_STOP]
+    assert box.resolved == ["crt.sh"] and box.sleeps == [] and len(box.cmds) == 1 and len(box.guards) == 2
+    q = entries(osint.QUERY)[-1]
+    assert q["run_stopped"] is True and "lane_stopped" not in q and q["sent"] is False and q["status"] == "refused"
+
+
+@needs_opa
+@pytest.mark.parametrize("hook,why", [("run_stopped", RUN_STOP), ("lane_stopped", LANE_STOP)])
+def test_a_stop_that_comes_during_the_rate_wait_sends_nothing(signed, box, monkeypatch, hook, why):
+    # crt.sh's wait is 12 seconds. A run or lane stopped in that time is asked again once the wait ends, before the
+    # container backend is reached, so no guard starts and the source lock stamps no second send.
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    lock = run.knight_home() / "osint-locks" / "crtsh.lock"
+    stamped = lock.read_text()
+
+    def reached(*args, **kwargs):
+        raise AssertionError("the container backend was reached after the stop")
+
+    monkeypatch.setattr(osint.container.Docker, "run", reached)
+    result = go(box, call(run_id="r0"), verified(signed), **{hook: lambda: why if box.sleeps else None})
+    assert result.status == "refused" and result.reasons == [why]
+    assert len(box.sleeps) == 1 and len(box.cmds) == 1 and len(box.guards) == 2 and lock.read_text() == stamped
+    q = entries(osint.QUERY)[-1]
+    assert q[hook] is True and q["sent"] is False
+
+
+@needs_opa
+def test_an_osint_lane_stopped_once_the_guard_is_up_stops_the_fetch(signed, box):
+    # Starting a guard can take a while. A lane stopped in that time stops a tool before it starts; the fetch went on.
+    box.outputs = [crtsh_reply()]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.guards else None)
+    assert result.status == "refused" and result.reasons == [LANE_STOP]
+    assert box.cmds == [] and [g[0] for g in box.guards] == [PUBLIC, "stopped"]
+    q = entries(osint.QUERY)
+    assert len(q) == 1 and q[0]["lane_stopped"] is True and q[0]["sent"] is False
+    # Nothing went out, so the source lock records no send and the next call owes no wait.
+    assert (run.knight_home() / "osint-locks" / "crtsh.lock").read_text() == ""
+
+
+@needs_opa
+def test_a_run_stopped_once_the_guard_is_up_reads_as_refused_not_halted(signed, box):
+    # Only the kill switch reads as halted; a call that follows a run stop is refused, as run.execute refuses it.
+    # Before, every stop seen at the guard read as halted, which the CLI reports with the halt's exit code.
+    why = "run credential revoked: the owner's record was deleted"
+    box.outputs = [crtsh_reply()]
+    result = go(box, call(), verified(signed), run_stopped=lambda: why if box.guards else None)
+    assert result.status == "refused" and result.reasons == [why] and box.cmds == []
+    q = entries(osint.QUERY)[-1]
+    assert q["run_stopped"] is True and "lane_stopped" not in q and q["sent"] is False and q["status"] == "refused"
+
+
+@needs_opa
+def test_a_halt_while_the_fetch_runs_keeps_the_queries_and_no_facts(signed, box, monkeypatch):
+    # A halt kills the fetcher, which still hands back what it wrote before it died. Every reply in that was parsed
+    # and kept as facts and the lookup read as done, so a halted engagement gained facts after its kill switch.
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    body = fixture("crtsh_example.json")
+
+    def halted_mid_fetch(cmd, name, timeout):
+        box.cmds.append(cmd)
+        audit.halt("lab-001", "drill", "tester")
+        return subprocess.CompletedProcess(cmd, 137, crtsh_reply(body), b"")
+
+    monkeypatch.setattr(osint.container, "_container", halted_mid_fetch)
+    result = go(box, call(), verified(signed))
+    assert result.status == "halted"
+    assert result.reasons == ["the engagement was halted while the fetch ran; its container was killed"]
+    assert result.record is None and result.facts == 0 and entries(osint.FACTS) == []
+    # Every question that went out is still on the chain, with the hash of what came back (decision 0018 item 9).
+    q = entries(osint.QUERY)
+    assert result.queries == 1 and len(q) == 1 and q[0]["sent"] is True and q[0]["response_sha256"] == hashlib.sha256(body).hexdigest()
+
+
+@needs_opa
+def test_an_osint_lane_stopped_while_the_fetch_runs_reads_as_halted(signed, box):
+    # A lane stop kills the lane's containers, this fetcher's among them: its output is recorded, never kept.
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.cmds else None)
+    assert result.status == "halted" and result.reasons == [f"{LANE_STOP}; this call's container was killed"]
+    assert result.record is None and entries(osint.FACTS) == [] and entries(osint.QUERY)[0]["sent"] is True
+
+
+@needs_opa
+def test_an_rdap_redirect_asks_the_run_stop_again(signed, box):
+    # A redirect is a second call through execute, and it dropped any stop the first call was given.
+    box.outputs = [
+        envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/ip/198.51.100.0/24"),
+        envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json")),
+    ]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed), run_stopped=lambda: RUN_STOP if box.cmds else None)
+    assert result.status == "refused" and result.reasons == [RUN_STOP]
+    assert len(box.cmds) == 1 and box.resolved == ["rdap.arin.net"]
+    q = entries(osint.QUERY)[-1]
+    assert q["destination"] == "rdap.db.ripe.net" and q["run_stopped"] is True and q["sent"] is False
+
+
+@needs_opa
+@pytest.mark.parametrize("meanwhile", [False, True])
+def test_a_refusal_that_follows_a_source_stop_is_marked_as_one(signed, box, meanwhile):
+    # A run credential counts refusals at renewal, and one that only follows the source's own 403 or 429 is no
+    # target's doing. With no mark the chain could not tell it from a refusal the gate made. With `meanwhile` the
+    # stop lands from another process after the first check and is found again inside the source lock.
+    def resolver(host):
+        if meanwhile:
+            audit.append("lab-001", osint.STOPPED, {"run_id": "r1", "source": "crtsh", "http_status": 429})
+        return PUBLIC
+
+    if not meanwhile:
+        box.outputs = [envelope("certificates for %.example.com", b"", status=429)]
+        assert go(box, call(), verified(signed)).stopped == 429
+    result = osint.execute(call(), verified(signed), resolver=resolver, sleep=box.sleeps.append)
+    assert result.status == "refused" and "stopped for the rest of the run" in result.reasons[0]
+    assert len(box.cmds) == (0 if meanwhile else 1)
+    q = entries(osint.QUERY)
+    assert q[-1].get("source_stopped") is True and all("source_stopped" not in x for x in q[:-1])
+
+
+@needs_opa
+def test_a_run_stopped_while_the_fetch_runs_keeps_what_it_found(signed, box):
+    # Guards against stopping too much: calls already running their tool finish (decision 0016 point 6), so a run
+    # stop is not asked once the fetch is under way. Only a halt or a lane stop kills a running container.
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed), run_stopped=lambda: RUN_STOP if box.cmds else None)
+    assert result.status == "done" and result.facts == 3 and len(entries(osint.FACTS)) == 1
+
+
+@needs_opa
+def test_stop_hooks_that_report_no_stop_leave_the_lookup_and_its_queries_as_they_were(signed, box):
+    # Guards against stopping too much: hooks that report nothing change nothing, and a mark is written only when
+    # set, so every query entry keeps the shape the osint parity chain holds.
+    box.outputs = [crtsh_reply(fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed), lane_stopped=lambda: None, run_stopped=lambda: None)
+    assert result.status == "done" and result.facts == 3
+    q = entries(osint.QUERY)
+    assert len(q) == 1 and not MARKS & set(q[0])
