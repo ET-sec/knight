@@ -39,16 +39,24 @@ def reply(engine_id: Any = ENGINE_ID, options: list[str] | None = None, **more: 
 
 
 class Process:
-    """What Popen hands the bounded reader: the reply as two streams, an exit code, and a wait that can hang."""
+    """What Popen hands the bounded reader: the reply as two streams, an exit code, and a wait that can hang.
+
+    `waited` keeps the time limit the reader gave wait, so a test can check that the limit reached it. A hanging
+    process waited on with no limit fails the test: a real one would hold its caller for good.
+    """
 
     def __init__(self, cmd: list[str], out: bytes, err: bytes, code: int, hang: bool) -> None:
         self.args = cmd
         self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(err)
         self.code, self.hang = code, hang
         self.killed = False
+        self.waited: float | None = None
 
     def wait(self, timeout: float | None = None) -> int:
+        self.waited = timeout
         if self.hang and not self.killed:
+            if timeout is None:
+                pytest.fail(f"{self.args!r} was waited on with no time limit, so a daemon that stalls would hold its caller for good")
             raise subprocess.TimeoutExpired(self.args, timeout)
         return -9 if self.killed else self.code
 

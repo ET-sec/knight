@@ -45,11 +45,13 @@ a daemon that does not answer raises instead of listing nothing, and only
 words shaped like a container id come back, whatever the daemon printed. It
 and `failure`, which runs each kill and guard drop, read the docker command
 line through `bounded`, which stops it as soon as either stream passes its
-cap, so a reply from a daemon VM root controls costs a halt bounded memory
-as well as bounded time. A reply cut at the cap is acted on, never dropped:
-`Listed.more` says the daemon may list more, and a kill lists again for
-them. A kill or a guard drop the daemon does not confirm raises
-UnconfirmedError, naming what it still lists.
+cap, so a reply from a daemon VM root controls costs Knight's own process
+bounded memory and the halt bounded time. The docker command line itself
+still decodes the whole reply it is sent (docs/runtime.md, residual risks).
+A reply cut at the cap is acted on, never dropped: `Listed.more` says the
+daemon may list more, and a kill lists again for them, up to ROUNDS times.
+A kill or a guard drop the daemon does not confirm raises UnconfirmedError,
+naming what it still lists.
 """
 
 from __future__ import annotations
@@ -320,6 +322,8 @@ def running(daemon: Daemon, *filters: str) -> Listed:
     before it come back with `more` set, so a long reply is acted on in part and never in none.
     """
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
+    # The cap bounds what Knight reads from the docker command line, not what that command line reads: docker ps
+    # decodes the daemon's whole reply before it prints a line, for up to PS_SECONDS.
     try:
         proc = bounded(daemon.argv("ps", "-q", *filters), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired as exc:
@@ -334,6 +338,13 @@ def running(daemon: Daemon, *filters: str) -> Listed:
     if more and words and not text[-1].isspace():
         words.pop()
     return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more)
+
+
+def named(ids: list[str]) -> str:
+    """Container ids for a message: all of them up to MAX_IDS, else how many there are and the first MAX_IDS."""
+    if len(ids) <= MAX_IDS:
+        return ", ".join(ids)
+    return f"{len(ids)} containers, the first {MAX_IDS} of them {', '.join(ids[:MAX_IDS])}"
 
 
 def failure(daemon: Daemon, *args: str) -> str | None:

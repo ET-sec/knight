@@ -1371,3 +1371,73 @@ def test_a_lab_name_on_an_engine_that_is_not_docker_is_refused_in_its_own_words(
         "version there); Knight looks a lab name up only through Docker Engine's embedded resolver at 127.0.0.11, so give the target's address"
     ]
     assert docker.calls == [] and docker.guard_events == [] and _calls()[-1]["lookup_refused"] is True
+
+
+# --- A kill or a guard removal Knight could not confirm keeps the call's start open ---
+# Each test below failed before its fix.
+
+STALLED = f"docker kill did not finish in {container.KILL_SECONDS} seconds, and docker ps still lists it"
+RM_STALLED = "docker rm did not finish in 60 seconds"
+
+
+def _open_starts():
+    return [e["seq"] for e in audit.open_starts(audit.read("lab-001"))]
+
+
+@needs_opa
+def test_a_timeout_kill_nobody_confirmed_keeps_the_start_open_for_the_next_halt(verified, home, monkeypatch, real_stop_containers):
+    # The kill at the timeout swallowed its own timeout and exit code, so the record said the tool was killed and its
+    # `call` entry closed the start. The tool ran on, and a later halt that could not reach the daemon found no open
+    # work there, wrote no halt_incomplete and exited 0.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.hang = lambda r: not r.resolving
+    fake.kill_fails = STALLED
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    timeout = profile.load("scout", "nmap").timeout_seconds
+    (tool,) = fake.tools
+    assert result.status == "failed" and _failure(result) == "knight_timeout"
+    assert result.reasons == [f"tool did not finish in {timeout} seconds and Knight could not confirm its kill: {STALLED}; its container {tool.name} may still run"]
+    assert json.loads(result.record.read_text())["unstopped"] is True and _calls()[-1]["unstopped"] is True
+    start = _calls()[-1]["start_entry"]
+    assert _open_starts() == [start] and tool.tool_box.state == "running"
+    # The daemon stops answering; the next halt cannot reach the work recorded there, and says so.
+    fake.down = "Cannot connect to the Docker daemon"
+    doc = audit.halt("lab-001", "drill", "tester")
+    gap = audit.read("lab-001")[-1]
+    assert doc["incomplete"] and gap["kind"] == "halt_incomplete" and gap["data"]["daemons"][0]["entries"] == [start]
+
+
+@needs_opa
+def test_a_stop_before_the_tool_whose_guard_cannot_be_removed_is_still_a_refusal(verified, home, monkeypatch):
+    # The removal's RunError replaced the stop Docker.run was returning, so a call a lane stop or a halt stopped before
+    # its tool started was recorded failed on the harness's side, as if its tool had run.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    # Two answers for the name lookup's guard, then the stop lands once the tool's guard is up, and that guard sticks.
+    answers = iter([None, None, None, LANE_STOP])
+
+    def lane_stopped():
+        why = next(answers)
+        if why:
+            fake.remove_fails = RM_STALLED
+        return why
+
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lane_stopped)
+    guard_name = fake.runs[-1].guard_box.name
+    assert result.status == "refused" and result.reasons == [f"{LANE_STOP}; egress guard {guard_name} may not have been removed: {RM_STALLED}"]
+    entry = _calls()[-1]
+    assert entry["lane_stopped"] is True and entry["unstopped"] is True and fake.tools == []
+    assert _open_starts() == [entry["start_entry"]]
+
+
+@needs_opa
+def test_a_lookup_whose_guard_cannot_be_removed_fails_on_the_harnesss_side(verified, home, monkeypatch):
+    # run.resolve's RunError reached the lookup's except and was recorded as a plain refusal, though the list scan had
+    # already asked Docker's resolver; the tool path records the same failure as the harness's.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    fake.remove_fails = RM_STALLED
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    (lookup,) = fake.resolves
+    assert result.status == "failed" and _failure(result) == "harness"
+    assert result.reasons == [f"egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
+    assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _open_starts() == [_calls()[-1]["start_entry"]]

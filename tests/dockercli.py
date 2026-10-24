@@ -46,12 +46,16 @@ class Engine:
     """One Docker engine at one socket: its id, whether it answers, and its running containers by id with their labels.
 
     `kill_fails` and `exec_fails` are the error a `docker kill` or a `docker exec` ends with (exit 1), as a daemon whose
-    signals are denied answers; with `kill_still_kills` the containers die anyway, as when one of them had exited.
+    signals are denied answers; with `kill_still_kills` the containers die anyway, as when one of them had exited. A
+    kill naming an id that is not running kills the others and fails as a whole, as Docker's does. With `kill_lies`
+    every kill exits 0 and the containers run on, as a daemon VM root controls may answer.
     """
 
-    def __init__(self, host: str, engine_id: str, up: bool = True, kill_fails: str | None = None, kill_still_kills: bool = False, exec_fails: str | None = None) -> None:
+    def __init__(
+        self, host: str, engine_id: str, up: bool = True, kill_fails: str | None = None, kill_still_kills: bool = False, exec_fails: str | None = None, kill_lies: bool = False,
+    ) -> None:
         self.host, self.id, self.up = host, engine_id, up
-        self.kill_fails, self.kill_still_kills, self.exec_fails = kill_fails, kill_still_kills, exec_fails
+        self.kill_fails, self.kill_still_kills, self.exec_fails, self.kill_lies = kill_fails, kill_still_kills, exec_fails, kill_lies
         self.running: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
         self.dropped: list[str] = []
@@ -64,14 +68,22 @@ class Engine:
 
 
 class Process:
-    """What Popen hands the bounded reader: a reply as two streams and an exit code."""
+    """What Popen hands the bounded reader: a reply as two streams and an exit code.
+
+    `waited` keeps the time limit the reader gave wait. Every docker command Knight reads through Popen has one, so a
+    wait with none fails the test: a daemon that stalls there would hold the halt or the call for good.
+    """
 
     def __init__(self, cmd: list[str], out: bytes, err: bytes, code: int) -> None:
         self.args = cmd
         self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(err)
         self.code = code
+        self.waited: float | None = None
 
     def wait(self, timeout: float | None = None) -> int:
+        if timeout is None:
+            pytest.fail(f"{self.args!r} was waited on with no time limit")
+        self.waited = timeout
         return self.code
 
     def kill(self) -> None:
@@ -152,11 +164,19 @@ class DockerCLI:
             found = [cid for cid, labels in engine.running.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
             return 0, "".join(f"{cid}\n" for cid in found), ""
         if sub == "kill":
+            named = [a for a in rest if a != "--"]
+            if engine.kill_lies:
+                return 0, "".join(f"{cid}\n" for cid in named), ""
+            missing = [cid for cid in named if cid not in engine.running]
             if engine.kill_fails is None or engine.kill_still_kills:
-                for cid in [a for a in rest if a != "--"]:
+                for cid in named:
                     if engine.running.pop(cid, None) is not None:
                         engine.killed.append(cid)
-            return (0, "", "") if engine.kill_fails is None else (1, "", f"{engine.kill_fails}\n")
+            if engine.kill_fails is not None:
+                return 1, "", f"{engine.kill_fails}\n"
+            if missing:
+                return 1, "", "".join(f"Error response from daemon: No such container: {cid}\n" for cid in missing)
+            return 0, "", ""
         if sub == "exec":
             if engine.exec_fails is not None:
                 return 1, "", f"{engine.exec_fails}\n"

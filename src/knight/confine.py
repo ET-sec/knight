@@ -28,6 +28,8 @@ from pathlib import Path
 
 NAME = "knight-re"
 SSH_PORT = 60022
+# How long doctor gives knight-re's daemon to answer docker info.
+DOCKER_INFO_SECONDS = 20
 DOCKER_SOCKET = "/var/run/docker.sock"
 MDNS_SOCKET = "/private/var/run/mDNSResponder"
 # By absolute path: a check whose tool cannot run must fail, never read as "nothing found".
@@ -379,24 +381,39 @@ def docker_env() -> dict[str, str]:
 
 
 def docker_info() -> dict:
-    """What knight-re's daemon reports about itself, asked through the Daemon a halt also uses (daemons.py)."""
-    # Imported here: daemons reads this module's names when it loads.
-    from knight import daemons
+    """What knight-re's daemon reports about itself, asked through the Daemon a halt also uses (daemons.py).
 
+    Read through the same bounded reader and cap as a call's own docker info (container.Docker.identity): VM root
+    answers here, so a reply past the cap, or one that is not a JSON object, is a ConfineError, never a traceback.
+    """
+    # Imported here: daemons reads this module's names when it loads, and container imports daemons.
+    from knight import container, daemons
+
+    down = "the Docker daemon inside knight-re is not answering on its forwarded socket"
     daemon = daemons.knight_re()
     if daemon is None:
-        raise ConfineError("the Docker daemon inside knight-re is not answering on its forwarded socket")
+        raise ConfineError(down)
     try:
         argv = daemon.argv("info", "--format", "{{json .}}")
     except daemons.DaemonError as exc:
         raise ConfineError(str(exc)) from exc
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False, env=daemon.env())
-    except (OSError, subprocess.TimeoutExpired):
-        proc = None
-    if proc is None or proc.returncode != 0:
-        raise ConfineError("the Docker daemon inside knight-re is not answering on its forwarded socket")
-    return json.loads(proc.stdout)
+        proc = daemons.bounded(argv, DOCKER_INFO_SECONDS, (container.MAX_INFO + 1, container.MAX_INFO), lambda p: p.kill(), daemon.env())
+    except subprocess.TimeoutExpired as exc:
+        raise ConfineError(f"{down}: docker info did not finish in {DOCKER_INFO_SECONDS} seconds") from exc
+    except OSError as exc:
+        raise ConfineError(f"{down}: {exc}") from exc
+    if len(proc.stdout) > container.MAX_INFO:
+        raise ConfineError(f"the Docker daemon inside knight-re answered docker info with more than {container.MAX_INFO} bytes")
+    if proc.returncode != 0:
+        raise ConfineError(f"{down}: {daemons.reason(proc, 'docker info')}")
+    try:
+        info = json.loads(proc.stdout)
+    except ValueError:
+        info = None
+    if not isinstance(info, dict):
+        raise ConfineError("the Docker daemon inside knight-re answered docker info with something other than a JSON object")
+    return info
 
 
 def runtime_problems(info: dict) -> list[str]:

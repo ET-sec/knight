@@ -96,7 +96,10 @@ class FakeBackend:
     that answers its tool run. `on_tool`, when set, is called while each container runs, so a test can halt
     or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
-    Docker.run raises. `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`,
+    Docker.run raises, or, with `kill_fails` set, leaves it running and raises the UnstoppedError Docker.run
+    raises for a kill its daemon did not confirm, `kill_fails` being why. `remove_fails`, when set, is why a
+    guard's removal did not finish: the guard stands, and the run ends as Docker.run ends it (container.ended).
+    `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`,
     `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
     """
 
@@ -121,6 +124,8 @@ class FakeBackend:
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
+        self.kill_fails: str | None = None
+        self.remove_fails: str | None = None
         self.runs: list[Run] = []
         self.boxes: list[Box] = []
         # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
@@ -190,19 +195,21 @@ class FakeBackend:
             # guard.start's own check, so a port the real guard refuses is refused here too.
             raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
         run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
+        why, proc, failed, started = None, None, None, time.monotonic()
         try:
             why = ask(True)
-            if why:
-                return container.Outcome(stopped=why, guarded=True)
-            started = time.monotonic()
-            try:
-                proc = self._tool(run)
-            finally:
-                if ran:
-                    ran()
+            if not why:
+                started = time.monotonic()
+                try:
+                    proc = self._tool(run)
+                finally:
+                    if ran:
+                        ran()
+        except Exception as exc:  # noqa: BLE001 - held until the guard's removal is tried, as Docker.run holds it
+            failed = exc
         finally:
-            self._remove(run.guard_box)
-        return container.Outcome(proc=proc, guarded=True, seconds=round(time.monotonic() - started, 3))
+            left = self._remove(run.guard_box)
+        return container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do."""
@@ -246,27 +253,40 @@ class FakeBackend:
             self.events.append(("start", name))
         return box
 
-    def _remove(self, box: Box) -> None:
+    def _remove(self, box: Box) -> guard.GuardError | None:
+        # As guard.stop raises for a removal that did not finish; the guard then stands, labelled, for a halt to find.
         with self._lock:
-            box.state = "removed"
             self.events.append(("remove", box.name))
+            if self.remove_fails is not None:
+                return guard.GuardError(f"egress guard {box.name} may not have been removed: {self.remove_fails}")
+            box.state = "removed"
+        return None
 
     def _tool(self, run: Run) -> subprocess.CompletedProcess[bytes]:
         run.tool_box = self._start(run.name, "resolve" if run.resolving else "tool", run.isolation)
+        left_running = False
         try:
             if self.on_tool:
                 self.on_tool(run)
             if run.tool_box.state == "killed":
                 return subprocess.CompletedProcess(run.argv, 137, b"", b"")
             if self.hang(run):
+                timeout = subprocess.TimeoutExpired(run.argv, run.timeout)
                 with self._lock:
-                    run.tool_box.state = "killed"
                     self.events.append(("kill_name", run.name))
-                raise container.RunError(f"tool did not finish in {run.timeout} seconds and was killed") from subprocess.TimeoutExpired(run.argv, run.timeout)
+                    if self.kill_fails is None:
+                        run.tool_box.state = "killed"
+                if self.kill_fails is not None:
+                    left_running = True
+                    raise container.UnstoppedError(
+                        f"tool did not finish in {run.timeout} seconds and Knight could not confirm its kill: {self.kill_fails}; its container {run.name} may still run"
+                    ) from timeout
+                raise container.RunError(f"tool did not finish in {run.timeout} seconds and was killed") from timeout
             return self._lookup(run) if run.resolving else self._answer(run)
         finally:
             with self._lock:
-                if run.tool_box.state == "running":
+                # A tool whose kill was not confirmed runs on, for a halt to find.
+                if run.tool_box.state == "running" and not left_running:
                     run.tool_box.state = "exited"
 
     def _lookup(self, run: Run) -> subprocess.CompletedProcess[bytes]:

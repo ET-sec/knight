@@ -106,8 +106,9 @@ def test_egress_network_is_created_when_needed(fake):
 def test_drop_all_tells_every_guard(fake, real_drop_all):
     f = fake()
     assert guard.drop_all("lab-001", daemon=daemons.lanes()) == [G1, G2]
+    # The drops run side by side, so they may reach the daemon in either order.
     execs = [dockerargv.split(c)[2] for c in f.calls if dockerargv.sub(c) == "exec"]
-    assert [e[0] for e in execs] == [G1, G2] and all(e[-1] == "drop" for e in execs)
+    assert sorted(e[0] for e in execs) == [G1, G2] and all(e[-1] == "drop" for e in execs)
 
 
 def test_no_docker(monkeypatch, real_drop_all):
@@ -419,6 +420,74 @@ def test_a_daemon_that_hangs_while_a_guard_is_removed_is_a_guard_error(fake, mon
     monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[:2] == ["rm", "-f"]))
     with pytest.raises(guard.GuardError, match=r"^egress guard g may not have been removed: docker rm did not finish in 60 seconds$"):
         guard.stop("g", daemon=daemons.lanes())
+
+
+# --- A guard whose start timed out, and a guard drop on a listing cut at its cap ------
+# Each test below failed before its fix, except where it says it is a pin.
+
+
+def test_a_guard_whose_docker_run_timed_out_is_still_told_to_go(fake, monkeypatch):
+    # Only a guard that never said ready was removed. Killing the docker command line at its time limit does not undo
+    # a create and start the daemon may still finish, so a guard whose docker run timed out could stand open to the
+    # call's address with nothing in its namespace until some halt or lane stop killed it by label.
+    f = fake()
+    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[0] == "run"))
+    with pytest.raises(guard.GuardError, match=r"^egress guard did not start: docker run did not finish in 60 seconds$"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+    assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
+
+
+def test_a_guard_the_daemon_refused_to_start_is_told_to_go_too(fake):
+    # docker run can fail after the daemon created the container, so the removal is asked for whatever made the start
+    # fail; a guard that was never created costs one `rm -f` the daemon refuses.
+    f = fake(run_ok=False)
+    with pytest.raises(guard.GuardError, match="did not start"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
+    assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
+
+
+class Cut:
+    """A daemon whose docker ps of guards is cut at the cap: `first` and then `again` are its two replies, cut each time."""
+
+    def __init__(self, first: list[str], again: list[str] | None = None, exec_fails: set[str] = frozenset()) -> None:
+        self.replies = [first, again if again is not None else first]
+        self.exec_fails, self.calls = exec_fails, []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        sub = dockerargv.sub(cmd)
+        if sub == "ps":
+            ids = self.replies[min(len([c for c in self.calls if dockerargv.sub(c) == "ps"]) - 1, 1)]
+            # Each reply runs past the cap: the ids, then the start of one more.
+            return subprocess.CompletedProcess(cmd, 0, "".join(f"{i}\n" for i in ids) + "0123456789" * 30, "")
+        if sub == "exec":
+            target = dockerargv.args(cmd)[1]
+            return subprocess.CompletedProcess(cmd, 1 if target in self.exec_fails else 0, "", "OCI runtime exec failed: permission denied\n" if target in self.exec_fails else "")
+        pytest.fail(f"a guard drop runs docker ps and docker exec, not {cmd!r}")
+
+
+def cut_daemon(monkeypatch, cut: Cut) -> None:
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(cut))
+    monkeypatch.setattr(daemons, "MAX_PS", 2 * 13 + 5)
+
+
+def test_a_guard_drop_on_a_listing_cut_at_its_cap_tells_what_it_read_and_says_it_is_unconfirmed(monkeypatch, real_drop_all):
+    # A pin: untested, so a drop_all that returned the guards it read as all of them stayed green.
+    cut = Cut([G1, G2])
+    cut_daemon(monkeypatch, cut)
+    with pytest.raises(daemons.UnconfirmedError, match=r"listed more guards than the 31 bytes of docker ps Knight reads; it told the 2 it read to drop all traffic$") as raised:
+        guard.drop_all("lab-001", daemon=daemons.lanes())
+    assert raised.value.done == [G1, G2]
+
+
+def test_a_failed_guard_drop_while_the_relisting_is_cut_stays_unconfirmed(monkeypatch, real_drop_all):
+    # A pin: a guard missing from a relisting cut at the cap may still run past the cut, so its failed drop stands.
+    cut = Cut([G1, G2], again=[G2], exec_fails={G1})
+    cut_daemon(monkeypatch, cut)
+    with pytest.raises(daemons.UnconfirmedError, match=rf"did not drop all traffic on the guards {G1}: OCI runtime exec failed: permission denied") as raised:
+        guard.drop_all("lab-001", daemon=daemons.lanes())
+    assert raised.value.done == [G2] and raised.value.left == [G1]
 
 
 # --- what the tool's guard keeps -----------------------------------------------

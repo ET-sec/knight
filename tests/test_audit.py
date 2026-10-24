@@ -657,7 +657,8 @@ def test_a_lane_stop_kills_every_container_of_its_lane_past_one_kills_worth(home
 
 def test_a_docker_ps_reply_cut_at_its_byte_cap_is_acted_on_and_listed_again(home, real_stop_containers, monkeypatch):
     # A reply over the byte cap was refused whole. What was read is killed now, the word the cut split is dropped, and
-    # the daemon is listed again for the rest, so a daemon running more than one reply holds still loses every one.
+    # the daemon is listed again for the rest, so a daemon running more than one reply holds still loses every one,
+    # within daemons.ROUNDS rounds of kills.
     engine = dockercli.Engine(TEST_HOST, "test-daemon")
     docker = dockercli.DockerCLI(engine).install(monkeypatch)
     ids = [engine.start(engagement="lab-001", lane="scout", run="r1") for _ in range(5)]
@@ -753,6 +754,123 @@ def test_a_second_sweep_that_cannot_say_who_its_daemon_is_still_confirms_its_kil
     (row,) = doc["daemons"]
     assert box.state == "killed" and row["killed"] == [box.id] and "unconfirmed" not in row
     assert doc["incomplete"] == [] and kinds()[-1] == "halt"
+
+
+# --- A lane stop, a kill nobody confirmed, and drops that cannot hold the kill back ---
+# Each test below failed before its fix, except where it says it is a pin.
+
+
+def test_a_lane_stop_on_a_daemon_that_killed_but_did_not_say_who_it_is_records_no_kill_error(home, real_stop_containers, monkeypatch):
+    # stop_containers built its errors from `reached`, so a daemon whose docker info ran late but whose kills were
+    # confirmed went into the lane_stopped entry's kill_error as a daemon the kill did not reach.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    boxes = [fake.place("lab-001", "scout") for _ in range(2)]
+
+    def slow():
+        raise daemons.DaemonError(f"the Docker daemon test at {TEST_HOST} did not answer: docker info did not finish in 5 seconds")
+
+    identity = fake.identity
+    monkeypatch.setattr(fake, "identity", slow)
+    killed = audit.stop_containers("lab-001", "scout")
+    assert sorted(killed) == sorted(b.id for b in boxes) and killed.errors == []
+    # A daemon whose kill was not confirmed is still named.
+    monkeypatch.setattr(fake, "identity", identity)
+    denied = f"the Docker daemon test at {TEST_HOST} did not kill 0123456789ab: permission denied"
+    monkeypatch.setattr(fake, "kill", lambda engagement, lane=None: (_ for _ in ()).throw(daemons.UnconfirmedError(denied, [], ["0123456789ab"])))
+    assert audit.stop_containers("lab-001", "scout").errors == [denied]
+
+
+def test_a_call_whose_container_may_still_run_keeps_its_start_open(home):
+    # A `call` or `osint_query` entry naming its start closed it whatever it said, so a timeout kill nobody confirmed
+    # closed the start, and no later halt dialled that daemon or reported it unreached.
+    re = {"name": "knight-re", "host": RE, "id": "re-1"}
+
+    def e(seq, kind, **data):
+        return {"seq": seq, "kind": kind, "data": data}
+
+    entries = [e(0, "call_started", daemon=re), e(1, "call_started", daemon=re), e(2, "call", start_entry=0, unstopped=True), e(3, "osint_query", start_entry=1, unstopped=True)]
+    assert [w["seq"] for w in audit.open_starts(entries)] == [0, 1]
+    # The next halt that reaches the daemon closes them, as for any open start.
+    assert audit.open_starts([*entries, e(4, "halt", daemons=[{"name": "knight-re", "host": RE, "reached": True, "id": "re-1"}])]) == []
+
+
+@pytest.mark.parametrize("step", ["running", "failure"])
+def test_the_halts_docker_ps_kill_and_exec_reach_the_command_line_with_their_time_limit(monkeypatch, step):
+    # A pin: the halt's docker ps, kill and exec went through subprocess.run with PS_SECONDS at first, and go through
+    # the bounded reader now, where no test read the limit; one that dropped it left each sweep thread stuck.
+    import dockerinfo
+
+    procs = []
+
+    def popen(cmd, **kwargs):
+        proc = dockerinfo.Process(list(cmd), b"", b"", 0, True)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    if step == "running":
+        with pytest.raises(daemons.DaemonError, match=rf"^the Docker daemon test at {TEST_HOST} did not answer: docker ps did not finish in 10 seconds$"):
+            daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
+    else:
+        assert daemons.failure(conftest.TEST_DAEMON, "kill", "--", "0123456789ab") == "docker kill did not finish in 10 seconds"
+    assert [p.waited for p in procs] == [daemons.PS_SECONDS]
+
+
+def slow_exec(docker, delay, stalled=()):
+    """The fake docker command line, with each docker exec taking `delay` seconds and each one at a guard in `stalled` 2 seconds.
+
+    Returns the Popen stand in and the moments the first docker kill and the last docker exec were sent.
+    """
+    real, seen = docker.popen, {}
+
+    def popen(cmd, **kwargs):
+        sub = dockerargv.sub(cmd)
+        if sub == "exec":
+            time.sleep(2 if dockerargv.args(cmd)[1] in stalled else delay)
+            seen["exec"] = time.monotonic()
+        if sub == "kill":
+            seen.setdefault("kill", time.monotonic())
+        return real(cmd, **kwargs)
+
+    return popen, seen
+
+
+def test_a_halt_starts_its_kill_within_the_drops_time_however_many_guards_there_are(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # Every listed guard was told to drop one docker exec at a time before any kill. Five 32 worker batches put 160
+    # guards on Docker Desktop; at a few tenths of a second an exec, the first kill came only after the sweep's own
+    # deadline. The drops run side by side now, under a time of their own, and the kill follows them.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    guards = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}", role="guard") for n in range(160)]
+    tools = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}") for n in range(160)]
+    monkeypatch.setattr(guard, "DROP_SECONDS", 3.0, raising=False)
+    popen, seen = slow_exec(docker, 0.05)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    began = time.monotonic()
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert seen["kill"] - began < 3.5, f"the first docker kill came {seen['kill'] - began:.1f} seconds into the halt"
+    assert sorted(doc["guards_dropped"]) == sorted(guards) and engine.running == {} and doc["incomplete"] == []
+    assert sorted(engine.killed) == sorted(guards + tools)
+
+
+def test_guards_whose_drop_stalls_never_hold_the_kill_back(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # Each stalled exec held the sequential loop for its own time limit, so a few guards whose exec stalled pushed the
+    # kill on that daemon past the sweep's deadline. Past the drops' time the kill goes ahead, and the guards not
+    # answered are said, never counted as dropped; the kill takes them with the rest.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    guards = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}", role="guard") for n in range(4)]
+    tools = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}") for n in range(4)]
+    monkeypatch.setattr(guard, "DROP_SECONDS", 0.5, raising=False)
+    popen, seen = slow_exec(docker, 0.0, stalled=guards[:2])
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    began = time.monotonic()
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert seen["kill"] - began < 1.5, f"the first docker kill came {seen['kill'] - began:.1f} seconds into the halt"
+    assert sorted(doc["guards_dropped"]) == sorted(guards[2:]) and engine.running == {} and sorted(engine.killed) == sorted(guards + tools)
+    (row,) = doc["daemons"]
+    assert row["reached"] is False and "did not answer the drop of 2 guards within 0.5 seconds" in row["error"]
 
 
 # --- the real thing -------------------------------------------------------------

@@ -673,12 +673,15 @@ def execute(
             return refuse([str(exc)], "failed")
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
-            _query(call, sent=True, status="failed", reasons=[f"the fetch was cut off: {exc}"])
+            # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
+            # did not confirm keeps its start open (audit.open_starts).
+            said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
+            _query(call, sent=True, status="failed", reasons=[said], **({"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}))
             result.status, result.reasons, result.queries = "failed", [str(exc)], 1
             return result
         if outcome.stopped:
             # A run or lane stop is followed and refused, as run.execute refuses it; only the kill switch reads as halted.
-            return refuse([outcome.stopped], "refused" if marks else "halted", **marks)
+            return refuse([outcome.stopped], "refused" if marks else "halted", **marks, **({"unstopped": True} if outcome.unstopped else {}))
         recorded = _record(call, verified_scope, outcome.proc, result)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.

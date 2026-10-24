@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -327,12 +328,50 @@ def test_doctor_reads_knight_res_runtimes_through_its_daemon(monkeypatch, tmp_pa
     monkeypatch.setattr(daemons, "knight_re", lambda: re_daemon)
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
     seen = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: seen.append((cmd, k.get("env"))) or subprocess.CompletedProcess(cmd, 0, '{"ServerVersion": "28.5.1"}', ""))
+
+    def popen(cmd, **k):
+        seen.append((cmd, k.get("env")))
+        return Container(cmd, b'{"ServerVersion": "28.5.1"}', False)
+
+    # Read through the bounded reader, so it reaches Popen; nothing reads it whole.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"docker info was read whole through subprocess.run: {cmd!r}"))
+    monkeypatch.setattr(subprocess, "Popen", popen)
     assert confine.docker_info() == {"ServerVersion": "28.5.1"}
     assert seen == [(["/usr/bin/docker", "--host", re_daemon.host, "info", "--format", "{{json .}}"], confine.docker_env())]
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
     with pytest.raises(confine.ConfineError, match="not answering on its forwarded socket"):
         confine.docker_info()
+
+
+@pytest.mark.parametrize(("out", "err", "code", "hang", "why"), [
+    (b"x" * (2 * 1024 * 1024), b"", 0, False, "the Docker daemon inside knight-re answered docker info with more than 1048576 bytes"),
+    (b"not json", b"", 0, False, "the Docker daemon inside knight-re answered docker info with something other than a JSON object"),
+    (b"[1, 2]", b"", 0, False, "the Docker daemon inside knight-re answered docker info with something other than a JSON object"),
+    (b"", b"", 0, True, "the Docker daemon inside knight-re is not answering on its forwarded socket: docker info did not finish in 20 seconds"),
+    (b"", b"Cannot connect to the Docker daemon\n", 1, False, "the Docker daemon inside knight-re is not answering on its forwarded socket: Cannot connect to the Docker daemon"),
+], ids=["oversized", "not-json", "not-an-object", "hang", "down"])
+def test_doctor_reads_knight_res_docker_info_only_to_its_cap(monkeypatch, tmp_path, out, err, code, hang, why):
+    # The other replies knight-re sends were bounded, but doctor's runtime check still read its docker info whole
+    # through subprocess.run and json.loads: VM root could make doctor hold gigabytes for 20 seconds, and a reply that
+    # is not a JSON object ended doctor in a traceback instead of a FAIL line.
+    import dockerinfo
+
+    re_daemon = daemons.Daemon("knight-re", f"unix://{tmp_path}/knight-re/sock/docker.sock")
+    monkeypatch.setattr(daemons, "knight_re", lambda: re_daemon)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"docker info was read whole through subprocess.run: {cmd!r}"))
+    procs = []
+
+    def popen(cmd, **k):
+        proc = dockerinfo.Process(list(cmd), out, err, code, hang)
+        procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with pytest.raises(confine.ConfineError, match=rf"^{re.escape(why)}$"):
+        confine.docker_info()
+    # A reply past the cap stops the docker command line, and so does one past its time limit.
+    assert procs[0].killed is (hang or len(out) > container.MAX_INFO) and procs[0].waited == confine.DOCKER_INFO_SECONDS == 20
 
 
 def test_an_image_build_on_knight_re_is_refused_until_the_bake_path(monkeypatch):

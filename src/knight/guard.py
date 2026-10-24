@@ -19,8 +19,11 @@ answer from the daemon's own namespace, past every rule the guard sets. The
 lookup's container runs inside that guard as a tool runs inside its own.
 
 On a halt the harness tells every guard of the engagement, on every daemon
-the halt sweeps (audit.py), to drop all traffic before it kills the
-containers, so packets stop even before the tool process dies.
+the halt sweeps (audit.py) but knight-re, where no guard runs, to drop all
+traffic before it kills the containers, so packets stop even before the tool
+process dies. The drops run side by side for at most DROP_SECONDS on a
+daemon, and the kill follows whatever is left, so it starts within a fixed
+time of the halt however many guards there are.
 
 Every function that runs docker takes the daemon it works on (daemons.py),
 so a guard starts, stops and drops on the daemon its tool runs on.
@@ -30,6 +33,7 @@ from __future__ import annotations
 
 import contextlib
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -38,15 +42,20 @@ from knight import daemons, images, parse
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
 READY_SECONDS = 15
-# How long a guard's start, and the network check before a resolve guard, may take on the daemon.
+# How long one docker command of a guard's start or removal may take on the daemon, unless _docker is given another
+# limit: the docker run, the network check before a resolve guard, the egress network's inspect and create, and the
+# `rm -f`. The readiness checks take READY_SECONDS.
 START_SECONDS = 60
 # Docker's resolver inside every container on a user-defined network, and the port a lookup asks it on.
 EMBEDDED_RESOLVER = "127.0.0.11"
 DNS_PORT = 53
+# How long a halt's guard drops may take on one daemon before its kill goes ahead, and how many run at once.
+DROP_SECONDS = 5.0
+DROP_WORKERS = 16
 
 
 class GuardError(Exception):
-    """The guard image could not be built, or a guard did not come up."""
+    """The guard image could not be built, a guard did not come up, or a guard may not have been removed."""
 
 
 def image_tag(root: Path | None = None) -> str:
@@ -102,29 +111,28 @@ def start(
         ensure_egress_network(daemon=daemon)
     if resolve:
         _internal(network, daemon=daemon)
-    proc = _docker(
-        daemon.argv(
-            "run", "-d", "--rm", "--name", name,
-            "--label", f"knight.run={run_id}",
-            "--label", f"knight.engagement={engagement}",
-            "--label", "knight.role=guard",
-            "--label", f"knight.lane={lane}",
-            "--network", network,
-            "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
-            "--security-opt", "no-new-privileges:true",
-            "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
-            "--memory", "32m", "--pids-limit", "16",
-            tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
-        ),
-        env, "egress guard did not start", "docker run",
+    argv = daemon.argv(
+        "run", "-d", "--rm", "--name", name,
+        "--label", f"knight.run={run_id}",
+        "--label", f"knight.engagement={engagement}",
+        "--label", "knight.role=guard",
+        "--label", f"knight.lane={lane}",
+        "--network", network,
+        "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
+        "--security-opt", "no-new-privileges:true",
+        "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
+        "--memory", "32m", "--pids-limit", "16",
+        tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
     )
-    if proc.returncode != 0:
-        raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
     try:
+        proc = _docker(argv, env, "egress guard did not start", "docker run")
+        if proc.returncode != 0:
+            raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
         _ready(name, daemon=daemon, env=env)
     except GuardError:
-        # A guard that never said ready may still run, open to its address with no tool behind it.
-        with contextlib.suppress(GuardError):
+        # A guard whose docker run timed out or failed may still have been created and started by the daemon, and
+        # one that never said ready may still run: either stands open to its address with no tool behind it.
+        with contextlib.suppress(GuardError, daemons.DaemonError):
             stop(name, daemon=daemon)
         raise
     return name
@@ -167,8 +175,11 @@ def _docker(argv: list[str], env: dict[str, str], what: str, command: str, secon
 
     Every docker command of a guard's start and removal comes here: the run, the readiness checks, the networks it
     needs and the `rm -f`. A halt's guard drop goes through daemons.running and daemons.failure, bounded there.
-    Every caller turns a GuardError into a refusal with a record, so a daemon that stalls here never escapes a call
-    after its claim and its start.
+    A GuardError before the tool starts is turned into a refusal with a record. One from the `rm -f` after it is
+    turned by Docker.run into container.UnstoppedError, a failure on the harness's side whose record keeps the
+    call's start open, since the tool may have run and the guard may still stand; a call stopped before its tool
+    started stays a refusal, with the guard named. Either way a daemon that stalls here never escapes a call after
+    its claim and its start.
     """
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=seconds, check=False, env=env)
@@ -188,20 +199,21 @@ def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
 
     Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, so a halt
     can say it did not reach that daemon's guards instead of reading it as one with none, and
-    daemons.UnconfirmedError when a guard that still runs did not drop its traffic. The ids reach `docker exec`
-    only because they are shaped like container ids (daemons.running); exec is given no `--`.
+    daemons.UnconfirmedError when a guard that still runs did not drop its traffic, or did not answer within
+    DROP_SECONDS. The ids reach `docker exec` only because they are shaped like container ids (daemons.running);
+    exec is given no `--`.
     """
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     filters = ("--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard")
     ids = daemons.running(daemon, *filters)
-    failed = {}
-    for cid in ids:
-        why = daemons.failure(daemon, "exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop")
-        if why is not None:
-            failed[cid] = why
-    dropped = [cid for cid in ids if cid not in failed]
-    if failed:
+    answers = _drops(daemon, ids)
+    dropped = [cid for cid in ids if cid in answers and answers[cid] is None]
+    failed = {cid: why for cid in ids if (why := answers.get(cid)) is not None}
+    late = [cid for cid in ids if cid not in answers]
+    still = list(failed)
+    if failed and not late:
         # A guard removed meanwhile, because its tool finished, needs no drop: only one that still runs is an error.
+        # Past DROP_SECONDS no daemon is asked again: the kill comes next.
         try:
             listing = daemons.running(daemon, *filters)
             left, cut = set(listing), listing.more
@@ -209,10 +221,51 @@ def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
             left, cut = set(failed), False
         # While a listing is cut at the cap, a guard missing from it may still run.
         still = [cid for cid in failed if cid in left or cut]
-        if still:
-            raise daemons.UnconfirmedError(f"{where} did not drop all traffic on the guards {', '.join(still)}: {failed[still[0]]}", dropped, still)
+    said = []
+    if still:
+        said.append(f"did not drop all traffic on the guards {daemons.named(still)}: {failed[still[0]]}")
+    if late:
+        # The kill that follows lists every container of the engagement, guards included, and kills these too.
+        said.append(f"did not answer the drop of {len(late)} guards within {DROP_SECONDS:g} seconds, so the kill went ahead without them")
     if ids.more:
         # A dropped guard stays listed, so listing again would show the same ones; the kill that follows lists and
-        # kills every container of the engagement, guards included, until none is left.
-        raise daemons.UnconfirmedError(f"{where} listed more guards than the {daemons.MAX_PS} bytes of docker ps Knight reads; it told the {len(dropped)} it read to drop all traffic", dropped, [])
+        # kills every container of the engagement, guards included, up to daemons.ROUNDS times.
+        said.append(f"listed more guards than the {daemons.MAX_PS} bytes of docker ps Knight reads; it told the {len(dropped)} it read to drop all traffic")
+    if said:
+        raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}", dropped, [*still, *late])
     return dropped
+
+
+def _drops(daemon: daemons.Daemon, ids: list[str]) -> dict[str, str | None]:
+    """Tell each guard in `ids` to drop all traffic, DROP_WORKERS at a time, for at most DROP_SECONDS in all.
+
+    Returns each answer that came in time: None for a drop that exited 0, else why it failed. A guard missing from it
+    was not told, or did not answer, in time. Each drop runs on a daemon thread of its own, bounded by
+    daemons.failure, so one still running past DROP_SECONDS holds neither the kill nor the exit.
+    """
+    answers: dict[str, str | None] = {}
+    pending = list(reversed(ids))
+    lock = threading.Lock()
+    deadline = time.monotonic() + DROP_SECONDS
+
+    def work() -> None:
+        while time.monotonic() < deadline:
+            with lock:
+                if not pending:
+                    return
+                cid = pending.pop()
+            try:
+                why = daemons.failure(daemon, "exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop")
+            except daemons.DaemonError as exc:
+                # The docker command line went missing mid halt: that guard's drop failed, and is said.
+                why = str(exc)
+            with lock:
+                answers[cid] = why
+
+    workers = [threading.Thread(target=work, daemon=True) for _ in range(min(DROP_WORKERS, len(ids)))]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(max(0.0, deadline - time.monotonic()))
+    with lock:
+        return dict(answers)

@@ -33,9 +33,24 @@ GUARDED = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="1
 NAME = "knight-contract"
 
 
+class Switch:
+    """What a contract test can make go wrong on either backend. Called, it hangs the tool; `kill_unconfirmed` makes the
+    kill at the timeout time out with the container still listed, and `remove_fails(why)` makes the guard's removal fail."""
+
+    def __init__(self, hang, kill_unconfirmed, remove_fails):
+        self._hang, self.kill_unconfirmed, self.remove_fails = hang, kill_unconfirmed, remove_fails
+
+    def __call__(self):
+        self._hang()
+
+
+# What container.Docker says of a kill at the timeout that timed out while docker ps still lists the container.
+UNCONFIRMED = f"docker kill did not finish in {container.KILL_SECONDS} seconds, and docker ps still lists it"
+
+
 @pytest.fixture(params=["docker", "fake"])
 def backend(request, monkeypatch):
-    """A backend, the log of what it did (containers started and removed, kills by name), and a switch that hangs its tool."""
+    """A backend, the log of what it did (containers started and removed, kills by name), and a Switch that breaks it."""
     if request.param == "fake":
         fake = fakebackend.FakeBackend()
         fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
@@ -43,12 +58,24 @@ def backend(request, monkeypatch):
         def hang_fake():
             fake.hang = lambda r: True
 
-        return fake, fake.events, hang_fake
-    log, hung = [], []
+        def kill_unconfirmed():
+            fake.kill_fails = UNCONFIRMED
+
+        def remove_fails(why):
+            fake.remove_fails = why
+
+        return fake, fake.events, Switch(hang_fake, kill_unconfirmed, remove_fails)
+    log, hung, broken = [], [], {}
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     # The guard's name is guard.start's third argument, whatever keywords it grows.
     monkeypatch.setattr(guard, "start", lambda *a, **k: log.append(("start", a[2])) or a[2])
-    monkeypatch.setattr(guard, "stop", lambda name, **_: log.append(("remove", name)))
+
+    def stop(name, **_):
+        log.append(("remove", name))
+        if "remove" in broken:
+            raise guard.GuardError(f"egress guard {name} may not have been removed: {broken['remove']}")
+
+    monkeypatch.setattr(guard, "stop", stop)
 
     def capture(cmd, name, timeout, **_):
         log.append(("start", name))
@@ -61,11 +88,20 @@ def backend(request, monkeypatch):
             return REAL_RUN(cmd, **kwargs)
         assert dockerargv.sub(cmd) == "kill", cmd
         log.append(("kill_name", *dockerargv.split(cmd)[2]))
+        if "kill" in broken:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    def popen(cmd, **kwargs):
+        # The one docker ps a kill the daemon did not confirm is checked with: the container is still listed.
+        assert dockerargv.sub(cmd) == "ps" and "kill" in broken, cmd
+        return dockerinfo.Process(list(cmd), b"0123456789ab\n", b"", 0, False)
 
     monkeypatch.setattr(container, "_capture", capture)
     monkeypatch.setattr(container.subprocess, "run", kill)
-    return container.Docker(daemons.lanes()), log, lambda: hung.append(True)
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    switch = Switch(lambda: hung.append(True), lambda: broken.update(kill=True), lambda why: broken.update(remove=why))
+    return container.Docker(daemons.lanes()), log, switch
 
 
 @pytest.mark.parametrize("stop_at", [None, False, True])
@@ -283,12 +319,15 @@ class Inspect:
     def __init__(self, out: bytes = b"", err: bytes = b"", code: int = 0, hang: bool = False) -> None:
         self.out, self.err, self.code, self.hang = out, err, code, hang
         self.calls: list[list[str]] = []
+        self.processes: list[dockerinfo.Process] = []
 
     def __call__(self, cmd, **kwargs):
         if dockerargv.args(cmd)[:3] != ["network", "inspect", "knight-lab"]:
             pytest.fail(f"the network inspect fake answers docker network inspect knight-lab, not {list(cmd)!r}")
         self.calls.append(list(cmd))
-        return dockerinfo.Process(list(cmd), self.out, self.err, self.code, self.hang)
+        proc = dockerinfo.Process(list(cmd), self.out, self.err, self.code, self.hang)
+        self.processes.append(proc)
+        return proc
 
 
 @pytest.mark.parametrize(("answer", "why"), [
@@ -333,22 +372,37 @@ def test_both_backends_refuse_a_lab_network_they_cannot_read_in_the_same_words(b
         box.lab_subnets()
 
 
-def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False):
-    """container.Docker on a daemon that is not the lanes daemon, with guard.start and guard.stop logging the daemon each was given."""
+def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False, kill: str = "ok", listed: bytes | None = b""):
+    """container.Docker on a daemon that is not the lanes daemon, with guard.start and guard.stop logging the daemon each was given.
+
+    `kill` is how the daemon answers the kill by name: "ok" (exit 0), "hang" (past its time limit), "refused" (exit 1)
+    or "oserror" (the docker command line cannot run). `listed` is what a docker ps for that name then prints, None
+    for a docker ps that hangs too.
+    """
     log = []
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     monkeypatch.setattr(guard, "start", lambda *a, daemon, **k: log.append(("start", a[2], daemon.host)) or a[2])
     monkeypatch.setattr(guard, "stop", lambda name, *, daemon: log.append(("remove", name, daemon.host)))
 
     def popen(cmd, **kwargs):
+        if dockerargv.sub(cmd) == "ps":
+            log.append(("ps", cmd[:3], dockerargv.args(cmd)))
+            return dockerinfo.Process(list(cmd), listed or b"", b"", 0, listed is None)
         log.append(("run", cmd[:3]))
         return dockerinfo.Process(list(cmd), out, b"", 0, hang)
 
     def run(cmd, **kwargs):
         if kwargs.get("timeout") is None:
             pytest.fail(f"the kill by name ran with no time limit: {cmd!r}")
+        # Its reply is never read, so a daemon that answers a kill with gigabytes costs Knight nothing.
+        if kwargs.get("stdout") is not subprocess.DEVNULL or kwargs.get("stderr") is not subprocess.DEVNULL or kwargs.get("capture_output"):
+            pytest.fail(f"the kill by name kept its reply: {kwargs!r}")
         log.append(("kill", cmd[:3], dockerargv.args(cmd)))
-        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if kill == "hang":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        if kill == "oserror":
+            raise PermissionError(13, "Permission denied")
+        return subprocess.CompletedProcess(cmd, 1 if kill == "refused" else 0, None, None)
 
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setattr(subprocess, "run", run)
@@ -381,6 +435,253 @@ def test_a_guard_that_cannot_be_removed_fails_the_call_on_the_harnesss_side(monk
         raise guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
 
     monkeypatch.setattr(guard, "stop", stuck)
-    with pytest.raises(container.RunError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
+    with pytest.raises(container.UnstoppedError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
         box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert isinstance(raised.value.__cause__, guard.GuardError) and raised.value.ran is True
+
+
+# --- A kill or a removal Knight could not confirm is never recorded as done ---------
+# Each test below failed before its fix, except where it says it is a pin.
+
+
+@pytest.mark.parametrize(("kill", "listed", "why"), [
+    ("hang", b"0123456789ab\n", f"docker kill did not finish in {container.KILL_SECONDS} seconds, and docker ps still lists it"),
+    ("hang", None, f"docker kill did not finish in {container.KILL_SECONDS} seconds, and the Docker daemon other at {OTHER.host} did not answer: docker ps did not finish in {daemons.PS_SECONDS} seconds"),
+    ("refused", b"0123456789ab\n", "docker kill exited with 1, and docker ps still lists it"),
+    ("oserror", b"0123456789ab\n", "docker kill could not run: [Errno 13] Permission denied, and docker ps still lists it"),
+], ids=["kill-hangs", "kill-and-ps-hang", "kill-refused", "no-command-line"])
+def test_a_timeout_kill_the_daemon_does_not_confirm_says_the_tool_may_still_run(monkeypatch, kill, listed, why):
+    # The kill at the timeout swallowed its own timeout and its exit code, so a daemon that stalled on it left the tool
+    # running while the call was recorded "killed" and its `call` entry closed the start a halt tracks the daemon by.
+    box, log = other_daemon(monkeypatch, hang=True, kill=kill, listed=listed)
+    with pytest.raises(container.UnstoppedError) as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert str(raised.value) == f"tool did not finish in 7 seconds and Knight could not confirm its kill: {why}; its container {NAME} may still run"
+    # Still Knight's timeout in the record, and the guard is still removed.
+    assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired) and raised.value.ran is True
+    host = ["/usr/bin/docker", "--host", OTHER.host]
+    assert log == [
+        ("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]),
+        ("ps", host, ["ps", "-q", "--filter", f"name=^/?{NAME}$"]), ("remove", f"{NAME}-guard", OTHER.host),
+    ]
+
+
+def test_a_timeout_kill_that_fails_because_the_container_is_gone_counts_as_killed(monkeypatch):
+    # A pin beside the test above: a container that exited on its own at its timeout is gone when the kill comes, so
+    # docker kill fails; docker ps no longer lists it, which confirms it stopped.
+    box, log = other_daemon(monkeypatch, hang=True, kill="refused", listed=b"")
+    with pytest.raises(container.RunError, match=r"^tool did not finish in 7 seconds and was killed$") as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert not isinstance(raised.value, container.UnstoppedError)
+
+
+def test_both_backends_say_a_hung_tool_whose_kill_is_not_confirmed_may_still_run(backend):
+    # The fake killed every hung tool, so the run loop's tests could never see a kill Docker did not confirm.
+    box, log, switch = backend
+    switch()
+    switch.kill_unconfirmed()
+    with pytest.raises(container.UnstoppedError, match=rf"^tool did not finish in 7 seconds and Knight could not confirm its kill: {re.escape(UNCONFIRMED)}; its container {NAME} may still run$") as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, stopped=lambda guard_up: None)
+    assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
+    assert log == [("start", f"{NAME}-guard"), ("start", NAME), ("kill_name", NAME), ("remove", f"{NAME}-guard")]
+
+
+def test_both_backends_keep_a_stop_that_came_before_the_tool_when_its_guard_cannot_be_removed(backend):
+    # A raise in Docker.run's finally replaced the stop it was returning, so a call a halt stopped before its tool
+    # started was recorded as a harness failure, as if its tool had run. The stop stands, with the guard's fate added.
+    box, log, switch = backend
+    switch.remove_fails("docker rm did not finish in 60 seconds")
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: "drill stop" if guard_up else None)
+    assert outcome.stopped == f"drill stop; egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds"
+    assert outcome.guarded and outcome.unstopped and outcome.proc is None
+    assert log == [("start", f"{NAME}-guard"), ("remove", f"{NAME}-guard")]
+
+
+def test_both_backends_keep_a_timeout_as_knights_when_its_guard_cannot_be_removed(backend):
+    # The new RunError's cause was the GuardError, so a tool that hit its timeout was recorded as a harness failure and
+    # its timeout's reason was lost.
+    box, log, switch = backend
+    switch()
+    switch.remove_fails("docker rm did not finish in 60 seconds")
+    with pytest.raises(container.UnstoppedError) as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, stopped=lambda guard_up: None)
+    assert str(raised.value) == f"tool did not finish in 7 seconds and was killed; egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds"
+    assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_both_backends_fail_a_run_whose_guard_cannot_be_removed_after_its_tool(backend):
+    # Pinned on both backends now: the tool ran, so the call fails on the harness's side, and its start stays open.
+    box, log, switch = backend
+    switch.remove_fails("docker rm did not finish in 60 seconds")
+    with pytest.raises(container.UnstoppedError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: None)
     assert isinstance(raised.value.__cause__, guard.GuardError)
+    assert log == [("start", f"{NAME}-guard"), ("start", NAME), ("remove", f"{NAME}-guard")]
+
+
+def test_the_lab_subnets_time_limit_reaches_the_docker_command_line(monkeypatch):
+    # A pin: the hang case above builds its text from NETWORK_SECONDS, so a lab_subnets that passed no limit to the
+    # bounded reader, or a reader that dropped it, stayed green. The limit is read where the process is waited on.
+    answer = Inspect(hang=True)
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match="did not finish in 10 seconds"):
+        container.Docker(daemons.lanes()).lab_subnets()
+    assert [p.waited for p in answer.processes] == [container.NETWORK_SECONDS]
+
+
+# The lanes daemon as conftest names it, behind the docker command line fake.
+TEST_HOST = dockerinfo.HOST
+
+
+def engine_at_the_cap(monkeypatch, count: int, ids_per_reply: int = 3, **quirks):
+    """A daemon running `count` containers of lab-001, whose docker ps replies are cut after `ids_per_reply` ids."""
+    engine = dockercli.Engine(TEST_HOST, "test-daemon", **quirks)
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    ids = [engine.start(engagement="lab-001", lane="scout", run="r1") for _ in range(count)]
+    # Ids as docker ps -q prints them, 13 bytes each, and the start of one more.
+    monkeypatch.setattr(daemons, "MAX_PS", ids_per_reply * 13 + 5)
+    return engine, docker, ids
+
+
+def subs(docker, sub):
+    return [dockerargv.args(c) for c in docker.argvs if dockerargv.sub(c) == sub]
+
+
+def test_a_kill_that_fails_while_the_listing_is_cut_goes_on_to_the_containers_past_the_cut(monkeypatch):
+    # One container exits between the docker ps and its batch's kill, so that docker kill fails as a whole. Docker.kill
+    # treated every doubted id as running while the relisting was cut and gave up at once: the containers the first
+    # cut reply left out were never told to die, and a lane stop sweeps once.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 10)
+    real = docker.popen
+    listed = []
+
+    def exits_after_first_ps(cmd, **kwargs):
+        proc = real(cmd, **kwargs)
+        if dockerargv.sub(cmd) == "ps" and not listed:
+            listed.append(cmd)
+            engine.running.pop(ids[1])
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", exits_after_first_ps)
+    killed = container.Docker(daemons.lanes()).kill("lab-001")
+    assert engine.running == {} and sorted(killed) == sorted(ids)
+    assert len(subs(docker, "ps")) == 4 and [len(k) - 2 for k in subs(docker, "kill")] == [3, 3, 3, 1]
+
+
+def test_a_container_whose_kill_failed_stays_in_doubt_while_a_cut_listing_leaves_it_out(monkeypatch):
+    # The rule the test above leans on: an id a failed kill named, missing from a listing cut at the cap, may run past
+    # the cut, so it is never counted killed until a whole listing leaves it out, while the kill goes on to the rest.
+    # This daemon lists the containers its kill refused last, as a daemon VM root controls may.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 6, kill_fails="Error response from daemon: permission denied")
+    real = docker.popen
+
+    def refused_listed_last(cmd, **kwargs):
+        proc = real(cmd, **kwargs)
+        if dockerargv.sub(cmd) == "kill":
+            named = [a for a in dockerargv.args(cmd)[1:] if a != "--"]
+            for cid in [c for c in named if c in engine.running]:
+                engine.running[cid] = engine.running.pop(cid)
+            # Only the first kill is refused; the rest take.
+            engine.kill_fails = None
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", refused_listed_last)
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert sorted(engine.running) == sorted(ids[:3]) and raised.value.left == ids[:3] and raised.value.done == ids[3:]
+    assert str(raised.value).startswith(f"the Docker daemon test at {TEST_HOST} did not kill {', '.join(ids[:3])}: Error response from daemon: permission denied")
+
+
+def test_a_cut_listing_that_never_shrinks_is_unconfirmed_after_the_rounds_that_ran(monkeypatch):
+    # A daemon that keeps listing the same cut reply after a kill that exits 0 was said to have been listed and killed
+    # four times when it was killed once, and the ids it still listed were cut to MAX_IDS without a word.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 5, kill_lies=True)
+    monkeypatch.setattr(daemons, "MAX_IDS", 2)
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert len(subs(docker, "ps")) == 2 and len(subs(docker, "kill")) == 2
+    assert raised.value.done == [] and raised.value.left == ids[:2]
+    assert str(raised.value) == (
+        f"the Docker daemon test at {TEST_HOST} still listed 3 containers, the first 2 of them {ids[0]}, {ids[1]}; listed more running "
+        f"containers than the {daemons.MAX_PS} bytes of docker ps Knight reads, after 2 listings and 1 round of kills"
+    )
+
+
+def test_a_daemon_that_lists_more_than_the_rounds_can_kill_is_unconfirmed(monkeypatch):
+    # Rounds spent with containers still listed: what was killed is kept, what is listed is unconfirmed, and the
+    # message counts the rounds that ran. A return here would read a daemon still running containers as stopped.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 20)
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert raised.value.done == ids[:12] and raised.value.left == ids[12:15] and len(engine.running) == 8
+    assert str(raised.value) == (
+        f"the Docker daemon test at {TEST_HOST} still listed {', '.join(ids[12:15])}; listed more running containers than the "
+        f"{daemons.MAX_PS} bytes of docker ps Knight reads, after 5 listings and 4 rounds of kills"
+    )
+
+
+def test_a_kill_that_cannot_list_again_after_a_cut_reply_is_unconfirmed(monkeypatch):
+    # A pin: the ids read were killed, and the daemon went down before it could list the rest.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 5)
+    real = docker.popen
+
+    def down_after_the_kill(cmd, **kwargs):
+        if dockerargv.sub(cmd) == "ps" and subs(docker, "kill"):
+            engine.up = False
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", down_after_the_kill)
+    with pytest.raises(daemons.UnconfirmedError, match=r"listed more running containers than the 44 bytes of docker ps Knight reads, and listing them again failed: .*did not answer") as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert raised.value.done == ids[:3] and raised.value.left == []
+
+
+def test_a_failed_kill_that_cannot_list_again_names_what_it_did_not_kill(monkeypatch):
+    # A pin: a kill the daemon refused, then a daemon that does not answer the docker ps that would show what runs.
+    engine, docker, ids = engine_at_the_cap(monkeypatch, 2, ids_per_reply=5, kill_fails="Error response from daemon: permission denied")
+    real = docker.popen
+
+    def down_after_the_kill(cmd, **kwargs):
+        if dockerargv.sub(cmd) == "ps" and subs(docker, "kill"):
+            engine.up = False
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", down_after_the_kill)
+    with pytest.raises(daemons.UnconfirmedError, match=rf"^the Docker daemon test at {re.escape(TEST_HOST)} did not kill {ids[0]}, {ids[1]}: Error response from daemon: permission denied; listing them again: ") as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert raised.value.done == [] and raised.value.left == ids
+
+
+# A docker ps reply past the cap that holds no word shaped like a container id: 12 letters a line.
+NO_IDS = b"notacontainr\n" * (daemons.MAX_PS // 13 + 10)
+
+
+def test_a_cut_listing_holding_no_container_id_is_never_read_as_a_daemon_running_nothing(monkeypatch, real_drop_all):
+    # The deleted byte cap assertion, restored: running() returns no id with `more` set, and Docker.kill returned [] as a
+    # confirmed sweep with no kill sent, while drop_all raised. A knight-re guest could pad its reply so, and a halt
+    # would close the work recorded there and exit 0.
+    flood = []
+
+    def popen(cmd, **kwargs):
+        if dockerargv.sub(cmd) != "ps":
+            pytest.fail(f"nothing but docker ps should run: {cmd!r}")
+        proc = dockerinfo.Process(list(cmd), NO_IDS, b"", 0, False)
+        flood.append(proc)
+        return proc
+
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    listed = daemons.running(daemons.lanes(), "--filter", "label=knight.engagement=lab-001")
+    assert list(listed) == [] and listed.more is True
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        container.Docker(daemons.lanes()).kill("lab-001")
+    assert raised.value.done == [] and raised.value.left == []
+    assert str(raised.value) == (
+        f"the Docker daemon test at {TEST_HOST} listed more running containers than the {daemons.MAX_PS} bytes of docker ps Knight reads, "
+        "with no container id in what it read, after 1 listing and 0 rounds of kills"
+    )
+    # The guard drop reads the same reply the same way.
+    with pytest.raises(daemons.UnconfirmedError) as raised:
+        guard.drop_all("lab-001", daemon=daemons.lanes())
+    assert raised.value.done == [] and all(p.killed for p in flood)

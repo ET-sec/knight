@@ -18,7 +18,8 @@ only the one the shell names: the daemons Knight is configured with (the
 lanes daemon and knight-re, daemons.py), and every daemon an open claim or
 an open call start in the chain records. A call writes `call_started`, with
 the name, socket and id of its daemon, before its first container, and its
-`call` or `osint_query` entry closes it. The halt reads the chain only once
+`call` or `osint_query` entry closes it, unless that entry says a container
+of the call may still run (`unstopped`). The halt reads the chain only once
 the halt file exists: a call that writes its start later finds the file
 before its tool starts, and the second sweep reads the chain again for a
 start that landed meanwhile. A chain that does not verify still names
@@ -245,8 +246,9 @@ def replaced(incomplete: dict[str, Any]) -> set[Any]:
 def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Call starts that nothing has closed yet: work whose containers may still run.
 
-    A `call` or an `osint_query` naming the start closes it, and so does a halt that reached the daemon id the
-    start recorded, or a `halt_incomplete` that reported that daemon replaced.
+    A `call` or an `osint_query` naming the start closes it, unless it says a container of the call may still run
+    (`unstopped`: its daemon did not confirm the kill at the timeout or the guard's removal). A halt that reached
+    the daemon id the start recorded closes it, and so does a `halt_incomplete` that reported that daemon replaced.
     """
     open_: dict[Any, dict[str, Any]] = {}
     for e in entries:
@@ -254,7 +256,7 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         data = e.get("data") if isinstance(e.get("data"), dict) else {}
         if kind == CALL_STARTED and type(e.get("seq")) is int:
             open_[e["seq"]] = e
-        elif kind in ("call", "osint_query") and type(data.get("start_entry")) is int:
+        elif kind in ("call", "osint_query") and type(data.get("start_entry")) is int and data.get("unstopped") is not True:
             open_.pop(data["start_entry"], None)
         elif kind == "halt":
             open_ = {seq: w for seq, w in open_.items() if not reached_by(data, w["data"].get("daemon") if isinstance(w.get("data"), dict) else None)}
@@ -489,7 +491,7 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
 
 
 class Killed(list):
-    """The ids a lane stop or a revoked proof killed, and `errors`: why each daemon its sweep did not reach was not reached."""
+    """The ids a lane stop or a revoked proof killed, and `errors`: why each daemon whose kill was not confirmed was not."""
 
     errors: list[str]
 
@@ -503,9 +505,11 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
 
     Used by a lane stop and by a proof that stopped holding; it never raises. A daemon it cannot reach kills nothing,
     and the result's `errors` say so, so the chain entry that records the stop never reads as one with nothing to kill.
+    A daemon that listed and killed but did not say who it is answered (`answered`): its kills count and it is not
+    named, since a lane stop matches no recorded work to a daemon's id.
     """
     rows = sweep(engagement, lane, guards=False)
-    return Killed([cid for row in rows for cid in row["killed"]], [row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not row["reached"]])
+    return Killed([cid for row in rows for cid in row["killed"]], [row["error"] or f"the Docker daemon {row['name']} at {row['host']} was not reached" for row in rows if not answered(row)])
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:

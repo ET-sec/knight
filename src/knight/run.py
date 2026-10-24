@@ -46,7 +46,9 @@ Order matters, and every step fails closed:
    time limits. The container pipeline in container.py does this step for
    this lane and the osint lane alike.
 7. Store the output under its SHA-256 and write a run record. Refusals are
-   recorded too, with the gate's reasons.
+   recorded too, with the gate's reasons. A call whose daemon did not
+   confirm the kill at its timeout or its guard's removal is marked
+   `unstopped`, and its start stays open for the next halt.
 
 Lab targets run on the lab's internal network; every other target runs on
 the `knight-egress` bridge, behind the same per-container guard. Every docker
@@ -171,6 +173,8 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "start_entry": extra.get("start_entry"),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
+            # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
+            **({"unstopped": True} if extra.get("unstopped") else {}),
         },
     )
     return path
@@ -235,6 +239,7 @@ def network_for(target: str, box: container.Backend) -> str:
     """Lab names and lab addresses use the internal lab network; everything else the egress bridge.
 
     A lab address is one inside the lab network's subnets on the call's own backend, the daemon its containers run on.
+    The daemons.DaemonError of a daemon that cannot name them is let through, and execute refuses before the claim.
     """
     name = gate_canonical(target)
     if name.endswith(".lab.test"):
@@ -324,8 +329,9 @@ def resolve(
     resolver's image when the caller already built or found it, `backend` the one the call runs on, and
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
     a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
-    a stop raises RunError with its reason. A lookup that ran and found no address raises NotResolvedError. A name off
-    the lab is refused before any container; execute() refuses it before the claim.
+    a stop raises RunError with its reason, or container.UnstoppedError with `ran` False when the guard may not have
+    been removed. A lookup that ran and found no address raises NotResolvedError. A name off the lab is refused
+    before any container; execute() refuses it before the claim.
     """
     if gate.is_ip_literal(target):
         return target
@@ -340,6 +346,8 @@ def resolve(
     image = image or box.image(prof)
     isolation = container.Isolation(network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE)
     outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=60, stopped=stopped)
+    if outcome.stopped and outcome.unstopped:
+        raise container.UnstoppedError(outcome.stopped, ran=False)
     if outcome.stopped:
         raise RunError(outcome.stopped)
     proc = outcome.proc
@@ -429,6 +437,13 @@ def execute(
 
     def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
+        result.record = write_record(result, extra)
+        return result
+
+    def failed_run(exc: RunError, argv: list[str]) -> Result:
+        result = Result("failed", call, reasons=[str(exc)], argv=argv)
+        # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
+        extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
         result.record = write_record(result, extra)
         return result
 
@@ -574,6 +589,13 @@ def execute(
             result = Result("halted", call, reasons=[why], argv=template)
             result.record = write_record(result, extra)
             return result
+        except container.UnstoppedError as exc:
+            # The lookup's container or its guard may still run, so the start stays open until a halt reaches the
+            # daemon. A lookup stopped before it started is still refused; one that ran fails as a tool run does.
+            extra["unstopped"] = True
+            if not exc.ran:
+                return refuse([str(exc)])
+            return failed_run(exc, template)
         except (RunError, guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
@@ -618,11 +640,12 @@ def execute(
         return refuse([str(exc)])
     except RunError as exc:
         extra["egress"] = egress
-        result = Result("failed", call, reasons=[str(exc)], argv=argv)
-        # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
-        extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
-        result.record = write_record(result, extra)
-        return result
+        if isinstance(exc, container.UnstoppedError):
+            # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
+            extra["unstopped"] = True
+        return failed_run(exc, argv)
+    if outcome.unstopped:
+        extra["unstopped"] = True
     if outcome.guarded:
         extra["egress"] = egress
     if outcome.stopped:
