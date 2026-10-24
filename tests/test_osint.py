@@ -1274,3 +1274,46 @@ def test_destination_takes_only_an_https_address_on_the_guards_port(url, ok):
     else:
         with pytest.raises(osint.OsintError, match="the one port the osint guard opens"):
             osint.destination("crtsh", src, "domain", "example.com", {}, via=url)
+
+
+# --- A never-auto effect on an osint source --------------------------------------
+# Each test below failed before its fix.
+
+
+def crtsh_with_effect(tmp_path, monkeypatch):
+    """A copy of the gate and catalog where crt.sh carries a never-auto effect, as a source that verifies a found secret would."""
+    root = tmp_path / "gate-root"
+    for part in ("policy", "catalog", "schemas", "config"):
+        shutil.copytree(ROOT / part, root / part)
+    cat = root / "catalog" / "tools.yaml"
+    data = yaml.safe_load(cat.read_text())
+    data["catalog"]["tools"]["crtsh"]["never_auto"] = ["credential_use"]
+    cat.write_text(yaml.safe_dump(data))
+    # Only gate.ask reads the patched root; every other module imported repo_root by name and keeps the real catalog.
+    monkeypatch.setattr(osint.gate, "repo_root", lambda: root)
+
+
+@needs_opa
+def test_a_lookup_with_a_never_auto_effect_is_refused_at_the_gate(signed, box, tmp_path, monkeypatch):
+    # The osint allow skipped never-auto effects, so the lookup ran while the gate's own reasons said it needed a
+    # signature, and no approval can sign a lookup yet. It is refused and recorded before the source's name is resolved.
+    crtsh_with_effect(tmp_path, monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused"
+    assert result.reasons == ['"crtsh" has never-auto effects ["credential_use"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope']
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
+    q = entries(osint.QUERY)
+    assert len(q) == 1 and q[0]["status"] == "refused" and q[0]["sent"] is False
+
+
+@needs_opa
+def test_a_scope_that_lifts_the_effect_by_name_lets_the_lookup_run(signed, box, tmp_path, monkeypatch):
+    # Guards against refusing too much: the signed scope lifts a never-auto effect by name for a lookup as for any call.
+    crtsh_with_effect(tmp_path, monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    doc = verified(signed)
+    doc["autonomy"] = {"level": "ask", "allow_never_auto": ["credential_use"]}
+    result = go(box, call(), doc)
+    assert result.status == "done", result.reasons
+    assert len(box.cmds) == 1

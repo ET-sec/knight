@@ -541,3 +541,50 @@ example_allows_osint_call := count({1 |
 }) == 1
 
 test_example_scope_allows_a_listed_osint_lookup if example_allows_osint_call == g.example_loaded
+
+# --- never-auto effects on an osint source -----------------------------------------
+# Each test below failed before its fix.
+
+# A made-up catalog where crt.sh carries a never-auto effect: the shape a source that verifies a
+# found secret would have (decision 0018, point 6). No source in the real catalog has one yet.
+effect_tools := object.union(data.catalog.tools, {"crtsh": object.union(data.catalog.tools.crtsh, {"never_auto": ["credential_use"]})})
+
+lifted := object.union(scope, {"autonomy": {"level": "ask", "allow_never_auto": ["credential_use"]}})
+
+never_auto_msg := "\"crtsh\" has never-auto effects [\"credential_use\"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope"
+
+E(i, s) if gate.allow with input as i with data.scope as s with time.now_ns as g.noon with data.catalog.tools as effect_tools
+
+ED(i, s) := r if r := gate.deny with input as i with data.scope as s with time.now_ns as g.noon with data.catalog.tools as effect_tools
+
+# The osint allow skipped never-auto effects, so allow was true while deny said the call needed a
+# signature: a disagreement the gate's own header says cannot happen. The reason named the target
+# lanes' remedies too, approve --call or --plan, and neither can sign a lookup.
+test_a_source_with_a_never_auto_effect_is_refused if {
+	not E(ct, scope)
+	ED(ct, scope) == {never_auto_msg}
+	not gate.needs_signature with input as ct with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as effect_tools
+}
+
+# No approval binds a subject, so one shaped like a target approval, or one
+# naming the subject, still leaves the lookup refused and the basis none.
+test_an_approval_does_not_lift_a_never_auto_effect_for_osint if {
+	a := object.union(g.signoff, {"lane": "osint", "tool": "crtsh", "profile": "", "subject_kind": "domain", "subject": "example.com"})
+	i := object.union(ct, {"approval": a, "args_sha256": "aaa"})
+	not E(i, scope)
+	never_auto_msg in ED(i, scope)
+	gate.approval_basis == "none" with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as effect_tools
+}
+
+# Guards against refusing too much: the signed scope lifts the effect by name, as for any lane.
+test_the_scope_can_lift_a_never_auto_effect_for_osint if {
+	E(ct, lifted)
+	count(ED(ct, lifted)) == 0
+}
+
+# Guards against refusing too much: a source with no effect runs on its own and asks for nothing.
+test_a_free_osint_lookup_needs_no_signature if {
+	A(ct)
+	not gate.needs_signature with input as ct with data.scope as scope with time.now_ns as g.noon
+	gate.approval_basis == "none" with input as ct with data.scope as scope with time.now_ns as g.noon
+}

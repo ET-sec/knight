@@ -23,6 +23,7 @@ allow if {
 allow if {
 	osint_call
 	osint_checks
+	osint_class_ok
 }
 
 # Every check but the risk class approval. Kept as one rule so `allow` and
@@ -1007,6 +1008,7 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	not osint_call
 	count(uncovered) > 0
 	not signed
 	never_auto_blocked
@@ -1073,6 +1075,13 @@ osint_checks if {
 	osint_source_ok
 	osint_destination_ok
 }
+
+# A lookup whose source the catalog tags with a never-auto effect does not run
+# on its own, as for any free class call. A free class call elsewhere can be
+# signed instead, but no approval binds a subject yet (approval/2),
+# so for a lookup the signed scope lifting each effect by name is the one way
+# through. Kept apart from osint_checks, which is everything but this.
+osint_class_ok if count(uncovered) == 0
 
 osint := o if {
 	o := data.scope.osint
@@ -1308,6 +1317,14 @@ deny contains msg if {
 	tools[input.tool]
 	not call_class == "recon"
 	msg := sprintf("OSINT calls are recon class only, and %q is not", [input.tool])
+}
+
+# The target lanes' never-auto reason offers approve --call and --plan, and
+# neither can sign a lookup, so a lookup gets its own reason.
+deny contains msg if {
+	osint_call
+	count(uncovered) > 0
+	msg := sprintf("%q has never-auto effects %v: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
 }
 
 deny contains "the scope's osint block is missing or malformed: it needs subjects listed by kind, sources, third_party_lookups (allowed or offline_only) and personal_data (redact or drop); fix it and re-sign the scope" if {

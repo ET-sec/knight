@@ -89,7 +89,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `dependabot_cooldown_days` | 7 | `.github/dependabot.yml` `updates.*.cooldown.default-days` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 340 | count of policy_tests |
+| `policy_tests` | 344 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
 | `catalog_current` | 18 | count of catalog_status:current |
