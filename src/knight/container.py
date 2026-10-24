@@ -400,7 +400,7 @@ class Docker:
         return f"{why}, and docker ps still lists it" if listed or listed.more else None
 
     def _remove(self, guard_name: str) -> Exception | None:
-        """Remove a call's guard: None once it is gone, else the error that says it may still stand."""
+        """Remove a call's guard: None once guard.stop confirms it is gone, else the error that says it may still stand."""
         try:
             guard.stop(guard_name, daemon=self.daemon)
         except (guard.GuardError, daemons.DaemonError) as exc:

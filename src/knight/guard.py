@@ -174,12 +174,13 @@ def _docker(argv: list[str], env: dict[str, str], what: str, command: str, secon
     """Run one docker command of a guard within `seconds`; a hang or a command line that cannot run is a GuardError.
 
     Every docker command of a guard's start and removal comes here: the run, the readiness checks, the networks it
-    needs and the `rm -f`. A halt's guard drop goes through daemons.running and daemons.failure, bounded there.
-    A GuardError before the tool starts is turned into a refusal with a record. One from the `rm -f` after it is
-    turned by Docker.run into container.UnstoppedError, a failure on the harness's side whose record keeps the
-    call's start open, since the tool may have run and the guard may still stand; a call stopped before its tool
-    started stays a refusal, with the guard named. Either way a daemon that stalls here never escapes a call after
-    its claim and its start.
+    needs and the `rm -f`. The docker ps that checks a failed `rm -f`, and a halt's guard drop, go through
+    daemons.running and daemons.failure, bounded there.
+    A GuardError before the tool starts is turned into a refusal with a record. One from an `rm -f` after it that
+    docker ps does not show gone (stop) is turned by Docker.run into container.UnstoppedError, a failure on the
+    harness's side whose record keeps the call's start open, since the tool may have run and the guard may still
+    stand; a call stopped before its tool started stays a refusal, with the guard named. Either way a daemon that
+    stalls here never escapes a call after its claim and its start.
     """
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=seconds, check=False, env=env)
@@ -190,8 +191,29 @@ def _docker(argv: list[str], env: dict[str, str], what: str, command: str, secon
 
 
 def stop(name: str, *, daemon: daemons.Daemon) -> None:
-    """Remove a guard. A GuardError when the daemon does not finish: the guard may still stand, and the call says so."""
-    _docker(daemon.argv("rm", "-f", name), daemon.env(), f"egress guard {name} may not have been removed", "docker rm")
+    """Remove a guard. A GuardError when Knight cannot confirm it is gone: the guard may still stand, and the call says so.
+
+    An `rm -f` that did not exit 0 in time is checked with one bounded docker ps for the name, as container.Docker
+    checks a kill by name: a guard started with `--rm` whose process ended may be on its way out already, and its
+    removal then fails for that alone. A guard still listed, a listing cut at the cap, or a docker ps that fails
+    leaves the removal unconfirmed.
+    """
+    what = f"egress guard {name} may not have been removed"
+    try:
+        code = _docker(daemon.argv("rm", "-f", name), daemon.env(), what, "docker rm").returncode
+    except GuardError as exc:
+        failed = exc
+    else:
+        if code == 0:
+            return
+        failed = GuardError(f"{what}: docker rm exited with {code}")
+    try:
+        # The pattern takes the name with or without the leading slash Docker stores it with.
+        listed = daemons.running(daemon, "--filter", f"name=^/?{name}$")
+    except daemons.DaemonError as exc:
+        raise GuardError(f"{failed}, and {exc}") from failed
+    if listed or listed.more:
+        raise GuardError(f"{failed}, and docker ps still lists it") from failed
 
 
 def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:

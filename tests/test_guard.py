@@ -416,9 +416,10 @@ def test_a_guard_that_hangs_on_its_readiness_is_still_told_to_go(fake, monkeypat
 def test_a_daemon_that_hangs_while_a_guard_is_removed_is_a_guard_error(fake, monkeypatch):
     # guard.stop runs in Docker.run's finally, so an unbounded `docker rm -f` held every call on a stalled daemon after
     # its tool had finished; it ends now as a GuardError, which Docker.run turns into a failed call with a record.
+    # A removal that did not finish is checked with one bounded docker ps, and this daemon still lists it.
     f = fake()
     monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[:2] == ["rm", "-f"]))
-    with pytest.raises(guard.GuardError, match=r"^egress guard g may not have been removed: docker rm did not finish in 60 seconds$"):
+    with pytest.raises(guard.GuardError, match=r"^egress guard g may not have been removed: docker rm did not finish in 60 seconds, and docker ps still lists it$"):
         guard.stop("g", daemon=daemons.lanes())
 
 
@@ -488,6 +489,73 @@ def test_a_failed_guard_drop_while_the_relisting_is_cut_stays_unconfirmed(monkey
     with pytest.raises(daemons.UnconfirmedError, match=rf"did not drop all traffic on the guards {G1}: OCI runtime exec failed: permission denied") as raised:
         guard.drop_all("lab-001", daemon=daemons.lanes())
     assert raised.value.done == [G2] and raised.value.left == [G1]
+
+
+# --- A removal the daemon refuses is not a removal ----------------------
+# Each test below failed before its fix, except where it says it is a pin.
+
+REFUSED_RM = "Error response from daemon: cannot remove container: permission denied"
+DOWN = "Cannot connect to the Docker daemon at unix:///knight-test/docker.sock. Is the docker daemon running?"
+# A docker ps reply past the cap with no word shaped like a container id in it.
+CUT = "notacontainr\n" * (daemons.MAX_PS // 13 + 10)
+
+
+class Removal:
+    """A daemon that answers a guard's `docker rm -f` with exit `code`, and a docker ps for its name with `listed`, None for one that fails."""
+
+    def __init__(self, code: int, listed: str | None) -> None:
+        self.code, self.listed, self.calls = code, listed, []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(dockerargv.args(cmd))
+        if kwargs.get("timeout") is None and dockerargv.sub(cmd) == "rm":
+            pytest.fail(f"a guard ran {cmd!r} with no time limit")
+        if dockerargv.sub(cmd) == "rm":
+            return subprocess.CompletedProcess(cmd, self.code, "", f"{REFUSED_RM}\n" if self.code else "")
+        if dockerargv.sub(cmd) == "ps":
+            if self.listed is None:
+                return subprocess.CompletedProcess(cmd, 1, "", f"{DOWN}\n")
+            return subprocess.CompletedProcess(cmd, 0, self.listed, "")
+        pytest.fail(f"a guard's removal runs docker rm and docker ps, not {cmd!r}")
+
+
+def removal(monkeypatch, code: int, listed: str | None) -> Removal:
+    daemon = Removal(code, listed)
+    monkeypatch.setattr(shutil, "which", lambda n, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(guard.subprocess, "run", daemon)
+    # The docker ps that checks a failed removal is read through the bounded reader, which reaches Popen.
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(daemon))
+    return daemon
+
+
+@pytest.mark.parametrize(("listed", "why"), [
+    (f"{G1}\n", "docker ps still lists it"),
+    (CUT, "docker ps still lists it"),
+    (None, f"the Docker daemon test at unix:///knight-test/docker.sock did not answer: {DOWN}"),
+], ids=["listed", "listing-cut", "ps-fails"])
+def test_a_guard_removal_the_daemon_refuses_is_a_guard_error_unless_docker_ps_shows_it_gone(monkeypatch, listed, why):
+    # guard.stop threw away the exit code of `docker rm -f`, so a removal the daemon refused returned None, which
+    # Docker._remove reads as a guard that is gone: the call was not marked unstopped and its `call` entry closed the
+    # start a halt finds its daemon by, while the guard could still stand open to the call's address.
+    daemon = removal(monkeypatch, 1, listed)
+    with pytest.raises(guard.GuardError, match=rf"^egress guard g may not have been removed: docker rm exited with 1, and {re.escape(why)}$"):
+        guard.stop("g", daemon=daemons.lanes())
+    assert daemon.calls == [["rm", "-f", "g"], ["ps", "-q", "--filter", "name=^/?g$"]]
+
+
+def test_a_refused_guard_removal_docker_ps_no_longer_lists_counts_as_removed(monkeypatch):
+    # Beside the test above: a guard runs with `--rm`, so one whose process ended may be gone, or going, when the
+    # `rm -f` comes, which then fails for that alone; docker ps not listing it confirms it no longer runs.
+    daemon = removal(monkeypatch, 1, "")
+    assert guard.stop("g", daemon=daemons.lanes()) is None
+    assert daemon.calls == [["rm", "-f", "g"], ["ps", "-q", "--filter", "name=^/?g$"]]
+
+
+def test_a_guard_removal_that_exits_0_asks_nothing_more(monkeypatch):
+    # A pin: only a removal that failed is checked with a docker ps.
+    daemon = removal(monkeypatch, 0, None)
+    assert guard.stop("g", daemon=daemons.lanes()) is None
+    assert daemon.calls == [["rm", "-f", "g"]]
 
 
 # --- what the tool's guard keeps -----------------------------------------------

@@ -98,7 +98,7 @@ class FakeBackend:
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
     Docker.run raises, or, with `kill_fails` set, leaves it running and raises the UnstoppedError Docker.run
     raises for a kill its daemon did not confirm, `kill_fails` being why. `remove_fails`, when set, is why a
-    guard's removal did not finish: the guard stands, and the run ends as Docker.run ends it (container.ended).
+    guard's removal was not confirmed: the guard stands, and the run ends as Docker.run ends it (container.ended).
     `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`,
     `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
     """
@@ -254,7 +254,7 @@ class FakeBackend:
         return box
 
     def _remove(self, box: Box) -> guard.GuardError | None:
-        # As guard.stop raises for a removal that did not finish; the guard then stands, labelled, for a halt to find.
+        # As guard.stop raises for a removal it could not confirm; the guard then stands, labelled, for a halt to find.
         with self._lock:
             self.events.append(("remove", box.name))
             if self.remove_fails is not None:

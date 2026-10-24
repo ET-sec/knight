@@ -1693,3 +1693,25 @@ def test_a_fetch_whose_guard_cannot_be_removed_says_it_ran_and_keeps_its_start_o
     assert result.status == "failed" and q["sent"] is True and q.get("unstopped") is True
     assert len(q["reasons"]) == 1 and re.fullmatch(r"the fetch ran, but egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["reasons"][0])
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
+
+
+# --- A fetch stopped before it ran whose guard cannot be removed --------
+# The test below failed with the osint stop's `unstopped` mark taken out.
+
+
+@needs_opa
+def test_a_fetch_stopped_once_its_guard_is_up_whose_guard_cannot_be_removed_keeps_its_start_open(signed, box, monkeypatch):
+    # No test reached this path, so a stop that dropped the `unstopped` mark stayed green: the osint_query entry then
+    # closed the start, and no later halt dialled the daemon for a guard that may still stand open to the source.
+    box.outputs = [crtsh_reply()]
+
+    def stuck(name, **_):
+        raise osint.guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
+
+    monkeypatch.setattr(osint.guard, "stop", stuck)
+    result = go(box, call(), verified(signed), lane_stopped=lambda: LANE_STOP if box.guards else None)
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "refused" and box.cmds == []
+    assert q["lane_stopped"] is True and q["sent"] is False and q.get("unstopped") is True
+    assert len(q["reasons"]) == 1 and re.fullmatch(rf"{re.escape(LANE_STOP)}; egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["reasons"][0])
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]

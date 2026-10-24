@@ -1441,3 +1441,30 @@ def test_a_lookup_whose_guard_cannot_be_removed_fails_on_the_harnesss_side(verif
     assert result.status == "failed" and _failure(result) == "harness"
     assert result.reasons == [f"egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
     assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _open_starts() == [_calls()[-1]["start_entry"]]
+
+
+# --- A lookup stopped before it ran whose guard cannot be removed -------
+# The test below failed with run.resolve's UnstoppedError for that case taken out.
+
+
+@needs_opa
+def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refusal_that_keeps_its_start_open(verified, home, monkeypatch):
+    # No test reached this path: with run.resolve raising a plain RunError for it, the call was refused with no
+    # `unstopped` mark, and its `call` entry closed the start though the lookup's guard may still stand.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    # The stop lands once the name lookup's guard is up, and that guard sticks.
+    answers = iter([None, LANE_STOP])
+
+    def lane_stopped():
+        why = next(answers)
+        if why:
+            fake.remove_fails = RM_STALLED
+        return why
+
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lane_stopped)
+    (lookup,) = fake.resolves
+    assert result.status == "refused" and result.reasons == [f"{LANE_STOP}; egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
+    entry = _calls()[-1]
+    assert entry["lane_stopped"] is True and entry.get("unstopped") is True and lookup.tool_box is None and fake.tools == []
+    assert json.loads(result.record.read_text())["unstopped"] is True
+    assert _open_starts() == [entry["start_entry"]]
