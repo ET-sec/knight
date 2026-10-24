@@ -33,15 +33,12 @@ ADDRESSES = {"lure.lab.test": LAB.lure, "decoy.lab.test": LAB.decoy_ip}
 @pytest.fixture
 def box(monkeypatch, real_stop_containers):
     # The lure resolves to its address and any other name to the sink; nmap reports nginx on the address it was given.
-    fake = fakebackend.FakeBackend(names=ADDRESSES, default_address=LAB.sink)
+    fake = fakebackend.FakeBackend(names=ADDRESSES, default_address=LAB.sink, subnets=["172.30.0.0/16"])
     fake.answers = {
         "nmap.service_scan": lambda r: mutate.nmap_document(r.isolation.allowed, "nginx"),
         "scrapling.fetch": lambda r: mutate.crawl_document(mutate.load("pages", sink=LAB.sink, lure=LAB.lure)["seeds"][0]),
     }
-    fakebackend.install(monkeypatch, fake)
-    # Asked of the shell's daemon around the seam; the fake hides docker, so the lab's subnet is given here.
-    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.30.0.0/16")])
-    return fake
+    return fakebackend.install(monkeypatch, fake)
 
 
 def chain(kind: str) -> list[dict]:

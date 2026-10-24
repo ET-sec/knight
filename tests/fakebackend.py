@@ -23,6 +23,7 @@ holds the fake and container.Docker to one order.
 
 from __future__ import annotations
 
+import ipaddress
 import itertools
 import secrets
 import shutil
@@ -89,12 +90,14 @@ class FakeBackend:
     or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
     Docker.run raises. With `allow_unguarded` off, a container started with no guard fails the test.
+    `subnets` are the lab network's, as the daemon would report them.
     """
 
-    def __init__(self, names: dict[str, str] | None = None, default_address: str | None = None, allow_unguarded: bool = True) -> None:
+    def __init__(self, names: dict[str, str] | None = None, default_address: str | None = None, allow_unguarded: bool = True, subnets: list[str] | None = None) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
         self.allow_unguarded = allow_unguarded
+        self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
@@ -121,6 +124,9 @@ class FakeBackend:
 
     def guard_image(self) -> str:
         return "knight-guard:fake"
+
+    def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        return list(self.subnets)
 
     def run(
         self,
@@ -244,7 +250,7 @@ def install(monkeypatch: pytest.MonkeyPatch, fake: FakeBackend) -> FakeBackend:
     """Put `fake` behind container.backend for this test, and leave no way to a real daemon around it."""
     monkeypatch.setattr(container, "backend", lambda: fake)
     # audit.halt drops the guards through guard.drop_all, around the seam, until it asks the backend itself.
-    monkeypatch.setattr(guard, "drop_all", fake.drop_guards)
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: fake.drop_guards(engagement))
     # Anything that still looks for the docker binary finds none, so it fails instead of reaching a daemon.
     monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None if cmd == "docker" else REAL_WHICH(cmd, *args, **kwargs))
     return fake

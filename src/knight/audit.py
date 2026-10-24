@@ -180,10 +180,15 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
 
 
 def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
-    """Kill every running container labelled with this engagement, or with this engagement and lane. Returns their ids."""
-    from knight import container
+    """Kill every running container labelled with this engagement, or with this engagement and lane, on the lanes daemon. Returns their ids."""
+    from knight import container, daemons
 
-    return container.backend().kill(engagement, lane)
+    try:
+        return container.backend().kill(engagement, lane)
+    except daemons.DaemonError:
+        # As before slice 3.2, no docker command line, or no daemon Knight can name, kills nothing and returns no ids.
+        # A halt that says so (halt_incomplete) comes with the sweep over every recorded daemon (06-build-review).
+        return []
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
@@ -195,10 +200,13 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     tmp.write_text(json.dumps(doc), encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
-    from knight import guard
+    from knight import daemons, guard
 
     # Guards drop every packet first, then the containers die.
-    dropped = guard.drop_all(engagement)
+    try:
+        dropped = guard.drop_all(engagement, daemon=daemons.lanes())
+    except daemons.DaemonError:
+        dropped = []
     killed = stop_containers(engagement)
     # A call the gate allowed just before the halt file landed may start its
     # container a moment later; a second sweep catches it.

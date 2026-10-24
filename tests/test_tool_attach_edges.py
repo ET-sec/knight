@@ -3,13 +3,14 @@ refusals, and the call order in run.py (the image is ready before any approval i
 
 import json
 import pathlib
+import shutil
 import subprocess
 
 import pytest
 import yaml
 
 import dockerargv
-from knight import approval, audit, cli, doctor, images, parse, profile, run, tools
+from knight import approval, audit, cli, daemons, doctor, images, parse, profile, run, tools
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
 from test_tools import CRAWL, jsonl, needs_opa, page
 
@@ -101,9 +102,9 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
         seen.append((cmd, kw))
         return subprocess.CompletedProcess(cmd, 1 if dockerargv.sub(cmd) == "image" else 0, "", "")
 
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
-    tag = images.ensure("box", tmp_path)
+    tag = images.ensure("box", tmp_path, daemon=daemons.lanes())
     full = images.source_sha256("box", tmp_path)
     assert dockerargv.args(seen[0][0])[:2] == ["image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
     cmd, kw = seen[1]
@@ -113,10 +114,10 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
 
 def test_a_failed_build_reports_the_end_of_stderr(tmp_path, monkeypatch):
     box(tmp_path)
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "x" * 1000 + "END"))
     with pytest.raises(images.ImageError, match="cannot build box: x{297}END; run docker build"):
-        images.ensure("box", tmp_path)
+        images.ensure("box", tmp_path, daemon=daemons.lanes())
 
 
 # --- tools.py and cli.py ------------------------------------------------------------------
@@ -131,7 +132,7 @@ def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
         {"status": "planned", "builds": ["next"]},
     ]
     monkeypatch.setattr(tools, "rows", lambda root=None: rows)
-    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or "t")
+    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None, **_: built.append(f) or "t")
     assert tools.build() == [("crawler", "t"), ("guard", "t")] and built == ["crawler", "guard"]
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert tools.build() == [("guard", "t")]
@@ -161,7 +162,7 @@ def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
 
 
 def test_tools_build_failure_is_a_refusal(monkeypatch, capsys):
-    def broken(f, root=None):
+    def broken(f, root=None, **_):
         raise images.ImageError("cannot build crawler: boom")
 
     monkeypatch.setattr(tools.images, "ensure", broken)
@@ -247,7 +248,7 @@ def test_output_of_exactly_the_input_cap_is_read():
 @needs_opa
 def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified, home, docker, monkeypatch):
     calls = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: calls.append(folder) or f"knight-{folder}:{len(calls)}")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: calls.append(folder) or f"knight-{folder}:{len(calls)}")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -255,7 +256,7 @@ def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified
     assert calls == ["crawler", "nmap"] and "knight-crawler:1" in docker.calls[-1]
     assert "-sL" in docker.calls[0] and "knight-nmap:2" in docker.calls[0]
 
-    def broken(folder, root=None):
+    def broken(folder, root=None, **_):
         raise images.ImageError("no")
 
     monkeypatch.setattr(run.images, "ensure", broken)
@@ -325,11 +326,11 @@ def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(ve
     real_verify = approval.verify
     monkeypatch.setattr(approval, "verify", lambda *a, **k: verified_approvals.append(1) or real_verify(*a, **k))
 
-    def broken(self):
+    def broken(folder, root=None, **_):
         raise images.ImageError("cannot build crawler: no network")
 
-    real_image = profile.Profile.image
-    monkeypatch.setattr(profile.Profile, "image", property(broken))
+    real_ensure = run.images.ensure
+    monkeypatch.setattr(run.images, "ensure", broken)
     result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert result.status == "refused" and result.reasons == ["cannot build crawler: no network"]
     # The gate said yes by name first, so a refused call never builds; nothing was resolved, started or spent.
@@ -339,13 +340,13 @@ def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(ve
     ledger.close()
     # The same approval still works once the image builds. (Never monkeypatch.undo() here: it would drop the
     # fake Docker and the temporary KNIGHT_HOME too, and the call would run for real.)
-    monkeypatch.setattr(profile.Profile, "image", real_image)
+    monkeypatch.setattr(run.images, "ensure", real_ensure)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
 
 
 def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker, allow_all, monkeypatch):
     order = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: order.append(f"build {folder}") or f"knight-{folder}:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: order.append(f"build {folder}") or f"knight-{folder}:x")
     monkeypatch.setattr(run.gate, "ask", lambda call, s: order.append("gate") or run.gate.Decision(True, []))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
@@ -359,7 +360,7 @@ def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified
     claims = []
     monkeypatch.setattr(run.decision, "claim", lambda *a, **k: claims.append(a))
 
-    def nmap_breaks(folder, root=None):
+    def nmap_breaks(folder, root=None, **_):
         if folder == "nmap":
             raise images.ImageError("cannot build nmap: no network")
         return f"knight-{folder}:x"
@@ -373,7 +374,7 @@ def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified
 
 def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_all, monkeypatch):
     built = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: built.append(folder) or f"knight-{folder}:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: built.append(folder) or f"knight-{folder}:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL, target="172.18.0.2"), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -381,7 +382,7 @@ def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_a
 
 
 def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
-    def build_then_halt(folder, root=None):
+    def build_then_halt(folder, root=None, **_):
         audit.halt("lab-001", "drill", "tester")
         return "knight-crawler:x"
 
@@ -395,7 +396,7 @@ def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified
 
 def test_a_lane_stop_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):
     stopped = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: stopped.append("lane web stopped: drill") or "knight-crawler:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: stopped.append("lane web stopped: drill") or "knight-crawler:x")
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2], lane_stopped=lambda: stopped[0] if stopped else None)
     assert result.status == "refused" and result.reasons == ["lane web stopped: drill"]
@@ -405,33 +406,29 @@ def test_a_lane_stop_during_the_build_stops_the_tool_before_the_guard_starts(ver
 # --- second security round ------------------------------------------------------------
 
 
-def test_the_bounded_reader_kills_a_tool_that_floods_stdout_and_keeps_only_the_cap(monkeypatch):
+def test_the_bounded_reader_kills_through_the_daemon_it_was_given(monkeypatch):
+    # Failed before its fix: the reader killed with `[cmd[0], "kill", name]`, which drops the daemon flag
+    # from the run's command, so a flooding tool on another daemon kept running while the kill went to the shell's.
+    # The caller now hands the reader the kill for the daemon the container runs on.
     import subprocess as sp
     import sys
 
-    # A local process stands in for the container; the reader's "docker kill" stops it the way Docker would.
+    # A local process stands in for the container; the kill stops it the way Docker would.
     procs, killed = [], []
-    real_popen, real_run = sp.Popen, sp.run
-
-    def kill(cmd, **k):
-        if dockerargv.sub(cmd) != "kill":
-            return real_run(cmd, **k)
-        killed.append(dockerargv.args(cmd))
-        procs[0].kill()
-        return sp.CompletedProcess(cmd, 0, b"", b"")
-
+    real_popen = sp.Popen
     monkeypatch.setattr(run.subprocess, "Popen", lambda *a, **k: procs.append(real_popen(*a, **k)) or procs[-1])
-    monkeypatch.setattr(run.subprocess, "run", kill)
+    monkeypatch.setattr(run.subprocess, "run", lambda *a, **k: pytest.fail(f"the reader ran a command of its own: {a!r}"))
     monkeypatch.setattr(run.container, "MAX_OUTPUT", 1000)
-    result = run.container._capture([sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 4096)"], "knight-flood", 30)
+    flood = [sys.executable, "-c", "import sys\nwhile True: sys.stdout.write('x' * 4096)"]
+    result = run.container._capture(flood, "knight-flood", 30, kill=lambda name: killed.append(name) or procs[0].kill())
     assert len(result.stdout) == 1001  # the cap plus one byte, so the caller sees it went over
-    assert killed == [["kill", "knight-flood"]]
+    assert killed == ["knight-flood"]
 
 
 def test_the_bounded_reader_caps_stderr_and_returns_normal_output_whole():
     import sys
 
-    result = run.container._capture([sys.executable, "-c", "import sys; sys.stdout.write('ok'); sys.stderr.write('e' * (2 * 1024 * 1024))"], "knight-x", 30)
+    result = run.container._capture([sys.executable, "-c", "import sys; sys.stdout.write('ok'); sys.stderr.write('e' * (2 * 1024 * 1024))"], "knight-x", 30, kill=lambda name: None)
     assert result.returncode == 0 and result.stdout == b"ok"
     assert len(result.stderr) == run.container.MAX_STDERR
 
@@ -441,22 +438,22 @@ def test_the_bounded_reader_times_out():
     import sys
 
     with pytest.raises(sp.TimeoutExpired):
-        run.container._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1)
+        run.container._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1, kill=lambda name: None)
 
 
 def test_an_out_of_scope_call_never_builds_an_image(verified, home, docker, monkeypatch):
     built = []
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: built.append(folder) or "knight-crawler:x")
-    monkeypatch.setattr(run.guard, "ensure_image", lambda: built.append("guard") or "knight-guard:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: built.append(folder) or "knight-crawler:x")
+    monkeypatch.setattr(run.guard, "ensure_image", lambda **_: built.append("guard") or "knight-guard:x")
     result = run.execute(dict(CRAWL, target="evil.example.com"), verified[0], verified[2])
     assert result.status == "refused" and built == []
 
 
 def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, allow_all, monkeypatch):
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: "knight-crawler:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: "knight-crawler:x")
     stopped = []
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: audit.halt("lab-001", "drill", "tester") or a[2])
-    monkeypatch.setattr(run.guard, "stop", stopped.append)
+    monkeypatch.setattr(run.guard, "stop", lambda name, **_: stopped.append(name))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["engagement halted by kill switch before the tool started"]
@@ -464,7 +461,7 @@ def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, al
 
 
 def test_a_killed_tool_names_the_likely_cause(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: "knight-crawler:x")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: "knight-crawler:x")
     docker.returncode = 137
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "failed"

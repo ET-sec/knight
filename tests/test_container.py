@@ -19,7 +19,7 @@ import pytest
 
 import dockerargv
 import fakebackend
-from knight import container, guard, profile
+from knight import container, daemons, guard, profile
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -41,12 +41,12 @@ def backend(request, monkeypatch):
 
         return fake, fake.events, hang_fake
     log, hung = [], []
-    monkeypatch.setattr(container.shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     # The guard's name is guard.start's third argument, whatever keywords it grows.
     monkeypatch.setattr(guard, "start", lambda *a, **k: log.append(("start", a[2])) or a[2])
-    monkeypatch.setattr(guard, "stop", lambda name: log.append(("remove", name)))
+    monkeypatch.setattr(guard, "stop", lambda name, **_: log.append(("remove", name)))
 
-    def capture(cmd, name, timeout):
+    def capture(cmd, name, timeout, **_):
         log.append(("start", name))
         if hung:
             raise subprocess.TimeoutExpired(cmd, timeout)
@@ -61,7 +61,7 @@ def backend(request, monkeypatch):
 
     monkeypatch.setattr(container, "_capture", capture)
     monkeypatch.setattr(container.subprocess, "run", kill)
-    return container.Docker(), log, lambda: hung.append(True)
+    return container.Docker(daemons.lanes()), log, lambda: hung.append(True)
 
 
 @pytest.mark.parametrize("stop_at", [None, False, True])

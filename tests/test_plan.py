@@ -27,7 +27,7 @@ def home(tmp_path, monkeypatch):
     # A halt in these tests is about the halt file and the chain: it reaches no Docker daemon and waits for no sweep.
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
     return tmp_path / "home"
 
 

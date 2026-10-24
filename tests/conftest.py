@@ -11,14 +11,19 @@ fake transport with recorded replies. ANTHROPIC_API_KEY is removed too, so a
 key in the developer's shell never reaches a test.
 
 A halt, a lane stop and a revoked proof list and kill containers through
-`audit.stop_containers` and `guard.drop_all`, on whatever daemon the shell
-names. Both fail the test unless it stubs them, so a unit test that halts
-cannot kill containers on the developer's Docker or on CI's. A test that
-fakes the docker command line under them, or puts tests/fakebackend.py
-behind the backend seam, asks for `real_stop_containers` or `real_drop_all`
-to run the real code against its fake. Live tests
-(KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1) reach their daemon on purpose, so
-this guard stands aside for them.
+`audit.stop_containers` and `guard.drop_all`. Both fail the test unless it
+stubs them, so a unit test that halts cannot kill containers on the
+developer's Docker or on CI's. A test that fakes the docker command line
+under them, or puts tests/fakebackend.py behind the backend seam, asks for
+`real_stop_containers` or `real_drop_all` to run the real code against its
+fake.
+
+Every docker command names its daemon (src/knight/daemons.py). In unit
+tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
+command that slipped past a fake reaches no daemon at all, and knight-re is
+absent. A test of how the daemons are named asks for `real_lanes` or
+`real_knight_re`. Live tests (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1)
+reach their daemon on purpose, so both guards stand aside for them.
 """
 
 import os
@@ -27,13 +32,17 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, guard, providers
+from knight import audit, daemons, guard, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
 
 REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_DROP_ALL = guard.drop_all
+REAL_LANES = daemons.lanes
+REAL_KNIGHT_RE = daemons.knight_re
+TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
+LIVE = os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1"
 
 
 def _no_network(method, url, headers, body, timeout):
@@ -61,10 +70,18 @@ def _no_model_calls(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_daemon_reached(monkeypatch):
-    if os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1":
+    if LIVE:
         return
     monkeypatch.setattr(audit, "stop_containers", _unstubbed("audit", "stop_containers"))
     monkeypatch.setattr(guard, "drop_all", _unstubbed("guard", "drop_all"))
+
+
+@pytest.fixture(autouse=True)
+def _test_daemon(monkeypatch):
+    if LIVE:
+        return
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
+    monkeypatch.setattr(daemons, "knight_re", lambda: None)
 
 
 @pytest.fixture
@@ -77,6 +94,18 @@ def real_stop_containers(monkeypatch):
 def real_drop_all(monkeypatch):
     """The real guard.drop_all, for a test that fakes the docker command line under it."""
     monkeypatch.setattr(guard, "drop_all", REAL_DROP_ALL)
+
+
+@pytest.fixture
+def real_lanes(monkeypatch):
+    """The real daemons.lanes, for a test of how the lanes daemon is read from knight.toml and the docker command line."""
+    monkeypatch.setattr(daemons, "lanes", REAL_LANES)
+
+
+@pytest.fixture
+def real_knight_re(monkeypatch):
+    """The real daemons.knight_re, for a test of where knight-re's socket is found."""
+    monkeypatch.setattr(daemons, "knight_re", REAL_KNIGHT_RE)
 
 
 @pytest.fixture(autouse=True, scope="session")

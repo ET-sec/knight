@@ -63,7 +63,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, container, gate, guard, images, osint_parse, parse, paths, profile, run, tools
+from knight import audit, authorize, container, daemons, gate, guard, images, osint_parse, parse, paths, profile, run, tools
 
 LANE = "osint"
 # The one TCP port the fetcher connects to (osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
@@ -588,8 +588,9 @@ def execute(
         return refuse(verdict.reasons, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
-    box = container.backend()
     try:
+        # The backend names its daemon once for the lookup, so its image, guard and fetcher all reach that one.
+        box = container.backend()
         prof = profile.load(LANE, call["tool"])
         argv = prof.argv({}, {
             "subject": call["subject"],
@@ -601,7 +602,7 @@ def execute(
         })
         image = box.image(prof)
         guard_image = box.guard_image()
-    except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
+    except (profile.ProfileError, images.ImageError, guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)], "failed")
 
     marks: dict[str, bool] = {}
@@ -641,7 +642,7 @@ def execute(
         try:
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
             outcome = box.run(prof, argv, image, isolation, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
-        except guard.GuardError as exc:
+        except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed")
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.

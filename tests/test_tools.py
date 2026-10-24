@@ -13,7 +13,7 @@ import yaml
 
 import dockerargv
 import livelab
-from knight import cli, images, parse, profile, run, scope, tools
+from knight import cli, daemons, images, parse, profile, run, scope, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,17 +155,17 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
         # A present image answers with its knight.src label.
         return subprocess.CompletedProcess(cmd, answers[sub if sub != "image" else "inspect"], full if sub == "image" else "", "boom")
 
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
-    assert images.ensure("box", tmp_path).startswith("knight-box:")
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes()).startswith("knight-box:")
     assert calls == ["image", "build"]
     answers["inspect"] = 0
     calls.clear()
-    images.ensure("box", tmp_path)
+    images.ensure("box", tmp_path, daemon=daemons.lanes())
     assert calls == ["image"]
     answers.update(inspect=1, build=1)
     with pytest.raises(images.ImageError, match="cannot build box: boom"):
-        images.ensure("box", tmp_path)
+        images.ensure("box", tmp_path, daemon=daemons.lanes())
 
     def slow(cmd, **kw):
         if dockerargv.sub(cmd) == "build":
@@ -174,10 +174,10 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
 
     monkeypatch.setattr(images.subprocess, "run", slow)
     with pytest.raises(images.ImageError, match="longer than"):
-        images.ensure("box", tmp_path)
-    monkeypatch.setattr(images.shutil, "which", lambda n: None)
-    with pytest.raises(images.ImageError, match="not on PATH"):
-        images.ensure("box", tmp_path)
+        images.ensure("box", tmp_path, daemon=daemons.lanes())
+    monkeypatch.setattr(shutil, "which", lambda n: None)
+    with pytest.raises(daemons.DaemonError, match="not on PATH"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes())
 
 
 # --- the catalog and knight tools -----------------------------------------------------
@@ -206,7 +206,7 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
 
 def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
-    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None: built.append(f) or f"knight-{f}:x")
+    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once.
     assert built == ["crawler", "guard", "naabu", "nmap", "osint", "zap"]
@@ -273,7 +273,7 @@ def test_blank_lines_are_skipped():
 
 @needs_opa
 def test_a_crawl_runs_on_the_built_image_and_records_pages(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = jsonl(page(), page(path="/ftp", title="listing directory /ftp"))
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -289,7 +289,7 @@ def test_a_crawl_runs_on_the_built_image_and_records_pages(verified, home, docke
 
 @needs_opa
 def test_knight_pages_lists_what_a_run_found(verified, home, docker, monkeypatch, capsys):
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = jsonl(page(forms=[{"action": "/login", "method": "post", "inputs": ["email"]}]))
     run.execute(dict(CRAWL), verified[0], verified[2])
     assert cli.main(["pages", "w1"]) == 0
@@ -308,7 +308,7 @@ def test_knight_pages_with_nothing_found(home, capsys):
 
 @needs_opa
 def test_an_image_that_cannot_be_built_refuses_the_call(verified, home, docker, monkeypatch):
-    def broken(folder, root=None):
+    def broken(folder, root=None, **_):
         raise images.ImageError("cannot build crawler: no network")
 
     monkeypatch.setattr(run.images, "ensure", broken)
@@ -353,7 +353,7 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 
 @live
 def test_the_built_crawler_image_has_no_shell_and_no_pip():
-    tag = images.ensure("crawler")
+    tag = images.ensure("crawler", daemon=daemons.lanes())
     probe = subprocess.run(
         ["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/python", tag, "-c",
          "import importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash') if os.path.exists(p)], importlib.util.find_spec('pip'))"],
@@ -379,7 +379,7 @@ def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
 @live
 @pytest.mark.parametrize("folder", ["naabu", "nmap"])
 def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
-    tag = images.ensure(folder)
+    tag = images.ensure(folder, daemon=daemons.lanes())
     created = subprocess.run(["docker", "create", tag], capture_output=True, text=True, check=True).stdout.strip()
     try:
         listing = subprocess.run(["docker", "export", created], capture_output=True, check=True).stdout
@@ -395,9 +395,9 @@ def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, 
     (tmp_path / "box").mkdir()
     (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
     calls = []
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(dockerargv.sub(cmd)) or subprocess.CompletedProcess(cmd, 0, "someone-else\n" if dockerargv.sub(cmd) == "image" else "", ""))
-    images.ensure("box", tmp_path)
+    images.ensure("box", tmp_path, daemon=daemons.lanes())
     assert calls == ["image", "build"]
 
 

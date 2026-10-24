@@ -6,7 +6,7 @@ import pytest
 
 import dockerargv
 import livelab
-from knight import guard, profile
+from knight import daemons, guard, images, profile
 
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -16,7 +16,7 @@ live = pytest.mark.skipif(
 
 def nmap_image() -> str:
     """The nmap image Knight builds from nmap/, built on first use."""
-    return profile.load("scout", "nmap").image
+    return images.ensure("nmap", daemon=daemons.lanes())
 
 
 class Fake:
@@ -42,9 +42,9 @@ class Fake:
 def fake(monkeypatch):
     def install(**kw):
         f = Fake(**kw)
-        monkeypatch.setattr(guard.shutil, "which", lambda n: "/usr/bin/docker")
+        monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
         monkeypatch.setattr(guard.subprocess, "run", f)
-        monkeypatch.setattr(guard, "ensure_image", lambda: "knight-guard:test")
+        monkeypatch.setattr(guard, "ensure_image", lambda **_: "knight-guard:test")
         monkeypatch.setattr(guard, "READY_SECONDS", 0.3)
         return f
     return install
@@ -57,7 +57,7 @@ def test_image_tag_follows_the_sources():
 
 def test_guard_runs_with_only_the_capabilities_it_needs(fake):
     f = fake()
-    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout") == "g"
+    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
     cmd = next(c for c in f.calls if dockerargv.sub(c) == "run")
     assert "knight.lane=scout" in cmd
     assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
@@ -69,40 +69,43 @@ def test_guard_runs_with_only_the_capabilities_it_needs(fake):
 def test_guard_that_never_reports_ready_is_removed(fake):
     f = fake(ready=False)
     with pytest.raises(guard.GuardError, match="did not report ready"):
-        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
     assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
 
 
 def test_guard_that_exits_early_is_reported(fake):
     fake(ready=False, inspect_ok=False)
     with pytest.raises(guard.GuardError, match="exited before"):
-        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
 
 
 def test_guard_that_cannot_start_is_reported(fake):
     fake(run_ok=False)
     with pytest.raises(guard.GuardError, match="did not start"):
-        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", daemon=daemons.lanes())
 
 
 def test_egress_network_is_created_when_needed(fake):
     f = fake(inspect_ok=False)
-    guard.ensure_egress_network()
+    guard.ensure_egress_network(daemon=daemons.lanes())
     assert ["network", "create", "knight-egress"] in [dockerargv.args(c) for c in f.calls]
 
 
 def test_drop_all_tells_every_guard(fake, real_drop_all):
     f = fake()
-    assert guard.drop_all("lab-001") == ["g1", "g2"]
+    assert guard.drop_all("lab-001", daemon=daemons.lanes()) == ["g1", "g2"]
     execs = [dockerargv.split(c)[2] for c in f.calls if dockerargv.sub(c) == "exec"]
     assert [e[0] for e in execs] == ["g1", "g2"] and all(e[-1] == "drop" for e in execs)
 
 
 def test_no_docker(monkeypatch, real_drop_all):
-    monkeypatch.setattr(guard.shutil, "which", lambda n: None)
-    assert guard.drop_all("lab-001") == []
-    with pytest.raises(guard.GuardError):
-        guard.ensure_image()
+    # No docker command line is a daemon Knight cannot reach, not an empty list of guards: the halt decides what to
+    # record when it cannot reach one.
+    monkeypatch.setattr(shutil, "which", lambda n: None)
+    with pytest.raises(daemons.DaemonError, match="not on PATH"):
+        guard.drop_all("lab-001", daemon=daemons.lanes())
+    with pytest.raises(daemons.DaemonError, match="not on PATH"):
+        guard.ensure_image(daemon=daemons.lanes())
 
 
 # --- the real thing --------------------------------------------------------------
@@ -122,8 +125,8 @@ def test_real_guard_allows_only_the_approved_address():
 
     lab.up()
     eng = livelab.engagement("guard")
-    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
-    name = guard.start(address, "knight-lab", f"knight-test-guard-{eng}", "g", eng)
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
+    name = guard.start(address, "knight-lab", f"knight-test-guard-{eng}", "g", eng, daemon=daemons.lanes())
     try:
         assert "3000/tcp open" in _scan(name, address, "3000")
         gateway = address.rsplit(".", 1)[0] + ".1"
@@ -134,10 +137,10 @@ def test_real_guard_allows_only_the_approved_address():
             capture_output=True, text=True, check=False,
         )
         assert tamper.returncode != 0
-        assert len(guard.drop_all(eng)) == 1
+        assert len(guard.drop_all(eng, daemon=daemons.lanes())) == 1
         assert "3000/tcp open" not in _scan(name, address, "3000")  # dropped on halt
     finally:
-        guard.stop(name)
+        guard.stop(name, daemon=daemons.lanes())
 
 
 @live
@@ -148,25 +151,25 @@ def test_real_guard_pinned_to_one_port_drops_every_other_port_on_the_address():
 
     lab.up()
     eng = livelab.engagement("guard-port")
-    address = run.resolve(__import__("knight.profile", fromlist=["load"]).load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
-    other = guard.start(address, "knight-lab", f"knight-test-guard-other-{eng}", "g", eng, port=3001)
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
+    other = guard.start(address, "knight-lab", f"knight-test-guard-other-{eng}", "g", eng, port=3001, daemon=daemons.lanes())
     try:
         assert "3000/tcp open" not in _scan(other, address, "3000")
     finally:
-        guard.stop(other)
-    pinned = guard.start(address, "knight-lab", f"knight-test-guard-pinned-{eng}", "g", eng, port=3000)
+        guard.stop(other, daemon=daemons.lanes())
+    pinned = guard.start(address, "knight-lab", f"knight-test-guard-pinned-{eng}", "g", eng, port=3000, daemon=daemons.lanes())
     try:
         assert "3000/tcp open" in _scan(pinned, address, "3000")
     finally:
-        guard.stop(pinned)
+        guard.stop(pinned, daemon=daemons.lanes())
 
 
 def test_guard_passes_the_port_only_when_one_is_given(fake):
     fake = fake()
-    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "web", port=3000)
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "web", port=3000, daemon=daemons.lanes())
     assert next(c for c in fake.calls if dockerargv.sub(c) == "run")[-2:] == ["172.18.0.2", "3000"]
     fake.calls.clear()
-    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout")
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
     assert next(c for c in fake.calls if dockerargv.sub(c) == "run")[-1] == "172.18.0.2"
 
 
@@ -191,24 +194,24 @@ def _lookup(network, name="example.com"):
 
 @live
 def test_real_guard_on_the_egress_network_blocks_dns():
-    guard.ensure_image()
-    guard.ensure_egress_network()
+    guard.ensure_image(daemon=daemons.lanes())
+    guard.ensure_egress_network(daemon=daemons.lanes())
     control = _lookup(guard.EGRESS_NETWORK)
     if control.returncode != 0:
         pytest.skip(f"Docker cannot resolve external names here even without a guard: {control.stdout.strip()[-200:]}")
     eng = livelab.engagement("dns")
-    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, f"knight-test-dns-guard-{eng}", "g", eng)
+    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, f"knight-test-dns-guard-{eng}", "g", eng, daemon=daemons.lanes())
     try:
         blocked = _lookup(f"container:{name}")
         assert blocked.returncode != 0, blocked.stdout
         assert "Address" not in blocked.stdout.split("example.com", 1)[-1]
     finally:
-        guard.stop(name)
+        guard.stop(name, daemon=daemons.lanes())
 
 
 def test_a_guard_given_its_image_and_a_ready_network_checks_neither(fake, monkeypatch):
     f = fake()
-    monkeypatch.setattr(guard, "ensure_image", lambda: pytest.fail("the guard image was checked a second time"))
-    guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", image="knight-guard:given", network_ready=True)
+    monkeypatch.setattr(guard, "ensure_image", lambda **_: pytest.fail("the guard image was checked a second time"))
+    guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", image="knight-guard:given", network_ready=True, daemon=daemons.lanes())
     assert not any(dockerargv.args(c)[:2] == ["network", "inspect"] for c in f.calls)
     assert next(c for c in f.calls if dockerargv.sub(c) == "run")[-2:] == ["knight-guard:given", "192.0.2.10"]

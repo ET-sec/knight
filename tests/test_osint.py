@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import audit, cli, credential, dispatch, gate, graph, osint, osint_parse, parse, profile, run, scope
+from knight import audit, cli, credential, daemons, dispatch, gate, graph, osint, osint_parse, parse, profile, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -369,7 +369,7 @@ class Fetcher:
         # The port each guard was told to open, in start order; None would mean every port and protocol.
         self.guard_ports = []
 
-    def container(self, cmd, name, timeout):
+    def container(self, cmd, name, timeout, **_):
         self.cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, self.outputs.pop(0), b"")
 
@@ -400,11 +400,11 @@ def verified(signed, **osint_changes):
 def box(monkeypatch):
     fake = Fetcher([])
     monkeypatch.setattr(osint.container, "_container", fake.container)
-    monkeypatch.setattr(osint.run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
-    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, lane)) or fake.guard_ports.append(port) or name)
-    monkeypatch.setattr(osint.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
-    monkeypatch.setattr(osint.guard, "ensure_image", lambda: "knight-guard:test")
-    monkeypatch.setattr("knight.images.ensure", lambda name, root=None: f"knight-{name}:test")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
+    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: fake.guards.append((address, network, lane)) or fake.guard_ports.append(port) or name)
+    monkeypatch.setattr(osint.guard, "stop", lambda name, **_: fake.guards.append(("stopped", name)))
+    monkeypatch.setattr(osint.guard, "ensure_image", lambda **_: "knight-guard:test")
+    monkeypatch.setattr("knight.images.ensure", lambda name, root=None, **_: f"knight-{name}:test")
     fake.sleeps = []
     return fake
 
@@ -641,7 +641,7 @@ def test_parser_refusal_writes_no_record(signed, box):
 def test_halt_stops_the_lookup_before_the_fetch(signed, box, monkeypatch):
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
     audit.halt("lab-001", "test", "tester")
     result = go(box, call(), verified(signed))
     assert result.status == "refused" and box.cmds == []
@@ -962,7 +962,7 @@ def test_the_fetcher_cuts_a_dripping_reply_off_at_its_deadline_and_keeps_what_ar
 
 @needs_opa
 def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, box, monkeypatch):
-    def killed(cmd, name, timeout):
+    def killed(cmd, name, timeout, **_):
         box.cmds.append(cmd)
         raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
 
@@ -997,7 +997,7 @@ def test_concurrent_lookups_wait_their_turn(signed, box, monkeypatch):
     import threading
     import time
 
-    def slow(cmd, name, timeout):
+    def slow(cmd, name, timeout, **_):
         box.cmds.append(cmd)
         time.sleep(0.3)
         return subprocess.CompletedProcess(cmd, 0, envelope("certificates for %.example.com", b"[]"), b"")
@@ -1170,7 +1170,7 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch)
 
     parity.freeze(monkeypatch, osint, audit, run)
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "o3" and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(osint.guard, "start", guards.start)
@@ -1178,7 +1178,7 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch)
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     results = [go(box, call(run_id="o1"), verified(signed))]
 
-    def killed(cmd, name, timeout):
+    def killed(cmd, name, timeout, **_):
         box.cmds.append(cmd)
         raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
 
@@ -1202,7 +1202,7 @@ def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(sig
     monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     assert go(box, call(), verified(signed)).status == "done"
-    assert started == [{"port": 443, "image": "knight-guard:test", "network_ready": False}]
+    assert started == [{"port": 443, "image": "knight-guard:test", "network_ready": False, "daemon": daemons.lanes()}]
 
 
 # --- The osint guard opens only TCP 443 -----------------------------------------
@@ -1410,10 +1410,10 @@ def test_a_halt_while_the_fetch_runs_keeps_the_queries_and_no_facts(signed, box,
     # and kept as facts and the lookup read as done, so a halted engagement gained facts after its kill switch.
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
     body = fixture("crtsh_example.json")
 
-    def halted_mid_fetch(cmd, name, timeout):
+    def halted_mid_fetch(cmd, name, timeout, **_):
         box.cmds.append(cmd)
         audit.halt("lab-001", "drill", "tester")
         return subprocess.CompletedProcess(cmd, 137, crtsh_reply(body), b"")
@@ -1553,3 +1553,22 @@ def test_a_lookup_the_gate_refuses_carries_the_gates_verdicts(signed, box, monke
     carried = {k: getattr(result, k, None) for k in ("gate_refused", "stop_lane", "run_wide")}
     assert result.status == "refused" and carried == {"gate_refused": True, "stop_lane": stop_lane, "run_wide": run_wide}
     assert box.cmds == [] and "resolved" not in box.__dict__
+
+
+# --- Every docker command names its daemon ----------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_a_lookup_whose_daemon_cannot_be_named_fails_with_its_query_recorded(signed, box, monkeypatch):
+    # The lane reached the backend outside its refusal, so a daemon Knight could not name ended the lookup with a
+    # traceback and no osint_query entry, though every query is recorded (decision 0018 item 9).
+    def broken(path=None):
+        raise daemons.DaemonError("`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor")
+
+    monkeypatch.setattr(daemons, "lanes", broken)
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.reasons == ["`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor"]
+    q = entries(osint.QUERY)[-1]
+    assert q["status"] == "failed" and q["reasons"] == result.reasons and q["sent"] is False
+    assert box.cmds == [] and box.guards == []

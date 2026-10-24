@@ -9,7 +9,7 @@ import yaml
 
 import dockerargv
 import livelab
-from knight import approval, audit, cli, doctor, profile, run, scope
+from knight import approval, audit, cli, daemons, doctor, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -49,7 +49,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     from knight import guard
 
-    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
     return tmp_path / "home"
 
 
@@ -98,19 +98,20 @@ def docker(monkeypatch):
     fake = FakeDocker()
     fake.guards = []
     fake.guard_lanes = []
-    monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
     fake.guard_ports = []
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
-    monkeypatch.setattr(run.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
-    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: None)
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
+    monkeypatch.setattr(run.guard, "stop", lambda name, **_: fake.guards.append(("stopped", name)))
+    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: None)
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
-    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
-    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     # nmap and naabu are built from folders in the repository; here no image is built at all.
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
 
-    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
+    # The lab's subnets, as the call's daemon would report them for a lab address.
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     return fake
 
 
@@ -351,12 +352,16 @@ def test_same_address_reads_mapped_and_written_forms():
     assert not run.same_address(None, "172.18.0.2")
 
 
-def test_network_choice(monkeypatch):
-    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
-    assert run.network_for("Juice-Shop.lab.test.") == "knight-lab"
-    assert run.network_for("172.18.0.9") == "knight-lab"
-    assert run.network_for("10.20.0.5") == "knight-egress"
-    assert run.network_for("example.com") == "knight-egress"
+def test_network_choice():
+    # A lab address is one inside the lab network's subnets on the call's own backend.
+    class Box:
+        def lab_subnets(self):
+            return [run.ipaddress.ip_network("172.18.0.0/16")]
+
+    assert run.network_for("Juice-Shop.lab.test.", Box()) == "knight-lab"
+    assert run.network_for("172.18.0.9", Box()) == "knight-lab"
+    assert run.network_for("10.20.0.5", Box()) == "knight-egress"
+    assert run.network_for("example.com", Box()) == "knight-egress"
 
 
 @needs_opa
@@ -415,13 +420,13 @@ def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
 
 @needs_opa
 def test_a_hung_tool_is_killed(verified, home, monkeypatch):
-    monkeypatch.setattr(run.shutil, "which", only_docker)
-    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
-    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    monkeypatch.setattr(shutil, "which", only_docker)
+    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: a[2])
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     stopped = []
-    monkeypatch.setattr(run.guard, "stop", stopped.append)
+    monkeypatch.setattr(run.guard, "stop", lambda name, **_: stopped.append(name))
     killed = []
 
     def fake(cmd, **kwargs):
@@ -589,7 +594,7 @@ def test_unsafe_engagement_or_run_ids_are_refused(verified, home):
 def test_containers_carry_the_engagement_label(verified, home, docker):
     from knight import profile as prof_mod
 
-    cmd = run.container.container_argv(prof_mod.load("scout", "nmap"), ["nmap", "-n"], "knight-lab", "n", "r1", "lab-001")
+    cmd = run.container.container_argv(prof_mod.load("scout", "nmap"), ["nmap", "-n"], "knight-lab", "n", "r1", "lab-001", image="knight-nmap:test", daemon=daemons.lanes())
     assert "knight.engagement=lab-001" in cmd
 
 
@@ -797,9 +802,9 @@ def test_a_parser_refusal_is_its_own_kind_of_failure(verified, home, docker):
 def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verified, home, docker, monkeypatch, raised, kind):
     real = run.container._capture
 
-    def boom(cmd, name, timeout):
+    def boom(cmd, name, timeout, **kwargs):
         if "-sL" in cmd:  # the name lookup before the tool still answers
-            return real(cmd, name, timeout)
+            return real(cmd, name, timeout, **kwargs)
         raise raised
 
     monkeypatch.setattr(run.container, "_capture", boom)
@@ -850,15 +855,15 @@ def test_one_call_makes_the_guard_image_and_the_egress_network_ready_once(verifi
     # The guard image is made ready before any claim and the guard starts from that tag; the resolve step makes
     # the egress network exist, so the guard does not check it a second time.
     ensured = []
-    monkeypatch.setattr(run.guard, "ensure_image", lambda: ensured.append("image") or "knight-guard:test")
-    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda: ensured.append("network"))
-    monkeypatch.setattr(run, "network_for", lambda target: run.guard.EGRESS_NETWORK)
+    monkeypatch.setattr(run.guard, "ensure_image", lambda **_: ensured.append("image") or "knight-guard:test")
+    monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: ensured.append("network"))
+    monkeypatch.setattr(run, "network_for", lambda target, box: run.guard.EGRESS_NETWORK)
     started = []
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: started.append(k) or a[2])
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert ensured == ["image", "network"]
-    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": True}]
+    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": True, "daemon": daemons.lanes()}]
 
 
 @needs_opa
@@ -875,6 +880,9 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
 
         def guard_image(self):
             return "guard-img"
+
+        def lab_subnets(self):
+            return []
 
         def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
             self.runs.append((argv[0], image, isolation, timeout))
@@ -895,3 +903,43 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), None),
     ]
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
+
+
+# --- Every docker command names its daemon ------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_a_kill_at_the_timeout_goes_to_the_daemon_the_tool_ran_on(verified, home, docker, monkeypatch):
+    # The kill rebuilt its command from the run's first word, `[cmd[0], "kill", name]`, so a daemon flag on the run
+    # was dropped and a tool on another daemon outlived its timeout while the kill went to the shell's daemon.
+    real = docker.__call__
+
+    def hangs(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "run" and "-sL" not in cmd:
+            docker.calls.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", hangs)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.reasons == [f"tool did not finish in {profile.load('scout', 'nmap').timeout_seconds} seconds and was killed"]
+    (tool,) = [c for c in docker.calls if dockerargv.sub(c) == "run" and "-sL" not in c]
+    (kill,) = [c for c in docker.calls if dockerargv.sub(c) == "kill"]
+    name = tool[tool.index("--name") + 1]
+    assert kill == ["/usr/bin/docker", "--host", "unix:///knight-test/docker.sock", "kill", name]
+    assert dockerargv.split(tool)[0] == dockerargv.split(kill)[0]
+
+
+@needs_opa
+def test_a_call_whose_daemon_cannot_be_named_is_refused_with_a_record(verified, home, docker, monkeypatch):
+    # A knight.toml Knight cannot read, or no docker command line, refuses the call before any image, claim or
+    # container, with the reason in its record, rather than a traceback or a run on the shell's daemon.
+    def broken(path=None):
+        raise daemons.DaemonError("knight.toml [docker] holds unknown keys ['host']; it takes ['context']")
+
+    monkeypatch.setattr(daemons, "lanes", broken)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["knight.toml [docker] holds unknown keys ['host']; it takes ['context']"]
+    assert json.loads(result.record.read_text())["reasons"] == result.reasons
+    assert docker.calls == [] and docker.guards == []

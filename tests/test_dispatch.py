@@ -283,7 +283,7 @@ def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     class Proc:
         stdout = ""
 
-    monkeypatch.setattr(container.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
     audit.stop_containers("lab-001", "scout")
     audit.stop_containers("lab-001")
@@ -385,7 +385,7 @@ def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(real_sto
     class Proc:
         stdout = ""
 
-    monkeypatch.setattr(container.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
     audit.stop_containers("lab-001", "")
     assert seen[0][-2:] == ["--filter", "label=knight.lane="]
@@ -610,7 +610,7 @@ def halts(monkeypatch):
 
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
 
 
 def test_an_osint_call_goes_to_the_osint_lane_with_the_run_stops(monkeypatch, home, halts):

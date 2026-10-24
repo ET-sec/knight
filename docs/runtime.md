@@ -101,7 +101,7 @@ Every Docker call to `knight-re` runs with only `PATH`, `HOME` and a `DOCKER_CON
 
 - Start, stop and change `knight-re` only through `vm/knight-re.sh`. Edit `vm/knight-re.yaml`, review the diff, then `update`.
 - Never open an interactive `limactl shell knight-re` and never `limactl copy` from it. Both run outside the profile: guest bytes reach the terminal raw (escape sequences, and an OSC 52 query can read the Mac's clipboard through some terminals), and `copy` recreates guest symlinks on the Mac. Artifacts leave the VM only as framed, hashed output.
-- Never `docker build`, `docker login` or a registry pull against `knight-re`'s socket from a shell that has registry credentials. Knight's own calls carry an empty `DOCKER_CONFIG` and no Docker variables; BuildKit fetches whatever token URL a hostile registry names, so builds wait for the bake path.
+- Never `docker build`, `docker login` or a registry pull against `knight-re`'s socket from a shell that has registry credentials. Knight's own calls carry an empty `DOCKER_CONFIG` and no Docker variables; BuildKit fetches whatever token URL a hostile registry names, so builds wait for the bake path, and Knight refuses to build an image on `knight-re` until then.
 - Stop `knight-re` before unplugging the external drive (`vm/knight-re.sh stop`, then `cyberlab close`).
 
 ## 8. Found by live probes, 2026-10-23

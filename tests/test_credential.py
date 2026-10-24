@@ -18,7 +18,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(audit, "stop_containers", lambda e: [])
-    monkeypatch.setattr(guard, "drop_all", lambda e: [])
+    monkeypatch.setattr(guard, "drop_all", lambda e, **_: [])
     return tmp_path / "home"
 
 

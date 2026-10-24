@@ -66,7 +66,8 @@ class GuardLog:
             self.on_start(got)
         return got["name"]
 
-    def stop(self, name: str) -> None:
+    def stop(self, name: str, **_: Any) -> None:
+        # The daemon the guard runs on is the backend's, the same for every call here, so it is not kept.
         self.events.append({"stop": name})
 
 

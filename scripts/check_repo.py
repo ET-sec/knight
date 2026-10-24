@@ -9,6 +9,7 @@ python scripts/check_repo.py --record-renders
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.util
 import datetime as dt
 import hashlib
@@ -610,6 +611,31 @@ def check_workflows(errors: list[str]) -> None:
                 errors.append(f"{rel(path)}:{n}: '{m.group(1)}' is not pinned to a commit SHA")
 
 
+def check_docker_calls(errors: list[str]) -> None:
+    """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
+
+    A command built anywhere else would reach whatever daemon the shell names. This finds a lookup of the docker
+    binary and a list or tuple that starts with "docker"; a command rebuilt from another's first word is left to
+    tests/test_daemons.py, which watches every command a call sends.
+    """
+    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+        if path.name == "daemons.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for line in sorted({node.lineno for node in ast.walk(tree) if _runs_docker(node)}):
+            errors.append(f"{rel(path)}:{line}: runs docker outside src/knight/daemons.py; build the command with a Daemon so the daemon is named (docs/research/06-build-review.md)")
+
+
+def _runs_docker(node: ast.AST) -> bool:
+    def docker(value: ast.AST) -> bool:
+        return isinstance(value, ast.Constant) and value.value == "docker"
+
+    if isinstance(node, ast.Call) and node.args and docker(node.args[0]):
+        func = node.func
+        return (isinstance(func, ast.Attribute) and func.attr == "which") or (isinstance(func, ast.Name) and func.id == "which")
+    return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
+
+
 def check_pins(errors: list[str]) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
     every release binary a workflow downloads is checked by SHA-256, and every build folder is one
@@ -643,6 +669,7 @@ def main() -> int:
     check_models(errors)
     check_benchmark_suites(warnings)
     check_workflows(errors)
+    check_docker_calls(errors)
     check_pins(errors)
     for w in warnings:
         print("warning:", w)

@@ -1,0 +1,359 @@
+"""Every docker command Knight runs names its daemon with --host, and the lanes daemon comes from the operator's knight.toml.
+
+At first no docker command named a daemon, so
+each went to whatever daemon the shell picked through DOCKER_HOST,
+DOCKER_CONTEXT or the config's current context. A halt, a lane stop or a
+timeout kill then reached that daemon, not the one the call's containers ran
+on, and COMPOSE_PROFILES or BUILDX_BUILDER in the shell changed what the lab
+started and where images were built. src/knight/daemons.py now builds every
+docker command as `docker --host <socket> <subcommand> ...` with the shell's
+Docker variables stripped. tests/conftest.py names the lanes daemon
+unix:///knight-test/docker.sock for every unit test.
+
+The two tests that drive every path go through public entry points only,
+so they ran against the code before the change and failed on their
+assertions, not on a missing name.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import dockerargv
+from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, tools
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+HOST = "unix:///knight-test/docker.sock"
+needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+REAL_RUN = subprocess.run
+REAL_POPEN = subprocess.Popen
+REAL_WHICH = shutil.which
+# Every kind of docker command Knight sends, so a path that stopped reaching the fake would show as a missing one.
+SUBCOMMANDS = {"build", "compose", "exec", "image", "info", "inspect", "kill", "logs", "network", "ps", "rm", "run"}
+SCAN = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
+ADDRESS = b'<address addr="172.18.0.2" addrtype="ipv4"/>'
+NMAP_XML = b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port></ports></host></nmaprun>'
+# A global unicast IPv6 address stands in for crt.sh's (tests/test_osint.py says why).
+PUBLIC = "2606:2800:220:1::1"
+
+
+class Container:
+    """What subprocess.Popen hands the bounded reader for one tool container."""
+
+    def __init__(self, cmd, out: bytes, hang: bool) -> None:
+        self.args = cmd
+        self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(b"")
+        self.hang = hang
+
+    def wait(self, timeout=None):
+        if self.hang:
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return 0
+
+    def kill(self) -> None:
+        pass
+
+
+class FakeDaemon:
+    """Answers every docker command, through subprocess.run and subprocess.Popen, and keeps each with the environment it was given.
+
+    Anything that is not a docker command (the gate's opa call) runs for real. `env` is None when a command was
+    started with no environment of its own, which hands the docker command line the shell's whole environment.
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[list[str], dict | None]] = []
+        self.logs_asked: set[str] = set()
+
+    def run(self, cmd, **kwargs):
+        if Path(str(cmd[0])).name != "docker":
+            return REAL_RUN(cmd, **kwargs)
+        self.calls.append((list(cmd), kwargs.get("env")))
+        args = dockerargv.args(cmd)
+        code, out = 0, ""
+        if args[:2] in (["image", "inspect"], ["network", "inspect"]):
+            # No image and no egress network yet, so each is built or created.
+            code = 1
+        elif args[0] == "info":
+            out = '["name=rootless"]' if "{{json .SecurityOptions}}" in args else json.dumps({"ServerVersion": "28.5.1"})
+        elif args[0] == "logs":
+            # A guard reports ready on the second look, so the start loop also asks whether it is still there.
+            out = "ready\n" if args[-1] in self.logs_asked else ""
+            self.logs_asked.add(args[-1])
+        elif args[0] == "ps":
+            out = "abc\n"
+        elif args[0] == "run":
+            out = "guard\n"
+        if not kwargs.get("text"):
+            out = out.encode()
+        return subprocess.CompletedProcess(cmd, code, out, "" if kwargs.get("text") else b"")
+
+    def popen(self, cmd, **kwargs):
+        if Path(str(cmd[0])).name != "docker":
+            return REAL_POPEN(cmd, **kwargs)
+        self.calls.append((list(cmd), kwargs.get("env")))
+        if "-sL" in cmd:
+            return Container(cmd, ADDRESS, False)
+        if "/opt/knight/fetch.py" in cmd:
+            body = (ROOT / "tests" / "fixtures" / "osint" / "crtsh_example.json").read_bytes()
+            doc = {"question": "certificates for %.example.com", "method": "GET", "path": "/", "started": "2026-10-16T00:00:00.000000Z", "status": 200, "request_bytes": 120, "response_bytes": len(body), "body_b64": base64.b64encode(body).decode()}
+            return Container(cmd, (json.dumps(doc) + "\n").encode(), False)
+        if "knight.run=flood" in cmd:
+            return Container(cmd, b"x" * (128 * 1024), False)
+        return Container(cmd, NMAP_XML, "knight.run=hang" in cmd)
+
+
+@pytest.fixture
+def verified(tmp_path):
+    path = tmp_path / "lab.yaml"
+    shutil.copy(EXAMPLE, path)
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), public
+
+
+def drive(monkeypatch, verified) -> FakeDaemon:
+    """Send every kind of docker command Knight sends, through the public entry points, and keep what reached the fake.
+
+    Three scans (one that finishes, one Knight kills at its timeout, one killed for output over the cap), a crt.sh
+    lookup, knight tools build, the lab's up, status and down, doctor's two daemon checks and a halt, with the guard,
+    the backend and the halt's sweeps left real (the caller asks for real_stop_containers and real_drop_all).
+    """
+    fake = FakeDaemon()
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+    monkeypatch.setattr(subprocess, "run", fake.run)
+    monkeypatch.setattr(subprocess, "Popen", fake.popen)
+    monkeypatch.setattr(container, "MAX_OUTPUT", 64 * 1024)
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    doc, public = verified
+    results = [run.execute(dict(SCAN, run_id=r), doc, public) for r in ("r1", "hang", "flood")]
+    assert [r.status for r in results] == ["done", "failed", "failed"], [r.reasons for r in results]
+    lookup = {"engagement": "lab-001", "run_id": "o1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"}
+    found = osint.execute(lookup, doc, resolver=lambda host: PUBLIC, sleep=lambda seconds: None)
+    assert found.status == "done", found.reasons
+    tools.build()
+    lab.up()
+    lab.status()
+    lab.down()
+    doctor.docker()
+    doctor.rootless()
+    audit.halt("lab-001", "drill", "tester")
+    return fake
+
+
+# --- every docker command names its daemon ----------------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_every_docker_command_names_its_daemon_before_the_subcommand(verified, monkeypatch, real_stop_containers, real_drop_all):
+    # Without the flag each command reached the shell's daemon: a halt from a shell on Docker Desktop never reached a
+    # container on another daemon, and a kill by name at the timeout went wherever the shell pointed.
+    fake = drive(monkeypatch, verified)
+    sent = [cmd for cmd, _ in fake.calls]
+    for cmd in sent:
+        assert cmd[1:3] == ["--host", HOST], cmd
+        assert cmd[3] in SUBCOMMANDS, cmd
+    assert {cmd[3] for cmd in sent} == SUBCOMMANDS
+
+
+@needs_opa
+def test_docker_host_and_docker_context_never_reach_a_docker_command(verified, monkeypatch, tmp_path, real_stop_containers, real_drop_all):
+    # --host already beats DOCKER_HOST and DOCKER_CONTEXT; stripping them too means no variable can pick the daemon,
+    # and COMPOSE_PROFILES or BUILDX_BUILDER cannot start the lab's hostile services or send a build elsewhere.
+    # DOCKER_CONFIG stays: it holds the operator's compose and buildx plugins.
+    shell = {"DOCKER_HOST": "unix:///nonexistent.sock", "DOCKER_CONTEXT": "elsewhere", "DOCKER_API_VERSION": "1.12",
+             "COMPOSE_PROFILES": "injection", "BUILDX_BUILDER": "elsewhere", "BUILDKIT_PROGRESS": "plain"}
+    for name, value in shell.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "docker-config"))
+    fake = drive(monkeypatch, verified)
+    assert fake.calls
+    for cmd, env in fake.calls:
+        # No environment of its own would hand the command the shell's, every variable above included.
+        assert env is not None, cmd
+        assert not set(shell) & set(env), cmd
+        assert env["DOCKER_CONFIG"] == str(tmp_path / "docker-config"), cmd
+
+
+# --- the lanes daemon, from the operator's knight.toml ------------------------------------
+
+
+class Inspect:
+    """Answers `docker context inspect` with one context, and keeps each argv with its environment."""
+
+    def __init__(self, name="desktop-linux", host="unix:///run/knight-test/desktop.sock", code=0, stderr=""):
+        self.reply = json.dumps({"Name": name, "Metadata": {}, "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": False}}})
+        self.code, self.stderr = code, stderr
+        self.calls: list[tuple[list[str], dict | None]] = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append((list(cmd), kwargs.get("env")))
+        assert dockerargv.args(cmd)[:2] == ["context", "inspect"], cmd
+        return subprocess.CompletedProcess(cmd, self.code, self.reply if self.code == 0 else "", self.stderr)
+
+
+@pytest.fixture
+def operator(monkeypatch, real_lanes):
+    """The operator's knight.toml, written by each test, and a docker command line that answers context inspect."""
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+
+    def write(text: str | None, inspect: Inspect | None = None) -> Inspect:
+        if text is not None:
+            daemons.config_path().parent.mkdir(parents=True, exist_ok=True)
+            daemons.config_path().write_text(text)
+        inspect = inspect or Inspect()
+        monkeypatch.setattr(subprocess, "run", inspect)
+        return inspect
+
+    return write
+
+
+def test_the_lanes_context_comes_from_the_operators_knight_toml(operator, monkeypatch, tmp_path):
+    # The daemon is a fact about one machine, so it is the operator's setting, turned into its socket once per call.
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent.sock")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path / "docker-config"))
+    inspect = operator('mode = "solo"\n\n[docker]\ncontext = "desktop-linux"\n')
+    lanes = daemons.lanes()
+    assert lanes == daemons.Daemon("desktop-linux", "unix:///run/knight-test/desktop.sock")
+    assert lanes.argv("ps") == ["/usr/bin/docker", "--host", "unix:///run/knight-test/desktop.sock", "ps"]
+    ((cmd, env),) = inspect.calls
+    assert cmd == ["/usr/bin/docker", "context", "inspect", "desktop-linux", "--format", "{{json .}}"]
+    # The named context is read from the operator's context store, with no shell variable in the way.
+    assert "DOCKER_HOST" not in env and env["DOCKER_CONFIG"] == str(tmp_path / "docker-config")
+
+
+def test_without_a_docker_table_the_command_lines_own_choice_is_pinned_for_the_call(operator, monkeypatch):
+    # A first run needs no settings file (decision 0006 wants a report in about 15 minutes), so the docker command
+    # line's current context is read once, the way a docker command typed in this shell would pick it, and every
+    # command of the call then names it.
+    monkeypatch.setenv("DOCKER_CONTEXT", "colima")
+    inspect = operator(None, Inspect("colima", "unix:///run/knight-test/colima.sock"))
+    assert daemons.lanes() == daemons.Daemon("colima", "unix:///run/knight-test/colima.sock")
+    ((cmd, env),) = inspect.calls
+    assert cmd == ["/usr/bin/docker", "context", "inspect", "--format", "{{json .}}"]
+    assert env["DOCKER_CONTEXT"] == "colima"
+    assert daemons.context_name() is None
+
+
+@pytest.mark.parametrize(("text", "message"), [
+    ('[docker]\ncontext = "a b"\n', r"\[docker\] context must be a docker context name \(letters, digits and \. _ \+ -\), not 'a b'$"),
+    ("[docker]\ncontext = 3\n", r"\[docker\] context must be a docker context name \(letters, digits and \. _ \+ -\), not 3$"),
+    ('[docker]\ncontext = "-x"\n', r"not '-x'$"),
+    ('[docker]\nhost = "unix:///var/run/docker.sock"\n', r"\[docker\] holds unknown keys \['host'\]; it takes \['context'\]$"),
+    ('docker = "desktop-linux"\n', r"\[docker\] must be a table holding context, not 'desktop-linux'$"),
+    ("[docker\n", r"^cannot read .*knight\.toml: "),
+])
+def test_a_bad_or_unknown_docker_key_is_refused(operator, text, message):
+    # Unknown keys are refused, never ignored (plan.py's rule), so a misspelt setting never falls back to the shell.
+    inspect = operator(text)
+    with pytest.raises(daemons.DaemonError, match=message):
+        daemons.lanes()
+    assert inspect.calls == []
+
+
+@pytest.mark.parametrize("host", ["tcp://10.0.0.5:2375", "ssh://ops@example.com", "npipe:////./pipe/docker_engine", ""])
+def test_a_context_that_is_not_a_local_socket_is_refused(operator, host):
+    # A daemon on another machine (the production host over ssh, a TCP socket) is never where a lane runs.
+    operator('[docker]\ncontext = "remote"\n', Inspect("remote", host))
+    with pytest.raises(daemons.DaemonError, match=r"^docker context 'remote' is not a unix:// socket; Knight reaches only local daemons$"):
+        daemons.lanes()
+    with pytest.raises(daemons.DaemonError, match="is not a unix:// socket"):
+        daemons.Daemon("remote", host)
+
+
+def test_a_context_the_docker_command_line_cannot_read_is_refused_with_its_words(operator):
+    operator('[docker]\ncontext = "gone"\n', Inspect(code=1, stderr="context \"gone\" does not exist\n"))
+    with pytest.raises(daemons.DaemonError, match=r"^cannot read docker context 'gone' named in .*knight\.toml: context \"gone\" does not exist$"):
+        daemons.lanes()
+
+
+def test_no_docker_command_line_is_refused_before_anything_runs(operator, monkeypatch):
+    inspect = operator('[docker]\ncontext = "desktop-linux"\n')
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
+    with pytest.raises(daemons.DaemonError, match=r"^`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor$"):
+        daemons.lanes()
+    assert inspect.calls == []
+
+
+# --- knight-re: derived from confine, never configured ---------------------------------------
+
+
+def test_knight_re_is_its_forwarded_socket_reached_with_the_placeholder_config(monkeypatch, tmp_path, real_knight_re):
+    # Decision 0020 point 4: every docker command to knight-re carries a DOCKER_CONFIG with one placeholder auth and
+    # no Docker variables; the socket is where Lima forwards it, under the one LIMA_HOME confine.py reads.
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path))
+    monkeypatch.setenv("DOCKER_HOST", "unix:///nonexistent.sock")
+    assert daemons.knight_re() is None
+    sock = tmp_path / "knight-re" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    re_daemon = daemons.knight_re()
+    assert re_daemon == daemons.Daemon("knight-re", f"unix://{sock}")
+    assert re_daemon.env() == confine.docker_env()
+    assert set(re_daemon.env()) == {"PATH", "HOME", "DOCKER_CONFIG"}
+
+
+def test_doctor_reads_knight_res_runtimes_through_its_daemon(monkeypatch, tmp_path):
+    # a bare `docker` once ran here; it now goes through the same Daemon a halt will use, flag and environment both.
+    re_daemon = daemons.Daemon("knight-re", f"unix://{tmp_path}/knight-re/sock/docker.sock")
+    monkeypatch.setattr(daemons, "knight_re", lambda: re_daemon)
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+    seen = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: seen.append((cmd, k.get("env"))) or subprocess.CompletedProcess(cmd, 0, '{"ServerVersion": "28.5.1"}', ""))
+    assert confine.docker_info() == {"ServerVersion": "28.5.1"}
+    assert seen == [(["/usr/bin/docker", "--host", re_daemon.host, "info", "--format", "{{json .}}"], confine.docker_env())]
+    monkeypatch.setattr(daemons, "knight_re", lambda: None)
+    with pytest.raises(confine.ConfineError, match="not answering on its forwarded socket"):
+        confine.docker_info()
+
+
+def test_an_image_build_on_knight_re_is_refused_until_the_bake_path(monkeypatch):
+    # BuildKit fetches whatever token URL a hostile registry names (docs/runtime.md section 7), so
+    # nothing is built on knight-re until slice 3.6's bake path; the refusal comes before any docker command.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    with pytest.raises(images.ImageError, match=r"^image builds on knight-re wait for the bake path \(slice 3\.6\); docs/runtime\.md section 7$"):
+        images.ensure("guard", daemon=daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock"))
+
+
+# --- a daemon Knight cannot name refuses the work --------------------------------------------
+
+
+def test_a_daemon_knight_cannot_name_ends_a_command_with_its_reason(monkeypatch, capsys):
+    def broken(path=None):
+        raise daemons.DaemonError("knight.toml [docker] holds unknown keys ['host']; it takes ['context']")
+
+    monkeypatch.setattr(daemons, "lanes", broken)
+    assert cli.main(["tools", "build"]) == 2
+    assert "refuse: knight.toml [docker] holds unknown keys ['host']" in capsys.readouterr().err
+
+
+def test_a_guard_error_ends_a_command_with_its_reason_not_a_traceback(monkeypatch, capsys):
+    # guard.GuardError was missing from the errors the command line reports, so one that reached it surfaced as a
+    # traceback instead of ending the command like every other Knight error.
+    def broken(root=None, **_):
+        raise run.guard.GuardError("cannot build the egress guard: no network")
+
+    monkeypatch.setattr(tools, "build", broken)
+    assert cli.main(["tools", "build"]) == 2
+    assert "refuse: cannot build the egress guard: no network" in capsys.readouterr().err
+
+
+def test_the_scrubbed_environment_keeps_everything_but_docker_variables(monkeypatch, tmp_path):
+    monkeypatch.setenv("DOCKER_TLS_VERIFY", "1")
+    monkeypatch.setenv("COMPOSE_FILE", "/elsewhere/compose.yaml")
+    monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path))
+    monkeypatch.setenv("KEEP_ME", "1")
+    env = daemons.Daemon("test", HOST).env()
+    assert env["KEEP_ME"] == "1" and env["DOCKER_CONFIG"] == str(tmp_path) and env["PATH"]
+    assert "DOCKER_TLS_VERIFY" not in env and "COMPOSE_FILE" not in env
+

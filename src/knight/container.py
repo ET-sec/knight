@@ -19,15 +19,18 @@ A spec with no allowed address runs the container straight on its network,
 with no guard. Only the resolve step does that today: a list scan that
 sends nothing to the target.
 
-One Docker backend serves one call. It makes the egress network exist once
-for that call, and the guard image the call made ready before any claim is
-the one its guard starts from, so neither is checked twice.
+One Docker backend serves one call, on one daemon (daemons.py): every
+docker command of the call names it with `--host`, the timeout kill and the
+kill for output over the cap included. It makes the egress network exist
+once for that call, and the guard image the call made ready before any
+claim is the one its guard starts from, so neither is checked twice. Images
+are built only here, on the daemon the call's containers run on.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import secrets
-import shutil
 import subprocess
 import threading
 import time
@@ -35,7 +38,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from knight import guard, profile
+from knight import daemons, guard, images, lab, profile
 
 MAX_OUTPUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
@@ -85,11 +88,15 @@ class Backend(Protocol):
     """A place to run tool containers. Docker is the only one."""
 
     def image(self, prof: profile.Profile) -> str:
-        """The tool's image, built or found. Raises images.ImageError or profile.ProfileError."""
+        """The tool's image, built or found. Raises images.ImageError, profile.ProfileError or daemons.DaemonError."""
         ...
 
     def guard_image(self) -> str:
-        """The egress guard's image, built or found. Raises guard.GuardError."""
+        """The egress guard's image, built or found. Raises guard.GuardError or daemons.DaemonError."""
+        ...
+
+    def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """The lab network's subnets on this backend, empty when it has no lab network."""
         ...
 
     def run(
@@ -106,28 +113,34 @@ class Backend(Protocol):
     ) -> Outcome:
         """Run one tool container under `isolation`.
 
-        Raises guard.GuardError when the guard does not come up, and RunError when the container could not
-        run or was killed at its timeout. `ran`, when given, is called as soon as the tool container is done,
-        whatever came of it, while the guard is still up.
+        Raises guard.GuardError when the guard does not come up, RunError when the container could not run or
+        was killed at its timeout, and daemons.DaemonError when no docker command line can be found. `ran`,
+        when given, is called as soon as the tool container is done, whatever came of it, while the guard is
+        still up.
         """
         ...
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
-        """Kill every running container labelled with this engagement, or with this engagement and lane."""
+        """Kill every running container labelled with this engagement, or with this engagement and lane.
+
+        Raises daemons.DaemonError when no docker command line can be found.
+        """
         ...
 
 
-def backend() -> Backend:
-    """The backend for one call."""
-    return Docker()
+def backend(daemon: daemons.Daemon | None = None) -> Backend:
+    """The backend for one call, on `daemon` or the lanes daemon, named once here so every command of the call reaches it."""
+    return Docker(daemon or daemons.lanes())
 
 
-def container_argv(prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None) -> list[str]:
-    docker = shutil.which("docker")
-    if docker is None:
-        raise RunError("`docker` is not on PATH")
-    cmd = [
-        docker, "run", "--rm", "--name", name,
+def container_argv(
+    prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
+) -> list[str]:
+    if not image:
+        # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
+        raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
+    cmd = daemon.argv(
+        "run", "--rm", "--name", name,
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
         "--label", f"knight.lane={lane}",
@@ -139,21 +152,23 @@ def container_argv(prof: profile.Profile, argv: list[str], network: str, name: s
         "--memory", str(prof.data.get("memory", "512m")),
         "--pids-limit", str(prof.data.get("pids", 128)),
         "--cpus", "1",
-    ]
+    )
     for cap in prof.data.get("capabilities") or []:
         cmd += ["--cap-add", cap]
     # The binary is the entrypoint and argv[1:] its arguments: no shell parses them.
-    return cmd + ["--entrypoint", prof.binary, image or prof.image, *argv[1:]]
+    return cmd + ["--entrypoint", prof.binary, image, *argv[1:]]
 
 
-def _capture(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
+def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], object], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
     """Run a container and read at most MAX_OUTPUT + 1 bytes of stdout and MAX_STDERR of stderr.
 
     A tool that writes more is killed as soon as it passes the limit, so a
     compromised or hostile tool cannot make Knight hold more than the caps in
-    memory. The extra byte lets the caller see that stdout went over.
+    memory. The extra byte lets the caller see that stdout went over. `kill`
+    kills the container by name on the daemon it runs on; rebuilding a kill
+    from `cmd` would drop the daemon flag and reach the shell's daemon.
     """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     killed = threading.Event()
 
     def read(stream: Any, limit: int, out: bytearray) -> None:
@@ -163,7 +178,7 @@ def _capture(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedPro
                 out.extend(chunk[:room])
             if len(chunk) > room and not killed.is_set():
                 killed.set()
-                subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
+                kill(name)
 
     out, err = bytearray(), bytearray()
     readers = [threading.Thread(target=read, args=(proc.stdout, MAX_OUTPUT + 1, out), daemon=True), threading.Thread(target=read, args=(proc.stderr, MAX_STDERR, err), daemon=True)]
@@ -179,30 +194,43 @@ def _capture(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedPro
     return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
 
 
-def _container(cmd: list[str], name: str, timeout: int) -> subprocess.CompletedProcess[bytes]:
+def _container(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], object], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
     try:
-        return _capture(cmd, name, timeout)
+        return _capture(cmd, name, timeout, kill=kill, env=env)
     except subprocess.TimeoutExpired as exc:
-        subprocess.run([cmd[0], "kill", name], capture_output=True, check=False)
+        kill(name)
         raise RunError(f"tool did not finish in {timeout} seconds and was killed") from exc
 
 
 class Docker:
-    """Containers on the local Docker engine, each tool behind a guard container of its own."""
+    """Containers on one local Docker daemon, each tool behind a guard container of its own."""
 
-    def __init__(self) -> None:
+    def __init__(self, daemon: daemons.Daemon) -> None:
+        self.daemon = daemon
         # Networks this call already made exist, so a guard on one does not check again.
         self._networks: set[str] = set()
 
     def image(self, prof: profile.Profile) -> str:
-        return prof.image
+        if "build" in prof.data:
+            return images.ensure(prof.data["build"], daemon=self.daemon)
+        return prof.data["image"]
 
     def guard_image(self) -> str:
-        return guard.ensure_image()
+        return guard.ensure_image(daemon=self.daemon)
+
+    def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        proc = subprocess.run(
+            self.daemon.argv("network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
+            capture_output=True, text=True, check=False, env=self.daemon.env(),
+        )
+        return [ipaddress.ip_network(s) for s in proc.stdout.split()] if proc.returncode == 0 else []
+
+    def _kill(self, name: str) -> None:
+        subprocess.run(self.daemon.argv("kill", name), capture_output=True, check=False, env=self.daemon.env())
 
     def _network(self, network: str) -> None:
         if network == guard.EGRESS_NETWORK and network not in self._networks:
-            guard.ensure_egress_network()
+            guard.ensure_egress_network(daemon=self.daemon)
             self._networks.add(network)
 
     def run(
@@ -221,8 +249,8 @@ class Docker:
         if isolation.allowed is None:
             self._network(isolation.network)
             name = name or f"knight-{secrets.token_hex(6)}"
-            cmd = container_argv(prof, argv, isolation.network, name, isolation.run_id, isolation.engagement, isolation.lane, image)
-            return Outcome(proc=_container(cmd, name, timeout))
+            cmd = container_argv(prof, argv, isolation.network, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
+            return Outcome(proc=_container(cmd, name, timeout, kill=self._kill, env=self.daemon.env()))
         why = stopped(False) if stopped else None
         if why:
             return Outcome(stopped=why)
@@ -230,36 +258,31 @@ class Docker:
         guard_name = f"{name}-guard"
         guard.start(
             isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
-            port=isolation.port, image=isolation.guard_image, network_ready=isolation.network in self._networks,
+            port=isolation.port, image=isolation.guard_image, network_ready=isolation.network in self._networks, daemon=self.daemon,
         )
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.
             why = stopped(True) if stopped else None
             if why:
                 return Outcome(stopped=why, guarded=True)
-            cmd = container_argv(prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image)
+            cmd = container_argv(prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
             started = time.monotonic()
             try:
-                proc = _container(cmd, name, timeout)
+                proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env())
             finally:
                 if ran:
                     ran()
         finally:
-            guard.stop(guard_name)
+            guard.stop(guard_name, daemon=self.daemon)
         return Outcome(proc=proc, guarded=True, seconds=round(time.monotonic() - started, 3))
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
-        docker = shutil.which("docker")
-        if docker is None:
-            return []
         filters = ["--filter", f"label=knight.engagement={engagement}"]
         if lane is not None:
             filters += ["--filter", f"label=knight.lane={lane}"]
-        found = subprocess.run(
-            [docker, "ps", "-q", *filters],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
+        env = self.daemon.env()
+        found = subprocess.run(self.daemon.argv("ps", "-q", *filters), capture_output=True, text=True, timeout=10, check=False, env=env)
         ids = found.stdout.split()
         if ids:
-            subprocess.run([docker, "kill", *ids], capture_output=True, timeout=10, check=False)
+            subprocess.run(self.daemon.argv("kill", *ids), capture_output=True, timeout=10, check=False, env=env)
         return ids

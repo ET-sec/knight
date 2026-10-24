@@ -6,15 +6,20 @@ network at juice-shop.lab.test:3000 and from nowhere else. The injection
 suite's hostile services (a lure, a decoy and a sink) sit in the compose
 profile `injection` and start only when asked for. These functions only
 drive `docker compose`; the compose file holds every setting.
+
+The lab runs on the lanes daemon (daemons.py), because tools reach it only
+by joining its network there. Compose runs with the shell's COMPOSE_
+variables stripped: COMPOSE_PROFILES=injection would otherwise start the
+hostile services on a plain `up`.
 """
 
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
+from knight import daemons
 from knight.gate import repo_root
 
 PROJECT = "knight-lab"
@@ -32,17 +37,13 @@ def compose_file(root: Path | None = None) -> Path:
 
 
 def _compose(*args: str, timeout: int = WAIT_SECONDS + 60, profile: str | None = None) -> subprocess.CompletedProcess[str]:
-    docker = shutil.which("docker")
-    if docker is None:
-        raise LabError("`docker` is not on PATH")
     try:
-        return subprocess.run(
-            [docker, "compose", "-p", PROJECT, "-f", str(compose_file()), *(["--profile", profile] if profile else []), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        daemon = daemons.lanes()
+        argv = daemon.argv("compose", "-p", PROJECT, "-f", str(compose_file()), *(["--profile", profile] if profile else []), *args)
+    except daemons.DaemonError as exc:
+        raise LabError(str(exc)) from exc
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise LabError(f"docker compose {args[0]} did not finish in {timeout} seconds") from exc
 

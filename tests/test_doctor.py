@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 
 import pytest
@@ -24,15 +25,15 @@ def test_missing_opa_fails(monkeypatch):
 
 def test_gate_tests_report_the_summary(monkeypatch):
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/opa")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30: proc("PASS: 121/121\n"))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("PASS: 121/121\n"))
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.OK, "PASS: 121/121")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30: proc("FAIL: 1/121\n", 1))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("FAIL: 1/121\n", 1))
     assert doctor.gate_tests().status == doctor.FAIL
 
 
 def test_docker_daemon_down_fails(monkeypatch):
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30: proc("", 1))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("", 1))
     assert doctor.docker().status == doctor.FAIL
     assert doctor.rootless().status == doctor.FAIL
 
@@ -49,8 +50,58 @@ def test_docker_missing_fails(monkeypatch):
 )
 def test_rootless_detection(monkeypatch, options, status):
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30: proc(json.dumps(options)))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(json.dumps(options)))
     assert doctor.rootless().status == status
+
+
+# --- The lanes daemon doctor checks ------------------------------------------
+# Each test below failed before its fix.
+
+
+def info(version):
+    return lambda argv, timeout=30, **_: proc(json.dumps({"ServerVersion": version}))
+
+
+@pytest.mark.parametrize(("version", "status"), [("25.0.5", doctor.FAIL), ("24.0.9", doctor.FAIL), ("unknown", doctor.FAIL), ("26.0.0", doctor.WARN), ("28.5.1", doctor.WARN)])
+def test_a_lanes_daemon_older_than_moby_26_fails(monkeypatch, version, status):
+    # The lab's internal network keeps a tool from forwarding DNS out through the daemon only since the
+    # CVE-2024-29018 fix, so an older engine fails; a version doctor cannot read fails too. A newer one only warns
+    # here because no [docker] table pins it.
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", info(version))
+    check = doctor.docker()
+    assert check.status == status, check
+    if status == doctor.FAIL:
+        assert "Docker Engine 26 or later" in check.detail and "CVE-2024-29018" in check.detail
+
+
+def test_without_a_docker_table_doctor_warns_and_names_the_daemon_calls_use(monkeypatch, home):
+    # A first run needs no settings file (decision 0006 wants a report in about 15 minutes), so calls still run on
+    # the docker command line's current context, pinned once per call; doctor says which daemon that is and how to
+    # pin it, so every shell reaches the same one.
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", info("28.5.1"))
+    check = doctor.docker()
+    assert check.status == doctor.WARN
+    assert check.detail.startswith("server 28.5.1 on test at unix:///knight-test/docker.sock, the docker command line's current context")
+    assert '[docker] context = "test"' in check.detail
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[docker]\ncontext = "test"\n')
+    assert doctor.docker() == doctor.Check("docker", doctor.OK, "server 28.5.1 on test at unix:///knight-test/docker.sock")
+
+
+def test_docker_variables_in_the_shell_warn(monkeypatch):
+    # Knight strips them from every docker command it runs, so the operator's own docker commands in this shell can
+    # reach another daemon, or start other services, than Knight's do.
+    for name in [k for k in os.environ if k.startswith(("DOCKER_", "BUILDX_", "BUILDKIT_", "COMPOSE_"))]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("DOCKER_CONFIG", "/tmp/docker-config")
+    assert doctor.docker_variables().status == doctor.OK
+    monkeypatch.setenv("DOCKER_HOST", "unix:///elsewhere.sock")
+    monkeypatch.setenv("COMPOSE_PROFILES", "injection")
+    check = doctor.docker_variables()
+    assert check.status == doctor.WARN
+    assert check.detail.startswith("COMPOSE_PROFILES, DOCKER_HOST set in this shell; Knight strips them from every docker command it runs")
 
 
 @pytest.mark.parametrize(
@@ -105,7 +156,7 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "docker", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
+    for name in ("python", "opa", "gate_tests", "docker", "docker_variables", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     assert [c.name for c in doctor.run_all()][-1] == "re_runtimes"
     assert doctor.run_all(tmp_path / "k")[-1].name == "signing key"

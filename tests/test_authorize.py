@@ -1131,16 +1131,16 @@ def lab(tmp_path, monkeypatch):
 
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     fake = FakeDocker()
-    monkeypatch.setattr(run.shutil, "which", only_docker)
+    monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: name)
-    monkeypatch.setattr(run.guard, "stop", lambda name: None)
-    monkeypatch.setattr(run.guard, "ensure_image", lambda: "knight-guard:test")
+    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: name)
+    monkeypatch.setattr(run.guard, "stop", lambda name, **_: None)
+    monkeypatch.setattr(run.guard, "ensure_image", lambda **_: "knight-guard:test")
     # nmap is built from a folder in the repository; here no image is built at all, where before the fake Docker
     # answered the image inspect and the build as if each were a scan.
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
-    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
-    monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", lambda self: [run.ipaddress.ip_network("172.18.0.0/16")])
     # The real gate and a batch's credential check the window, so they run at the time every World starts at.
     on_the_clock(monkeypatch, lambda: f.NOW)
     sc = lab_letter()

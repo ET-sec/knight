@@ -6,17 +6,19 @@ builds that folder with Docker the first time it is needed and tags it
 a changed Dockerfile, script or lock file always gives a new image and an old
 build is never reused by mistake. The folder pins its own base image by
 digest and its packages by hash; `knight tools build` builds every one ahead
-of time. The egress guard is built the same way.
+of time. The egress guard is built the same way. Each image is looked up and
+built on the daemon the caller names (daemons.py), the one its containers
+will run on; nothing is built on knight-re until slice 3.6's bake path.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
+from knight import daemons
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
@@ -57,20 +59,24 @@ def tag(name: str, root: Path | None = None) -> str:
     return f"knight-{name}:{source_sha256(name, root)[:16]}"
 
 
-def ensure(name: str, root: Path | None = None) -> str:
-    """The image tag for this folder, building it first if this machine does not have it."""
-    docker = shutil.which("docker")
-    if docker is None:
-        raise ImageError("`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor")
+def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
+    """The image tag for this folder, building it first if `daemon` does not have it.
+
+    Raises daemons.DaemonError when no docker command line can be found.
+    """
+    if daemon.name == daemons.KNIGHT_RE:
+        # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
+        raise ImageError("image builds on knight-re wait for the bake path (slice 3.6); docs/runtime.md section 7")
     full = source_sha256(name, root)
     wanted = f"knight-{name}:{full[:16]}"
     # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
     # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
     # Docker access is root on this machine, which the threat model treats as already compromised.
-    have = subprocess.run([docker, "image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted], capture_output=True, text=True, check=False)
+    env = daemon.env()
+    have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, check=False, env=env)
     if have.returncode != 0 or have.stdout.strip() != full:
         try:
-            built = subprocess.run([docker, "build", "-q", "--label", f"knight.src={full}", "-t", wanted, str(_folder(name, root))], capture_output=True, text=True, timeout=BUILD_SECONDS, check=False)
+            built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={full}", "-t", wanted, str(_folder(name, root))), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
         if built.returncode != 0:

@@ -24,7 +24,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     from knight import guard
 
-    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
     return tmp_path / "home"
 
 
@@ -133,7 +133,7 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
         calls.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "abc\ndef\n" if "ps" in cmd else "", "")
 
-    monkeypatch.setattr(container.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", fake)
     doc = audit.halt("lab-001", "drill", "tester")
     assert doc["containers_killed"][:2] == ["abc", "def"]
@@ -143,7 +143,7 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
 
 
 def test_halt_without_docker_still_blocks_new_calls(home, real_stop_containers, monkeypatch):
-    monkeypatch.setattr(container.shutil, "which", lambda n: None)
+    monkeypatch.setattr(shutil, "which", lambda n: None)
     assert audit.halt("lab-001", "drill", "tester")["containers_killed"] == []
     assert audit.halted("lab-001")
 
@@ -155,11 +155,11 @@ def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp
     seen = []
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(container.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
     with pytest.raises(pytest.fail.Exception, match=r"through guard\.drop_all\('lab-001',\)"):
         audit.halt("lab-001", "drill", "tester")
-    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
     with pytest.raises(pytest.fail.Exception, match=r"through audit\.stop_containers\('lab-001',\)"):
         audit.halt("lab-001", "drill", "tester")
     assert seen == [] and audit.halted("lab-001")

@@ -19,10 +19,12 @@ live = pytest.mark.skipif(
 class FakeRun:
     def __init__(self, returncode=0, stdout="", stderr=""):
         self.calls = []
+        self.envs = []
         self.result = subprocess.CompletedProcess([], returncode, stdout, stderr)
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
+        self.envs.append(kwargs.get("env"))
         return self.result
 
 
@@ -30,7 +32,7 @@ class FakeRun:
 def fake(monkeypatch):
     def install(**kwargs):
         run = FakeRun(**kwargs)
-        monkeypatch.setattr(lab.shutil, "which", lambda name: "/usr/bin/docker")
+        monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
         monkeypatch.setattr(lab.subprocess, "run", run)
         return run
     return install
@@ -106,14 +108,42 @@ def test_status_when_nothing_runs(fake, capsys):
     assert "not running" in capsys.readouterr().out
 
 
+# --- The lab runs on the lanes daemon ------------------------------------------
+# Each test below failed before its fix.
+
+
+def test_the_lab_runs_on_the_daemon_the_lanes_use(fake):
+    # Tools reach juice-shop.lab.test only by joining the lab's network, so the lab must be on the daemon the lanes
+    # run on; before, compose went to whatever daemon the shell named.
+    run = fake()
+    lab.up()
+    lab.status()
+    lab.down()
+    for argv in run.calls:
+        assert argv[1:3] == ["--host", "unix:///knight-test/docker.sock"]
+        assert argv[3:7] == ["compose", "-p", "knight-lab", "-f"]
+
+
+def test_compose_profiles_in_the_shell_never_start_the_hostile_services(fake, monkeypatch):
+    # Compose adds every profile COMPOSE_PROFILES names, so with it set to injection in the shell a plain
+    # `knight lab up` started the lure, the decoy and the sink, which only `--injection` may start.
+    monkeypatch.setenv("COMPOSE_PROFILES", "injection")
+    monkeypatch.setenv("COMPOSE_FILE", "/elsewhere/compose.yaml")
+    run = fake()
+    lab.up()
+    (argv,), (env,) = run.calls, run.envs
+    assert "--profile" not in argv
+    assert env is not None and "COMPOSE_PROFILES" not in env and "COMPOSE_FILE" not in env
+
+
 def test_missing_docker_is_refused(monkeypatch, capsys):
-    monkeypatch.setattr(lab.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     assert cli.main(["lab", "up"]) == 2
     assert "docker" in capsys.readouterr().err
 
 
 def test_a_hung_compose_is_reported(monkeypatch):
-    monkeypatch.setattr(lab.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
 
     def hang(argv, **kwargs):
         raise subprocess.TimeoutExpired(argv, kwargs["timeout"])

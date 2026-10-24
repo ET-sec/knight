@@ -3,6 +3,8 @@
  "docker": [
   [
    "/usr/bin/docker",
+   "--host",
+   "unix:///knight-test/docker.sock",
    "run",
    "--rm",
    "--name",
@@ -50,6 +52,8 @@
   ],
   [
    "/usr/bin/docker",
+   "--host",
+   "unix:///knight-test/docker.sock",
    "run",
    "--rm",
    "--name",

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, cli, findings, gate, parse, profile, run
+from knight import audit, cli, daemons, findings, gate, parse, profile, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab
@@ -218,10 +218,10 @@ def test_tmp_size_is_bounded_and_reaches_the_container(monkeypatch):
     for bad in (0, 2048, "512"):
         with pytest.raises(profile.ProfileError, match="tmp_mb"):
             profile.validate({**data, "tmp_mb": bad}, "web", "zap")
-    monkeypatch.setattr(run.shutil, "which", only_docker)
-    cmd = run.container.container_argv(profile.Profile(data), ["zap", "--x"], "none", "n", "r", "e", "web", image="img")
+    monkeypatch.setattr(shutil, "which", only_docker)
+    cmd = run.container.container_argv(profile.Profile(data), ["zap", "--x"], "none", "n", "r", "e", "web", image="img", daemon=daemons.lanes())
     assert "/tmp:rw,noexec,nosuid,size=512m" in cmd and "--read-only" in cmd and cmd[cmd.index("--user") + 1] == "65534:65534"
-    other = run.container.container_argv(profile.load("scout", "nmap"), ["nmap"], "none", "n", "r", "e", image="img")
+    other = run.container.container_argv(profile.load("scout", "nmap"), ["nmap"], "none", "n", "r", "e", image="img", daemon=daemons.lanes())
     assert "/tmp:rw,noexec,nosuid,size=16m" in other
 
 
@@ -388,7 +388,7 @@ def test_the_gate_allows_baseline_in_scope_and_refuses_the_rest(verified):
 
 
 def scan_through_the_loop(verified, docker, monkeypatch, body=None, **call):
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = body if body is not None else FIXTURE.read_bytes()
     return run.execute({**SCAN, **call}, verified[0], verified[2])
 
@@ -579,7 +579,7 @@ def test_a_real_baseline_of_the_lab_gives_candidate_findings(home):
 def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
     from knight import images
 
-    tag = images.ensure("zap")
+    tag = images.ensure("zap", daemon=daemons.lanes())
     check = subprocess.run(["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check"], capture_output=True, text=True, check=False)
     assert check.returncode == 0, check.stderr
     probe = subprocess.run(
@@ -596,7 +596,7 @@ def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
     # on 8001, a POST form, a redirect to 8001 and a link to 8001. The image runs as Knight runs it, with no network.
     from knight import images
 
-    tag = images.ensure("zap")
+    tag = images.ensure("zap", daemon=daemons.lanes())
     probe = subprocess.run(
         ["docker", "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
          "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
@@ -671,7 +671,7 @@ def test_the_guard_takes_only_a_port_in_range():
 
     for bad in (0, 65536, "80", True):
         with pytest.raises(guard.GuardError, match="egress port"):
-            guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", port=bad)
+            guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", port=bad, daemon=daemons.lanes())
 
 
 def test_guard_script_pins_tcp_to_the_port_when_given():
@@ -851,7 +851,7 @@ def test_the_records_reader_counts_done_calls_as_the_graph_does(verified, home, 
 
     scan_through_the_loop(verified, docker, monkeypatch)
     # A crawl that fails for the target's own reason, and a scan that fails the same way.
-    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None: f"knight-{folder}:test")
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = b"not json"
     crawl = run.execute({"engagement": "lab-001", "run_id": "w9", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "juice-shop.lab.test", "inputs": {"scheme": "http", "port": 3000, "max_pages": 20}}, verified[0], verified[2])
     failed_scan = scan_through_the_loop(verified, docker, monkeypatch, body=b"not json", run_id="z9")

@@ -25,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, decision, dispatch, doctor, estimate, findings, gate, graph, images, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -1020,7 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

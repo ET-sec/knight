@@ -33,7 +33,9 @@ Order matters, and every step fails closed:
    recorded too, with the gate's reasons.
 
 Lab targets run on the lab's internal network; every other target runs on
-the `knight-egress` bridge, behind the same per-call guard.
+the `knight-egress` bridge, behind the same per-call guard. Every docker
+command of one call goes to the one daemon its backend names with `--host`
+(daemons.py); a daemon Knight cannot name refuses the call with a record.
 """
 
 from __future__ import annotations
@@ -42,7 +44,6 @@ import hashlib
 import json
 import re
 import secrets
-import shutil
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -52,7 +53,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, authorize, batch, container, decision, doctor, gate, guard, images, lab, parse, passkey, paths, profile
+from knight import approval, audit, authorize, batch, container, daemons, decision, doctor, gate, guard, images, lab, parse, passkey, paths, profile
 from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
@@ -202,23 +203,15 @@ def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, o
     return sorted(out)
 
 
-def lab_subnets() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    docker = shutil.which("docker")
-    if docker is None:
-        return []
-    proc = subprocess.run(
-        [docker, "network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"],
-        capture_output=True, text=True, check=False,
-    )
-    return [ipaddress.ip_network(s) for s in proc.stdout.split()] if proc.returncode == 0 else []
+def network_for(target: str, box: container.Backend) -> str:
+    """Lab names and lab addresses use the internal lab network; everything else the egress bridge.
 
-
-def network_for(target: str) -> str:
-    """Lab names and lab addresses use the internal lab network; everything else the egress bridge."""
+    A lab address is one inside the lab network's subnets on the call's own backend, the daemon its containers run on.
+    """
     name = gate_canonical(target)
     if name.endswith(".lab.test"):
         return lab.NETWORK
-    if gate.is_ip_literal(name) and any(ipaddress.ip_address(name) in net for net in lab_subnets()):
+    if gate.is_ip_literal(name) and any(ipaddress.ip_address(name) in net for net in box.lab_subnets()):
         return lab.NETWORK
     return guard.EGRESS_NETWORK
 
@@ -242,8 +235,10 @@ def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engag
         return target
     prof = resolver(prof)
     name = f"knight-resolve-{secrets.token_hex(4)}"
-    # execute() passes the image it built or found before any claim, so resolving never starts a build.
     box = backend or container.backend()
+    # execute() passes the image it built or found before any claim, so resolving never starts a build; without
+    # one, the backend makes it ready on the daemon the lookup runs on.
+    image = image or box.image(prof)
     proc = box.run(prof, prof.resolve_argv(target), image, container.Isolation(network, run_id, engagement), name=name, timeout=60).proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
@@ -333,7 +328,6 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
-    box = container.backend()
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
     from_batch = False
@@ -372,21 +366,24 @@ def execute(
         # lane stop are checked again after the guard is up.
         # A hostname is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
         # step of its own), and nmap is built from a folder too, so that image is ready here as well.
+        # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
+        # container of this call goes to that one daemon.
         try:
+            box = container.backend()
             image = box.image(prof)
             resolve_image = None
             if not gate.is_ip_literal(call["target"]):
                 found = resolver(prof)
                 resolve_image = image if found is prof else box.image(found)
             guard_image = box.guard_image()
-        except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
+        except (images.ImageError, guard.GuardError, profile.ProfileError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         extra["image"] = image
         if resolve_image:
             extra["resolve_image"] = resolve_image
         try:
-            network = network_for(call["target"])
-        except RunError as exc:
+            network = network_for(call["target"], box)
+        except (RunError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
@@ -413,7 +410,7 @@ def execute(
                 extra["rootful_override"] = True
         try:
             address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box)
-        except RunError as exc:
+        except (RunError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
@@ -479,7 +476,7 @@ def execute(
     isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
     try:
         outcome = box.run(prof, argv, image, isolation, stopped=stopped)
-    except guard.GuardError as exc:
+    except (guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)])
     except RunError as exc:
         extra["egress"] = egress

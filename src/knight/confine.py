@@ -378,11 +378,20 @@ def docker_env() -> dict[str, str]:
             "DOCKER_CONFIG": _empty_docker_config()}
 
 
-def docker_info(inst: dict) -> dict:
-    sock = Path(inst["dir"]) / "sock" / "docker.sock"
+def docker_info() -> dict:
+    """What knight-re's daemon reports about itself, asked through the Daemon a halt also uses (daemons.py)."""
+    # Imported here: daemons reads this module's names when it loads.
+    from knight import daemons
+
+    daemon = daemons.knight_re()
+    if daemon is None:
+        raise ConfineError("the Docker daemon inside knight-re is not answering on its forwarded socket")
     try:
-        proc = subprocess.run(["docker", "--host", f"unix://{sock}", "info", "--format", "{{json .}}"],
-                              capture_output=True, text=True, timeout=20, check=False, env=docker_env())
+        argv = daemon.argv("info", "--format", "{{json .}}")
+    except daemons.DaemonError as exc:
+        raise ConfineError(str(exc)) from exc
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False, env=daemon.env())
     except (OSError, subprocess.TimeoutExpired):
         proc = None
     if proc is None or proc.returncode != 0:

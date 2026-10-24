@@ -9,6 +9,8 @@ changes anything.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import stat
 import subprocess
@@ -17,10 +19,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from knight import approval, confine, lab, passkey
+from knight import approval, confine, daemons, lab, passkey
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
+# Docker Engine (Moby) 26 carries the CVE-2024-29018 fix: an internal network, which the lab is, no longer
+# forwards a container's DNS out through the daemon's host side.
+MOBY_FLOOR = 26
 
 
 @dataclass(frozen=True)
@@ -30,9 +35,9 @@ class Check:
     detail: str
 
 
-def _run(argv: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str] | None:
+def _run(argv: list[str], timeout: int = 30, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -65,21 +70,48 @@ def gate_tests(root: Path | None = None) -> Check:
     return Check("gate tests", OK if proc.returncode == 0 else FAIL, last)
 
 
-def docker() -> Check:
-    path = shutil.which("docker")
-    if path is None:
-        return Check("docker", FAIL, "`docker` is not on PATH; the lab and lanes need it")
-    proc = _run([path, "info", "--format", "{{json .}}"], 20)
+def docker(daemon: daemons.Daemon | None = None) -> Check:
+    """The lanes daemon, or `daemon`: it answers, runs Docker Engine 26 or later, and is pinned in knight.toml.
+
+    Without a `[docker]` table calls still run, on the docker command line's current context, so that is a warning.
+    """
+    pinned = daemon is not None
+    try:
+        if daemon is None:
+            pinned = daemons.context_name() is not None
+            daemon = daemons.lanes()
+        argv = daemon.argv("info", "--format", "{{json .}}")
+    except daemons.DaemonError as exc:
+        return Check("docker", FAIL, str(exc))
+    proc = _run(argv, 20, env=daemon.env())
     if proc is None or proc.returncode != 0:
-        return Check("docker", FAIL, "the Docker daemon is not answering; start it and run doctor again")
-    info = json.loads(proc.stdout)
-    return Check("docker", OK, f"server {info.get('ServerVersion', 'unknown')}")
+        return Check("docker", FAIL, f"the Docker daemon {daemon.name} at {daemon.host} is not answering; start it and run doctor again")
+    version = str(json.loads(proc.stdout).get("ServerVersion", "unknown"))
+    where = f"server {version} on {daemon.name} at {daemon.host}"
+    major = re.match(r"(\d+)\.", version)
+    if major is None or int(major.group(1)) < MOBY_FLOOR:
+        return Check("docker", FAIL, f"{where}; Knight needs Docker Engine {MOBY_FLOOR} or later, whose internal networks forward no DNS from the host (CVE-2024-29018)")
+    if not pinned:
+        return Check("docker", WARN, f"{where}, the docker command line's current context; add [docker] context = \"{daemon.name}\" to {daemons.config_path()} so every shell reaches this daemon")
+    return Check("docker", OK, where)
 
 
-def rootless() -> Check:
-    """Exploit work needs a rootless runtime (decision 0007); doctor reports which one this is."""
-    path = shutil.which("docker")
-    proc = _run([path, "info", "--format", "{{json .SecurityOptions}}"], 20) if path else None
+def docker_variables() -> Check:
+    """Docker variables in this shell. Knight strips them from every docker command it runs; a command typed here keeps them."""
+    found = sorted(k for k in os.environ if k.startswith(daemons.SCRUBBED) and k not in daemons.KEPT)
+    if not found:
+        return Check("docker variables", OK, "none set")
+    return Check("docker variables", WARN, f"{', '.join(found)} set in this shell; Knight strips them from every docker command it runs, so a docker command typed here can reach another daemon or start other services than Knight's")
+
+
+def rootless(daemon: daemons.Daemon | None = None) -> Check:
+    """Exploit work needs a rootless runtime (decision 0007); doctor reports which one the lanes daemon, or `daemon`, is."""
+    try:
+        daemon = daemon or daemons.lanes()
+        argv = daemon.argv("info", "--format", "{{json .SecurityOptions}}")
+    except daemons.DaemonError as exc:
+        return Check("rootless runtime", FAIL, f"cannot ask the Docker daemon: {exc}")
+    proc = _run(argv, 20, env=daemon.env())
     if proc is None or proc.returncode != 0:
         return Check("rootless runtime", FAIL, "cannot ask the Docker daemon")
     if any("rootless" in opt for opt in json.loads(proc.stdout) or []):
@@ -205,12 +237,11 @@ def re_vm() -> Check:
 
 def re_runtimes() -> Check:
     """The runtimes inside knight-re: runc and runsc, runsc on systrap with no flag that drops limits."""
-    inst, early = _re_instance()
+    _, early = _re_instance()
     if early is not None:
         return Check("re runtimes", early.status if early.status != FAIL else WARN, "skipped: knight-re is not usable")
-    assert inst is not None
     try:
-        info = confine.docker_info(inst)
+        info = confine.docker_info()
     except confine.ConfineError as exc:
         return Check("re runtimes", FAIL, str(exc))
     problems = confine.runtime_problems(info)
@@ -221,7 +252,7 @@ def re_runtimes() -> Check:
 
 
 def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
+    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, docker_variables, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
     if key is not None:
         checks.append(lambda: signing_key(key))
     return [check() for check in checks]

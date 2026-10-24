@@ -58,11 +58,9 @@ class Profile:
 
     @property
     def image(self) -> str:
-        """The image to run: the pinned one, or the one Knight builds from its folder."""
+        """The pinned image, or `build:<folder>` for one Knight builds; only the container backend builds, on the daemon the call runs on."""
         if "build" in self.data:
-            from knight import images
-
-            return images.ensure(self.data["build"])
+            return f"build:{self.data['build']}"
         return self.data["image"]
 
     @property

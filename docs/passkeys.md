@@ -75,7 +75,7 @@ required = true        # every scope must list a passkey
 device_bound = true    # refuse synced passkeys
 ```
 
-The operator can write that file, and so can anything running as the operator. Enterprise mode is therefore enforced from an administrator's file the operator cannot write: `/etc/knight/knight.toml` on Linux and macOS, which Knight reads only when it and its folder are owned by root and writable by no one else. On Windows the file is `%ProgramData%\Knight\knight.toml`, and Knight cannot check its ownership, so protecting it is left to the folder's access rules.
+The same file holds `[docker] context`, the Docker context the lanes run on ([architecture.md](architecture.md#24-container-privileges)). The operator can write that file, and so can anything running as the operator. Enterprise mode is therefore enforced from an administrator's file the operator cannot write: `/etc/knight/knight.toml` on Linux and macOS, which Knight reads only when it and its folder are owned by root and writable by no one else. On Windows the file is `%ProgramData%\Knight\knight.toml`, and Knight cannot check its ownership, so protecting it is left to the folder's access rules.
 
 ```toml
 # /etc/knight/knight.toml, owned by root

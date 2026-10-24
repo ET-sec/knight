@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from knight import images, profile
+from knight import daemons, images, profile
 from knight.gate import repo_root
 
 
@@ -57,7 +57,8 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
 HARNESS_IMAGES = ("guard",)
 
 
-def build(root: Path | None = None) -> list[tuple[str, str]]:
-    """Build the egress guard and every image a runnable profile names under `build`; returns (folder, tag) pairs."""
+def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
+    """Build the egress guard and every image a runnable profile names under `build`, on `daemon` or the lanes daemon; returns (folder, tag) pairs."""
     folders = sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
-    return [(f, images.ensure(f, root)) for f in folders]
+    daemon = daemon or daemons.lanes()
+    return [(f, images.ensure(f, root, daemon=daemon)) for f in folders]

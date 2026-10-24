@@ -3,12 +3,13 @@
 
 import asyncio
 import json
+import shutil
 import subprocess
 
 import pytest
 
 import dockerargv
-from knight import images, parse
+from knight import daemons, images, parse
 from test_crawler import O, Response, World, crawl, crawler, out_records  # noqa: F401
 
 BOUNDARY = ["\x00", "\x1f", "\x7f", "\x9f", "؜", "​", "‏", " ", "‮", "⁠", "⁯", "﻿"]
@@ -112,14 +113,14 @@ def test_a_label_sharing_only_the_short_prefix_is_rebuilt(tmp_path, monkeypatch)
     _box(tmp_path)
     full = images.source_sha256("box", tmp_path)
     calls = []
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(dockerargv.sub(cmd)) or subprocess.CompletedProcess(cmd, 0, full[:16] + "0" * 48 if dockerargv.sub(cmd) == "image" else "", ""))
-    images.ensure("box", tmp_path)
+    images.ensure("box", tmp_path, daemon=daemons.lanes())
     assert calls == ["image", "build"]
 
 
 def test_ensure_returns_the_same_tag_as_tag(tmp_path, monkeypatch):
     _box(tmp_path)
-    monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1 if dockerargv.sub(cmd) == "image" else 0, "", ""))
-    assert images.ensure("box", tmp_path) == images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes()) == images.tag("box", tmp_path)
