@@ -7,13 +7,14 @@ asks `stopped()` again once the guard is up, builds the tool container's
 command and runs it inside the guard's network with Knight's hardening
 flags, and removes the guard in a `finally`, whatever came of the run.
 
-The work goes through a Backend, which offers three things: images made
-ready (built or found), a run under an isolation spec, and a kill by label.
-Docker is the only backend. Its isolation is a guard container per call
-(guard.py) whose network namespace the tool joins: no capabilities, a
-read-only root, a non-root user, and memory, process and time limits. The
-seam is where a gVisor or Firecracker backend (M6) and a VM backend (M7)
-are meant to plug in. None of them is built.
+The work goes through a Backend, which offers images made ready (built or
+found), the lab network's subnets, who its daemon is, a run under an
+isolation spec, and a kill by label. Docker is the only backend. Its
+isolation is a guard container per call (guard.py) whose network namespace
+the tool joins: no capabilities, a read-only root, a non-root user, and
+memory, process and time limits. The seam is where a gVisor or Firecracker
+backend (M6) and a VM backend (M7) are meant to plug in. None of them is
+built.
 
 A spec with no allowed address runs the container straight on its network,
 with no guard. Only the resolve step does that today: a list scan that
@@ -25,11 +26,21 @@ kill for output over the cap included. It makes the egress network exist
 once for that call, and the guard image the call made ready before any
 claim is the one its guard starts from, so neither is checked twice. Images
 are built only here, on the daemon the call's containers run on.
+
+Once per call, after its images and before any claim, the caller asks the
+backend who its daemon is: the name and socket Knight reaches it by, the id
+the daemon reports, and whether it runs rootless. Docker reads that from one
+`docker info` with a time limit and a size cap, because knight-re's daemon
+answers in the words of a VM root Knight does not trust (decision 0020), and
+refuses an id that is not an engine id's letters, digits, colons and dashes,
+so nothing else from a daemon reaches a record or the audit chain.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import json
+import re
 import secrets
 import subprocess
 import threading
@@ -38,10 +49,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from knight import daemons, guard, images, lab, profile
+from knight import daemons, guard, images, lab, parse, profile
 
 MAX_OUTPUT = 64 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
+# docker info: how long a daemon has to say who it is, and the most of its reply Knight keeps.
+INFO_SECONDS = 5
+MAX_INFO = 1024 * 1024
+# An engine id as Docker writes one: a UUID on Docker 26 and later, colon-separated base32 groups before.
+DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
 
 
 class RunError(Exception):
@@ -97,6 +113,13 @@ class Backend(Protocol):
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The lab network's subnets on this backend, empty when it has no lab network."""
+        ...
+
+    def identity(self) -> dict[str, Any]:
+        """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, and `rootless`.
+
+        Raises daemons.DaemonError when the daemon does not answer or answers with something Knight cannot record.
+        """
         ...
 
     def run(
@@ -168,6 +191,17 @@ def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], o
     kills the container by name on the daemon it runs on; rebuilding a kill
     from `cmd` would drop the daemon flag and reach the shell's daemon.
     """
+    return _bounded(cmd, timeout, (MAX_OUTPUT + 1, MAX_STDERR), lambda proc: kill(name), env)
+
+
+def _bounded(cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
+    """Run a docker command and keep at most limits[0] bytes of its stdout and limits[1] of its stderr.
+
+    `over` is called once, with the process, as soon as either stream passes its limit, and must end the output:
+    a tool container is killed by name, a docker command that starts none is killed itself. What comes after is
+    read and dropped, so the command can finish. Past `timeout` the docker command line is killed and
+    subprocess.TimeoutExpired raised.
+    """
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     killed = threading.Event()
 
@@ -178,10 +212,10 @@ def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], o
                 out.extend(chunk[:room])
             if len(chunk) > room and not killed.is_set():
                 killed.set()
-                kill(name)
+                over(proc)
 
     out, err = bytearray(), bytearray()
-    readers = [threading.Thread(target=read, args=(proc.stdout, MAX_OUTPUT + 1, out), daemon=True), threading.Thread(target=read, args=(proc.stderr, MAX_STDERR, err), daemon=True)]
+    readers = [threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True), threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
     for r in readers:
         r.start()
     try:
@@ -224,6 +258,32 @@ class Docker:
             capture_output=True, text=True, check=False, env=self.daemon.env(),
         )
         return [ipaddress.ip_network(s) for s in proc.stdout.split()] if proc.returncode == 0 else []
+
+    def identity(self) -> dict[str, Any]:
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        try:
+            proc = _bounded(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
+        except subprocess.TimeoutExpired as exc:
+            raise daemons.DaemonError(f"{where} did not answer: docker info did not finish in {INFO_SECONDS} seconds") from exc
+        if len(proc.stdout) > MAX_INFO:
+            raise daemons.DaemonError(f"{where} answered docker info with more than {MAX_INFO} bytes")
+        try:
+            info = json.loads(proc.stdout) if proc.stdout.strip() else None
+        except ValueError:
+            info = None
+        # With a format, docker info prints what it has and names an unreachable daemon in ServerErrors, maybe with exit 0.
+        errors = info.get("ServerErrors") if isinstance(info, dict) else None
+        if proc.returncode != 0 or errors:
+            lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            said = str(errors[0]) if isinstance(errors, list) and errors else lines[-1] if lines else ""
+            # Control characters from a daemon's error never reach a record, the chain or the terminal.
+            raise daemons.DaemonError(f"{where} did not answer: {parse.clean(said) or f'docker info exited with {proc.returncode}'}")
+        if not isinstance(info, dict):
+            raise daemons.DaemonError(f"{where} answered docker info with something other than a JSON object")
+        found = info.get("ID")
+        if not isinstance(found, str) or not DAEMON_ID.fullmatch(found):
+            raise daemons.DaemonError(f"{where} reported an id Knight cannot record")
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info)}
 
     def _kill(self, name: str) -> None:
         subprocess.run(self.daemon.argv("kill", name), capture_output=True, check=False, env=self.daemon.env())

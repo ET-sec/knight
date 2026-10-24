@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 import dockerargv
+import dockerinfo
 import livelab
 from knight import approval, audit, cli, daemons, doctor, profile, run, scope
 
@@ -464,7 +465,7 @@ def _approve(verified, call):
 
 
 def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_profile, monkeypatch):
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.WARN, "rootful"))
+    # The test daemon reports a rootful runtime (tests/conftest.py), as Docker Desktop does.
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
@@ -476,8 +477,7 @@ def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_pr
     assert any(e["data"].get("rootful_override") is True for e in audit.read("lab-001") if e["kind"] == "call")
 
 
-def test_an_approval_works_once(verified, home, docker, exploit_profile, monkeypatch):
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+def test_an_approval_works_once(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
@@ -495,8 +495,7 @@ def test_a_forged_approval_is_refused_and_recorded(verified, home, docker, explo
     assert docker.calls == []
 
 
-def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit_profile, monkeypatch):
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
+def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(False, ["no"]))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "refused"
@@ -620,10 +619,9 @@ def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, do
     assert all("-sL" in c for c in docker.calls)
 
 
-def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploit_profile, monkeypatch):
+def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
     monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)  # both pass the early check
     signed = _approve(verified, SCAN)
@@ -683,10 +681,9 @@ def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, do
     assert entry["run_stopped"] is True and entry["lane_stopped"] is False
 
 
-def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docker, exploit_profile, monkeypatch):
+def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from knight import decision, plan
 
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
     call = dict(SCAN, plan_sha256=doc["sha256"], rank=1)
@@ -735,10 +732,9 @@ def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker)
     assert result.status == "refused" and result.stop_lane is False and result.gate_refused is True
 
 
-def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, docker, exploit_profile, monkeypatch):
+def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from knight import audit, decision, plan
 
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
@@ -884,6 +880,9 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def lab_subnets(self):
             return []
 
+        def identity(self):
+            return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False}
+
         def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
             self.runs.append((argv[0], image, isolation, timeout))
             if isolation.allowed is None:
@@ -943,3 +942,91 @@ def test_a_call_whose_daemon_cannot_be_named_is_refused_with_a_record(verified, 
     assert result.status == "refused" and result.reasons == ["knight.toml [docker] holds unknown keys ['host']; it takes ['context']"]
     assert json.loads(result.record.read_text())["reasons"] == result.reasons
     assert docker.calls == [] and docker.guards == []
+
+
+# --- Each call reads its daemon's identity, records it, and judges rootless on it ------
+# Each test below failed before its fix.
+
+DAEMON = {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon"}
+
+
+def _calls():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+
+
+@needs_opa
+def test_every_call_records_the_daemon_it_ran_on(verified, home, docker):
+    # No record said which daemon ran a call's containers, so a halt could not tell later whether it had reached
+    # them, and a daemon recreated behind the same socket (knight-re is, once per engagement) read as the same one.
+    done = run.execute(dict(SCAN), verified[0], verified[2])
+    assert done.status == "done", done.reasons
+    assert json.loads(done.record.read_text()).get("daemon") == DAEMON
+    assert _calls()[-1].get("daemon") == DAEMON
+    # A call refused before its daemon was asked names none, in its record and in its chain entry alike.
+    refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    assert refused.status == "refused"
+    assert json.loads(refused.record.read_text()).get("daemon", "missing") is None
+    assert _calls()[-1].get("daemon", "missing") is None
+
+
+def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spend(verified, home, docker, real_identity, monkeypatch):
+    # Nothing asked the daemon before the claim, so a call claimed its plan's rank and spent its approval on a daemon
+    # that was not there, and failed later at its first container with no word of which daemon that was.
+    from knight import decision, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    sweep = dict(SCAN, tool="naabu")
+    signed = _approve(verified, sweep)
+    cannot = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the docker daemon running?"
+    info = dockerinfo.Info(b"", f"{cannot}\n".encode(), 1)
+    monkeypatch.setattr(subprocess, "Popen", info)
+    result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused" and result.reasons == [f"the Docker daemon test at {dockerinfo.HOST} did not answer: {cannot}"]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "approval_spent" not in kinds
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    assert info.argvs == [dockerinfo.ARGV] and docker.calls == [] and docker.guards == []
+    record = json.loads(result.record.read_text())
+    assert record["reasons"] == result.reasons and record["daemon"] is None
+
+
+def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, docker, exploit_profile, real_identity, monkeypatch):
+    # doctor.rootless() asked whichever daemon the shell named, so exploit work could pass on a rootless daemon the
+    # shell pointed at and then run its containers on the rootful daemon the call was given, or the other way round.
+    monkeypatch.setattr(doctor, "rootless", lambda *a, **k: pytest.fail("the rootless check asked the shell's daemon through doctor"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    rootful = dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTFUL))
+    monkeypatch.setattr(subprocess, "Popen", rootful)
+    result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused" and result.reasons == [f"exploit class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful"]
+    assert rootful.argvs == [dockerinfo.ARGV]
+    # Refused before the spend, so the same approval runs once the call's daemon is rootless.
+    rootless = dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS))
+    monkeypatch.setattr(subprocess, "Popen", rootless)
+    over = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert over.status == "done", over.reasons
+    assert rootless.argvs == [dockerinfo.ARGV]
+    assert json.loads(over.record.read_text())["daemon"] == {**DAEMON, "id": dockerinfo.ENGINE_ID}
+
+
+@pytest.mark.parametrize(("tool_class", "rootless", "allow_rootful", "expected"), [
+    ("recon", False, False, (None, False)),
+    ("scan", False, False, (None, False)),
+    ("exploit", True, False, (None, False)),
+    ("capture", True, False, (None, False)),
+    ("exploit", False, False, (f"exploit class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful", False)),
+    ("capture", False, False, (f"capture class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful", False)),
+    ("exploit", False, True, (None, True)),
+    ("recon", False, True, (None, False)),
+])
+def test_only_exploit_and_capture_work_asks_for_rootless(tool_class, rootless, allow_rootful, expected):
+    # Decision 0007: recon, scan, analyze and verify work run on a rootful daemon, Docker Desktop's included; exploit and capture work
+    # needs a rootless one or the operator's recorded override, which only a call that needed it records.
+    prof = profile.Profile(dict(profile.load("scout", "nmap").data, **{"class": tool_class}))
+    ident = {**DAEMON, "rootless": rootless}
+    assert run.rootless_refusal(prof, ident, allow_rootful) == expected

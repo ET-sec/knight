@@ -22,8 +22,13 @@ Every docker command names its daemon (src/knight/daemons.py). In unit
 tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
 command that slipped past a fake reaches no daemon at all, and knight-re is
 absent. A test of how the daemons are named asks for `real_lanes` or
-`real_knight_re`. Live tests (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1)
-reach their daemon on purpose, so both guards stand aside for them.
+`real_knight_re`. Every call asks its daemon who it is (container.Docker's
+`identity`, a `docker info`); the test daemon answers with TEST_IDENTITY, a
+rootful daemon with the id `test-daemon`, without a docker command, so a
+fake docker command line never sees the question. A test of how the answer
+is read asks for `real_identity`, and exploit or capture class work asks for
+`rootless_daemon`. Live tests (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1)
+reach their daemon on purpose, so every guard here stands aside for them.
 """
 
 import os
@@ -32,7 +37,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, daemons, guard, providers
+from knight import audit, container, daemons, guard, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -41,7 +46,10 @@ REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_DROP_ALL = guard.drop_all
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
+REAL_IDENTITY = container.Docker.identity
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
+# What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
+TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False}
 LIVE = os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1"
 
 
@@ -82,6 +90,12 @@ def _test_daemon(monkeypatch):
         return
     monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
+    monkeypatch.setattr(container.Docker, "identity", _identity(rootless=False))
+
+
+def _identity(rootless):
+    # The daemon a Docker backend was built on, as the test daemon would describe it; no docker info runs.
+    return lambda self: {**TEST_IDENTITY, "name": self.daemon.name, "host": self.daemon.host, "rootless": rootless}
 
 
 @pytest.fixture
@@ -106,6 +120,18 @@ def real_lanes(monkeypatch):
 def real_knight_re(monkeypatch):
     """The real daemons.knight_re, for a test of where knight-re's socket is found."""
     monkeypatch.setattr(daemons, "knight_re", REAL_KNIGHT_RE)
+
+
+@pytest.fixture
+def real_identity(monkeypatch):
+    """The real container.Docker.identity, for a test that fakes the docker info it reads."""
+    monkeypatch.setattr(container.Docker, "identity", REAL_IDENTITY)
+
+
+@pytest.fixture
+def rootless_daemon(monkeypatch):
+    """The test daemon reports a rootless runtime, so exploit and capture class work may run on it (decision 0007)."""
+    monkeypatch.setattr(container.Docker, "identity", _identity(rootless=True))
 
 
 @pytest.fixture(autouse=True, scope="session")

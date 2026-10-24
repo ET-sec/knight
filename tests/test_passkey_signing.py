@@ -282,13 +282,12 @@ SCAN = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap"
 
 
 @pytest.fixture
-def exploit_scan(monkeypatch):
+def exploit_scan(monkeypatch, rootless_daemon):
     from knight import profile
 
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
     real_load = profile.load
     monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, [], approval_basis="signed"))
 
 

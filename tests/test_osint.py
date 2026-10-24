@@ -20,7 +20,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import audit, cli, credential, daemons, dispatch, gate, graph, osint, osint_parse, parse, profile, run, scope
+import dockerinfo
+from knight import audit, cli, credential, daemons, dispatch, doctor, gate, graph, osint, osint_parse, parse, profile, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1572,3 +1573,72 @@ def test_a_lookup_whose_daemon_cannot_be_named_fails_with_its_query_recorded(sig
     q = entries(osint.QUERY)[-1]
     assert q["status"] == "failed" and q["reasons"] == result.reasons and q["sent"] is False
     assert box.cmds == [] and box.guards == []
+
+
+# --- Each lookup reads its daemon's identity --------------------------------------
+# Each test below failed before its fix.
+
+DAEMON = {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon"}
+ROOTFUL = f"exploit class work needs a rootless runtime: the Docker daemon test at {dockerinfo.HOST} is rootful"
+
+
+@pytest.fixture
+def exploit_source(monkeypatch):
+    """crt.sh's profile marked exploit class, with the gate stubbed to let it through: no real osint source can be exploit class (catalog, check_repo and gate all say recon)."""
+    data = dict(profile.load("osint", "crtsh").data, **{"class": "exploit"})
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if (lane, tool) == ("osint", "crtsh") else real_load(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(osint.gate, "ask", lambda call, s: osint.gate.Decision(True, []))
+
+
+@needs_opa
+def test_every_lookup_records_the_daemon_its_fetcher_ran_on(signed, box):
+    # No query or facts record said which daemon ran the fetcher, so a halt could not tell whether it reached the
+    # lookup, and facts could not be traced to the daemon that fetched them.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed)).status == "done"
+    (q,) = entries(osint.QUERY)
+    assert q.get("daemon") == DAEMON
+    assert osint.records("lab-001")[0].get("daemon") == DAEMON
+    # A lookup refused before its daemon was asked names none: the field is there only once the lane reached one.
+    assert go(box, call(subject="unlisted.example"), verified(signed)).status == "refused"
+    assert "daemon" not in entries(osint.QUERY)[-1]
+
+
+@needs_opa
+def test_a_lookup_whose_daemon_does_not_answer_fails_before_the_wait_with_its_query_recorded(signed, box, real_identity, monkeypatch):
+    # Nothing asked the daemon before the rate wait, so a lookup waited out its source's interval and only then
+    # found no daemon behind the socket, at its guard, with no word of which daemon that was.
+    cannot = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the docker daemon running?"
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(b"", f"{cannot}\n".encode(), 1))
+    box.outputs = [crtsh_reply()]
+    result = go(box, call(), verified(signed))
+    why = f"the Docker daemon test at {dockerinfo.HOST} did not answer: {cannot}"
+    assert result.status == "failed" and result.reasons == [why]
+    q = entries(osint.QUERY)[-1]
+    assert q["status"] == "failed" and q["reasons"] == [why] and q["sent"] is False and "daemon" not in q
+    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+
+
+def test_exploit_class_osint_work_needs_a_rootless_runtime(signed, box, exploit_source, monkeypatch):
+    # osint never asked the runtime, so a source that became exploit class would run on a rootful daemon with no
+    # refusal and no override on record (decision 0007). It follows run's rule, with no override for a lookup.
+    box.outputs = [crtsh_reply()]
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused" and result.reasons == [ROOTFUL]
+    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+    q = entries(osint.QUERY)[-1]
+    assert q["status"] == "refused" and q["sent"] is False and q.get("daemon") == DAEMON
+    # The same lookup on a daemon that reports rootless runs.
+    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: {**DAEMON, "rootless": True})
+    assert go(box, call(), verified(signed)).status == "done"
+
+
+@needs_opa
+def test_recon_lookups_run_on_a_rootful_daemon(signed, box, monkeypatch):
+    # A pin, which passed before the fix as after it: Docker Desktop is rootful and runs the osint lane
+    # (06-build-review), so the rootless rule never reaches recon, and a lookup never asks the shell's daemon about
+    # its runtime through doctor.
+    monkeypatch.setattr(doctor, "rootless", lambda *a, **k: pytest.fail("a recon lookup asked doctor about the runtime"))
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(), verified(signed)).status == "done"

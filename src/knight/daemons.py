@@ -168,6 +168,17 @@ def _inspect(name: str | None, env: dict[str, str], failure: str) -> Daemon:
     return Daemon(found, host)
 
 
+def rootless_from_info(info: object) -> bool:
+    """Whether a `docker info --format {{json .}}` reply says its daemon runs rootless: the one reading doctor and the run loop share.
+
+    Only Docker's own `name=rootless` entry counts, so a seccomp profile whose path happens to say rootless never
+    passes a rootful daemon off as rootless. It is the daemon's own word: a daemon VM root controls can say anything
+    (decision 0020), so this reads what the daemon reports, never what it is.
+    """
+    options = info.get("SecurityOptions") if isinstance(info, dict) else None
+    return isinstance(options, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in options)
+
+
 def knight_re() -> Daemon | None:
     """knight-re's daemon, at the socket Lima forwards into its instance folder, or None when that socket is not there."""
     sock = confine.lima_home() / KNIGHT_RE / "sock" / "docker.sock"

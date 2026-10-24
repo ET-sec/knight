@@ -12,15 +12,19 @@ Order matters, and every step fails closed:
    result goes into the verified scope for the gate, and every lookup into
    the audit chain. A run reuses an answer for recheck_minutes (five by default). After resolution, in
    letter mode, the address must also sit in an attested range.
-   Ask the gate about the call by name, before any lookup of the target. A call
-   that names a plan (`plan_sha256` and `rank`, from `knight plan
-   --calls-out`) is then claimed against its recorded plan under the audit
-   chain's write lock (decision.py); a refused claim is recorded. The gate
-   never sees the plan reference, only `planned: true`, which the harness
-   alone sets, so a standing approval or the autonomous level can cover
-   exploit work only when a plan chose it.
-4. Refuse exploit and capture work on a rootful container runtime unless the
-   operator passed an override, which goes into the run record.
+   Ask the gate about the call by name, before any lookup of the target. Make
+   the call's images ready, then ask the call's Docker daemon who it is: its
+   name, socket and id go into the run record, the chain's `call` entry and
+   the claim, and a daemon that does not answer refuses the call before any
+   claim or spend. A call that names a plan (`plan_sha256` and `rank`, from
+   `knight plan --calls-out`) is then claimed against its recorded plan
+   under the audit chain's write lock (decision.py); a refused claim is
+   recorded. The gate never sees the plan reference, only `planned: true`,
+   which the harness alone sets, so a standing approval or the autonomous
+   level can cover exploit work only when a plan chose it.
+4. Refuse exploit and capture work when that daemon reports a rootful
+   runtime, unless the operator passed an override, which goes into the run
+   record. The answer is the call's own daemon, never the shell's.
 5. Resolve a hostname from inside the network the tool will use, without
    sending anything to the target, and ask the gate again with the address.
 6. Spend the approval's nonce, start an egress guard whose firewall lets
@@ -53,7 +57,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import approval, audit, authorize, batch, container, daemons, decision, doctor, gate, guard, images, lab, parse, passkey, paths, profile
+from knight import approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile
 from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
@@ -116,6 +120,8 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         "pages": result.pages,
         # Only scanners that report alerts add the field, so every other record keeps its shape.
         **({"alerts": result.alerts} if result.alerts is not None else {}),
+        # The daemon the call asked before its claim, or None for a call refused before that.
+        "daemon": None,
         **extra,
     }
     paths.write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -143,6 +149,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "lane_stopped": extra.get("lane_stopped", False),
             "run_stopped": extra.get("run_stopped", False),
             "approval_basis": extra.get("approval_basis"),
+            "daemon": extra.get("daemon"),
         },
     )
     return path
@@ -218,6 +225,20 @@ def network_for(target: str, box: container.Backend) -> str:
 
 def gate_canonical(t: str) -> str:
     return t.lower().rstrip(".")
+
+
+def rootless_refusal(prof: profile.Profile, ident: dict[str, Any], allow_rootful: bool) -> tuple[str | None, bool]:
+    """Why this profile may not run on the daemon `ident` describes, or None, and whether the operator's override let it run.
+
+    Decision 0007: only exploit and capture class work needs a rootless runtime, so recon, scan, analyze and verify
+    work runs on a rootful daemon, Docker Desktop's included, and never counts as overridden. `ident` is what
+    Backend.identity read from the daemon the call's containers run on, so the answer is never the shell's daemon's.
+    """
+    if prof.tool_class not in GATED_CLASSES or ident.get("rootless") is True:
+        return None, False
+    if allow_rootful:
+        return None, True
+    return f"{prof.tool_class} class work needs a rootless runtime: the Docker daemon {ident['name']} at {ident['host']} is rootful", False
 
 
 def resolver(prof: profile.Profile) -> profile.Profile:
@@ -382,6 +403,13 @@ def execute(
         if resolve_image:
             extra["resolve_image"] = resolve_image
         try:
+            # Once per call, after a build that can take minutes and before any claim or spend, so the daemon the
+            # record, the chain and the claim name is the one the call's containers then run on.
+            ident = box.identity()
+        except daemons.DaemonError as exc:
+            return refuse([str(exc)])
+        extra["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
+        try:
             network = network_for(call["target"], box)
         except (RunError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
@@ -395,19 +423,18 @@ def execute(
                 # After the approval and the first gate check, so a call they refuse spends no claim;
                 # under the chain's write lock, so one plan record's job runs once.
                 expect = batch_doc.get("plan_entry") if batch_doc is not None else None
-                claimed = decision.claim(call, ref, signed_scope, expect_entry=expect if type(expect) is int else None)
+                claimed = decision.claim(call, ref, signed_scope, expect_entry=expect if type(expect) is int else None, daemon=extra["daemon"])
             except decision.DecisionError as exc:
                 # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                 extra["claim_refused"] = True
                 return refuse([str(exc)])
             # The plan record the claim was checked against, so the attempt log ties the call to it.
             extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}
-        if prof.tool_class in GATED_CLASSES:
-            runtime = doctor.rootless()
-            if runtime.status != doctor.OK:
-                if not allow_rootful:
-                    return refuse([f"{prof.tool_class} class work needs a rootless runtime: {runtime.detail}"])
-                extra["rootful_override"] = True
+        refused, overridden = rootless_refusal(prof, ident, allow_rootful)
+        if refused:
+            return refuse([refused])
+        if overridden:
+            extra["rootful_override"] = True
         try:
             address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box)
         except (RunError, daemons.DaemonError) as exc:

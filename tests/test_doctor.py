@@ -46,12 +46,27 @@ def test_docker_missing_fails(monkeypatch):
 
 @pytest.mark.parametrize(
     ("options", "status"),
-    [(["name=seccomp,profile=builtin", "name=rootless"], doctor.OK), (["name=seccomp,profile=builtin"], doctor.WARN)],
+    [
+        (["name=seccomp,profile=builtin", "name=rootless"], doctor.OK),
+        (["name=seccomp,profile=builtin"], doctor.WARN),
+        # A seccomp profile whose path says rootless is not a rootless daemon: only Docker's own name=rootless counts.
+        (["name=seccomp,profile=/etc/docker/rootless.json"], doctor.WARN),
+    ],
 )
 def test_rootless_detection(monkeypatch, options, status):
+    # Doctor reads the whole docker info reply, as each call's identity does, through the one parser both share.
+    asked = []
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(json.dumps(options)))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: asked.append(argv) or proc(json.dumps({"ID": "x", "SecurityOptions": options})))
     assert doctor.rootless().status == status
+    assert asked == [["/bin/docker", "--host", "unix:///knight-test/docker.sock", "info", "--format", "{{json .}}"]]
+
+
+def test_a_docker_info_reply_that_is_not_json_fails_the_rootless_row(monkeypatch):
+    # json.loads raised out of doctor, so one garbled reply ended the whole report with a traceback.
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("Client: Docker Engine"))
+    assert doctor.rootless() == doctor.Check("rootless runtime", doctor.FAIL, "the Docker daemon's reply to docker info is not JSON")
 
 
 # --- The lanes daemon doctor checks ------------------------------------------

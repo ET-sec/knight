@@ -9,9 +9,12 @@ isolation), so a test reads the address and port a call's guard opened
 instead of the docker argv positions that happened to carry them.
 
 Every container it starts carries the labels Docker's would, so a kill by
-label or a guard drop finds what a real one would find. A tool run it has no
-answer for, and (with `allow_unguarded` off) a container started with no
-guard, fail the test instead of getting a reply made up for them.
+label or a guard drop finds what a real one would find. It answers who its
+daemon is as conftest's test daemon does (rootful, id `test-daemon`), or,
+with `down` set, refuses in the words container.Docker uses for a daemon
+that does not answer. A tool run it has no answer for, and (with
+`allow_unguarded` off) a container started with no guard, fail the test
+instead of getting a reply made up for them.
 
 `install` puts it behind container.backend, routes guard.drop_all to it
 until audit.halt asks the backend itself, and hides `docker` from PATH, so a
@@ -36,7 +39,7 @@ from typing import Any
 
 import pytest
 
-from knight import container, guard, profile
+from knight import container, daemons, guard, profile
 
 REAL_WHICH = shutil.which
 
@@ -90,14 +93,27 @@ class FakeBackend:
     or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
     Docker.run raises. With `allow_unguarded` off, a container started with no guard fails the test.
-    `subnets` are the lab network's, as the daemon would report them.
+    `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id` and `rootless` are
+    what the fake daemon says about itself, and `down`, when set, is why it does not answer.
     """
 
-    def __init__(self, names: dict[str, str] | None = None, default_address: str | None = None, allow_unguarded: bool = True, subnets: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        names: dict[str, str] | None = None,
+        default_address: str | None = None,
+        allow_unguarded: bool = True,
+        subnets: list[str] | None = None,
+        daemon: daemons.Daemon | None = None,
+        daemon_id: str = "test-daemon",
+        rootless: bool = False,
+        down: str | None = None,
+    ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
         self.allow_unguarded = allow_unguarded
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
+        self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
+        self.daemon_id, self.rootless, self.down = daemon_id, rootless, down
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
@@ -127,6 +143,11 @@ class FakeBackend:
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         return list(self.subnets)
+
+    def identity(self) -> dict[str, Any]:
+        if self.down is not None:
+            raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless}
 
     def run(
         self,

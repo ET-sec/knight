@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 import dockerargv
-from knight import approval, audit, cli, daemons, doctor, images, parse, profile, run, tools
+from knight import approval, audit, cli, daemons, images, parse, profile, run, tools
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
 from test_tools import CRAWL, jsonl, needs_opa, page
 
@@ -312,9 +312,8 @@ def test_the_summary_page_count_must_be_an_int(pages):
 
 
 @pytest.fixture
-def allow_all(monkeypatch):
+def allow_all(monkeypatch, rootless_daemon):
     asked = []
-    monkeypatch.setattr(doctor, "rootless", lambda: doctor.Check("rootless runtime", doctor.OK, "rootless"))
     monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(True, []))
     monkeypatch.setattr(audit, "stop_containers", lambda e, lane=None: [])
     return asked

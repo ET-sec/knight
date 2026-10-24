@@ -43,6 +43,7 @@ ADDRESS = b'<address addr="172.18.0.2" addrtype="ipv4"/>'
 NMAP_XML = b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port></ports></host></nmaprun>'
 # A global unicast IPv6 address stands in for crt.sh's (tests/test_osint.py says why).
 PUBLIC = "2606:2800:220:1::1"
+INFO = json.dumps({"ID": "4f1e7c0a-9a1b-4c2d-8e3f-5a6b7c8d9e0f", "ServerVersion": "28.5.1", "SecurityOptions": ["name=seccomp,profile=builtin", "name=rootless"]}).encode()
 
 
 class Container:
@@ -83,7 +84,8 @@ class FakeDaemon:
             # No image and no egress network yet, so each is built or created.
             code = 1
         elif args[0] == "info":
-            out = '["name=rootless"]' if "{{json .SecurityOptions}}" in args else json.dumps({"ServerVersion": "28.5.1"})
+            # doctor's two checks read the same reply a call's identity does.
+            out = INFO.decode()
         elif args[0] == "logs":
             # A guard reports ready on the second look, so the start loop also asks whether it is still there.
             out = "ready\n" if args[-1] in self.logs_asked else ""
@@ -100,6 +102,9 @@ class FakeDaemon:
         if Path(str(cmd[0])).name != "docker":
             return REAL_POPEN(cmd, **kwargs)
         self.calls.append((list(cmd), kwargs.get("env")))
+        if dockerargv.args(cmd)[0] == "info":
+            # Each call asks its daemon who it is, through the same bounded reader a tool container uses.
+            return Container(cmd, INFO, False)
         if "-sL" in cmd:
             return Container(cmd, ADDRESS, False)
         if "/opt/knight/fetch.py" in cmd:
@@ -126,7 +131,8 @@ def drive(monkeypatch, verified) -> FakeDaemon:
 
     Three scans (one that finishes, one Knight kills at its timeout, one killed for output over the cap), a crt.sh
     lookup, knight tools build, the lab's up, status and down, doctor's two daemon checks and a halt, with the guard,
-    the backend and the halt's sweeps left real (the caller asks for real_stop_containers and real_drop_all).
+    the backend, each call's question to its daemon and the halt's sweeps left real (the caller asks for
+    real_identity, real_stop_containers and real_drop_all).
     """
     fake = FakeDaemon()
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
@@ -155,7 +161,7 @@ def drive(monkeypatch, verified) -> FakeDaemon:
 
 
 @needs_opa
-def test_every_docker_command_names_its_daemon_before_the_subcommand(verified, monkeypatch, real_stop_containers, real_drop_all):
+def test_every_docker_command_names_its_daemon_before_the_subcommand(verified, monkeypatch, real_identity, real_stop_containers, real_drop_all):
     # Without the flag each command reached the shell's daemon: a halt from a shell on Docker Desktop never reached a
     # container on another daemon, and a kill by name at the timeout went wherever the shell pointed.
     fake = drive(monkeypatch, verified)
@@ -167,7 +173,7 @@ def test_every_docker_command_names_its_daemon_before_the_subcommand(verified, m
 
 
 @needs_opa
-def test_docker_host_and_docker_context_never_reach_a_docker_command(verified, monkeypatch, tmp_path, real_stop_containers, real_drop_all):
+def test_docker_host_and_docker_context_never_reach_a_docker_command(verified, monkeypatch, tmp_path, real_identity, real_stop_containers, real_drop_all):
     # --host already beats DOCKER_HOST and DOCKER_CONTEXT; stripping them too means no variable can pick the daemon,
     # and COMPOSE_PROFILES or BUILDX_BUILDER cannot start the lab's hostile services or send a build elsewhere.
     # DOCKER_CONFIG stays: it holds the operator's compose and buildx plugins.

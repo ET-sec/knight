@@ -22,6 +22,8 @@ NMAP_XML = (
 # What naabu prints for the same open port: one JSON line per port.
 NAABU_JSON = b'{"host":"172.18.0.2","ip":"172.18.0.2","port":3000,"protocol":"tcp","tls":false}\n'
 pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+# The test daemon every call reaches in unit tests (tests/conftest.py), as a claim and a call name it.
+DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
 
 
 @pytest.fixture
@@ -154,11 +156,20 @@ def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
     assert [e["kind"] for e in entries] == ["plan", "plan_claim", "call"]
-    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"], "run_id": "r9"}
+    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"], "run_id": "r9", "daemon": DAEMON}
     assert entries[2]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     record = json.loads((home / "runs" / "r9" / entries[2]["data"]["record"]).read_text())
     assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     assert "plan_sha256" not in record["call"] and "rank" not in record["call"]
+
+
+def test_a_claim_records_the_daemon_its_call_runs_on(home, tmp_path, keys, capsys, docker):
+    # A claim said nothing of where its work would run, so a halt could never tell whether it had reached that work;
+    # the claim now names the daemon the call asked before claiming, the same one its call entry names.
+    path, _, calls = planned(tmp_path, keys, capsys)
+    assert run.execute(calls[0], scope.verify(path, keys[1]), keys[1]).status == "done"
+    claim, call = [e["data"] for e in audit.read("lab-001") if e["kind"] in ("plan_claim", "call")]
+    assert claim.get("daemon") == DAEMON and call.get("daemon") == DAEMON
 
 
 def test_the_gate_never_sees_the_plan_reference(home, tmp_path, keys, capsys, docker, monkeypatch):

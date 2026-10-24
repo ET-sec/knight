@@ -14,7 +14,12 @@ for one call, failing closed at every step:
    with the address. The gate checks the subject against the scope's
    `osint` block and the destination against the catalog, separately. A run
    paused or a lane stopped is asked about after the first gate check, before
-   the name is resolved.
+   the name is resolved. Then make the fetcher's images ready and ask the
+   Docker daemon that will run it who it is, as run.execute does: a daemon
+   that does not answer fails the lookup, every query recorded after that
+   names the daemon, and an exploit or capture class source on a rootful
+   daemon is refused (decision 0007, with no override; every source is recon
+   today, so this refuses nothing yet).
 3. Wait out the source's catalog rate, counted from the last query to it that
    the audit chain holds, and ask about a run or lane stop again, so a stop
    that came during the wait sends nothing. Then start an egress guard open
@@ -367,6 +372,8 @@ def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
         "response_bytes": 0,
         "response_sha256": None,
         "reasons": [],
+        # The daemon that runs the fetcher, once the lane has asked it; a query refused before that names none.
+        **({"daemon": call["daemon"]} if "daemon" in call else {}),
         **data,
     }
     return audit.append(call["engagement"], QUERY, body)
@@ -529,6 +536,9 @@ def execute(
     containers; a run stop is not, since a call already running its tool finishes (decision 0016 point 6).
     A refusal by the gate carries its verdicts on the result (gate_refused, run_wide, stop_lane), as run.execute's
     does, so the dispatcher counts it toward the pause and stops the lane at a decoy the same way.
+    The daemon that runs the fetcher is asked who it is once the images are ready and before the rate wait; its
+    name, socket and id go into every query recorded after that and into the facts record, and its runtime is
+    judged by run.rootless_refusal with no override. An RDAP redirect is a call of its own and asks again.
     """
     call = _check_call(call)
     kind = call["subject_kind"]
@@ -602,8 +612,17 @@ def execute(
         })
         image = box.image(prof)
         guard_image = box.guard_image()
+        # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
+        # there costs no wait, and every query from here on names the one that runs the fetcher.
+        ident = box.identity()
     except (profile.ProfileError, images.ImageError, guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)], "failed")
+    call["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
+    # Decision 0007 as run.execute applies it, with no override for a lookup: every source is recon class today
+    # (catalog, check_repo and gate), so this refuses nothing yet, and confined_vm is never an osint basis.
+    refused, _ = run.rootless_refusal(prof, ident, allow_rootful=False)
+    if refused:
+        return refuse([refused])
 
     marks: dict[str, bool] = {}
 
@@ -753,6 +772,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "subject": call["subject"],
         "destination": call["destination"],
         "destination_address": call["destination_address"],
+        "daemon": call["daemon"],
         "facts": facts,
         "counts": parsed["counts"],
         "people": people,

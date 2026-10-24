@@ -105,16 +105,24 @@ def docker_variables() -> Check:
 
 
 def rootless(daemon: daemons.Daemon | None = None) -> Check:
-    """Exploit work needs a rootless runtime (decision 0007); doctor reports which one the lanes daemon, or `daemon`, is."""
+    """Exploit work needs a rootless runtime (decision 0007); doctor reports which one the lanes daemon, or `daemon`, is.
+
+    It reads the whole docker info reply through daemons.rootless_from_info, the reading each call's own check uses,
+    so doctor and the run loop never disagree about one daemon.
+    """
     try:
         daemon = daemon or daemons.lanes()
-        argv = daemon.argv("info", "--format", "{{json .SecurityOptions}}")
+        argv = daemon.argv("info", "--format", "{{json .}}")
     except daemons.DaemonError as exc:
         return Check("rootless runtime", FAIL, f"cannot ask the Docker daemon: {exc}")
     proc = _run(argv, 20, env=daemon.env())
     if proc is None or proc.returncode != 0:
         return Check("rootless runtime", FAIL, "cannot ask the Docker daemon")
-    if any("rootless" in opt for opt in json.loads(proc.stdout) or []):
+    try:
+        info = json.loads(proc.stdout)
+    except ValueError:
+        return Check("rootless runtime", FAIL, "the Docker daemon's reply to docker info is not JSON")
+    if daemons.rootless_from_info(info):
         return Check("rootless runtime", OK, "rootless")
     return Check(
         "rootless runtime",

@@ -12,12 +12,15 @@ own event log uses.
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import subprocess
 
 import pytest
 
 import dockerargv
+import dockerinfo
 import fakebackend
 from knight import container, daemons, guard, profile
 
@@ -96,3 +99,92 @@ def test_both_backends_turn_a_hung_tool_into_a_knight_timeout(backend):
         box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7, stopped=lambda guard_up: None, ran=lambda: log.append(("ran",)))
     assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
     assert log == [("start", f"{NAME}-guard"), ("start", NAME), ("kill_name", NAME), ("ran",), ("remove", f"{NAME}-guard")]
+
+
+# --- Each call reads who its daemon is ------------------------------------------
+# Each test below failed before its fix.
+
+WHERE = f"the Docker daemon test at {dockerinfo.HOST}"
+
+
+def test_identity_asks_its_own_daemon_and_reads_its_id_and_runtime(real_identity, monkeypatch):
+    # No call asked its daemon anything, so no record could say which daemon ran it, and the rootless check asked
+    # the shell's daemon. One bounded docker info to the call's own socket, with the call's own environment.
+    info = dockerinfo.Info()
+    monkeypatch.setattr(subprocess, "Popen", info)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    box = container.Docker(daemons.lanes())
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False}
+    assert info.calls == [(dockerinfo.ARGV, daemons.lanes().env())]
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS)))
+    assert box.identity()["rootless"] is True
+
+
+@pytest.mark.parametrize("engine_id", ["", "a" * 129, "../../etc/passwd", "id\x1b[31mred", "two words", "id\nsecond line", 42, None, ["x"]])
+def test_identity_refuses_an_id_knight_cannot_record(real_identity, monkeypatch, engine_id):
+    # The id goes into every run record and the audit chain, and knight-re's daemon answers in VM root's words
+    # (decision 0020), so anything but an engine id's letters, digits, colons and dashes never reaches them.
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(engine_id)))
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} reported an id Knight cannot record$"):
+        container.Docker(daemons.lanes()).identity()
+
+
+@pytest.mark.parametrize("engine_id", [dockerinfo.ENGINE_ID, "WXYZ:ABCD:2345:EFGH:6789:IJKL:MNOP:QRST:UVWX:YZ23:4567:ABCD"])
+def test_identity_keeps_both_forms_of_engine_id_docker_has_used(real_identity, monkeypatch, engine_id):
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(engine_id)))
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    assert container.Docker(daemons.lanes()).identity()["id"] == engine_id
+
+
+CANNOT = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the docker daemon running?"
+
+
+@pytest.mark.parametrize(("answer", "why"), [
+    # The docker command line's own words, on its last line of stderr.
+    (dockerinfo.Info(b"", f"Client: Docker Engine\n{CANNOT}\n".encode(), 1), CANNOT),
+    # With a format, docker info prints what it has and puts the server's error in ServerErrors.
+    (dockerinfo.Info(json.dumps({"ServerErrors": [CANNOT]}).encode()), CANNOT),
+    # Control characters from a daemon's error never reach a record or the terminal.
+    (dockerinfo.Info(b"", f"\x1b{CANNOT}\u202e\x07\n".encode(), 1), CANNOT),
+    (dockerinfo.Info(b"", b"", 1), "docker info exited with 1"),
+    (dockerinfo.Info(hang=True), "docker info did not finish in 5 seconds"),
+])
+def test_a_daemon_that_does_not_answer_is_refused_in_the_docker_command_lines_words(real_identity, monkeypatch, answer, why):
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(why)}$"):
+        container.Docker(daemons.lanes()).identity()
+
+
+@pytest.mark.parametrize(("out", "why"), [
+    (b"x" * (2 * 1024 * 1024), "answered docker info with more than 1048576 bytes"),
+    (b"not json", "answered docker info with something other than a JSON object"),
+    (b"[1, 2]", "answered docker info with something other than a JSON object"),
+])
+def test_a_reply_knight_cannot_read_is_refused_and_read_only_to_its_cap(real_identity, monkeypatch, out, why):
+    # VM root can send an endless reply (decision 0020's residual list), so Knight keeps at most 1 MiB and stops the
+    # docker command line as soon as it passes that.
+    info = dockerinfo.Info(out)
+    monkeypatch.setattr(subprocess, "Popen", info)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} {re.escape(why)}$"):
+        container.Docker(daemons.lanes()).identity()
+    assert info.processes[0].killed is (len(out) > container.MAX_INFO)
+
+
+def test_both_backends_describe_their_daemon_in_one_shape(backend, real_identity, monkeypatch):
+    # The run loop and the osint lane record name, host and id and judge rootless from the same four keys, whichever
+    # backend runs the call.
+    box, _, _ = backend
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon")))
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False}
+
+
+def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(backend, real_identity, monkeypatch):
+    box, _, _ = backend
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(b"", f"{CANNOT}\n".encode(), 1))
+    if isinstance(box, fakebackend.FakeBackend):
+        box.down = CANNOT
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
+        box.identity()

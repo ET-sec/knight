@@ -256,17 +256,23 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
     return f"plan {ref['sha256'][:12]} rank {ref['rank']} waits for your signature: sign it with knight approve --plan and run it with --batch"
 
 
-def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None) -> dict[str, Any]:
+def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None, daemon: dict[str, Any] | None = None) -> dict[str, Any]:
     """Claim one planned job for this run, atomically. Raises DecisionError with the reason when refused.
 
     With `expect_entry`, the plan record a batch approval was signed against,
     the claim is refused unless that record is still the newest of its plan.
+    `daemon` is the name, socket and id of the Docker daemon the call asked
+    before claiming, recorded with the claim so a halt can tell whether it
+    reached the daemon the claimed work runs on.
     """
     engagement, run_id = call["engagement"], call["run_id"]  # recorded, never trusted
     sha, rank = ref["sha256"], ref["rank"]
     current_scope = scope_sha256(verified_scope)
     # Filled in under the lock with the plan record the claim is checked against.
     claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"], "run_id": run_id}
+    if daemon is not None:
+        # Only a claim the run loop made names one, so a claim written any other way keeps its shape.
+        claim_data["daemon"] = daemon
 
     def allowed(entries: list[dict[str, Any]]) -> str | None:
         if plan_entry(entries, sha) is None:
