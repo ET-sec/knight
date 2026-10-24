@@ -75,7 +75,7 @@ This covers `knight run` target names. OSINT source endpoints ([decision 0018](0
 - A hostname call off the lab costs about 8 HTTPS requests per resolver for a name one label under a signed second-level domain, each on a fresh TLS connection, asked one after another; a two-hop name through the three default resolvers is about 46. One validator per resolver serves both record types, so each zone's DS and DNSKEY step is asked once and AAAA adds about one request per name in the chain. Reusing one connection per resolver is a later speed-up.
 - A halt cannot interrupt a request already sent: at worst one more request, up to 20 seconds.
 - The host's own addresses and prefixes are read before each screen, from `ifconfig` and `netstat` on macOS and `ip` on Linux, sending nothing. On another system, or when they cannot be read, the call is refused, and so is a call whose daemon cannot name its networks.
-- The resolver list and the root trust anchors in `config/` are read by every hostname call off the lab, in every mode; `knight doctor` checks both without a query.
+- The resolver list, the root trust anchors and the Public Suffix List in `config/` are read by every hostname call off the lab, in every mode; `knight doctor` checks all three without a query, and a call refuses, with a record, when one cannot be read.
 - No test reaches a resolver: a fixture fails any unit test that calls the real DoH client, and a maintainer runs the live tests with `KNIGHT_LIVE_DNS=1`.
 
 ## Owner decisions, 2026-10-24

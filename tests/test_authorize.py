@@ -2042,3 +2042,23 @@ def test_a_decoy_among_the_answers_stops_the_lane_even_beside_an_excluded_one():
     assert screened(found, excluded=("203.0.113.5",), decoys=("203.0.113.66",)) == decoy
     # One address that is both is the decoy.
     assert screened(found, excluded=("203.0.113.66",), decoys=("203.0.113.66",)) == decoy
+
+
+# --- A suffix list that cannot be read refuses the lookup ----------------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize("broken", ["missing", "undecodable"])
+def test_a_suffix_list_that_cannot_be_read_refuses_the_lookup_without_raising(monkeypatch, tmp_path, broken):
+    # The first name check ran ahead of the lookup's fail-closed handling, so a missing list (FileNotFoundError) or one
+    # saved in another encoding (UnicodeDecodeError) left target_address, and run.execute with it, as an exception. The
+    # refusal for an unlisted top-level domain tells the operator to edit this very file. No request left, so no record.
+    path = tmp_path / "public_suffix_list.dat"
+    if broken == "undecodable":
+        path.write_bytes(b"// a list saved in another encoding\ntest\nexample\n\xff\n")
+    monkeypatch.setattr(authorize, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    world = named("203.0.113.7")
+    found = world.prover().target_address(NAME)
+    assert found.address is None and found.record is None and world.queries() == 0
+    assert found.reason.startswith(f"cannot look up {NAME!r}: cannot read {str(path)!r}: ")

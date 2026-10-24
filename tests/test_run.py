@@ -1906,3 +1906,26 @@ def test_a_lab_name_never_reaches_a_dns_over_https_resolver(verified, home, dock
     result = run.execute(dict(SCAN), verified[0], verified[2], prover=world.prover())
     assert result.status == "done", result.reasons
     assert world.queries() == 0 and json.loads(result.record.read_text())["resolve"] == LAB_RESOLVE
+
+
+# --- A suffix list that cannot be read --------------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize("broken", ["missing", "undecodable"])
+def test_a_suffix_list_that_cannot_be_read_refuses_a_call_off_the_lab_with_a_record(home, docker, quiet_host, tmp_path, monkeypatch, broken):
+    # The lookup's first name check raised out of execute, so a single call ended in a traceback with no run record
+    # and no chain entry, and a batch refused its hostname calls with nothing in the audit chain.
+    path = tmp_path / "public_suffix_list.dat"
+    if broken == "undecodable":
+        path.write_bytes(b"test\n\xff\n")
+    monkeypatch.setattr(authorize, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    world = world_of("203.0.113.7")
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
+    assert result.status == "refused" and result.reasons[0].startswith(f"cannot look up {NAME!r}: cannot read {str(path)!r}: ")
+    assert world.queries() == 0 and docker.calls == [] and docker.guard_events == []
+    record = json.loads(result.record.read_text())
+    assert record["status"] == "refused" and "resolve" not in record
+    assert _calls()[-1]["status"] == "refused"

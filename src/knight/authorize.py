@@ -271,10 +271,17 @@ _SUFFIX_LOCK = threading.Lock()
 
 
 def suffixes() -> Suffixes:
+    """The bundled Public Suffix List, read once. A list that cannot be read, missing or not UTF-8, raises
+    AuthorizationError and is read again on the next call."""
     global _SUFFIXES
     with _SUFFIX_LOCK:
         if _SUFFIXES is None:
-            _SUFFIXES = Suffixes((data_dir() / "public_suffix_list.dat").read_text(encoding="utf-8"))
+            path = data_dir() / "public_suffix_list.dat"
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise AuthorizationError(f"cannot read {str(path)!r}: {exc}") from exc
+            _SUFFIXES = Suffixes(text)
         return _SUFFIXES
 
 
@@ -532,21 +539,27 @@ class Prover:
         """Look one target name off the lab up, for its A and AAAA records, through every configured resolver. Never raises.
 
         `family` is the one the call connects over: IPv4 alone until slice 3.7. A name public DNS never answers is
-        refused before any query (name_problem), and so is every CNAME target it leads to. Resolvers are asked one
-        after another in config order, each for A and then AAAA through one validator, so each zone's DS and DNSKEY
-        step is asked once. Before every request `stopped()` is asked and the budget checked: a reason, or a lookup
-        RESOLVE_SECONDS old, ends it, and since the AAAA answers carry decoy tripwires the call is refused (decision
-        0023 item 13, owner decision 3). Each family is agreed on its own (agree). The lookup is refused when a
-        resolver fails on either type, or when the call's own family has no pick; a name whose only pick is IPv6 is
-        marked `family_untested`. Every return after the first request carries the record, with what was gathered so
-        far.
+        refused before any query (name_problem), and so is every CNAME target it leads to; a suffix list that cannot be
+        read refuses there too, with no record. Resolvers are asked one after another in config order, each for A and
+        then AAAA through one validator, so each zone's DS and DNSKEY step is asked once. Before every request
+        `stopped()` is asked and the budget checked: a reason, or a lookup RESOLVE_SECONDS old, ends it, and since the
+        AAAA answers carry decoy tripwires the call is refused (decision 0023 item 13, owner decision 3). Each family is
+        agreed on its own (agree). The lookup is refused when a resolver fails on either type, or when the call's own
+        family has no pick; a name whose only pick is IPv6 is marked `family_untested`. Every return after the first
+        request carries the record, with what was gathered so far.
         """
         name = target.lower().rstrip(".")
         found = TargetAddress(None, None, None, name=name)
         if family != 4:
             found.reason = f"{UNTESTED_V6}, so no call connects over IPv{family}"
             return found
-        found.reason = name_problem(target)
+        try:
+            found.reason = name_problem(target)
+        except AuthorizationError as exc:
+            # The bundled suffix list cannot be read (suffixes), and no request has left, so there is no record.
+            found.reason = f"cannot look up {target!r}: {exc}"
+        except Exception as exc:  # noqa: BLE001 - fail closed, as the lookup below does
+            found.reason = f"cannot look up {target!r}: {type(exc).__name__}: {exc}"
         if found.reason:
             return found
         lookups: list[dict[str, Any]] = []
@@ -920,7 +933,7 @@ class OwnNetwork:
 
 def name_problem(name: str) -> str | None:
     """Why `name` is never sent to a resolver, or None: names only this machine, the lab or no public zone answers, and
-    text that is no host name."""
+    text that is no host name. Raises AuthorizationError when the bundled suffix list cannot be read (suffixes)."""
     low = name.lower().rstrip(".")
     if ":" in low or "%" in low:
         # Python reads any text after '%' as an IPv6 zone, so a CNAME target such as fe80::1%x.example.test would be an

@@ -272,3 +272,25 @@ def test_doctor_passes_the_shipped_resolver_list_and_anchors():
     check = doctor.resolvers()
     assert check.status == doctor.OK, check
     assert check.detail.startswith(f"{len(authorize.resolvers())} DNS over HTTPS resolvers on different hosts, ") and "root trust anchor" in check.detail
+
+
+# --- The Public Suffix List every name off the lab reads ----------------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize("broken", ["missing", "undecodable"])
+def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path, broken):
+    # Every name off the lab meets the bundled Public Suffix List before any query, and the refusal for an unlisted
+    # top-level domain tells the operator to edit that file, but doctor read only the resolver list and the anchors, so
+    # a broken list refused every hostname call off the lab with nothing said before the run.
+    config = tmp_path / "knight.toml"
+    config.write_text(GOOD)
+    data = tmp_path / "authorization"
+    data.mkdir()
+    (data / "root-anchors.xml").write_bytes((authorize.data_dir() / "root-anchors.xml").read_bytes())
+    if broken == "undecodable":
+        (data / "public_suffix_list.dat").write_bytes(b"test\n\xff\n")
+    monkeypatch.setattr(authorize, "data_dir", lambda: data)
+    monkeypatch.setattr(authorize, "_SUFFIXES", None)
+    check = doctor.resolvers(config)
+    assert check.status == doctor.FAIL and check.detail.startswith(f"cannot read {str(data / 'public_suffix_list.dat')!r}: "), check

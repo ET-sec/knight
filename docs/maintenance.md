@@ -19,7 +19,7 @@ Anything that changes over time is stored once, as data, and everything else rea
 | Model choices per role | `knight.toml` (planned: no model table exists yet) | The harness, once models are configured |
 | Knowledge base source versions (ATT&CK, KEV, EPSS, NVD) | `catalog/sources.yaml` (from M2) | The knowledge base loader |
 | Data the owner's proof reads: the Public Suffix List, the DNS root trust anchors and the RDAP bootstrap files | `config/authorization/`, each file's source, version, date and SHA-256 in `config/authorization/sources.toml` | `src/knight/authorize.py` and `src/knight/doh.py`; the repo checker fails on a hash mismatch or an unlisted file |
-| DNS over HTTPS resolvers for the owner's proof and for target names off the lab, and how long a run reuses an owner's answer (`recheck_minutes`) | `[authorization]` in `config/knight.toml` | `src/knight/authorize.py`; `knight doctor` checks the list and the root trust anchors without a query |
+| DNS over HTTPS resolvers for the owner's proof and for target names off the lab, and how long a run reuses an owner's answer (`recheck_minutes`) | `[authorization]` in `config/knight.toml` | `src/knight/authorize.py`; `knight doctor` checks the list, the root trust anchors and the Public Suffix List without a query |
 | Lane views | `scripts/make_lane_views.py` | Writes `docs/diagrams/src/1*-lane-*.html`; the repo checker fails if those files differ from its output |
 | Diagrams | `docs/diagrams/src/*.html` and `style.css` | `npm run diagrams` renders PNG and PDF; `python scripts/check_repo.py --record-renders` then records the SHA-256 of each source in `docs/diagrams/.rendered.json` |
 

@@ -71,19 +71,22 @@ def gate_tests(root: Path | None = None) -> Check:
 
 
 def resolvers(path: Path | None = None) -> Check:
-    """The DNS over HTTPS resolvers and root trust anchors every hostname call off the lab reads, checked from disk.
+    """The DNS over HTTPS resolvers, root trust anchors and Public Suffix List every hostname call off the lab reads,
+    checked from disk.
 
     It sends no query: the resolver list under `[authorization]` in knight.toml (or `path`) must read, at least two on
-    hosts of their own, and the bundled root-anchors.xml must hold a trust anchor valid now. Either one broken refuses
-    every name off the lab in every authorization mode (decision 0023), and the owner's proof in letter mode.
+    hosts of their own, the bundled root-anchors.xml must hold a trust anchor valid now, and the bundled
+    public_suffix_list.dat must read. Any one broken refuses every name off the lab in every authorization mode
+    (decision 0023), and the owner's proof in letter mode.
     """
     try:
         urls = authorize.resolvers(path)
         anchors = doh.load_anchors(authorize.data_dir() / "root-anchors.xml", datetime.now(UTC))
+        authorize.suffixes()
     except (authorize.AuthorizationError, doh.DnsError) as exc:
         return Check("resolvers", FAIL, str(exc))
     plural = "" if len(anchors) == 1 else "s"
-    return Check("resolvers", OK, f"{len(urls)} DNS over HTTPS resolvers on different hosts, {len(anchors)} root trust anchor{plural} valid now")
+    return Check("resolvers", OK, f"{len(urls)} DNS over HTTPS resolvers on different hosts, {len(anchors)} root trust anchor{plural} valid now, the Public Suffix List readable")
 
 
 def docker(daemon: daemons.Daemon | None = None) -> Check:
