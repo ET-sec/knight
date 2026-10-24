@@ -8,6 +8,7 @@ import subprocess
 import pytest
 import yaml
 
+import dockerargv
 from knight import approval, audit, cli, doctor, images, parse, profile, run, tools
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
 from test_tools import CRAWL, jsonl, needs_opa, page
@@ -98,15 +99,15 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
 
     def fake(cmd, **kw):
         seen.append((cmd, kw))
-        return subprocess.CompletedProcess(cmd, 1 if cmd[1] == "image" else 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1 if dockerargv.sub(cmd) == "image" else 0, "", "")
 
     monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
     tag = images.ensure("box", tmp_path)
     full = images.source_sha256("box", tmp_path)
-    assert seen[0][0][:3] == ["/usr/bin/docker", "image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
+    assert dockerargv.args(seen[0][0])[:2] == ["image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
     cmd, kw = seen[1]
-    assert cmd == ["/usr/bin/docker", "build", "-q", "--label", f"knight.src={full}", "-t", tag, str(d)]
+    assert dockerargv.args(cmd) == ["build", "-q", "--label", f"knight.src={full}", "-t", tag, str(d)]
     assert kw["timeout"] == 1800
 
 
@@ -413,9 +414,9 @@ def test_the_bounded_reader_kills_a_tool_that_floods_stdout_and_keeps_only_the_c
     real_popen, real_run = sp.Popen, sp.run
 
     def kill(cmd, **k):
-        if cmd[1] != "kill":
+        if dockerargv.sub(cmd) != "kill":
             return real_run(cmd, **k)
-        killed.append(cmd[1:])
+        killed.append(dockerargv.args(cmd))
         procs[0].kill()
         return sp.CompletedProcess(cmd, 0, b"", b"")
 

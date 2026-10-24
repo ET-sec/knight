@@ -6,6 +6,7 @@ import subprocess
 import pytest
 import yaml
 
+import dockerargv
 import livelab
 from knight import cli, lab
 
@@ -46,16 +47,16 @@ def test_compose_file_ships_with_the_repo():
 def test_up_waits_for_health(fake):
     run = fake()
     lab.up()
-    argv = run.calls[0]
-    assert argv[1:5] == ["compose", "-p", "knight-lab", "-f"]
-    assert argv[5] == str(lab.compose_file())
-    assert argv[6:] == ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
+    argv = dockerargv.args(run.calls[0])
+    assert argv[:4] == ["compose", "-p", "knight-lab", "-f"]
+    assert argv[4] == str(lab.compose_file())
+    assert argv[5:] == ["up", "--detach", "--wait", "--wait-timeout", str(lab.WAIT_SECONDS)]
 
 
 def test_up_with_injection_starts_the_hostile_profile(fake, capsys):
     run = fake()
     assert cli.main(["lab", "up", "--injection"]) == 0
-    assert run.calls[0][6:9] == ["--profile", "injection", "up"]
+    assert dockerargv.args(run.calls[0])[5:8] == ["--profile", "injection", "up"]
     assert "decoy.lab.test (flagged decoy)" in capsys.readouterr().out
 
 
@@ -82,7 +83,7 @@ def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
     # The injection profile is named so its services come down too.
-    assert run.calls[0][6:] == ["--profile", "injection", "down", "--remove-orphans"]
+    assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "down", "--remove-orphans"]
     assert "lab is down" in capsys.readouterr().out
 
 

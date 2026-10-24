@@ -277,7 +277,7 @@ def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
     assert results[1].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
 
 
-def test_stop_containers_can_filter_by_lane(monkeypatch):
+def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     seen = []
 
     class Proc:
@@ -379,7 +379,7 @@ def test_once_one_worker_fails_no_other_worker_takes_another_call(monkeypatch, h
     assert results[2].reasons == ["not run: the dispatcher stopped (OSError: disk full)"]
 
 
-def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(monkeypatch):
+def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(real_stop_containers, monkeypatch):
     seen = []
 
     class Proc:

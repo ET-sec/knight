@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+import dockerargv
 import livelab
 from knight import guard, profile
 
@@ -25,10 +26,10 @@ class Fake:
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
-        sub = cmd[1]
+        sub = dockerargv.sub(cmd)
         if sub == "logs":
             return subprocess.CompletedProcess(cmd, 0, "ready\n" if self.ready else "", "iptables failed")
-        if sub == "inspect" or cmd[1:3] == ["network", "inspect"]:
+        if sub == "inspect" or dockerargv.args(cmd)[:2] == ["network", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0 if self.inspect_ok else 1, "", "")
         if sub == "run":
             return subprocess.CompletedProcess(cmd, 0 if self.run_ok else 1, "id\n", "no such image")
@@ -57,7 +58,7 @@ def test_image_tag_follows_the_sources():
 def test_guard_runs_with_only_the_capabilities_it_needs(fake):
     f = fake()
     assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout") == "g"
-    cmd = next(c for c in f.calls if c[1] == "run")
+    cmd = next(c for c in f.calls if dockerargv.sub(c) == "run")
     assert "knight.lane=scout" in cmd
     assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
     assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"] == ["NET_ADMIN", "NET_RAW"]
@@ -69,7 +70,7 @@ def test_guard_that_never_reports_ready_is_removed(fake):
     f = fake(ready=False)
     with pytest.raises(guard.GuardError, match="did not report ready"):
         guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001")
-    assert ["/usr/bin/docker", "rm", "-f", "g"] in f.calls
+    assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
 
 
 def test_guard_that_exits_early_is_reported(fake):
@@ -87,17 +88,17 @@ def test_guard_that_cannot_start_is_reported(fake):
 def test_egress_network_is_created_when_needed(fake):
     f = fake(inspect_ok=False)
     guard.ensure_egress_network()
-    assert ["/usr/bin/docker", "network", "create", "knight-egress"] in f.calls
+    assert ["network", "create", "knight-egress"] in [dockerargv.args(c) for c in f.calls]
 
 
-def test_drop_all_tells_every_guard(fake):
+def test_drop_all_tells_every_guard(fake, real_drop_all):
     f = fake()
     assert guard.drop_all("lab-001") == ["g1", "g2"]
-    execs = [c for c in f.calls if c[1] == "exec"]
-    assert [c[2] for c in execs] == ["g1", "g2"] and all(c[-1] == "drop" for c in execs)
+    execs = [dockerargv.split(c)[2] for c in f.calls if dockerargv.sub(c) == "exec"]
+    assert [e[0] for e in execs] == ["g1", "g2"] and all(e[-1] == "drop" for e in execs)
 
 
-def test_no_docker(monkeypatch):
+def test_no_docker(monkeypatch, real_drop_all):
     monkeypatch.setattr(guard.shutil, "which", lambda n: None)
     assert guard.drop_all("lab-001") == []
     with pytest.raises(guard.GuardError):
@@ -163,10 +164,10 @@ def test_real_guard_pinned_to_one_port_drops_every_other_port_on_the_address():
 def test_guard_passes_the_port_only_when_one_is_given(fake):
     fake = fake()
     guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "web", port=3000)
-    assert next(c for c in fake.calls if c[1] == "run")[-2:] == ["172.18.0.2", "3000"]
+    assert next(c for c in fake.calls if dockerargv.sub(c) == "run")[-2:] == ["172.18.0.2", "3000"]
     fake.calls.clear()
     guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout")
-    assert next(c for c in fake.calls if c[1] == "run")[-1] == "172.18.0.2"
+    assert next(c for c in fake.calls if dockerargv.sub(c) == "run")[-1] == "172.18.0.2"
 
 
 def test_the_dns_drop_comes_before_the_loopback_accept():
@@ -209,5 +210,5 @@ def test_a_guard_given_its_image_and_a_ready_network_checks_neither(fake, monkey
     f = fake()
     monkeypatch.setattr(guard, "ensure_image", lambda: pytest.fail("the guard image was checked a second time"))
     guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", image="knight-guard:given", network_ready=True)
-    assert not any(c[1:3] == ["network", "inspect"] for c in f.calls)
-    assert next(c for c in f.calls if c[1] == "run")[-2:] == ["knight-guard:given", "192.0.2.10"]
+    assert not any(dockerargv.args(c)[:2] == ["network", "inspect"] for c in f.calls)
+    assert next(c for c in f.calls if dockerargv.sub(c) == "run")[-2:] == ["knight-guard:given", "192.0.2.10"]

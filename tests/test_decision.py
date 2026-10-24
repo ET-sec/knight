@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import dockerargv
 from knight import audit, cli, decision, gate, plan, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,13 +51,19 @@ def signed(tmp_path, keys, **changes) -> Path:
 
 @pytest.fixture
 def docker(monkeypatch):
-    """Answers the resolve list scan and the tool run without Docker."""
+    """Answers the resolve list scan, the tool run and the kill at a timeout without Docker, and fails on anything else."""
     seen = []
 
     def fake(cmd, **kwargs):
         if cmd[0] != "/usr/bin/docker":
             return REAL_RUN(cmd, **kwargs)  # the gate's own opa call
         seen.append(cmd)
+        sub = dockerargv.sub(cmd)
+        if sub == "kill":
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if sub != "run":
+            # A docker command the fake does not know fails the test rather than getting a scan back.
+            pytest.fail(f"the fake docker answers run and kill, not {cmd!r}")
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
         # A planned first look is a naabu sweep; nmap spells the same option --top-ports.

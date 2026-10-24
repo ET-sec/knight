@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import dockerargv
 import livelab
 from knight import cli, images, parse, profile, run, scope, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
@@ -147,11 +148,12 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
     full = images.source_sha256("box", tmp_path)
 
     def fake(cmd, **kw):
-        calls.append(cmd[1])
-        if cmd[1] == "build":
+        sub = dockerargv.sub(cmd)
+        calls.append(sub)
+        if sub == "build":
             assert cmd[cmd.index("--label") + 1] == f"knight.src={full}"
         # A present image answers with its knight.src label.
-        return subprocess.CompletedProcess(cmd, answers[cmd[1] if cmd[1] != "image" else "inspect"], full if cmd[1] == "image" else "", "boom")
+        return subprocess.CompletedProcess(cmd, answers[sub if sub != "image" else "inspect"], full if sub == "image" else "", "boom")
 
     monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(images.subprocess, "run", fake)
@@ -166,7 +168,7 @@ def test_ensure_builds_once_and_reports_a_failed_build(tmp_path, monkeypatch):
         images.ensure("box", tmp_path)
 
     def slow(cmd, **kw):
-        if cmd[1] == "build":
+        if dockerargv.sub(cmd) == "build":
             raise subprocess.TimeoutExpired(cmd, 1)
         return subprocess.CompletedProcess(cmd, 1, "", "")
 
@@ -394,7 +396,7 @@ def test_an_image_whose_label_does_not_carry_the_full_hash_is_rebuilt(tmp_path, 
     (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
     calls = []
     monkeypatch.setattr(images.shutil, "which", lambda n: "/usr/bin/docker")
-    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(cmd[1]) or subprocess.CompletedProcess(cmd, 0, "someone-else\n" if cmd[1] == "image" else "", ""))
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: calls.append(dockerargv.sub(cmd)) or subprocess.CompletedProcess(cmd, 0, "someone-else\n" if dockerargv.sub(cmd) == "image" else "", ""))
     images.ensure("box", tmp_path)
     assert calls == ["image", "build"]
 

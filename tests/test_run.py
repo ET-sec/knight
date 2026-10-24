@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+import dockerargv
 import livelab
 from knight import approval, audit, cli, doctor, profile, run, scope
 
@@ -63,7 +64,11 @@ def verified(tmp_path):
 
 
 class FakeDocker:
-    """Answers the resolve list scan and the tool run without Docker."""
+    """Answers the resolve list scan, the tool run and the kill at a timeout without Docker, and fails on anything else.
+
+    A docker command it does not know fails the test rather than getting nmap XML back, so a call that starts
+    asking Docker something new (a ps, an info, a network inspect) is seen, not answered as if it were a scan.
+    """
 
     def __init__(self, address=b'<address addr="172.18.0.2" addrtype="ipv4"/>', returncode=0, stdout=NMAP_XML):
         self.calls = []
@@ -75,6 +80,11 @@ class FakeDocker:
         if cmd[0] != "/usr/bin/docker":
             return REAL_RUN(cmd, **kwargs)  # the gate's own opa call
         self.calls.append(cmd)
+        sub = dockerargv.sub(cmd)
+        if sub == "kill":
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if sub != "run":
+            pytest.fail(f"the fake docker answers run and kill, not {cmd!r}")
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, self.address, b"")
         if "-top-ports" in cmd:
@@ -102,6 +112,23 @@ def docker(monkeypatch):
 
     monkeypatch.setattr(run, "lab_subnets", lambda: [run.ipaddress.ip_network("172.18.0.0/16")])
     return fake
+
+
+# --- the fake itself ------------------------------------------------------------
+# Each test below failed before its fix.
+
+
+def test_the_fake_docker_fails_the_test_on_a_command_it_does_not_know():
+    # It answered every docker command with nmap XML, so an image build, a ps or an info read as a scan, and a test
+    # could pass on a path that asked Docker something it was never meant to.
+    with pytest.raises(pytest.fail.Exception, match="answers run and kill"):
+        FakeDocker()(["/usr/bin/docker", "image", "inspect", "knight-nmap:test"])
+
+
+def test_the_fake_docker_reads_a_kill_past_a_daemon_flag():
+    # Slice 3.2 names the daemon before every subcommand, so the fake reads the subcommand where docker does.
+    killed = FakeDocker()(["/usr/bin/docker", "--host", "unix:///knight-test/docker.sock", "kill", "knight-000000000003"])
+    assert killed.returncode == 0 and killed.stdout == b""
 
 
 # --- profiles -----------------------------------------------------------------
@@ -402,8 +429,8 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
             return REAL_RUN(cmd, **kwargs)
         if "-sL" in cmd:
             return subprocess.CompletedProcess(cmd, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b"")
-        if cmd[1] == "kill":
-            killed.append(cmd[2])
+        if dockerargv.sub(cmd) == "kill":
+            killed.append(dockerargv.split(cmd)[2][0])
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
 
@@ -784,20 +811,21 @@ def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verifie
 
 
 @needs_opa
-def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, monkeypatch):
+def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real_stop_containers, monkeypatch):
     # The docker commands, guard starts and stops, run records and audit chain of a call that finishes, one whose
     # tool Knight kills at its timeout, and one halted while its guard starts, held against a file written before
-    # run.py and osint.py moved onto one container pipeline (tests/parity.py).
+    # run.py and osint.py moved onto one container pipeline (tests/parity.py). The halt's two ps sweeps run the
+    # real stop_containers against the fake, so the fixture pins them too.
     import parity
 
     parity.freeze(monkeypatch, run, audit)
     fake = run.subprocess.run
 
     def answer(cmd, **kwargs):
-        if cmd[0] == "/usr/bin/docker" and cmd[1] == "ps":
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "ps":
             docker.calls.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, "", "")
-        if cmd[0] == "/usr/bin/docker" and cmd[1] == "run" and "knight.run=p2" in cmd and "-sL" not in cmd:
+        if cmd[0] == "/usr/bin/docker" and dockerargv.sub(cmd) == "run" and "knight.run=p2" in cmd and "-sL" not in cmd:
             docker.calls.append(cmd)
             raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
         return fake(cmd, **kwargs)

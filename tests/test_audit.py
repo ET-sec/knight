@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, cli, container, run, scope
+import dockerargv
+from knight import audit, cli, container, guard, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -125,7 +126,7 @@ def test_halt_overrides_the_signed_scope(home, monkeypatch):
     assert audit.read("lab-001")[-1]["kind"] == "halt"
 
 
-def test_halt_kills_labelled_containers(home, monkeypatch):
+def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch):
     calls = []
 
     def fake(cmd, **kwargs):
@@ -137,14 +138,31 @@ def test_halt_kills_labelled_containers(home, monkeypatch):
     doc = audit.halt("lab-001", "drill", "tester")
     assert doc["containers_killed"][:2] == ["abc", "def"]
     assert "label=knight.engagement=lab-001" in calls[0]
-    assert calls[1][1:] == ["kill", "abc", "def"]
+    assert dockerargv.args(calls[1]) == ["kill", "abc", "def"]
     assert len([c for c in calls if "ps" in c]) == 2  # the second sweep
 
 
-def test_halt_without_docker_still_blocks_new_calls(home, monkeypatch):
+def test_halt_without_docker_still_blocks_new_calls(home, real_stop_containers, monkeypatch):
     monkeypatch.setattr(container.shutil, "which", lambda n: None)
     assert audit.halt("lab-001", "drill", "tester")["containers_killed"] == []
     assert audit.halted("lab-001")
+
+
+@pytest.mark.skipif(os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1", reason="a live session reaches its daemon on purpose")
+def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp_path, monkeypatch):
+    # Failed before its fix (tests/conftest.py): two halts in test_plan.py stubbed nothing, so every run of the suite
+    # listed and killed lab-001's containers on whatever daemon the developer's shell or CI named.
+    seen = []
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(container.shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
+    with pytest.raises(pytest.fail.Exception, match=r"through guard\.drop_all\('lab-001',\)"):
+        audit.halt("lab-001", "drill", "tester")
+    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+    with pytest.raises(pytest.fail.Exception, match=r"through audit\.stop_containers\('lab-001',\)"):
+        audit.halt("lab-001", "drill", "tester")
+    assert seen == [] and audit.halted("lab-001")
 
 
 def test_resume_needs_the_operators_key(home, keys, tmp_path, monkeypatch):

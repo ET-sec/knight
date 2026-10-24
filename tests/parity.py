@@ -6,11 +6,20 @@ the docker commands, the guard starts and stops, the run or facts records and
 the audit chain with a file under tests/fixtures/runner/. That file was
 written before run.py and osint.py moved onto one container pipeline, so a
 difference is a change in what a call does, not in how the code is laid out.
+
+A change that means to alter what a call leaves behind regenerates the file
+rather than editing it: the chain is hash linked JSON lines, so a hand edit
+cannot keep it whole. Run the parity tests with KNIGHT_PARITY_WRITE=1 and
+`check` writes what it captured in place of comparing it; then review the
+diff against the entries the change says it changes, and nothing else. The
+writer refuses while CI is set, so a fixture is never rewritten by the run
+that is meant to check it.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from datetime import datetime
@@ -18,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "runner"
+WRITE = "KNIGHT_PARITY_WRITE"
 GUARD_ARGS = ("address", "network", "name", "run_id", "engagement", "lane", "port")
 
 
@@ -61,7 +71,19 @@ class GuardLog:
 
 
 def check(name: str, captured: dict[str, Any]) -> None:
-    """Compare what was captured with the file written before the refactor."""
-    expected = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    """Compare what was captured with the file written before the refactor, or write it when KNIGHT_PARITY_WRITE=1."""
     got = json.loads(json.dumps(captured))
+    if os.environ.get(WRITE) == "1":
+        write(name, got)
+        return
+    expected = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
     assert got == expected
+
+
+def write(name: str, captured: dict[str, Any]) -> None:
+    """Write what was captured as the fixture `name`, laid out as the committed files are, so a diff shows only what changed."""
+    if os.environ.get(WRITE) != "1":
+        raise AssertionError(f"parity.write runs only with {WRITE}=1, so no test rewrites a fixture by accident")
+    if "CI" in os.environ:
+        raise AssertionError(f"{WRITE}=1 is refused while CI is set: a fixture is rewritten on a developer's machine and its diff reviewed, never by the run that checks it")
+    (FIXTURES / f"{name}.json").write_text(json.dumps(captured, indent=1, sort_keys=True) + "\n", encoding="utf-8")
