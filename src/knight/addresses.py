@@ -149,8 +149,9 @@ class Embedded:
     """The IPv4 addresses one IPv6 address carries, as dotted text sorted by value.
 
     `exact`: its form says so (IPv4-mapped, IPv4-compatible, NAT64 under 64:ff9b::/96, 6to4, both Teredo addresses,
-    ISATAP). `possible`: a NAT64 prefix of a length the answer does not say could put one there, so each is matched
-    only against single addresses, never against a range.
+    ISATAP). `possible`: a NAT64 prefix of a length the answer does not say could put one there, or the last four groups
+    read as decimal spell one (::192:0:2:66, _decimal_groups), so each is matched only against single addresses, never
+    against a range.
     """
 
     exact: list[str] = field(default_factory=list)

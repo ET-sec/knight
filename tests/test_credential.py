@@ -211,7 +211,8 @@ def test_an_osint_query_that_was_not_refused_does_not_count(home, status):
 
 def test_an_untested_family_refusal_is_not_counted(home):
     # knight-egress carries IPv4 only until slice 3.7, so a name with only IPv6 addresses, or an IPv6 address given as
-    # the target, is refused as untested in that family: Knight's own limit, which no target caused (decision A2).
+    # the target, is refused as untested in that family: Knight's own limit, which no target caused (decision 0023
+    # item 5, owner decision 2).
     c = cred()
     audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", "family_untested": True})
     assert c.renew(), c.revoked_reason

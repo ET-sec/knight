@@ -1738,9 +1738,9 @@ def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
 
 @needs_opa
 def test_a_refused_lookup_off_the_lab_counts_toward_the_run_credential(home, docker, quiet_host):
-    # Owner default B1.12: a lookup the zone or the resolvers made fail is a refusal the run credential counts, as a
-    # failed list scan was, so one revokes a batch at its next renewal; 10a marked every name off the lab as Knight's
-    # own limit, uncounted.
+    # A failed lookup is a refused call (decision 0023, consequences): a lookup the zone or the resolvers made fail is a
+    # refusal the run credential counts, as a failed list scan was, so one revokes a batch at its next renewal; 10a
+    # marked every name off the lab as Knight's own limit, uncounted.
     cred = credential.RunCredential("lab-001", {"r1"}, off_lab_scope, off_lab_scope())
     world = World(second={})
     world.address(NAME, "203.0.113.7", resolver=R1)

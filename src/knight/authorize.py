@@ -536,9 +536,10 @@ class Prover:
         after another in config order, each for A and then AAAA through one validator, so each zone's DS and DNSKEY
         step is asked once. Before every request `stopped()` is asked and the budget checked: a reason, or a lookup
         RESOLVE_SECONDS old, ends it, and since the AAAA answers carry decoy tripwires the call is refused (decision
-        A1). Each family is agreed on its own (agree). The lookup is refused when a resolver fails on either type, or
-        when the call's own family has no pick; a name whose only pick is IPv6 is marked `family_untested`. Every return
-        after the first request carries the record, with what was gathered so far.
+        0023 item 13, owner decision 3). Each family is agreed on its own (agree). The lookup is refused when a
+        resolver fails on either type, or when the call's own family has no pick; a name whose only pick is IPv6 is
+        marked `family_untested`. Every return after the first request carries the record, with what was gathered so
+        far.
         """
         name = target.lower().rstrip(".")
         found = TargetAddress(None, None, None, name=name)

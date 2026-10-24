@@ -295,7 +295,7 @@ def literal_refusal(call_target: str, target: str) -> tuple[str | None, bool]:
     `target` is the address in its one spelling and `call_target` as the call gave it. Off the lab the tool joins its
     guard's network namespace, so a loopback address there is the guard's own empty loopback. knight-egress carries
     IPv4 alone until slice 3.7, so any other IPv6 address is refused as untested in that family, which a run credential
-    does not count (decision A2).
+    does not count (decision 0023 item 5, owner decision 2).
     """
     ip = ipaddress.ip_address(target)
     if ip.is_loopback:

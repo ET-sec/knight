@@ -1767,8 +1767,8 @@ def test_own_networks_that_cannot_be_read_refuse_the_call(monkeypatch):
 
 
 def test_a_lookup_stopped_before_the_aaaa_walk_finishes_refuses_with_ipv6_not_asked():
-    # Decision A1: the AAAA answers carry decoy tripwires, so a call never goes ahead without them. The stop lands
-    # after the second resolver's A answer, before its AAAA question.
+    # Decision 0023 item 13 and owner decision 3: the AAAA answers carry decoy tripwires, so a call never goes ahead
+    # without them. The stop lands after the second resolver's A answer, before its AAAA question.
     world = named("203.0.113.7", "2001:db8::7")
     found = world.prover().target_address(NAME, stopped=lambda: "the run was stopped" if (f"{NAME}.", "A") in world.resolvers[1].queries else None)
     assert found.address is None and found.reason == "the run was stopped"
@@ -1777,7 +1777,7 @@ def test_a_lookup_stopped_before_the_aaaa_walk_finishes_refuses_with_ipv6_not_as
 
 
 def test_a_resolver_error_on_aaaa_alone_refuses_the_ipv4_call():
-    # Decision A1, pinned: a resolver that fails on AAAA leaves the IPv6 tripwires unread.
+    # Owner decision 3 of decision 0023, pinned: a resolver that fails on AAAA leaves the IPv6 tripwires unread.
     def bogus(query, resp):
         if query.question[0].rdtype == dns.rdatatype.AAAA:
             resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
@@ -1838,8 +1838,9 @@ def test_a_decoy_or_excluded_answer_refuses_a_name_with_no_ipv4_pick(shape, key,
 
 
 def test_an_ipv6_only_names_family_is_screened_and_recorded(monkeypatch):
-    # Part A screens and records the IPv6 pick as well as computing it; with no IPv4 pick nothing looked, so a pick no
-    # target can be read "picked" in the record, and this machine's own address was refused as untested, uncounted.
+    # Each family gets its own screen and the record keeps both (decision 0023 item 5), so the IPv6 pick is screened and
+    # recorded as well as computed; with no IPv4 pick nothing looked, so a pick no target can be read "picked" in the
+    # record, and this machine's own address was refused as untested, uncounted.
     found = lookup(named("fe80::1"))
     assert screened(found) == (found.reason, False) and found.family_untested is True
     assert found.record["families"]["6"]["status"] == "never" and found.record["families"]["6"]["why"] == "fe80::1 is link-local, which no target off the lab can be"
