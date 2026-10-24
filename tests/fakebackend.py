@@ -1,0 +1,250 @@
+"""A container backend with no Docker behind it, for tests that drive Knight's real run loop.
+
+FakeBackend implements container.Backend in container.Docker's order: the
+stop check, the guard, the stop check again, the tool, `ran`, and the
+guard's removal in a `finally`, whatever came of the tool. It answers a name
+lookup from a table and a tool run from a function per profile, and keeps
+what each run was handed (the profile, the argv, the image and the
+isolation), so a test reads the address and port a call's guard opened
+instead of the docker argv positions that happened to carry them.
+
+Every container it starts carries the labels Docker's would, so a kill by
+label or a guard drop finds what a real one would find. A tool run it has no
+answer for, and (with `allow_unguarded` off) a container started with no
+guard, fail the test instead of getting a reply made up for them.
+
+`install` puts it behind container.backend, routes guard.drop_all to it
+until audit.halt asks the backend itself, and hides `docker` from PATH, so a
+path around the seam fails instead of finding a daemon. A test that halts or
+stops a lane on it also asks for conftest's `real_stop_containers`, so the
+kill goes through audit.stop_containers to the fake. tests/test_container.py
+holds the fake and container.Docker to one order.
+"""
+
+from __future__ import annotations
+
+import itertools
+import secrets
+import shutil
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+
+from knight import container, guard, profile
+
+REAL_WHICH = shutil.which
+
+
+@dataclass
+class Box:
+    """One container on the fake daemon, labelled as Docker's would be."""
+
+    id: str
+    name: str
+    role: str  # "guard", "tool" or "resolve"
+    labels: dict[str, str]
+    state: str = "running"  # running, exited, killed or removed
+    dropped: bool = False  # a guard told to drop all traffic, as a halt does before it kills
+
+
+@dataclass
+class Run:
+    """One Backend.run: what the run loop handed over, and what the fake daemon did with it."""
+
+    prof: profile.Profile
+    argv: list[str]
+    image: str | None
+    isolation: container.Isolation
+    name: str
+    timeout: int
+    asked: list[bool] = field(default_factory=list)
+    guard_box: Box | None = None
+    tool_box: Box | None = None
+
+    @property
+    def profile_id(self) -> str:
+        return self.prof.data["id"]
+
+    @property
+    def resolving(self) -> bool:
+        """A name lookup: the profile's own list scan of one name, which sends nothing to the target."""
+        return "resolve_argv" in self.prof.data and self.argv == self.prof.resolve_argv(self.argv[-1])
+
+
+# A tool's reply: its stdout alone, for exit 0, or (exit code, stdout, stderr).
+Answer = Callable[[Run], "bytes | tuple[int, bytes, bytes]"]
+
+
+class FakeBackend:
+    """container.Backend over a fake daemon.
+
+    `names` maps a lowercase name with no trailing dot to the address its lookup finds, and `default_address`
+    answers every other name (None: the lookup finds nothing). `answers` maps a profile id to the function
+    that answers its tool run. `on_tool`, when set, is called while each container runs, so a test can halt
+    or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
+    which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
+    Docker.run raises. With `allow_unguarded` off, a container started with no guard fails the test.
+    """
+
+    def __init__(self, names: dict[str, str] | None = None, default_address: str | None = None, allow_unguarded: bool = True) -> None:
+        self.names = dict(names or {})
+        self.default_address = default_address
+        self.allow_unguarded = allow_unguarded
+        self.answers: dict[str, Answer] = {}
+        self.on_tool: Callable[[Run], Any] | None = None
+        self.hang: Callable[[Run], bool] = lambda run: False
+        self.runs: list[Run] = []
+        self.boxes: list[Box] = []
+        # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
+        self.events: list[tuple[Any, ...]] = []
+        self._ids = itertools.count(1)
+        # The dispatcher can run calls on several threads, and a halt can land from another one.
+        self._lock = threading.Lock()
+
+    @property
+    def tools(self) -> list[Run]:
+        """Runs whose tool container started, name lookups left out."""
+        return [r for r in self.runs if r.tool_box is not None and not r.resolving]
+
+    @property
+    def resolves(self) -> list[Run]:
+        return [r for r in self.runs if r.resolving]
+
+    def image(self, prof: profile.Profile) -> str:
+        # Docker builds a folder's image here; the fake names it and builds nothing.
+        return prof.data.get("image") or f"knight-{prof.data['build']}:fake"
+
+    def guard_image(self) -> str:
+        return "knight-guard:fake"
+
+    def run(
+        self,
+        prof: profile.Profile,
+        argv: list[str],
+        image: str | None,
+        isolation: container.Isolation,
+        *,
+        name: str | None = None,
+        timeout: int | None = None,
+        stopped: container.Stopped | None = None,
+        ran: Callable[[], None] | None = None,
+    ) -> container.Outcome:
+        run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
+        with self._lock:
+            self.runs.append(run)
+
+        def ask(guard_up: bool) -> str | None:
+            if stopped is None:
+                return None
+            run.asked.append(guard_up)
+            return stopped(guard_up)
+
+        if isolation.allowed is None:
+            if not self.allow_unguarded:
+                pytest.fail(f"{run.name} ran on {isolation.network} with no guard")
+            # As Docker.run does today: no guard, so no stop question and no `ran`; the container joins the network itself.
+            return container.Outcome(proc=self._tool(run))
+        why = ask(False)
+        if why:
+            return container.Outcome(stopped=why)
+        port = isolation.port
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+            # guard.start's own check, so a port the real guard refuses is refused here too.
+            raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
+        run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
+        try:
+            why = ask(True)
+            if why:
+                return container.Outcome(stopped=why, guarded=True)
+            started = time.monotonic()
+            try:
+                proc = self._tool(run)
+            finally:
+                if ran:
+                    ran()
+        finally:
+            self._remove(run.guard_box)
+        return container.Outcome(proc=proc, guarded=True, seconds=round(time.monotonic() - started, 3))
+
+    def kill(self, engagement: str, lane: str | None = None) -> list[str]:
+        """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do."""
+        with self._lock:
+            # The lane matches exactly, so an empty lane never widens a kill to the whole engagement.
+            found = [b for b in self.boxes if b.state == "running" and b.labels["knight.engagement"] == engagement and (lane is None or b.labels["knight.lane"] == lane)]
+            for b in found:
+                b.state = "killed"
+            ids = [b.id for b in found]
+            self.events.append(("kill", engagement, lane, ids))
+        return ids
+
+    def drop_guards(self, engagement: str) -> list[str]:
+        """Tell every running guard of the engagement to drop all traffic, as guard.drop_all does."""
+        with self._lock:
+            found = [b for b in self.boxes if b.state == "running" and b.role == "guard" and b.labels["knight.engagement"] == engagement]
+            for b in found:
+                b.dropped = True
+            ids = [b.id for b in found]
+            self.events.append(("drop_guards", engagement, ids))
+        return ids
+
+    def _start(self, name: str, role: str, isolation: container.Isolation) -> Box:
+        labels = {"knight.run": isolation.run_id, "knight.engagement": isolation.engagement, "knight.lane": isolation.lane}
+        if role == "guard":
+            labels["knight.role"] = "guard"
+        with self._lock:
+            box = Box(f"{next(self._ids):012x}", name, role, labels)
+            self.boxes.append(box)
+            self.events.append(("start", name))
+        return box
+
+    def _remove(self, box: Box) -> None:
+        with self._lock:
+            box.state = "removed"
+            self.events.append(("remove", box.name))
+
+    def _tool(self, run: Run) -> subprocess.CompletedProcess[bytes]:
+        run.tool_box = self._start(run.name, "resolve" if run.resolving else "tool", run.isolation)
+        try:
+            if self.on_tool:
+                self.on_tool(run)
+            if run.tool_box.state == "killed":
+                return subprocess.CompletedProcess(run.argv, 137, b"", b"")
+            if self.hang(run):
+                with self._lock:
+                    run.tool_box.state = "killed"
+                    self.events.append(("kill_name", run.name))
+                raise container.RunError(f"tool did not finish in {run.timeout} seconds and was killed") from subprocess.TimeoutExpired(run.argv, run.timeout)
+            return self._lookup(run) if run.resolving else self._answer(run)
+        finally:
+            with self._lock:
+                if run.tool_box.state == "running":
+                    run.tool_box.state = "exited"
+
+    def _lookup(self, run: Run) -> subprocess.CompletedProcess[bytes]:
+        # nmap's list scan prints the address a name resolves to, and nothing for a name that does not resolve.
+        address = self.names.get(run.argv[-1].lower().rstrip("."), self.default_address)
+        out = f'<address addr="{address}" addrtype="{"ipv6" if ":" in address else "ipv4"}"/>'.encode() if address else b""
+        return subprocess.CompletedProcess(run.argv, 0, out, b"")
+
+    def _answer(self, run: Run) -> subprocess.CompletedProcess[bytes]:
+        answer = self.answers.get(run.profile_id)
+        if answer is None:
+            pytest.fail(f"the fake backend has no answer for a {run.profile_id} run: {run.argv!r}")
+        reply = answer(run)
+        code, out, err = (0, reply, b"") if isinstance(reply, bytes) else reply
+        return subprocess.CompletedProcess(run.argv, code, out, err)
+
+
+def install(monkeypatch: pytest.MonkeyPatch, fake: FakeBackend) -> FakeBackend:
+    """Put `fake` behind container.backend for this test, and leave no way to a real daemon around it."""
+    monkeypatch.setattr(container, "backend", lambda: fake)
+    # audit.halt drops the guards through guard.drop_all, around the seam, until it asks the backend itself.
+    monkeypatch.setattr(guard, "drop_all", fake.drop_guards)
+    # Anything that still looks for the docker binary finds none, so it fails instead of reaching a daemon.
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None if cmd == "docker" else REAL_WHICH(cmd, *args, **kwargs))
+    return fake

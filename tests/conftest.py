@@ -14,8 +14,9 @@ A halt, a lane stop and a revoked proof list and kill containers through
 `audit.stop_containers` and `guard.drop_all`, on whatever daemon the shell
 names. Both fail the test unless it stubs them, so a unit test that halts
 cannot kill containers on the developer's Docker or on CI's. A test that
-fakes the docker command line under them asks for `real_stop_containers` or
-`real_drop_all` to run the real code against its fake. Live tests
+fakes the docker command line under them, or puts tests/fakebackend.py
+behind the backend seam, asks for `real_stop_containers` or `real_drop_all`
+to run the real code against its fake. Live tests
 (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1) reach their daemon on purpose, so
 this guard stands aside for them.
 """
@@ -68,7 +69,7 @@ def _no_daemon_reached(monkeypatch):
 
 @pytest.fixture
 def real_stop_containers(monkeypatch):
-    """The real audit.stop_containers, for a test that fakes the docker command line under it."""
+    """The real audit.stop_containers, for a test that fakes the docker command line or the backend under it."""
     monkeypatch.setattr(audit, "stop_containers", REAL_STOP_CONTAINERS)
 
 
