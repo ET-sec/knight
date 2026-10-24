@@ -2,7 +2,7 @@
 
 Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
-Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS).
+Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS), Domain Name System (DNS), Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH), Internet Protocol version 4 (IPv4).
 
 | # | Decision | Status |
 |---|----------|--------|
@@ -26,6 +26,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0018](0018-osint-lane.md) | An organization-level OSINT lane: typed subjects with no person type, sources and subjects listed in the signed scope, personal data redacted at parse time, no breach data, verifying a found secret is a never-auto step, findings stay candidates until signed into scope | Accepted, design only |
 | [0019](0019-finding-record.md) | One finding record with a stable id; a finding starts as a candidate from a scanner, only the verifier makes it verified after a second tool reproduces it, and the verifier or the signed tester of record drops it, with state read from the audit chain | Proposed, partly built |
 | [0020](0020-knight-re-confined-vm.md) | Artifact calls run only in knight-re, a Knight-only Lima VM confined from the Mac's side: a macOS sandbox profile around the whole limactl tree, two layers against guest listeners, doctor checks the live host agent, recreated never repaired | Proposed, slice 3.1 built |
+| [0023](0023-network-modes.md) | Network modes for tool containers: a guarded resolve open only to Docker's resolver on the lab, and names off the lab looked up by the harness over DNS over HTTPS through the configured resolvers, never in a container, in both address families and connected over IPv4 until slice 3.7 | Proposed, slice 3.2 built |
 
 ## Format
 
