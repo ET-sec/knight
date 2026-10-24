@@ -1,6 +1,8 @@
 #!/bin/sh
 # guard.sh ADDRESS [PORT]: allow loopback and traffic to and from ADDRESS, or
 # only TCP to and from PORT on ADDRESS when PORT is given; drop the rest.
+# guard.sh resolve 127.0.0.11: a name lookup's guard on the internal lab
+# network; allow loopback, where Docker's resolver listens, and nothing else.
 # Then wait. `guard.sh` is run once per call; `drop` is exec'd on halt.
 set -eu
 if [ "${1:-}" = "drop" ]; then
@@ -9,8 +11,21 @@ if [ "${1:-}" = "drop" ]; then
   done
   exit 0
 fi
-addr="$1"
+mode=address
+if [ "${1:-}" = "resolve" ]; then
+  mode=resolve
+  shift
+fi
+addr="${1:-}"
 port="${2:-}"
+if [ "$mode" = resolve ]; then
+  # Checked before any rule, so a guard asked to open more than Docker's
+  # resolver exits before it is ready and its lookup never starts.
+  if [ -n "$port" ]; then echo "a resolve guard takes no port" >&2; exit 2; fi
+  if [ "$addr" != 127.0.0.11 ]; then echo "a resolve guard opens only Docker's resolver 127.0.0.11, not $addr" >&2; exit 2; fi
+elif [ -z "$addr" ]; then
+  echo "a guard needs the one address it opens" >&2; exit 2
+fi
 case "$port" in
   "") ;;
   *[!0-9]*) echo "port must be a number" >&2; exit 2 ;;
@@ -22,24 +37,33 @@ for t in iptables ip6tables; do
   $t -P FORWARD DROP
   $t -F
 done
-# Docker answers DNS on 127.0.0.11 inside this namespace and forwards it out,
-# which would give every tool a path past the firewall. The harness resolves
-# names before the tool starts, so the tool needs no DNS at all.
-iptables -A OUTPUT -d 127.0.0.11 -j DROP
+# Docker answers DNS on 127.0.0.11 inside this namespace and, on a network
+# with outside access, forwards it out from its own namespace, which would
+# give every tool a path past the firewall. The harness looks the target up
+# before the tool starts, so a tool's guard drops that resolver and the tool
+# needs no DNS at all. A resolve guard is the one that keeps it: it runs only
+# on the internal lab network, where Docker answers lab names itself and
+# forwards nothing from the host, and any forward Docker sends from inside
+# this namespace meets the DROP policy, since only loopback is accepted.
+if [ "$mode" != resolve ]; then
+  iptables -A OUTPUT -d 127.0.0.11 -j DROP
+fi
 for t in iptables ip6tables; do
   $t -A OUTPUT -o lo -j ACCEPT
   $t -A INPUT -i lo -j ACCEPT
 done
-case "$addr" in
-  *:*) t=ip6tables ;;
-  *) t=iptables ;;
-esac
-if [ -n "$port" ]; then
-  $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
-  $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-else
-  $t -A OUTPUT -d "$addr" -j ACCEPT
-  $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+if [ "$mode" = address ]; then
+  case "$addr" in
+    *:*) t=ip6tables ;;
+    *) t=iptables ;;
+  esac
+  if [ -n "$port" ]; then
+    $t -A OUTPUT -d "$addr" -p tcp --dport "$port" -j ACCEPT
+    $t -A INPUT -s "$addr" -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  else
+    $t -A OUTPUT -d "$addr" -j ACCEPT
+    $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
 fi
 echo ready
 exec sleep 2147483647

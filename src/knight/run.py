@@ -28,8 +28,11 @@ Order matters, and every step fails closed:
    record the call's start in the audit chain (`call_started`, with that
    daemon), before any container, so a halt finds the daemon even if this
    process dies; the call's record and its `call` entry name the start.
-5. Resolve a hostname from inside the network the tool will use, without
-   sending anything to the target, and ask the gate again with the address.
+5. Look a lab hostname up with a list scan on the lab network, which sends
+   nothing to the target, behind a guard open only to Docker's resolver,
+   and ask the gate again with the address. The lookup asks the same stop
+   questions as the tool. A hostname off the lab is refused for now: on the
+   egress network Docker forwards a lookup from outside any guard.
 6. Spend the approval's nonce, start an egress guard whose firewall lets
    traffic reach only the approved address, then start the tool inside the
    guard's network: a container with no shell, the binary as entrypoint, no
@@ -40,7 +43,7 @@ Order matters, and every step fails closed:
    recorded too, with the gate's reasons.
 
 Lab targets run on the lab's internal network; every other target runs on
-the `knight-egress` bridge, behind the same per-call guard. Every docker
+the `knight-egress` bridge, behind the same per-container guard. Every docker
 command of one call goes to the one daemon its backend names with `--host`
 (daemons.py); a daemon Knight cannot name refuses the call with a record.
 """
@@ -252,21 +255,44 @@ def resolver(prof: profile.Profile) -> profile.Profile:
     return prof if "resolve_argv" in prof.data else profile.load("scout", "nmap")
 
 
-def resolve(prof: profile.Profile, target: str, network: str, run_id: str, engagement: str, image: str | None = None, backend: container.Backend | None = None) -> str:
-    """Resolve a hostname inside the tool's network with a list scan, which sends nothing to the target.
+def resolve(
+    prof: profile.Profile,
+    target: str,
+    network: str,
+    run_id: str,
+    engagement: str,
+    image: str | None = None,
+    backend: container.Backend | None = None,
+    *,
+    lane: str = "",
+    guard_image: str | None = None,
+    stopped: container.Stopped | None = None,
+) -> str:
+    """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
     A profile without its own resolve step resolves with the scout lane's nmap list scan. `image` is the
-    resolver's image when the caller already built or found it, and `backend` the one the call runs on.
+    resolver's image when the caller already built or found it, `backend` the one the call runs on, and
+    `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
+    a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
+    a stop raises RunError with its reason. A name off the lab is refused before any container.
     """
     if gate.is_ip_literal(target):
         return target
+    if network != lab.NETWORK:
+        # The one branch for a name off the lab. Docker's resolver on the egress network forwards a lookup from the
+        # daemon's own namespace, past any guard, so no container looks such a name up.
+        raise RunError(f"{target!r} is a name off the lab, which Knight cannot look up behind a guard yet; give its address instead")
     prof = resolver(prof)
     name = f"knight-resolve-{secrets.token_hex(4)}"
     box = backend or container.backend()
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
     # one, the backend makes it ready on the daemon the lookup runs on.
     image = image or box.image(prof)
-    proc = box.run(prof, prof.resolve_argv(target), image, container.Isolation(network, run_id, engagement), name=name, timeout=60).proc
+    isolation = container.Isolation(network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE)
+    outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=60, stopped=stopped)
+    if outcome.stopped:
+        raise RunError(outcome.stopped)
+    proc = outcome.proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
         raise RunError(f"cannot resolve {target!r} on the {network} network")
@@ -289,8 +315,9 @@ def execute(
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
-    credential revoked or expired), or None. Both are asked just before the guard starts and again just
-    before the tool starts, so a call that passed its checks before the stop never starts its tool.
+    credential revoked or expired), or None. Both are asked before the run's claim, then before each guard
+    starts and again once it is up, the name lookup's and the tool's, so a call that passed its checks before
+    the stop never starts its tool.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     """
     if approval_doc is not None and batch_doc is not None:
@@ -354,6 +381,33 @@ def execute(
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
         result.record = write_record(result, extra)
         return result
+
+    # Built from the call, its record's extra fields and the two stop callbacks alone, so the name lookup and the
+    # tool ask the same questions, each before its guard starts and again once the guard is up.
+    def stopped(guard_up: bool) -> str | None:
+        if not guard_up:
+            if audit.halted(call["engagement"]):
+                return "engagement halted by kill switch before the tool started"
+            # The last check before anything reaches the network: a run or lane stopped while this call waited does not start.
+            halted_why = run_stopped() if run_stopped else None
+            if halted_why:
+                # The stop was decided once, by the run; this call only follows it.
+                extra["run_stopped"] = True
+                return halted_why
+            stopped_why = lane_stopped() if lane_stopped else None
+            if stopped_why:
+                # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
+                extra["lane_stopped"] = True
+                return stopped_why
+            return None
+        # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
+        halted_why = run_stopped() if run_stopped else None
+        stopped_why = lane_stopped() if lane_stopped else None
+        if audit.halted(call["engagement"]) or halted_why or stopped_why:
+            extra["run_stopped"] = bool(halted_why)
+            extra["lane_stopped"] = bool(stopped_why) and not halted_why
+            return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
+        return None
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
@@ -445,9 +499,13 @@ def execute(
         # that may run this engagement's work, even when the process running this call dies with its container up.
         started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
         extra["start_entry"] = started["seq"]
+        if network == lab.NETWORK and not gate.is_ip_literal(call["target"]):
+            # Where the name is looked up, written once the lookup is tried, so a lookup a stop or its guard ended
+            # still names it; the record's hash in the chain's `call` entry binds it.
+            extra["resolve"] = {"via": "docker", "network": network, "nameserver": guard.EMBEDDED_RESOLVER, "port": guard.DNS_PORT}
         try:
-            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box)
-        except (RunError, daemons.DaemonError) as exc:
+            address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped)
+        except (RunError, guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
@@ -483,32 +541,6 @@ def execute(
         ledger.close()
 
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
-
-    def stopped(guard_up: bool) -> str | None:
-        if not guard_up:
-            if audit.halted(call["engagement"]):
-                return "engagement halted by kill switch before the tool started"
-            # The last check before anything reaches the network: a run or lane stopped while this call waited does not start.
-            halted_why = run_stopped() if run_stopped else None
-            if halted_why:
-                # The stop was decided once, by the run; this call only follows it.
-                extra["run_stopped"] = True
-                return halted_why
-            stopped_why = lane_stopped() if lane_stopped else None
-            if stopped_why:
-                # The decoy stop was counted once, at the call that reached the decoy; this one only follows it.
-                extra["lane_stopped"] = True
-                return stopped_why
-            return None
-        # Starting the guard can take a while; a halt, a run stop or a lane stop in that time still stops the tool.
-        halted_why = run_stopped() if run_stopped else None
-        stopped_why = lane_stopped() if lane_stopped else None
-        if audit.halted(call["engagement"]) or halted_why or stopped_why:
-            extra["run_stopped"] = bool(halted_why)
-            extra["lane_stopped"] = bool(stopped_why) and not halted_why
-            return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
-        return None
-
     egress = {"network": network, "allowed": address, "port": egress_port}
     isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
     try:

@@ -190,6 +190,60 @@ def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(ba
         box.identity()
 
 
+# --- Every container runs behind a guard, and a name lookup only on the lab ----------
+# Each test below failed before its fix.
+
+LOOKUP = PROF.resolve_argv("juice-shop.lab.test")
+
+
+def test_an_isolation_with_no_address_runs_nothing(backend):
+    # A spec with no allowed address ran its container straight on the network with no guard, which is how the name
+    # lookup reached every lab service and, on the egress network, the whole internet. Both backends now refuse it
+    # before the stop question, a guard or a container.
+    box, log, _ = backend
+    open_spec = container.Isolation("knight-lab", "r1", "lab-001", "scout")
+    with pytest.raises(container.RunError, match=r"^the isolation spec names no address for its guard, and Knight runs no container on an open network$"):
+        box.run(PROF, LOOKUP, "knight-nmap:test", open_spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize("network", ["knight-egress", "bridge", "host"])
+def test_both_backends_refuse_a_resolve_spec_off_the_lab(backend, network):
+    # Docker's resolver forwards nothing from the host only on an internal network; on any other one it forwards a
+    # lookup from the daemon's own namespace, past the guard. So a resolve spec runs on the lab network alone, and both
+    # backends refuse it elsewhere in the same words, before anything is asked or started.
+    box, log, _ = backend
+    spec = container.Isolation(network, "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, mode=container.RESOLVE)
+    with pytest.raises(container.RunError, match=rf"^a name lookup runs only on the lab network 'knight-lab', where Docker's resolver forwards nothing; not on {re.escape(repr(network))}$"):
+        box.run(PROF, LOOKUP, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"allowed": "172.18.0.2"}, "a resolve spec opens only Docker's resolver '127.0.0.11', not '172.18.0.2'"),
+    ({"port": 53}, "a resolve spec opens Docker's resolver alone and takes no port"),
+    ({"mode": "open"}, "isolation mode 'open' is not one of 'guarded', 'resolve'"),
+])
+def test_both_backends_refuse_a_resolve_spec_that_opens_anything_but_dockers_resolver(backend, change, why):
+    # The lookup's guard opens Docker's resolver on the lab and nothing else, so a spec asking for an address, a
+    # port or a mode Knight does not know is refused before a guard could open it.
+    box, log, _ = backend
+    spec = container.Isolation(**{"network": "knight-lab", "run_id": "r1", "engagement": "lab-001", "lane": "scout", "allowed": guard.EMBEDDED_RESOLVER, "mode": container.RESOLVE, **change})
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, LOOKUP, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_both_backends_put_a_lab_lookup_behind_its_guard_in_the_same_order(backend):
+    # The lookup now has a guard of its own, so it is asked, guarded and cleaned up exactly as a tool is: the run
+    # loop's stops reach it, and its guard is gone before the call's tool guard starts.
+    box, log, _ = backend
+    spec = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed=guard.EMBEDDED_RESOLVER, guard_image="knight-guard:test", mode=container.RESOLVE)
+    outcome = box.run(PROF, LOOKUP, "knight-nmap:test", spec, name=NAME, timeout=60, stopped=lambda guard_up: log.append(("asked", guard_up)), ran=lambda: log.append(("ran",)))
+    assert log == [("asked", False), ("start", f"{NAME}-guard"), ("asked", True), ("start", NAME), ("ran",), ("remove", f"{NAME}-guard")]
+    assert outcome.guarded and outcome.stopped is None
+
+
 # --- A kill or a guard drop on a daemon that does not answer -------------------------
 # Each test below failed before its fix.
 

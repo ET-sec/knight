@@ -1192,12 +1192,12 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, idle_daemons
 
 @needs_opa
 def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(signed, box, monkeypatch):
-    # No resolve container runs first, so the guard itself makes the egress network exist.
+    # The guard itself makes the egress network exist, and it starts as a fetcher's guard, with resolve mode off.
     started = []
     monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     assert go(box, call(), verified(signed)).status == "done"
-    assert started == [{"port": 443, "image": "knight-guard:test", "network_ready": False, "daemon": daemons.lanes()}]
+    assert started == [{"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False}]
 
 
 # --- The osint guard opens only TCP 443 -----------------------------------------

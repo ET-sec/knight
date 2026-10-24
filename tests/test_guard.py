@@ -1,6 +1,8 @@
 import os
+import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -24,15 +26,18 @@ G1, G2 = "0123456789ab", "0123456789cd"
 
 
 class Fake:
-    def __init__(self, ready=True, inspect_ok=True, run_ok=True):
+    def __init__(self, ready=True, inspect_ok=True, run_ok=True, internal="true"):
         self.calls = []
-        self.ready, self.inspect_ok, self.run_ok = ready, inspect_ok, run_ok
+        self.ready, self.inspect_ok, self.run_ok, self.internal = ready, inspect_ok, run_ok, internal
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
         sub = dockerargv.sub(cmd)
         if sub == "logs":
             return subprocess.CompletedProcess(cmd, 0, "ready\n" if self.ready else "", "iptables failed")
+        if dockerargv.args(cmd) == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"]:
+            # What docker prints for a network's Internal field: true or false, or an error for a network it lacks.
+            return subprocess.CompletedProcess(cmd, 0 if self.inspect_ok else 1, f"{self.internal}\n" if self.inspect_ok else "", "" if self.inspect_ok else "Error response from daemon: network knight-lab not found\n")
         if sub == "inspect" or dockerargv.args(cmd)[:2] == ["network", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0 if self.inspect_ok else 1, "", "")
         if sub == "run":
@@ -219,3 +224,143 @@ def test_a_guard_given_its_image_and_a_ready_network_checks_neither(fake, monkey
     guard.start("192.0.2.10", guard.EGRESS_NETWORK, "g", "r1", "lab-001", "scout", image="knight-guard:given", network_ready=True, daemon=daemons.lanes())
     assert not any(dockerargv.args(c)[:2] == ["network", "inspect"] for c in f.calls)
     assert next(c for c in f.calls if dockerargv.sub(c) == "run")[-2:] == ["knight-guard:given", "192.0.2.10"]
+
+
+# --- The lab's name lookup runs behind a guard open only to Docker's resolver ----------
+# Each test below failed before its fix.
+
+GUARD_SH = Path(__file__).resolve().parents[1] / "guard" / "guard.sh"
+
+
+def test_a_resolve_guard_opens_only_dockers_resolver_and_says_so_to_its_script(fake):
+    # The lookup ran with no guard at all. Its guard now tells guard.sh it is a resolve guard for Docker's resolver,
+    # after the daemon has said the network is internal, and asks Docker to forward to nowhere else.
+    f = fake()
+    assert guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes()) == "g"
+    inspect = next(i for i, c in enumerate(f.calls) if dockerargv.args(c) == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"])
+    started = next(i for i, c in enumerate(f.calls) if dockerargv.sub(c) == "run")
+    assert inspect < started
+    assert dockerargv.split(f.calls[inspect])[0] == ["/usr/bin/docker", "--host", "unix:///knight-test/docker.sock"]
+    cmd = f.calls[started]
+    assert cmd[-3:] == ["knight-guard:test", "resolve", "127.0.0.11"]
+    assert "--dns" not in cmd and "knight.lane=scout" in cmd and "knight.role=guard" in cmd
+
+
+@pytest.mark.parametrize(("internal", "why"), [
+    ("false", "Docker's resolver alone is offered only on an internal network, where Docker forwards nothing; 'knight-lab' is not internal, so Docker would forward names from outside the guard"),
+    ("", "Docker's resolver alone is offered only on an internal network, where Docker forwards nothing; 'knight-lab' is not internal, so Docker would forward names from outside the guard"),
+])
+def test_the_embedded_resolver_alone_is_offered_only_on_an_internal_network(fake, internal, why):
+    # On a network with outside access Docker forwards a name it cannot answer from the daemon's own namespace,
+    # past every rule the guard sets, so the guard refuses to start there rather than open 127.0.0.11.
+    f = fake(internal=internal)
+    with pytest.raises(guard.GuardError, match=rf"^{re.escape(why)}$"):
+        guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes())
+    assert not any(dockerargv.sub(c) == "run" for c in f.calls)
+
+
+def test_a_resolve_guard_that_cannot_read_its_network_does_not_start(fake):
+    f = fake(inspect_ok=False)
+    with pytest.raises(guard.GuardError, match=r"^cannot tell whether 'knight-lab' is an internal network: Error response from daemon: network knight-lab not found$"):
+        guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes())
+    assert not any(dockerargv.sub(c) == "run" for c in f.calls)
+
+
+@pytest.mark.parametrize(("address", "port", "why"), [
+    ("127.0.0.11", 53, "a resolve guard opens Docker's resolver alone and takes no port"),
+    ("1.1.1.1", None, "a resolve guard opens only Docker's resolver '127.0.0.11', not '1.1.1.1'"),
+    ("172.18.0.2", None, "a resolve guard opens only Docker's resolver '127.0.0.11', not '172.18.0.2'"),
+])
+def test_a_resolve_guard_takes_no_port_and_no_other_resolver(fake, address, port, why):
+    # Knight looks names up in a container only on the lab, through Docker's own resolver; a port or any other
+    # address would open a path the lookup does not need, so the guard refuses before it runs a docker command.
+    f = fake()
+    with pytest.raises(guard.GuardError, match=rf"^{re.escape(why)}$"):
+        guard.start(address, "knight-lab", "g", "r1", "lab-001", "scout", port=port, resolve=True, daemon=daemons.lanes())
+    assert f.calls == []
+
+
+def _script(path: Path, body: str) -> None:
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
+def _guard_sh(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run guard/guard.sh with iptables, ip6tables and sleep standing in as scripts that log what they were told.
+
+    No container, daemon or firewall is touched: the script's own choices of rules are what is read.
+    """
+    log = tmp_path / "rules.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    for name in ("iptables", "ip6tables"):
+        _script(bin_dir / name, f'echo "{name} $*" >> "{log}"\n')
+    _script(bin_dir / "sleep", "exit 0\n")
+    proc = subprocess.run(["/bin/sh", str(GUARD_SH), *args], env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30, check=False)
+    return proc, log.read_text().splitlines() if log.exists() else []
+
+
+def test_a_resolve_guard_leaves_dockers_resolver_reachable_and_opens_no_address(tmp_path):
+    # Docker's resolver listens on 127.0.0.11, a loopback address, on ports its nat rules choose, so the resolve
+    # guard keeps loopback and leaves out the drop the tool guard puts before it; it accepts nothing else.
+    proc, rules = _guard_sh(tmp_path, "resolve", "127.0.0.11")
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    assert not any("127.0.0.11" in r for r in rules)
+    for t in ("iptables", "ip6tables"):
+        assert {f"{t} -P OUTPUT DROP", f"{t} -P INPUT DROP", f"{t} -P FORWARD DROP", f"{t} -F"} <= set(rules)
+    accepts = [r for r in rules if " -A " in r]
+    assert accepts == ["iptables -A OUTPUT -o lo -j ACCEPT", "iptables -A INPUT -i lo -j ACCEPT", "ip6tables -A OUTPUT -o lo -j ACCEPT", "ip6tables -A INPUT -i lo -j ACCEPT"]
+
+
+@pytest.mark.parametrize(("args", "why"), [
+    (("resolve", "127.0.0.11", "53"), "a resolve guard takes no port"),
+    (("resolve", "1.1.1.1"), "a resolve guard opens only Docker's resolver 127.0.0.11, not 1.1.1.1"),
+    (("resolve", "10.0.0.2"), "a resolve guard opens only Docker's resolver 127.0.0.11, not 10.0.0.2"),
+    (("resolve",), "a resolve guard opens only Docker's resolver 127.0.0.11, not "),
+])
+def test_guard_sh_refuses_a_resolve_guard_with_a_port_or_another_resolver_before_any_rule(tmp_path, args, why):
+    # A second line of defense under guard.start's own check: the script itself opens Docker's resolver and nothing
+    # else, and refuses before it sets a single rule, so the guard exits and its tool never starts.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == f"{why}\n"
+    assert rules == []
+
+
+# --- what the tool's guard keeps -----------------------------------------------
+
+
+def test_a_tool_guard_still_drops_dockers_resolver_before_it_allows_loopback(tmp_path):
+    # The tool needs no DNS: its guard drops 127.0.0.11 after the flush and before it allows loopback, then opens the
+    # one address. The resolve mode leaves this order untouched.
+    proc, rules = _guard_sh(tmp_path, "172.18.0.2")
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    assert rules.index("iptables -F") < rules.index("iptables -A OUTPUT -d 127.0.0.11 -j DROP") < rules.index("iptables -A OUTPUT -o lo -j ACCEPT")
+    assert "iptables -A OUTPUT -d 172.18.0.2 -j ACCEPT" in rules
+
+
+@live
+def test_real_resolve_guard_on_the_lab_answers_lab_names_and_nothing_else():
+    # Three things only a real daemon can show. A container joined to the resolve guard shares its resolv.conf, so its
+    # lookups go to 127.0.0.11; Docker answers a lab alias there; and nothing else gets out, neither an outside name
+    # nor a lab service. Run by the owner with the lab up, not in the unit suite.
+    from knight import lab, run
+
+    lab.up()
+    eng = livelab.engagement("resolve")
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng, lane="scout")
+    name = guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", f"knight-test-resolve-guard-{eng}", "g", eng, "scout", resolve=True, daemon=daemons.lanes())
+    try:
+        conf = subprocess.run(
+            ["docker", "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
+             "--entrypoint", "cat", guard.image_tag(), "/etc/resolv.conf"],
+            capture_output=True, text=True, timeout=90, check=False,
+        )
+        assert "nameserver 127.0.0.11" in conf.stdout, conf.stdout
+        answered = _lookup(f"container:{name}", "juice-shop.lab.test")
+        assert answered.returncode == 0 and address in answered.stdout, answered.stdout
+        outside = _lookup(f"container:{name}", "example.com")
+        assert outside.returncode != 0, outside.stdout
+        assert "open" not in _scan(name, address, "3000")
+    finally:
+        guard.stop(name, daemon=daemons.lanes())

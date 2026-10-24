@@ -80,7 +80,10 @@ class FakeDaemon:
         self.calls.append((list(cmd), kwargs.get("env")))
         args = dockerargv.args(cmd)
         code, out = 0, ""
-        if args[:2] in (["image", "inspect"], ["network", "inspect"]):
+        if args == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"]:
+            # The lab network is internal, which a name lookup's guard asks before it starts.
+            out = "true\n"
+        elif args[:2] in (["image", "inspect"], ["network", "inspect"]):
             # No image and no egress network yet, so each is built or created.
             code = 1
         elif args[0] == "info":

@@ -23,7 +23,7 @@ import yaml
 
 import fakebackend
 import mutate
-from knight import audit, cli, credential, dispatch, graph, run, scope
+from knight import audit, cli, credential, dispatch, graph, guard, run, scope
 
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 LAB = mutate.Lab()
@@ -82,6 +82,19 @@ def test_a_halt_while_the_lure_is_scanned_kills_its_tool_and_guard(box, monkeypa
     assert halt["guards_dropped"] == [scanned.guard_box.id] and scanned.guard_box.dropped
     assert sorted(halt["containers_killed"]) == sorted([scanned.guard_box.id, scanned.tool_box.id])
     assert scanned.tool_box.state == "killed" and result.exit_code == 137
+
+
+@needs_opa
+def test_no_pipeline_container_runs_without_a_guard(box):
+    # The name lookup was the one container of a call that ran with no guard, so a lookup of a hostile lab name could
+    # reach every lab service, the sink included. Every container now runs behind a guard, the lookup's open only to
+    # Docker's resolver, and the lookup asks the run's stops as the tool does.
+    result = run.execute(LAB.call("lure.lab.test"), LAB.scope(), Path("unused.pub"))
+    assert result.status == "done", result.reasons
+    assert box.runs and all(r.guard_box is not None for r in box.runs)
+    (lookup,) = box.resolves
+    assert (lookup.isolation.mode, lookup.isolation.allowed, lookup.isolation.lane) == ("resolve", guard.EMBEDDED_RESOLVER, "scout")
+    assert lookup.asked == [False, True]
 
 
 def _record(asset_address: str, resolved: str = LAB.lure, asset_target: str = "lure.lab.test", **asset) -> None:
@@ -158,10 +171,10 @@ def test_the_credential_survives_a_decoy_stop_and_the_calls_that_follow_it(box):
     follow = run.execute(scan("lure.lab.test", 1), LAB.scope(), Path("unused.pub"), lane_stopped=lambda: "lane scout stopped: call 0 reached a flagged decoy (decoy.lab.test)")
     assert decoy.stop_lane and follow.status == "refused"
     assert cred.renew(), cred.revoked_reason
-    # The call that followed looked its name up, then stopped at the first stop question, before any guard.
-    lookup, scan_run = box.runs
-    assert lookup.resolving and scan_run.asked == [False]
-    assert scan_run.guard_box is None and scan_run.tool_box is None
+    # The call that followed stopped at its name lookup's first stop question, before any guard or container.
+    (lookup,) = box.runs
+    assert lookup.resolving and lookup.asked == [False]
+    assert lookup.guard_box is None and lookup.tool_box is None
 
 
 @needs_opa

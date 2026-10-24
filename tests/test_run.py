@@ -98,13 +98,33 @@ class FakeDocker:
 @pytest.fixture
 def docker(monkeypatch):
     fake = FakeDocker()
+    # The tool's guards: (address, network, name) at a start and ("stopped", name) at a stop, with each start's lane and port.
     fake.guards = []
     fake.guard_lanes = []
+    fake.guard_ports = []
+    # The name lookup's guards, kept apart so the tool guard lists above keep their meaning: (address, network, name, lane).
+    fake.resolve_guards = []
+    # Every guard start and stop, both kinds, in the order they came.
+    fake.guard_events = []
     monkeypatch.setattr(shutil, "which", only_docker)
     monkeypatch.setattr(run.subprocess, "run", fake)
-    fake.guard_ports = []
-    monkeypatch.setattr(run.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, **_: fake.guards.append((address, network, name)) or fake.guard_lanes.append(lane) or fake.guard_ports.append(port) or name)
-    monkeypatch.setattr(run.guard, "stop", lambda name, **_: fake.guards.append(("stopped", name)))
+
+    def start(address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False, *, resolve=False, **_):
+        fake.guard_events.append(("start", name))
+        if resolve:
+            fake.resolve_guards.append((address, network, name, lane))
+        else:
+            fake.guards.append((address, network, name))
+            fake.guard_lanes.append(lane)
+            fake.guard_ports.append(port)
+        return name
+
+    def stop(name, **_):
+        fake.guard_events.append(("stop", name))
+        (fake.resolve_guards if name.startswith("knight-resolve-") else fake.guards).append(("stopped", name))
+
+    monkeypatch.setattr(run.guard, "start", start)
+    monkeypatch.setattr(run.guard, "stop", stop)
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: None)
     # Tool runs go through the bounded reader; in these tests they reach the fake through subprocess.run.
     monkeypatch.setattr(run.container, "_capture", lambda cmd, name, timeout, **_: run.subprocess.run(cmd, capture_output=True, timeout=timeout, check=False))
@@ -368,14 +388,17 @@ def test_network_choice():
 
 @needs_opa
 def test_a_guard_that_fails_refuses_the_call(verified, home, docker, monkeypatch):
-    def broken(*a, **k):
+    # The tool's guard fails; the name lookup's guard comes up, so the lookup ran and nothing else did.
+    def broken(*a, resolve=False, **k):
+        if resolve:
+            return a[2]
         raise run.guard.GuardError("egress guard did not report ready")
 
     monkeypatch.setattr(run.guard, "start", broken)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused"
     assert "did not report ready" in result.reasons[0]
-    assert all("-sL" in c for c in docker.calls)
+    assert len(docker.calls) == 1 and "-sL" in docker.calls[0]
 
 
 def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, docker):
@@ -639,23 +662,26 @@ def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docke
     # Marked as following the stop, so neither the run credential nor the injection pause counts it again.
     assert result.gate_refused is False
     assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
-    # Only the name lookup ran; no guard and no tool container started.
-    assert docker.guards == [] and len(docker.calls) == 1 and "-sL" in docker.calls[0]
+    # The name lookup asks the stop first now, so nothing started: no guard of either kind and no container.
+    assert docker.guard_events == [] and docker.calls == []
 
 
 def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
-    # Asked before the guard starts, after it is up, and after the tool ran; the stop lands while the tool runs.
-    answers = iter([None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
+    # Asked around the name lookup's guard, then before the tool's guard starts, after it is up, and after the tool
+    # ran; the stop lands while the tool runs.
+    answers = iter([None, None, None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "halted"
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
 
 
 def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker):
-    answers = iter([None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
+    # Two answers for the name lookup's guard, then the stop lands once the tool's guard is up.
+    answers = iter([None, None, None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "refused"
     assert [e for e in audit.read("lab-001") if e["kind"] == "call"][-1]["data"]["lane_stopped"] is True
+    assert docker.guards[-1][0] == "stopped" and not any("-sL" not in c for c in docker.calls)
 
 
 def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker):
@@ -667,12 +693,13 @@ def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker
 
 
 def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, docker):
-    # Asked before the claim, before the guard and after it starts; the stop lands while the guard starts.
-    answers = iter([None, None, "run credential revoked: the owner's record was deleted"])
+    # Asked before the claim, around the name lookup's guard, then before the tool's guard and after it starts; the
+    # stop lands while the tool's guard starts.
+    answers = iter([None, None, None, None, "run credential revoked: the owner's record was deleted"])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: "lane scout stopped: call 1 reached a flagged decoy (x)")
     assert result.status == "refused" and result.reasons == ["lane scout stopped: call 1 reached a flagged decoy (x)"]
-    answers = iter([None, None, "run credential revoked: the owner's record was deleted"])
-    lane = iter([None, None])
+    answers = iter([None, None, None, None, "run credential revoked: the owner's record was deleted"])
+    lane = iter([None, None, None, None])
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: next(answers), lane_stopped=lambda: next(lane))
     assert result.status == "refused" and result.reasons == ["run credential revoked: the owner's record was deleted"]
     # The guard started, then stopped; no tool container ran.
@@ -814,7 +841,7 @@ def test_a_container_knight_killed_or_could_not_start_is_knights_failure(verifie
 @needs_opa
 def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real_stop_containers, monkeypatch):
     # The docker commands, guard starts and stops, run records and audit chain of a call that finishes, one whose
-    # tool Knight kills at its timeout, and one halted while its guard starts, held against a file written before
+    # tool Knight kills at its timeout, and one halted while its tool's guard starts, held against a file written before
     # run.py and osint.py moved onto one container pipeline (tests/parity.py). The halt's two ps sweeps run the
     # real stop_containers against the fake, so the fixture pins them too.
     import parity
@@ -832,7 +859,8 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
         return fake(cmd, **kwargs)
 
     monkeypatch.setattr(run.subprocess, "run", answer)
-    guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and audit.halt("lab-001", "drill", "tester"))
+    # p3 halts while its tool's guard starts, after its name lookup's guard came and went.
+    guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and not got.get("resolve") and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(run.guard, "start", guards.start)
     monkeypatch.setattr(run.guard, "stop", guards.stop)
     results = [run.execute(dict(SCAN, run_id=r), verified[0], verified[2]) for r in ("p1", "p2", "p3")]
@@ -847,19 +875,21 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
 
 
 @needs_opa
-def test_one_call_makes_the_guard_image_and_the_egress_network_ready_once(verified, home, docker, monkeypatch):
-    # The guard image is made ready before any claim and the guard starts from that tag; the resolve step makes
-    # the egress network exist, so the guard does not check it a second time.
+def test_one_call_makes_the_guard_image_ready_once_for_its_lookup_and_its_tool(verified, home, docker, monkeypatch):
+    # The guard image is made ready before any claim, and both of a hostname call's guards, the name lookup's and the
+    # tool's, start from that tag. A lab call needs no egress network; a guard on that network makes it exist itself.
     ensured = []
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: ensured.append("image") or "knight-guard:test")
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: ensured.append("network"))
-    monkeypatch.setattr(run, "network_for", lambda target, box: run.guard.EGRESS_NETWORK)
     started = []
     monkeypatch.setattr(run.guard, "start", lambda *a, **k: started.append(k) or a[2])
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    assert ensured == ["image", "network"]
-    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": True, "daemon": daemons.lanes()}]
+    assert ensured == ["image"]
+    assert started == [
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": True},
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False},
+    ]
 
 
 @needs_opa
@@ -885,9 +915,10 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
 
         def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
             self.runs.append((argv[0], image, isolation, timeout))
-            if isolation.allowed is None:
-                return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""))
+            # The name lookup and the tool alike are asked before their guard and once it is up.
             assert stopped(False) is None and stopped(True) is None
+            if isolation.mode == container.RESOLVE:
+                return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0)
             return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML, b""), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
@@ -898,7 +929,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert box.runs == [
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001"), 60),
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve"), 60),
         ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), None),
     ]
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
@@ -1067,3 +1098,95 @@ def test_every_call_links_its_record_to_the_start_the_chain_holds(verified, home
     assert refused.status == "refused"
     assert json.loads(refused.record.read_text()).get("start_entry", "missing") is None
     assert _calls()[-1].get("start_entry", "missing") is None
+
+
+# --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
+# Each test below failed before its fix.
+
+LAB_RESOLVE = {"via": "docker", "network": "knight-lab", "nameserver": "127.0.0.11", "port": 53}
+
+
+def test_the_lookup_list_scan_sends_no_reverse_query():
+    # Without -n, nmap's list scan also asked the address owner's reverse zone for the name of the address it found:
+    # a query about the target sent to a third party, for nothing the run uses.
+    argv = profile.load("scout", "nmap").resolve_argv("juice-shop.lab.test")
+    assert argv[:3] == ["nmap", "-sL", "-n"] and argv[-1] == "juice-shop.lab.test"
+
+
+@needs_opa
+def test_the_name_lookup_runs_behind_a_guard_open_only_to_the_lab_resolver(verified, home, docker):
+    # The list scan ran straight on the lab network with no guard, so the container that parses DNS answers could
+    # reach every lab service, the sink and the decoy included. It now joins a guard open only to Docker's resolver,
+    # and that guard is gone before the tool's guard starts.
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    starts = [g for g in docker.resolve_guards if g[0] != "stopped"]
+    assert [g[:2] for g in starts] == [("127.0.0.11", "knight-lab")]
+    name = starts[0][2]
+    lookup = next(c for c in docker.calls if "-sL" in c)
+    assert lookup[lookup.index("--network") + 1] == f"container:{name}"
+    tool_guard = docker.guards[0][2]
+    assert docker.guard_events == [("start", name), ("stop", name), ("start", tool_guard), ("stop", tool_guard)]
+    # The record says where the name was looked up: Docker's resolver on the internal lab network, on port 53.
+    assert json.loads(result.record.read_text())["resolve"] == LAB_RESOLVE
+
+
+@needs_opa
+def test_the_resolve_container_and_its_guard_carry_the_lane(verified, home, docker):
+    # The lookup carried `knight.lane=`, so a lane stop, which kills by lane, missed it while it ran.
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    lookup = next(c for c in docker.calls if "-sL" in c)
+    assert "knight.lane=scout" in lookup
+    assert [g[3] for g in docker.resolve_guards if g[0] != "stopped"] == ["scout"]
+
+
+@needs_opa
+def test_a_halt_while_the_resolve_guard_starts_stops_the_lookup(verified, home, docker, idle_daemons, monkeypatch):
+    # The lookup never asked whether a halt had come, so a halt that landed after the claim still started its
+    # container. It now asks before its guard starts and again once the guard is up, as the tool does.
+    real = run.guard.start
+
+    def halting(*a, resolve=False, **k):
+        name = real(*a, resolve=resolve, **k)
+        if resolve:
+            audit.halt("lab-001", "drill", "tester")
+        return name
+
+    monkeypatch.setattr(run.guard, "start", halting)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["engagement halted by kill switch before the tool started"]
+    assert not any("-sL" in c for c in docker.calls)
+    # The lookup's guard came up and was removed; no tool guard started.
+    assert docker.resolve_guards[-1][0] == "stopped" and docker.guards == []
+
+
+@needs_opa
+def test_a_resolve_guard_that_does_not_come_up_refuses_the_call_with_a_record(verified, home, docker, monkeypatch):
+    # The lookup caught only RunError, so a GuardError from a guard of its own would have escaped the run loop with no
+    # record. It refuses the call instead, and the record names why.
+    real = run.guard.start
+
+    def broken(*a, resolve=False, **k):
+        if resolve:
+            raise run.guard.GuardError("egress guard did not report ready")
+        return real(*a, resolve=resolve, **k)
+
+    monkeypatch.setattr(run.guard, "start", broken)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["egress guard did not report ready"]
+    assert json.loads(result.record.read_text())["reasons"] == result.reasons
+    assert docker.calls == [] and docker.guards == []
+
+
+@needs_opa
+def test_a_name_off_the_lab_is_refused_before_any_container(verified, home, docker, monkeypatch):
+    # On the egress network Docker forwards a lookup from the daemon's own namespace, past any guard, so no container
+    # looks a name off the lab up any more; the call is refused, before a guard or a container, and its address asked for.
+    monkeypatch.setattr(run, "network_for", lambda target, box: run.guard.EGRESS_NETWORK)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons == ["'juice-shop.lab.test' is a name off the lab, which Knight cannot look up behind a guard yet; give its address instead"]
+    assert docker.calls == [] and docker.guard_events == []
+    # Only a lookup on the lab names Docker's resolver.
+    assert "resolve" not in json.loads(result.record.read_text())

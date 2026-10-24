@@ -1,11 +1,13 @@
 """A container backend with no Docker behind it, for tests that drive Knight's real run loop.
 
 FakeBackend implements container.Backend in container.Docker's order: the
-stop check, the guard, the stop check again, the tool, `ran`, and the
-guard's removal in a `finally`, whatever came of the tool. It answers a name
-lookup from a table and a tool run from a function per profile, and keeps
-what each run was handed (the profile, the argv, the image and the
-isolation), so a test reads the address and port a call's guard opened
+spec check (container.check_isolation, so a spec Docker refuses is refused
+here in the same words), the stop check, the guard, the stop check again,
+the tool, `ran`, and the guard's removal in a `finally`, whatever came of
+the tool. A name lookup runs behind its own guard in that same order. It
+answers a lookup from a table and a tool run from a function per profile,
+and keeps what each run was handed (the profile, the argv, the image and
+the isolation), so a test reads the address and port a call's guard opened
 instead of the docker argv positions that happened to carry them.
 
 Every container it starts carries the labels Docker's would, so a kill by
@@ -14,8 +16,7 @@ one there already running, for a test of what a halt finds. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`),
 or, with `down` set, refuses that question, a kill and a guard drop in the
 words container.Docker uses for a daemon that does not answer. A tool run it
-has no answer for, and (with `allow_unguarded` off) a container started with
-no guard, fail the test instead of getting a reply made up for them.
+has no answer for fails the test instead of getting a reply made up for it.
 
 `install` puts it behind container.backend, for a call's own backend and for
 its daemon's socket, with more fakes for other sockets when a halt is to
@@ -94,16 +95,14 @@ class FakeBackend:
     that answers its tool run. `on_tool`, when set, is called while each container runs, so a test can halt
     or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
-    Docker.run raises. With `allow_unguarded` off, a container started with no guard fails the test.
-    `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id` and `rootless` are
-    what the fake daemon says about itself, and `down`, when set, is why it does not answer.
+    Docker.run raises. `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`
+    and `rootless` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
     """
 
     def __init__(
         self,
         names: dict[str, str] | None = None,
         default_address: str | None = None,
-        allow_unguarded: bool = True,
         subnets: list[str] | None = None,
         daemon: daemons.Daemon | None = None,
         daemon_id: str = "test-daemon",
@@ -112,7 +111,6 @@ class FakeBackend:
     ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
-        self.allow_unguarded = allow_unguarded
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down = daemon_id, rootless, down
@@ -163,6 +161,8 @@ class FakeBackend:
         stopped: container.Stopped | None = None,
         ran: Callable[[], None] | None = None,
     ) -> container.Outcome:
+        # Docker.run's own first step, so a spec it refuses never reaches the fake daemon either.
+        container.check_isolation(isolation)
         run = Run(prof, list(argv), image, isolation, name or f"knight-{secrets.token_hex(6)}", prof.timeout_seconds if timeout is None else timeout)
         with self._lock:
             self.runs.append(run)
@@ -173,11 +173,6 @@ class FakeBackend:
             run.asked.append(guard_up)
             return stopped(guard_up)
 
-        if isolation.allowed is None:
-            if not self.allow_unguarded:
-                pytest.fail(f"{run.name} ran on {isolation.network} with no guard")
-            # As Docker.run does today: no guard, so no stop question and no `ran`; the container joins the network itself.
-            return container.Outcome(proc=self._tool(run))
         why = ask(False)
         if why:
             return container.Outcome(stopped=why)

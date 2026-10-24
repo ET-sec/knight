@@ -28,8 +28,9 @@ argv_by_profile:
   top1000: [nmap, -n, -Pn, -sT, -sV, --reason, --top-ports, "1000", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
   listed: [nmap, -n, -Pn, -sT, -sV, --reason, -p, "{inputs.ports}", --max-rate, "{limits.requests_per_second_per_target}", -oX, "-", "{resolved_ip}"]
 # A list scan with -sL sends nothing to the target; the harness uses it to
-# resolve a hostname from inside the network the scan will run on.
-resolve_argv: [nmap, -sL, -oX, "-", "{target}"]
+# look a lab name up on the lab network, behind a guard open only to Docker's
+# resolver. -n keeps it from asking the address owner's reverse zone too.
+resolve_argv: [nmap, -sL, -n, -oX, "-", "{target}"]
 forbidden_flags: [--script, -sC, -A, --script-args, -iL, -iR, -oN, -oG, -oA, --resume, --datadir, --proxies, --data, --data-string, --stylesheet]
 capabilities: []
 timeout_seconds: 1800

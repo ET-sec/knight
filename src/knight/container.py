@@ -18,16 +18,22 @@ memory, process and time limits. The seam is where a gVisor or Firecracker
 backend (M6) and a VM backend (M7) are meant to plug in. None of them is
 built.
 
-A spec with no allowed address runs the container straight on its network,
-with no guard. Only the resolve step does that today: a list scan that
-sends nothing to the target.
+No container runs without a guard. An isolation spec is in one of two
+modes. A `guarded` spec opens the one address the gate approved, for a
+tool. A `resolve` spec opens only Docker's embedded resolver, for the list
+scan that looks a lab name up; it runs on the internal lab network alone,
+where Docker answers lab names itself and forwards nothing from the host.
+A spec with no address, a resolve spec on any other network, and one that
+opens anything but Docker's resolver are refused before anything is asked
+or started (`check_isolation`, which tests/fakebackend.py keeps too).
 
 One Docker backend serves one call, on one daemon (daemons.py): every
 docker command of the call names it with `--host`, the timeout kill and the
-kill for output over the cap included. It makes the egress network exist
-once for that call, and the guard image the call made ready before any
-claim is the one its guard starts from, so neither is checked twice. Images
-are built only here, on the daemon the call's containers run on.
+kill for output over the cap included. The guard image the call made ready
+before any claim is the one its guards start from, so it is not checked
+again; a guard on the egress network makes that network exist itself
+(guard.py). Images are built only here, on the daemon the call's containers
+run on.
 
 Once per call, after its images and before any claim, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
@@ -62,6 +68,12 @@ MAX_INFO = 1024 * 1024
 DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
 
 
+# An isolation spec's modes: a tool behind a guard open to one address, or a lab name lookup behind a guard open to Docker's resolver.
+GUARDED = "guarded"
+RESOLVE = "resolve"
+MODES = (GUARDED, RESOLVE)
+
+
 class RunError(Exception):
     """The call cannot run, for a reason the run record names."""
 
@@ -70,9 +82,10 @@ class RunError(Exception):
 class Isolation:
     """Where one container runs, what it may reach, and the labels a halt finds it by.
 
-    `allowed` is the one address the egress guard opens, and `port` the one TCP port there for a one-port
-    profile or an osint source (443). `guard_image` is the guard image the call already made ready. With no
-    allowed address the container joins `network` itself, with no guard.
+    Every container runs behind a guard of its own. In `guarded` mode `allowed` is the one address the guard
+    opens, and `port` the one TCP port there for a one-port profile or an osint source (443). In `resolve` mode
+    `allowed` is Docker's embedded resolver (guard.EMBEDDED_RESOLVER), `port` stays None and `network` is the lab's.
+    `guard_image` is the guard image the call already made ready.
     """
 
     network: str
@@ -82,6 +95,27 @@ class Isolation:
     allowed: str | None = None
     port: int | None = None
     guard_image: str | None = None
+    mode: str = GUARDED
+
+
+def check_isolation(isolation: Isolation) -> None:
+    """Refuse a spec Knight never runs, before anything is asked or started: every backend calls this first.
+
+    A spec with no address would run its container on the open network. A resolve spec runs only on the lab
+    network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is the one
+    Knight looks names up on. It opens Docker's resolver and nothing else, with no port.
+    """
+    if isolation.allowed is None:
+        raise RunError("the isolation spec names no address for its guard, and Knight runs no container on an open network")
+    if isolation.mode not in MODES:
+        raise RunError(f"isolation mode {isolation.mode!r} is not one of {', '.join(map(repr, MODES))}")
+    if isolation.mode == RESOLVE:
+        if isolation.network != lab.NETWORK:
+            raise RunError(f"a name lookup runs only on the lab network {lab.NETWORK!r}, where Docker's resolver forwards nothing; not on {isolation.network!r}")
+        if isolation.allowed != guard.EMBEDDED_RESOLVER:
+            raise RunError(f"a resolve spec opens only Docker's resolver {guard.EMBEDDED_RESOLVER!r}, not {isolation.allowed!r}")
+        if isolation.port is not None:
+            raise RunError("a resolve spec opens Docker's resolver alone and takes no port")
 
 
 @dataclass
@@ -136,12 +170,12 @@ class Backend(Protocol):
         stopped: Stopped | None = None,
         ran: Callable[[], None] | None = None,
     ) -> Outcome:
-        """Run one tool container under `isolation`.
+        """Run one tool container under `isolation`, behind a guard of its own.
 
-        Raises guard.GuardError when the guard does not come up, RunError when the container could not run or
-        was killed at its timeout, and daemons.DaemonError when no docker command line can be found. `ran`,
-        when given, is called as soon as the tool container is done, whatever came of it, while the guard is
-        still up.
+        Raises RunError for a spec check_isolation refuses, before anything is asked or started, and when the
+        container could not run or was killed at its timeout; guard.GuardError when the guard does not come up;
+        and daemons.DaemonError when no docker command line can be found. `ran`, when given, is called as soon as
+        the tool container is done, whatever came of it, while the guard is still up.
         """
         ...
 
@@ -251,8 +285,6 @@ class Docker:
 
     def __init__(self, daemon: daemons.Daemon) -> None:
         self.daemon = daemon
-        # Networks this call already made exist, so a guard on one does not check again.
-        self._networks: set[str] = set()
 
     def image(self, prof: profile.Profile) -> str:
         if "build" in prof.data:
@@ -298,11 +330,6 @@ class Docker:
     def _kill(self, name: str) -> None:
         subprocess.run(self.daemon.argv("kill", name), capture_output=True, check=False, env=self.daemon.env())
 
-    def _network(self, network: str) -> None:
-        if network == guard.EGRESS_NETWORK and network not in self._networks:
-            guard.ensure_egress_network(daemon=self.daemon)
-            self._networks.add(network)
-
     def run(
         self,
         prof: profile.Profile,
@@ -316,11 +343,7 @@ class Docker:
         ran: Callable[[], None] | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
-        if isolation.allowed is None:
-            self._network(isolation.network)
-            name = name or f"knight-{secrets.token_hex(6)}"
-            cmd = container_argv(prof, argv, isolation.network, name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
-            return Outcome(proc=_container(cmd, name, timeout, kill=self._kill, env=self.daemon.env()))
+        check_isolation(isolation)
         why = stopped(False) if stopped else None
         if why:
             return Outcome(stopped=why)
@@ -328,7 +351,7 @@ class Docker:
         guard_name = f"{name}-guard"
         guard.start(
             isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
-            port=isolation.port, image=isolation.guard_image, network_ready=isolation.network in self._networks, daemon=self.daemon,
+            port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
         )
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.

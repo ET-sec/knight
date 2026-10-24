@@ -61,6 +61,9 @@ class GuardLog:
         got.update({k: v for k, v in kwargs.items() if k in GUARD_ARGS})
         got.setdefault("lane", "")
         got.setdefault("port", None)
+        # Kept only for a name lookup's guard, so every tool guard's entry keeps the shape it was written with.
+        if kwargs.get("resolve"):
+            got["resolve"] = True
         self.events.append({"start": got})
         if self.on_start:
             self.on_start(got)

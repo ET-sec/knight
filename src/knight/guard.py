@@ -1,4 +1,4 @@
-"""The egress guard: one firewall per call, open to one address.
+"""The egress guard: one firewall per container, open to one address.
 
 Before a tool starts, the harness starts a guard container on the right
 network and gives it the address the gate approved, and the one TCP port
@@ -9,6 +9,14 @@ drop everything except loopback and that address, or that address and
 port, prints `ready`, and waits. The tool then runs inside the guard's network namespace
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
+
+A name lookup gets a guard of its own, a resolve guard (`resolve=True`):
+it opens only Docker's embedded resolver at 127.0.0.11, and only on an
+internal network, which the guard checks with the daemon before it starts.
+There Docker answers the lab's names itself and forwards nothing from the
+host; on a network with outside access it would forward a name it cannot
+answer from the daemon's own namespace, past every rule the guard sets. The
+lookup's container runs inside that guard as a tool runs inside its own.
 
 On a halt the harness tells every guard of the engagement, on every daemon
 the halt sweeps (audit.py), to drop all traffic before it kills the
@@ -24,11 +32,14 @@ import subprocess
 import time
 from pathlib import Path
 
-from knight import daemons, images
+from knight import daemons, images, parse
 
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
 READY_SECONDS = 15
+# Docker's resolver inside every container on a user-defined network, and the port a lookup asks it on.
+EMBEDDED_RESOLVER = "127.0.0.11"
+DNS_PORT = 53
 
 
 class GuardError(Exception):
@@ -66,19 +77,28 @@ def start(
     network_ready: bool = False,
     *,
     daemon: daemons.Daemon,
+    resolve: bool = False,
 ) -> str:
     """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
 
     `image` is the guard image the caller already made ready, and `network_ready` says the caller already made
-    the egress network exist, so one call checks each once (container.py). Without them start does both itself.
-    `daemon` is the daemon the guard's tool will run on.
+    the egress network exist. Without them start does both itself. `daemon` is the daemon the guard's tool will
+    run on. With `resolve`, the guard is a name lookup's: `address` must be Docker's resolver, EMBEDDED_RESOLVER,
+    with no port, and `network` an internal one, which the daemon is asked before the guard starts.
     """
-    if port is not None and (type(port) is not int or not 1 <= port <= 65535):
+    if resolve:
+        if port is not None:
+            raise GuardError("a resolve guard opens Docker's resolver alone and takes no port")
+        if address != EMBEDDED_RESOLVER:
+            raise GuardError(f"a resolve guard opens only Docker's resolver {EMBEDDED_RESOLVER!r}, not {address!r}")
+    elif port is not None and (type(port) is not int or not 1 <= port <= 65535):
         raise GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
     env = daemon.env()
     tag = image or ensure_image(daemon=daemon)
     if network == EGRESS_NETWORK and not network_ready:
         ensure_egress_network(daemon=daemon)
+    if resolve:
+        _internal(network, daemon=daemon)
     proc = subprocess.run(
         daemon.argv(
             "run", "-d", "--rm", "--name", name,
@@ -91,7 +111,7 @@ def start(
             "--security-opt", "no-new-privileges:true",
             "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
             "--memory", "32m", "--pids-limit", "16",
-            tag, address, *([str(port)] if port is not None else []),
+            tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
         ),
         capture_output=True, text=True, timeout=60, check=False, env=env,
     )
@@ -107,6 +127,21 @@ def start(
         time.sleep(0.1)
     stop(name, daemon=daemon)
     raise GuardError("egress guard did not report ready")
+
+
+def _internal(network: str, *, daemon: daemons.Daemon) -> None:
+    """Refuse unless the daemon says `network` is internal, the one kind where its resolver forwards nothing from the host.
+
+    Docker dials a server it read from the host's resolv.conf from its own namespace, past the guard, except on an
+    internal network (Moby 25.0.5 and later, the CVE-2024-29018 fix). A forward to a server set with Docker's `dns`
+    option leaves from the container's namespace even there, and the resolve guard's DROP policy stops it.
+    """
+    proc = subprocess.run(daemon.argv("network", "inspect", network, "--format", "{{.Internal}}"), capture_output=True, text=True, timeout=60, check=False, env=daemon.env())
+    if proc.returncode != 0:
+        lines = proc.stderr.strip().splitlines()
+        raise GuardError(f"cannot tell whether {network!r} is an internal network: {parse.clean(lines[-1] if lines else '') or f'docker network inspect exited with {proc.returncode}'}")
+    if proc.stdout.strip() != "true":
+        raise GuardError(f"Docker's resolver alone is offered only on an internal network, where Docker forwards nothing; {network!r} is not internal, so Docker would forward names from outside the guard")
 
 
 def stop(name: str, *, daemon: daemons.Daemon) -> None:
