@@ -177,3 +177,33 @@ def test_a_batch_stops_starting_calls_once_its_credential_dies(home, monkeypatch
     assert [r.status for r in results] == ["done", "done", "refused", "refused", "refused"]
     assert "revoked" in results[2].reasons[0]
     assert kinds()[0] == "credential_issue"
+
+
+# --- Refused lookups count at renewal --------------------------------------
+# Each test below failed before its fix, except the guards marked as such.
+
+
+def test_a_refused_osint_lookup_counts_at_renewal(home):
+    # Lookups run under the run credential now (dispatch.py). The renewal counted only `call` entries, so a lookup
+    # the gate refused for a poisoned destination never revoked the run it was part of.
+    c = cred()
+    audit.append("lab-001", "osint_query", {"run_id": "r1", "status": "refused"})
+    assert not c.renew()
+    assert "1 refused calls" in c.revoked_reason
+
+
+@pytest.mark.parametrize("flag", ["source_stopped", "lane_stopped", "run_stopped", "decoy"])
+def test_an_osint_refusal_that_only_follows_a_stop_does_not_count(home, flag):
+    # Guard: a refusal that only follows the source's own 403 or 429, a stopped lane, a stopped run or a decoy stop is
+    # no target's doing at this call, so counting it would revoke the whole run for a stop already answered.
+    c = cred()
+    audit.append("lab-001", "osint_query", {"run_id": "r1", "status": "refused", flag: True})
+    assert c.renew()
+
+
+@pytest.mark.parametrize("status", ["done", "failed", "skipped", "halted"])
+def test_an_osint_query_that_was_not_refused_does_not_count(home, status):
+    # Guard: a lookup asks several questions and records each, and only a refusal counts, as for calls.
+    c = cred()
+    audit.append("lab-001", "osint_query", {"run_id": "r1", "status": status})
+    assert c.renew()

@@ -3,13 +3,15 @@
 A batch gets a credential that lives 15 minutes. Every minute the harness
 renews it, and only after it checks, each time: the scope file still
 verifies, the clock is inside the engagement window, the engagement is not
-halted, and the run has made no refused call since the last renewal (a
-refusal at a flagged decoy only stops its lane, as dispatch.py says). Any
-failed check revokes it, and workers start no further calls. Every issue,
-renewal and revocation goes into the audit chain. A halt revokes at once,
-because a credential checks the halt file every time it is used, and so
-does the end of the window, which it checks against the last scope that
-verified.
+halted, and the run has made no refused call since the last renewal. A
+refused osint lookup counts as a refused call. A refusal at a flagged decoy
+only stops its lane, as dispatch.py says, so it is not counted, and neither
+is a refusal that only follows a stopped lane, a stopped run, a lost plan
+claim or a source that answered 403 or 429. Any failed check revokes it,
+and workers start no further calls. Every issue, renewal and revocation
+goes into the audit chain. A halt revokes at once, because a credential
+checks the halt file every time it is used, and so does the end of the
+window, which it checks against the last scope that verified.
 
 Lanes never renew their own credentials; only this harness does.
 """
@@ -104,11 +106,13 @@ class RunCredential:
         return sum(
             1
             for e in audit.read(self.engagement)
-            if e["kind"] == "call"
+            # A lookup runs under the run credential too (dispatch.py), and its refusal is an osint_query entry.
+            if e["kind"] in ("call", "osint_query")
             and e["data"].get("run_id") in self.run_ids
             and e["data"].get("status") == "refused"
-            # A plan's bookkeeping refused it, or a decoy stopped its lane: the lane stop already answered that.
-            and not (e["data"].get("claim_refused") or e["data"].get("decoy") or e["data"].get("lane_stopped") or e["data"].get("run_stopped"))
+            # A plan's bookkeeping refused it, a decoy stopped its lane, or it only follows a stopped lane, run or
+            # source (a 403 or 429 from the source itself): that stop already answered it, and no target caused it here.
+            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped"))
             and e["time"] >= since
         )
 

@@ -99,6 +99,13 @@ class Result:
     people: int = 0
     record: Path | None = None
     stopped: int | None = None
+    # The three below are run.Result's, set the same way, so the batch dispatcher reads a lookup as it reads a call.
+    # Set only from the gate's stop_lane value: this lookup reached a flagged decoy.
+    stop_lane: bool = False
+    # Set only when the policy gate itself refused the lookup; a withheld subject, a stop and a fetch error leave it unset.
+    gate_refused: bool = False
+    # The gate said the refusal is one the whole run shares (scope, halt, window).
+    run_wide: bool = False
 
 
 # --- where things live ----------------------------------------------------------
@@ -484,6 +491,22 @@ def _check_call(call: Any) -> dict[str, Any]:
     return dict(call)
 
 
+def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons: list[str], **marks: bool) -> Result:
+    """Record a lookup the batch dispatcher refused before it reached this lane, and return it as refused.
+
+    Every query is recorded, refused ones included (decision 0018 item 9), so a lookup refused because its lane
+    stopped, its run paused or its run credential is gone still writes an `osint_query` entry, marked with the stop
+    it follows (`lane_stopped` or `run_stopped`) so a renewal leaves it uncounted. The call is checked as execute
+    checks it and raises OsintError, recording nothing, when its shape is wrong. A subject the signed scope does not
+    list is recorded as withheld; the reasons are the dispatcher's own words, never built from this call.
+    """
+    call = _check_call(call)
+    kind = call["subject_kind"]
+    call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
+    _query(call, status="refused", reasons=reasons, **{k: True for k, v in marks.items() if v})
+    return Result("refused", call, reasons=reasons, queries=1)
+
+
 def execute(
     call: dict[str, Any],
     verified_scope: dict[str, Any],
@@ -504,17 +527,20 @@ def execute(
     once it is up. A call that follows either is refused and its query marked; only the kill switch reads as
     halted. A halt or a lane stop is asked about once more after the fetch, because either kills the lane's
     containers; a run stop is not, since a call already running its tool finishes (decision 0016 point 6).
+    A refusal by the gate carries its verdicts on the result (gate_refused, run_wide, stop_lane), as run.execute's
+    does, so the dispatcher counts it toward the pause and stops the lane at a decoy the same way.
     """
     call = _check_call(call)
     kind = call["subject_kind"]
     result = Result("refused", call)
 
-    def refuse(reasons: list[str], status: str = "refused", **marks: bool) -> Result:
+    def refuse(reasons: list[str], status: str = "refused", *, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, **marks: bool) -> Result:
         # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
-        # source_stopped), so a run credential can leave it uncounted. A mark is written only when set, so every
-        # other query entry keeps its shape.
-        _query(call, status=status, reasons=reasons, **{k: True for k, v in marks.items() if v})
+        # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
+        # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape.
+        _query(call, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v})
         result.status, result.reasons, result.queries = status, reasons, 1
+        result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         return result
 
     def run_or_lane() -> tuple[str, str] | None:
@@ -547,7 +573,7 @@ def execute(
         return refuse([str(exc)])
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
-        return refuse(verdict.reasons)
+        return refuse(verdict.reasons, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
     # A run paused or a lane stopped since this call was handed over: nothing resolved, no wait, nothing sent.
     stop = run_or_lane()
     if stop:
@@ -558,7 +584,8 @@ def execute(
         return refuse([str(exc)], "failed")
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
-        return refuse(verdict.reasons)
+        # A destination address the gate refuses is the kind of refusal a poisoned answer causes, so the dispatcher counts it.
+        return refuse(verdict.reasons, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
     box = container.backend()

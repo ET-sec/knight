@@ -2,7 +2,8 @@
 
 The scheduler is a queue with a pool of workers. Each call still goes through
 the whole run loop on its own: its approval, the gate by name, its plan claim, the gate by address,
-the halt check and its own container. On top of that the scheduler holds a
+the halt check and its own container (a lookup takes the osint lane's own
+path, below). On top of that the scheduler holds a
 limit per target, so ten workers do not open ten scans against the same host
 at once. A halt stops every worker's next call, and `knight halt` kills what
 is already running.
@@ -35,6 +36,17 @@ or by an owner's proof that stopped holding. Nothing prompts: the operator
 reads the reasons with `knight audit attempts` and starts a new run, and
 the result list's `paused` says why the run paused, or None.
 
+A call in lane `osint` is a passive lookup (osint.py) and goes to that
+lane's own path in place of the run loop, under the same run credential and
+the same run and lane stops; its gate refusals count toward the pause like
+any other call's. It names a source and no target, so the limit per target
+holds one slot per source. No approval, batch, owner's proof or rootless
+override reaches a lookup yet. A lookup the dispatcher refuses before it
+runs is still recorded as an `osint_query` entry, marked as following the
+run or lane stop, since that lane records every query, refused ones
+included. A single `knight osint run` has no run credential, as a single
+`knight run --call` has none.
+
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
 (architecture.md, scaling).
@@ -49,7 +61,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import audit, authorize, credential, run
+from knight import audit, authorize, credential, osint, run
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -68,7 +80,15 @@ def _rank(call: dict[str, Any]) -> int:
 
 
 def _key(call: dict[str, Any]) -> str:
+    if call.get("lane") == osint.LANE:
+        # A lookup has no target, and its lane's lock lets one holder ask a source at a time, so its slot is per source.
+        return f"osint:{call.get('tool', '')}"
     return str(call.get("target", "")).lower().rstrip(".")
+
+
+def _lookup(call: dict[str, Any]) -> dict[str, Any]:
+    """An osint call as its lane takes it. The rank is the dispatcher's to read, and the lane refuses any field not its own."""
+    return {k: v for k, v in call.items() if k != "rank"}
 
 
 class Results(list):
@@ -124,7 +144,17 @@ def execute_many(
 
         return why
 
-    def one(call: dict[str, Any]) -> run.Result:
+    def refused(call: dict[str, Any], why: str, **marks: bool) -> run.Result | osint.Result:
+        """A call refused before it runs. A lookup is recorded even so, marked with the stop it follows."""
+        if call.get("lane") == osint.LANE:
+            try:
+                return osint.record_refusal(_lookup(call), verified_scope, [why], **marks)
+            except osint.OsintError:
+                # A call of the wrong shape is recorded nowhere, as osint.execute records none; it is still refused.
+                pass
+        return run.Result("refused", dict(call), reasons=[why])
+
+    def one(call: dict[str, Any]) -> run.Result | osint.Result:
         with guard:
             slot = limits[_key(call)]
         approval_doc = call.get("approval")
@@ -133,12 +163,18 @@ def execute_many(
             # The lane may have stopped while this call waited for its target's slot.
             waited = check()
             if waited:
-                return run.Result("refused", dict(call), reasons=[waited])
+                return refused(call, waited, lane_stopped=True)
             if cred is not None:
                 try:
                     cred.check()
                 except credential.CredentialError as exc:
-                    return run.Result("refused", dict(call), reasons=[str(exc)])
+                    return refused(call, str(exc), run_stopped=True)
+            if call.get("lane") == osint.LANE:
+                try:
+                    # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
+                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped)
+                except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
+                    return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
             if batch_doc is not None and approval_doc is not None:
                 return run.Result("refused", dict(call), reasons=["the call carries its own approval and the run has a batch approval; give one"])
             try:
@@ -159,9 +195,9 @@ def execute_many(
 
     queue = [(_rank(c), n) for n, c in enumerate(calls)]
     heapq.heapify(queue)
-    results: list[run.Result | None] = [None] * len(calls)
+    results: list[run.Result | osint.Result | None] = [None] * len(calls)
 
-    def stop_lane(lane: str, n: int, result: run.Result) -> None:
+    def stop_lane(lane: str, n: int, result: run.Result | osint.Result) -> None:
         with guard:
             if lane in stopped:
                 return
@@ -175,7 +211,7 @@ def execute_many(
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
         audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
 
-    def pause_if_due(n: int, result: run.Result) -> None:
+    def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
         """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""
         if result.status != "refused" or not result.gate_refused or result.stop_lane or result.run_wide:
             return
@@ -211,8 +247,9 @@ def execute_many(
                 _, n = heapq.heappop(queue)
                 lane = str(calls[n].get("lane", ""))
                 why = paused[0] if paused else stopped.get(lane)
+                mark = "run_stopped" if paused else "lane_stopped"
             if why is not None:
-                results[n] = run.Result("refused", dict(calls[n]), reasons=[why])
+                results[n] = refused(calls[n], why, **{mark: True})
                 continue
             result = one(calls[n])
             results[n] = result

@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import audit, cli, graph, osint, osint_parse, parse, profile, run, scope
+from knight import audit, cli, credential, dispatch, gate, graph, osint, osint_parse, parse, profile, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1490,3 +1490,66 @@ def test_stop_hooks_that_report_no_stop_leave_the_lookup_and_its_queries_as_they
     assert result.status == "done" and result.facts == 3
     q = entries(osint.QUERY)
     assert len(q) == 1 and not MARKS & set(q[0])
+
+
+# --- Lookups run under the run credential -----------------------------------------
+# Each test below failed before its fix.
+
+
+def private_dns(host, port, **kwargs):
+    """The system resolver poisoned: every name answers with a private address."""
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
+
+
+@needs_opa
+def test_three_poisoned_osint_destinations_pause_the_run_and_revoke_its_credential(signed, box, monkeypatch):
+    # A lookup's destination address comes from DNS, which whoever answers for a source's name can point anywhere. Three
+    # lookups the gate refuses for it are the burst the injection pause exists for (decision 0016 point 6). The
+    # dispatcher handed every lookup to run.execute, so each was refused as "RunError: call is missing target", none
+    # was counted, and the run went on. The fourth lookup is refused by the pause and recorded as following it.
+    monkeypatch.setattr(osint.socket, "getaddrinfo", private_dns)
+    box.outputs = [crtsh_reply()]
+    calls = [call(run_id="r1") for _ in range(4)]
+    results = dispatch.execute_many(calls, verified(signed), signed[1], workers=1)
+    assert results.paused is not None and results.paused.startswith(dispatch.PAUSED)
+    assert [r.status for r in results] == ["refused"] * 4
+    assert all(r.gate_refused and "not a public address" in " ".join(r.reasons) for r in results[:3])
+    assert results[3].reasons[0].startswith(dispatch.PAUSED)
+    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds[0] == "credential_issue" and "injection_suspected" in kinds and "credential_revoke" in kinds
+    q = entries(osint.QUERY)
+    assert len(q) == 4 and q[3]["run_stopped"] is True and all("run_stopped" not in x for x in q[:3])
+
+
+@needs_opa
+def test_a_refused_lookup_counts_at_renewal_and_a_source_stop_does_not(signed, box):
+    # The run credential revokes a run at its next renewal after any refused call, and it counted only `call` entries,
+    # so a lookup refused for a poisoned address never stopped a batch. A refusal that only follows the source's own
+    # 403 or 429 is bookkeeping, like a lost plan claim, and stays uncounted.
+    s = verified(signed)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: s, s)
+    assert go(box, call(), s, address="10.0.0.5").status == "refused"
+    assert cred._refused_since_renewal() == 1
+    box.outputs = [envelope("certificates for %.example.com", b"", status=429)]
+    assert go(box, call(), s).stopped == 429
+    again = go(box, call(), s)
+    assert again.status == "refused" and entries(osint.QUERY)[-1]["source_stopped"] is True
+    assert cred._refused_since_renewal() == 1
+    assert not cred.renew() and cred.revoked_reason == "1 refused calls since the last renewal"
+
+
+@pytest.mark.parametrize(("stop_lane", "run_wide"), [(True, False), (False, True), (False, False)])
+def test_a_lookup_the_gate_refuses_carries_the_gates_verdicts(signed, box, monkeypatch, stop_lane, run_wide):
+    # The dispatcher reads gate_refused, run_wide and stop_lane off every result to stop a lane or count toward the
+    # pause, and osint.Result had none of them, so handing it a lookup as the result was would have raised
+    # AttributeError there and stopped every worker. A refusal at a flagged decoy also carries `decoy` on its query,
+    # as a call's record does, or the renewal would revoke the whole run for a stop meant for one lane (docs/lessons.md I3).
+    verdict = gate.Decision(False, ["destination refused"], stop_lane=stop_lane, run_wide=run_wide)
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: verdict)
+    result = go(box, call(), verified(signed))
+    q = entries(osint.QUERY)[-1]
+    assert q.get("decoy") is (True if stop_lane else None)
+    carried = {k: getattr(result, k, None) for k in ("gate_refused", "stop_lane", "run_wide")}
+    assert result.status == "refused" and carried == {"gate_refused": True, "stop_lane": stop_lane, "run_wide": run_wide}
+    assert box.cmds == [] and "resolved" not in box.__dict__

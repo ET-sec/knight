@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import livelab
-from knight import audit, cli, container, dispatch, run, scope
+from knight import audit, cli, container, dispatch, osint, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -586,3 +586,163 @@ def test_refusals_after_the_credential_was_revoked_do_not_count(monkeypatch, hom
     assert results.paused is None
     assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
 
+
+# --- Osint calls run under the run credential ------------------------------
+# Each test below failed before its fix.
+
+# A scope that lists one domain for the osint lane. The dispatcher reads only its engagement, and a refusal it
+# records reads only the osint block, so no signature or window is needed here.
+OSINT_SCOPE = {"engagement": "lab-001", "osint": {"subjects": {"domains": ["example.com"]}}}
+
+
+def lookup(n=0, tool="crtsh", subject="example.com", kind="domain", **extra):
+    return {"engagement": "lab-001", "run_id": f"r{n}", "lane": "osint", "tool": tool, "subject_kind": kind, "subject": subject, **extra}
+
+
+def osint_queries():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == osint.QUERY]
+
+
+@pytest.fixture
+def halts(monkeypatch):
+    # A halt lists and kills containers; these tests run none, so the sweep finds nothing and waits for nothing.
+    from knight import guard
+
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
+    monkeypatch.setattr(guard, "drop_all", lambda engagement: [])
+
+
+def test_an_osint_call_goes_to_the_osint_lane_with_the_run_stops(monkeypatch, home, halts):
+    # dispatch.one handed every call to run.execute, which needs a target, so every lookup in a batch was refused as
+    # "RunError: call is missing target" and none ever ran under the run credential or its stops.
+    ran, seen = [], []
+
+    def osint_lane(c, scope, **kw):
+        # A halt revokes the run credential at its next use, so the hook the lane was given answers for it.
+        audit.halt("lab-001", "drill", "tester")
+        seen.append((dict(c), kw["run_stopped"](), kw["lane_stopped"]()))
+        return osint.Result("done", dict(c))
+
+    monkeypatch.setattr(osint, "execute", osint_lane)
+    monkeypatch.setattr(run, "execute", lambda c, *a, **k: ran.append(c["run_id"]) or run.Result("done", dict(c)))
+    results = dispatch.execute_many([ranked("a.lab.test", 0, rank=1), lookup(1, rank=2)], OSINT_SCOPE, Path("x"), workers=1)
+    assert ran == ["r0"]
+    # The rank is the dispatcher's to read, and the lane takes only its own fields, so the lookup arrives without it.
+    assert seen == [(lookup(1), "run credential revoked: engagement halted", None)]
+    assert [r.status for r in results] == ["done", "done"]
+
+
+class SourceTracker:
+    """Stands in for osint.execute and records how many lookups to each source overlap."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.now: dict[str, int] = {}
+        self.peak = 0
+        self.peak_by_source: dict[str, int] = {}
+
+    def __call__(self, c, scope, **kw):
+        with self.lock:
+            self.now[c["tool"]] = self.now.get(c["tool"], 0) + 1
+            self.peak = max(self.peak, sum(self.now.values()))
+            self.peak_by_source[c["tool"]] = max(self.peak_by_source.get(c["tool"], 0), self.now[c["tool"]])
+        time.sleep(0.1)
+        with self.lock:
+            self.now[c["tool"]] -= 1
+        return osint.Result("done", dict(c))
+
+
+def test_lookups_hold_one_slot_per_source(monkeypatch, home):
+    # The limit per target keyed every call on its target, and a lookup has none, so every lookup in a batch queued
+    # behind one shared slot. The osint lane's own lock serializes one source, so the slot is per source.
+    tracker = SourceTracker()
+    monkeypatch.setattr(osint, "execute", tracker)
+    calls = [lookup(0), lookup(1), lookup(2, tool="rdap"), lookup(3, tool="rdap")]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=4, per_target=1)
+    assert [r.status for r in results] == ["done"] * 4
+    assert tracker.peak == 2 and tracker.peak_by_source == {"crtsh": 1, "rdap": 1}
+
+
+def decoy_lookup(c, scope, **kw):
+    """Stands in for osint.execute: rdap reaches a flagged decoy and stops its lane; every other lookup is done."""
+    if c["tool"] == "rdap":
+        return osint.Result("refused", dict(c), reasons=["decoy"], stop_lane=True, gate_refused=True)
+    return osint.Result("done", dict(c))
+
+
+def halting(c, *a, **k):
+    """Stands in for run.execute: the call halts the engagement, so the run credential is revoked at its next use."""
+    audit.halt("lab-001", "drill", "tester")
+    return run.Result("done", dict(c))
+
+
+@pytest.mark.parametrize(("where", "mark", "why"), [
+    ("lane", "lane_stopped", "lane osint stopped: call 0 reached a flagged decoy"),
+    ("pause", "run_stopped", dispatch.PAUSED),
+    ("credential", "run_stopped", "run credential revoked: engagement halted"),
+])
+def test_a_dispatcher_refusal_of_an_osint_call_is_recorded_as_a_query(monkeypatch, home, halts, where, mark, why):
+    # Decision 0018 item 9 records every outbound query, refused ones included. A lookup the dispatcher refused before
+    # it reached the lane (its lane stopped, the run paused, the run credential gone) left nothing in the chain. Each
+    # is recorded now, marked as following the stop so a renewal does not count it.
+    if where == "lane":
+        monkeypatch.setattr(osint, "execute", decoy_lookup)
+        calls = [lookup(0, tool="rdap", rank=1), lookup(1, rank=2)]
+    elif where == "pause":
+        monkeypatch.setattr(run, "execute", Gate())
+        calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)] + [lookup(3, rank=4)]
+    else:
+        monkeypatch.setattr(run, "execute", halting)
+        calls = [ranked("a.lab.test", 0, rank=1), lookup(1, rank=2)]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
+    assert results[-1].status == "refused" and results[-1].reasons[0].startswith(why)
+    queries = osint_queries()
+    assert len(queries) == 1
+    q = queries[0]
+    assert q["run_id"] == calls[-1]["run_id"] and q["source"] == "crtsh" and q["subject"] == "example.com"
+    assert q["status"] == "refused" and q["sent"] is False and q["reasons"] == results[-1].reasons
+    assert q[mark] is True and not ({"run_stopped", "lane_stopped", "source_stopped"} - {mark}) & set(q)
+
+
+def test_a_lookup_waiting_for_its_source_slot_is_recorded_when_its_lane_stops(monkeypatch, home, halts):
+    # The same refusal at the dispatcher's last check before a call runs: r1 waits behind r0 for crt.sh's slot, rdap
+    # stops the lane meanwhile, and r1 is refused once the slot frees, with a query that says so.
+    gate_open = threading.Event()
+
+    def slow_then_decoy(c, scope, **kw):
+        if c["tool"] == "crtsh":
+            gate_open.wait(2)
+        return decoy_lookup(c, scope, **kw)
+
+    monkeypatch.setattr(osint, "execute", slow_then_decoy)
+    calls = [lookup(0, rank=1), lookup(1, rank=2), lookup(2, tool="rdap", rank=3)]
+    timer = threading.Timer(0.3, gate_open.set)
+    timer.start()
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=3, per_target=1)
+    timer.cancel()
+    assert results[1].reasons[0].startswith("lane osint stopped")
+    q = [x for x in osint_queries() if x["run_id"] == "r1"]
+    assert len(q) == 1 and q[0]["lane_stopped"] is True and q[0]["sent"] is False
+
+
+def test_a_dispatcher_refusal_never_records_a_subject_the_scope_does_not_list(monkeypatch, home):
+    # The chain is append-only and holds only subjects the signed scope lists (osint.recordable). A refusal recorded
+    # by the dispatcher is held to that too: a person's name in a calls file reaches the chain as withheld.
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)] + [lookup(3, kind="organization", subject="Jane Doe", rank=4)]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
+    assert results[3].reasons[0].startswith(dispatch.PAUSED)
+    queries = osint_queries()
+    assert len(queries) == 1 and queries[0]["subject"] == osint.WITHHELD and queries[0]["run_stopped"] is True
+    assert "Jane" not in audit.chain_path("lab-001").read_text()
+
+
+def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded_nowhere(monkeypatch, home):
+    # Guards the other side: osint.execute records nothing for a call of the wrong shape, and neither does a refusal
+    # the dispatcher makes for one. The call is still refused with the dispatcher's reason.
+    monkeypatch.setattr(run, "execute", Gate())
+    calls = [ranked("offscope.lab.test", n, rank=n + 1) for n in range(3)] + [lookup(3, rank=4, target="juice-shop.lab.test")]
+    results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
+    assert results[3].status == "refused" and results[3].reasons[0].startswith(dispatch.PAUSED)
+    assert osint_queries() == []
