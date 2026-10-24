@@ -140,6 +140,7 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", fake)
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(fake))
     doc = audit.halt("lab-001", "drill", "tester")
     assert doc["containers_killed"][:2] == ["0123456789ab", "0123456789cd"] and doc["incomplete"] == []
     assert "label=knight.engagement=lab-001" in calls[0]
@@ -339,7 +340,7 @@ def test_an_unreachable_daemon_with_recorded_work_makes_the_halt_incomplete(home
 
 def test_an_unreachable_daemon_holding_no_recorded_work_leaves_the_halt_complete(home, real_stop_containers, monkeypatch):
     # Docker Desktop and knight-re never run together, so one of them is down at every halt on a Mac: listed as not
-    # reached, it makes a halt incomplete only when the chain holds work on it (decision D5 of the slice plan).
+    # reached, it makes a halt incomplete only when the chain holds work on it (docs/architecture.md, on halt).
     desktop, re = two_daemons(monkeypatch, desktop_down=True)
     box = re.place("lab-001", "re")
     started("knight-re", RE, "re-1")
@@ -363,7 +364,8 @@ def test_a_daemon_whose_id_changed_makes_the_halt_incomplete(home, real_stop_con
     (row,) = audit.read("lab-001")[-1]["data"]["daemons"]
     assert (row["recorded_id"], row["reported_id"], row["entries"]) == ("re-1", "re-2", [start["seq"]])
     assert "re-2" in row["why"] and "re-1" in row["why"]
-    # The old daemon is gone, so no later halt can reach it: the work closes after this one report (decision D6).
+    # The old daemon is gone, so no later halt can reach it: the work closes after this one report
+    # (docs/architecture.md, on halt).
     assert audit.open_starts(audit.read("lab-001")) == []
 
 
@@ -418,6 +420,7 @@ def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_contai
 
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", fake)
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(fake))
     audit.halt("lab-001", "drill", "tester")
     kills = [dockerargv.args(c) for c in calls if dockerargv.sub(c) == "kill"]
     assert kills and all(k == ["kill", "--", "abc123def456"] for k in kills)
@@ -601,25 +604,12 @@ def test_a_lane_stop_on_a_daemon_that_does_not_answer_says_so(home, real_stop_co
 # Each test below failed before its fix.
 
 
-def test_a_daemon_listing_more_containers_than_knight_acts_on_is_not_believed(monkeypatch):
-    # docker ps had no limit, so a hostile daemon could list 50,000 ids and the halt ran one docker exec after another
-    # for days before it wrote its entry.
-    many = "".join(f"{n:012x}\n" for n in range(daemons.MAX_IDS + 1))
-    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, many, ""))
-    with pytest.raises(daemons.DaemonError, match=rf"^the Docker daemon test at {TEST_HOST} listed {daemons.MAX_IDS + 1} running containers, more than the {daemons.MAX_IDS} Knight acts on, so it acts on none of them$"):
-        daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
-    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "x" * (daemons.MAX_PS + 1), ""))
-    with pytest.raises(daemons.DaemonError, match=rf"answered docker ps with more than {daemons.MAX_PS} bytes"):
-        daemons.running(conftest.TEST_DAEMON)
-
-
 def test_a_daemon_whose_sweep_does_not_finish_cannot_hold_the_halt(home, real_stop_containers, monkeypatch):
     # sweep() waited on every daemon's thread with no deadline, so one daemon that stalled kept halt from writing its
     # entry and from exiting at all. Past the deadline its row is unreached and the halt goes on.
     desktop, re = two_daemons(monkeypatch)
     release = threading.Event()
-    monkeypatch.setattr(re, "drop_guards", lambda engagement: release.wait(10) and [])
+    monkeypatch.setattr(re, "kill", lambda engagement, lane=None: release.wait(10) and [])
     monkeypatch.setattr(audit, "SWEEP_SECONDS", 0.2)
     here = desktop.place("lab-001", "scout")
     start = started("knight-re", RE, "re-1")
@@ -634,6 +624,135 @@ def test_a_daemon_whose_sweep_does_not_finish_cannot_hold_the_halt(home, real_st
     rows = {r["host"]: r for r in halt["data"]["daemons"]}
     assert rows[RE]["reached"] is False and rows[RE]["error"] == f"the Docker daemon knight-re at {RE} did not finish its sweep in 0.2 seconds"
     assert gap["data"]["daemons"][0]["entries"] == [start["seq"]]
+
+
+# --- A halt acts on every container it is told of, and reads a daemon's reply to a cap ---
+# Each test below failed before its fix.
+
+
+def test_a_halt_kills_every_container_on_a_daemon_listing_more_than_one_kill_takes(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # Five batches of 32 workers on one engagement run about 320 containers, half of them guards. docker ps refused a
+    # reply of more than 256 ids on every daemon, so the halt dropped no guard and killed nothing on the lanes daemon,
+    # exited 1, and every rerun did the same while the count stayed above 256.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    guards = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}", role="guard") for n in range(160)]
+    tools = [engine.start(engagement="lab-001", lane="scout", run=f"r{n}") for n in range(160)]
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert engine.running == {} and sorted(engine.dropped) == sorted(guards) and sorted(engine.killed) == sorted(guards + tools)
+    # One docker kill names at most MAX_IDS ids, so its own reply stays under the cap it is read to.
+    kills = [dockerargv.args(c)[2:] for c in docker.argvs if dockerargv.sub(c) == "kill"]
+    assert sorted(len(k) for k in kills) == [64, daemons.MAX_IDS]
+
+
+def test_a_lane_stop_kills_every_container_of_its_lane_past_one_kills_worth(home, real_stop_containers, monkeypatch):
+    # A lane stop at a decoy went through the same docker ps, so past 256 containers it killed none of the lane's.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    dockercli.DockerCLI(engine).install(monkeypatch)
+    scout = [engine.start(engagement="lab-001", lane="scout", run="r1") for _ in range(300)]
+    web = engine.start(engagement="lab-001", lane="web", run="r1")
+    killed = audit.stop_containers("lab-001", "scout")
+    assert sorted(killed) == sorted(scout) and killed.errors == [] and list(engine.running) == [web]
+
+
+def test_a_docker_ps_reply_cut_at_its_byte_cap_is_acted_on_and_listed_again(home, real_stop_containers, monkeypatch):
+    # A reply over the byte cap was refused whole. What was read is killed now, the word the cut split is dropped, and
+    # the daemon is listed again for the rest, so a daemon running more than one reply holds still loses every one.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    ids = [engine.start(engagement="lab-001", lane="scout", run="r1") for _ in range(5)]
+    # Three ids as docker ps -q prints them, 13 bytes each, and the start of a fourth.
+    monkeypatch.setattr(daemons, "MAX_PS", 3 * 13 + 5)
+    killed = audit.stop_containers("lab-001", "scout")
+    assert sorted(killed) == sorted(ids) and killed.errors == [] and engine.running == {}
+    assert [len(dockerargv.args(c)) - 2 for c in docker.argvs if dockerargv.sub(c) == "kill"] == [3, 2]
+
+
+class Flood:
+    """subprocess.Popen for one docker command that writes `out` without end, and records whether Knight stopped it."""
+
+    def __init__(self, out: bytes) -> None:
+        self.out, self.procs = out, []
+
+    def __call__(self, cmd, **kwargs):
+        import dockerinfo
+
+        proc = dockerinfo.Process(list(cmd), self.out, b"", 0, False)
+        self.procs.append(proc)
+        return proc
+
+
+def test_a_halt_reads_a_daemons_reply_only_to_its_cap_and_stops_the_docker_command_line(monkeypatch):
+    # docker ps, docker kill and docker exec were read whole through subprocess.run, so a daemon VM root controls could
+    # stream gigabytes into the halt's own process before any cap was checked, and the halt could die unrecorded.
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    flood = Flood(b"0123456789ab\n" * 100_000)
+    monkeypatch.setattr(subprocess, "Popen", flood)
+    listed = daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
+    assert listed.more is True and len(listed) == daemons.MAX_PS // 13 and flood.procs[0].killed
+    flood = Flood(b"x" * (4 * daemons.MAX_REPLY))
+    monkeypatch.setattr(subprocess, "Popen", flood)
+    assert daemons.failure(conftest.TEST_DAEMON, "exec", "0123456789ab", "/bin/sh", "/usr/local/bin/guard.sh", "drop") == f"docker exec wrote more than {daemons.MAX_REPLY} bytes, so Knight stopped reading it"
+    assert flood.procs[0].killed
+
+
+def test_a_halt_sends_no_guard_drop_to_knight_re(home, real_stop_containers, monkeypatch):
+    # No guard runs on knight-re, yet a halt ran docker exec in every container its guest listed as a guard, the guest
+    # choosing both the ids and what each exec wrote back. knight-re's containers are still killed.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout", role="guard"), re.place("lab-001", "re", role="guard")
+    audit.halt("lab-001", "drill", "tester")
+    assert [e for e in re.events if e[0] == "drop_guards"] == [] and there.state == "killed"
+    assert ("drop_guards", "lab-001", [here.id]) in desktop.events and here.dropped
+
+
+def test_a_daemon_that_kills_but_does_not_say_who_it_is_still_counts_as_one_the_halt_reached(home, real_stop_containers, monkeypatch, capsys):
+    # A docker info past its time limit counted the same as a kill that failed: a halt that killed every container on
+    # the only daemon wrote halt_incomplete with none_reached, "no container is known to have stopped", and exited 1.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    boxes = [fake.place("lab-001", "scout") for _ in range(4)]
+
+    def slow():
+        raise daemons.DaemonError(f"the Docker daemon test at {TEST_HOST} did not answer: docker info did not finish in 5 seconds")
+
+    monkeypatch.setattr(fake, "identity", slow)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert kinds()[-1] == "halt" and "INCOMPLETE" not in capsys.readouterr().err
+    (row,) = audit.read("lab-001")[-1]["data"]["daemons"]
+    assert row["reached"] is False and row["answered"] is True and sorted(row["killed"]) == sorted(b.id for b in boxes)
+    assert "docker info did not finish" in row["error"]
+    # Work recorded on that daemon cannot be matched to it without its id, so it stays open and the halt says why.
+    start = started("test", TEST_HOST, "test-daemon")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    gap = audit.read("lab-001")[-1]["data"]
+    assert gap["none_reached"] is False and "no container is known to have stopped" not in gap["reason"] and gap["daemons"][0]["entries"] == [start["seq"]]
+
+
+def test_a_second_sweep_that_cannot_say_who_its_daemon_is_still_confirms_its_kills(home, real_stop_containers, monkeypatch):
+    # The merge kept the first sweep's unconfirmed ids whenever the second sweep was not reached, even when only its
+    # docker info failed and its kill took them, so an id stood in both killed and unconfirmed and the chain said it
+    # was "still listed after the halt's kill".
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    box = fake.place("lab-001", "scout")
+    kill, identity, sweeps = fake.kill, fake.identity, []
+
+    def first_kill_unconfirmed(engagement, lane=None):
+        sweeps.append(lane)
+        if len(sweeps) == 1:
+            raise daemons.UnconfirmedError(f"the Docker daemon test at {TEST_HOST} did not kill {box.id}: permission denied", [], [box.id])
+        return kill(engagement, lane)
+
+    def second_identity_slow():
+        if sweeps:
+            raise daemons.DaemonError(f"the Docker daemon test at {TEST_HOST} did not answer: docker info did not finish in 5 seconds")
+        return identity()
+
+    monkeypatch.setattr(fake, "kill", first_kill_unconfirmed)
+    monkeypatch.setattr(fake, "identity", second_identity_slow)
+    doc = audit.halt("lab-001", "drill", "tester")
+    (row,) = doc["daemons"]
+    assert box.state == "killed" and row["killed"] == [box.id] and "unconfirmed" not in row
+    assert doc["incomplete"] == [] and kinds()[-1] == "halt"
 
 
 # --- the real thing -------------------------------------------------------------
@@ -652,8 +771,9 @@ def test_real_halt_stops_a_running_scan_within_five_seconds(home, keys, tmp_path
     out = {}
     worker = threading.Thread(target=lambda: out.update(result=run.execute(call, verified, public)))
     worker.start()
-    for _ in range(100):
-        if subprocess.run(["docker", "ps", "-q", "--filter", f"label=knight.engagement={eng}"], capture_output=True, text=True).stdout.strip():
+    # The tool itself, not the first labelled container, which is now the name lookup's guard.
+    for _ in range(300):
+        if livelab.tool_running(eng):
             break
         time.sleep(0.2)
     time.sleep(2)  # let the scan itself start

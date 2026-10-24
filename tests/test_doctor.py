@@ -105,6 +105,25 @@ def test_without_a_docker_table_doctor_warns_and_names_the_daemon_calls_use(monk
     assert doctor.docker() == doctor.Check("docker", doctor.OK, "server 28.5.1 on test at unix:///knight-test/docker.sock")
 
 
+# --- An engine that is not Docker Engine ------------------------------------------
+# Each test below failed before its fix.
+
+
+def test_podman_is_not_failed_as_an_old_docker_engine(monkeypatch, home):
+    # Podman, decision 0007's rootless default, answers docker info with its own version, so the Moby floor read 5.2.2
+    # as Docker Engine 5 and failed doctor with "needs Docker Engine 26", which no upgrade of Podman can satisfy.
+    # Calls by address run there; only lab names are refused, so doctor warns and says why in those words.
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(doctor, "_run", info("5.2.2"))
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[docker]\ncontext = "test"\n')
+    check = doctor.docker()
+    assert check == doctor.Check("docker", doctor.WARN, (
+        "server 5.2.2 on test at unix:///knight-test/docker.sock is not Docker Engine (Podman reports its own version there); Knight "
+        "refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and runs targets given by address"
+    ))
+
+
 def test_docker_variables_in_the_shell_warn(monkeypatch):
     # Knight strips them from every docker command it runs, so the operator's own docker commands in this shell can
     # reach another daemon, or start other services, than Knight's do.

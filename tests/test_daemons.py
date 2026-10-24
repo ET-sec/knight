@@ -105,6 +105,10 @@ class FakeDaemon:
     def popen(self, cmd, **kwargs):
         if Path(str(cmd[0])).name != "docker":
             return REAL_POPEN(cmd, **kwargs)
+        if dockerargv.args(cmd)[0] in ("ps", "kill", "exec"):
+            # A halt reads these through the bounded reader; they get the answers run gives them.
+            done = self.run(cmd, env=kwargs.get("env"))
+            return Container(cmd, done.stdout, False)
         self.calls.append((list(cmd), kwargs.get("env")))
         if dockerargv.args(cmd)[0] == "info":
             # Each call asks its daemon who it is, through the same bounded reader a tool container uses.
@@ -282,12 +286,16 @@ def test_a_context_that_is_not_a_local_socket_is_refused(operator, host):
 
 
 def test_a_context_the_docker_command_line_cannot_read_is_refused_with_its_words(operator):
+    # A context named in knight.toml that no longer exists must stop the call, never fall back to the shell's choice,
+    # and the operator reads the docker command line's own reason beside the file that named it.
     operator('[docker]\ncontext = "gone"\n', Inspect(code=1, stderr="context \"gone\" does not exist\n"))
     with pytest.raises(daemons.DaemonError, match=r"^cannot read docker context 'gone' named in .*knight\.toml: context \"gone\" does not exist$"):
         daemons.lanes()
 
 
 def test_no_docker_command_line_is_refused_before_anything_runs(operator, monkeypatch):
+    # Without the binary every later step would fail with an OSError somewhere else; naming it once, before any
+    # command, gives one reason an operator can act on.
     inspect = operator('[docker]\ncontext = "desktop-linux"\n')
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: None)
     with pytest.raises(daemons.DaemonError, match=r"^`docker` is not on PATH; install Docker or start Docker Desktop, then run knight doctor$"):
@@ -395,6 +403,8 @@ def test_a_sweep_reaches_knight_res_socket_as_knight_re_whatever_named_it_first(
 
 
 def test_a_daemon_knight_cannot_name_ends_a_command_with_its_reason(monkeypatch, capsys):
+    # A knight.toml Knight cannot read raises daemons.DaemonError; left out of the errors the command line reports, it
+    # would end `knight tools build` with a traceback instead of the refusal every other Knight error gives.
     def broken(path=None):
         raise daemons.DaemonError("knight.toml [docker] holds unknown keys ['host']; it takes ['context']")
 
@@ -415,6 +425,8 @@ def test_a_guard_error_ends_a_command_with_its_reason_not_a_traceback(monkeypatc
 
 
 def test_the_scrubbed_environment_keeps_everything_but_docker_variables(monkeypatch, tmp_path):
+    # Stripping too much would lose PATH or the operator's compose and buildx plugins in DOCKER_CONFIG; stripping too
+    # little lets DOCKER_TLS_VERIFY or COMPOSE_FILE change which daemon or which services a command reaches.
     monkeypatch.setenv("DOCKER_TLS_VERIFY", "1")
     monkeypatch.setenv("COMPOSE_FILE", "/elsewhere/compose.yaml")
     monkeypatch.setenv("DOCKER_CONFIG", str(tmp_path))

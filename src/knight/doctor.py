@@ -73,6 +73,8 @@ def docker(daemon: daemons.Daemon | None = None) -> Check:
     """The lanes daemon, or `daemon`: it answers, runs Docker Engine 26 or later, and is pinned in knight.toml.
 
     Without a `[docker]` table calls still run, on the docker command line's current context, so that is a warning.
+    An engine that is not Docker Engine (Podman reports its own version) is a warning too: lab names are refused
+    there and targets given by address run.
     """
     pinned = daemon is not None
     try:
@@ -88,10 +90,16 @@ def docker(daemon: daemons.Daemon | None = None) -> Check:
     version = str(json.loads(proc.stdout).get("ServerVersion", "unknown"))
     where = f"server {version} on {daemon.name} at {daemon.host}"
     major = daemons.engine_major(version)
+    pin = f"add [docker] context = \"{daemon.name}\" to {daemons.config_path()} so every shell reaches this daemon"
+    if major is not None and not daemons.is_docker_engine(version):
+        # Another engine, Podman reporting its own version: upgrading it cannot bring Docker's resolver, so this is no
+        # Docker version failure. Calls by address run there and lab names are refused (run.lookup_refusal).
+        detail = f"{where} is not Docker Engine (Podman reports its own version there); Knight refuses lab names on it, since it looks them up only through Docker Engine's embedded resolver at 127.0.0.11, and runs targets given by address"
+        return Check("docker", WARN, detail if pinned else f"{detail}; {pin}")
     if major is None or major < MOBY_FLOOR:
         return Check("docker", FAIL, f"{where}; Knight needs Docker Engine {MOBY_FLOOR} or later, whose internal networks forward no DNS from the host (CVE-2024-29018)")
     if not pinned:
-        return Check("docker", WARN, f"{where}, the docker command line's current context; add [docker] context = \"{daemon.name}\" to {daemons.config_path()} so every shell reaches this daemon")
+        return Check("docker", WARN, f"{where}, the docker command line's current context; {pin}")
     return Check("docker", OK, where)
 
 

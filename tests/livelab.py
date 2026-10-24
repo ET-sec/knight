@@ -68,6 +68,16 @@ def signed(tmp_path: Path, engagement_id: str, source: Path | None = None, **cha
     return path, public, scope.verify(path, public)
 
 
+def tool_running(engagement_id: str) -> bool:
+    """Whether a tool container of this engagement runs on this Docker host now: neither a guard nor a name lookup's container.
+
+    A hostname call starts the lookup's guard and the lookup before the tool's guard and the tool, so two labelled
+    containers can be the lookup alone; a halt test that waits for the tool waits for this.
+    """
+    out = subprocess.run(["docker", "ps", "--filter", f"label=knight.engagement={engagement_id}", "--format", "{{.Names}}"], capture_output=True, text=True, check=False)
+    return any(not name.startswith("knight-resolve-") and not name.endswith("-guard") for name in out.stdout.split())
+
+
 def attached() -> list[str]:
     """Engagements whose Knight tool or guard containers are running on this Docker host right now."""
     out = subprocess.run(["docker", "ps", "--filter", "label=knight.engagement", "--format", '{{.Label "knight.engagement"}}'], capture_output=True, text=True, check=False)

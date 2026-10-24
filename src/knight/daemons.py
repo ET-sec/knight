@@ -42,9 +42,14 @@ builder. knight-re's commands run with confine.docker_env() alone.
 
 `running` is the one `docker ps` a halt, a lane stop and a guard drop read:
 a daemon that does not answer raises instead of listing nothing, and only
-words shaped like a container id come back, whatever the daemon printed, up
-to MAX_IDS of them. A kill or a guard drop the daemon does not confirm
-raises UnconfirmedError, naming what it still lists.
+words shaped like a container id come back, whatever the daemon printed. It
+and `failure`, which runs each kill and guard drop, read the docker command
+line through `bounded`, which stops it as soon as either stream passes its
+cap, so a reply from a daemon VM root controls costs a halt bounded memory
+as well as bounded time. A reply cut at the cap is acted on, never dropped:
+`Listed.more` says the daemon may list more, and a kill lists again for
+them. A kill or a guard drop the daemon does not confirm raises
+UnconfirmedError, naming what it still lists.
 """
 
 from __future__ import annotations
@@ -54,9 +59,12 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from knight import confine, parse, passkey
 
@@ -69,21 +77,38 @@ SCRUBBED = ("DOCKER_", "BUILDX_", "BUILDKIT_", "COMPOSE_")
 KEPT = frozenset({"DOCKER_CONFIG"})
 INSPECT_SECONDS = 10
 PS_SECONDS = 10
-# The most containers one daemon may list for one engagement, and the most of its docker ps reply Knight reads: a
-# solo run starts at most 32 workers, each with a guard and a container, and a daemon VM root controls can list
-# any number, each costing a halt a docker exec.
-MAX_IDS = 256
+# The most of a docker ps reply Knight reads, about 5,000 ids as `docker ps -q` prints them: a daemon VM root controls
+# can list any number. Past it the docker command line is stopped and what was read is still acted on.
 MAX_PS = 64 * 1024
+# The most ids one docker kill names, so its own reply, which echoes each id, stays well under MAX_REPLY.
+MAX_IDS = 256
+# The most a kill or a guard drop may print on either stream, and a docker ps on its error stream, before Knight
+# stops reading it: a daemon's error for each of MAX_IDS containers fits.
+MAX_REPLY = 64 * 1024
+# How many times a kill lists and kills, for containers a reply cut at MAX_PS left out: some 20,000 containers on a
+# daemon that answers, and a bounded time on one that lists without end.
+ROUNDS = 4
 # A container id as `docker ps -q` prints it (12 hexadecimal characters) up to the full 64.
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 # The oldest Docker Engine whose internal networks forward no DNS from the host (CVE-2024-29018, fixed in 25.0.5 and 26).
 MOBY_FLOOR = 26
+# Docker Engine has numbered its releases by year and month since 17.03, in March 2017. A Docker compatible engine
+# that reports a smaller major in docker info is another product: Podman reports its own version there.
+DOCKER_CALENDAR = 17
 # A server version as docker info reports one; anything else from a daemon is not kept.
 ENGINE_VERSION = re.compile(r"[0-9A-Za-z.+~-]{1,64}")
 
 
 class DaemonError(Exception):
     """No usable Docker daemon is named for this work, or the docker command line is missing."""
+
+
+class Listed(list):
+    """The container ids one docker ps listed, and `more`: its reply ran past MAX_PS bytes, so the daemon may run others."""
+
+    def __init__(self, ids: list[str], more: bool = False) -> None:
+        super().__init__(ids)
+        self.more = more
 
 
 class UnconfirmedError(DaemonError):
@@ -233,51 +258,103 @@ def engine_major(version: object) -> int | None:
     return int(found.group(1)) if found else None
 
 
-def running(daemon: Daemon, *filters: str) -> list[str]:
+def is_docker_engine(version: object) -> bool:
+    """Whether a docker info ServerVersion is Docker Engine's own: a year and month version, 17 or later.
+
+    Podman answers docker info through its Docker compatible interface with its own version, 5.x today, so a smaller
+    major is another engine. Knight's guarded lookup needs Docker's embedded resolver at 127.0.0.11, which only
+    Docker Engine runs, so upgrading such an engine fixes nothing; doctor and the run loop say so in its own words.
+    """
+    major = engine_major(version)
+    return major is not None and major >= DOCKER_CALENDAR
+
+
+def bounded(cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
+    """Run a docker command and keep at most limits[0] bytes of its stdout and limits[1] of its stderr.
+
+    `over` is called once, with the process, as soon as either stream passes its limit, and must end the output:
+    a tool container is killed by name, a docker command that starts none is killed itself. What comes after is
+    read and dropped, so the command can finish. Past `timeout` the docker command line is killed and
+    subprocess.TimeoutExpired raised.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    killed = threading.Event()
+
+    def read(stream: Any, limit: int, out: bytearray) -> None:
+        while chunk := stream.read(65536):
+            room = limit - len(out)
+            if room > 0:
+                out.extend(chunk[:room])
+            if len(chunk) > room and not killed.is_set():
+                killed.set()
+                over(proc)
+
+    out, err = bytearray(), bytearray()
+    readers = [threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True), threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
+    for r in readers:
+        r.start()
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise
+    for r in readers:
+        r.join()
+    return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
+
+
+def reason(proc: subprocess.CompletedProcess[bytes], command: str) -> str:
+    """The last line a failed docker command wrote to stderr, cleaned, or its exit code when it wrote none."""
+    lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+    # Control characters from a daemon's error never reach a record, the chain or the terminal.
+    return (parse.clean(lines[-1]) if lines else None) or f"{command} exited with {proc.returncode}"
+
+
+def running(daemon: Daemon, *filters: str) -> Listed:
     """The ids of the running containers on `daemon` that `filters` match, from one `docker ps -q`.
 
     Raises DaemonError when the daemon does not answer, so a daemon that is down never reads as one with nothing
     running. Only words shaped like a container id are kept: a daemon VM root controls can answer `--signal=0`, and
-    an id handed on to `docker kill` or `docker exec` must never read as a flag (decision 0020). A reply over MAX_PS
-    bytes or MAX_IDS ids is not believed, since each id costs a halt a docker command of its own.
+    an id handed on to `docker kill` or `docker exec` must never read as a flag (decision 0020). At most MAX_PS bytes
+    are read; past them the docker command line is stopped, the word the cut may have split is dropped, and the ids
+    before it come back with `more` set, so a long reply is acted on in part and never in none.
     """
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     try:
-        proc = subprocess.run(daemon.argv("ps", "-q", *filters), capture_output=True, text=True, errors="replace", timeout=PS_SECONDS, check=False, env=daemon.env())
+        proc = bounded(daemon.argv("ps", "-q", *filters), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise DaemonError(f"{where} did not answer: docker ps did not finish in {PS_SECONDS} seconds") from exc
     except OSError as exc:
         raise DaemonError(f"{where} did not answer: {exc}") from exc
-    if proc.returncode != 0:
-        lines = proc.stderr.strip().splitlines()
-        # Control characters from a daemon's error never reach a record, the chain or the terminal.
-        raise DaemonError(f"{where} did not answer: {(parse.clean(lines[-1]) if lines else None) or f'docker ps exited with {proc.returncode}'}")
-    # docker ps decodes the daemon's whole reply before it prints a line, so its output is read whole and checked here.
-    if len(proc.stdout) > MAX_PS:
-        raise DaemonError(f"{where} answered docker ps with more than {MAX_PS} bytes, so Knight acts on none of it")
-    ids = [word for word in proc.stdout.split() if CONTAINER_ID.fullmatch(word)]
-    if len(ids) > MAX_IDS:
-        raise DaemonError(f"{where} listed {len(ids)} running containers, more than the {MAX_IDS} Knight acts on, so it acts on none of them")
-    return ids
+    more = len(proc.stdout) > MAX_PS
+    if proc.returncode != 0 and not more:
+        raise DaemonError(f"{where} did not answer: {reason(proc, 'docker ps')}")
+    text = proc.stdout[:MAX_PS].decode("utf-8", "replace")
+    words = text.split()
+    if more and words and not text[-1].isspace():
+        words.pop()
+    return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more)
 
 
 def failure(daemon: Daemon, *args: str) -> str | None:
     """Run one docker command of a halt, a lane stop or a guard drop on `daemon`: None when it exited 0, else why it failed.
 
-    Its exit code is read, so a kill or a drop the daemon refused never reads as done.
+    Its exit code is read, so a kill or a drop the daemon refused never reads as done. Each stream is read to
+    MAX_REPLY bytes; a command that writes more is stopped and counts as failed, since a reply past the cap is not
+    believed.
     """
     command = f"docker {args[0]}"
     try:
-        proc = subprocess.run(daemon.argv(*args), capture_output=True, text=True, errors="replace", timeout=PS_SECONDS, check=False, env=daemon.env())
+        proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_REPLY + 1, MAX_REPLY + 1), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired:
         return f"{command} did not finish in {PS_SECONDS} seconds"
     except OSError as exc:
         return str(exc)
+    if len(proc.stdout) > MAX_REPLY or len(proc.stderr) > MAX_REPLY:
+        return f"{command} wrote more than {MAX_REPLY} bytes, so Knight stopped reading it"
     if proc.returncode == 0:
         return None
-    lines = proc.stderr.strip().splitlines()
-    # Control characters from a daemon's error never reach a record, the chain or the terminal.
-    return (parse.clean(lines[-1]) if lines else None) or f"{command} exited with {proc.returncode}"
+    return reason(proc, command)
 
 
 def knight_re_socket() -> Path:

@@ -564,7 +564,8 @@ def test_a_halt_that_did_not_reach_a_claims_daemon_leaves_the_claim_open(home):
         {"name": "knight-re", "host": re["host"], "reached": False, "id": None},
         {"name": "old", "host": gone["host"], "reached": True, "id": "re-9"},
     ]})
-    # The daemon now at rank 4's socket is not the one it ran on: reported once, that claim closes (decision D6).
+    # The daemon now at rank 4's socket is not the one it ran on: reported once, that claim closes
+    # (docs/architecture.md, on halt).
     audit.append("lab-001", "halt_incomplete", {"halt_entry": 4, "reason": "drill", "daemons": [
         {"name": "knight-re", "host": re["host"], "recorded_id": "re-1", "reported_id": None, "why": "did not answer", "entries": [0]},
         {"name": "old", "host": gone["host"], "recorded_id": "re-0", "reported_id": "re-9", "why": "id changed", "entries": [3]},

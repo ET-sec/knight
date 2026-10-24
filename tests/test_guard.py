@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import dockerargv
+import dockercli
 import livelab
 from knight import daemons, guard, images, profile
 
@@ -53,6 +54,8 @@ def fake(monkeypatch):
         f = Fake(**kw)
         monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
         monkeypatch.setattr(guard.subprocess, "run", f)
+        # A guard drop's docker ps and docker exec are read through the bounded reader, which reaches Popen.
+        monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(f))
         monkeypatch.setattr(guard, "ensure_image", lambda **_: "knight-guard:test")
         monkeypatch.setattr(guard, "READY_SECONDS", 0.3)
         return f
@@ -260,6 +263,8 @@ def test_the_embedded_resolver_alone_is_offered_only_on_an_internal_network(fake
 
 
 def test_a_resolve_guard_that_cannot_read_its_network_does_not_start(fake):
+    # Without an answer the network may have outside access, where Docker's resolver forwards past the guard, so a
+    # daemon that cannot say whether the network is internal gets no resolve guard, in the daemon's own words.
     f = fake(inspect_ok=False)
     with pytest.raises(guard.GuardError, match=r"^cannot tell whether 'knight-lab' is an internal network: Error response from daemon: network knight-lab not found$"):
         guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes())
@@ -294,6 +299,8 @@ def test_a_daemon_that_hangs_while_a_guard_starts_is_a_guard_error(fake, monkeyp
 
 
 def test_a_docker_command_line_that_cannot_be_run_at_a_guards_start_is_a_guard_error(fake, monkeypatch):
+    # An OSError from subprocess.run escaped as a traceback after the claim and the start, as the hang above did;
+    # every caller catches GuardError and refuses with a record.
     fake()
     monkeypatch.setattr(guard.subprocess, "run", lambda cmd, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
     with pytest.raises(guard.GuardError, match=r"^cannot tell whether 'knight-lab' is an internal network: \[Errno 13\] Permission denied$"):
@@ -359,6 +366,59 @@ def test_guard_sh_refuses_a_resolve_guard_with_a_port_or_another_resolver_before
     assert proc.returncode == 2 and "ready" not in proc.stdout
     assert proc.stderr == f"{why}\n"
     assert rules == []
+
+
+# --- Every docker command a guard runs has a time limit ------------------------------
+# Each test below failed before its fix.
+
+
+def hangs_on(f, wanted):
+    """The guard fake, with every docker command `wanted` picks out hanging: refused outright when it has no time limit."""
+
+    def run(cmd, **kwargs):
+        if wanted(dockerargv.args(cmd)):
+            if kwargs.get("timeout") is None:
+                pytest.fail(f"a guard ran {cmd!r} with no time limit, so a daemon that stalls there holds the call for good")
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return f(cmd, **kwargs)
+
+    return run
+
+
+@pytest.mark.parametrize(("wanted", "network", "why"), [
+    (lambda a: a[0] == "logs", "knight-lab", "egress guard did not report ready: docker logs did not finish in 0.3 seconds"),
+    (lambda a: a[0] == "inspect", "knight-lab", "egress guard did not report ready: docker inspect did not finish in 0.3 seconds"),
+    (lambda a: a[:2] == ["network", "inspect"], "knight-egress", "cannot tell whether 'knight-egress' exists: docker network inspect did not finish in 60 seconds"),
+    (lambda a: a[:2] == ["network", "create"], "knight-egress", "cannot create 'knight-egress': docker network create did not finish in 60 seconds"),
+], ids=["logs", "inspect", "network-inspect", "network-create"])
+def test_a_daemon_that_hangs_once_a_guard_has_started_is_a_guard_error(fake, monkeypatch, wanted, network, why):
+    # The guard's docker run was bounded first, but its readiness checks and the egress network's inspect and create
+    # still ran with no time limit. Every lab name call starts a guard through that loop after its claim and its start,
+    # so a Docker Desktop VM that froze there left the call, its claim and its start open and `knight run --calls`
+    # waiting for good.
+    f = fake(ready=False, inspect_ok=network == "knight-lab")
+    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, wanted))
+    with pytest.raises(guard.GuardError, match=rf"^{re.escape(why)}$"):
+        guard.start("172.18.0.2", network, "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+
+
+def test_a_guard_that_hangs_on_its_readiness_is_still_told_to_go(fake, monkeypatch):
+    # A guard whose daemon stopped answering mid start may stand open to its address with no tool behind it, so the
+    # start asks the daemon to remove it, within a time limit, before it gives up.
+    f = fake()
+    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[0] == "logs"))
+    with pytest.raises(guard.GuardError, match="docker logs did not finish"):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+    assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
+
+
+def test_a_daemon_that_hangs_while_a_guard_is_removed_is_a_guard_error(fake, monkeypatch):
+    # guard.stop runs in Docker.run's finally, so an unbounded `docker rm -f` held every call on a stalled daemon after
+    # its tool had finished; it ends now as a GuardError, which Docker.run turns into a failed call with a record.
+    f = fake()
+    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[:2] == ["rm", "-f"]))
+    with pytest.raises(guard.GuardError, match=r"^egress guard g may not have been removed: docker rm did not finish in 60 seconds$"):
+        guard.stop("g", daemon=daemons.lanes())
 
 
 # --- what the tool's guard keeps -----------------------------------------------

@@ -68,7 +68,9 @@ def test_m1_exit(engagement, capsys):
     worker = threading.Thread(target=lambda: out.update(result=run.execute(slow, verified, public)))
     worker.start()
     deadline = time.monotonic() + 60
-    while not _containers(f"knight.engagement={eng}") or len(_containers(f"knight.engagement={eng}")) < 2:
+    # The tool itself, not any two containers: a hostname call's lookup and its guard come first, and a halt that
+    # lands during the lookup reads as refused with no tool guard to drop.
+    while not livelab.tool_running(eng):
         assert time.monotonic() < deadline, "the slow scan never started"
         time.sleep(0.2)
     time.sleep(2)

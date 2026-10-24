@@ -1,12 +1,14 @@
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
+import dockercli
 import livelab
 from knight import audit, cli, container, dispatch, osint, run, scope
 
@@ -152,8 +154,11 @@ def test_real_batch_against_the_lab(signed, tmp_path, monkeypatch):
     results = dispatch.execute_many(calls, verified, public, workers=4, per_target=3)
     assert [r.status for r in results] == ["done", "done", "done", "refused"]
     assert all(r.assets and r.assets[0]["port"] == 3000 for r in results[:3])
-    assert audit.verify(audit.chain_path(eng)) == 5
-    assert audit.read(eng)[0]["kind"] == "credential_issue"
+    kinds = [e["kind"] for e in audit.read(eng)]
+    # Each done call writes its start before its first container; the keycloak call is refused by name before any.
+    assert kinds.count("call_started") == 3 and kinds.count("call") == 4
+    assert audit.verify(audit.chain_path(eng)) == len(kinds)
+    assert kinds[0] == "credential_issue"
     print(f"batch of 4 took {time.monotonic() - started:.1f}s")
 
 
@@ -303,6 +308,8 @@ def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    # The kill's docker ps is read through the bounded reader, which reaches Popen.
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(container.subprocess.run))
     audit.stop_containers("lab-001", "scout")
     audit.stop_containers("lab-001")
     assert seen[0][-4:] == ["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]
@@ -406,6 +413,7 @@ def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(real_sto
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", lambda argv, **k: seen.append(argv) or Proc())
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(container.subprocess.run))
     audit.stop_containers("lab-001", "")
     assert seen[0][-2:] == ["--filter", "label=knight.lane="]
 

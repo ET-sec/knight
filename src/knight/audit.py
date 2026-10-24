@@ -26,12 +26,17 @@ daemons from its lines. On
 every daemon, each on a thread of its own so a hung socket costs no other
 daemon its time, the halt asks the daemon who it is, tells its guards to
 drop all traffic, then kills its containers by label; a second sweep a
-second later kills what started meanwhile.
+second later kills what started meanwhile. No guard runs on knight-re, so
+no drop is sent there: one would only run commands in containers the guest
+picked.
 
 The `halt` entry lists every daemon swept, whether it answered and the id it
-reported. Work whose recorded id no daemon reported is not known to have
-stopped: its daemon did not answer, or the daemon at its socket now reports
-another id (knight-re is recreated behind the same socket). Then, or when no
+reported; a daemon that listed, dropped and killed but did not say who it is
+is marked `answered`, so it counts as a daemon the halt reached, though no
+recorded work can be matched to it. Work whose recorded id no daemon
+reported is not known to have stopped: its daemon did not answer, or the
+daemon at its socket now reports another id (knight-re is recreated behind
+the same socket). Then, or when no
 daemon answered at all, or when the chain did not verify, or when a daemon
 still lists a container after the kill (docker kill failed, or the second
 sweep lists an id the first one killed), a `halt_incomplete` entry says why
@@ -350,30 +355,40 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
     def one(daemon: daemons.Daemon) -> dict[str, Any]:
         row: dict[str, Any] = {"name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": None}
         errors: list[str] = []
+        # Kept apart from the rest: a daemon that listed, dropped and killed but did not say who it is still answered.
+        unnamed: list[str] = []
         unconfirmed: list[str] = []
 
-        def tried(step: Callable[[], Any], default: Any, left: list[str] | None = None) -> Any:
+        def tried(step: Callable[[], Any], default: Any, left: list[str] | None = None, failures: list[str] | None = None) -> Any:
             # Every step is tried whatever came of the one before: a daemon whose id Knight cannot record still has
             # its containers killed. Any failure on one daemon is that daemon's row, never the end of the halt.
+            into = errors if failures is None else failures
             try:
                 return step()
             except daemons.UnconfirmedError as exc:
                 # The daemon answered and did part of it: what it did is kept, what it still lists is said.
-                errors.append(str(exc))
+                into.append(str(exc))
                 if left is not None:
                     left.extend(exc.left)
                 return exc.done
             except Exception as exc:  # noqa: BLE001 - a kill switch reports a failure and goes on to the next step
-                errors.append(str(exc) or type(exc).__name__)
+                into.append(str(exc) or type(exc).__name__)
                 return default
 
         box = tried(lambda: container.backend(daemon), None)
         if box is not None:
-            row["id"] = tried(lambda: box.identity()["id"], None)
-            if guards:
+            row["id"] = tried(lambda: box.identity()["id"], None, failures=unnamed)
+            # No guard runs on knight-re (the lanes never do), so a drop there would only run commands in containers
+            # the guest picked; its containers are still killed below.
+            if guards and not daemon.on_knight_re:
                 row["guards_dropped"] = tried(lambda: box.drop_guards(engagement), [])
             row["killed"] = tried(lambda: box.kill(engagement, lane), [], unconfirmed)
-        row["reached"], row["error"] = not errors, (errors[0] if errors else None)
+        said = unnamed + errors
+        row["reached"], row["error"] = not errors and row["id"] is not None, (said[0] if said else None)
+        if not errors and row["id"] is None:
+            # Every docker ps, drop and kill answered, so this daemon is known to have stopped what it listed; without
+            # its id no recorded work can be matched to it, so the row is not reached.
+            row["answered"] = True
         if unconfirmed:
             row["unconfirmed"] = unconfirmed
         return row
@@ -393,12 +408,19 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
     return rows
 
 
+def answered(row: dict[str, Any]) -> bool:
+    """Whether a sweep row's daemon answered every docker ps, drop and kill, whether or not it said who it is."""
+    return row["reached"] is True or row.get("answered") is True
+
+
 def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One row per daemon over both sweeps: what each dropped and killed, reached only if it answered every time.
 
     An id the first sweep killed that the second lists again was not killed: docker kill said it was, and the
     daemon a second later says otherwise. It moves to `unconfirmed`, with what the second sweep could not confirm,
-    and what the first could not unless the second answered in full.
+    and what the first could not unless the second listed and killed in full: a second sweep that only failed to
+    say who its daemon is still listed every container that runs there. A daemon either sweep listed and killed
+    in full is `answered`: what it listed then is known to have stopped.
     """
     merged = {(r["host"], r["name"]): dict(r) for r in first}
     for r in second:
@@ -408,12 +430,16 @@ def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[di
             continue
         row = merged[key]
         again = [cid for cid in r["killed"] if cid in row["killed"]]
-        left = set(r.get("unconfirmed", [])) | set(again) | (set() if r["reached"] else set(row.get("unconfirmed", [])))
+        left = set(r.get("unconfirmed", [])) | set(again) | (set() if answered(r) else set(row.get("unconfirmed", [])))
+        either = answered(row) or answered(r)
         row["guards_dropped"] = row["guards_dropped"] + r["guards_dropped"]
         row["killed"] = [cid for cid in row["killed"] if cid not in again] + [cid for cid in r["killed"] if cid not in again]
         row["reached"] = row["reached"] and r["reached"] and not again
         row["id"] = row["id"] or r["id"]
         row["error"] = row["error"] or r["error"] or (f"the Docker daemon {r['name']} at {r['host']} listed {', '.join(again)} again a second after docker kill said they were killed" if again else None)
+        row.pop("answered", None)
+        if either and not row["reached"]:
+            row["answered"] = True
         row.pop("unconfirmed", None)
         if left:
             row["unconfirmed"] = sorted(left)
@@ -450,7 +476,8 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
             lines.append(f"the Docker daemon {r['name']} at {r['host']} still listed {', '.join(r['unconfirmed'])} after the halt's kill, so they may still run: {r['error']}")
     if unread is not None:
         lines.append(f"the audit chain's open work could not be read ({unread}), so halt could not tell which daemons hold this engagement's work")
-    none_reached = not any(r["reached"] for r in rows)
+    # A daemon that listed and killed counts here even when it did not say who it is: its containers are known to have stopped.
+    none_reached = not any(answered(r) for r in rows)
     if none_reached:
         said = [r["error"] for r in rows if r["error"]]
         lines.append(f"halt reached no Docker daemon, so no container is known to have stopped: {'; '.join(said) or 'Knight knows of no daemon'}")

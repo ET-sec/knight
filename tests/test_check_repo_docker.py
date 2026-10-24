@@ -51,6 +51,8 @@ def test_docker_run_outside_the_daemon_module_is_an_error(check):
 
 
 def test_the_repository_runs_docker_only_through_the_daemon_module():
+    # The check above proves the rule catches a stray command; this runs it on the tree itself, so a docker command
+    # added outside daemons.py fails the suite and not only check_repo in the hook.
     mod = load()
     errors: list[str] = []
     mod.check_docker_calls(errors)

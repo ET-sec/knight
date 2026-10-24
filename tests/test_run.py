@@ -8,10 +8,11 @@ import pytest
 import yaml
 
 import dockerargv
+import dockercli
 import dockerinfo
 import fakebackend
 import livelab
-from knight import approval, audit, cli, credential, daemons, doctor, profile, run, scope
+from knight import approval, audit, cli, container, credential, daemons, doctor, guard, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -32,6 +33,9 @@ SCAN = {
 NAABU_JSON = b'{"host":"172.18.0.2","ip":"172.18.0.2","port":3000,"protocol":"tcp","tls":false}\n'
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
+# Taken before any fixture stands in for them, for the tests that run the real guard start and the real subnet reading.
+REAL_GUARD_START = guard.start
+REAL_LAB_SUBNETS = container.Docker.lab_subnets
 
 
 def only_docker(name):
@@ -859,6 +863,8 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
         return fake(cmd, **kwargs)
 
     monkeypatch.setattr(run.subprocess, "run", answer)
+    # The halt reads its docker ps through the bounded reader, which reaches Popen.
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(answer))
     # p3 halts while its tool's guard starts, after its name lookup's guard came and went.
     guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "p3" and not got.get("resolve") and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(run.guard, "start", guards.start)
@@ -942,7 +948,14 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
 @needs_opa
 def test_a_kill_at_the_timeout_goes_to_the_daemon_the_tool_ran_on(verified, home, docker, monkeypatch):
     # The kill rebuilt its command from the run's first word, `[cmd[0], "kill", name]`, so a daemon flag on the run
-    # was dropped and a tool on another daemon outlived its timeout while the kill went to the shell's daemon.
+    # was dropped and a tool on another daemon outlived its timeout while the kill went to the shell's daemon. The
+    # call's backend is built on a daemon that is not the lanes daemon, so a kill or a guard sent to daemons.lanes()
+    # would show here (on the lanes daemon both sent the same argv).
+    other = daemons.Daemon("other", "unix:///knight-test/other.sock")
+    monkeypatch.setattr(run.container, "backend", lambda daemon=None: run.container.Docker(daemon or other))
+    seen, start, stop = [], run.guard.start, run.guard.stop
+    monkeypatch.setattr(run.guard, "start", lambda *a, daemon, **k: seen.append(("start", daemon)) or start(*a, daemon=daemon, **k))
+    monkeypatch.setattr(run.guard, "stop", lambda name, *, daemon: seen.append(("stop", daemon)) or stop(name, daemon=daemon))
     real = docker.__call__
 
     def hangs(cmd, **kwargs):
@@ -957,8 +970,10 @@ def test_a_kill_at_the_timeout_goes_to_the_daemon_the_tool_ran_on(verified, home
     (tool,) = [c for c in docker.calls if dockerargv.sub(c) == "run" and "-sL" not in c]
     (kill,) = [c for c in docker.calls if dockerargv.sub(c) == "kill"]
     name = tool[tool.index("--name") + 1]
-    assert kill == ["/usr/bin/docker", "--host", "unix:///knight-test/docker.sock", "kill", name]
+    assert kill == ["/usr/bin/docker", "--host", other.host, "kill", name]
     assert dockerargv.split(tool)[0] == dockerargv.split(kill)[0]
+    # The lookup's guard and the tool's, each started and removed on that daemon.
+    assert [step for step, _ in seen] == ["start", "stop", "start", "stop"] and {d for _, d in seen} == {other}
 
 
 @needs_opa
@@ -1290,3 +1305,69 @@ def test_a_lab_address_needs_no_lookup_and_runs_on_any_engine(verified, home, do
     result = run.execute(dict(SCAN, target="172.18.0.2"), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert docker.resolve_guards == []
+
+
+# --- The guard's own commands, the lab's subnets and engines that are not Docker -----
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record_of_its_start(verified, home, docker, monkeypatch):
+    # The resolve guard's readiness polled docker logs with no time limit, after the claim and the call's start. A
+    # Docker Desktop VM that froze right after the guard's docker run left the call with no `call` entry, its start
+    # open and the batch waiting for good; the call now refuses with a record that names its start.
+    def frozen(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker":
+            args = dockerargv.args(cmd)
+            if args[0] == "logs":
+                if kwargs.get("timeout") is None:
+                    pytest.fail(f"the guard ran {cmd!r} with no time limit")
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            if args[:2] == ["network", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, "true\n", "")
+            if args[0] == "rm":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+        return docker(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", frozen)
+    monkeypatch.setattr(run.guard, "start", REAL_GUARD_START)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker logs did not finish in {run.guard.READY_SECONDS} seconds"]
+    entries = audit.read("lab-001")
+    assert [e["kind"] for e in entries[-2:]] == ["call_started", "call"]
+    assert json.loads(result.record.read_text())["start_entry"] == entries[-2]["seq"] == entries[-1]["data"]["start_entry"]
+
+
+def test_a_daemon_that_fails_network_inspect_refuses_a_lab_address_rather_than_send_it_to_egress(verified, home, docker, monkeypatch):
+    # lab_subnets read any failure as no lab network, so a lab address went to the egress bridge with a guard open to
+    # it, and on Docker Desktop its packets left by the host's default route for whatever machine holds that address
+    # on the operator's network or VPN. The except around network_for was dead code: nothing in it raised.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.container.Docker, "lab_subnets", REAL_LAB_SUBNETS)
+    refused = "Error response from daemon: dial unix /var/run/docker.sock: connect: connection refused"
+
+    def failing(cmd, **kwargs):
+        if cmd[0] == "/usr/bin/docker" and dockerargv.args(cmd)[:2] == ["network", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, b"", f"{refused}\n".encode())
+        return docker(cmd, **kwargs)
+
+    monkeypatch.setattr(run.subprocess, "run", failing)
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(failing))
+    result = run.execute(dict(SCAN, target="172.18.0.5"), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == [f"the Docker daemon test at {dockerinfo.HOST} did not answer: {refused}"]
+    assert docker.calls == [] and docker.guards == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+@needs_opa
+def test_a_lab_name_on_an_engine_that_is_not_docker_is_refused_in_its_own_words(verified, home, docker, monkeypatch):
+    # Podman answers docker info with its own version, so the Moby floor read Podman 5.2.2 as Docker Engine 5 and told
+    # the operator to upgrade Docker, which cannot help: the guarded lookup needs Docker's embedded resolver, which no
+    # Podman release runs.
+    monkeypatch.setattr(run.container.Docker, "identity", lambda self: {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": True, "version": "5.2.2"})
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == [
+        f"the Docker daemon test at {dockerinfo.HOST} reports server version 5.2.2, which is not Docker Engine's (Podman reports its own "
+        "version there); Knight looks a lab name up only through Docker Engine's embedded resolver at 127.0.0.11, so give the target's address"
+    ]
+    assert docker.calls == [] and docker.guard_events == [] and _calls()[-1]["lookup_refused"] is True

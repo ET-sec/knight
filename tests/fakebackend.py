@@ -14,9 +14,9 @@ Every container it starts carries the labels Docker's would, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
 one there already running, for a test of what a halt finds. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
-Docker Engine 28.5.1), or, with `down` set, refuses that question, a kill
-and a guard drop in the words container.Docker uses for a daemon that does
-not answer. A tool run it
+Docker Engine 28.5.1), or, with `down` set, refuses that question, the lab's
+subnets, a kill and a guard drop in the words container.Docker uses for a
+daemon that does not answer; `lab_down` fails the subnets alone. A tool run it
 has no answer for fails the test instead of getting a reply made up for it.
 
 `install` puts it behind container.backend, for a call's own backend and for
@@ -116,6 +116,8 @@ class FakeBackend:
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
         self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
+        # Why the daemon, answering who it is, fails `docker network inspect` on the lab network, or None.
+        self.lab_down: str | None = None
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
@@ -144,6 +146,11 @@ class FakeBackend:
         return "knight-guard:fake"
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        # As container.Docker does: a daemon that cannot name the lab's subnets raises, so a lab address is never
+        # sent to the egress bridge for want of an answer.
+        self._answering()
+        if self.lab_down is not None:
+            raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.lab_down}")
         return list(self.subnets)
 
     def identity(self) -> dict[str, Any]:

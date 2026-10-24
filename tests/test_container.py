@@ -20,6 +20,7 @@ import subprocess
 import pytest
 
 import dockerargv
+import dockercli
 import dockerinfo
 import fakebackend
 from knight import container, daemons, guard, profile
@@ -132,6 +133,8 @@ def test_identity_refuses_an_id_knight_cannot_record(real_identity, monkeypatch,
 
 @pytest.mark.parametrize("engine_id", [dockerinfo.ENGINE_ID, "WXYZ:ABCD:2345:EFGH:6789:IJKL:MNOP:QRST:UVWX:YZ23:4567:ABCD"])
 def test_identity_keeps_both_forms_of_engine_id_docker_has_used(real_identity, monkeypatch, engine_id):
+    # A pin beside the refusals above: Docker 26 and later name the engine with a UUID and older engines with
+    # colon-separated base32 groups, so a pattern that kept only one form would refuse every call on the other.
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(engine_id)))
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     assert container.Docker(daemons.lanes()).identity()["id"] == engine_id
@@ -151,6 +154,8 @@ CANNOT = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the dock
     (dockerinfo.Info(hang=True), "docker info did not finish in 5 seconds"),
 ])
 def test_a_daemon_that_does_not_answer_is_refused_in_the_docker_command_lines_words(real_identity, monkeypatch, answer, why):
+    # The refusal reaches the run record, the chain and the operator's terminal, so it says what the docker command
+    # line said, cleaned of control characters, and a daemon that hangs costs a call five seconds, not a stall.
     monkeypatch.setattr(subprocess, "Popen", answer)
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(why)}$"):
@@ -182,6 +187,8 @@ def test_both_backends_describe_their_daemon_in_one_shape(backend, real_identity
 
 
 def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(backend, real_identity, monkeypatch):
+    # The pipeline suite runs on the fake, so a fake that refused in other words would pin refusal text Docker never
+    # writes, and a test of the run loop's refusal would pass on the fake and fail on Docker.
     box, _, _ = backend
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(b"", f"{CANNOT}\n".encode(), 1))
     if isinstance(box, fakebackend.FakeBackend):
@@ -254,7 +261,126 @@ def test_both_backends_refuse_a_kill_and_a_guard_drop_when_their_daemon_does_not
     box, _, _ = backend
     if isinstance(box, fakebackend.FakeBackend):
         box.down = CANNOT
-    monkeypatch.setattr(container.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", f"{CANNOT}\n"))
+    def down(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", f"{CANNOT}\n")
+
+    monkeypatch.setattr(container.subprocess, "run", down)
+    monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(down))
     for step in (lambda: box.kill("lab-001"), lambda: box.drop_guards("lab-001")):
         with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
             step()
+
+
+# --- The lab's subnets, a kill by name, and the daemon each command reaches ------
+# Each test below failed before its fix.
+
+OTHER = daemons.Daemon("other", "unix:///knight-test/other.sock")
+
+
+class Inspect:
+    """subprocess.Popen for `docker network inspect knight-lab`: `out`, `err` and `code` are its answer, and `hang` makes it never finish."""
+
+    def __init__(self, out: bytes = b"", err: bytes = b"", code: int = 0, hang: bool = False) -> None:
+        self.out, self.err, self.code, self.hang = out, err, code, hang
+        self.calls: list[list[str]] = []
+
+    def __call__(self, cmd, **kwargs):
+        if dockerargv.args(cmd)[:3] != ["network", "inspect", "knight-lab"]:
+            pytest.fail(f"the network inspect fake answers docker network inspect knight-lab, not {list(cmd)!r}")
+        self.calls.append(list(cmd))
+        return dockerinfo.Process(list(cmd), self.out, self.err, self.code, self.hang)
+
+
+@pytest.mark.parametrize(("answer", "why"), [
+    (Inspect(err=f"{CANNOT}\n".encode(), code=1), f"did not answer: {CANNOT}"),
+    (Inspect(hang=True), "did not answer: docker network inspect did not finish in 10 seconds"),
+    (Inspect(b"172.18.0.1/16 "), "gave the lab network a subnet Knight cannot read: '172.18.0.1/16'"),
+    (Inspect(b"not-a-subnet "), "gave the lab network a subnet Knight cannot read: 'not-a-subnet'"),
+], ids=["down", "hang", "host-bits", "garbage"])
+def test_a_daemon_that_cannot_name_the_labs_subnets_is_refused(monkeypatch, answer, why):
+    # Any failure read as "no lab network", so the run loop sent a lab address to the egress bridge, where its packets
+    # left by the Docker host's default route for whatever holds that address on the operator's network; a hang held
+    # the call with no record, and a subnet with host bits set raised ValueError out of run.execute.
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} {re.escape(why)}$"):
+        container.Docker(daemons.lanes()).lab_subnets()
+
+
+@pytest.mark.parametrize(("answer", "subnets"), [
+    (Inspect(err=b"Error response from daemon: network knight-lab not found\n", code=1), []),
+    (Inspect(err=b"Error: No such network: knight-lab\n", code=1), []),
+    (Inspect(b"172.18.0.0/16 fd00:18::/64 "), ["172.18.0.0/16", "fd00:18::/64"]),
+    (Inspect(b""), []),
+], ids=["not-found", "no-such-network", "two-subnets", "no-config"])
+def test_only_dockers_own_words_for_a_missing_lab_network_mean_no_lab(monkeypatch, answer, subnets):
+    # A pin beside the refusals above: with no lab network up there is no lab address, and a call to an address goes
+    # to the egress bridge as before; both spellings Docker has used for a missing network count.
+    monkeypatch.setattr(subprocess, "Popen", answer)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    assert [str(n) for n in container.Docker(daemons.lanes()).lab_subnets()] == subnets
+    assert answer.calls[0][:3] == ["/usr/bin/docker", "--host", dockerinfo.HOST]
+
+
+def test_both_backends_refuse_a_lab_network_they_cannot_read_in_the_same_words(backend, monkeypatch):
+    # The pipeline suite and the run loop's tests run on the fake, so it refuses as Docker does now, not with the empty
+    # list both used to give.
+    box, _, _ = backend
+    monkeypatch.setattr(subprocess, "Popen", Inspect(err=f"{CANNOT}\n".encode(), code=1))
+    if isinstance(box, fakebackend.FakeBackend):
+        box.lab_down = CANNOT
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
+        box.lab_subnets()
+
+
+def other_daemon(monkeypatch, out: bytes = b"<nmaprun/>", hang: bool = False):
+    """container.Docker on a daemon that is not the lanes daemon, with guard.start and guard.stop logging the daemon each was given."""
+    log = []
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(guard, "start", lambda *a, daemon, **k: log.append(("start", a[2], daemon.host)) or a[2])
+    monkeypatch.setattr(guard, "stop", lambda name, *, daemon: log.append(("remove", name, daemon.host)))
+
+    def popen(cmd, **kwargs):
+        log.append(("run", cmd[:3]))
+        return dockerinfo.Process(list(cmd), out, b"", 0, hang)
+
+    def run(cmd, **kwargs):
+        if kwargs.get("timeout") is None:
+            pytest.fail(f"the kill by name ran with no time limit: {cmd!r}")
+        log.append(("kill", cmd[:3], dockerargv.args(cmd)))
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(subprocess, "run", run)
+    return container.Docker(OTHER), log
+
+
+@pytest.mark.parametrize("why", ["timeout", "cap"])
+def test_every_command_of_a_run_goes_to_the_daemon_its_backend_was_built_on(monkeypatch, why):
+    # Every Docker in the run loop's tests was built on the lanes daemon, so a kill rebuilt from daemons.lanes(), or a
+    # guard started there, sent the same argv and passed. On a daemon of its own, the guard's start and removal, the
+    # tool and the kill at its timeout or for output over the cap all name that daemon, and the kill has a time limit.
+    monkeypatch.setattr(container, "MAX_OUTPUT", 10)
+    box, log = other_daemon(monkeypatch, out=b"x" * 64 if why == "cap" else b"", hang=why == "timeout")
+    if why == "timeout":
+        with pytest.raises(container.RunError, match="did not finish in 7 seconds and was killed"):
+            box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    else:
+        assert len(box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7).proc.stdout) == 11
+    host = ["/usr/bin/docker", "--host", OTHER.host]
+    assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]), ("remove", f"{NAME}-guard", OTHER.host)]
+
+
+def test_a_guard_that_cannot_be_removed_fails_the_call_on_the_harnesss_side(monkeypatch):
+    # guard.stop now gives up on a stalled daemon with a GuardError, and it runs in Docker.run's finally, once the
+    # guard is up and the tool may have run. Let out as it is, run and osint would record a refusal, which says nothing
+    # reached the network; it is the harness's failure instead, with the guard's egress in the record.
+    box, _ = other_daemon(monkeypatch)
+
+    def stuck(name, *, daemon):
+        raise guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
+
+    monkeypatch.setattr(guard, "stop", stuck)
+    with pytest.raises(container.RunError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
+        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert isinstance(raised.value.__cause__, guard.GuardError)

@@ -15,7 +15,9 @@ contexts the test names. A command that reaches a socket no engine listens
 on, or an engine that is down, gets the docker command line's own failure.
 A docker command the fake does not know fails the test. Anything that is
 not a docker command runs for real. `install` routes subprocess.run and
-subprocess.Popen through it and puts a docker binary on PATH.
+subprocess.Popen through it and puts a docker binary on PATH. `popen_from`
+turns a test's own subprocess.run fake into the Popen a halt's bounded
+reads reach.
 """
 
 from __future__ import annotations
@@ -74,6 +76,24 @@ class Process:
 
     def kill(self) -> None:
         pass
+
+
+def popen_from(run: Any) -> Any:
+    """A subprocess.Popen stand in that answers each docker command with what the subprocess.run fake `run` returns.
+
+    A halt's docker ps, docker kill and docker exec are read through daemons.bounded, so they reach Popen; a test
+    whose fake answers them through subprocess.run installs this beside it. Anything that is not a docker command
+    runs for real.
+    """
+
+    def popen(cmd: Any, **kwargs: Any) -> Any:
+        if Path(str(cmd[0])).name != "docker":
+            return REAL_POPEN(cmd, **kwargs)
+        done = run(list(cmd), capture_output=True, env=kwargs.get("env"))
+        out, err = (x.encode() if isinstance(x, str) else (x or b"") for x in (done.stdout, getattr(done, "stderr", b"")))
+        return Process(list(cmd), out, err, done.returncode)
+
+    return popen
 
 
 class DockerCLI:

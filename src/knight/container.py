@@ -52,7 +52,6 @@ import json
 import re
 import secrets
 import subprocess
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -67,6 +66,12 @@ INFO_SECONDS = 5
 MAX_INFO = 1024 * 1024
 # An engine id as Docker writes one: a UUID on Docker 26 and later, colon-separated base32 groups before.
 DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
+# How long a daemon has to name the lab network's subnets, and Docker's words for a network it does not have (older
+# engines say "No such network", newer ones "network knight-lab not found").
+NETWORK_SECONDS = 10
+NO_NETWORK = re.compile(rf"No such network|network {re.escape(lab.NETWORK)} not found")
+# How long the kill of one container by name may take: a timeout kill or a kill for output over the cap.
+KILL_SECONDS = 10
 
 
 # An isolation spec's modes: a tool behind a guard open to one address, or a lab name lookup behind a guard open to Docker's resolver.
@@ -174,10 +179,11 @@ class Backend(Protocol):
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own.
 
-        Raises RunError for a spec check_isolation refuses, before anything is asked or started, and when the
-        container could not run or was killed at its timeout; guard.GuardError when the guard does not come up;
-        and daemons.DaemonError when no docker command line can be found. `ran`, when given, is called as soon as
-        the tool container is done, whatever came of it, while the guard is still up.
+        Raises RunError for a spec check_isolation refuses, before anything is asked or started, when the
+        container could not run or was killed at its timeout, and when its guard could not be removed;
+        guard.GuardError when the guard does not come up; and daemons.DaemonError when no docker command line can
+        be found. `ran`, when given, is called as soon as the tool container is done, whatever came of it, while the
+        guard is still up.
         """
         ...
 
@@ -239,41 +245,7 @@ def _capture(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], o
     kills the container by name on the daemon it runs on; rebuilding a kill
     from `cmd` would drop the daemon flag and reach the shell's daemon.
     """
-    return _bounded(cmd, timeout, (MAX_OUTPUT + 1, MAX_STDERR), lambda proc: kill(name), env)
-
-
-def _bounded(cmd: list[str], timeout: float, limits: tuple[int, int], over: Callable[[Any], object], env: dict[str, str] | None) -> subprocess.CompletedProcess[bytes]:
-    """Run a docker command and keep at most limits[0] bytes of its stdout and limits[1] of its stderr.
-
-    `over` is called once, with the process, as soon as either stream passes its limit, and must end the output:
-    a tool container is killed by name, a docker command that starts none is killed itself. What comes after is
-    read and dropped, so the command can finish. Past `timeout` the docker command line is killed and
-    subprocess.TimeoutExpired raised.
-    """
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-    killed = threading.Event()
-
-    def read(stream: Any, limit: int, out: bytearray) -> None:
-        while chunk := stream.read(65536):
-            room = limit - len(out)
-            if room > 0:
-                out.extend(chunk[:room])
-            if len(chunk) > room and not killed.is_set():
-                killed.set()
-                over(proc)
-
-    out, err = bytearray(), bytearray()
-    readers = [threading.Thread(target=read, args=(proc.stdout, limits[0], out), daemon=True), threading.Thread(target=read, args=(proc.stderr, limits[1], err), daemon=True)]
-    for r in readers:
-        r.start()
-    try:
-        code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise
-    for r in readers:
-        r.join()
-    return subprocess.CompletedProcess(cmd, code, bytes(out), bytes(err))
+    return daemons.bounded(cmd, timeout, (MAX_OUTPUT + 1, MAX_STDERR), lambda proc: kill(name), env)
 
 
 def _container(cmd: list[str], name: str, timeout: int, *, kill: Callable[[str], object], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[bytes]:
@@ -299,16 +271,37 @@ class Docker:
         return guard.ensure_image(daemon=self.daemon)
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-        proc = subprocess.run(
-            self.daemon.argv("network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
-            capture_output=True, text=True, check=False, env=self.daemon.env(),
-        )
-        return [ipaddress.ip_network(s) for s in proc.stdout.split()] if proc.returncode == 0 else []
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        try:
+            proc = daemons.bounded(
+                self.daemon.argv("network", "inspect", lab.NETWORK, "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"),
+                NETWORK_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise daemons.DaemonError(f"{where} did not answer: docker network inspect did not finish in {NETWORK_SECONDS} seconds") from exc
+        except OSError as exc:
+            raise daemons.DaemonError(f"{where} did not answer: {exc}") from exc
+        said = daemons.reason(proc, "docker network inspect") if proc.returncode != 0 else ""
+        # Only Docker's own words for a network it does not have mean no lab: anything else leaves a lab address
+        # unplaced, and a lab address sent to the egress bridge would leave by the host's default route.
+        if proc.returncode != 0 and NO_NETWORK.search(said):
+            return []
+        if proc.returncode != 0:
+            raise daemons.DaemonError(f"{where} did not answer: {said}")
+        if len(proc.stdout) > MAX_INFO:
+            raise daemons.DaemonError(f"{where} answered docker network inspect with more than {MAX_INFO} bytes")
+        found = []
+        for word in proc.stdout.decode("utf-8", "replace").split():
+            try:
+                found.append(ipaddress.ip_network(word))
+            except ValueError as exc:
+                raise daemons.DaemonError(f"{where} gave the lab network a subnet Knight cannot read: {parse.clean(word)[:80]!r}") from exc
+        return found
 
     def identity(self) -> dict[str, Any]:
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         try:
-            proc = _bounded(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
+            proc = daemons.bounded(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
         except subprocess.TimeoutExpired as exc:
             raise daemons.DaemonError(f"{where} did not answer: docker info did not finish in {INFO_SECONDS} seconds") from exc
         if len(proc.stdout) > MAX_INFO:
@@ -332,7 +325,12 @@ class Docker:
         return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info)}
 
     def _kill(self, name: str) -> None:
-        subprocess.run(self.daemon.argv("kill", name), capture_output=True, check=False, env=self.daemon.env())
+        # Best effort and bounded: the caller raises or reads what the tool left whatever came of it, and a daemon
+        # that stalls here must not hold the call. Its reply is never read, so none of it is kept.
+        try:
+            subprocess.run(self.daemon.argv("kill", name), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=KILL_SECONDS, check=False, env=self.daemon.env())
+        except (subprocess.TimeoutExpired, OSError):
+            pass
 
     def run(
         self,
@@ -370,7 +368,12 @@ class Docker:
                 if ran:
                     ran()
         finally:
-            guard.stop(guard_name, daemon=self.daemon)
+            try:
+                guard.stop(guard_name, daemon=self.daemon)
+            except guard.GuardError as exc:
+                # The guard came up and the tool may have run, so the call fails on the harness's side; a refusal
+                # would say nothing reached the network.
+                raise RunError(str(exc)) from exc
         return Outcome(proc=proc, guarded=True, seconds=round(time.monotonic() - started, 3))
 
     def drop_guards(self, engagement: str) -> list[str]:
@@ -380,20 +383,47 @@ class Docker:
         filters = ["--filter", f"label=knight.engagement={engagement}"]
         if lane is not None:
             filters += ["--filter", f"label=knight.lane={lane}"]
-        ids = daemons.running(self.daemon, *filters)
-        if not ids:
-            return ids
-        # `--` ends the options, so even an id that got past the check could never be read as a flag.
-        failed = daemons.failure(self.daemon, "kill", "--", *ids)
-        if failed is None:
-            return ids
-        # docker kill fails as a whole when one id fails, and an id fails when its container exited meanwhile, so what
-        # the daemon lists now decides; one that cannot say leaves every id unconfirmed.
-        try:
-            left = set(daemons.running(self.daemon, *filters))
-        except daemons.DaemonError as exc:
-            left, failed = set(ids), f"{failed}; listing them again: {exc}"
-        still = [cid for cid in ids if cid in left]
-        if not still:
-            return ids
-        raise daemons.UnconfirmedError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not kill {', '.join(still)}: {failed}", [cid for cid in ids if cid not in left], still)
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        listing = daemons.running(self.daemon, *filters)
+        killed: list[str] = []
+        for _ in range(daemons.ROUNDS):
+            told = [cid for cid in listing if cid not in killed]
+            if not told:
+                break
+            # Every id listed, MAX_IDS to a docker kill; ids a failed kill named are in doubt until the daemon lists again.
+            doubt: list[str] = []
+            why = None
+            for start in range(0, len(told), daemons.MAX_IDS):
+                batch = told[start : start + daemons.MAX_IDS]
+                # `--` ends the options, so even an id that got past the check could never be read as a flag.
+                failed = daemons.failure(self.daemon, "kill", "--", *batch)
+                if failed is None:
+                    killed += batch
+                else:
+                    doubt += batch
+                    why = why or failed
+            if not doubt and not listing.more:
+                return killed
+            # A kill that failed, or a reply cut at the cap: the daemon is listed again. docker kill fails as a whole
+            # when one id fails, and an id fails when its container exited meanwhile, so what the daemon lists now
+            # decides; and the containers a cut reply left out show once those killed are gone.
+            try:
+                listing = daemons.running(self.daemon, *filters)
+            except daemons.DaemonError as exc:
+                if not doubt:
+                    raise daemons.UnconfirmedError(f"{where} listed more running containers than Knight reads at once, and listing them again failed: {exc}", killed, []) from exc
+                raise daemons.UnconfirmedError(f"{where} did not kill {', '.join(doubt)}: {why}; listing them again: {exc}", killed, doubt) from exc
+            # While a listing is cut at the cap, an id missing from it may still run.
+            still = [cid for cid in doubt if cid in listing or listing.more]
+            if still:
+                raise daemons.UnconfirmedError(f"{where} did not kill {', '.join(still)}: {why}", killed + [cid for cid in doubt if cid not in still], still)
+            killed += doubt
+        # Rounds spent, or nothing new listed: whatever the daemon still lists may run. An id listed again after its
+        # kill counts only while the reply is cut; a second sweep a second later checks the others.
+        left = (list(listing) if listing.more else [cid for cid in listing if cid not in killed])[: daemons.MAX_IDS]
+        if not left:
+            return killed
+        raise daemons.UnconfirmedError(
+            f"{where} still listed {', '.join(left)} after Knight listed and killed {daemons.ROUNDS} times",
+            [cid for cid in killed if cid not in left], left,
+        )

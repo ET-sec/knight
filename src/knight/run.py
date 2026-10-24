@@ -82,7 +82,7 @@ DOCKER_EXITS = (125, 126, 127)
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 
 
-class LookupFailed(RunError):
+class NotResolvedError(RunError):
     """The name lookup ran and found no address."""
 
 
@@ -276,13 +276,21 @@ def lookup_refusal(target: str, network: str, ident: dict[str, Any]) -> str | No
 
     A name off the lab is refused (off_lab). A lab name is looked up behind a guard open only to Docker's resolver,
     which holds only on a Docker Engine whose internal networks forward nothing from the host's own resolvers (26 or
-    later, the CVE-2024-29018 fix; doctor holds the lanes daemon to the same floor). An address needs no lookup.
+    later, the CVE-2024-29018 fix; doctor holds the lanes daemon to the same floor). Another engine, such as Podman,
+    runs no resolver at 127.0.0.11, so no upgrade of it helps and it is refused in those words. An address needs no
+    lookup.
     """
     away = off_lab(target, network)
     if away or gate.is_ip_literal(target):
         return away
     version = ident.get("version")
     major = daemons.engine_major(version)
+    if major is not None and not daemons.is_docker_engine(version):
+        return (
+            f"the Docker daemon {ident['name']} at {ident['host']} reports server version {version}, which is not Docker Engine's "
+            f"(Podman reports its own version there); Knight looks a lab name up only through Docker Engine's embedded resolver at "
+            f"{guard.EMBEDDED_RESOLVER}, so give the target's address"
+        )
     if major is not None and major >= daemons.MOBY_FLOOR:
         return None
     said = f"Docker Engine {version}" if major is not None else "an engine that reports no Docker Engine version"
@@ -316,7 +324,7 @@ def resolve(
     resolver's image when the caller already built or found it, `backend` the one the call runs on, and
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
     a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
-    a stop raises RunError with its reason. A lookup that ran and found no address raises LookupFailed. A name off
+    a stop raises RunError with its reason. A lookup that ran and found no address raises NotResolvedError. A name off
     the lab is refused before any container; execute() refuses it before the claim.
     """
     if gate.is_ip_literal(target):
@@ -337,7 +345,7 @@ def resolve(
     proc = outcome.proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
-        raise LookupFailed(f"cannot resolve {target!r} on the {network} network")
+        raise NotResolvedError(f"cannot resolve {target!r} on the {network} network")
     return found[0]
 
 
@@ -553,7 +561,7 @@ def execute(
             extra["resolve"] = {"via": "docker", "network": network, "nameserver": guard.EMBEDDED_RESOLVER, "port": guard.DNS_PORT}
         try:
             address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped)
-        except LookupFailed as exc:
+        except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
             # killed lookup finds no address. Then the stop answers for the call, as once a tool ran: halted, never
             # an unmarked refusal a run credential would count against the whole run.
