@@ -9,18 +9,20 @@ isolation), so a test reads the address and port a call's guard opened
 instead of the docker argv positions that happened to carry them.
 
 Every container it starts carries the labels Docker's would, so a kill by
-label or a guard drop finds what a real one would find. It answers who its
-daemon is as conftest's test daemon does (rootful, id `test-daemon`), or,
-with `down` set, refuses in the words container.Docker uses for a daemon
-that does not answer. A tool run it has no answer for, and (with
-`allow_unguarded` off) a container started with no guard, fail the test
-instead of getting a reply made up for them.
+label or a guard drop finds what a real one would find, and `place` puts
+one there already running, for a test of what a halt finds. It answers who
+its daemon is as conftest's test daemon does (rootful, id `test-daemon`),
+or, with `down` set, refuses that question, a kill and a guard drop in the
+words container.Docker uses for a daemon that does not answer. A tool run it
+has no answer for, and (with `allow_unguarded` off) a container started with
+no guard, fail the test instead of getting a reply made up for them.
 
-`install` puts it behind container.backend, routes guard.drop_all to it
-until audit.halt asks the backend itself, and hides `docker` from PATH, so a
-path around the seam fails instead of finding a daemon. A test that halts or
-stops a lane on it also asks for conftest's `real_stop_containers`, so the
-kill goes through audit.stop_containers to the fake. tests/test_container.py
+`install` puts it behind container.backend, for a call's own backend and for
+its daemon's socket, with more fakes for other sockets when a halt is to
+sweep several daemons, and hides `docker` from PATH, so a path around the
+seam fails instead of finding a daemon. A test that halts or stops a lane on
+it also asks for conftest's `real_stop_containers`, so the sweep in
+audit.halt and audit.stop_containers reaches the fake. tests/test_container.py
 holds the fake and container.Docker to one order.
 """
 
@@ -200,6 +202,7 @@ class FakeBackend:
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do."""
+        self._answering()
         with self._lock:
             # The lane matches exactly, so an empty lane never widens a kill to the whole engagement.
             found = [b for b in self.boxes if b.state == "running" and b.labels["knight.engagement"] == engagement and (lane is None or b.labels["knight.lane"] == lane)]
@@ -211,6 +214,7 @@ class FakeBackend:
 
     def drop_guards(self, engagement: str) -> list[str]:
         """Tell every running guard of the engagement to drop all traffic, as guard.drop_all does."""
+        self._answering()
         with self._lock:
             found = [b for b in self.boxes if b.state == "running" and b.role == "guard" and b.labels["knight.engagement"] == engagement]
             for b in found:
@@ -218,6 +222,15 @@ class FakeBackend:
             ids = [b.id for b in found]
             self.events.append(("drop_guards", engagement, ids))
         return ids
+
+    def place(self, engagement: str, lane: str = "", role: str = "tool", run_id: str = "placed") -> Box:
+        """A container already running on this daemon, labelled as Knight labels one, for a test of what a halt finds."""
+        return self._start(f"knight-{secrets.token_hex(6)}", role, container.Isolation("knight-egress", run_id, engagement, lane))
+
+    def _answering(self) -> None:
+        # A daemon that is down answers no ps, so it can kill nothing and drop no guard.
+        if self.down is not None:
+            raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
 
     def _start(self, name: str, role: str, isolation: container.Isolation) -> Box:
         labels = {"knight.run": isolation.run_id, "knight.engagement": isolation.engagement, "knight.lane": isolation.lane}
@@ -267,11 +280,21 @@ class FakeBackend:
         return subprocess.CompletedProcess(run.argv, code, out, err)
 
 
-def install(monkeypatch: pytest.MonkeyPatch, fake: FakeBackend) -> FakeBackend:
-    """Put `fake` behind container.backend for this test, and leave no way to a real daemon around it."""
-    monkeypatch.setattr(container, "backend", lambda: fake)
-    # audit.halt drops the guards through guard.drop_all, around the seam, until it asks the backend itself.
-    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: fake.drop_guards(engagement))
+def install(monkeypatch: pytest.MonkeyPatch, fake: FakeBackend, *more: FakeBackend) -> FakeBackend:
+    """Put `fake` behind container.backend for this test, and leave no way to a real daemon around it.
+
+    `fake` answers for a call's own backend and for its daemon's socket; each of `more` answers for its own
+    socket, so a halt that sweeps several daemons reaches each. A socket no fake stands for answers as a daemon
+    that is down.
+    """
+    by_host = {f.daemon.host: f for f in (fake, *more)}
+
+    def backend(daemon: daemons.Daemon | None = None) -> FakeBackend:
+        if daemon is None:
+            return fake
+        return by_host.get(daemon.host) or FakeBackend(daemon=daemon, down=f"Cannot connect to the Docker daemon at {daemon.host}. Is the docker daemon running?")
+
+    monkeypatch.setattr(container, "backend", backend)
     # Anything that still looks for the docker binary finds none, so it fails instead of reaching a daemon.
     monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None if cmd == "docker" else REAL_WHICH(cmd, *args, **kwargs))
     return fake

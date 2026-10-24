@@ -281,6 +281,7 @@ def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     seen = []
 
     class Proc:
+        returncode = 0
         stdout = ""
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
@@ -383,6 +384,7 @@ def test_an_empty_lane_name_never_widens_a_kill_to_the_whole_engagement(real_sto
     seen = []
 
     class Proc:
+        returncode = 0
         stdout = ""
 
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
@@ -604,13 +606,9 @@ def osint_queries():
 
 
 @pytest.fixture
-def halts(monkeypatch):
+def halts(idle_daemons):
     # A halt lists and kills containers; these tests run none, so the sweep finds nothing and waits for nothing.
-    from knight import guard
-
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
+    return None
 
 
 def test_an_osint_call_goes_to_the_osint_lane_with_the_run_stops(monkeypatch, home, halts):

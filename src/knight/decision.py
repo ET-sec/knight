@@ -22,9 +22,9 @@ record. The claim is refused when:
 - the scope the call runs under is not the scope the plan was made from;
 - the plan is stale: after the plan's head, an entry landed that is not a
   plan record, a credential issue or renewal, or this plan record's own work
-  (its claims, the calls and approval spends that name it, and refused calls
-  that name the plan). Another run's work, a halt, a resume, a revoked
-  credential or a stopped lane makes the plan stale;
+  (its claims, the call starts, calls and approval spends that name it, and
+  refused calls that name the plan). Another run's work, a halt, a resume,
+  a revoked credential or a stopped lane makes the plan stale;
 - that rank was already claimed under the same plan record, by any run, or
   is still running under an older record of the same plan.
 
@@ -81,9 +81,10 @@ def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None 
     """Entries after the plan's head that change what the plan was made from.
 
     With `own`, the plan record a claim is checked against, the plan's own
-    work does not count: its claims and the calls and approval spends that
-    name that record, and refused calls that name the plan, which change no
-    fact. A run id proves nothing here, because the operator chooses it.
+    work does not count: its claims and the call starts, calls and approval
+    spends that name that record, and refused calls that name the plan, which
+    change no fact. A run id proves nothing here, because the operator
+    chooses it.
     """
     start = _head_seq(head) + 1
     if start > len(entries) or (start > 0 and {"seq": entries[start - 1]["seq"], "hash": entries[start - 1]["hash"]} != head):
@@ -98,7 +99,8 @@ def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None 
         if own is not None:
             if kind == CLAIM and data.get("plan_entry") == own["seq"]:
                 continue
-            if kind in ("call", "approval_spent") and ref.get("entry") == own["seq"]:
+            # A call start is the plan's own work as its call is: a batch's first start must not make its plan stale.
+            if kind in ("call", audit.CALL_STARTED, "approval_spent") and ref.get("entry") == own["seq"]:
                 continue
             if kind == "call" and data.get("status") == "refused" and ref.get("sha256") == own["data"].get("sha256"):
                 continue
@@ -107,10 +109,15 @@ def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None 
 
 
 def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
-    """Claims whose job may still be running: no call has finished them and no halt has come since.
+    """Claims whose job may still be running: no call has finished them and no halt has reached them since.
 
-    A halt kills every container of the engagement, so it closes every claim
-    before it. With `sha256`, only claims of that plan hash.
+    A halt kills every container of the engagement on each daemon it
+    reaches, so it closes the claims whose recorded daemon id it reached,
+    and every claim when it or the claim predates daemon records (audit.py).
+    A claim on a daemon the halt did not reach stays open, so planning stays
+    refused until a later halt reaches it; one whose daemon was replaced
+    closes once a `halt_incomplete` reports it. With `sha256`, only claims of
+    that plan hash.
     """
     open_: dict[tuple[Any, Any], dict[str, Any]] = {}
     for e in entries:
@@ -122,7 +129,10 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
         elif kind == "call" and "entry" in ref:
             open_.pop((ref.get("entry"), ref.get("rank")), None)
         elif kind == "halt":
-            open_.clear()
+            open_ = {k: c for k, c in open_.items() if not audit.reached_by(data, c["data"].get("daemon") if isinstance(c.get("data"), dict) else None)}
+        elif kind == audit.HALT_INCOMPLETE:
+            gone = audit.replaced(data)
+            open_ = {k: c for k, c in open_.items() if c.get("seq") not in gone}
     return list(open_.values())
 
 

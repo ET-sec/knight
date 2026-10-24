@@ -9,7 +9,9 @@ flags, and removes the guard in a `finally`, whatever came of the run.
 
 The work goes through a Backend, which offers images made ready (built or
 found), the lab network's subnets, who its daemon is, a run under an
-isolation spec, and a kill by label. Docker is the only backend. Its
+isolation spec, a guard drop and a kill by label. A guard drop or a kill on
+a daemon that does not answer raises, so a halt can say which daemon it did
+not reach (audit.py). Docker is the only backend. Its
 isolation is a guard container per call (guard.py) whose network namespace
 the tool joins: no capabilities, a read-only root, a non-root user, and
 memory, process and time limits. The seam is where a gVisor or Firecracker
@@ -143,10 +145,18 @@ class Backend(Protocol):
         """
         ...
 
+    def drop_guards(self, engagement: str) -> list[str]:
+        """Tell every running guard of this engagement on this backend to drop all traffic; returns the guards told.
+
+        Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer.
+        """
+        ...
+
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         """Kill every running container labelled with this engagement, or with this engagement and lane.
 
-        Raises daemons.DaemonError when no docker command line can be found.
+        Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, so a
+        halt never reads a daemon it did not reach as one with nothing running.
         """
         ...
 
@@ -336,13 +346,18 @@ class Docker:
             guard.stop(guard_name, daemon=self.daemon)
         return Outcome(proc=proc, guarded=True, seconds=round(time.monotonic() - started, 3))
 
+    def drop_guards(self, engagement: str) -> list[str]:
+        return guard.drop_all(engagement, daemon=self.daemon)
+
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         filters = ["--filter", f"label=knight.engagement={engagement}"]
         if lane is not None:
             filters += ["--filter", f"label=knight.lane={lane}"]
-        env = self.daemon.env()
-        found = subprocess.run(self.daemon.argv("ps", "-q", *filters), capture_output=True, text=True, timeout=10, check=False, env=env)
-        ids = found.stdout.split()
+        ids = daemons.running(self.daemon, *filters)
         if ids:
-            subprocess.run(self.daemon.argv("kill", *ids), capture_output=True, timeout=10, check=False, env=env)
+            # `--` ends the options, so even an id that got past the check could never be read as a flag.
+            try:
+                subprocess.run(self.daemon.argv("kill", "--", *ids), capture_output=True, timeout=daemons.PS_SECONDS, check=False, env=self.daemon.env())
+            except subprocess.TimeoutExpired as exc:
+                raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: docker kill did not finish in {daemons.PS_SECONDS} seconds") from exc
         return ids

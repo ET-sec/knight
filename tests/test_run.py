@@ -9,6 +9,7 @@ import yaml
 
 import dockerargv
 import dockerinfo
+import fakebackend
 import livelab
 from knight import approval, audit, cli, daemons, doctor, profile, run, scope
 
@@ -550,16 +551,17 @@ def test_every_outcome_lands_in_the_audit_chain(verified, home, docker):
     run.execute(dict(SCAN), verified[0], verified[2])
     run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     entries = audit.read("lab-001")
-    assert [e["data"]["status"] for e in entries] == ["done", "refused"]
-    assert entries[1]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
-    assert audit.verify(audit.chain_path("lab-001")) == 2
+    # The call that ran recorded its start first; the refused one never started.
+    assert [e["kind"] for e in entries] == ["call_started", "call", "call"]
+    assert [e["data"]["status"] for e in entries[1:]] == ["done", "refused"]
+    assert entries[2]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
+    assert audit.verify(audit.chain_path("lab-001")) == 3
 
 
 @needs_opa
-def test_a_halt_file_refuses_new_calls(verified, home, docker, monkeypatch):
+def test_a_halt_file_refuses_new_calls(verified, home, docker, idle_daemons):
     from knight import audit
 
-    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
     audit.halt("lab-001", "drill", "tester")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused"
@@ -568,10 +570,9 @@ def test_a_halt_file_refuses_new_calls(verified, home, docker, monkeypatch):
 
 
 @needs_opa
-def test_a_halt_during_the_tool_marks_the_call_halted(verified, home, docker, monkeypatch):
+def test_a_halt_during_the_tool_marks_the_call_halted(verified, home, docker, idle_daemons, monkeypatch):
     from knight import audit
 
-    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
     real = docker.__call__
 
     def halting(cmd, **kwargs):
@@ -598,10 +599,9 @@ def test_containers_carry_the_engagement_label(verified, home, docker):
 
 
 @needs_opa
-def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, docker, monkeypatch):
+def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, docker, idle_daemons, monkeypatch):
     from knight import audit
 
-    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
     real_ask = run.gate.ask
     asks = []
 
@@ -985,7 +985,7 @@ def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spen
     result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed)
     assert result.status == "refused" and result.reasons == [f"the Docker daemon test at {dockerinfo.HOST} did not answer: {cannot}"]
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "approval_spent" not in kinds
+    assert "plan_claim" not in kinds and "call_started" not in kinds and "approval_spent" not in kinds
     ledger = approval.Ledger(approval.default_ledger())
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
@@ -1030,3 +1030,40 @@ def test_only_exploit_and_capture_work_asks_for_rootless(tool_class, rootless, a
     prof = profile.Profile(dict(profile.load("scout", "nmap").data, **{"class": tool_class}))
     ident = {**DAEMON, "rootless": rootless}
     assert run.rootless_refusal(prof, ident, allow_rootful) == expected
+
+
+# --- Every call records its start before its first container ------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_call_started_lands_before_the_first_container(verified, home, monkeypatch):
+    # Nothing was written while a call ran, so a process killed mid call (a SIGKILLed docker command line leaves its
+    # container running) left no trace of the daemon that container ran on, and no halt could look for it there.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    seen = []
+    fake.on_tool = lambda r: seen.append(audit.read("lab-001")[-1:])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    # The name lookup is the call's first container; the start is already the chain's newest entry.
+    assert fake.runs[0].resolving
+    assert [e["kind"] for e in seen[0]] == ["call_started"]
+    assert seen[0][0]["data"] == {"run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON}
+
+
+@needs_opa
+def test_every_call_links_its_record_to_the_start_the_chain_holds(verified, home, docker):
+    # A halt reads the starts no call has closed as work that may still run; a call that never named its start
+    # would leave that work open for good.
+    done = run.execute(dict(SCAN), verified[0], verified[2])
+    assert done.status == "done", done.reasons
+    entries = audit.read("lab-001")
+    assert json.loads(done.record.read_text()).get("start_entry") == entries[-1]["data"].get("start_entry") == 0
+    assert entries[0]["kind"] == "call_started" and entries[0]["data"]["daemon"] == DAEMON
+    assert audit.open_starts(audit.read("lab-001")) == []
+    # A call refused before it started names no start, in its record and in its chain entry alike.
+    refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    assert refused.status == "refused"
+    assert json.loads(refused.record.read_text()).get("start_entry", "missing") is None
+    assert _calls()[-1].get("start_entry", "missing") is None

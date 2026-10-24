@@ -312,10 +312,9 @@ def test_the_summary_page_count_must_be_an_int(pages):
 
 
 @pytest.fixture
-def allow_all(monkeypatch, rootless_daemon):
+def allow_all(monkeypatch, rootless_daemon, idle_daemons):
     asked = []
     monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(True, []))
-    monkeypatch.setattr(audit, "stop_containers", lambda e, lane=None: [])
     return asked
 
 

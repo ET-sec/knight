@@ -19,6 +19,10 @@ def nmap_image() -> str:
     return images.ensure("nmap", daemon=daemons.lanes())
 
 
+# Two guards as docker ps -q lists them: a daemon's reply is kept only where it is shaped like a container id.
+G1, G2 = "0123456789ab", "0123456789cd"
+
+
 class Fake:
     def __init__(self, ready=True, inspect_ok=True, run_ok=True):
         self.calls = []
@@ -34,7 +38,7 @@ class Fake:
         if sub == "run":
             return subprocess.CompletedProcess(cmd, 0 if self.run_ok else 1, "id\n", "no such image")
         if sub == "ps":
-            return subprocess.CompletedProcess(cmd, 0, "g1\ng2\n", "")
+            return subprocess.CompletedProcess(cmd, 0, f"{G1}\n{G2}\n", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
 
@@ -93,9 +97,9 @@ def test_egress_network_is_created_when_needed(fake):
 
 def test_drop_all_tells_every_guard(fake, real_drop_all):
     f = fake()
-    assert guard.drop_all("lab-001", daemon=daemons.lanes()) == ["g1", "g2"]
+    assert guard.drop_all("lab-001", daemon=daemons.lanes()) == [G1, G2]
     execs = [dockerargv.split(c)[2] for c in f.calls if dockerargv.sub(c) == "exec"]
-    assert [e[0] for e in execs] == ["g1", "g2"] and all(e[-1] == "drop" for e in execs)
+    assert [e[0] for e in execs] == [G1, G2] and all(e[-1] == "drop" for e in execs)
 
 
 def test_no_docker(monkeypatch, real_drop_all):

@@ -1,0 +1,156 @@
+"""A docker command line with no Docker behind it, which picks a daemon for each command as the real one does.
+
+Slice 3.2 names the daemon on every docker command Knight runs. A test of
+that has to show what a command with no daemon flag would have reached, so
+DockerCLI resolves each command the way docker/cli's resolveContextName
+does: a `--host` flag, else `--context`, else DOCKER_HOST, else
+DOCKER_CONTEXT, else the current context of the config folder, here
+`current`. It reads the environment the command was given, or the
+process's own when none was given, as the real command line would.
+
+Each socket is an Engine that is up or down. An engine answers `info` with
+its id, `ps -q` with the ids of its running containers that match every
+label filter, `kill` and `exec` by id, and `context inspect` from the
+contexts the test names. A command that reaches a socket no engine listens
+on, or an engine that is down, gets the docker command line's own failure.
+A docker command the fake does not know fails the test. Anything that is
+not a docker command runs for real. `install` routes subprocess.run and
+subprocess.Popen through it and puts a docker binary on PATH.
+"""
+
+from __future__ import annotations
+
+import io
+import itertools
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dockerargv
+
+REAL_RUN = subprocess.run
+REAL_POPEN = subprocess.Popen
+REAL_WHICH = shutil.which
+DOCKER = "/usr/bin/docker"
+_ids = itertools.count(0xC0FFEE000000)
+
+
+class Engine:
+    """One Docker engine at one socket: its id, whether it answers, and its running containers by id with their labels."""
+
+    def __init__(self, host: str, engine_id: str, up: bool = True) -> None:
+        self.host, self.id, self.up = host, engine_id, up
+        self.running: dict[str, dict[str, str]] = {}
+        self.killed: list[str] = []
+        self.dropped: list[str] = []
+
+    def start(self, **labels: str) -> str:
+        """Start a container labelled `knight.<key>=<value>` for each keyword, and return its 12 character id."""
+        cid = f"{next(_ids):012x}"
+        self.running[cid] = {f"knight.{k}": v for k, v in labels.items()}
+        return cid
+
+
+class Process:
+    """What Popen hands the bounded reader: a reply as two streams and an exit code."""
+
+    def __init__(self, cmd: list[str], out: bytes, err: bytes, code: int) -> None:
+        self.args = cmd
+        self.stdout, self.stderr = io.BytesIO(out), io.BytesIO(err)
+        self.code = code
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.code
+
+    def kill(self) -> None:
+        pass
+
+
+class DockerCLI:
+    """The docker command line over a set of engines. `contexts` maps a context name to its socket."""
+
+    def __init__(self, *engines: Engine, contexts: dict[str, str] | None = None, current: str = "default") -> None:
+        self.engines = {e.host: e for e in engines}
+        self.contexts = {"default": "unix:///var/run/docker.sock", **(contexts or {})}
+        self.current = current
+        # Every docker command with the environment it was given, None when it inherited the process's own.
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> DockerCLI:
+        monkeypatch.setattr(shutil, "which", lambda name, *a, **k: DOCKER if name == "docker" else REAL_WHICH(name, *a, **k))
+        monkeypatch.setattr(subprocess, "run", self.run)
+        monkeypatch.setattr(subprocess, "Popen", self.popen)
+        return self
+
+    @property
+    def argvs(self) -> list[list[str]]:
+        return [cmd for cmd, _ in self.calls]
+
+    def context(self, env: dict[str, str]) -> tuple[str, str]:
+        """The context a command with no daemon flag reaches, and its socket: DOCKER_HOST, DOCKER_CONTEXT, then the config's."""
+        if env.get("DOCKER_HOST"):
+            return "default", env["DOCKER_HOST"]
+        name = env.get("DOCKER_CONTEXT") or self.current
+        return name, self.contexts[name]
+
+    def reached(self, cmd: list[str], env: dict[str, str]) -> str:
+        """The socket a docker command reaches, resolved as docker/cli resolves it."""
+        prefix, _, _ = dockerargv.split(cmd)
+        for flag in ("--host", "-H"):
+            if flag in prefix:
+                return prefix[prefix.index(flag) + 1]
+        for flag in ("--context", "-c"):
+            if flag in prefix:
+                return self.contexts[prefix[prefix.index(flag) + 1]]
+        return self.context(env)[1]
+
+    def _answer(self, cmd: list[str], env: dict[str, str]) -> tuple[int, str, str]:
+        _, sub, rest = dockerargv.split(cmd)
+        if sub == "context" and rest[:1] == ["inspect"]:
+            named = [a for a in rest[1:] if not a.startswith("-") and a != "{{json .}}"]
+            name, host = (named[0], self.contexts[named[0]]) if named else self.context(env)
+            return 0, json.dumps({"Name": name, "Metadata": {}, "Endpoints": {"docker": {"Host": host, "SkipTLSVerify": False}}}), ""
+        host = self.reached(cmd, env)
+        engine = self.engines.get(host)
+        if engine is None or not engine.up:
+            return 1, "", f"Cannot connect to the Docker daemon at {host}. Is the docker daemon running?\n"
+        if sub == "info":
+            return 0, json.dumps({"ID": engine.id, "ServerVersion": "28.5.1", "SecurityOptions": ["name=seccomp,profile=builtin"]}), ""
+        if sub == "ps":
+            wanted = [rest[i + 1].removeprefix("label=") for i, a in enumerate(rest) if a == "--filter"]
+            # A container matches when it carries every label the filters name, as docker ps reads repeated filters.
+            found = [cid for cid, labels in engine.running.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
+            return 0, "".join(f"{cid}\n" for cid in found), ""
+        if sub == "kill":
+            for cid in [a for a in rest if a != "--"]:
+                if engine.running.pop(cid, None) is not None:
+                    engine.killed.append(cid)
+            return 0, "", ""
+        if sub == "exec":
+            target = [a for a in rest if a != "--"][0]
+            if target in engine.running and rest[-1] == "drop":
+                engine.dropped.append(target)
+            return 0, "", ""
+        pytest.fail(f"the fake docker command line does not answer {cmd!r}")
+
+    def run(self, cmd: Any, **kwargs: Any) -> Any:
+        if Path(str(cmd[0])).name != "docker":
+            return REAL_RUN(cmd, **kwargs)
+        env = kwargs.get("env")
+        self.calls.append((list(cmd), env))
+        code, out, err = self._answer(list(cmd), os.environ if env is None else env)
+        text = kwargs.get("text") or kwargs.get("encoding") or kwargs.get("errors")
+        return subprocess.CompletedProcess(cmd, code, out if text else out.encode(), err if text else err.encode())
+
+    def popen(self, cmd: Any, **kwargs: Any) -> Any:
+        if Path(str(cmd[0])).name != "docker":
+            return REAL_POPEN(cmd, **kwargs)
+        env = kwargs.get("env")
+        self.calls.append((list(cmd), env))
+        code, out, err = self._answer(list(cmd), os.environ if env is None else env)
+        return Process(list(cmd), out.encode(), err.encode(), code)

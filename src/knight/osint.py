@@ -22,11 +22,13 @@ for one call, failing closed at every step:
    today, so this refuses nothing yet).
 3. Wait out the source's catalog rate, counted from the last query to it that
    the audit chain holds, and ask about a run or lane stop again, so a stop
-   that came during the wait sends nothing. Then start an egress guard open
-   to that one address on TCP port 443 only and run Knight's fetcher
-   (osint/fetch.py) inside it, the same hardened container every tool gets.
-   A halt, a run stop or a lane stop is asked about just before the guard
-   starts and again once it is up.
+   that came during the wait sends nothing. Record the lookup's start in the
+   audit chain (`call_started`, with its daemon), so a halt finds that daemon
+   even if this process dies; every query after it names the start. Then
+   start an egress guard open to that one address on TCP port 443 only and
+   run Knight's fetcher (osint/fetch.py) inside it, the same hardened
+   container every tool gets. A halt, a run stop or a lane stop is asked
+   about just before the guard starts and again once it is up.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
    ones too. A 403 or 429 stops the source for the rest of the run. A halt or
@@ -374,6 +376,8 @@ def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
         "reasons": [],
         # The daemon that runs the fetcher, once the lane has asked it; a query refused before that names none.
         **({"daemon": call["daemon"]} if "daemon" in call else {}),
+        # The call start the fetch was recorded under, so a halt reads this lookup as finished; only once one is written.
+        **({"start_entry": call["start_entry"]} if "start_entry" in call else {}),
         **data,
     }
     return audit.append(call["engagement"], QUERY, body)
@@ -656,6 +660,10 @@ def execute(
         stop = run_or_lane()
         if stop:
             return refuse([stop[0]], **{stop[1]: True})
+        # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
+        # this engagement's work, the fetcher's included, even when the process running this lookup dies.
+        started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"]})
+        call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
         isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
         try:
@@ -773,6 +781,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "destination": call["destination"],
         "destination_address": call["destination_address"],
         "daemon": call["daemon"],
+        "start_entry": call["start_entry"],
         "facts": facts,
         "counts": parsed["counts"],
         "people": people,

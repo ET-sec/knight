@@ -24,7 +24,10 @@ Order matters, and every step fails closed:
    level can cover exploit work only when a plan chose it.
 4. Refuse exploit and capture work when that daemon reports a rootful
    runtime, unless the operator passed an override, which goes into the run
-   record. The answer is the call's own daemon, never the shell's.
+   record. The answer is the call's own daemon, never the shell's. Then
+   record the call's start in the audit chain (`call_started`, with that
+   daemon), before any container, so a halt finds the daemon even if this
+   process dies; the call's record and its `call` entry name the start.
 5. Resolve a hostname from inside the network the tool will use, without
    sending anything to the target, and ask the gate again with the address.
 6. Spend the approval's nonce, start an egress guard whose firewall lets
@@ -122,6 +125,8 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         **({"alerts": result.alerts} if result.alerts is not None else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
         "daemon": None,
+        # The chain entry that recorded the call's start before its first container, or None for a call refused before that.
+        "start_entry": None,
         **extra,
     }
     paths.write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
@@ -150,6 +155,7 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             "run_stopped": extra.get("run_stopped", False),
             "approval_basis": extra.get("approval_basis"),
             "daemon": extra.get("daemon"),
+            "start_entry": extra.get("start_entry"),
         },
     )
     return path
@@ -435,6 +441,10 @@ def execute(
             return refuse([refused])
         if overridden:
             extra["rootful_override"] = True
+        # Before the first container, the name lookup's included: a halt reads the open starts to find every daemon
+        # that may run this engagement's work, even when the process running this call dies with its container up.
+        started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
+        extra["start_entry"] = started["seq"]
         try:
             address = resolve(prof, call["target"], network, call["run_id"], call["engagement"], resolve_image, backend=box)
         except (RunError, daemons.DaemonError) as exc:

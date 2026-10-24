@@ -11,12 +11,16 @@ fake transport with recorded replies. ANTHROPIC_API_KEY is removed too, so a
 key in the developer's shell never reaches a test.
 
 A halt, a lane stop and a revoked proof list and kill containers through
-`audit.stop_containers` and `guard.drop_all`. Both fail the test unless it
-stubs them, so a unit test that halts cannot kill containers on the
-developer's Docker or on CI's. A test that fakes the docker command line
-under them, or puts tests/fakebackend.py behind the backend seam, asks for
-`real_stop_containers` or `real_drop_all` to run the real code against its
-fake.
+`audit.sweep`, which a halt calls itself and `audit.stop_containers` calls
+for the other two; a guard drop goes through `guard.drop_all`. All three
+fail the test unless it stubs them, so a unit test that halts cannot kill
+containers on the developer's Docker or on CI's. A test whose halt is about
+the halt file and the chain asks for `idle_daemons`: the real sweep runs,
+and every daemon it reaches answers with nothing running, without a docker
+command. A test that fakes the docker command line under them, or puts
+tests/fakebackend.py behind the backend seam, asks for
+`real_stop_containers` (the sweep with it), `real_sweep` or `real_drop_all`
+to run the real code against its fake.
 
 Every docker command names its daemon (src/knight/daemons.py). In unit
 tests the lanes daemon is TEST_DAEMON, a socket that does not exist, so a
@@ -43,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
 
 REAL_STOP_CONTAINERS = audit.stop_containers
+REAL_SWEEP = audit.sweep
 REAL_DROP_ALL = guard.drop_all
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
@@ -60,7 +65,7 @@ def _no_network(method, url, headers, body, timeout):
 def _unstubbed(module, name):
     def refuse(*args, **kwargs):
         # pytest.fail raises past `except Exception`, so a batch or a lane stop that catches errors cannot hide it.
-        pytest.fail(f"a test reached for a Docker daemon through {module}.{name}{args!r}; stub it, or ask for real_{name} and fake the docker command line")
+        pytest.fail(f"a test reached for a Docker daemon through {module}.{name}{args!r}; stub it, ask for idle_daemons, or ask for real_{name} and fake the docker command line")
 
     return refuse
 
@@ -81,6 +86,7 @@ def _no_daemon_reached(monkeypatch):
     if LIVE:
         return
     monkeypatch.setattr(audit, "stop_containers", _unstubbed("audit", "stop_containers"))
+    monkeypatch.setattr(audit, "sweep", _unstubbed("audit", "sweep"))
     monkeypatch.setattr(guard, "drop_all", _unstubbed("guard", "drop_all"))
 
 
@@ -99,9 +105,27 @@ def _identity(rootless):
 
 
 @pytest.fixture
-def real_stop_containers(monkeypatch):
-    """The real audit.stop_containers, for a test that fakes the docker command line or the backend under it."""
+def real_sweep(monkeypatch):
+    """The real audit.sweep, for a test that fakes the docker command line or the backend under it."""
+    monkeypatch.setattr(audit, "sweep", REAL_SWEEP)
+
+
+@pytest.fixture
+def real_stop_containers(monkeypatch, real_sweep):
+    """The real audit.stop_containers and the sweep under it, for a test that fakes the docker command line or the backend under them."""
     monkeypatch.setattr(audit, "stop_containers", REAL_STOP_CONTAINERS)
+
+
+@pytest.fixture
+def idle_daemons(monkeypatch, real_stop_containers):
+    """Every daemon a halt or a lane stop reaches answers at once with nothing running, and no docker command runs.
+
+    For a test whose halt is about the halt file, the chain and what it closes: the real sweep runs over the
+    daemons it finds, each answering who it is as the test daemon does, so the halt is complete and records them.
+    """
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    monkeypatch.setattr(container.Docker, "drop_guards", lambda self, engagement: [])
+    monkeypatch.setattr(container.Docker, "kill", lambda self, engagement, lane=None: [])
 
 
 @pytest.fixture

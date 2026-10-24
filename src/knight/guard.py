@@ -10,9 +10,9 @@ port, prints `ready`, and waits. The tool then runs inside the guard's network n
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
 
-On a halt the harness tells every guard of the engagement to drop all
-traffic before it kills the containers, so packets stop even before the
-tool process dies.
+On a halt the harness tells every guard of the engagement, on every daemon
+the halt sweeps (audit.py), to drop all traffic before it kills the
+containers, so packets stop even before the tool process dies.
 
 Every function that runs docker takes the daemon it works on (daemons.py),
 so a guard starts, stops and drops on the daemon its tool runs on.
@@ -116,14 +116,11 @@ def stop(name: str, *, daemon: daemons.Daemon) -> None:
 def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
     """Tell every guard of the engagement on `daemon` to drop all traffic. Returns the guards told.
 
-    Raises daemons.DaemonError when no docker command line can be found.
+    Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, so a halt
+    can say it did not reach that daemon's guards instead of reading it as one with none.
     """
     env = daemon.env()
-    found = subprocess.run(
-        daemon.argv("ps", "-q", "--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard"),
-        capture_output=True, text=True, timeout=10, check=False, env=env,
-    )
-    ids = found.stdout.split()
+    ids = daemons.running(daemon, "--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard")
     for cid in ids:
         subprocess.run(daemon.argv("exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop"), capture_output=True, timeout=10, check=False, env=env)
     return ids

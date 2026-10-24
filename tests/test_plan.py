@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import livelab
-from knight import audit, cli, graph, guard, parse, paths, plan, profile, run, scope
+from knight import audit, cli, graph, parse, paths, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -22,12 +22,9 @@ CRAWL = f"web/scrapling/http/{TARGET}/3000"
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
+def home(tmp_path, monkeypatch, idle_daemons):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     # A halt in these tests is about the halt file and the chain: it reaches no Docker daemon and waits for no sweep.
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
     return tmp_path / "home"
 
 

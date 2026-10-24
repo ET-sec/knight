@@ -12,6 +12,33 @@ needs no signature, because the person stopping a test in a hurry may not
 hold the key. While it exists the harness hands the gate a halted scope, and
 `halt` also kills every running container labelled with the engagement.
 Resuming needs the operator's key.
+
+A halt reaches every Docker daemon that may hold the engagement's work, not
+only the one the shell names: the daemons Knight is configured with (the
+lanes daemon and knight-re, daemons.py), and every daemon an open claim or
+an open call start in the chain records. A call writes `call_started`, with
+the name, socket and id of its daemon, before its first container, and its
+`call` or `osint_query` entry closes it. The halt reads the chain only once
+the halt file exists: a call that writes its start later finds the file
+before its tool starts, and the second sweep reads the chain again for a
+start that landed meanwhile. A chain that does not verify still names
+daemons from its lines. On
+every daemon, each on a thread of its own so a hung socket costs no other
+daemon its time, the halt asks the daemon who it is, tells its guards to
+drop all traffic, then kills its containers by label; a second sweep a
+second later kills what started meanwhile.
+
+The `halt` entry lists every daemon swept, whether it answered and the id it
+reported. Work whose recorded id no daemon reported is not known to have
+stopped: its daemon did not answer, or the daemon at its socket now reports
+another id (knight-re is recreated behind the same socket). Then, or when no
+daemon answered at all, or when the chain did not verify, a
+`halt_incomplete` entry says why and `knight halt` exits 1. A daemon that
+does not answer and holds no recorded work does not make a halt incomplete,
+since Docker Desktop and knight-re never run together. Work whose daemon was
+replaced closes after one such report; work on a daemon that did not answer
+stays open for the next halt. What knight-re's daemon reports is the guest's
+word (decision 0020).
 """
 
 from __future__ import annotations
@@ -22,6 +49,7 @@ import json
 import os
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +58,7 @@ from knight import approval, paths
 
 GENESIS = "0" * 64
 SECOND_SWEEP_SECONDS = 1.0
+CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
 
 
 class AuditError(Exception):
@@ -179,20 +208,212 @@ def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
     return verified_scope
 
 
-def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
-    """Kill every running container labelled with this engagement, or with this engagement and lane, on the lanes daemon. Returns their ids."""
+def reached_by(halt: dict[str, Any], daemon: Any) -> bool:
+    """Whether a `halt` entry's sweep reached the daemon some work was recorded on: a daemon that answered with the work's id.
+
+    A halt or a piece of work an older Knight wrote names no daemons, and such a halt kills by label alone, so it
+    counts as reaching everything, as every halt did then.
+    """
+    rows = halt.get("daemons")
+    if not isinstance(rows, list) or not isinstance(daemon, dict):
+        return True
+    return any(isinstance(r, dict) and r.get("reached") is True and isinstance(r.get("id"), str) and r["id"] == daemon.get("id") for r in rows)
+
+
+def replaced(incomplete: dict[str, Any]) -> set[Any]:
+    """The entries a `halt_incomplete` reports on a daemon that now answers with another id: work no later halt can reach."""
+    rows = incomplete.get("daemons")
+    return {seq for r in rows if isinstance(r, dict) and isinstance(r.get("reported_id"), str) and isinstance(r.get("entries"), list) for seq in r["entries"]} if isinstance(rows, list) else set()
+
+
+def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Call starts that nothing has closed yet: work whose containers may still run.
+
+    A `call` or an `osint_query` naming the start closes it, and so does a halt that reached the daemon id the
+    start recorded, or a `halt_incomplete` that reported that daemon replaced.
+    """
+    open_: dict[Any, dict[str, Any]] = {}
+    for e in entries:
+        kind = e.get("kind")
+        data = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if kind == CALL_STARTED:
+            open_[e.get("seq")] = e
+        elif kind in ("call", "osint_query") and type(data.get("start_entry")) is int:
+            open_.pop(data["start_entry"], None)
+        elif kind == "halt":
+            open_ = {seq: w for seq, w in open_.items() if not reached_by(data, w["data"].get("daemon") if isinstance(w.get("data"), dict) else None)}
+        elif kind == HALT_INCOMPLETE:
+            gone = replaced(data)
+            open_ = {seq: w for seq, w in open_.items() if seq not in gone}
+    return list(open_.values())
+
+
+def open_work(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
+    """The chain entry and recorded daemon of every open claim and open call start that names one, oldest first."""
+    from knight import decision
+
+    found = []
+    for w in [*decision.open_claims(entries), *open_starts(entries)]:
+        recorded = w["data"].get("daemon") if isinstance(w.get("data"), dict) else None
+        # Knight writes the three as text; anything else came from a chain that did not verify, which already makes the halt incomplete.
+        if type(w.get("seq")) is int and isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host", "id")):
+            found.append((w["seq"], recorded))
+    return sorted(found, key=lambda item: item[0])
+
+
+def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:
+    """The chain a sweep reads for recorded daemons, and why it did not verify, or None.
+
+    A chain that does not verify cannot be trusted to name every daemon, but its lines may still name some, so they
+    are read as they are: a broken chain must never stop a kill.
+    """
+    try:
+        text = read_text(engagement)
+    except (AuditError, OSError) as exc:
+        return [], str(exc)
+    if text is None:
+        return [], None
+    try:
+        return verified_entries(text), None
+    except AuditError as exc:
+        found = []
+        for line in text.splitlines():
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                found.append(entry)
+        return found, str(exc)
+
+
+def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]] | None = None, *, guards: bool = True) -> list[dict[str, Any]]:
+    """Kill this engagement's containers, or one lane's, on every daemon that may run them; one row per daemon. Never raises.
+
+    The daemons are the lanes daemon, knight-re when its socket is there, and every daemon an open claim or an open
+    call start in `entries` (read from the chain when not given) records, matched by socket. A recorded socket that
+    is not an absolute `unix://` path is never dialled, so a line planted in the chain cannot make a halt reach out.
+    Each daemon gets a thread: asked who it is, its guards told to drop all traffic when `guards` is set, then its
+    containers killed. A row says whether it answered all of that (`reached`), the id it reported, what it dropped
+    and killed, and the first error.
+    """
     from knight import container, daemons
 
+    if entries is None:
+        entries = _sweep_entries(engagement)[0]
+    rows: list[dict[str, Any]] = []
+    targets: dict[str, daemons.Daemon] = {}
     try:
-        return container.backend().kill(engagement, lane)
-    except daemons.DaemonError:
-        # As before slice 3.2, no docker command line, or no daemon Knight can name, kills nothing and returns no ids.
-        # A halt that says so (halt_incomplete) comes with the sweep over every recorded daemon (06-build-review).
-        return []
+        lanes = daemons.lanes()
+        targets[lanes.host] = lanes
+    except (daemons.DaemonError, OSError) as exc:
+        # The lanes daemon cannot be named (no docker command line, a knight.toml Knight cannot read): said, not hidden.
+        rows.append({"name": "lanes", "host": None, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": str(exc)})
+    try:
+        found = daemons.knight_re()
+    except OSError:
+        # A volume that cannot be read holds no socket Knight could dial; work recorded there is still swept below.
+        found = None
+    if found is not None:
+        targets.setdefault(found.host, found)
+    for _, recorded in open_work(entries):
+        host, name = recorded["host"], recorded["name"]
+        if host.startswith("unix:///") and name and host not in targets:
+            targets[host] = daemons.Daemon(name, host)
+
+    def one(daemon: daemons.Daemon) -> dict[str, Any]:
+        row: dict[str, Any] = {"name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": None}
+        errors: list[str] = []
+
+        def tried(step: Callable[[], Any], default: Any) -> Any:
+            # Every step is tried whatever came of the one before: a daemon whose id Knight cannot record still has
+            # its containers killed. Any failure on one daemon is that daemon's row, never the end of the halt.
+            try:
+                return step()
+            except Exception as exc:  # noqa: BLE001 - a kill switch reports a failure and goes on to the next step
+                errors.append(str(exc) or type(exc).__name__)
+                return default
+
+        box = tried(lambda: container.backend(daemon), None)
+        if box is not None:
+            row["id"] = tried(lambda: box.identity()["id"], None)
+            if guards:
+                row["guards_dropped"] = tried(lambda: box.drop_guards(engagement), [])
+            row["killed"] = tried(lambda: box.kill(engagement, lane), [])
+        row["reached"], row["error"] = not errors, (errors[0] if errors else None)
+        return row
+
+    if targets:
+        with ThreadPoolExecutor(max_workers=len(targets)) as pool:
+            rows += list(pool.map(one, targets.values()))
+    return rows
+
+
+def _merge(first: list[dict[str, Any]], second: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per daemon over both sweeps: what each dropped and killed, reached only if it answered every time."""
+    merged = {(r["host"], r["name"]): dict(r) for r in first}
+    for r in second:
+        key = (r["host"], r["name"])
+        if key not in merged:
+            merged[key] = dict(r)
+            continue
+        row = merged[key]
+        row["guards_dropped"] = row["guards_dropped"] + r["guards_dropped"]
+        row["killed"] = row["killed"] + r["killed"]
+        row["reached"] = row["reached"] and r["reached"]
+        row["id"] = row["id"] or r["id"]
+        row["error"] = row["error"] or r["error"]
+    return list(merged.values())
+
+
+def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str | None) -> dict[str, Any] | None:
+    """What a halt could not confirm stopped, as a `halt_incomplete` body without its halt entry; None when it confirmed everything."""
+    reached = {r["id"] for r in rows if r["reached"] and r["id"]}
+    at = {r["host"]: r for r in rows if r["host"]}
+    groups: dict[tuple[Any, Any], dict[str, Any]] = {}
+    for seq, recorded in open_work(entries):
+        if recorded.get("id") in reached:
+            continue
+        group = groups.setdefault((recorded.get("id"), recorded.get("host")), {
+            "name": recorded.get("name"), "host": recorded.get("host"), "recorded_id": recorded.get("id"), "reported_id": None, "why": "", "entries": [],
+        })
+        group["entries"].append(seq)
+    lines = []
+    for g in groups.values():
+        row = at.get(g["host"])
+        if row is None:
+            g["why"] = f"the Docker daemon {g['name']} at {g['host']} was not swept: Knight dials only absolute unix:// sockets"
+        elif row["id"] is not None and row["id"] != g["recorded_id"]:
+            g["reported_id"] = row["id"]
+            g["why"] = f"the Docker daemon {g['name']} at {g['host']} now reports id {row['id']}, not {g['recorded_id']}, the daemon this work ran on; that daemon cannot be reached"
+        else:
+            g["why"] = row["error"] or f"the Docker daemon {g['name']} at {g['host']} did not answer"
+        lines.append(g["why"])
+    none_reached = not any(r["reached"] for r in rows)
+    if none_reached:
+        said = [r["error"] for r in rows if r["error"]]
+        lines.append(f"halt reached no Docker daemon, so no container is known to have stopped: {'; '.join(said) or 'Knight knows of no daemon'}")
+    if broken is not None:
+        lines.append(f"the audit chain did not verify ({broken}), so halt could not trust it to name every daemon running this engagement's work")
+    if not lines:
+        return None
+    return {"reason": "halt could not confirm every container stopped: " + "; ".join(lines), "why": lines, "daemons": list(groups.values()), "none_reached": none_reached, "chain_verified": broken is None}
+
+
+def stop_containers(engagement: str, lane: str | None = None) -> list[str]:
+    """Kill every running container labelled with this engagement, or with this engagement and lane, on every daemon a sweep reaches. Returns their ids.
+
+    Used by a lane stop and by a proof that stopped holding; it never raises, and a daemon it cannot reach kills nothing.
+    """
+    return [cid for row in sweep(engagement, lane, guards=False) for cid in row["killed"]]
 
 
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
-    """Write the halt file first, so no new call starts, then kill what is running."""
+    """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
+
+    Returns the halt document with what was dropped and killed, a row per daemon, and `incomplete`: the reasons the
+    halt could not confirm everything stopped, empty when it could.
+    """
     path = halt_path(engagement)
     paths.private_dir(path.parent)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
@@ -200,20 +421,24 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     tmp.write_text(json.dumps(doc), encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
-    from knight import daemons, guard
-
-    # Guards drop every packet first, then the containers die.
-    try:
-        dropped = guard.drop_all(engagement, daemon=daemons.lanes())
-    except daemons.DaemonError:
-        dropped = []
-    killed = stop_containers(engagement)
-    # A call the gate allowed just before the halt file landed may start its
-    # container a moment later; a second sweep catches it.
+    # Read only now: a call that writes its start after this finds the halt file before its tool starts.
+    entries, broken = _sweep_entries(engagement)
+    # Guards drop every packet first, then the containers die, on each daemon.
+    rows = sweep(engagement, entries=entries)
+    # A call the gate allowed just before the halt file landed may start its container a moment later; a second
+    # sweep, over the chain as it stands then, catches it.
     time.sleep(SECOND_SWEEP_SECONDS)
-    killed += stop_containers(engagement)
-    append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed})
-    return {**doc, "guards_dropped": dropped, "containers_killed": killed}
+    entries, broken_again = _sweep_entries(engagement)
+    rows = _merge(rows, sweep(engagement, entries=entries, guards=False))
+    dropped = [cid for row in rows for cid in row["guards_dropped"]]
+    killed = [cid for row in rows for cid in row["killed"]]
+    entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows})
+    gaps = _gaps(entries, rows, broken or broken_again)
+    why: list[str] = []
+    if gaps is not None:
+        why = gaps.pop("why")
+        append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps})
+    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why}
 
 
 def resume(engagement: str, operator: str, private_key: Path, public_key: Path) -> None:

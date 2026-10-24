@@ -639,10 +639,7 @@ def test_parser_refusal_writes_no_record(signed, box):
 
 
 @needs_opa
-def test_halt_stops_the_lookup_before_the_fetch(signed, box, monkeypatch):
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
+def test_halt_stops_the_lookup_before_the_fetch(signed, box, idle_daemons):
     audit.halt("lab-001", "test", "tester")
     result = go(box, call(), verified(signed))
     assert result.status == "refused" and box.cmds == []
@@ -1163,16 +1160,13 @@ def test_the_docs_describe_the_token_cap_as_the_code_counts_it():
 
 
 @needs_opa
-def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, monkeypatch):
+def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, idle_daemons, monkeypatch):
     # The fetcher's command, guard starts and stops, the facts record, the waits and the audit chain of a lookup
     # that finishes, one whose fetch is cut off, and one halted while its guard starts, held against a file written
     # before run.py and osint.py moved onto one container pipeline (tests/parity.py).
     import parity
 
     parity.freeze(monkeypatch, osint, audit, run)
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
     guards = parity.GuardLog(on_start=lambda got: got["run_id"] == "o3" and audit.halt("lab-001", "drill", "tester"))
     monkeypatch.setattr(osint.guard, "start", guards.start)
     monkeypatch.setattr(osint.guard, "stop", guards.stop)
@@ -1406,12 +1400,9 @@ def test_a_run_stopped_once_the_guard_is_up_reads_as_refused_not_halted(signed, 
 
 
 @needs_opa
-def test_a_halt_while_the_fetch_runs_keeps_the_queries_and_no_facts(signed, box, monkeypatch):
+def test_a_halt_while_the_fetch_runs_keeps_the_queries_and_no_facts(signed, box, idle_daemons, monkeypatch):
     # A halt kills the fetcher, which still hands back what it wrote before it died. Every reply in that was parsed
     # and kept as facts and the lookup read as done, so a halted engagement gained facts after its kill switch.
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
-    monkeypatch.setattr(osint.guard, "drop_all", lambda engagement, **_: [])
     body = fixture("crtsh_example.json")
 
     def halted_mid_fetch(cmd, name, timeout, **_):
@@ -1642,3 +1633,25 @@ def test_recon_lookups_run_on_a_rootful_daemon(signed, box, monkeypatch):
     monkeypatch.setattr(doctor, "rootless", lambda *a, **k: pytest.fail("a recon lookup asked doctor about the runtime"))
     box.outputs = [crtsh_reply()]
     assert go(box, call(), verified(signed)).status == "done"
+
+
+# --- Every lookup records its start before its fetch ------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+def test_every_lookup_records_its_start_before_the_fetch(signed, box, monkeypatch):
+    # A lookup wrote nothing until its fetch ended, so a halt could not find a fetcher whose harness died with it
+    # on the daemon it ran on.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    seen = []
+    fetch = box.container
+    monkeypatch.setattr(osint.container, "_container", lambda cmd, name, timeout, **k: seen.append(audit.read("lab-001")[-1:]) or fetch(cmd, name, timeout, **k))
+    assert go(box, call(), verified(signed)).status == "done"
+    assert [e["kind"] for e in seen[0]] == ["call_started"]
+    start = seen[0][0]
+    assert start["data"] == {"run_id": "r1", "lane": "osint", "tool": "crtsh", "plan": None, "daemon": DAEMON}
+    (q,) = entries(osint.QUERY)
+    assert q.get("start_entry") == start["seq"]
+    assert osint.records("lab-001")[0].get("start_entry") == start["seq"]
+    assert audit.open_starts(audit.read("lab-001")) == []

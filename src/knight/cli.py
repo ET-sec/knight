@@ -395,6 +395,12 @@ def _authorize_check(args: argparse.Namespace) -> int:
 def _halt(args: argparse.Namespace) -> int:
     doc = audit.halt(args.engagement, args.reason, getpass.getuser())
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers")
+    if doc["incomplete"]:
+        # The halt file stands and new calls are refused either way; exit 1 says Knight cannot vouch that everything stopped.
+        for why in doc["incomplete"]:
+            print(f"INCOMPLETE: {t(why)}", file=sys.stderr)
+        print("New calls are refused, but Knight cannot say everything stopped; check those daemons by hand, then run knight halt again.", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -424,6 +430,9 @@ def _audit_show(args: argparse.Namespace) -> int:
             what = f"{d.get('sha256')} selected {d.get('selected')}"
         elif e["kind"] == decision.CLAIM:
             what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
+        elif e["kind"] == audit.CALL_STARTED:
+            daemon = d.get("daemon") if isinstance(d.get("daemon"), dict) else {}
+            what = f"{d.get('lane')}/{d.get('tool')} run {d.get('run_id')} on {daemon.get('name')}"
         else:
             what = d.get("reason") or d.get("nonce") or d.get("operator", "")
         print(f"{e['seq']:>4}  {e['time']}  {t(e['kind']):<15} {t(what)}")
@@ -941,7 +950,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
     plan_cmd.set_defaults(func=_plan)
 
-    halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed")
+    halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed on every daemon that may run them; exit 1 when a daemon holding its work could not be reached")
     halt_cmd.add_argument("engagement")
     halt_cmd.add_argument("--reason", required=True)
     halt_cmd.set_defaults(func=_halt)

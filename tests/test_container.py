@@ -188,3 +188,19 @@ def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(ba
         box.down = CANNOT
     with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
         box.identity()
+
+
+# --- A kill or a guard drop on a daemon that does not answer -------------------------
+# Each test below failed before its fix.
+
+
+def test_both_backends_refuse_a_kill_and_a_guard_drop_when_their_daemon_does_not_answer(backend, real_drop_all, monkeypatch):
+    # Docker read a docker ps that failed as an empty list, so a halt that reached no daemon killed nothing and said
+    # it killed nothing. Both backends now refuse a kill and a guard drop on a daemon that does not answer, alike.
+    box, _, _ = backend
+    if isinstance(box, fakebackend.FakeBackend):
+        box.down = CANNOT
+    monkeypatch.setattr(container.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1, "", f"{CANNOT}\n"))
+    for step in (lambda: box.kill("lab-001"), lambda: box.drop_guards("lab-001")):
+        with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: {re.escape(CANNOT)}$"):
+            step()

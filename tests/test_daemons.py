@@ -91,7 +91,8 @@ class FakeDaemon:
             out = "ready\n" if args[-1] in self.logs_asked else ""
             self.logs_asked.add(args[-1])
         elif args[0] == "ps":
-            out = "abc\n"
+            # One container, its id shaped as docker ps -q prints it, so the kill and the guard drop both follow.
+            out = "0123456789ab\n"
         elif args[0] == "run":
             out = "guard\n"
         if not kwargs.get("text"):

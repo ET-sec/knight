@@ -12,13 +12,9 @@ SCOPE = {
 
 
 @pytest.fixture
-def home(tmp_path, monkeypatch):
-    from knight import guard
-
+def home(tmp_path, monkeypatch, idle_daemons):
+    # A halt here is about the halt file and the credential: every daemon it sweeps runs nothing.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
-    monkeypatch.setattr(audit, "stop_containers", lambda e: [])
-    monkeypatch.setattr(guard, "drop_all", lambda e, **_: [])
     return tmp_path / "home"
 
 

@@ -34,6 +34,10 @@ holds the operator's context store and the compose and buildx plugins.
 COMPOSE_PROFILES=injection would otherwise start the lab's hostile services
 on a plain `knight lab up`, and BUILDX_BUILDER would send builds to another
 builder. knight-re's commands run with confine.docker_env() alone.
+
+`running` is the one `docker ps` a halt, a lane stop and a guard drop read:
+a daemon that does not answer raises instead of listing nothing, and only
+words shaped like a container id come back, whatever the daemon printed.
 """
 
 from __future__ import annotations
@@ -47,7 +51,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from knight import confine, passkey
+from knight import confine, parse, passkey
 
 KNIGHT_RE = confine.NAME
 # Docker's own rule for a context name (docker/cli, cli/context/store/store.go).
@@ -57,6 +61,9 @@ KEYS = ("context",)
 SCRUBBED = ("DOCKER_", "BUILDX_", "BUILDKIT_", "COMPOSE_")
 KEPT = frozenset({"DOCKER_CONFIG"})
 INSPECT_SECONDS = 10
+PS_SECONDS = 10
+# A container id as `docker ps -q` prints it (12 hexadecimal characters) up to the full 64.
+CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
 
 
 class DaemonError(Exception):
@@ -177,6 +184,27 @@ def rootless_from_info(info: object) -> bool:
     """
     options = info.get("SecurityOptions") if isinstance(info, dict) else None
     return isinstance(options, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in options)
+
+
+def running(daemon: Daemon, *filters: str) -> list[str]:
+    """The ids of the running containers on `daemon` that `filters` match, from one `docker ps -q`.
+
+    Raises DaemonError when the daemon does not answer, so a daemon that is down never reads as one with nothing
+    running. Only words shaped like a container id are kept: a daemon VM root controls can answer `--signal=0`, and
+    an id handed on to `docker kill` or `docker exec` must never read as a flag (decision 0020).
+    """
+    where = f"the Docker daemon {daemon.name} at {daemon.host}"
+    try:
+        proc = subprocess.run(daemon.argv("ps", "-q", *filters), capture_output=True, text=True, errors="replace", timeout=PS_SECONDS, check=False, env=daemon.env())
+    except subprocess.TimeoutExpired as exc:
+        raise DaemonError(f"{where} did not answer: docker ps did not finish in {PS_SECONDS} seconds") from exc
+    except OSError as exc:
+        raise DaemonError(f"{where} did not answer: {exc}") from exc
+    if proc.returncode != 0:
+        lines = proc.stderr.strip().splitlines()
+        # Control characters from a daemon's error never reach a record, the chain or the terminal.
+        raise DaemonError(f"{where} did not answer: {(parse.clean(lines[-1]) if lines else None) or f'docker ps exited with {proc.returncode}'}")
+    return [word for word in proc.stdout.split() if CONTAINER_ID.fullmatch(word)]
 
 
 def knight_re() -> Daemon | None:
