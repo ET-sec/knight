@@ -399,10 +399,10 @@ target_is_decoy if {
 	matches_entry_or_address(e)
 }
 
-# Excluded and decoy hostnames are resolved when the scope is signed, and
-# their addresses are recorded under `resolved`. The gate refuses those
-# addresses too, so an excluded host cannot be reached by its IP through an
-# in-scope range.
+# The operator lists every A and AAAA address of each excluded and decoy
+# name under `resolved` before signing; nothing in Knight writes it yet. The
+# gate refuses those addresses too, so an excluded host cannot be reached by
+# its IP through an in-scope range.
 matches_entry_or_address(e) if matches(e)
 
 matches_entry_or_address(e) if {

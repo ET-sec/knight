@@ -193,7 +193,7 @@
         },
         "osint": { "$ref": "#/$defs/osint" },
         "resolved": {
-          "description": "Addresses of excluded and decoy hostnames, written when the scope is signed. The gate refuses these addresses as well as the names.",
+          "description": "Every A and AAAA address of each excluded and decoy name. The gate and the harness refuse these addresses as well as the names. Nothing in Knight writes this field yet: list the addresses before you sign.",
           "type": "object",
           "additionalProperties": { "$ref": "#/$defs/entries" }
         },
