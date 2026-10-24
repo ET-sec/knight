@@ -1059,9 +1059,14 @@ def no_query(name, rdtype):
     pytest.fail(f"the check asked a resolver for {name} {rdtype}")
 
 
-def test_a_unit_test_that_reaches_a_real_resolver_fails():
-    # Nothing stopped a unit test from sending a fake name to a public resolver. The URL is a fake host,
-    # so even the run before the guard existed contacted no resolver of anyone's.
+def test_a_unit_test_that_reaches_a_real_resolver_fails(monkeypatch):
+    # Nothing stopped a unit test from sending a fake name to a public resolver. The run before the guard existed
+    # asked this machine's resolver for r1.test on its way to failing. The request under the client is cut off here,
+    # so a run without the guard fails on the cut and asks no resolver at all.
+    def cut(*args, **kwargs):
+        raise doh.DnsError("the unguarded client was called")
+
+    monkeypatch.setattr(doh, "_request", cut)
     with pytest.raises(pytest.fail.Exception, match="DNS over HTTPS resolver"):
         doh.https("https://r1.test/dns-query")
 
@@ -1476,3 +1481,12 @@ def test_the_owners_record_walk_still_refuses_an_alias_above_the_record():
     v, _ = validator(h.finish())
     with pytest.raises(doh.DnsError, match=r"_knight-authorization.example.test. is an alias \(CNAME\)"):
         v.txt(REC)
+
+
+def test_an_unsigned_alias_into_a_signed_zone_reads_unsigned():
+    # The weakest hop decides in this direction too. The last hop validates, but the alias that chose it sits in a zone
+    # the walk proved unsigned, so any resolver on the path could have forged it; a verdict read off the last hop alone
+    # would call the answer validated.
+    h = hosts(("www.unsigned.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
+    v, _ = validator(h, follow=True)
+    assert v.addresses(f.N("www.unsigned.test."), A) == doh.Addresses(True, "A", ["203.0.113.9"], "unsigned", [hop("www.unsigned.test.", "unsigned"), hop("edge.example.test.")])

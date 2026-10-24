@@ -1901,3 +1901,39 @@ def test_a_lookup_cut_short_keeps_its_stops_reason_whatever_its_partial_answers_
     found = world.prover().target_address(NAME, stopped=lambda: "the run was stopped" if (f"{NAME}.", "A") in world.resolvers[1].queries else None)
     assert found.families[4].status == "picked" and found.reason == "the run was stopped"
     assert screened(found, decoys=("203.0.113.66",)) == ("the run was stopped", False)
+
+
+def test_an_alias_into_a_special_use_name_at_the_second_hop_is_refused():
+    # Every alias test had one hop, so a hop check that ran on the first alias alone passed them all. Here the zone
+    # aliases through mid.example.test, and the second hop meets the same name check before anything is asked about it.
+    world = World()
+    world.alias("www.example.test", "mid.example.test")
+    world.alias("mid.example.test", "printer.local")
+    found = world.prover().target_address("www.example.test")
+    assert found.address is None
+    assert f"{R1} gave error: the alias printer.local. of mid.example.test.: 'printer.local' is a special-use name (local) that public DNS does not answer" in found.reason
+    assert not [x for x in found.record["lookups"] if x["name"] in ("local.", "printer.local.")]
+
+
+def test_an_alias_at_the_second_hop_through_an_excluded_or_decoy_name_refuses():
+    # No test screened an alias past the first CNAME target, so a screen that read one alias per chain passed. Here the
+    # excluded or decoy name is the second hop, behind mid.example.test, and every alias in the chain is screened.
+    world = World()
+    world.alias(NAME, "mid.example.test")
+    world.alias("mid.example.test", "edge.example.test")
+    world.address("edge.example.test", "203.0.113.9")
+    found = lookup(world)
+    assert found.address == "203.0.113.9" and found.aliases == ["edge.example.test", "mid.example.test"]
+    assert screened(found, decoys=("edge.example.test",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("edge.example.test",)) == (f"{NAME!r} resolves to or through edge.example.test, which the scope excludes", False)
+
+
+def test_an_ipv6_family_is_carried_when_a_higher_agreed_address_carries_an_ipv4_one():
+    # Every carrying case published one AAAA, so the carrying address was always the lowest agreed one, and a rule
+    # that read only that one passed. 2002:c000:242::1 (6to4, carrying 192.0.2.66) sorts after 2001:db8::7 here, and
+    # the family is still carried, with no pick, so slice 3.7 never treats it as one to connect over.
+    found = lookup(named("203.0.113.7", "2001:db8::7", "2002:c000:242::1"))
+    six = found.families[6]
+    assert six.agreed == ["2001:db8::7", "2002:c000:242::1"] and six.status == "carried" and six.pick is None
+    assert six.why == "2002:c000:242::1 carries the IPv4 address 192.0.2.66, so Knight never connects to it as an IPv6 address"
+    assert found.address == "203.0.113.7" and found.record["families"]["6"]["status"] == "carried"
