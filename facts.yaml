@@ -69,6 +69,20 @@ facts:
     untagged:
       - 'at least (\d+) (?:DNS over HTTPS )?resolvers'
 
+  # Target names off the lab, looked up by the harness over DNS over HTTPS (decision 0023)
+  target_lookup_seconds:
+    source: {python: src/knight/authorize.py, name: RESOLVE_SECONDS}
+    untagged:
+      - 'no request after (\d+) seconds'
+  cname_hop_limit:
+    source: {python: src/knight/doh.py, name: MAX_ALIASES}
+    untagged:
+      - 'up to (\d+) CNAME hops'
+  doh_request_deadline_seconds:
+    source: {python: src/knight/doh.py, name: DEADLINE_SECONDS}
+    untagged:
+      - 'request deadline of (\d+) seconds'
+
   # Run loop limits
   harness_output_cap_mb:
     source: {python: src/knight/container.py, name: MAX_OUTPUT, divide_by: 1048576}

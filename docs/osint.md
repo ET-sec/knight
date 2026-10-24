@@ -129,7 +129,7 @@ Active OSINT (the MTA-STS fetch, the careers page, public documents) is not lane
 
 ### Egress
 
-The egress guard today opens one address: the target's. An OSINT call has no target address; it has a source endpoint. The harness resolves the source's catalog endpoint, the gate checks it, and the guard opens that address on TCP port 443 only, the one port Knight's fetcher dials, so a resolver's plain DNS port or a source's database port stays closed. The harness refuses a destination that is not an HTTPS address on port 443 before the gate is asked. The guard still drops Docker's embedded DNS, so a source tool cannot reach anything the catalog did not name.
+The egress guard today opens one address: the target's. An OSINT call has no target address; it has a source endpoint. The harness resolves the source's catalog endpoint, the gate checks it, and the guard opens that address on TCP port 443 only, the one port Knight's fetcher dials, so a resolver's plain DNS port or a source's database port stays closed. The harness refuses a destination that is not an HTTPS address on port 443 before the gate is asked. The guard still drops Docker's embedded DNS, so a source tool cannot reach anything the catalog did not name. The harness looks the endpoint up through the system resolver, not the DNS over HTTPS lookup `knight run` uses for targets ([decision 0023](decisions/0023-network-modes.md)): the endpoint is a catalog name reached over HTTPS with its certificate checked.
 
 ### Audit and evidence
 

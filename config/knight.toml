@@ -37,10 +37,15 @@ low = "1"
 "web/scrapling/http" = 4
 "web/scrapling/https" = 4
 
-# Proof of authorization from the target's owner (docs/decisions/0014-proof-of-authorization.md).
-# The DNS over HTTPS resolvers Knight asks for the owner's record. Knight asks
-# every one, validates DNSSEC itself from the bundled root trust anchor, and
-# refuses unless every answer agrees. List at least two run by different operators.
+# DNS over HTTPS resolvers (docs/decisions/0014-proof-of-authorization.md and 0023-network-modes.md).
+# Knight asks every one for the owner's record and for the addresses (A and AAAA) of every target
+# name off the lab, validates DNSSEC itself from the bundled root trust anchor where a zone is
+# signed, and refuses unless the answers agree.
+# List at least two run by different operators (Knight can only check that the hosts differ);
+# each sees every target name.
+# Use resolvers that do not filter: a resolver that blocks a name (OpenDNS blocks names it lists
+# as phishing) answers with its own block address, which the others do not return, so the lookup
+# is refused.
 # Knight speaks HTTP/1.1, so a resolver that only answers HTTP/2 (Quad9 does) cannot be used.
 [authorization]
 # How many minutes a run reuses an owner's answer before asking again, a whole number from 1 to 60.

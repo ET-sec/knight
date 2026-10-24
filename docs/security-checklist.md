@@ -2,7 +2,7 @@
 
 Run this before every release and after any change to the gate, the harness, a lane, or a deployment file. Each item names how it is verified. An item with no automated check is reviewed by hand and signed off in the release notes.
 
-Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), software bill of materials (SBOM).
+Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), software bill of materials (SBOM).
 
 Status key:
 
@@ -54,6 +54,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Hostnames, IP addresses and CIDR ranges are matched in canonical form, including different spellings of the same IPv6 address | auto | `policy` job |
 | Exclusions and decoys win over targets | auto | `policy` job |
 | Excluded and decoy hostnames are also refused by their resolved addresses | auto | policy job |
+| Names off the lab resolve only through the DNS over HTTPS resolvers, for both address families, every resolver answering and agreeing on the address, every answer and alias screened against exclusions, decoys and Knight's own networks before the claim, and no container looks up their address | auto | `tests/test_authorize.py`, `tests/test_run.py` (`test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container_before_the_tool`), `tests/test_doh.py`, `tests/injection/test_pipeline.py` |
 | A missing or unparseable exclusion, decoy or resolved list refuses the scope | auto | policy job |
 | A per-call approval must carry an argument hash, and a profile on a tool without profiles is refused | auto | policy job |
 | Capture class tools run only on segments listed under `capture` and only with an approval | auto | `policy` job |

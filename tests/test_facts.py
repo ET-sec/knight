@@ -298,3 +298,52 @@ def test_the_length_of_a_number_is_refused_not_a_crash(repo):
     facts.load(errors)
     assert errors == ["src/a.py: TTL has no length"]
     assert "facts.yaml" not in str(facts.run())  # run() reports, it does not raise
+
+
+# --- The limits of a lookup of a target name off the lab are facts ------------------------------
+# Each test below failed before its fix.
+
+LOOKUP_FACTS = ("target_lookup_seconds", "cname_hop_limit", "doh_request_deadline_seconds")
+
+
+def test_the_limits_of_a_target_lookup_are_facts_read_from_the_code():
+    # LIMITATIONS.md tells the operator how long a lookup of a target name off the lab may send requests, how many
+    # CNAME hops it follows and how long one request may take. Each number lives in code, so a change there must fail
+    # the docs that repeat it.
+    from knight import authorize, doh
+
+    errors: list[str] = []
+    found = facts.load(errors)
+    assert errors == []
+    assert {name: found.get(name, {}).get("value") for name in LOOKUP_FACTS} == {
+        "target_lookup_seconds": authorize.RESOLVE_SECONDS,
+        "cname_hop_limit": doh.MAX_ALIASES,
+        "doh_request_deadline_seconds": doh.DEADLINE_SECONDS,
+    }
+
+
+@pytest.mark.parametrize("name, phrase, value", [
+    ("target_lookup_seconds", "Knight sends no request after 90 seconds", "90"),
+    ("cname_hop_limit", "Knight follows up to 12 CNAME hops", "12"),
+    ("doh_request_deadline_seconds", "and each request has a request deadline of 30 seconds", "30"),
+])
+def test_a_stale_target_lookup_limit_is_found_unmarked(name, phrase, value):
+    # A copy written without its marker must still be caught, or a changed limit leaves the old number in the docs.
+    import re
+
+    import yaml
+    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"].get(name, {}).get("untagged", [])
+    assert any((m := re.search(p, phrase, re.IGNORECASE)) and m.group(1) == value for p in patterns)
+
+
+# Each test below pins behavior 10b must keep.
+
+
+def test_a_new_copy_of_the_resolver_floor_is_found_unmarked():
+    # The docs 10b adds say every target name off the lab goes through the same resolvers as the owner's proof; each
+    # copy of their floor must carry the proof's marker.
+    import re
+
+    import yaml
+    patterns = yaml.safe_load((REPO / "facts.yaml").read_text())["facts"]["proof_min_resolvers"]["untagged"]
+    assert any((m := re.search(p, "through at least 2 DNS over HTTPS resolvers", re.IGNORECASE)) and m.group(1) == "2" for p in patterns)
