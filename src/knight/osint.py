@@ -15,8 +15,8 @@ for one call, failing closed at every step:
    `osint` block and the destination against the catalog, separately.
 3. Wait out the source's catalog rate, counted from the last query to it that
    the audit chain holds, then start an egress guard open to that one address
-   and run Knight's fetcher (osint/fetch.py) inside it, the same hardened
-   container every tool gets.
+   on TCP port 443 only and run Knight's fetcher (osint/fetch.py) inside it,
+   the same hardened container every tool gets.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
    ones too. A 403 or 429 stops the source for the rest of the run.
@@ -58,6 +58,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from knight import audit, authorize, container, gate, guard, images, osint_parse, parse, paths, profile, run, tools
 
 LANE = "osint"
+# The one TCP port the fetcher connects to (osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
+# source is HTTPS today; a source on another port would need the fetcher to dial it and a note on decision 0018.
+EGRESS_PORT = 443
 KINDS = ("domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account")
 STOP_STATUSES = (403, 429)
 REDIRECTS = (301, 302, 303, 307, 308)
@@ -214,9 +217,19 @@ def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: 
         if not ends:
             raise OsintError(f"the catalog lists no endpoint for {tool}")
         url = f"https://{ends[0]}/"
-    host = urllib.parse.urlsplit(url).hostname
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
     if not host:
         raise OsintError(f"{url!r} names no host")
+    try:
+        on_port = parts.scheme == "https" and parts.port in (None, EGRESS_PORT)
+    except ValueError:
+        # urllib raises on a port that is not a number from 0 to 65535: no more the guard's port than 8443 is.
+        on_port = False
+    if not on_port:
+        # Refused here, before the gate: the guard could not reach it, and the fetcher would refuse it only after a
+        # guard and a container had started and the source lock had stamped a send that never happened.
+        raise OsintError(f"{url!r} is not an https address on port {EGRESS_PORT}, the one port the osint guard opens")
     return host, url
 
 
@@ -549,7 +562,8 @@ def execute(
             wait = max(wait, interval - (at.timestamp() - last))
         if wait > 0:
             sleep(wait)
-        isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], guard_image=guard_image)
+        # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
+        isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
         try:
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
             outcome = box.run(prof, argv, image, isolation, stopped=halted, ran=lambda: held.sent(now().timestamp()))

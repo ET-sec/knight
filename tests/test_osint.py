@@ -345,7 +345,8 @@ def test_fetcher_connects_only_to_the_approved_address(monkeypatch):
 
     monkeypatch.setattr(f.socket, "create_connection", connect)
     out = f.ask("crt.sh", "203.0.113.5", f.questions("crtsh", "/", "domain", "example.com", [])[0], f.ssl.create_default_context())
-    assert seen == [("203.0.113.5", 443)] and out["status"] is None and out["error"].startswith("OSError")
+    # The harness opens the guard on EGRESS_PORT only, so a fetcher that dialed any other port would be cut off.
+    assert seen == [("203.0.113.5", osint.EGRESS_PORT)] and out["status"] is None and out["error"].startswith("OSError")
 
 
 # --- the harness ---------------------------------------------------------------------
@@ -365,6 +366,8 @@ class Fetcher:
         self.outputs = list(outputs)
         self.cmds = []
         self.guards = []
+        # The port each guard was told to open, in start order; None would mean every port and protocol.
+        self.guard_ports = []
 
     def container(self, cmd, name, timeout):
         self.cmds.append(cmd)
@@ -398,7 +401,7 @@ def box(monkeypatch):
     fake = Fetcher([])
     monkeypatch.setattr(osint.container, "_container", fake.container)
     monkeypatch.setattr(osint.run.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name))
-    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, lane)) or name)
+    monkeypatch.setattr(osint.guard, "start", lambda address, network, name, run_id, engagement, lane="", port=None, image=None, network_ready=False: fake.guards.append((address, network, lane)) or fake.guard_ports.append(port) or name)
     monkeypatch.setattr(osint.guard, "stop", lambda name: fake.guards.append(("stopped", name)))
     monkeypatch.setattr(osint.guard, "ensure_image", lambda: "knight-guard:test")
     monkeypatch.setattr("knight.images.ensure", lambda name, root=None: f"knight-{name}:test")
@@ -713,6 +716,26 @@ def test_every_osint_source_lists_its_endpoints_rate_and_what_it_sees():
     with pytest.raises(osint.OsintError):
         osint.source("nmap")
     assert all(t.get("lanes") != ["osint"] or "osint" in t for t in tools.catalog().values())
+
+
+def test_every_url_an_osint_source_can_reach_is_https_on_443():
+    # The osint guard opens TCP 443 and nothing else, so a source URL on another port or scheme would be refused
+    # at every call. This holds the data the URLs come from: the catalog endpoints, the bundled RDAP bootstrap
+    # files and the resolvers in config/knight.toml. A bootstrap refresh or a resolver edit that broke it fails here.
+    import urllib.parse
+
+    from knight import authorize
+
+    crtsh = [f"https://{e}/" for e in osint.source("crtsh")["endpoints"]]
+    registries = set(osint.source("rdap")["endpoints"])
+    rdap = sorted(b for b in osint.rdap_bases() if urllib.parse.urlsplit(b).hostname in registries)
+    resolvers = set(osint.source("mail_posture")["endpoints"])
+    mail = [r for r in authorize.resolvers() if urllib.parse.urlsplit(r).hostname in resolvers]
+    assert crtsh and rdap and mail
+    assert {urllib.parse.urlsplit(b).hostname for b in rdap} == registries
+    for url in crtsh + rdap + mail:
+        parts = urllib.parse.urlsplit(url)
+        assert parts.scheme == "https" and parts.port in (None, 443), url
 
 
 def test_the_example_scope_lists_osint_subjects_and_the_schema_refuses_a_person_list():
@@ -1179,4 +1202,75 @@ def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(sig
     monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     assert go(box, call(), verified(signed)).status == "done"
-    assert started == [{"port": None, "image": "knight-guard:test", "network_ready": False}]
+    assert started == [{"port": 443, "image": "knight-guard:test", "network_ready": False}]
+
+
+# --- The osint guard opens only TCP 443 -----------------------------------------
+# Each test below failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize("tool", ["crtsh", "rdap", "mail_posture"])
+def test_every_osint_guard_opens_only_tcp_443(signed, box, tool):
+    # The fetcher connects to TCP 443 only. A guard with no port opens every port and protocol on the address,
+    # so a resolver's plain DNS on 53 or crt.sh's Postgres port sat one wrong fetch away from the container.
+    box.outputs = [b""]
+    go(box, call(tool=tool), verified(signed))
+    assert box.guards[0] == (PUBLIC, "knight-egress", "osint")
+    assert box.guard_ports == [443]
+
+
+@needs_opa
+def test_each_rdap_redirect_hop_starts_its_own_guard_on_443(signed, box):
+    # A redirect is a second call with its own guard. An http Location is asked at the bundled https base for
+    # its host, so the second guard opens 443 too and the fetcher never needs port 80.
+    box.outputs = [
+        envelope("ip 198.51.100.0/24", b"", status=302, location="http://rdap.db.ripe.net/ip/198.51.100.0/24"),
+        envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json")),
+    ]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "done", result.reasons
+    assert [g[0] for g in box.guards] == [PUBLIC, "stopped", PUBLIC, "stopped"]
+    assert box.guard_ports == [443, 443]
+    assert box.cmds[1][box.cmds[1].index("--url") + 1] == "https://rdap.db.ripe.net/"
+
+
+@pytest.mark.parametrize("first", [
+    "https://cloudflare-dns.com:8443/dns-query",
+    "http://cloudflare-dns.com/dns-query",
+    "https://cloudflare-dns.com:99999/dns-query",
+])
+def test_a_resolver_on_another_port_is_refused_before_anything_runs(signed, box, monkeypatch, first):
+    # A resolver in config/knight.toml passes the gate on its host alone. On another port or scheme the guard
+    # could not reach it and the fetcher would refuse it after a guard and a container had started, and the
+    # source lock would stamp a send that never happened. It is refused, and recorded, before the gate is asked.
+    monkeypatch.setattr(osint.authorize, "resolvers", lambda path=None: [first, "https://dns.google/dns-query"])
+
+    def asked(call, scope):
+        raise AssertionError("the gate was asked about a destination the guard cannot open")
+
+    monkeypatch.setattr(osint.gate, "ask", asked)
+    box.outputs = [b""]
+    result = go(box, call(tool="mail_posture"), verified(signed))
+    assert result.status == "refused" and "the one port the osint guard opens" in result.reasons[0]
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
+    q = entries(osint.QUERY)
+    assert len(q) == 1 and q[0]["sent"] is False and q[0]["status"] == "refused"
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("https://crt.sh/", True),
+    ("https://crt.sh:443/", True),
+    ("http://crt.sh/", False),
+    ("https://crt.sh:80/", False),
+    ("https://crt.sh:5432/", False),
+    ("https://crt.sh:notaport/", False),
+])
+def test_destination_takes_only_an_https_address_on_the_guards_port(url, ok):
+    # Every source and every redirect hop picks its URL here, so this is the one place a port is checked.
+    src = osint.source("crtsh")
+    if ok:
+        assert osint.destination("crtsh", src, "domain", "example.com", {}, via=url) == ("crt.sh", url)
+    else:
+        with pytest.raises(osint.OsintError, match="the one port the osint guard opens"):
+            osint.destination("crtsh", src, "domain", "example.com", {}, via=url)

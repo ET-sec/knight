@@ -1,10 +1,12 @@
 """The egress guard: one firewall per call, open to one address.
 
 Before a tool starts, the harness starts a guard container on the right
-network and gives it the address the gate approved, and for a one-port
-profile (catalog `single_port`) the one TCP port the call may reach there. The guard sets its
-firewall to drop everything except loopback and that address, prints
-`ready`, and waits. The tool then runs inside the guard's network namespace
+network and gives it the address the gate approved, and the one TCP port
+the call may reach there when it has one: for a one-port profile (catalog
+`single_port`) the port its typed input names, and for an osint source
+443, the only port Knight's fetcher dials. The guard sets its firewall to
+drop everything except loopback and that address, or that address and
+port, prints `ready`, and waits. The tool then runs inside the guard's network namespace
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
 

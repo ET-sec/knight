@@ -104,7 +104,7 @@
     "lane": "osint",
     "name": "knight-000000000000-guard",
     "network": "knight-egress",
-    "port": null,
+    "port": 443,
     "run_id": "o1"
    }
   },
@@ -118,7 +118,7 @@
     "lane": "osint",
     "name": "knight-000000000001-guard",
     "network": "knight-egress",
-    "port": null,
+    "port": 443,
     "run_id": "o2"
    }
   },
@@ -132,7 +132,7 @@
     "lane": "osint",
     "name": "knight-000000000002-guard",
     "network": "knight-egress",
-    "port": null,
+    "port": 443,
     "run_id": "o3"
    }
   },

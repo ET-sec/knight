@@ -50,8 +50,8 @@ class Isolation:
     """Where one container runs, what it may reach, and the labels a halt finds it by.
 
     `allowed` is the one address the egress guard opens, and `port` the one TCP port there for a one-port
-    profile. `guard_image` is the guard image the call already made ready. With no allowed address the
-    container joins `network` itself, with no guard.
+    profile or an osint source (443). `guard_image` is the guard image the call already made ready. With no
+    allowed address the container joins `network` itself, with no guard.
     """
 
     network: str
