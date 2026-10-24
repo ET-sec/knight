@@ -4,10 +4,12 @@ import shutil
 import subprocess
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
 
+import conftest
 import dockerargv
 import dockercli
 import fakebackend
@@ -132,7 +134,9 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
 
     def fake(cmd, **kwargs):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "0123456789ab\n0123456789cd\n" if "ps" in cmd else "", "")
+        # A killed container is gone from the next list, as on a real daemon; one listed again was not killed.
+        killed = any(dockerargv.sub(c) == "kill" for c in calls)
+        return subprocess.CompletedProcess(cmd, 0, "0123456789ab\n0123456789cd\n" if "ps" in cmd and not killed else "", "")
 
     monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", fake)
@@ -151,7 +155,6 @@ def test_halt_without_docker_still_blocks_new_calls(home, real_stop_containers, 
     assert doc["incomplete"] and audit.read("lab-001")[-1]["kind"] == "halt_incomplete"
 
 
-@pytest.mark.skipif(os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1", reason="a live session reaches its daemon on purpose")
 def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp_path, monkeypatch):
     # Failed before its fix (tests/conftest.py): two halts in test_plan.py stubbed nothing, so every run of the suite
     # listed and killed lab-001's containers on whatever daemon the developer's shell or CI named. A halt sweeps
@@ -168,6 +171,34 @@ def test_a_unit_test_halt_that_stubs_nothing_fails_before_any_docker_command(tmp
     with pytest.raises(pytest.fail.Exception, match=r"through guard\.drop_all\('lab-001',\)"):
         guard.drop_all("lab-001", daemon=daemons.lanes())
     assert seen == [] and audit.halted("lab-001")
+
+
+# --- A live session keeps the test daemon for its unit tests ----------------------
+# Each test below failed before its fix.
+
+
+def test_a_live_session_stands_aside_only_for_live_tests(request, monkeypatch):
+    # LIVE was read once per session, and both autouse guards stood aside for every test whenever it was set. The CI
+    # lab job runs whole files with KNIGHT_LAB_TESTS=1, so their unit tests ran on the real lanes daemon, the real
+    # docker info and the real sweep: they broke on their fakes, and a halt reached CI's daemon and knight-re.
+    monkeypatch.setattr(conftest, "LIVE", True)
+    # This test is a unit test in a file that also holds live tests: it keeps the test daemon and the halt stubs.
+    assert conftest.live_test(request.node) is False
+
+    def node(*marks):
+        return types.SimpleNamespace(iter_markers=lambda name: [m.mark for m in marks] if name == "skipif" else [])
+
+    # A test marked as the live tests are, by its own marker or its module's pytestmark, stands aside.
+    assert conftest.live_test(node(live)) is True
+    re_live = pytest.mark.skipif(False, reason="set KNIGHT_RE_TESTS=1 on a Mac with knight-re running")
+    assert conftest.live_test(node(re_live)) is True
+    # A skip that only names the switch, as one that skips a unit test in a live session does, is not a live test.
+    assert conftest.live_test(node(pytest.mark.skipif(False, reason="KNIGHT_LAB_TESTS is set"))) is False
+    # Outside a live session nothing stands aside: a live test is skipped there anyway.
+    monkeypatch.setattr(conftest, "LIVE", False)
+    assert conftest.live_test(node(live)) is False
+    # And the guards this test was given are the unit ones, whatever the session.
+    assert daemons.lanes() == conftest.TEST_DAEMON and daemons.knight_re() is None
 
 
 def test_resume_needs_the_operators_key(home, keys, tmp_path, idle_daemons):
@@ -354,7 +385,7 @@ def test_halt_reads_the_chain_only_after_the_halt_file_exists(home, real_stop_co
     two_daemons(monkeypatch)
     seen = []
     real = audit.read_text
-    monkeypatch.setattr(audit, "read_text", lambda engagement: seen.append(audit.halt_path(engagement).exists()) or real(engagement))
+    monkeypatch.setattr(audit, "read_text", lambda engagement, **k: seen.append(audit.halt_path(engagement).exists()) or real(engagement, **k))
     audit.halt("lab-001", "drill", "tester")
     assert seen and all(seen)
 
@@ -449,6 +480,160 @@ def test_open_work_closes_at_its_call_its_query_or_a_halt_that_reached_its_daemo
     reached = e(7, "halt", daemons=[{"name": "elsewhere", "host": DESKTOP, "reached": True, "id": "re-1"}])
     assert audit.open_starts([*entries, reached]) == []
     assert audit.open_starts([*entries, e(7, "halt")]) == []
+
+
+# --- A broken chain never stops the kill ------------------------------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize("line", [
+    b"\xff\xfe not text\n",
+    b'{"kind": "call_started", "seq": [1], "data": {}}\n',
+    b'{"kind": "plan_claim", "seq": 9, "data": {"plan_entry": [1], "rank": 1}}\n',
+    b'{"kind": "halt_incomplete", "seq": 9, "data": {"daemons": [{"reported_id": "x", "entries": [[1]]}]}}\n',
+    b"[" * 100_000 + b"\n",
+], ids=["not-utf8", "list-seq", "list-claim-key", "list-entry", "deep-nesting"])
+def test_a_chain_halt_cannot_read_still_lets_it_kill_on_every_daemon(home, real_stop_containers, monkeypatch, capsys, line):
+    # The halt reads the chain before its first kill, and it caught only AuditError and OSError: a byte that is not
+    # UTF-8, a line nested past the recursion limit, or a seq or claim key that is a list escaped as an exception, so
+    # knight halt printed a traceback and swept no daemon. A broken chain must never stop a kill.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    with audit.chain_path("lab-001").open("ab") as fh:
+        fh.write(line)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert here.state == there.state == "killed" and audit.halted("lab-001")
+    assert "INCOMPLETE: " in capsys.readouterr().err
+
+
+def test_a_failure_reading_open_work_still_sweeps_the_known_daemons(home, real_stop_containers, monkeypatch):
+    # Whatever goes wrong while the chain's open work is read, the lanes daemon and knight-re are still swept, and the
+    # halt says it could not tell which daemons hold the work.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+
+    def broken(entries):
+        raise TypeError("unhashable type: 'list'")
+
+    monkeypatch.setattr(audit, "open_work", broken)
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert here.state == there.state == "killed"
+    assert any("open work could not be read" in why for why in doc["incomplete"])
+    assert kinds()[-2:] == ["halt", "halt_incomplete"]
+
+
+# --- A kill is confirmed, and a lane stop says what it did not reach ---------------
+# Each test below failed before its fix.
+
+TEST_HOST = "unix:///knight-test/docker.sock"
+
+
+def on_the_test_daemon(monkeypatch, **engine):
+    """The lanes daemon as conftest names it, behind the docker command line fake, with its engine's quirks."""
+    found = dockercli.Engine(TEST_HOST, "test-daemon", **engine)
+    dockercli.DockerCLI(found).install(monkeypatch)
+    return found
+
+
+def test_a_kill_the_daemon_refuses_leaves_the_halt_incomplete(home, real_stop_containers, real_drop_all, real_identity, monkeypatch, capsys):
+    # docker kill's exit code was never read, so a daemon that denied the signal (a snap or AppArmor docker answers
+    # "permission denied") read as reached, the halt said it killed the container and exited 0, and the claims and
+    # starts on that daemon closed while the tool kept running.
+    engine = on_the_test_daemon(monkeypatch, kill_fails="Error response from daemon: cannot kill container: permission denied")
+    cid = engine.start(engagement="lab-001", lane="scout", run="r1")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert cid in engine.running
+    halt, gap = audit.read("lab-001")[-2:]
+    (row,) = halt["data"]["daemons"]
+    assert row["reached"] is False and row["unconfirmed"] == [cid] and row["killed"] == [] and halt["data"]["containers_killed"] == []
+    assert "permission denied" in row["error"] and cid in row["error"]
+    assert gap["kind"] == "halt_incomplete" and cid in gap["data"]["reason"]
+    assert f"INCOMPLETE: the Docker daemon test at {TEST_HOST} still listed {cid}" in capsys.readouterr().err
+
+
+def test_a_kill_that_failed_only_because_its_container_had_exited_counts_as_killed(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # A pin, which passed before the fix only because the exit code was never read: docker kill fails as a whole when
+    # one id fails, and an id fails when its container exited between the list and the kill. What the daemon lists
+    # afterwards decides, and nothing left running is a kill that worked.
+    engine = on_the_test_daemon(monkeypatch, kill_fails="Error response from daemon: No such container", kill_still_kills=True)
+    cid = engine.start(engagement="lab-001", lane="scout", run="r1")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    (row,) = audit.read("lab-001")[-1]["data"]["daemons"]
+    assert row["reached"] is True and row["killed"] == [cid] and "unconfirmed" not in row
+
+
+def test_a_guard_that_refuses_the_drop_is_an_error_on_its_daemon(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # Each guard drop's exit code was thrown away, so a guard that never dropped its traffic read as told. It is an
+    # error on that daemon's row now, so work recorded there stays open; the kill that follows still kills the guard.
+    engine = on_the_test_daemon(monkeypatch, exec_fails="OCI runtime exec failed: permission denied")
+    gid = engine.start(engagement="lab-001", lane="scout", run="r1", role="guard")
+    start = started("test", TEST_HOST, "test-daemon")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    halt, gap = audit.read("lab-001")[-2:]
+    (row,) = halt["data"]["daemons"]
+    assert row["reached"] is False and row["guards_dropped"] == [] and row["killed"] == [gid] and gid in row["error"] and "permission denied" in row["error"]
+    assert gap["data"]["daemons"][0]["entries"] == [start["seq"]]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [start["seq"]]
+
+
+def test_a_container_listed_again_after_its_kill_is_not_counted_as_killed(home, real_stop_containers, monkeypatch):
+    # The second sweep a second later listed the same id again, which shows the first kill did not take, yet the two
+    # lists were only joined and the halt read as complete.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    box = fake.place("lab-001", "scout")
+    monkeypatch.setattr(fake, "kill", lambda engagement, lane=None: [b.id for b in fake.boxes if b.state == "running"])
+    doc = audit.halt("lab-001", "drill", "tester")
+    (row,) = doc["daemons"]
+    assert box.state == "running" and row["reached"] is False and row["unconfirmed"] == [box.id] and box.id in row["error"]
+    assert kinds()[-1] == "halt_incomplete" and doc["incomplete"]
+
+
+def test_a_lane_stop_on_a_daemon_that_does_not_answer_says_so(home, real_stop_containers, monkeypatch):
+    # stop_containers returned the killed ids alone and the sweep swallowed every daemon's error, so a lane stop at a
+    # decoy on a daemon that did not answer recorded kill_error None, which reads as a lane with nothing running.
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(down="Cannot connect to the Docker daemon"))
+    killed = audit.stop_containers("lab-001", "scout")
+    assert list(killed) == [] and killed.errors == [f"the Docker daemon test at {TEST_HOST} did not answer: Cannot connect to the Docker daemon"]
+
+
+# --- A daemon that answers without end cannot hold the halt ------------------------
+# Each test below failed before its fix.
+
+
+def test_a_daemon_listing_more_containers_than_knight_acts_on_is_not_believed(monkeypatch):
+    # docker ps had no limit, so a hostile daemon could list 50,000 ids and the halt ran one docker exec after another
+    # for days before it wrote its entry.
+    many = "".join(f"{n:012x}\n" for n in range(daemons.MAX_IDS + 1))
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, many, ""))
+    with pytest.raises(daemons.DaemonError, match=rf"^the Docker daemon test at {TEST_HOST} listed {daemons.MAX_IDS + 1} running containers, more than the {daemons.MAX_IDS} Knight acts on, so it acts on none of them$"):
+        daemons.running(conftest.TEST_DAEMON, "--filter", "label=knight.engagement=lab-001")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "x" * (daemons.MAX_PS + 1), ""))
+    with pytest.raises(daemons.DaemonError, match=rf"answered docker ps with more than {daemons.MAX_PS} bytes"):
+        daemons.running(conftest.TEST_DAEMON)
+
+
+def test_a_daemon_whose_sweep_does_not_finish_cannot_hold_the_halt(home, real_stop_containers, monkeypatch):
+    # sweep() waited on every daemon's thread with no deadline, so one daemon that stalled kept halt from writing its
+    # entry and from exiting at all. Past the deadline its row is unreached and the halt goes on.
+    desktop, re = two_daemons(monkeypatch)
+    release = threading.Event()
+    monkeypatch.setattr(re, "drop_guards", lambda engagement: release.wait(10) and [])
+    monkeypatch.setattr(audit, "SWEEP_SECONDS", 0.2)
+    here = desktop.place("lab-001", "scout")
+    start = started("knight-re", RE, "re-1")
+    try:
+        began = time.monotonic()
+        assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+        assert time.monotonic() - began < 5
+    finally:
+        release.set()
+    assert here.state == "killed"
+    halt, gap = audit.read("lab-001")[-2:]
+    rows = {r["host"]: r for r in halt["data"]["daemons"]}
+    assert rows[RE]["reached"] is False and rows[RE]["error"] == f"the Docker daemon knight-re at {RE} did not finish its sweep in 0.2 seconds"
+    assert gap["data"]["daemons"][0]["entries"] == [start["seq"]]
 
 
 # --- the real thing -------------------------------------------------------------

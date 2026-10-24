@@ -205,11 +205,14 @@ def execute_many(
         if not engagement:
             return
         try:
-            killed, kill_error = audit.stop_containers(engagement, lane), None
+            killed = audit.stop_containers(engagement, lane)
+            # The sweep never raises; each daemon it did not reach is said here, so a stop that killed nothing on a
+            # daemon that was down never reads as a lane with nothing running.
+            kill_error = "; ".join(getattr(killed, "errors", [])) or None
         except Exception as exc:  # noqa: BLE001 - the lane stays stopped whether or not the kill worked
             killed, kill_error = [], f"{type(exc).__name__}: {exc}"
         # If this write fails the worker dies, and its remaining calls come back unanswered and refused.
-        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": killed, "kill_error": kill_error})
+        audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "kill_error": kill_error})
 
     def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
         """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""

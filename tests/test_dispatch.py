@@ -249,7 +249,24 @@ def test_an_ordinary_refusal_does_not_stop_the_lane(monkeypatch):
     assert [r.status for r in results] == ["refused", "done"]
 
 
-def test_a_failed_kill_is_recorded_and_the_lane_still_stops(monkeypatch, home):
+def test_a_failed_kill_is_recorded_and_the_lane_still_stops(monkeypatch, home, real_stop_containers):
+    # Failed before its fix: stop_containers sweeps every daemon and never raises, so the kill_error
+    # branch could not run and a lane stop on a daemon that did not answer recorded kill_error None, which reads as a
+    # lane with nothing running. This drove a stop_containers patched to raise, which the real one no longer does; it
+    # now drives the real sweep against a daemon that does not answer.
+    import fakebackend
+
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(down="Cannot connect to the Docker daemon"))
+    monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
+    results = dispatch.execute_many([ranked("lure.lab.test", 0, rank=1), ranked("a.lab.test", 1, rank=2)], {"engagement": "lab-001"}, Path("x"), workers=1)
+    assert results[1].reasons[0].startswith("lane scout stopped")
+    stop = [e for e in audit.read("lab-001") if e["kind"] == "lane_stopped"][0]["data"]
+    assert stop["kill_error"] == "the Docker daemon test at unix:///knight-test/docker.sock did not answer: Cannot connect to the Docker daemon"
+    assert stop["containers_killed"] == []
+
+
+def test_a_kill_that_raises_is_still_recorded_and_the_lane_still_stops(monkeypatch, home):
+    # A pin: stop_containers is not meant to raise, and if it ever does the lane still stops with the reason recorded.
     def boom(engagement, lane=None):
         raise RuntimeError("docker vanished")
 

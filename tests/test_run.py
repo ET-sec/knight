@@ -11,7 +11,7 @@ import dockerargv
 import dockerinfo
 import fakebackend
 import livelab
-from knight import approval, audit, cli, daemons, doctor, profile, run, scope
+from knight import approval, audit, cli, credential, daemons, doctor, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -911,7 +911,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             return []
 
         def identity(self):
-            return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False}
+            return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
         def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
             self.runs.append((argv[0], image, isolation, timeout))
@@ -1190,3 +1190,103 @@ def test_a_name_off_the_lab_is_refused_before_any_container(verified, home, dock
     assert docker.calls == [] and docker.guard_events == []
     # Only a lookup on the lab names Docker's resolver.
     assert "resolve" not in json.loads(result.record.read_text())
+
+
+# --- The name lookup's stops, and the refusals that come before a claim ---------
+# Each test below failed before its fix.
+
+LANE_STOP = "lane scout stopped: call 3 reached a flagged decoy (decoy.lab.test)"
+OFF_LAB = "'juice-shop.lab.test' is a name off the lab, which Knight cannot look up behind a guard yet; give its address instead"
+
+
+def _credential(verified):
+    """A run credential for run r1, issued now, so a test can ask what its next renewal would count."""
+    return credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+
+
+@needs_opa
+def test_a_lane_stop_that_kills_the_name_lookup_reads_as_halted_and_is_not_counted(verified, home, monkeypatch):
+    # The lookup carries the call's lane, so a decoy elsewhere in the batch kills it in flight. The
+    # killed lookup found no address and the call was refused "cannot resolve" with no mark, so the next renewal
+    # revoked the whole run's credential: a decoy stopped every lane, not only its own.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    stops = []
+
+    def decoy_elsewhere(r):
+        if r.resolving:
+            stops.append(LANE_STOP)
+            fake.kill("lab-001", "scout")
+
+    fake.on_tool = decoy_elsewhere
+    cred = _credential(verified)
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: stops[0] if stops else None)
+    assert result.status == "halted" and result.reasons == [f"{LANE_STOP}; this call's name lookup was killed"]
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["lane_stopped"] is True and entry["decoy"] is False
+    assert cred._refused_since_renewal() == 0
+    assert fake.resolves and fake.tools == []
+
+
+@needs_opa
+def test_a_halt_that_kills_the_name_lookup_reads_as_halted(verified, home, monkeypatch, real_stop_containers):
+    # A halt kills the lookup as it kills a tool; the call read "refused: cannot resolve", as if the name were at fault.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.on_tool = lambda r: r.resolving and audit.halt("lab-001", "drill", "tester")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted" and result.reasons == ["the engagement was halted while the name lookup ran; its container was killed"]
+    assert fake.resolves[0].tool_box.state == "killed" and fake.tools == []
+
+
+@needs_opa
+def test_a_lookup_that_finds_nothing_with_no_stop_is_still_refused(verified, home, monkeypatch):
+    # A pin beside the two above: only a halt or a lane stop turns a lookup that found no address into a halted call.
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: None)
+    assert result.status == "refused" and result.reasons == ["cannot resolve 'juice-shop.lab.test' on the knight-lab network"]
+
+
+def test_a_name_off_the_lab_is_refused_before_the_claim_and_is_not_counted(verified, home, docker, monkeypatch):
+    # The refusal was decided once network_for named the egress network, yet it came after the claim and the call's
+    # start: it spent the plan's rank, so a retry read "already claimed", and it was an unmarked refusal, so the next
+    # renewal revoked the batch's credential for a limit of Knight's own.
+    from knight import decision, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run, "network_for", lambda target, box: run.guard.EGRESS_NETWORK)
+    cred = _credential(verified)
+    result = run.execute(dict(SCAN, tool="naabu", plan_sha256=doc["sha256"], rank=1), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == [OFF_LAB]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert _calls()[-1]["lookup_refused"] is True and json.loads(result.record.read_text())["lookup_refused"] is True
+    assert cred._refused_since_renewal() == 0
+    assert docker.calls == [] and docker.guard_events == []
+
+
+@needs_opa
+@pytest.mark.parametrize("version", ["24.0.7", "25.0.4", None, "podman"])
+def test_a_lab_name_is_looked_up_only_on_an_engine_whose_internal_networks_forward_nothing(verified, home, docker, monkeypatch, version):
+    # The resolve guard holds on the lab only because Docker Engine 25.0.5 and later stop an internal network from
+    # forwarding the host's resolvers out of the daemon's namespace (CVE-2024-29018). Only doctor checked the version,
+    # so on an older engine a mistyped lab name went to the host's upstream DNS, past every guard rule.
+    monkeypatch.setattr(run.container.Docker, "identity", lambda self: {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": version})
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    said = f"Docker Engine {version}" if version in ("24.0.7", "25.0.4") else "an engine that reports no Docker Engine version"
+    assert result.status == "refused" and result.reasons == [
+        f"the Docker daemon test at {dockerinfo.HOST} runs {said}; Knight looks a lab name up only on Docker Engine 26 or later, "
+        "whose internal networks forward no DNS from the host (CVE-2024-29018); upgrade Docker, or give the target's address"
+    ]
+    assert docker.calls == [] and docker.guard_events == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and _calls()[-1]["lookup_refused"] is True
+
+
+def test_a_lab_address_needs_no_lookup_and_runs_on_any_engine(verified, home, docker, monkeypatch):
+    # A pin, which passed before the fix as after it: the version matters only to Docker's resolver, which only a name
+    # lookup reaches, and a tool's guard drops it. The lab scope names the lab, so the gate lets its address through here.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.container.Docker, "identity", lambda self: {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "24.0.7"})
+    result = run.execute(dict(SCAN, target="172.18.0.2"), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert docker.resolve_guards == []

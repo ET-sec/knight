@@ -37,6 +37,8 @@ from knight import daemons, images, parse
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
 READY_SECONDS = 15
+# How long a guard's start, and the network check before a resolve guard, may take on the daemon.
+START_SECONDS = 60
 # Docker's resolver inside every container on a user-defined network, and the port a lookup asks it on.
 EMBEDDED_RESOLVER = "127.0.0.11"
 DNS_PORT = 53
@@ -99,7 +101,7 @@ def start(
         ensure_egress_network(daemon=daemon)
     if resolve:
         _internal(network, daemon=daemon)
-    proc = subprocess.run(
+    proc = _docker(
         daemon.argv(
             "run", "-d", "--rm", "--name", name,
             "--label", f"knight.run={run_id}",
@@ -113,7 +115,7 @@ def start(
             "--memory", "32m", "--pids-limit", "16",
             tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
         ),
-        capture_output=True, text=True, timeout=60, check=False, env=env,
+        env, "egress guard did not start", "docker run",
     )
     if proc.returncode != 0:
         raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
@@ -136,12 +138,26 @@ def _internal(network: str, *, daemon: daemons.Daemon) -> None:
     internal network (Moby 25.0.5 and later, the CVE-2024-29018 fix). A forward to a server set with Docker's `dns`
     option leaves from the container's namespace even there, and the resolve guard's DROP policy stops it.
     """
-    proc = subprocess.run(daemon.argv("network", "inspect", network, "--format", "{{.Internal}}"), capture_output=True, text=True, timeout=60, check=False, env=daemon.env())
+    proc = _docker(daemon.argv("network", "inspect", network, "--format", "{{.Internal}}"), daemon.env(), f"cannot tell whether {network!r} is an internal network", "docker network inspect")
     if proc.returncode != 0:
         lines = proc.stderr.strip().splitlines()
         raise GuardError(f"cannot tell whether {network!r} is an internal network: {parse.clean(lines[-1] if lines else '') or f'docker network inspect exited with {proc.returncode}'}")
     if proc.stdout.strip() != "true":
         raise GuardError(f"Docker's resolver alone is offered only on an internal network, where Docker forwards nothing; {network!r} is not internal, so Docker would forward names from outside the guard")
+
+
+def _docker(argv: list[str], env: dict[str, str], what: str, command: str) -> subprocess.CompletedProcess[str]:
+    """Run one docker command of a guard's start within START_SECONDS; a hang or a command line that cannot run is a GuardError.
+
+    Every caller turns a GuardError into a refusal with a record, so a daemon that stalls here never escapes a call
+    after its claim and its start.
+    """
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=START_SECONDS, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise GuardError(f"{what}: {command} did not finish in {START_SECONDS} seconds") from exc
+    except OSError as exc:
+        raise GuardError(f"{what}: {exc}") from exc
 
 
 def stop(name: str, *, daemon: daemons.Daemon) -> None:
@@ -152,10 +168,26 @@ def drop_all(engagement: str, *, daemon: daemons.Daemon) -> list[str]:
     """Tell every guard of the engagement on `daemon` to drop all traffic. Returns the guards told.
 
     Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, so a halt
-    can say it did not reach that daemon's guards instead of reading it as one with none.
+    can say it did not reach that daemon's guards instead of reading it as one with none, and
+    daemons.UnconfirmedError when a guard that still runs did not drop its traffic. The ids reach `docker exec`
+    only because they are shaped like container ids (daemons.running); exec is given no `--`.
     """
-    env = daemon.env()
-    ids = daemons.running(daemon, "--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard")
+    filters = ("--filter", f"label=knight.engagement={engagement}", "--filter", "label=knight.role=guard")
+    ids = daemons.running(daemon, *filters)
+    failed = {}
     for cid in ids:
-        subprocess.run(daemon.argv("exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop"), capture_output=True, timeout=10, check=False, env=env)
-    return ids
+        why = daemons.failure(daemon, "exec", cid, "/bin/sh", "/usr/local/bin/guard.sh", "drop")
+        if why is not None:
+            failed[cid] = why
+    dropped = [cid for cid in ids if cid not in failed]
+    if not failed:
+        return ids
+    # A guard removed meanwhile, because its tool finished, needs no drop: only one that still runs is an error.
+    try:
+        left = set(daemons.running(daemon, *filters))
+    except daemons.DaemonError:
+        left = set(failed)
+    still = [cid for cid in failed if cid in left]
+    if not still:
+        return dropped
+    raise daemons.UnconfirmedError(f"the Docker daemon {daemon.name} at {daemon.host} did not drop all traffic on the guards {', '.join(still)}: {failed[still[0]]}", dropped, still)

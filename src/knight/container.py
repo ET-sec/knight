@@ -37,7 +37,8 @@ run on.
 
 Once per call, after its images and before any claim, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
-the daemon reports, and whether it runs rootless. Docker reads that from one
+the daemon reports, whether it runs rootless, and its engine version, which
+decides whether a lab name may be looked up there. Docker reads that from one
 `docker info` with a time limit and a size cap, because knight-re's daemon
 answers in the words of a VM root Knight does not trust (decision 0020), and
 refuses an id that is not an engine id's letters, digits, colons and dashes,
@@ -152,7 +153,8 @@ class Backend(Protocol):
         ...
 
     def identity(self) -> dict[str, Any]:
-        """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, and `rootless`.
+        """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
+        and the Docker Engine `version` it reports, or None.
 
         Raises daemons.DaemonError when the daemon does not answer or answers with something Knight cannot record.
         """
@@ -182,7 +184,8 @@ class Backend(Protocol):
     def drop_guards(self, engagement: str) -> list[str]:
         """Tell every running guard of this engagement on this backend to drop all traffic; returns the guards told.
 
-        Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer.
+        Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, and
+        daemons.UnconfirmedError when a guard that still runs did not drop its traffic.
         """
         ...
 
@@ -190,7 +193,8 @@ class Backend(Protocol):
         """Kill every running container labelled with this engagement, or with this engagement and lane.
 
         Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer, so a
-        halt never reads a daemon it did not reach as one with nothing running.
+        halt never reads a daemon it did not reach as one with nothing running, and daemons.UnconfirmedError when
+        the daemon still lists a container it was told to kill.
         """
         ...
 
@@ -325,7 +329,7 @@ class Docker:
         found = info.get("ID")
         if not isinstance(found, str) or not DAEMON_ID.fullmatch(found):
             raise daemons.DaemonError(f"{where} reported an id Knight cannot record")
-        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info)}
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": found, "rootless": daemons.rootless_from_info(info), "version": daemons.engine_version(info)}
 
     def _kill(self, name: str) -> None:
         subprocess.run(self.daemon.argv("kill", name), capture_output=True, check=False, env=self.daemon.env())
@@ -377,10 +381,19 @@ class Docker:
         if lane is not None:
             filters += ["--filter", f"label=knight.lane={lane}"]
         ids = daemons.running(self.daemon, *filters)
-        if ids:
-            # `--` ends the options, so even an id that got past the check could never be read as a flag.
-            try:
-                subprocess.run(self.daemon.argv("kill", "--", *ids), capture_output=True, timeout=daemons.PS_SECONDS, check=False, env=self.daemon.env())
-            except subprocess.TimeoutExpired as exc:
-                raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: docker kill did not finish in {daemons.PS_SECONDS} seconds") from exc
-        return ids
+        if not ids:
+            return ids
+        # `--` ends the options, so even an id that got past the check could never be read as a flag.
+        failed = daemons.failure(self.daemon, "kill", "--", *ids)
+        if failed is None:
+            return ids
+        # docker kill fails as a whole when one id fails, and an id fails when its container exited meanwhile, so what
+        # the daemon lists now decides; one that cannot say leaves every id unconfirmed.
+        try:
+            left = set(daemons.running(self.daemon, *filters))
+        except daemons.DaemonError as exc:
+            left, failed = set(ids), f"{failed}; listing them again: {exc}"
+        still = [cid for cid in ids if cid in left]
+        if not still:
+            return ids
+        raise daemons.UnconfirmedError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not kill {', '.join(still)}: {failed}", [cid for cid in ids if cid not in left], still)

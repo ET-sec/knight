@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -25,7 +24,7 @@ from knight.gate import repo_root
 OK, WARN, FAIL = "ok", "warn", "fail"
 # Docker Engine (Moby) 26 carries the CVE-2024-29018 fix: an internal network, which the lab is, no longer
 # forwards a container's DNS out through the daemon's host side.
-MOBY_FLOOR = 26
+MOBY_FLOOR = daemons.MOBY_FLOOR
 
 
 @dataclass(frozen=True)
@@ -88,8 +87,8 @@ def docker(daemon: daemons.Daemon | None = None) -> Check:
         return Check("docker", FAIL, f"the Docker daemon {daemon.name} at {daemon.host} is not answering; start it and run doctor again")
     version = str(json.loads(proc.stdout).get("ServerVersion", "unknown"))
     where = f"server {version} on {daemon.name} at {daemon.host}"
-    major = re.match(r"(\d+)\.", version)
-    if major is None or int(major.group(1)) < MOBY_FLOOR:
+    major = daemons.engine_major(version)
+    if major is None or major < MOBY_FLOOR:
         return Check("docker", FAIL, f"{where}; Knight needs Docker Engine {MOBY_FLOOR} or later, whose internal networks forward no DNS from the host (CVE-2024-29018)")
     if not pinned:
         return Check("docker", WARN, f"{where}, the docker command line's current context; add [docker] context = \"{daemon.name}\" to {daemons.config_path()} so every shell reaches this daemon")

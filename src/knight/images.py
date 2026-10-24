@@ -64,7 +64,7 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> st
 
     Raises daemons.DaemonError when no docker command line can be found.
     """
-    if daemon.name == daemons.KNIGHT_RE:
+    if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
         raise ImageError("image builds on knight-re wait for the bake path (slice 3.6); docs/runtime.md section 7")
     full = source_sha256(name, root)

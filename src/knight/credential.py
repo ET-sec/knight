@@ -7,7 +7,9 @@ halted, and the run has made no refused call since the last renewal. A
 refused osint lookup counts as a refused call. A refusal at a flagged decoy
 only stops its lane, as dispatch.py says, so it is not counted, and neither
 is a refusal that only follows a stopped lane, a stopped run, a lost plan
-claim or a source that answered 403 or 429. Any failed check revokes it,
+claim or a source that answered 403 or 429, nor a name Knight would not
+look up (one off the lab, or a lab name on a Docker Engine too old for a
+guarded lookup). Any failed check revokes it,
 and workers start no further calls. Every issue, renewal and revocation
 goes into the audit chain. A halt revokes at once, because a credential
 checks the halt file every time it is used, and so does the end of the
@@ -110,9 +112,9 @@ class RunCredential:
             if e["kind"] in ("call", "osint_query")
             and e["data"].get("run_id") in self.run_ids
             and e["data"].get("status") == "refused"
-            # A plan's bookkeeping refused it, a decoy stopped its lane, or it only follows a stopped lane, run or
-            # source (a 403 or 429 from the source itself): that stop already answered it, and no target caused it here.
-            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped"))
+            # A plan's bookkeeping refused it, a decoy stopped its lane, it only follows a stopped lane, run or source (a
+            # 403 or 429 from the source itself), or Knight would not look its name up: no target caused it here.
+            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused"))
             and e["time"] >= since
         )
 

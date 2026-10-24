@@ -266,6 +266,40 @@ def test_a_resolve_guard_that_cannot_read_its_network_does_not_start(fake):
     assert not any(dockerargv.sub(c) == "run" for c in f.calls)
 
 
+# --- A daemon that hangs at a guard's start is a guard error ---------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.parametrize(("hung", "resolve", "why"), [
+    (["network", "inspect", "knight-lab", "--format", "{{.Internal}}"], True, "cannot tell whether 'knight-lab' is an internal network: docker network inspect did not finish in 60 seconds"),
+    (["run"], True, "egress guard did not start: docker run did not finish in 60 seconds"),
+    (["run"], False, "egress guard did not start: docker run did not finish in 60 seconds"),
+])
+def test_a_daemon_that_hangs_while_a_guard_starts_is_a_guard_error(fake, monkeypatch, hung, resolve, why):
+    # Both commands ran with a 60 second limit and let subprocess.TimeoutExpired out, which every caller's except
+    # missed: the call escaped run.execute or osint.execute after its claim and its start, with no record and an open
+    # claim that kept planning refused, and a single `knight run --call` ended in a traceback.
+    f = fake()
+
+    def hangs(cmd, **kwargs):
+        args = dockerargv.args(cmd)
+        if args == hung or (hung == ["run"] and args[0] == "run"):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        return f(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", hangs)
+    address = guard.EMBEDDED_RESOLVER if resolve else "172.18.0.2"
+    with pytest.raises(guard.GuardError, match=rf"^{re.escape(why)}$"):
+        guard.start(address, "knight-lab", "g", "r1", "lab-001", "scout", resolve=resolve, daemon=daemons.lanes())
+
+
+def test_a_docker_command_line_that_cannot_be_run_at_a_guards_start_is_a_guard_error(fake, monkeypatch):
+    fake()
+    monkeypatch.setattr(guard.subprocess, "run", lambda cmd, **k: (_ for _ in ()).throw(PermissionError(13, "Permission denied")))
+    with pytest.raises(guard.GuardError, match=r"^cannot tell whether 'knight-lab' is an internal network: \[Errno 13\] Permission denied$"):
+        guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes())
+
+
 @pytest.mark.parametrize(("address", "port", "why"), [
     ("127.0.0.11", 53, "a resolve guard opens Docker's resolver alone and takes no port"),
     ("1.1.1.1", None, "a resolve guard opens only Docker's resolver '127.0.0.11', not '1.1.1.1'"),

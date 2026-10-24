@@ -19,7 +19,12 @@ Two daemons can be named:
   as a docker command typed in that shell would pick it, and doctor warns.
 - knight-re, the VM artifact calls run in (decision 0020), is never
   configured: its socket is the one Lima forwards into the instance folder
-  under the LIMA_HOME confine.py reads.
+  under the LIMA_HOME confine.py reads. A daemon is knight-re by that socket,
+  however a context spells its path, and not only by its name: a lanes
+  context that reaches it (Lima's docker template suggests one named
+  lima-knight-re) is refused, since the lanes, their images and the lab
+  never run there, and any Daemon at that socket gets knight-re's
+  environment and no image build.
 
 `--host` and not `--context`: knight-re's commands carry a DOCKER_CONFIG
 with one placeholder auth and nothing else (decision 0020 point 4), which
@@ -37,7 +42,9 @@ builder. knight-re's commands run with confine.docker_env() alone.
 
 `running` is the one `docker ps` a halt, a lane stop and a guard drop read:
 a daemon that does not answer raises instead of listing nothing, and only
-words shaped like a container id come back, whatever the daemon printed.
+words shaped like a container id come back, whatever the daemon printed, up
+to MAX_IDS of them. A kill or a guard drop the daemon does not confirm
+raises UnconfirmedError, naming what it still lists.
 """
 
 from __future__ import annotations
@@ -62,12 +69,30 @@ SCRUBBED = ("DOCKER_", "BUILDX_", "BUILDKIT_", "COMPOSE_")
 KEPT = frozenset({"DOCKER_CONFIG"})
 INSPECT_SECONDS = 10
 PS_SECONDS = 10
+# The most containers one daemon may list for one engagement, and the most of its docker ps reply Knight reads: a
+# solo run starts at most 32 workers, each with a guard and a container, and a daemon VM root controls can list
+# any number, each costing a halt a docker exec.
+MAX_IDS = 256
+MAX_PS = 64 * 1024
 # A container id as `docker ps -q` prints it (12 hexadecimal characters) up to the full 64.
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+# The oldest Docker Engine whose internal networks forward no DNS from the host (CVE-2024-29018, fixed in 25.0.5 and 26).
+MOBY_FLOOR = 26
+# A server version as docker info reports one; anything else from a daemon is not kept.
+ENGINE_VERSION = re.compile(r"[0-9A-Za-z.+~-]{1,64}")
 
 
 class DaemonError(Exception):
     """No usable Docker daemon is named for this work, or the docker command line is missing."""
+
+
+class UnconfirmedError(DaemonError):
+    """A daemon answered, but Knight could not confirm it killed the containers or dropped the guards it was told to."""
+
+    def __init__(self, message: str, done: list[str], left: list[str]) -> None:
+        super().__init__(message)
+        # `done`: the ids confirmed killed or dropped; `left`: the ones the daemon still lists, or could not be asked about.
+        self.done, self.left = done, left
 
 
 @dataclass(frozen=True)
@@ -85,9 +110,15 @@ class Daemon:
         """The docker binary, this daemon's `--host`, then the subcommand and its arguments: the flag always comes first."""
         return [docker(), "--host", self.host, *args]
 
+    @property
+    def on_knight_re(self) -> bool:
+        """Whether this is knight-re's daemon, by its name or by its socket, asked each time since the socket comes and goes."""
+        return self.name == KNIGHT_RE or is_knight_re(self.host)
+
     def env(self) -> dict[str, str]:
         """The environment every command to this daemon runs with; the shell's Docker variables never reach one."""
-        if self.name == KNIGHT_RE:
+        if self.on_knight_re:
+            # Keyed on the socket too: a daemon VM root controls never gets the operator's DOCKER_CONFIG, whatever named it.
             return confine.docker_env()
         return lanes_env()
 
@@ -149,8 +180,12 @@ def lanes(path: Path | None = None) -> Daemon:
     path = path or config_path()
     name = context_name(path)
     if name is None:
-        return _inspect(None, dict(os.environ), f"{path} names no [docker] context, and the docker command line's current context cannot be read")
-    return _inspect(name, lanes_env(), f"cannot read docker context {name!r} named in {path}")
+        found = _inspect(None, dict(os.environ), f"{path} names no [docker] context, and the docker command line's current context cannot be read")
+    else:
+        found = _inspect(name, lanes_env(), f"cannot read docker context {name!r} named in {path}")
+    if found.on_knight_re:
+        raise DaemonError(f"docker context {found.name!r} reaches knight-re's daemon at {found.host}; the lanes, their images and the lab never run on knight-re (decision 0020), so name the lanes daemon's context in [docker] context in {path}")
+    return found
 
 
 def _inspect(name: str | None, env: dict[str, str], failure: str) -> Daemon:
@@ -186,12 +221,25 @@ def rootless_from_info(info: object) -> bool:
     return isinstance(options, list) and any(isinstance(o, str) and "name=rootless" in o.split(",") for o in options)
 
 
+def engine_version(info: object) -> str | None:
+    """The ServerVersion a `docker info --format {{json .}}` reply gives, or None when it gives none Knight would print."""
+    found = info.get("ServerVersion") if isinstance(info, dict) else None
+    return found if isinstance(found, str) and ENGINE_VERSION.fullmatch(found) else None
+
+
+def engine_major(version: object) -> int | None:
+    """The major number of a Docker Engine version, the one reading doctor and the run loop share; None when there is none."""
+    found = re.match(r"(\d+)\.", version) if isinstance(version, str) else None
+    return int(found.group(1)) if found else None
+
+
 def running(daemon: Daemon, *filters: str) -> list[str]:
     """The ids of the running containers on `daemon` that `filters` match, from one `docker ps -q`.
 
     Raises DaemonError when the daemon does not answer, so a daemon that is down never reads as one with nothing
     running. Only words shaped like a container id are kept: a daemon VM root controls can answer `--signal=0`, and
-    an id handed on to `docker kill` or `docker exec` must never read as a flag (decision 0020).
+    an id handed on to `docker kill` or `docker exec` must never read as a flag (decision 0020). A reply over MAX_PS
+    bytes or MAX_IDS ids is not believed, since each id costs a halt a docker command of its own.
     """
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     try:
@@ -204,10 +252,54 @@ def running(daemon: Daemon, *filters: str) -> list[str]:
         lines = proc.stderr.strip().splitlines()
         # Control characters from a daemon's error never reach a record, the chain or the terminal.
         raise DaemonError(f"{where} did not answer: {(parse.clean(lines[-1]) if lines else None) or f'docker ps exited with {proc.returncode}'}")
-    return [word for word in proc.stdout.split() if CONTAINER_ID.fullmatch(word)]
+    # docker ps decodes the daemon's whole reply before it prints a line, so its output is read whole and checked here.
+    if len(proc.stdout) > MAX_PS:
+        raise DaemonError(f"{where} answered docker ps with more than {MAX_PS} bytes, so Knight acts on none of it")
+    ids = [word for word in proc.stdout.split() if CONTAINER_ID.fullmatch(word)]
+    if len(ids) > MAX_IDS:
+        raise DaemonError(f"{where} listed {len(ids)} running containers, more than the {MAX_IDS} Knight acts on, so it acts on none of them")
+    return ids
+
+
+def failure(daemon: Daemon, *args: str) -> str | None:
+    """Run one docker command of a halt, a lane stop or a guard drop on `daemon`: None when it exited 0, else why it failed.
+
+    Its exit code is read, so a kill or a drop the daemon refused never reads as done.
+    """
+    command = f"docker {args[0]}"
+    try:
+        proc = subprocess.run(daemon.argv(*args), capture_output=True, text=True, errors="replace", timeout=PS_SECONDS, check=False, env=daemon.env())
+    except subprocess.TimeoutExpired:
+        return f"{command} did not finish in {PS_SECONDS} seconds"
+    except OSError as exc:
+        return str(exc)
+    if proc.returncode == 0:
+        return None
+    lines = proc.stderr.strip().splitlines()
+    # Control characters from a daemon's error never reach a record, the chain or the terminal.
+    return (parse.clean(lines[-1]) if lines else None) or f"{command} exited with {proc.returncode}"
+
+
+def knight_re_socket() -> Path:
+    """Where Lima forwards knight-re's docker socket, under the one LIMA_HOME confine.py reads."""
+    return confine.lima_home() / KNIGHT_RE / "sock" / "docker.sock"
+
+
+def is_knight_re(host: str) -> bool:
+    """Whether `host` is knight-re's socket however it is spelt: the same file when both exist, else the same resolved path."""
+    if not host.startswith("unix://"):
+        return False
+    path, sock = host.removeprefix("unix://"), knight_re_socket()
+    try:
+        if os.path.samefile(path, sock):
+            return True
+    except OSError:
+        # One of the two is not there; the paths are compared as written once links are followed.
+        pass
+    return os.path.realpath(path) == os.path.realpath(sock)
 
 
 def knight_re() -> Daemon | None:
     """knight-re's daemon, at the socket Lima forwards into its instance folder, or None when that socket is not there."""
-    sock = confine.lima_home() / KNIGHT_RE / "sock" / "docker.sock"
+    sock = knight_re_socket()
     return Daemon(KNIGHT_RE, f"unix://{sock}") if sock.exists() else None

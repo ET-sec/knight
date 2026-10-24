@@ -119,15 +119,24 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
     closes once a `halt_incomplete` reports it. With `sha256`, only claims of
     that plan hash.
     """
+    def key(a: Any, b: Any) -> tuple[Any, Any] | None:
+        # A claim is keyed by its plan entry and rank, both whole numbers when Knight wrote them; a halt reads chains
+        # that did not verify, where a list there would make the key unhashable, so such a pair matches nothing.
+        return (a, b) if all(v is None or isinstance(v, (int, str)) for v in (a, b)) else None
+
     open_: dict[tuple[Any, Any], dict[str, Any]] = {}
     for e in entries:
         kind = e.get("kind")
         data = e.get("data") if isinstance(e.get("data"), dict) else {}
         ref = data.get("plan") if isinstance(data.get("plan"), dict) else {}
         if kind == CLAIM and (sha256 is None or data.get("plan_sha256") == sha256):
-            open_[(data.get("plan_entry"), data.get("rank"))] = e
+            claimed = key(data.get("plan_entry"), data.get("rank"))
+            if claimed is not None:
+                open_[claimed] = e
         elif kind == "call" and "entry" in ref:
-            open_.pop((ref.get("entry"), ref.get("rank")), None)
+            finished = key(ref.get("entry"), ref.get("rank"))
+            if finished is not None:
+                open_.pop(finished, None)
         elif kind == "halt":
             open_ = {k: c for k, c in open_.items() if not audit.reached_by(data, c["data"].get("daemon") if isinstance(c.get("data"), dict) else None)}
         elif kind == audit.HALT_INCOMPLETE:
@@ -179,8 +188,11 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
     def unchanged(entries: list[dict[str, Any]]) -> str | None:
         running = open_claims(entries)
         if running:
-            # A job still running is not yet a fact, so a plan made now would propose it again.
-            return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt, then plan again"
+            # A job still running is not yet a fact, so a plan made now would propose it again. A halt closes the claim
+            # only once it reaches the daemon the claim recorded, so the refusal names that daemon when there is one.
+            recorded = running[0]["data"].get("daemon")
+            at = f" ({recorded['name']} at {recorded['host']})" if isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host")) else ""
+            return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
         try:
             moved = _moved(entries, head)
         except DecisionError as exc:

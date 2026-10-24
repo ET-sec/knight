@@ -1600,29 +1600,44 @@ def test_every_lookup_records_the_daemon_its_fetcher_ran_on(signed, box):
 def test_a_lookup_whose_daemon_does_not_answer_fails_before_the_wait_with_its_query_recorded(signed, box, real_identity, monkeypatch):
     # Nothing asked the daemon before the rate wait, so a lookup waited out its source's interval and only then
     # found no daemon behind the socket, at its guard, with no word of which daemon that was.
+    # The first lookup of a fresh home owes no wait, so `sleeps == []` held wherever the question sat.
+    # One lookup stamps crt.sh first, so the one under test owes its 12 second wait and would show it.
+    monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon")))
+    box.outputs = [crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    lock = run.knight_home() / "osint-locks" / "crtsh.lock"
+    stamped = lock.read_text()
     cannot = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the docker daemon running?"
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(b"", f"{cannot}\n".encode(), 1))
-    box.outputs = [crtsh_reply()]
     result = go(box, call(), verified(signed))
     why = f"the Docker daemon test at {dockerinfo.HOST} did not answer: {cannot}"
     assert result.status == "failed" and result.reasons == [why]
     q = entries(osint.QUERY)[-1]
     assert q["status"] == "failed" and q["reasons"] == [why] and q["sent"] is False and "daemon" not in q
-    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+    # No wait, no guard and no fetch beyond the first lookup's, and the source lock stamps no second send.
+    assert len(box.cmds) == 1 and len(box.guards) == 2 and box.sleeps == [] and lock.read_text() == stamped
 
 
 def test_exploit_class_osint_work_needs_a_rootless_runtime(signed, box, exploit_source, monkeypatch):
     # osint never asked the runtime, so a source that became exploit class would run on a rootful daemon with no
     # refusal and no override on record (decision 0007). It follows run's rule, with no override for a lookup.
-    box.outputs = [crtsh_reply()]
+    # A first lookup owes no wait, so the refusal is checked on a source a rootless run stamped first.
+    rootless = {**DAEMON, "rootless": True, "version": "28.5.1"}
+    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: rootless)
+    box.outputs = [crtsh_reply(), crtsh_reply()]
+    assert go(box, call(run_id="r0"), verified(signed)).status == "done"
+    lock = run.knight_home() / "osint-locks" / "crtsh.lock"
+    stamped = lock.read_text()
+    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: {**rootless, "rootless": False})
     result = go(box, call(), verified(signed))
     assert result.status == "refused" and result.reasons == [ROOTFUL]
-    assert box.cmds == [] and box.guards == [] and box.sleeps == []
+    assert len(box.cmds) == 1 and len(box.guards) == 2 and box.sleeps == [] and lock.read_text() == stamped
     q = entries(osint.QUERY)[-1]
     assert q["status"] == "refused" and q["sent"] is False and q.get("daemon") == DAEMON
-    # The same lookup on a daemon that reports rootless runs.
-    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: {**DAEMON, "rootless": True})
+    # The same lookup on a daemon that reports rootless runs, after its wait.
+    monkeypatch.setattr(osint.container.Docker, "identity", lambda self: rootless)
     assert go(box, call(), verified(signed)).status == "done"
+    assert len(box.sleeps) == 1
 
 
 @needs_opa

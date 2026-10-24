@@ -335,6 +335,62 @@ def test_an_image_build_on_knight_re_is_refused_until_the_bake_path(monkeypatch)
         images.ensure("guard", daemon=daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock"))
 
 
+# --- knight-re is known by its socket, not only by its name -------------------
+# Each test below failed before its fix.
+
+
+@pytest.fixture
+def re_socket(monkeypatch, tmp_path):
+    """knight-re's forwarded socket under a LIMA_HOME of the test's own, and a second spelling of the same path."""
+    monkeypatch.setenv("LIMA_HOME", str(tmp_path / "vms"))
+    sock = tmp_path / "vms" / "knight-re" / "sock" / "docker.sock"
+    sock.parent.mkdir(parents=True)
+    sock.touch()
+    (tmp_path / "alias").symlink_to(tmp_path / "vms")
+    return sock, tmp_path / "alias" / "knight-re" / "sock" / "docker.sock"
+
+
+@pytest.mark.parametrize("spelling", ["same", "alias"])
+@pytest.mark.parametrize("named", [True, False])
+def test_a_lanes_context_that_reaches_knight_res_socket_is_refused(operator, re_socket, spelling, named):
+    # Lima suggests a context such as lima-knight-re for its docker template. With it current, or named in knight.toml,
+    # the lanes daemon was knight-re under another name: every call, build and halt went to the daemon VM root
+    # controls with the operator's DOCKER_CONFIG and its credential helper, and builds were not refused there.
+    sock = re_socket[0] if spelling == "same" else re_socket[1]
+    operator('[docker]\ncontext = "lima-knight-re"\n' if named else None, Inspect("lima-knight-re", f"unix://{sock}"))
+    with pytest.raises(daemons.DaemonError, match=r"^docker context 'lima-knight-re' reaches knight-re's daemon at unix://.*docker\.sock; the lanes, their images and the lab never run on knight-re \(decision 0020\), so name the lanes daemon's context in \[docker\] context in .*knight\.toml$"):
+        daemons.lanes()
+
+
+def test_a_daemon_at_knight_res_socket_is_knight_re_whatever_its_name(re_socket, monkeypatch):
+    # A recorded daemon, or one built any other way, at knight-re's socket ran with the lanes environment and could
+    # build there, because only the name "knight-re" was recognised.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    for sock in re_socket:
+        other = daemons.Daemon("lima-knight-re", f"unix://{sock}")
+        assert other.on_knight_re and other.env() == confine.docker_env()
+        with pytest.raises(images.ImageError, match=r"^image builds on knight-re wait for the bake path"):
+            images.ensure("guard", daemon=other)
+    assert not daemons.Daemon("desktop-linux", "unix:///run/knight-test/desktop.sock").on_knight_re
+
+
+def test_a_sweep_reaches_knight_res_socket_as_knight_re_whatever_named_it_first(re_socket, monkeypatch, real_knight_re, real_sweep):
+    # The sweep kept the first Daemon it met for a socket, and it meets the lanes daemon first, so a lanes daemon at
+    # knight-re's socket (one named before lanes() refused it, here patched in as conftest patches the test daemon)
+    # stood in for knight-re and dialled it with the lanes environment. knight_re() now wins its socket.
+    host = f"unix://{re_socket[0]}"
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: daemons.Daemon("lima-knight-re", host))
+    seen = []
+
+    def backend(daemon=None):
+        seen.append(daemon)
+        raise daemons.DaemonError("not dialled in this test")
+
+    monkeypatch.setattr(container, "backend", backend)
+    audit.sweep("lab-001", entries=[])
+    assert [d.name for d in seen if d.host == host] == ["knight-re"]
+
+
 # --- a daemon Knight cannot name refuses the work --------------------------------------------
 
 

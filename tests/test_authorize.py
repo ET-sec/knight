@@ -540,6 +540,23 @@ def test_a_record_deleted_during_a_long_run_stops_it_once_the_answer_is_due(monk
     assert revoked[0]["data"]["containers_killed"] == ["c1"]
 
 
+def test_a_revoked_proof_records_the_daemons_its_kill_did_not_reach(monkeypatch):
+    # Failed before its fix: the kill after a proof stopped holding recorded only the ids it killed,
+    # so a daemon that did not answer read as one with nothing running.
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: audit.Killed(["c1"], ["the Docker daemon knight-re at unix:///x/docker.sock did not answer: gone"]))
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    prover = world.prover()
+    prover.attach(sc, "app.example.test")
+    world.records = {}
+    world.publish()
+    world.clock[0] += prover.recheck_after
+    with pytest.raises(authorize.AuthorizationError):
+        prover.recheck(sc)
+    (revoked,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "authorization_revoked"]
+    assert revoked["containers_killed"] == ["c1"] and revoked["kill_error"] == "the Docker daemon knight-re at unix:///x/docker.sock did not answer: gone"
+
+
 def test_a_call_that_notices_the_deleted_record_first_still_stops_the_run(monkeypatch):
     # Whichever notices first, a call or the credential's check, kills the containers and records the revocation.
     killed = []

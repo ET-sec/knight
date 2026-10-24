@@ -114,7 +114,7 @@ def test_identity_asks_its_own_daemon_and_reads_its_id_and_runtime(real_identity
     monkeypatch.setattr(subprocess, "Popen", info)
     monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
     box = container.Docker(daemons.lanes())
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False}
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": dockerinfo.ENGINE_ID, "rootless": False, "version": "28.5.1"}
     assert info.calls == [(dockerinfo.ARGV, daemons.lanes().env())]
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTLESS)))
     assert box.identity()["rootless"] is True
@@ -174,11 +174,11 @@ def test_a_reply_knight_cannot_read_is_refused_and_read_only_to_its_cap(real_ide
 
 
 def test_both_backends_describe_their_daemon_in_one_shape(backend, real_identity, monkeypatch):
-    # The run loop and the osint lane record name, host and id and judge rootless from the same four keys, whichever
-    # backend runs the call.
+    # The run loop and the osint lane record name, host and id and judge rootless and the engine version from the same
+    # five keys, whichever backend runs the call.
     box, _, _ = backend
     monkeypatch.setattr(subprocess, "Popen", dockerinfo.Info(dockerinfo.reply("test-daemon")))
-    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False}
+    assert box.identity() == {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
 
 
 def test_both_backends_refuse_a_daemon_that_does_not_answer_in_the_same_words(backend, real_identity, monkeypatch):

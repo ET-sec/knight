@@ -13,9 +13,10 @@ instead of the docker argv positions that happened to carry them.
 Every container it starts carries the labels Docker's would, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
 one there already running, for a test of what a halt finds. It answers who
-its daemon is as conftest's test daemon does (rootful, id `test-daemon`),
-or, with `down` set, refuses that question, a kill and a guard drop in the
-words container.Docker uses for a daemon that does not answer. A tool run it
+its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
+Docker Engine 28.5.1), or, with `down` set, refuses that question, a kill
+and a guard drop in the words container.Docker uses for a daemon that does
+not answer. A tool run it
 has no answer for fails the test instead of getting a reply made up for it.
 
 `install` puts it behind container.backend, for a call's own backend and for
@@ -95,8 +96,8 @@ class FakeBackend:
     that answers its tool run. `on_tool`, when set, is called while each container runs, so a test can halt
     or stop a lane mid tool; a container killed meanwhile exits 137, as one Docker killed does. `hang` says
     which runs never finish: the fake kills that tool by name at its timeout and raises the RunError
-    Docker.run raises. `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`
-    and `rootless` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
+    Docker.run raises. `subnets` are the lab network's, as the daemon would report them. `daemon`, `daemon_id`,
+    `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why it does not answer.
     """
 
     def __init__(
@@ -108,12 +109,13 @@ class FakeBackend:
         daemon_id: str = "test-daemon",
         rootless: bool = False,
         down: str | None = None,
+        version: str | None = "28.5.1",
     ) -> None:
         self.names = dict(names or {})
         self.default_address = default_address
         self.subnets = [ipaddress.ip_network(s) for s in subnets or []]
         self.daemon = daemon or daemons.Daemon("test", "unix:///knight-test/docker.sock")
-        self.daemon_id, self.rootless, self.down = daemon_id, rootless, down
+        self.daemon_id, self.rootless, self.down, self.version = daemon_id, rootless, down, version
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
@@ -147,7 +149,7 @@ class FakeBackend:
     def identity(self) -> dict[str, Any]:
         if self.down is not None:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {self.down}")
-        return {"name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless}
+        return {"name": self.daemon.name, "host": self.daemon.host, "id": self.daemon_id, "rootless": self.rootless, "version": self.version}
 
     def run(
         self,

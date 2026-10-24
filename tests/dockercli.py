@@ -41,10 +41,15 @@ _ids = itertools.count(0xC0FFEE000000)
 
 
 class Engine:
-    """One Docker engine at one socket: its id, whether it answers, and its running containers by id with their labels."""
+    """One Docker engine at one socket: its id, whether it answers, and its running containers by id with their labels.
 
-    def __init__(self, host: str, engine_id: str, up: bool = True) -> None:
+    `kill_fails` and `exec_fails` are the error a `docker kill` or a `docker exec` ends with (exit 1), as a daemon whose
+    signals are denied answers; with `kill_still_kills` the containers die anyway, as when one of them had exited.
+    """
+
+    def __init__(self, host: str, engine_id: str, up: bool = True, kill_fails: str | None = None, kill_still_kills: bool = False, exec_fails: str | None = None) -> None:
         self.host, self.id, self.up = host, engine_id, up
+        self.kill_fails, self.kill_still_kills, self.exec_fails = kill_fails, kill_still_kills, exec_fails
         self.running: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
         self.dropped: list[str] = []
@@ -127,11 +132,14 @@ class DockerCLI:
             found = [cid for cid, labels in engine.running.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
             return 0, "".join(f"{cid}\n" for cid in found), ""
         if sub == "kill":
-            for cid in [a for a in rest if a != "--"]:
-                if engine.running.pop(cid, None) is not None:
-                    engine.killed.append(cid)
-            return 0, "", ""
+            if engine.kill_fails is None or engine.kill_still_kills:
+                for cid in [a for a in rest if a != "--"]:
+                    if engine.running.pop(cid, None) is not None:
+                        engine.killed.append(cid)
+            return (0, "", "") if engine.kill_fails is None else (1, "", f"{engine.kill_fails}\n")
         if sub == "exec":
+            if engine.exec_fails is not None:
+                return 1, "", f"{engine.exec_fails}\n"
             target = [a for a in rest if a != "--"][0]
             if target in engine.running and rest[-1] == "drop":
                 engine.dropped.append(target)

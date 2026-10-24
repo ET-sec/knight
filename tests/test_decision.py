@@ -573,6 +573,16 @@ def test_a_halt_that_did_not_reach_a_claims_daemon_leaves_the_claim_open(home):
     assert [c["data"]["rank"] for c in decision.open_claims(audit.read("lab-001"))] == [1]
 
 
+def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_daemon(home, tmp_path, keys, capsys):
+    # Failed before its fix: the refusal still said "or halt", but a halt closes a claim only when it
+    # reaches the claim's daemon, so an operator whose daemon did not answer halted again and again to no effect.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]), daemon=DAEMON)
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    err = capsys.readouterr().err
+    assert f"claimed work is still running (entry 1); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
+
+
 def test_a_call_started_entry_is_its_own_plans_work(home, tmp_path, keys, capsys):
     # A batch's own call starts are the plan's work, like its claims and its calls: counted as new facts, the first
     # start would make the plan stale for every later rank of the same batch.

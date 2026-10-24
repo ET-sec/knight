@@ -28,11 +28,16 @@ command that slipped past a fake reaches no daemon at all, and knight-re is
 absent. A test of how the daemons are named asks for `real_lanes` or
 `real_knight_re`. Every call asks its daemon who it is (container.Docker's
 `identity`, a `docker info`); the test daemon answers with TEST_IDENTITY, a
-rootful daemon with the id `test-daemon`, without a docker command, so a
-fake docker command line never sees the question. A test of how the answer
+rootful Docker Engine 28 daemon with the id `test-daemon`, without a docker
+command, so a fake docker command line never sees the question. A test of
+how the answer
 is read asks for `real_identity`, and exploit or capture class work asks for
-`rootless_daemon`. Live tests (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1)
-reach their daemon on purpose, so every guard here stands aside for them.
+`rootless_daemon`. A live test reaches its daemon on purpose, so in a live
+session (KNIGHT_LAB_TESTS=1 or KNIGHT_RE_TESTS=1) every guard here stands
+aside for it, and only for it: a test is live when its own or its module's
+skipif marker opts in with `KNIGHT_LAB_TESTS=1` or `KNIGHT_RE_TESTS=1`, as
+every live test's does. The CI lab job runs whole files in a live session,
+and their unit tests keep the test daemon and the halt stubs there too.
 """
 
 import os
@@ -54,8 +59,17 @@ REAL_KNIGHT_RE = daemons.knight_re
 REAL_IDENTITY = container.Docker.identity
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
-TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False}
-LIVE = os.environ.get("KNIGHT_LAB_TESTS") == "1" or os.environ.get("KNIGHT_RE_TESTS") == "1"
+TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
+LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS")
+LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
+
+
+def live_test(node) -> bool:
+    """Whether this test reaches a daemon on purpose: a live session, and a skipif marker of its own or its module's that opts in.
+
+    Read per test, never per session, so a unit test in a file that also holds live tests keeps every guard below.
+    """
+    return LIVE and any(any(f"{name}=1" in str(m.kwargs.get("reason", "")) for name in LIVE_SWITCHES) for m in node.iter_markers("skipif"))
 
 
 def _no_network(method, url, headers, body, timeout):
@@ -82,8 +96,8 @@ def _no_model_calls(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_daemon_reached(monkeypatch):
-    if LIVE:
+def _no_daemon_reached(request, monkeypatch):
+    if live_test(request.node):
         return
     monkeypatch.setattr(audit, "stop_containers", _unstubbed("audit", "stop_containers"))
     monkeypatch.setattr(audit, "sweep", _unstubbed("audit", "sweep"))
@@ -91,8 +105,8 @@ def _no_daemon_reached(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _test_daemon(monkeypatch):
-    if LIVE:
+def _test_daemon(request, monkeypatch):
+    if live_test(request.node):
         return
     monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
     monkeypatch.setattr(daemons, "knight_re", lambda: None)

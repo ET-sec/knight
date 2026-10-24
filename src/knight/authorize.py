@@ -459,7 +459,8 @@ class Prover:
                 # No new calls start: the run credential every worker checks is revoked first.
                 self.on_revoke(why)
             killed = audit.stop_containers(engagement)
-            audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": killed})
+            # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
+            audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None})
         return result
 
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
