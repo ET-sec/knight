@@ -62,9 +62,10 @@ resolver's answer. The call connects over IPv4 alone until slice 3.7, so a
 name with only IPv6 addresses is refused as untested in that family, with
 its addresses recorded. `screen` then matches every address any resolver
 returned, every IPv4 address an AAAA answer carries and every alias against
-the scope's exclusions and decoys, and refuses addresses no target off the
-lab can be, Knight's own networks and private or special-use answers no
-scope range covers. Address facts come from addresses.py.
+the scope's exclusions and decoys, whether or not the call's family has a
+pick, and refuses agreed addresses no target off the lab can be, inside
+Knight's own networks, or private or special-use with no scope range
+covering them. Address facts come from addresses.py.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH),
@@ -155,6 +156,8 @@ OPEN_TLDS = ("test", "example")
 # Why a target's IPv6 family is looked up, screened and recorded, but never connected to, in this version.
 UNTESTED_V6 = "knight-egress carries IPv4 only until slice 3.7"
 FAMILY_TYPES = {4: "A", 6: "AAAA"}
+# The scope lists every answer is matched against, in order, whether a match stops the lane, and how a refusal ends.
+TRIPWIRES = (("flagged_decoys", True, "which the scope flags as a decoy, lane stops"), ("excluded", False, "which the scope excludes"))
 # Where this machine's read-only interface commands are looked for, and how long one may take.
 HOST_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 HOST_SECONDS = 10
@@ -591,6 +594,7 @@ class Prover:
             reason = f"cannot look up {target!r}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items())
         if sent and not errors:
             found.families = _families(target, answers, record["resolvers"])
+        found.answered = reason is None and bool(found.families)
         found.embedded = _embedded(answers)
         found.aliases = _aliases(answers)
         found.reason = reason or _pick(target, found)
@@ -884,7 +888,9 @@ class TargetAddress:
     the run record's `resolve` field less `network`; it is None exactly when no request left the harness. `family` is
     the family the call connects over, always 4 until slice 3.7. `embedded` holds the IPv4 addresses every AAAA answer
     carries, exactly or possibly, and `aliases` every CNAME target any resolver led to. `family_untested` marks a name
-    with only an IPv6 pick, which the run credential does not count.
+    with only an IPv6 pick, which the run credential does not count. `answered` says every resolver answered both
+    types, with no stop, budget or error ending the lookup: a refusal then is the agreement's, and the screen still
+    reads every answer.
     """
 
     address: str | None
@@ -896,6 +902,7 @@ class TargetAddress:
     aliases: list[str] = field(default_factory=list)
     family_untested: bool = False
     name: str = ""
+    answered: bool = False
 
 
 @dataclass(frozen=True)
@@ -911,8 +918,13 @@ class OwnNetwork:
 
 
 def name_problem(name: str) -> str | None:
-    """Why `name` is never sent to a resolver, or None: names only this machine, the lab or no public zone answers."""
+    """Why `name` is never sent to a resolver, or None: names only this machine, the lab or no public zone answers, and
+    text that is no host name."""
     low = name.lower().rstrip(".")
+    if ":" in low or "%" in low:
+        # Python reads any text after '%' as an IPv6 zone, so a CNAME target such as fe80::1%x.example.test would be an
+        # address to every check that parses one and a name in a listed domain to the rest.
+        return f"{name!r} is not a host name: it holds ':' or '%', which only an IPv6 address or its zone holds"
     if low == "localhost" or low.endswith(".localhost"):
         return f"{name!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"
     for suffix in SPECIAL_USE:
@@ -1013,14 +1025,18 @@ def _pick(target: str, found: TargetAddress) -> str | None:
 
 
 def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[OwnNetwork]]) -> tuple[str | None, bool]:
-    """(why the call is refused, whether its lane stops), or (None, False), for a lookup that found an address.
+    """(why the call is refused, whether its lane stops), or (None, False).
 
-    Run before the claim; it only takes calls away. In this order, over both families:
+    Run before the claim; it only takes calls away. A lookup that a stop, the budget or a resolver error ended keeps its
+    own reason, since its answers are partial. A lookup every resolver answered is screened whether or not the call's
+    family has a pick: without one, the steps that refuse in either family still refuse, the other family is still
+    recorded, and otherwise the agreement's reason stands. A refusal of the screen's own is the target's doing, so it
+    clears `family_untested` and the run credential counts it. In this order, over both families:
 
-    1. Decoys. Every address any resolver returned, every IPv4 address an AAAA answer carries exactly and every alias
-       is matched against `flagged_decoys` (with `resolved`) the way the gate matches (plan._matches). An IPv4 address
-       an AAAA answer only may carry is matched against single addresses alone, since read against a range a guessed
-       position would refuse by chance. A match stops the lane.
+    1. Decoys. Every address any resolver returned and every IPv4 address an AAAA answer carries exactly is matched
+       against `flagged_decoys` (with `resolved`) the way the gate matches (plan._matches), and every alias by its
+       spelling, as the gate matches a name. An IPv4 address an AAAA answer only may carry is matched against single
+       addresses alone, since read against a range a guessed position would refuse by chance. A match stops the lane.
     2. Exclusions, matched the same way.
     3. Addresses no target off the lab can be (addresses.never_kind): an agreed one refuses in the call's family and is
        recorded as `never` in the other, and an IPv4 address an AAAA answer carries exactly refuses.
@@ -1033,37 +1049,48 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
        other.
     """
     name = found.name
-    if found.address is None:
+    if found.address is None and not found.answered:
         return found.reason or f"{name!r} has no address to screen", False
+
+    def refused(why: str, stop: bool = False) -> tuple[str, bool]:
+        # The screen's own refusal, never the untested one of a name with only an IPv6 pick, which goes uncounted.
+        found.family_untested = False
+        return why, stop
+
     call, other = found.family, 6 if found.family == 4 else 4
     families = {f: found.families.get(f) or Family() for f in (call, other)}
     seen = families[call].seen + families[other].seen
     sixes = families[6].seen
     resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
-    for key, stop, tail in (("flagged_decoys", True, "which the scope flags as a decoy, lane stops"), ("excluded", False, "which the scope excludes")):
+    for key, stop, tail in TRIPWIRES:
         hit = _tripwire(seen, sixes, found.aliases, _entries(scope, key), resolved)
         if hit:
-            return f"{name!r} resolves to or through {hit}, {tail}", stop
-    for address in families[call].agreed:
+            return refused(f"{name!r} resolves to or through {hit}, {tail}", stop)
+    # With no pick in the call's family nothing there is connected to, and the agreement's reason refuses the call.
+    connecting = families[call].agreed if found.address is not None else []
+    for address in connecting:
         kind = addresses.never_kind(address)
         if kind:
             _mark(found, call, "never", f"{address} is {kind}, which no target off the lab can be")
-            return f"{name!r} resolves to {address}, {kind}, which no target off the lab can be; Knight does not connect to it", False
+            return refused(f"{name!r} resolves to {address}, {kind}, which no target off the lab can be; Knight does not connect to it")
     for aaaa in sixes:
         for v4 in addresses.embedded_ipv4(aaaa).exact:
             kind = addresses.never_kind(v4)
             if kind:
-                return f"{name!r} resolves to {aaaa}, which carries {v4}, {kind}, which no target off the lab can be; Knight does not connect to it", False
+                return refused(f"{name!r} resolves to {aaaa}, which carries {v4}, {kind}, which no target off the lab can be; Knight does not connect to it")
     for address in families[other].agreed:
         kind = addresses.never_kind(address)
         if kind:
             _mark(found, other, "never", f"{address} is {kind}, which no target off the lab can be")
-    agreed = [(f, a) for f in (call, other) for a in families[f].agreed]
+    agreed = [(call, a) for a in connecting] + [(other, a) for a in families[other].agreed]
+    if not agreed:
+        # No agreed address in either family, so there are no networks to ask about.
+        return found.reason, False
     scoped = _scope_networks(scope)
     try:
         nets = own()
     except Exception as exc:  # noqa: BLE001 - fail closed: without them an answer inside the operator's network reads as public
-        return f"cannot check {name!r} against Knight's own networks: {exc}", False
+        return refused(f"cannot check {name!r} against Knight's own networks: {exc}")
     for f, address in agreed:
         net = _inside_own(ipaddress.ip_address(address), nets, scoped)
         if net is None:
@@ -1072,7 +1099,7 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
         _mark(found, f, "own_network", f"{address} is {where}")
         if net.kind == "address" or f == call:
             tail = "add an IP address or range inside it to the scope's targets to test it" if net.kind == "prefix" else "Knight does not connect to it"
-            return f"{name!r} resolves to {address}, {where}; {tail}", False
+            return refused(f"{name!r} resolves to {address}, {where}; {tail}")
     for f, address in agreed:
         ip = ipaddress.ip_address(address)
         row = addresses.special_row(ip)
@@ -1081,7 +1108,24 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
         why = f"{address} is a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it"
         _mark(found, f, "needs_scope", why)
         if f == call:
-            return f"{name!r} resolves to {address}, a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it", False
+            return refused(f"{name!r} resolves to {address}, a private or special-use address in {row}, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it")
+    # None for a call with an address; otherwise the agreement's reason.
+    return found.reason, False
+
+
+def carried_tripwire(address: str, scope: dict[str, Any]) -> tuple[str | None, bool]:
+    """(why, whether the lane stops) when an IPv6 address given as a target carries, or may carry, an IPv4 address the
+    scope flags as a decoy or excludes; (None, False) otherwise.
+
+    The gate folds only the IPv6 forms it lists, so an IPv4 address carried another way (ISATAP, a NAT64 prefix of a
+    network's own) meets the scope here, matched as the screen matches an AAAA answer, before the address is refused
+    as untested.
+    """
+    resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
+    for key, stop, tail in TRIPWIRES:
+        hit = _tripwire([], [address], [], _entries(scope, key), resolved)
+        if hit:
+            return f"{address!r} reaches {hit}, {tail}", stop
     return None, False
 
 
@@ -1112,9 +1156,15 @@ def _tripwire(seen: list[str], sixes: list[str], aliases: list[str], entries: li
     """The first answer, carried IPv4 address or alias a scope entry names, as a refusal shows it, or None."""
     from knight import plan  # plan imports run, which imports this module
 
-    for x in [*seen, *aliases]:
-        if plan._matches(addresses.canonical(x.lower().rstrip(".")), entries, resolved):
+    for x in seen:
+        if plan._matches(addresses.canonical(x), entries, resolved):
             return x
+    spelled = {plan._gate_canonical(e) for e in entries}
+    for alias in aliases:
+        # An alias is a name, so it matches an entry by spelling alone, as the gate matches a name. Read as an address,
+        # one spelled like a zoned IPv6 address raised out of the screen, and against a range only an address can match.
+        if alias.lower().rstrip(".") in spelled:
+            return alias
     for aaaa in sixes:
         carried = addresses.embedded_ipv4(aaaa)
         for v4 in carried.exact:
@@ -1183,6 +1233,7 @@ def _inside_own(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[Ow
 def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
     """Knight's own networks for a call on `daemon`: the subnets of knight-egress and knight-lab there, then this
     machine's own addresses and the prefixes it is on (host_networks). Nothing for knight-re, which carries no egress.
+    knight-egress is made to exist before it is read, since Docker picks its subnet only when it is created.
 
     Raises daemons.DaemonError when the daemon cannot name its networks, and AuthorizationError when this machine's
     addresses cannot be read; the screen refuses the call on either.

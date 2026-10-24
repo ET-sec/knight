@@ -34,11 +34,13 @@ docker command of the call names it with `--host`, the timeout kill and the
 kill for output over the cap included. The guard image the call made ready
 before any claim is the one its guards start from, so it is not checked
 again; a guard on the egress network makes that network exist itself
-(guard.py). Images are built only here, on the daemon the call's containers
-run on. A kill at the timeout that the daemon does not confirm, or a guard
-it does not confirm removed, ends the call with UnstoppedError, or marks a
-stopped call `unstopped`, so no record says a container stopped when nobody
-confirmed it, and the chain keeps the call's start open for the next halt.
+(guard.py), and so does the read of its subnets for the screen of a name
+off the lab, which comes before the claim. Images are built only here, on
+the daemon the call's containers run on. A kill at the timeout that the
+daemon does not confirm, or a guard it does not confirm removed, ends the
+call with UnstoppedError, or marks a stopped call `unstopped`, so no record
+says a container stopped when nobody confirmed it, and the chain keeps the
+call's start open for the next halt.
 
 Once per call, after its images and before any claim, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
@@ -181,7 +183,8 @@ class Backend(Protocol):
         ...
 
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-        """The egress network's subnets on this backend, empty before it exists; the screen of a name off the lab refuses answers inside them."""
+        """The egress network's subnets on this backend, the network made to exist first, as a guard there would make it;
+        the screen of a name off the lab refuses answers inside them."""
         ...
 
     def identity(self) -> dict[str, Any]:
@@ -332,6 +335,13 @@ class Docker:
         return self._subnets(lab.NETWORK, "the lab network")
 
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        # A guard creates the network only after the claim, and Docker picks a new network's subnet from its free pools
+        # then. Read before that, the network has no subnet, and the screen would pass an answer inside the one about to
+        # be made, its gateway on the Docker host included.
+        try:
+            guard.ensure_egress_network(daemon=self.daemon)
+        except guard.GuardError as exc:
+            raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {exc}") from exc
         return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network")
 
     def _subnets(self, network: str, shown: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:

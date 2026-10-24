@@ -24,19 +24,24 @@ Order matters, and every step fails closed:
    credential does not count it. Then a name off the lab is looked up by
    the harness over DNS over HTTPS through every configured resolver, for
    its A and AAAA records, DNSSEC validated where its zone is signed
-   (authorize.py, doh.py, decision 0023), and every answer is screened
-   against the scope's exclusions and decoys and Knight's own networks. The
-   call connects over IPv4 alone until slice 3.7, so an IPv6 address, or a
-   name with only IPv6 addresses, is refused here as untested in that
-   family, which a run credential does not count either; so is a loopback
-   address off the lab, whose loopback is the guard's empty namespace. A
-   refusal here comes before the claim and the call's start, so it spends
-   no planned job. A call that names a plan (`plan_sha256` and `rank`, from
-   `knight plan --calls-out`) is then claimed against its recorded plan
-   under the audit chain's write lock (decision.py); a refused claim is
-   recorded. The gate never sees the plan reference, only `planned: true`,
-   which the harness alone sets, so a standing approval or the autonomous
-   level can cover exploit work only when a plan chose it.
+   (authorize.py, doh.py, decision 0023). Every address any resolver
+   returned and every alias is matched against the scope's exclusions and
+   decoys, and every address every resolver agreed on is screened against
+   the addresses no target can be, Knight's own networks and private ranges
+   no scope range covers. The call connects over IPv4 alone until slice
+   3.7, so an IPv6 address, or a name with only IPv6 addresses, is refused
+   here as untested in that family, which a run credential does not count
+   either, once the IPv4 addresses the address carries, or the name's
+   answers, have met the decoys and exclusions. A loopback address off the
+   lab is refused here too, since its loopback is the guard's empty
+   namespace. The stops are asked again once the lookup and its screen
+   pass. A refusal here comes before the claim and the call's start, so it
+   spends no planned job. A call that names a plan (`plan_sha256` and
+   `rank`, from `knight plan --calls-out`) is then claimed against its
+   recorded plan under the audit chain's write lock (decision.py); a
+   refused claim is recorded. The gate never sees the plan reference, only
+   `planned: true`, which the harness alone sets, so a standing approval or
+   the autonomous level can cover exploit work only when a plan chose it.
 4. Refuse exploit and capture work when that daemon reports a rootful
    runtime, unless the operator passed an override, which goes into the run
    record. The answer is the call's own daemon, never the shell's. Then
@@ -372,9 +377,10 @@ def execute(
 
     `run_stopped`, when given, returns why the whole run stopped (paused as likely injection, or its run
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
-    before every DNS over HTTPS request that looks a name off the lab up, and before each guard starts and again
-    once it is up, the lab lookup's and the tool's, so a call that passed its checks before the stop never starts
-    its tool. A lane stop that comes after the claim spends it.
+    before every DNS over HTTPS request that looks a name off the lab up and once more when that lookup and its
+    screen pass, before the claim, and before each guard starts and again once it is up, the lab lookup's and the
+    tool's, so a call that passed its checks before the stop never starts its tool. A lane stop that comes after the
+    claim spends it.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     """
     if approval_doc is not None and batch_doc is not None:
@@ -560,6 +566,12 @@ def execute(
         found: authorize.TargetAddress | None = None
         if network != lab.NETWORK and gate.is_ip_literal(target):
             refused_literal, untested = literal_refusal(call["target"], target)
+            if untested:
+                # An IPv4 address this IPv6 address carries in a form the gate does not fold still meets the scope's
+                # decoys and exclusions, and a match is the target's refusal, not an untested one.
+                carried, decoy = authorize.carried_tripwire(target, verified_scope)
+                if carried:
+                    return refuse([carried], stop_lane=decoy)
             if refused_literal:
                 if untested:
                     extra["family_untested"] = True
@@ -569,11 +581,14 @@ def execute(
             # starts nothing (decision 0023). The call's stops are asked before every request, and stopped(False)
             # marks a run or lane stop itself, so the run credential skips it.
             found = prover.target_address(call["target"], family=4, stopped=lambda: stopped(False))
-            refused_answer, decoy = found.reason, False
-            if found.address is not None:
+            try:
+                # Every answer of a lookup every resolver answered meets the decoys and exclusions, picked or not.
                 # Knight's own networks are read on the daemon this call runs on, the one its identity named, and only
                 # when the screen asks for them.
                 refused_answer, decoy = authorize.screen(found, verified_scope, lambda: authorize.own_networks(daemons.Daemon(ident["name"], ident["host"])))
+            except Exception as exc:  # noqa: BLE001 - fail closed: the answers are the target's zone's, so anything they cause refuses
+                refused_answer, decoy = f"cannot screen the answers for {call['target']!r}: {type(exc).__name__}: {exc}", False
+                found.family_untested = False
             if found.record is not None:
                 # Every resolver's answers, both families as the screen marked them, and every query sent; the record's
                 # hash in the chain's `call` entry binds it. A name refused before any request has none.
@@ -582,6 +597,11 @@ def execute(
                 if found.family_untested:
                     extra["family_untested"] = True
                 return refuse([refused_answer], stop_lane=decoy)
+            # The last request, its validation and the screen's reads of Docker and this machine can take a while; a
+            # halt, a run stop or a lane stop that came meanwhile refuses here, before the claim and the spend.
+            stopped_why = stopped(False)
+            if stopped_why:
+                return refuse([stopped_why])
         if ref is not None:
             try:
                 # After the approval and the first gate check, so a call they refuse spends no claim;

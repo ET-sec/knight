@@ -756,7 +756,62 @@ def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, an
     monkeypatch.setattr(subprocess, "Popen", answer)
     if isinstance(box, fakebackend.FakeBackend):
         box.egress = [ipaddress.ip_network(s) for s in subnets]
+    else:
+        # Docker makes the network exist before it reads it (below); here only the read is under test.
+        monkeypatch.setattr(guard, "ensure_egress_network", lambda *, daemon: None)
     assert [str(n) for n in box.egress_subnets()] == subnets
+
+
+# --- The egress network exists before the screen reads it --------------------------
+# Each test below failed before its fix.
+
+
+class EgressDaemon:
+    """A daemon with no knight-egress until `docker network create` makes one, with the subnet Docker would pick from its
+    free pools then. `run` answers the guard's inspect and create (guard._docker), `popen` the bounded subnet read."""
+
+    MISSING = "Error response from daemon: network knight-egress not found\n"
+
+    def __init__(self, hang: bool = False) -> None:
+        self.created, self.hang = False, hang
+        self.asked: list[str] = []
+
+    def run(self, cmd, **kwargs):
+        args = dockerargv.args(cmd)
+        if self.hang:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+        if args[:3] == ["network", "inspect", "knight-egress"]:
+            self.asked.append("inspect")
+            return subprocess.CompletedProcess(cmd, 0 if self.created else 1, "[]" if self.created else "", "" if self.created else self.MISSING)
+        if args[:3] == ["network", "create", "knight-egress"]:
+            self.asked.append("create")
+            self.created = True
+            return subprocess.CompletedProcess(cmd, 0, "0123abcd\n", "")
+        pytest.fail(f"the egress daemon fake answers the network's inspect and create, not {list(cmd)!r}")
+
+    def popen(self, cmd, **kwargs):
+        if dockerargv.args(cmd)[:3] != ["network", "inspect", "knight-egress"]:
+            pytest.fail(f"the egress daemon fake reads knight-egress's subnets, not {list(cmd)!r}")
+        self.asked.append("subnets")
+        if self.created:
+            return dockerinfo.Process(list(cmd), b"172.18.0.0/16 ", b"", 0, False)
+        return dockerinfo.Process(list(cmd), b"", self.MISSING.encode(), 1, False)
+
+
+def test_the_egress_network_exists_before_its_subnets_are_read(monkeypatch):
+    # The guard creates knight-egress only after the claim, and Docker gives a new network the next free pool then. Read
+    # before that, the network had no subnet, so the screen passed an answer inside the one the guard was about to
+    # create, its gateway on the Docker host included.
+    daemon = EgressDaemon()
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(subprocess, "run", daemon.run)
+    monkeypatch.setattr(subprocess, "Popen", daemon.popen)
+    assert [str(n) for n in container.Docker(daemons.lanes()).egress_subnets()] == ["172.18.0.0/16"]
+    assert daemon.asked == ["inspect", "create", "subnets"]
+    # A daemon that cannot say whether the network exists is one that does not answer, and the screen refuses on it.
+    monkeypatch.setattr(subprocess, "run", EgressDaemon(hang=True).run)
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: cannot tell whether 'knight-egress' exists: docker network inspect did not finish in 60 seconds$"):
+        container.Docker(daemons.lanes()).egress_subnets()
 
 
 # --- A name off the lab is never looked up in a container ----------------------------------

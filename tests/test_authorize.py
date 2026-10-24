@@ -1799,3 +1799,105 @@ def test_a_cname_above_the_owners_record_still_refuses_the_proof():
     world.alias(NAME, "saas.example.net")
     proof = proofs_for(world, sc)[NAME]
     assert not proof["verified"] and "app.example.test. is an alias (CNAME)" in proof["reason"]
+
+
+# --- Every answer meets the tripwires, and an alias is a name ---------------------
+# Each test below failed before its fix.
+
+
+def no_ipv4_pick(shape: str) -> authorize.TargetAddress:
+    """A lookup every resolver answered in full whose IPv4 family has no pick, with 2001:db8::66, 192.0.2.66 or
+    203.0.113.66 among the answers: an IPv6-only name, an AAAA set that only carries IPv4, or A answers no address
+    of which every resolver shares."""
+    if shape == "ipv6-only":
+        return lookup(named("2001:db8::66"))
+    if shape == "carried-only":
+        return lookup(named("64:ff9b::c000:242"))
+    world = World(second={})
+    world.address(NAME, "203.0.113.5", "203.0.113.66", resolver=R1)
+    world.address(NAME, "203.0.113.6", resolver=R2)
+    return lookup(world)
+
+
+NO_PICK_HITS = {"ipv6-only": ("2001:db8::66/128", "2001:db8::66"), "carried-only": ("192.0.2.66", "192.0.2.66 (carried in 64:ff9b::c000:242)"),
+                "no-agreement": ("203.0.113.66", "203.0.113.66")}
+
+
+@pytest.mark.parametrize("shape", list(NO_PICK_HITS))
+@pytest.mark.parametrize(("key", "stops"), [("decoys", True), ("excluded", False)])
+def test_a_decoy_or_excluded_answer_refuses_a_name_with_no_ipv4_pick(shape, key, stops):
+    # The screen ran only once the IPv4 family had a pick, so an IPv6-only name pointed at a decoy was refused as
+    # untested: no lane stop, and a mark the run credential skips. Every answer is a tripwire whichever family the
+    # call connects over, so the decoy stops the lane and the exclusion is the target's refusal, counted.
+    entry, hit = NO_PICK_HITS[shape]
+    found = no_ipv4_pick(shape)
+    assert found.address is None and found.reason
+    tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
+    assert screened(found, **{key: (entry,)}) == (f"{NAME!r} resolves to or through {hit}, {tail}", stops)
+    assert found.family_untested is False
+
+
+def test_an_ipv6_only_names_family_is_screened_and_recorded(monkeypatch):
+    # Part A screens and records the IPv6 pick as well as computing it; with no IPv4 pick nothing looked, so a pick no
+    # target can be read "picked" in the record, and this machine's own address was refused as untested, uncounted.
+    found = lookup(named("fe80::1"))
+    assert screened(found) == (found.reason, False) and found.family_untested is True
+    assert found.record["families"]["6"]["status"] == "never" and found.record["families"]["6"]["why"] == "fe80::1 is link-local, which no target off the lab can be"
+    on_this_host(monkeypatch, "Linux")
+    found = lookup(named("2001:db8:1:100::20"))
+    assert screened(found, own=authorize.host_networks) == (f"{NAME!r} resolves to 2001:db8:1:100::20, an address of this machine; Knight does not connect to it", False)
+    assert found.family_untested is False
+
+
+@pytest.mark.parametrize("name", ["fe80::1%x.example.test", "a:b.example.test", "x%y.example.test"])
+def test_a_name_holding_a_colon_or_a_percent_sign_never_reaches_a_resolver(name):
+    # Python reads any text after '%' as an IPv6 zone, so fe80::1%x.example.test is an address to ipaddress and a name in
+    # a listed domain to the hop check; no host name holds either character.
+    world = World()
+    found = world.prover().target_address(name)
+    assert found.reason == authorize.name_problem(name) == f"{name!r} is not a host name: it holds ':' or '%', which only an IPv6 address or its zone holds"
+    assert found.record is None and world.queries() == 0
+
+
+def test_an_alias_spelled_like_an_ipv6_address_with_a_zone_is_refused_before_it_is_asked():
+    # The hop passed the name check, the lookup found 203.0.113.7, and the screen then read the alias as an address and
+    # raised, so the refusal and its record never reached the chain and the run credential never counted it.
+    world = World()
+    world.alias("www.example.test", "fe80::1%x.example.test")
+    world.address("fe80::1%x.example.test", "203.0.113.7")
+    found = world.prover().target_address("www.example.test")
+    assert found.address is None and found.record is not None
+    assert f"{R1} gave error: the alias fe80::1%x.example.test. of www.example.test.: 'fe80::1%x.example.test' is not a host name" in found.reason
+    assert not [x for x in found.record["lookups"] if x["name"] == "fe80::1%x.example.test."]
+    assert authorize.screen(found, scope_of(targets=("www.example.test", "203.0.113.0/24")), no_own_networks) == (found.reason, False)
+
+
+def test_an_alias_is_matched_by_its_spelling_and_never_read_as_an_address():
+    # An alias is a name, as the gate matches a name: read as an address, one spelled like a zoned IPv6 address raised
+    # out of the screen, and against a range it could only ever match by accident.
+    found = lookup(named("203.0.113.7"))
+    found.aliases = ["fe80::1%x.example.test"]
+    assert screened(found, excluded=("fe80::/10",), decoys=("2001:db8::/32",)) == (None, False)
+
+
+# Each test below pins behavior 10b must keep.
+
+
+def test_a_lower_address_only_one_resolver_returned_is_never_the_pick():
+    # One lying resolver must not choose the address by adding a low one: the pick comes from the shared answers, and
+    # the lone address is only seen, where the tripwires read it.
+    world = World(second={})
+    world.address(NAME, "203.0.113.5", "203.0.113.7", "2001:db8::5", "2001:db8::9", resolver=R1)
+    world.address(NAME, "203.0.113.7", "2001:db8::9", resolver=R2)
+    found = lookup(world)
+    assert found.address == "203.0.113.7" and found.families[4].seen == ["203.0.113.5", "203.0.113.7"]
+    assert found.families[6].pick == "2001:db8::9" and found.families[6].seen == ["2001:db8::5", "2001:db8::9"]
+
+
+def test_a_lookup_cut_short_keeps_its_stops_reason_whatever_its_partial_answers_hold():
+    # A stop's refusal follows the stop and is marked so; a decoy among answers gathered before it must not turn the
+    # call into a decoy refusal of its own.
+    world = named("203.0.113.66", "2001:db8::7")
+    found = world.prover().target_address(NAME, stopped=lambda: "the run was stopped" if (f"{NAME}.", "A") in world.resolvers[1].queries else None)
+    assert found.families[4].status == "picked" and found.reason == "the run was stopped"
+    assert screened(found, decoys=("203.0.113.66",)) == ("the run was stopped", False)

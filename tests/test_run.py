@@ -1625,9 +1625,10 @@ def test_a_trailing_dot_ip_literal_is_its_own_address_and_never_looked_up(home, 
 
 
 @needs_opa
-def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network_to_the_guard(home, docker, quiet_host, monkeypatch):
+def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network_to_the_backend(home, docker, quiet_host, monkeypatch):
     # A call to a name off the lab starts one guard, the tool's, from the image made ready before the claim; nothing
-    # in the run loop makes the egress network, since a guard there makes it exist itself.
+    # in the run loop itself makes the egress network, since the backend makes it exist when the screen reads its
+    # subnets (stubbed here) and a guard there makes it exist too.
     ensured = []
     monkeypatch.setattr(run.guard, "ensure_image", lambda **_: ensured.append("image") or "knight-guard:test")
     monkeypatch.setattr(run.guard, "ensure_egress_network", lambda **_: ensured.append("network"))
@@ -1737,6 +1738,113 @@ def test_a_refused_lookup_off_the_lab_counts_toward_the_run_credential(home, doc
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "refused" and "lookup_refused" not in _calls()[-1]
     assert cred._refused_since_renewal() == 1
+
+
+# --- Every answer meets the tripwires, a stop after the lookup, a screen that raises ---
+# Each test below failed before its fix.
+
+
+@needs_opa
+@pytest.mark.parametrize(("key", "stops"), [("excluded", False), ("decoys", True)])
+def test_an_ipv6_only_name_whose_answer_is_excluded_or_a_decoy_is_the_targets_refusal(home, docker, quiet_host, key, stops):
+    # The screen ran only for a name with an IPv4 pick, so an IPv6-only name pointed at a decoy was refused as untested:
+    # the lane went on, and the run credential skipped the mark. A decoy now stops the lane, and an exclusion counts.
+    sc = off_lab_scope("2001:db8::/32", **{key: ["2001:db8::66"]})
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(OFF_LAB), sc, Path("unused.pub"), prover=world_of("2001:db8::66").prover())
+    tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
+    assert result.status == "refused" and result.reasons == [f"{NAME!r} resolves to or through 2001:db8::66, {tail}"]
+    assert result.stop_lane is stops and _calls()[-1]["decoy"] is stops and "family_untested" not in _calls()[-1]
+    assert cred._refused_since_renewal() == (0 if stops else 1)
+    assert docker.calls == [] and docker.guard_events == []
+
+
+@needs_opa
+def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, quiet_host):
+    # The gate folds only the IPv6 forms it lists, so an ISATAP address carrying a decoy's IPv4 address passed it and was
+    # refused as untested, uncounted, with the lane still running.
+    target = "2001:db8::5efe:c000:242"
+    result = run.execute(dict(SCAN, target=target), off_lab_scope("2001:db8::/32", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [f"{target!r} reaches 192.0.2.66 (carried in {target}), which the scope flags as a decoy, lane stops"]
+    assert result.stop_lane is True and _calls()[-1]["decoy"] is True and "family_untested" not in _calls()[-1]
+    assert docker.calls == [] and docker.guard_events == []
+
+
+@needs_opa
+def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, docker, quiet_host, monkeypatch):
+    # The screen reads answers the target's zone wrote; an exception there left execute before the refusal was written,
+    # so no record kept the lookup and no chain entry reached the run credential.
+    def broken(found, scope, own):
+        raise run.addresses.AddressError("address 'fe80::1%x.example.test' carries an IPv6 zone, which is free text; refused")
+
+    monkeypatch.setattr(run.authorize, "screen", broken)
+    result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
+    assert result.status == "refused"
+    assert result.reasons == [f"cannot screen the answers for {NAME!r}: AddressError: address 'fe80::1%x.example.test' carries an IPv6 zone, which is free text; refused"]
+    resolved = json.loads(result.record.read_text())["resolve"]
+    assert resolved["address"] == "203.0.113.7" and resolved["lookups"]
+    assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
+
+
+def signed_off_lab(tmp_path):
+    """off_lab_scope's targets and mode in a signed scope file, for a test that plans against it: (verified scope,
+    private key, public key, path), as `verified` gives them."""
+    path = tmp_path / "off-lab.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["targets"] = [NAME, "203.0.113.0/24"]
+    doc["scope"]["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "off.key", tmp_path / "off.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+@needs_opa
+def test_a_stop_that_lands_after_the_last_lookup_request_refuses_before_the_claim(home, docker, quiet_host, tmp_path, monkeypatch):
+    # The run stop was asked before the lookup and then only before each request. The screen after the last one reads
+    # Docker and this machine, and a stop that landed then still claimed the plan's rank, wrote the start and spent the
+    # approval before the guard's stop check refused the call.
+    from knight import decision, plan
+
+    verified = signed_off_lab(tmp_path)
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    # The plan's rank 1 is the first-look naabu sweep of the name.
+    sweep = dict(OFF_LAB, tool="naabu")
+    signed = _approve(verified, sweep)
+    stop = "run credential revoked: the owner's record was deleted"
+    landed = []
+    monkeypatch.setattr(authorize, "host_networks", lambda: landed.append(True) or [])
+    world = world_of("203.0.113.7")
+    result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed, prover=world.prover(), run_stopped=lambda: stop if landed else None)
+    assert result.status == "refused" and result.reasons == [stop] and landed
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds and "approval_spent" not in kinds
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    assert _calls()[-1]["run_stopped"] is True and docker.calls == [] and docker.guard_events == []
+
+
+# Each test below pins behavior 10b must keep.
+
+
+@needs_opa
+def test_an_answer_inside_the_egress_network_of_the_calls_own_daemon_is_refused_before_the_claim(home, docker, quiet_host, monkeypatch):
+    # Every other run test reads no own network at all, so a run loop that dropped the read, or read it on the lanes
+    # daemon in place of the one the call's identity named, passed. Here the call runs on a daemon of its own, and the
+    # knight-egress subnet read there holds the zone's answer, the bridge's gateway on the Docker host.
+    pinned = daemons.Daemon("pinned", "unix:///knight-test/pinned.sock")
+    real = container.backend
+    monkeypatch.setattr(container, "backend", lambda daemon=None: real(daemon or pinned))
+    read = []
+    monkeypatch.setattr(container.Docker, "egress_subnets", lambda self: read.append(self.daemon) or [run.ipaddress.ip_network("172.19.0.0/16")])
+    result = run.execute(dict(OFF_LAB), off_lab_scope("172.16.0.0/12"), Path("unused.pub"), prover=world_of("172.19.0.1").prover())
+    assert result.status == "refused" and result.reasons == [f"{NAME!r} resolves to 172.19.0.1, inside Knight's own knight-egress network; Knight does not connect to it"]
+    assert read == [pinned] and docker.calls == [] and docker.guard_events == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
 
 
 # --- What the lab path keeps -----------------------------------------------------------------
