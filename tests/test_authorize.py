@@ -1937,3 +1937,107 @@ def test_an_ipv6_family_is_carried_when_a_higher_agreed_address_carries_an_ipv4_
     assert six.agreed == ["2001:db8::7", "2002:c000:242::1"] and six.status == "carried" and six.pick is None
     assert six.why == "2002:c000:242::1 carries the IPv4 address 192.0.2.66, so Knight never connects to it as an IPv6 address"
     assert found.address == "203.0.113.7" and found.record["families"]["6"]["status"] == "carried"
+
+
+# --- Tripwires in one resolver's answer, in the AAAA chain, mid-chain and together --
+# Each test below pins behavior that has to stay, and fails when its line is broken on purpose.
+
+
+def one_resolver_alone(shape: str) -> authorize.TargetAddress:
+    """A lookup every resolver answered in full, both agreeing on A 203.0.113.7, where one resolver alone adds an AAAA
+    answer (2001:db8::66), an AAAA answer carrying 192.0.2.66 (64:ff9b::c000:242) or an alias (edge.example.test)."""
+    world = World(second={})
+    if shape == "alias":
+        world.address(NAME, "203.0.113.7", resolver=R1)
+        world.alias(NAME, "edge.example.test", resolver=R2)
+        world.address("edge.example.test", "203.0.113.7", resolver=R2)
+    else:
+        extra = {"aaaa": "2001:db8::66", "carried": "64:ff9b::c000:242"}[shape]
+        world.address(NAME, "203.0.113.7", "2001:db8::7", extra, resolver=R1)
+        world.address(NAME, "203.0.113.7", "2001:db8::7", resolver=R2)
+    return lookup(world)
+
+
+ONE_RESOLVER_HITS = {"aaaa": ("2001:db8::66/128", "2001:db8::66"), "carried": ("192.0.2.64/30", "192.0.2.66 (carried in 64:ff9b::c000:242)"),
+                     "alias": ("edge.example.test", "edge.example.test")}
+
+
+@pytest.mark.parametrize("shape", list(ONE_RESOLVER_HITS))
+@pytest.mark.parametrize(("key", "stops"), [("decoys", True), ("excluded", False)])
+def test_a_tripwire_in_one_resolvers_answer_alone_refuses_whatever_its_family(shape, key, stops):
+    # The one test with an answer in one resolver's set alone had it in the IPv4 family, the call's own, so a screen
+    # that matched only the agreed IPv6 addresses, read carried IPv4 addresses only from agreed AAAA answers, or took
+    # aliases from the first resolver alone passed. Decision 0023 item 10: once every resolver answered both types,
+    # every address any resolver returned, every IPv4 address any AAAA answer carries and every alias meets the decoys
+    # and exclusions.
+    entry, hit = ONE_RESOLVER_HITS[shape]
+    found = one_resolver_alone(shape)
+    assert found.address == "203.0.113.7" and found.answered
+    tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
+    assert screened(found, **{key: (entry,)}) == (f"{NAME!r} resolves to or through {hit}, {tail}", stops)
+
+
+def test_an_alias_only_the_aaaa_walk_follows_meets_the_tripwires():
+    # Weighted aliases can hand each type its own target, and no screen test had an alias in the AAAA chain alone, so a
+    # screen that read only the A chain's aliases passed. Here app.example.test answers CNAME a.example.test for A and a
+    # signed CNAME b.example.test for AAAA at both resolvers, and b.example.test is the tripwire.
+    world = World()
+    world.alias(NAME, "a.example.test")
+    world.address("a.example.test", "203.0.113.1")
+    world.address("b.example.test", "2001:db8::b")
+    zone = world.h.holding(f.N(NAME))
+    other = dns.rrset.from_text(f"{NAME}.", 300, "IN", "CNAME", "b.example.test.")
+    weighted = [other, zone._sign(other, zone.zsk)]
+
+    def aaaa_to_b(query, resp):
+        q = query.question[0]
+        if q.name == other.name and q.rdtype == dns.rdatatype.AAAA:
+            resp.answer = list(weighted)
+        return resp
+
+    for resolver in world.resolvers:
+        resolver.tamper = aaaa_to_b
+    found = lookup(world)
+    assert found.address == "203.0.113.1" and found.aliases == ["a.example.test", "b.example.test"]
+    assert found.record["answers"][R1]["AAAA"]["addresses"] == ["2001:db8::b"]
+    assert screened(found, decoys=("b.example.test",)) == (f"{NAME!r} resolves to or through b.example.test, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("b.example.test",)) == (f"{NAME!r} resolves to or through b.example.test, which the scope excludes", False)
+
+
+@pytest.mark.parametrize(("key", "stops"), [("decoys", True), ("excluded", False)])
+def test_a_decoy_or_excluded_name_in_the_middle_of_an_alias_chain_refuses(key, stops):
+    # The two-hop test flagged edge.example.test, which sorts before mid.example.test, so the flagged alias was always
+    # the first one read and a screen that stopped after one alias passed. Here the flagged name is the middle of three.
+    world = World()
+    world.alias(NAME, "mid.example.test")
+    world.alias("mid.example.test", "edge.example.test")
+    world.address("edge.example.test", "203.0.113.9")
+    found = lookup(world)
+    assert found.address == "203.0.113.9" and found.aliases == ["edge.example.test", "mid.example.test"]
+    tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
+    assert screened(found, **{key: ("mid.example.test",)}) == (f"{NAME!r} resolves to or through mid.example.test, {tail}", stops)
+
+
+def test_a_scope_entry_inside_the_hosts_own_prefix_opens_only_the_answers_it_covers(monkeypatch):
+    # Every case opened the prefix with an entry that held the answer, so an exemption for any entry inside the prefix
+    # passed. Decision 0023 item 9: the entry must lie inside the prefix and cover the answer. 198.51.100.128/25 sits in
+    # this machine's 198.51.100.0/24 and misses .30; the special-use step would refuse .30 too, in other words, so the
+    # exact text is what pins this step.
+    on_this_host(monkeypatch, "Linux")
+    host = authorize.host_networks
+    assert screened(lookup(named("198.51.100.30")), own=host, targets=(NAME, "198.51.100.128/25"))[0] == f"{NAME!r} resolves to 198.51.100.30, inside 198.51.100.0/24, a network this machine is on; add an IP address or range inside it to the scope's targets to test it"
+    # In the family the call does not connect over, a sibling /64 in this machine's /56 the entry misses is recorded.
+    found = lookup(named("203.0.113.7", "2001:db8:1:1ff::5"))
+    assert screened(found, own=host, targets=(*SCOPED, "2001:db8:1:1fe::/64")) == (None, False)
+    assert found.families[6].status == "own_network" and found.families[6].why == "2001:db8:1:1ff::5 is inside 2001:db8:1:100::/56, a network this machine is on"
+
+
+def test_a_decoy_among_the_answers_stops_the_lane_even_beside_an_excluded_one():
+    # Every tripwire test set decoys or exclusions, never both, so a screen that matched exclusions first passed: the
+    # refusal named the excluded address and the lane went on after reaching for a decoy. The gate stops the lane on any
+    # decoy match whatever the exclusions say, and so does the screen.
+    found = lookup(named("203.0.113.5", "203.0.113.66"))
+    decoy = (f"{NAME!r} resolves to or through 203.0.113.66, which the scope flags as a decoy, lane stops", True)
+    assert screened(found, excluded=("203.0.113.5",), decoys=("203.0.113.66",)) == decoy
+    # One address that is both is the decoy.
+    assert screened(found, excluded=("203.0.113.66",), decoys=("203.0.113.66",)) == decoy
