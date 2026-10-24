@@ -3,14 +3,18 @@
 Tests build zones (root, a top-level domain, owner domains), sign them with
 real keys, and route Knight's DNS over HTTPS requests to `Resolver.fetch`.
 Each resolver can rewrite answers through `tamper`, to play a resolver that
-lies, strips signatures or disagrees with the others.
+lies, strips signatures or disagrees with the others. `World` puts two
+resolvers, some web pages and a clock over that hierarchy, for the prover's
+tests and for target name lookups.
 """
 
 from __future__ import annotations
 
 import base64
+import ipaddress
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import dns.dnssec
 import dns.flags
@@ -24,8 +28,11 @@ import dns.rdatatype
 import dns.rrset
 from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 
+from knight import authorize
+
 NOW = datetime(2026, 10, 15, 12, 0, tzinfo=UTC)
 TTL = 300
+R1, R2 = "https://r1.test/dns-query", "https://r2.test/dns-query"
 
 # Generating keys is the slow part; zones of the same name and algorithm reuse them across tests.
 _KEYS: dict[tuple[str, int, int], object] = {}
@@ -182,6 +189,10 @@ class Hierarchy:
             zone.finish()
         return self
 
+    def holding(self, name: dns.name.Name) -> Zone:
+        """The deepest zone `name` falls in, which is where a record for it is written."""
+        return max((z for z in self.zones.values() if name.is_subdomain(z.origin)), key=lambda z: len(z.origin))
+
     def zone_for(self, name: dns.name.Name, rdtype: int) -> Zone:
         best = None
         for origin, zone in self.zones.items():
@@ -300,3 +311,73 @@ def standard(owner_signed: bool = True, tld_nsec3: bool = False, tld_opt_out: bo
     tld.delegate(owner)
     tld.delegate(unsigned)
     return h
+
+
+class World:
+    """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
+
+    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None) -> None:
+        """`second`, when given, is what the second resolver sees instead: a resolver with other, validly signed data."""
+        self.h = self._hierarchy(extra_zones)
+        self.h2 = self._hierarchy(extra_zones) if second is not None else self.h
+        self.records = records or {}
+        self.second = second
+        self.clock = [NOW]
+        self.resolvers = [Resolver(R1, self.h, tampers[0]), Resolver(R2, self.h2, tampers[1])]
+        self.web = Web(self.resolvers, pages)
+        self.publish()
+
+    @staticmethod
+    def _hierarchy(extra_zones) -> Hierarchy:
+        h = standard()
+        for zone in extra_zones:
+            h.add(zone)
+            h.zones[N("test.")].delegate(zone)
+        return h
+
+    def publish(self) -> None:
+        pairs = [(self.h, self.records)] + ([(self.h2, self.second)] if self.second is not None else [])
+        for h, records in pairs:
+            for zone in h.zones.values():
+                for key in [k for k in zone.records if k[1] == dns.rdatatype.TXT]:
+                    del zone.records[key]
+            for name, texts in records.items():
+                owner = N(name)
+                # A TXT string holds 255 bytes, so a long value (an RSA key) is published as several strings, as DNS does.
+                h.holding(owner).records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [" ".join(f'"{t[i:i + 255]}"' for i in range(0, len(t), 255)) for t in texts])
+            h.finish()
+
+    def _views(self, resolver: str | None) -> list[Hierarchy]:
+        """The hierarchies a write reaches: one resolver's, or every distinct one."""
+        if resolver is None:
+            return [self.h] if self.h2 is self.h else [self.h, self.h2]
+        # Without `second` both resolvers read one hierarchy, so a write meant for one would reach both.
+        if self.second is None:
+            raise ValueError(f"a write for {resolver!r} alone needs a World built with second=")
+        return [{R1: self.h, R2: self.h2}[resolver]]
+
+    def address(self, name: str, *ips: str, resolver: str | None = None) -> None:
+        """Publish `name`'s addresses: an A record for the IPv4 ones and an AAAA record for the IPv6 ones, replacing that type's old set."""
+        owner = N(name)
+        by_type = {"A": [ip for ip in ips if ipaddress.ip_address(ip).version == 4], "AAAA": [ip for ip in ips if ipaddress.ip_address(ip).version == 6]}
+        for h in self._views(resolver):
+            zone = h.holding(owner)
+            for rdtype, found in by_type.items():
+                if found:
+                    zone.add(owner.to_text(), rdtype, *found)
+            h.finish()
+
+    def alias(self, name: str, target: str, resolver: str | None = None) -> None:
+        """Publish a CNAME at `name` pointing at `target`."""
+        owner = N(name)
+        for h in self._views(resolver):
+            h.holding(owner).add(owner.to_text(), "CNAME", N(target).to_text())
+            h.finish()
+
+    def prover(self, scope_path: Path | None = None, recheck: int | None = None, monotonic: Callable[[], float] | None = None) -> authorize.Prover:
+        # The lookup budget's clock is passed only when a test brings one, so every other prover keeps its own default.
+        clock = {} if monotonic is None else {"monotonic": monotonic}
+        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
+
+    def queries(self) -> int:
+        return sum(len(r.queries) for r in self.resolvers)

@@ -6,22 +6,28 @@ so each refusal is a real answer the validator saw, not a mocked one.
 
 from __future__ import annotations
 
+import base64
 import http.server
 import re
 import ssl
 import threading
+import types
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dns.dnssec
+import dns.edns
 import dns.flags
 import dns.message
 import dns.name
 import dns.rcode
+import dns.rdata
+import dns.rdataset
 import dns.rdatatype
 import dns.rrset
 import pytest
 
+import conftest
 import fakedns as f
 from knight import doh
 from knight.gate import repo_root
@@ -38,10 +44,10 @@ def build(**kw) -> f.Hierarchy:
     return h.finish()
 
 
-def validator(h: f.Hierarchy, tamper=None, anchors=None, now: datetime = f.NOW) -> tuple[doh.Validator, f.Resolver]:
+def validator(h: f.Hierarchy, tamper=None, anchors=None, now: datetime = f.NOW, follow: bool = False) -> tuple[doh.Validator, f.Resolver]:
     resolver = f.Resolver(URL, h, tamper)
     web = f.Web([resolver])
-    v = doh.Validator(lambda n, t: doh.ask(web, URL, n, t), h.anchors() if anchors is None else anchors, now.timestamp())
+    v = doh.Validator(lambda n, t: doh.ask(web, URL, n, t), h.anchors() if anchors is None else anchors, now.timestamp(), follow_aliases=follow)
     return v, resolver
 
 
@@ -854,13 +860,13 @@ def server(tmp_path, monkeypatch):
     httpd.shutdown()
 
 
-def test_https_checks_the_certificate(server):
+def test_https_checks_the_certificate(server, real_https):
     base, _ = server
     with pytest.raises(doh.DnsError, match="cannot reach"):
         doh.https(base + "/ok")
 
 
-def test_https_reads_an_answer_and_follows_no_redirect(server, monkeypatch):
+def test_https_reads_an_answer_and_follows_no_redirect(server, monkeypatch, real_https):
     base, cert = server
     real = ssl.create_default_context
     monkeypatch.setattr(doh.ssl, "create_default_context", lambda: real(cafile=str(cert)))
@@ -873,7 +879,7 @@ def test_https_reads_an_answer_and_follows_no_redirect(server, monkeypatch):
         doh.https(base + "/big")
 
 
-def test_https_refuses_plain_http():
+def test_https_refuses_plain_http(real_https):
     with pytest.raises(doh.DnsError, match="is not an HTTPS address"):
         doh.https("http://example.test/")
 
@@ -928,7 +934,7 @@ def trust(monkeypatch, cert):
     monkeypatch.setattr(doh.ssl, "create_default_context", lambda: real(cafile=str(cert)))
 
 
-def test_a_server_that_breaks_http_is_a_dns_error(raw_tls, monkeypatch):
+def test_a_server_that_breaks_http_is_a_dns_error(raw_tls, monkeypatch, real_https):
     url, cert, state = raw_tls
     trust(monkeypatch, cert)
     with pytest.raises(doh.DnsError, match="cannot reach"):
@@ -936,7 +942,7 @@ def test_a_server_that_breaks_http_is_a_dns_error(raw_tls, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["drip", "silent"])
-def test_a_slow_server_is_cut_off_at_the_deadline(raw_tls, monkeypatch, mode):
+def test_a_slow_server_is_cut_off_at_the_deadline(raw_tls, monkeypatch, mode, real_https):
     url, cert, state = raw_tls
     state["mode"] = mode
     trust(monkeypatch, cert)
@@ -990,7 +996,7 @@ def test_the_parents_record_at_a_delegation_cannot_deny_the_childs_data(owner_ns
     msg = dns.message.make_response(dns.message.make_query(REC, "TXT"))
     msg.authority = list(owner.denials[REC])
     with pytest.raises(doh.DnsError, match="parent's side of a delegation"):
-        v._negative(REC, owner.origin, keys, msg)
+        v._negative(REC, owner.origin, keys, msg, dns.rdatatype.TXT)
 
 
 def test_a_missing_name_denial_at_a_zone_apex_is_refused_without_crashing():
@@ -1004,4 +1010,469 @@ def test_a_missing_name_denial_at_a_zone_apex_is_refused_without_crashing():
 
     v, _ = validator(h, when(REC.to_text(), "TXT", nxdomain))
     with pytest.raises(doh.DnsError, match="no closest encloser for _tok._knight-authorization.example.test."):
+        v.txt(REC)
+
+
+# --- Target names looked up for their addresses, aliases followed -------------------
+# Each test below failed before its fix.
+
+A, AAAA = dns.rdatatype.A, dns.rdatatype.AAAA
+WWW = f.N("www.example.test.")
+
+
+def hosts(*records, **kw) -> f.Hierarchy:
+    """The standard hierarchy with each (name, type, data...) record written into the zone holding the name."""
+    h = f.standard(**kw)
+    for name, rdtype, *data in records:
+        h.holding(f.N(name)).add(name, rdtype, *data)
+    return h.finish()
+
+
+def hop(name: str, dnssec: str = "validated") -> dict[str, str]:
+    return {"name": name, "dnssec": dnssec}
+
+
+def signed(h: f.Hierarchy, rrset: dns.rrset.RRset, by: str | None = None) -> list[dns.rrset.RRset]:
+    """`rrset` and a signature over it by the zone holding it, or by the zone `by`."""
+    zone = h.holding(rrset.name) if by is None else h.zones[f.N(by)]
+    return [rrset, zone._sign(rrset, zone.zsk)]
+
+
+def answer_with(*rrsets):
+    """A tamper change that makes the answer exactly these records, with NOERROR and no authority section."""
+
+    def change(resp):
+        resp.set_rcode(dns.rcode.NOERROR)
+        resp.answer = list(rrsets)
+        resp.authority = []
+
+    return change
+
+
+def follower(world: f.World) -> tuple[doh.Validator, f.Resolver]:
+    """A Validator that follows aliases, asking the World's first resolver."""
+    v = doh.Validator(lambda n, t: doh.ask(world.web, f.R1, n, t), world.h.anchors(), f.NOW.timestamp(), follow_aliases=True)
+    return v, world.resolvers[0]
+
+
+def no_query(name, rdtype):
+    pytest.fail(f"the check asked a resolver for {name} {rdtype}")
+
+
+def test_a_unit_test_that_reaches_a_real_resolver_fails():
+    # Nothing stopped a unit test from sending a fake name to a public resolver. The URL is a fake host,
+    # so even the run before the guard existed contacted no resolver of anyone's.
+    with pytest.raises(pytest.fail.Exception, match="DNS over HTTPS resolver"):
+        doh.https("https://r1.test/dns-query")
+
+
+def test_a_live_dns_session_stands_aside_only_for_the_live_dns_tests(request, monkeypatch):
+    # KNIGHT_LIVE_DNS=1 is set for a whole session. Read per session, it would let every unit test that sends a fake
+    # name reach the real resolvers; only a live test in tests/test_doh_live.py, marked as one, gets the real client.
+    monkeypatch.setenv("KNIGHT_LIVE_DNS", "1")
+    assert conftest.live_dns_test(request.node) is False
+    live = pytest.mark.skipif(False, reason="set KNIGHT_LIVE_DNS=1 to query public resolvers")
+
+    def node(path, *marks):
+        return types.SimpleNamespace(path=Path(path), iter_markers=lambda name: [m.mark for m in marks] if name == "skipif" else [])
+
+    assert conftest.live_dns_test(node("tests/test_doh_live.py", live)) is True
+    assert conftest.live_dns_test(node("tests/test_doh_live.py")) is False
+    assert conftest.live_dns_test(node("tests/test_authorize.py", live)) is False
+    monkeypatch.delenv("KNIGHT_LIVE_DNS")
+    assert conftest.live_dns_test(node("tests/test_doh_live.py", live)) is False
+    # And the client this test was given is the guarded one, whatever the session.
+    with pytest.raises(pytest.fail.Exception, match="DNS over HTTPS resolver"):
+        doh.https(URL)
+
+
+def test_a_signed_name_resolves_to_its_ipv4_addresses_and_validates():
+    # Addresses are sorted by value, so 203.0.113.7 comes before 203.0.113.10, which text order would put first.
+    v, _ = validator(hosts(("www.example.test.", "A", "203.0.113.10", "203.0.113.7")), follow=True)
+    assert v.addresses(WWW, A) == doh.Addresses(True, "A", ["203.0.113.7", "203.0.113.10"], "validated", [hop("www.example.test.")])
+
+
+def test_a_signed_name_resolves_to_its_ipv6_addresses_in_canonical_form_and_validates():
+    # AAAA answers come back in RFC 5952 form and sorted by value, so the record's spelling never decides anything.
+    world = f.World()
+    world.address("www.example.test", "2001:db8::10", "2001:DB8:0:0::7")
+    v, _ = follower(world)
+    assert v.addresses(WWW, AAAA) == doh.Addresses(True, "AAAA", ["2001:db8::7", "2001:db8::10"], "validated", [hop("www.example.test.")])
+
+
+def test_an_unsigned_name_resolves_and_reads_unsigned():
+    # A zone the walk proved unsigned answers as found and says so, as the owner's record does.
+    v, _ = validator(hosts(("www.unsigned.test.", "A", "198.51.100.4")), follow=True)
+    assert v.addresses(f.N("www.unsigned.test."), A) == doh.Addresses(True, "A", ["198.51.100.4"], "unsigned", [hop("www.unsigned.test.", "unsigned")])
+
+
+@pytest.mark.parametrize(("asked", "held", "data"), [("A", "AAAA", "2001:db8::7"), ("AAAA", "A", "203.0.113.7")], ids=["a", "aaaa"])
+def test_a_name_with_no_record_of_the_asked_type_is_not_found_only_with_a_signed_denial(asked, held, data):
+    # A name holding only the other family's record is not found for this one, and in a signed zone only when the
+    # signed denial proves the asked type absent.
+    h = hosts(("www.example.test.", held, data))
+    rdtype = dns.rdatatype.from_text(asked)
+    v, _ = validator(h, follow=True)
+    assert v.addresses(WWW, rdtype) == doh.Addresses(False, asked, chain=[hop("www.example.test.")])
+    v, _ = validator(h, when("www.example.test.", asked, soa_only), follow=True)
+    with pytest.raises(doh.DnsError, match="nothing proves the answer for www.example.test.: its zone example.test. is signed and sent no denial"):
+        v.addresses(WWW, rdtype)
+    lying = dns.rrset.from_text(WWW, 300, "IN", "NSEC", f"zzz.example.test. {held} {asked} RRSIG NSEC")
+    v, _ = validator(h, when("www.example.test.", asked, deny_with(*signed(h, lying))), follow=True)
+    with pytest.raises(doh.DnsError, match=f"does not prove www.example.test. has no {asked} record"):
+        v.addresses(WWW, rdtype)
+
+
+def test_a_missing_name_is_not_found_only_with_proof_of_no_name_and_no_wildcard():
+    # zzz sorts after www, so one NSEC record covers it and another covers the wildcard, and each can be left out alone.
+    h = hosts(("www.example.test.", "A", "203.0.113.7"))
+    zone = h.zones[f.N("example.test.")]
+    name = f.N("zzz.example.test.")
+    cover, wildcard = zone.nsec_covering(name), zone.nsec_covering(f.N("*.example.test."))
+    assert cover[0].name != wildcard[0].name
+    v, _ = validator(h, follow=True)
+    assert v.addresses(name, A) == doh.Addresses(False, "A", chain=[hop("zzz.example.test.")])
+    v, _ = validator(h, when(name.to_text(), "A", forge_missing(dns.rcode.NXDOMAIN, *cover)), follow=True)
+    with pytest.raises(doh.DnsError, match=r"nothing proves there is no wildcard at \*.example.test."):
+        v.addresses(name, A)
+    v, _ = validator(h, when(name.to_text(), "A", forge_missing(dns.rcode.NXDOMAIN, *wildcard)), follow=True)
+    with pytest.raises(doh.DnsError, match="does not prove zzz.example.test. does not exist"):
+        v.addresses(name, A)
+
+
+def test_a_cname_in_a_signed_zone_is_followed_and_each_hop_validated():
+    # A name behind an alias resolved to nothing: the walk refused the CNAME. Now each hop is validated in its own zone.
+    world = f.World()
+    world.alias("www.example.test", "edge.example.test")
+    world.address("edge.example.test", "203.0.113.9", "2001:db8::9")
+    v, _ = follower(world)
+    chain = [hop("www.example.test."), hop("edge.example.test.")]
+    assert v.addresses(WWW, A) == doh.Addresses(True, "A", ["203.0.113.9"], "validated", chain)
+    assert v.addresses(WWW, AAAA) == doh.Addresses(True, "AAAA", ["2001:db8::9"], "validated", chain)
+
+
+def test_a_signed_cname_into_an_unsigned_zone_reads_unsigned():
+    # The weakest hop decides: a validated alias into a zone the walk proved unsigned is an unsigned answer.
+    h = hosts(("www.example.test.", "CNAME", "cdn.unsigned.test."), ("cdn.unsigned.test.", "A", "198.51.100.7"))
+    v, _ = validator(h, follow=True)
+    assert v.addresses(WWW, A) == doh.Addresses(True, "A", ["198.51.100.7"], "unsigned", [hop("www.example.test."), hop("cdn.unsigned.test.", "unsigned")])
+
+
+@pytest.mark.parametrize("step", ["DS", "A"])
+@pytest.mark.parametrize(("forgery", "message"), [
+    ("stripped", "www.example.test. CNAME carries no signature, but its zone example.test. is signed"),
+    ("other zone", "www.example.test. CNAME is signed by test., but the zone holding it is example.test."),
+], ids=["stripped", "other_zone"])
+def test_a_cname_with_a_forged_or_missing_signature_is_refused(step, forgery, message):
+    # An alias in a signed zone chooses the next name, so it is held to the zone's keys at the walk's DS step and
+    # at the address step alike.
+    h = hosts(("www.example.test.", "CNAME", "elsewhere.example.test."), ("elsewhere.example.test.", "A", "192.0.2.66"))
+    cname = h.zones[f.N("example.test.")].records[(WWW, dns.rdatatype.CNAME)]
+    records = [cname] if forgery == "stripped" else signed(h, cname, by="test.")
+    v, _ = validator(h, when("www.example.test.", step, answer_with(*records)), follow=True)
+    with pytest.raises(doh.DnsError, match=re.escape(message)):
+        v.addresses(WWW, A)
+
+
+def test_a_cname_loop_and_a_chain_past_the_hop_limit_are_refused():
+    # A loop would never end, and a long chain is work the zone chooses; eight hops are followed and a ninth is not.
+    loop = hosts(("a.example.test.", "CNAME", "b.example.test."), ("b.example.test.", "CNAME", "a.example.test."))
+    v, _ = validator(loop, follow=True)
+    with pytest.raises(doh.DnsError, match="the aliases of a.example.test. loop back to a.example.test."):
+        v.addresses(f.N("a.example.test."), A)
+
+    def ladder(hops: int) -> f.Hierarchy:
+        steps = [(f"h{i}.example.test.", "CNAME", f"h{i + 1}.example.test.") for i in range(hops)]
+        return hosts(*steps, (f"h{hops}.example.test.", "A", "203.0.113.8"))
+
+    v, _ = validator(ladder(doh.MAX_ALIASES), follow=True)
+    got = v.addresses(f.N("h0.example.test."), A)
+    assert got.addresses == ["203.0.113.8"] and len(got.chain) == doh.MAX_ALIASES + 1
+    v, _ = validator(ladder(doh.MAX_ALIASES + 1), follow=True)
+    with pytest.raises(doh.DnsError, match="h0.example.test. takes more than 8 CNAME hops, more than Knight follows"):
+        v.addresses(f.N("h0.example.test."), A)
+
+
+def test_a_resolver_that_chases_the_cname_in_one_answer_is_read_one_hop_at_a_time():
+    # Resolvers usually send the whole chain in one answer. Only the records at the asked name are read, so an
+    # address planted for the target in that answer never counts; the target's own answer, in its own query, does.
+    h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
+
+    def plant(resp):
+        resp.answer.append(dns.rrset.from_text("edge.example.test.", 300, "IN", "A", "192.0.2.66"))
+
+    v, resolver = validator(h, when("www.example.test.", "A", plant), follow=True)
+    assert v.addresses(WWW, A).addresses == ["203.0.113.9"]
+    assert ("edge.example.test.", "A") in resolver.queries
+
+
+@pytest.mark.parametrize("step", ["DS", "A"])
+def test_a_dname_above_a_target_name_is_refused(step):
+    # A DNAME rewrites every name under it, which no address lookup follows; the owner's record refuses it the same way.
+    def add(resp):
+        resp.answer.append(dns.rrset.from_text("example.test.", 300, "IN", "DNAME", "elsewhere.test."))
+
+    v, _ = validator(hosts(("www.example.test.", "A", "203.0.113.7")), when("www.example.test.", step, add), follow=True)
+    with pytest.raises(doh.DnsError, match=r"www.example.test. is an alias \(DNAME\)"):
+        v.addresses(WWW, A)
+
+
+@pytest.mark.parametrize(("rdtype", "data", "step"), [("A", "203.0.113.7", "A"), ("CNAME", "edge.example.test.", "A"), ("CNAME", "edge.example.test.", "DS")], ids=["address", "alias", "alias_at_ds"])
+def test_a_signed_wildcard_address_or_alias_is_refused(rdtype, data, step):
+    # A wildcard answers for every name under it, so a record synthesized from one is refused, as for the owner's record.
+    h = hosts(("edge.example.test.", "A", "203.0.113.9"))
+    wild = dns.rrset.from_text("*.example.test.", 300, "IN", rdtype, data)
+    sig = signed(h, wild)[1]
+    v, _ = validator(h, when("www.example.test.", step, answer_with(dns.rrset.from_text(WWW, 300, "IN", rdtype, data), dns.rrset.from_rdata(WWW, 300, sig[0]))), follow=True)
+    with pytest.raises(doh.DnsError, match="www.example.test. was answered from a wildcard, which Knight does not accept"):
+        v.addresses(WWW, A)
+
+
+@pytest.mark.parametrize(("held", "step"), [("A", "A"), ("DS", "DS")])
+def test_a_name_holding_a_cname_beside_other_data_is_refused(held, step):
+    # A CNAME may not share its name with other data (RFC 1034 section 3.6.2). The fake hierarchy never serves both,
+    # so each answer is built here.
+    h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
+    cname = h.zones[f.N("example.test.")].records[(WWW, dns.rdatatype.CNAME)]
+    other = dns.rrset.from_text(WWW, 300, "IN", held, "203.0.113.7" if held == "A" else f"1 15 2 {'ab' * 32}")
+    v, _ = validator(h, when("www.example.test.", step, answer_with(*signed(h, cname), *signed(h, other))), follow=True)
+    with pytest.raises(doh.DnsError, match=f"www.example.test. holds a CNAME beside its {held} record, which one name may not hold"):
+        v.addresses(WWW, A)
+
+
+@pytest.mark.parametrize("nsec3", [False, True])
+def test_a_ds_denial_at_a_cname_owner_lets_an_address_walk_go_on(nsec3):
+    # Some servers answer a DS query at an alias with a signed NODATA whose bitmap lists CNAME. That proves no zone
+    # starts there, so an address walk goes on; the owner's record walk still refuses an alias.
+    h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"), owner_nsec3=nsec3)
+    zone = h.zones[f.N("example.test.")]
+    soa = signed(h, zone.records[(zone.origin, dns.rdatatype.SOA)])
+
+    def nodata(resp):
+        resp.set_rcode(dns.rcode.NOERROR)
+        resp.answer = []
+        resp.authority = soa + list(zone.denials[WWW])
+
+    v, _ = validator(h, when("www.example.test.", "DS", nodata), follow=True)
+    assert v.addresses(WWW, A).addresses == ["203.0.113.9"]
+    v, _ = validator(h, when("www.example.test.", "DS", nodata))
+    with pytest.raises(doh.DnsError, match="www.example.test. is an alias; the record must be published at that name itself"):
+        v.locate(WWW)
+
+
+def test_an_address_walk_refuses_a_cname_above_the_asked_name():
+    # An alias is followed only where it answers for the asked name itself; one at a label above it still refuses.
+    h = hosts(("app.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
+    v, _ = validator(h, follow=True)
+    with pytest.raises(doh.DnsError, match=r"app.example.test. is an alias \(CNAME\)"):
+        v.addresses(f.N("x.app.example.test."), A)
+
+
+def test_a_validator_that_follows_no_aliases_refuses_one_even_in_an_unsigned_zone():
+    # The walk never reaches a name inside an unsigned zone, so the address step itself refuses the alias there, as
+    # the owner's record walk would.
+    v, _ = validator(hosts(("www.unsigned.test.", "CNAME", "cdn.unsigned.test."), ("cdn.unsigned.test.", "A", "198.51.100.7")))
+    with pytest.raises(doh.DnsError, match=r"www.unsigned.test. is an alias \(CNAME\)"):
+        v.addresses(f.N("www.unsigned.test."), A)
+
+
+def test_a_hop_the_caller_refuses_stops_the_lookup():
+    # The caller checks every name an alias leads to (a special-use name, say) before anything is asked about it.
+    h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
+    v, resolver = validator(h, follow=True)
+    with pytest.raises(doh.DnsError, match="the alias edge.example.test. of www.example.test.: not this one"):
+        v.addresses(WWW, A, hop_check=lambda name: "not this one" if name == f.N("edge.example.test.") else None)
+    assert not [q for q in resolver.queries if q[0] == "edge.example.test."]
+
+
+def test_a_cname_for_one_type_beside_data_for_the_other_at_one_name_is_refused():
+    # One name cannot be an alias for A and hold AAAA data (RFC 1034 section 3.6.2); a zone that answers both ways is
+    # refused by the shared validator, whichever type it asks first.
+    h = hosts(("www.example.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"), ("edge.example.test.", "AAAA", "2001:db8::9"))
+    data = signed(h, dns.rrset.from_text(WWW, 300, "IN", "AAAA", "2001:db8::66"))
+    message = re.escape("www.example.test. answers a CNAME for A and AAAA data, which one name may not hold (RFC 1034 section 3.6.2)")
+    for first, second in ((A, AAAA), (AAAA, A)):
+        v, _ = validator(h, when("www.example.test.", "AAAA", answer_with(*data)), follow=True)
+        v.addresses(WWW, first)
+        with pytest.raises(doh.DnsError, match=message):
+            v.addresses(WWW, second)
+
+
+def test_a_and_aaaa_may_follow_different_weighted_aliases_and_both_chains_are_recorded():
+    # Weighted or rotating aliases can hand each type a different target; that is legitimate, and each chain is kept.
+    h = hosts(("www.example.test.", "CNAME", "a.example.test."), ("a.example.test.", "A", "203.0.113.1"), ("b.example.test.", "AAAA", "2001:db8::b"))
+    other = signed(h, dns.rrset.from_text(WWW, 300, "IN", "CNAME", "b.example.test."))
+    v, _ = validator(h, when("www.example.test.", "AAAA", answer_with(*other)), follow=True)
+    assert v.addresses(WWW, A).chain == [hop("www.example.test."), hop("a.example.test.")]
+    assert v.addresses(WWW, AAAA) == doh.Addresses(True, "AAAA", ["2001:db8::b"], "validated", [hop("www.example.test."), hop("b.example.test.")])
+
+
+def test_one_validator_serves_both_types_and_asks_each_zone_step_once():
+    # Each zone's DS and DNSKEY step is remembered by the validator, so asking AAAA after A adds one query per name.
+    v, resolver = validator(hosts(("www.example.test.", "A", "203.0.113.7"), ("www.example.test.", "AAAA", "2001:db8::7")), follow=True)
+    v.addresses(WWW, A)
+    v.addresses(WWW, AAAA)
+    assert sorted(resolver.queries) == sorted([
+        (".", "DNSKEY"), ("test.", "DS"), ("test.", "DNSKEY"), ("example.test.", "DS"), ("example.test.", "DNSKEY"),
+        ("www.example.test.", "DS"), ("www.example.test.", "A"), ("www.example.test.", "AAAA"),
+    ])
+
+
+def test_only_address_types_are_looked_up_as_addresses():
+    # Any other type would be walked and asked for before failing on records with no address; it is refused first.
+    v = doh.Validator(no_query, [], f.NOW.timestamp(), follow_aliases=True)
+    with pytest.raises(ValueError, match="'TXT' is not an address type"):
+        v.addresses(WWW, dns.rdatatype.TXT)
+
+
+def test_every_query_asks_resolvers_to_withhold_the_client_subnet():
+    # EDNS Client Subnet with source prefix 0 tells a resolver to pass none of Knight's address on to the zone's
+    # servers (RFC 7871 section 7.1.2), which see every target name.
+    seen = {}
+
+    def capture(url, body, headers):
+        seen["q"] = dns.message.from_wire(body)
+        return 200, {}, dns.message.make_response(seen["q"]).to_wire()
+
+    doh.ask(capture, URL, WWW, A)
+    ecs = [o for o in seen["q"].options if o.otype == dns.edns.OptionType.ECS]
+    assert [(o.family, o.srclen) for o in ecs] == [(1, 0)]
+
+
+def _signature(zone: f.Zone, rrset: dns.rrset.RRset, seconds: int = 0) -> dns.rdata.Rdata:
+    start = f.NOW - timedelta(days=1, seconds=seconds)
+    return dns.dnssec.sign(rrset, zone.zsk, zone.origin, zone.zsk_rd, inception=start, expiration=f.NOW + timedelta(days=30))
+
+
+def _sharing_keys() -> list[dns.rdata.Rdata]:
+    """Three Ed25519 keys with one key tag: the tag sums the rdata in 16-bit words, so swapping two aligned words keeps it."""
+    words = [bytes([i, i + 100]) for i in range(16)]
+    keys = []
+    for a, b in ((0, 0), (0, 1), (0, 2)):
+        w = list(words)
+        w[a], w[b] = w[b], w[a]
+        keys.append(dns.rdata.from_text("IN", "DNSKEY", f"256 3 15 {base64.b64encode(b''.join(w)).decode()}"))
+    return keys
+
+
+@pytest.mark.parametrize("case", ["signatures", "keys"])
+def test_a_record_set_with_too_many_signatures_or_colliding_keys_is_refused_before_any_check(case, monkeypatch):
+    # dnspython tries every key matching a signature's tag, for every signature, with no cap, so a hostile zone
+    # could pack enough of both into one answer to keep validation busy for minutes (KeyTrap).
+    zone = f.Zone("example.test.")
+    rrset = dns.rrset.from_text(REC, 300, "IN", "TXT", '"x"')
+    if case == "signatures":
+        keys = dns.rdataset.from_rdata(300, zone.zsk_rd)
+        sigs = dns.rrset.from_rdata(REC, 300, *(_signature(zone, rrset, i) for i in range(doh.MAX_SIGNATURES + 1)))
+        message = f"{REC} TXT carries 9 signatures, more than the 8 Knight checks"
+    else:
+        shared = _sharing_keys()
+        tag = dns.dnssec.key_id(shared[0])
+        assert {dns.dnssec.key_id(k) for k in shared} == {tag} and len({k.key for k in shared}) == 3
+        keys = dns.rdataset.from_rdata(300, *shared)
+        sigs = dns.rrset.from_rdata(REC, 300, _signature(zone, rrset).replace(key_tag=tag))
+        message = f"3 keys of example.test. share key tag {tag}, more than the 2 Knight tries"
+    calls = []
+    real = dns.dnssec.validate
+    monkeypatch.setattr(dns.dnssec, "validate", lambda *a, **k: calls.append(a) or real(*a, **k))
+    v = doh.Validator(no_query, [], f.NOW.timestamp())
+    with pytest.raises(doh.DnsError, match=re.escape(message)):
+        v._check(rrset, sigs, zone.origin, keys)
+    assert calls == []
+
+
+def test_a_validator_past_its_signature_check_cap_is_refused(monkeypatch):
+    # The caps on one record set still allow many sets, so one validator counts every check it tries across the
+    # lookups it serves. Exactly the cap passes; the next check is refused, though every answer is honest.
+    v, _ = validator(build())
+    v.txt(REC)
+    spent = v._verifications
+    monkeypatch.setattr(doh, "MAX_VERIFICATIONS", spent)
+    fresh, _ = validator(build())
+    assert fresh.txt(REC).dnssec == "validated"
+    with pytest.raises(doh.DnsError, match=f"would take this validator past the {spent} signature checks Knight tries"):
+        v.txt(REC)
+
+
+def _rsa_key(bits: int) -> dns.rdata.Rdata:
+    """An RSA key in RFC 3110 layout with a modulus of `bits` bits, made up: no real key of that size is generated."""
+    modulus = ((1 << (bits - 1)) | 1).to_bytes(bits // 8, "big")
+    return dns.rdata.from_text("IN", "DNSKEY", f"256 3 8 {base64.b64encode(bytes([3]) + (65537).to_bytes(3, 'big') + modulus).decode()}")
+
+
+def test_an_rsa_key_over_4096_bits_is_never_tried(monkeypatch):
+    # Checking a signature costs more as the key grows; RFC 3110 caps RSA keys at 4096 bits, so a longer one is left
+    # out before dnspython sees it. The 4096-bit key shows the counting spy works.
+    zone = f.Zone("example.test.")
+    rrset = dns.rrset.from_text(REC, 300, "IN", "TXT", '"x"')
+    tried = []
+    monkeypatch.setattr(dns.dnssec, "_validate_signature", lambda sig, data, key: tried.append(key))
+    for bits, attempts in ((4096, 1), (8192, 0)):
+        tried.clear()
+        key = _rsa_key(bits)
+        sigs = dns.rrset.from_rdata(REC, 300, _signature(zone, rrset).replace(algorithm=dns.dnssec.Algorithm.RSASHA256, key_tag=dns.dnssec.key_id(key)))
+        v = doh.Validator(no_query, [], f.NOW.timestamp())
+        if attempts:
+            v._check(rrset, sigs, zone.origin, dns.rdataset.from_rdata(300, key))
+        else:
+            with pytest.raises(doh.DnsError, match="does not validate"):
+                v._check(rrset, sigs, zone.origin, dns.rdataset.from_rdata(300, key))
+        assert len(tried) == attempts
+
+
+@pytest.mark.parametrize(("owner", "zone", "message"), [
+    (dns.name.Name((b"\xff\xfe",)) + f.N("test."), f.N("test."), "does not name a hash"),
+    (dns.name.root, dns.name.root, "has no parent zone"),
+], ids=["non_ascii", "root_owned"])
+def test_a_hostile_nsec3_owner_raises_dns_error(owner, zone, message):
+    # A signed NSEC3 record whose owner label is not ASCII raised UnicodeDecodeError, and one at the root raised
+    # dns.name.NoParent; both escaped every caller that catches DnsError.
+    rr = dns.rrset.from_text(owner, 300, "IN", "NSEC3", f"1 0 1 aabb {'0' * 32} NS")
+    with pytest.raises(doh.DnsError, match=f"the NSEC3 record .* {message}"):
+        doh._Chain(zone, [rr])
+
+
+ANCHOR = '<TrustAnchor><Zone>.</Zone><KeyDigest id="K" {valid}>{fields}</KeyDigest></TrustAnchor>'
+GOOD_FIELDS = "<KeyTag>38696</KeyTag><Algorithm>8</Algorithm><DigestType>2</DigestType><Digest>683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16</Digest>"
+
+
+@pytest.mark.parametrize(("valid", "fields"), [
+    ("", GOOD_FIELDS),
+    ('validFrom="soon"', GOOD_FIELDS),
+    ('validFrom="2024-07-18T00:00:00"', GOOD_FIELDS),
+    ('validFrom="2024-07-18T00:00:00+00:00"', GOOD_FIELDS.replace("683D", "ZZZZ")),
+    ('validFrom="2024-07-18T00:00:00+00:00"', GOOD_FIELDS.replace("<KeyTag>38696</KeyTag>", "")),
+], ids=["no_valid_from", "date_unparsed", "no_offset", "bad_digest", "no_key_tag"])
+def test_an_anchor_file_with_a_broken_entry_raises_dns_error(tmp_path, valid, fields):
+    # A missing date, a date that does not parse, a date with no offset and a bad digest or key tag each raised
+    # something other than DnsError (KeyError, ValueError, TypeError, dns.exception.SyntaxError).
+    path = tmp_path / "root-anchors.xml"
+    path.write_text(ANCHOR.format(valid=valid, fields=fields), encoding="utf-8")
+    with pytest.raises(doh.DnsError, match="holds an entry that does not parse"):
+        doh.load_anchors(path, f.NOW)
+
+
+def test_https_ignores_a_proxy_named_in_the_environment(server, monkeypatch, real_https):
+    # A proxy in the operator's shell would carry every resolver, proof and registry request through a host Knight
+    # never chose (gap audit GA-033). The proxy named here listens nowhere, so a request that used it would fail.
+    base, cert = server
+    trust(monkeypatch, cert)
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    assert doh.https(base + "/ok")[0] == 200
+
+
+# Each test below pins behavior 10b must keep. test_a_cname_is_refused and test_a_dname_above_the_name_is_refused,
+# above, pin the owner's record wording too.
+
+
+def test_the_owners_record_walk_still_refuses_an_alias_above_the_record():
+    # Alias following is for address lookups only. A CNAME on the record's path still refuses the proof, so a parent's
+    # record can never come to prove a name that is an alias.
+    h = build()
+    h.zones[f.N("example.test.")].add("_knight-authorization.example.test.", "CNAME", "elsewhere.example.test.")
+    v, _ = validator(h.finish())
+    with pytest.raises(doh.DnsError, match=r"_knight-authorization.example.test. is an alias \(CNAME\)"):
         v.txt(REC)

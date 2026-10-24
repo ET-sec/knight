@@ -24,10 +24,11 @@ import pytest
 import yaml
 
 import fakedns as f
+# tests/test_decision.py reads World, R1 and R2 from here too.
+from fakedns import R1, R2, World
 from knight import audit, authorize, cli, credential, doh, gate, run, scope
 
 LABEL = "engagementlabel0123"
-R1, R2 = "https://r1.test/dns-query", "https://r2.test/dns-query"
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
 
@@ -47,48 +48,6 @@ def letter(targets=("app.example.test",), **auth) -> dict:
 
 def value(sc: dict, expires: str = "2026-10-20T00:00:00Z") -> str:
     return authorize.record_value(sc, expires)
-
-
-class World:
-    """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
-
-    def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None) -> None:
-        """`second`, when given, is what the second resolver sees instead: a resolver with other, validly signed data."""
-        self.h = self._hierarchy(extra_zones)
-        self.h2 = self._hierarchy(extra_zones) if second is not None else self.h
-        self.records = records or {}
-        self.second = second
-        self.clock = [f.NOW]
-        self.resolvers = [f.Resolver(R1, self.h, tampers[0]), f.Resolver(R2, self.h2, tampers[1])]
-        self.web = f.Web(self.resolvers, pages)
-        self.publish()
-
-    @staticmethod
-    def _hierarchy(extra_zones) -> f.Hierarchy:
-        h = f.standard()
-        for zone in extra_zones:
-            h.add(zone)
-            h.zones[f.N("test.")].delegate(zone)
-        return h
-
-    def publish(self) -> None:
-        pairs = [(self.h, self.records)] + ([(self.h2, self.second)] if self.second is not None else [])
-        for h, records in pairs:
-            for zone in h.zones.values():
-                for key in [k for k in zone.records if k[1] == dns.rdatatype.TXT]:
-                    del zone.records[key]
-            for name, texts in records.items():
-                owner = f.N(name)
-                zone = max((z for z in h.zones.values() if owner.is_subdomain(z.origin)), key=lambda z: len(z.origin))
-                # A TXT string holds 255 bytes, so a long value (an RSA key) is published as several strings, as DNS does.
-                zone.records[(owner, dns.rdatatype.TXT)] = dns.rrset.from_text_list(owner, 300, "IN", "TXT", [" ".join(f'"{t[i:i + 255]}"' for i in range(0, len(t), 255)) for t in texts])
-            h.finish()
-
-    def prover(self, scope_path: Path | None = None, recheck: int | None = None) -> authorize.Prover:
-        return authorize.Prover(scope_path, fetch=self.web, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck)
-
-    def queries(self) -> int:
-        return sum(len(r.queries) for r in self.resolvers)
 
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)

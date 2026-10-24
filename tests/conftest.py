@@ -38,6 +38,14 @@ aside for it, and only for it: a test is live when its own or its module's
 skipif marker opts in with `KNIGHT_LAB_TESTS=1` or `KNIGHT_RE_TESTS=1`, as
 every live test's does. The CI lab job runs whole files in a live session,
 and their unit tests keep the test daemon and the halt stubs there too.
+
+Knight's DNS over HTTPS client, `knight.doh.https`, fails every test the
+same way, so no unit test sends a name, real or fake, to a public resolver:
+a test that needs answers passes a fakedns World's fetch, and a test of the
+HTTPS client itself asks for `real_https` and talks to a TLS server on this
+machine. Only the tests in tests/test_doh_live.py, run with
+KNIGHT_LIVE_DNS=1, reach the real client, each through its own skipif
+marker.
 """
 
 import os
@@ -46,7 +54,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, container, daemons, guard, providers
+from knight import audit, container, daemons, doh, guard, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -57,11 +65,13 @@ REAL_DROP_ALL = guard.drop_all
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_IDENTITY = container.Docker.identity
+REAL_HTTPS = doh.https
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
 LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
+LIVE_DNS = "KNIGHT_LIVE_DNS"
 
 
 def live_test(node) -> bool:
@@ -72,14 +82,24 @@ def live_test(node) -> bool:
     return LIVE and any(any(f"{name}=1" in str(m.kwargs.get("reason", "")) for name in LIVE_SWITCHES) for m in node.iter_markers("skipif"))
 
 
+def live_dns_test(node) -> bool:
+    """Whether this test asks public resolvers on purpose: KNIGHT_LIVE_DNS=1, a test in tests/test_doh_live.py, and its own skipif marker opting in.
+
+    Read per test, so a unit test that sends a fake name can never reach a real resolver, even in a live session.
+    """
+    if os.environ.get(LIVE_DNS) != "1" or node.path.name != "test_doh_live.py":
+        return False
+    return any(f"{LIVE_DNS}=1" in str(m.kwargs.get("reason", "")) for m in node.iter_markers("skipif"))
+
+
 def _no_network(method, url, headers, body, timeout):
     raise AssertionError(f"a test reached for the network: {method} {url}")
 
 
-def _unstubbed(module, name):
+def _unstubbed(module, name, what="a Docker daemon", hint="stub it, ask for idle_daemons, or ask for real_{name} and fake the docker command line"):
     def refuse(*args, **kwargs):
         # pytest.fail raises past `except Exception`, so a batch or a lane stop that catches errors cannot hide it.
-        pytest.fail(f"a test reached for a Docker daemon through {module}.{name}{args!r}; stub it, ask for idle_daemons, or ask for real_{name} and fake the docker command line")
+        pytest.fail(f"a test reached for {what} through {module}.{name}{args!r}; {hint.format(name=name)}")
 
     return refuse
 
@@ -111,6 +131,13 @@ def _test_daemon(request, monkeypatch):
     monkeypatch.setattr(daemons, "lanes", lambda path=None: TEST_DAEMON)
     monkeypatch.setattr(daemons, "knight_re", lambda: None)
     monkeypatch.setattr(container.Docker, "identity", _identity(rootless=False))
+
+
+@pytest.fixture(autouse=True)
+def _no_resolver_reached(request, monkeypatch):
+    if live_dns_test(request.node):
+        return
+    monkeypatch.setattr(doh, "https", _unstubbed("doh", "https", what="a DNS over HTTPS resolver", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
 
 
 def _identity(rootless):
@@ -164,6 +191,12 @@ def real_knight_re(monkeypatch):
 def real_identity(monkeypatch):
     """The real container.Docker.identity, for a test that fakes the docker info it reads."""
     monkeypatch.setattr(container.Docker, "identity", REAL_IDENTITY)
+
+
+@pytest.fixture
+def real_https(monkeypatch):
+    """The real doh.https, for a test of the HTTPS client itself against a TLS server on this machine."""
+    monkeypatch.setattr(doh, "https", REAL_HTTPS)
 
 
 @pytest.fixture
