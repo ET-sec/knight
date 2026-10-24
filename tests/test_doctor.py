@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from knight import approval, cli, doctor, lab
+from knight import approval, authorize, cli, doctor, lab
 
 
 def proc(stdout="", returncode=0):
@@ -190,9 +190,11 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "docker", "docker_variables", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
+    for name in ("python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
-    assert [c.name for c in doctor.run_all()][-1] == "re_runtimes"
+    names = [c.name for c in doctor.run_all()]
+    # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.
+    assert names[-1] == "re_runtimes" and "resolvers" in names
     assert doctor.run_all(tmp_path / "k")[-1].name == "signing key"
 
 
@@ -236,3 +238,37 @@ def test_every_broken_check_fails_knight_re(confined, name, value, phrase):
     confined.setattr(doctor.confine, name, lambda *a, **k: value)
     check = doctor.re_vm()
     assert check.status == doctor.FAIL and phrase in check.detail, check
+
+
+# --- The resolver list and root trust anchors every name off the lab reads -----------------
+# Each test below failed before its fix.
+
+GOOD = '[authorization]\nresolvers = ["https://r1.test/dns-query", "https://r2.test/dns-query"]\n'
+
+
+@pytest.mark.parametrize(("toml", "anchors", "phrase"), [
+    ('[authorization]\nresolvers = ["https://", "https://dns.google/dns-query"]\n', None, "resolver 'https://' names no host"),
+    ('[authorization]\nresolvers = ["https://dns.google/dns-query"]\n', None, "needs at least 2 resolvers on different hosts"),
+    (GOOD, "<TrustAnchor></TrustAnchor>", "holds no root trust anchor valid now"),
+    (GOOD, "not an anchor file", "cannot read the root trust anchor"),
+], ids=["no-host", "one-resolver", "no-anchor", "unreadable-anchors"])
+def test_doctor_reports_a_broken_resolver_list_or_anchor_file_without_a_query(monkeypatch, tmp_path, toml, anchors, phrase):
+    # Every hostname call off the lab now reads the resolver list and the root trust anchors, in every mode, so a broken
+    # one refused each such call with nothing said before the run. Doctor reads both from disk and says which is broken;
+    # it sends no query, since doh.https fails any unit test that reaches it.
+    config = tmp_path / "knight.toml"
+    config.write_text(toml)
+    if anchors is not None:
+        data = tmp_path / "authorization"
+        data.mkdir()
+        (data / "root-anchors.xml").write_text(anchors)
+        monkeypatch.setattr(authorize, "data_dir", lambda: data)
+    check = doctor.resolvers(config)
+    assert check.name == "resolvers" and check.status == doctor.FAIL and phrase in check.detail, check
+
+
+def test_doctor_passes_the_shipped_resolver_list_and_anchors():
+    # The resolvers and root trust anchors Knight ships read cleanly, and doctor says how many of each it found.
+    check = doctor.resolvers()
+    assert check.status == doctor.OK, check
+    assert check.detail.startswith(f"{len(authorize.resolvers())} DNS over HTTPS resolvers on different hosts, ") and "root trust anchor" in check.detail

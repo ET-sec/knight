@@ -346,7 +346,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
     if auth.get("mode") == "letter":
-        print("\nIn letter mode every address these names resolve to must also sit in a range listed under authorization.attested; for a cloud host, attest the provider's range with the client's account.")
+        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) must also sit in a range listed under authorization.attested, so attest every range the names' addresses use; for a cloud host, attest the provider's range with the client's account.")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")

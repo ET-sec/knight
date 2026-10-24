@@ -16,9 +16,10 @@ import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
-from knight import approval, confine, daemons, lab, passkey
+from knight import approval, authorize, confine, daemons, doh, lab, passkey
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -67,6 +68,22 @@ def gate_tests(root: Path | None = None) -> Check:
         return Check("gate tests", FAIL, "opa test did not finish")
     last = (proc.stdout.strip().splitlines() or ["no output"])[-1]
     return Check("gate tests", OK if proc.returncode == 0 else FAIL, last)
+
+
+def resolvers(path: Path | None = None) -> Check:
+    """The DNS over HTTPS resolvers and root trust anchors every hostname call off the lab reads, checked from disk.
+
+    It sends no query: the resolver list under `[authorization]` in knight.toml (or `path`) must read, at least two on
+    hosts of their own, and the bundled root-anchors.xml must hold a trust anchor valid now. Either one broken refuses
+    every name off the lab in every authorization mode (decision 0023), and the owner's proof in letter mode.
+    """
+    try:
+        urls = authorize.resolvers(path)
+        anchors = doh.load_anchors(authorize.data_dir() / "root-anchors.xml", datetime.now(UTC))
+    except (authorize.AuthorizationError, doh.DnsError) as exc:
+        return Check("resolvers", FAIL, str(exc))
+    plural = "" if len(anchors) == 1 else "s"
+    return Check("resolvers", OK, f"{len(urls)} DNS over HTTPS resolvers on different hosts, {len(anchors)} root trust anchor{plural} valid now")
 
 
 def docker(daemon: daemons.Daemon | None = None) -> Check:
@@ -267,7 +284,7 @@ def re_runtimes() -> Check:
 
 
 def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, docker, docker_variables, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
+    checks: list[Callable[[], Check]] = [python, opa, gate_tests, resolvers, docker, docker_variables, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
     if key is not None:
         checks.append(lambda: signing_key(key))
     return [check() for check in checks]
