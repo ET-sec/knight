@@ -31,10 +31,12 @@ or missing signature, a missing proof, a wildcard answer or alias, a DNAME,
 a CNAME beside other data, a loop, or a resolver that fails. A record set
 past `MAX_SIGNATURES`, keys past `MAX_KEYS_PER_TAG` and a validator past
 `MAX_VERIFICATIONS` are refused before dnspython checks them, and an RSA key
-over `MAX_RSA_BITS` is never tried, so a hostile zone cannot keep the
-harness validating between two requests. Every query asks the resolver to
-withhold the client's subnet. Only the harness calls this module; the
-policy gate has no network.
+over `MAX_RSA_BITS` is never tried. A delegation past `MAX_DS` usable DS
+records is refused before its keys are asked for, and a key is digested
+only against the DS records of its own key tag and algorithm, so a hostile
+zone cannot keep the harness validating between two requests. Every query
+asks the resolver to withhold the client's subnet. Only the harness calls
+this module; the policy gate has no network.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), Request for Comments (RFC),
@@ -60,7 +62,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -98,6 +100,7 @@ MAX_SIGNATURES = 8       # RRSIGs one record set may carry
 MAX_KEYS_PER_TAG = 2     # DNSKEYs that may share one (algorithm, key tag)
 MAX_VERIFICATIONS = 256  # signature checks one Validator may try, across every lookup it serves
 MAX_RSA_BITS = 4096      # RFC 3110's ceiling; a longer RSA key is never tried
+MAX_DS = 8               # usable DS records one delegation may list; each is digested against at most MAX_KEYS_PER_TAG keys
 ADDRESS_TYPES = (dns.rdatatype.A, dns.rdatatype.AAAA)
 
 
@@ -314,7 +317,7 @@ class Validator:
             keys = self._find(msg.answer, ROOT, dns.rdatatype.DNSKEY)
             if keys is None:
                 raise DnsError("the root zone answered with no DNSKEY records")
-            anchored = [k for k in keys if any(_ds_matches(ROOT, k, a) for a in self._anchors)]
+            anchored = _digested(ROOT, list(keys), self._anchors)
             if not anchored:
                 raise DnsError("no root DNSKEY matches the bundled trust anchor")
             self._check(keys, self._find(msg.answer, ROOT, dns.rdatatype.RRSIG, dns.rdatatype.DNSKEY), ROOT, dns.rdataset.from_rdata_list(keys.ttl, anchored))
@@ -356,11 +359,15 @@ class Validator:
         usable = [d for d in ds if d.digest_type in _DIGESTS and POLICY.ok_to_validate_ds(d.digest_type) and dns.dnssec.Algorithm.make(d.algorithm) in _SUPPORTED]
         if not usable:
             return INSECURE, None
+        # The DS set is the parent's to sign, so a zone that controls one delegation sizes it; capped before the keys
+        # are asked for, each record then costs at most MAX_KEYS_PER_TAG digests (_digested).
+        if len(usable) > MAX_DS:
+            raise DnsError(f"{_shown(child)} has {len(usable)} usable DS records at its parent, more than the {MAX_DS} Knight matches")
         kmsg = self._ask(child, dns.rdatatype.DNSKEY)
         child_keys = self._find(kmsg.answer, child, dns.rdatatype.DNSKEY)
         if child_keys is None:
             raise DnsError(f"{_shown(child)} has a DS record at its parent but answered with no DNSKEY records")
-        matched = [k for k in child_keys if k.flags & dns.dnssec.Flag.ZONE and any(_ds_matches(child, k, d) for d in usable)]
+        matched = _digested(child, [k for k in child_keys if k.flags & dns.dnssec.Flag.ZONE], usable)
         if not matched:
             raise DnsError(f"no DNSKEY of {_shown(child)} matches its DS record at the parent")
         self._check(child_keys, self._find(kmsg.answer, child, dns.rdatatype.RRSIG, dns.rdatatype.DNSKEY), child, dns.rdataset.from_rdata_list(child_keys.ttl, matched))
@@ -598,6 +605,25 @@ def _not_wild(name: dns.name.Name, sigs: dns.rrset.RRset | None) -> None:
     """Refuse a record synthesized from a wildcard: its signature counts fewer labels than its owner name has."""
     if sigs is not None and any(s.labels < len(name) - 1 for s in sigs):
         raise DnsError(f"{_shown(name)} was answered from a wildcard, which Knight does not accept")
+
+
+def _digested(zone: dns.name.Name, keys: list[dns.rdata.Rdata], ds_set: Iterable[dns.rdata.Rdata]) -> list[dns.rdata.Rdata]:
+    """The keys of `zone` that some record of `ds_set` names, in their own order.
+
+    A DS record names one key by its algorithm, key tag and digest, so a key is digested only against the records of
+    its own algorithm and tag, and more than MAX_KEYS_PER_TAG keys under one record's tag refuse before any digest.
+    The key set is matched before its own signature is checked, so its size is the zone's to pick (decision 0023
+    item 7).
+    """
+    named: dict[tuple[int, int], list[dns.rdata.Rdata]] = {}
+    for ds in ds_set:
+        named.setdefault((ds.algorithm, ds.key_tag), []).append(ds)
+    tagged = [(key, (key.algorithm, dns.dnssec.key_id(key))) for key in keys]
+    shared = Counter(tag for _, tag in tagged if tag in named)
+    for (_, tag), n in shared.items():
+        if n > MAX_KEYS_PER_TAG:
+            raise DnsError(f"{n} keys of {_shown(zone)} share key tag {tag}, more than the {MAX_KEYS_PER_TAG} Knight tries")
+    return [key for key, tag in tagged if any(_ds_matches(zone, key, ds) for ds in named.get(tag, ()))]
 
 
 def _ds_matches(zone: dns.name.Name, key: dns.rdata.Rdata, ds: dns.rdata.Rdata) -> bool:

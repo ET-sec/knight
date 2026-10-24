@@ -12,6 +12,7 @@ import re
 import ssl
 import threading
 import types
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1535,3 +1536,102 @@ def test_a_cname_for_one_type_beside_data_for_the_other_at_a_later_hop_is_refuse
         v.addresses(WWW, first)
         with pytest.raises(doh.DnsError, match=message):
             v.addresses(WWW, second)
+
+
+# --- Matching a zone's keys to its DS records is capped before any digest ---------
+# Each test below failed before its fix.
+
+OWNER = f.N("example.test.")
+
+
+def _digests(monkeypatch) -> list[dns.name.Name]:
+    """Every zone a DS digest is computed for from now on, in order."""
+    seen: list[dns.name.Name] = []
+    real = dns.dnssec.make_ds
+    monkeypatch.setattr(dns.dnssec, "make_ds", lambda name, *a, **k: seen.append(name) or real(name, *a, **k))
+    return seen
+
+
+def _with_ds(count: int) -> f.Hierarchy:
+    """The standard hierarchy, with test. listing `count` DS records for example.test.: the real one, then others of
+    its key tag and algorithm whose digests match no key. test. signs them all."""
+    h = f.standard()
+    h.zones[OWNER].add(REC.to_text(), "TXT", '"v=knight1 example"')
+    tld = h.zones[f.N("test.")]
+    real = tld.records[(OWNER, dns.rdatatype.DS)][0]
+    others = [real.replace(digest=i.to_bytes(32, "big")) for i in range(1, count)]
+    tld.records[(OWNER, dns.rdatatype.DS)] = dns.rrset.from_rdata(OWNER, f.TTL, real, *others)
+    return h.finish()
+
+
+def _with_keys(extra: Callable[[f.Zone], list[dns.rdata.Rdata]]) -> f.Hierarchy:
+    """The standard hierarchy, with example.test.'s DNSKEY set holding `extra(zone)` beside its own two keys, signed again
+    by its key-signing key, so only the count of keys differs from an honest zone."""
+    h = build()
+    owner = h.zones[OWNER]
+    keys = dns.rrset.from_rdata(OWNER, f.TTL, owner.ksk_rd, owner.zsk_rd, *extra(owner))
+    owner.records[(OWNER, dns.rdatatype.DNSKEY)] = keys
+    owner.sigs[(OWNER, dns.rdatatype.DNSKEY)] = owner._sign(keys, owner.ksk)
+    return h
+
+
+def _twins(key: dns.rdata.Rdata, count: int) -> list[dns.rdata.Rdata]:
+    """`count` keys that are not `key` with its key tag: the tag sums the rdata in 16-bit words, so swapping two
+    aligned words of the key keeps it."""
+    words = [key.key[i:i + 2] for i in range(0, len(key.key), 2)]
+    found: list[dns.rdata.Rdata] = []
+    for b in range(1, len(words)):
+        swapped = list(words)
+        swapped[0], swapped[b] = swapped[b], swapped[0]
+        twin = key.replace(key=b"".join(swapped))
+        if twin.key != key.key and twin.key not in {t.key for t in found}:
+            found.append(twin)
+        if len(found) == count:
+            return found
+    raise AssertionError("the key has too few distinct words to swap")
+
+
+@pytest.mark.parametrize("case", ["ds", "keys"])
+def test_a_delegation_with_too_many_ds_records_or_keys_under_one_tag_is_refused_before_any_digest(case, monkeypatch):
+    # Every zone key was digested against every usable DS record, before any cap applied and with no request between,
+    # so a zone serving about 1,360 DS records and 3,400 keys held one step of the walk for about 48 seconds. The DS set
+    # is capped, and a key is digested only against DS records of its own key tag and algorithm, at most 2 under one.
+    if case == "ds":
+        # Exactly the cap validates; one more is refused before the keys are asked for.
+        fine, _ = validator(_with_ds(8))
+        assert fine.txt(REC).dnssec == "validated"
+        h = _with_ds(9)
+        message = "example.test. has 9 usable DS records at its parent, more than the 8 Knight matches"
+    else:
+        h = _with_keys(lambda owner: _twins(owner.ksk_rd, 2))
+        message = f"keys of example.test. share key tag {dns.dnssec.key_id(h.zones[OWNER].ksk_rd)}, more than the 2 Knight tries"
+    v, resolver = validator(h)
+    digested = _digests(monkeypatch)
+    with pytest.raises(doh.DnsError, match=re.escape(message)):
+        v.txt(REC)
+    assert OWNER not in digested
+    assert (("example.test.", "DNSKEY") in resolver.queries) is (case == "keys")
+
+
+def _other_tags(owner: f.Zone, count: int) -> list[dns.rdata.Rdata]:
+    """`count` keys shaped like the zone's own, each of a key tag of its own that no DS record for the zone names."""
+    taken = {dns.dnssec.key_id(owner.ksk_rd), dns.dnssec.key_id(owner.zsk_rd)}
+    found = []
+    for i in range(1, 4 * count):
+        key = owner.zsk_rd.replace(key=i.to_bytes(32, "big"))
+        if dns.dnssec.key_id(key) not in taken:
+            taken.add(dns.dnssec.key_id(key))
+            found.append(key)
+        if len(found) == count:
+            return found
+    raise AssertionError("too few key tags left")
+
+
+def test_a_large_key_set_is_digested_only_where_a_key_shares_a_ds_records_tag(monkeypatch):
+    # A DNSKEY set grows during a rollover, so its size alone refuses nothing. A key whose tag and algorithm no DS record
+    # names cannot match one, so it is never digested: beside the zone's own two keys, 60 others (what fits the fake's
+    # 4096 byte answers) still validate with one digest for the zone, where every key was digested before.
+    v, _ = validator(_with_keys(lambda owner: _other_tags(owner, 60)))
+    digested = _digests(monkeypatch)
+    assert v.txt(REC).dnssec == "validated"
+    assert 1 <= digested.count(OWNER) <= doh.MAX_KEYS_PER_TAG
