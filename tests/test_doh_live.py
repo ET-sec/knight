@@ -24,9 +24,10 @@ live = pytest.mark.skipif(os.environ.get("KNIGHT_LIVE_DNS") != "1", reason="set 
 # Names for the target lookups (decision 0023), chosen 2026-10-24 and not yet probed: the owner's first live run
 # confirms each one still has the shape named here and dates this comment.
 LIVE_NAMES = {
-    "signed": "ietf.org.",       # a signed zone with A and AAAA records
-    "unsigned": "google.com.",   # a zone the walk proves unsigned
-    "cdn": "www.ietf.org.",      # a CNAME into a CDN, so the walk meets an alias at the asked name
+    "signed": "ietf.org.",           # a signed zone with A and AAAA records
+    "unsigned": "google.com.",       # a zone the walk proves unsigned
+    "cdn": "www.ietf.org.",          # a CNAME into a CDN, so the walk meets an alias at the asked name
+    "varies": "www.microsoft.com.",  # a CDN that steers each resolver to edges of its own, so answers may differ
 }
 
 
@@ -78,6 +79,36 @@ def test_a_real_cname_into_a_cdn_is_followed_hop_by_hop():
     for v in validators(follow=True):
         got = v.addresses(name, dns.rdatatype.A)
         assert got.found and len(got.chain) >= 2 and got.chain[0]["name"] == LIVE_NAMES["cdn"]
+
+
+@live
+def test_the_agreement_rule_holds_on_a_name_whose_answers_vary_by_resolver():
+    # Through the Prover's own entry point, which the tests above never reach: the configured resolvers, the shipped
+    # anchors, one validator per resolver across A and AAAA, the budget, the agreement and the pick. Either the address
+    # is in every resolver's answer, or the refusal names each resolver's answer.
+    name = LIVE_NAMES["varies"].rstrip(".")
+    found = authorize.Prover().target_address(name)
+    urls = authorize.resolvers()
+    assert found.record is not None and found.record["resolvers"] == urls
+    # Every resolver answered within the budget, so a refusal is the agreement's.
+    assert set(found.record["answers"]) == set(urls) and not [a for a in found.record["answers"].values() if "error" in a], found.reason
+    answers = {u: found.record["answers"][u]["A"] for u in urls}
+    if found.address is not None:
+        assert all(found.address in a["addresses"] for a in answers.values())
+        return
+    assert found.reason.startswith(f"resolvers share no IPv4 address for {name!r}: "), found.reason
+    for u, a in answers.items():
+        assert (f"{u} says {a['dnssec']} {a['addresses']}" if a["found"] else f"{u} says no address") in found.reason
+
+
+@live
+def test_the_prover_looks_a_signed_name_up_in_both_families_within_its_budget():
+    # The three default resolvers and two families fit the RESOLVE_SECONDS budget, and both families agree and
+    # validate, so a name off the lab is reachable by the path a run takes.
+    found = authorize.Prover().target_address(LIVE_NAMES["signed"].rstrip("."))
+    assert found.reason is None and found.address is not None and found.family == 4
+    assert found.families[4].status == "picked" and found.families[4].dnssec == "validated" and found.families[4].connected
+    assert found.families[6].status == "picked" and found.families[6].dnssec == "validated" and not found.families[6].connected
 
 
 @live
