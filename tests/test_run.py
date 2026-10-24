@@ -1873,6 +1873,27 @@ def test_an_answer_inside_the_egress_network_of_the_calls_own_daemon_is_refused_
     assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
 
 
+# --- The unspecified address as a target off the lab ------------------------------
+# Each test below pins behavior that has to stay, and fails when its line is broken on purpose.
+
+
+@needs_opa
+def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_counted(home, docker, quiet_host, tmp_path):
+    # `::` had its own reason and no test, so without it the call was refused as an untested IPv6 address: marked
+    # family_untested, which the run credential skips, with a reason that told the operator to wait for a later
+    # Knight. No target can be `::`, so the refusal is the target's and counts. The call is its plan's rank 1, so the
+    # refusal is shown to come before the claim.
+    sc, public, call = first_look(tmp_path, "::", targets=("::",))
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(call, sc, public, prover=World().prover())
+    assert result.status == "refused" and result.reasons == ["'::' is the unspecified address, which no target can be"]
+    assert docker.calls == [] and docker.guard_events == []
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert "family_untested" not in _calls()[-1] and "family_untested" not in json.loads(result.record.read_text())
+    assert cred._refused_since_renewal() == 1
+
+
 # --- What the lab path keeps -----------------------------------------------------------------
 # Each test below pins behavior 10b must keep.
 
