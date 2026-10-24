@@ -10,7 +10,9 @@ the security.txt check's) follows the World's, so no test expires.
 from __future__ import annotations
 
 import functools
+import ipaddress
 import json
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -26,7 +28,7 @@ import yaml
 import fakedns as f
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
-from knight import audit, authorize, cli, credential, doh, gate, run, scope
+from knight import addresses, audit, authorize, cli, credential, doh, gate, run, scope
 
 LABEL = "engagementlabel0123"
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
@@ -1228,3 +1230,69 @@ def test_harness_written_proofs_never_move_the_passkey_pins_scope_hash():
     base = hashlib.sha256(scope.canonical_bytes(sc)).hexdigest()
     with_proofs = {**sc, "authorization": {**sc["authorization"], "domain_proofs": {"app.example.test": {"verified": True}}, "address_proofs": {"10.0.0.1": {"attested": True}}, "signature_verified": True}}
     assert hashlib.sha256(scope.canonical_bytes(with_proofs)).hexdigest() == base
+
+
+# --- One list of address facts, a fetch bound at request time, a resolver with a host ----------
+# Each test below failed before its fix.
+
+NAME = "app.example.test"
+
+
+def gate_list(name: str) -> list[str]:
+    """One list from policy/gate.rego, as the gate writes it."""
+    text = (gate.repo_root() / "policy" / "gate.rego").read_text(encoding="utf-8")
+    return re.findall(r'"([^"]+)"', re.search(rf"^{name} := \[(.*?)\]", text, re.S | re.M).group(1))
+
+
+def test_a_resolver_address_with_no_host_is_refused(tmp_path):
+    # It passed as one host named "" and failed only when asked, as a refused call instead of a broken config.
+    path = tmp_path / "knight.toml"
+    path.write_text('[authorization]\nresolvers = ["https://", "https://dns.google/dns-query"]\n')
+    with pytest.raises(authorize.AuthorizationError, match=r"\[authorization\] resolver 'https://' names no host$"):
+        authorize.resolvers(path)
+
+
+@pytest.mark.parametrize("path", ["dns", "well_known", "attested"])
+def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, path):
+    # The default argument held the doh.https of import time, so no patch of it reached a default Prover. The client
+    # bound then is cut off here too, so the run before the fix reached no network.
+    asked = []
+
+    def offline(url, body=None, headers=None, limit=doh.DOH_LIMIT):
+        asked.append(url)
+        raise doh.DnsError(f"offline: {url}")
+
+    def cut(*args, **kwargs):
+        raise doh.DnsError("the client bound at import time was called")
+
+    monkeypatch.setattr(doh, "_request", cut)
+    monkeypatch.setattr(doh, "https", offline)
+    sc = {"dns": letter(), "well_known": letter(well_known=[NAME]), "attested": attested()}[path]
+    authorize.Prover(now=lambda: f.NOW, recheck=5).attach(sc, "203.0.113.5" if path == "attested" else NAME)
+    first = {"dns": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": RDAP}[path]
+    assert asked[:1] == [first]
+
+
+def test_the_non_global_ranges_match_the_gates_special_ranges():
+    # Python 3.12's is_global calls 192.0.0.9 global, so the screen copies the gate's own list, both families.
+    rows = gate_list("special_ranges")
+    assert [str(n) for n in addresses.NON_GLOBAL_V4] == [r for r in rows if ":" not in r]
+    assert [str(n) for n in addresses.NON_GLOBAL_V6] == [r for r in rows if ":" in r]
+
+
+def test_the_carrying_ranges_are_one_list():
+    # authorize.py kept its own list, which lacked the gate's ::/96, so letter mode attested an IPv4-compatible range.
+    assert [str(n) for n in addresses.CARRYING] == gate_list("translated_ranges")
+    assert all(any(n.subnet_of(t) for t in authorize.TRANSLATED) for n in addresses.CARRYING)
+    assert authorize._translated(ipaddress.ip_network("::c000:200/120"))
+
+
+# Each test below pins behavior 10b must keep.
+
+
+def test_loopback_attestation_survives_the_carrying_list():
+    # ::1 sits inside ::/96, so TRANSLATED with the gate's ::/96 and no carve-out would refuse a loopback attestation.
+    sc = letter(targets=("::1/128",), attested=[{"range": "::1/128", "owner": "Client", "statement": "s"}])
+    world = World()
+    assert proofs_for(world, sc, "::1")["::1/128"]["attested"]
+    assert world.prover().attach_address(sc, "::1")["authorization"]["address_proofs"]["::1"] == {"attested": True, "range": "::1/128"}

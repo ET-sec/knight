@@ -81,7 +81,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import audit, doh
+from knight import addresses, audit, doh
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -116,11 +116,10 @@ ATTEST_ONLY = tuple(
     ipaddress.ip_network(n)
     for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")
 )
-# Ranges that carry or translate another address, so their owner says nothing about the host behind them:
-# IPv4-mapped, 6to4, Teredo and the two NAT64 prefixes. Letter mode refuses them as ranges and as addresses.
-TRANSLATED = tuple(
-    ipaddress.ip_network(n) for n in ("::ffff:0:0/96", "2002::/16", "2001::/32", "64:ff9b::/96", "64:ff9b:1::/48")
-)
+# Ranges that carry or translate another address, so their owner says nothing about the host behind them: the
+# gate's own list (NAT64, the local NAT64 prefix, 6to4, Teredo, IPv4-compatible) and IPv4-mapped. Letter mode refuses
+# them as ranges and as addresses, but for `::` and `::1`, which carry nothing (_translated).
+TRANSLATED = (*addresses.CARRYING, addresses.MAPPED)
 
 
 class AuthorizationError(Exception):
@@ -278,6 +277,10 @@ def resolvers(path: Path | None = None) -> list[str]:
     found = section.get("resolvers")
     if not isinstance(found, list) or not all(isinstance(r, str) and r.startswith("https://") for r in found):
         raise AuthorizationError(f"{path} [authorization] resolvers must be a list of https:// addresses")
+    for r in found:
+        # A URL with no host would count as one more resolver here and fail only when asked, as a refused call.
+        if not urllib.parse.urlsplit(r).hostname:
+            raise AuthorizationError(f"{path} [authorization] resolver {r!r} names no host")
     hosts = {(urllib.parse.urlsplit(r).hostname or "").lower() for r in found}
     if len(hosts) != len(found) or len(found) < MIN_RESOLVERS:
         raise AuthorizationError(f"{path} [authorization] needs at least {MIN_RESOLVERS} resolvers on different hosts, found {len(hosts)}")
@@ -319,12 +322,17 @@ def _expired(proof: dict[str, Any], now: datetime) -> bool:
 
 
 class Prover:
-    """Checks and remembers owner proofs for one run. An answer older than `recheck_after` is checked again."""
+    """Checks and remembers owner proofs for one run.
+
+    An owner's answer older than `recheck_after` is checked again. `fetch` defaults to None, so doh.https is read when
+    each request is made, never when the prover was built: a test or a wrapper that replaces it reaches a default
+    prover too.
+    """
 
     def __init__(
         self,
         scope_path: Path | None = None,
-        fetch: doh.Fetch = doh.https,
+        fetch: doh.Fetch | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         resolver_urls: list[str] | None = None,
         anchors: list[Any] | None = None,
@@ -503,6 +511,10 @@ class Prover:
     def _resolver_list(self) -> list[str]:
         return self._resolvers if self._resolvers is not None else resolvers()
 
+    def _fetcher(self) -> doh.Fetch:
+        """The HTTPS client for every request this prover sends: the one it was given, or doh.https as it is now."""
+        return self._fetch if self._fetch is not None else doh.https
+
     def _token(self, scope: dict[str, Any]) -> str:
         token = (scope.get("authorization") or {}).get("token")
         if not isinstance(token, str) or not TOKEN.fullmatch(token):
@@ -540,7 +552,7 @@ class Prover:
         def asker(name: dns.name.Name, rdtype: dns.rdatatype.RdataType) -> Any:
             entry = {"via": url, "name": name.to_text(), "type": dns.rdatatype.to_text(rdtype)}
             try:
-                msg = doh.ask(self._fetch, url, name, rdtype)
+                msg = doh.ask(self._fetcher(), url, name, rdtype)
             except doh.DnsError as exc:
                 lookups.append({**entry, "result": f"error: {exc}"})
                 raise
@@ -571,7 +583,7 @@ class Prover:
     def _well_known_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         url = f"https://{_canonical(entry)}/.well-known/knight-authorization.txt"
         try:
-            status, _, body = self._fetch(url, None, {"accept": "text/plain"})
+            status, _, body = self._fetcher()(url, None, {"accept": "text/plain"})
         except doh.DnsError as exc:
             lookups.append({"via": "https", "name": url, "result": f"error: {exc}"})
             raise AuthorizationError(str(exc)) from exc
@@ -601,7 +613,7 @@ class Prover:
         if _attest_only(net):
             # No registry holds private, loopback, link-local or carrier shared addresses, so the attestation is all there is.
             return {**base, "attested": True, "registry": "none: a private, loopback, link-local or carrier shared range"}
-        owner = rdap_owner(self._fetch, str(net.network_address), lookups)
+        owner = rdap_owner(self._fetcher(), str(net.network_address), lookups)
         if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
             shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"
             raise AuthorizationError(f"{entry} reaches outside the registry block RDAP gives for it ({shown})")
@@ -701,7 +713,9 @@ def _attest_only(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
 
 
 def _translated(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
-    return net.version == 6 and any(net.overlaps(block) for block in TRANSLATED)
+    # TRANSLATED holds ::/96, which overlaps `::` and `::1`; the gate's own carve-out (::/127) keeps a loopback
+    # attestation and address readable, since neither carries another address.
+    return net.version == 6 and not net.subnet_of(addresses.CARVE_OUT) and any(net.overlaps(block) for block in TRANSLATED)
 
 
 def _words(text: str) -> list[str]:

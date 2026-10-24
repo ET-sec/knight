@@ -72,6 +72,8 @@ from typing import Any
 import ipaddress
 
 from knight import approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile
+# The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
+from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
@@ -178,33 +180,6 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         },
     )
     return path
-
-
-# IPv6 forms that carry an IPv4 address (the gate's translated_ranges, decision 0016), with the IPv4-mapped form.
-CARRYING = [ipaddress.ip_network(r) for r in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96")]
-
-
-def carried_ipv4(value: Any) -> ipaddress.IPv4Address | None:
-    """The IPv4 address an IPv6 address carries (IPv4-mapped, NAT64, 6to4, Teredo, IPv4-compatible), or None.
-
-    The gate refuses every one of these forms except IPv4-mapped; this reading lets a check compare them.
-    The local NAT64 prefix is read as a /96, its common use.
-    """
-    try:
-        ip = ipaddress.ip_address(str(value))
-    except ValueError:
-        return None
-    if ip.version == 4:
-        return None
-    if ip.ipv4_mapped:
-        return ip.ipv4_mapped
-    if ip.sixtofour:
-        return ip.sixtofour
-    if ip.teredo:
-        return ip.teredo[1]
-    if any(ip in net for net in CARRYING) and int(ip) > 1:
-        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
-    return None
 
 
 def same_address(a: Any, b: Any) -> bool:
