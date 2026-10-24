@@ -1579,16 +1579,19 @@ def test_a_run_stop_during_a_lookup_marks_the_record_run_stopped(home, docker, q
 
 @needs_opa
 @pytest.mark.parametrize(("key", "stops"), [("excluded", False), ("decoys", True)])
-def test_a_name_whose_answers_hold_an_excluded_or_decoy_address_is_refused_before_the_claim(home, docker, quiet_host, key, stops):
+def test_a_name_whose_answers_hold_an_excluded_or_decoy_address_is_refused_before_the_claim(home, docker, quiet_host, tmp_path, key, stops):
     # Each answer also holds a lower public address, which is the one the call would reach and the only one the gate's
     # second check sees; the screen matches every answer, so the excluded or decoy one refuses before anything starts.
+    # The call is its plan's rank 1, so the refusal is shown to come before the claim.
     world = world_of("203.0.113.5", "203.0.113.66")
-    result = run.execute(dict(OFF_LAB), off_lab_scope(**{key: ["203.0.113.66"]}), Path("unused.pub"), prover=world.prover())
+    sc, public, call = first_look(tmp_path, NAME, **{key: ["203.0.113.66"]})
+    result = run.execute(call, sc, public, prover=world.prover())
     tail = "which the scope flags as a decoy, lane stops" if stops else "which the scope excludes"
     assert result.status == "refused" and result.reasons == [f"{NAME!r} resolves to or through 203.0.113.66, {tail}"]
     assert result.stop_lane is stops and result.gate_refused is False
     assert docker.calls == [] and docker.guard_events == []
-    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and _calls()[-1]["decoy"] is stops
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds and _calls()[-1]["decoy"] is stops
 
 
 def test_a_call_to_a_name_off_the_lab_builds_no_list_scan_image(home, docker, quiet_host, monkeypatch):
@@ -1680,14 +1683,17 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
 
 
 @needs_opa
-def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(home, docker, quiet_host):
+def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(home, docker, quiet_host, tmp_path):
     # knight-egress carries IPv4 only until slice 3.7, so an IPv6 address was claimed, started and sent to a guard
-    # that could never reach it. It is refused at the lookup's place instead, marked untested, and not counted.
-    cred = credential.RunCredential("lab-001", {"r1"}, lambda: off_lab_scope("2001:db8::/32"), off_lab_scope("2001:db8::/32"))
-    result = run.execute(dict(SCAN, target="2001:db8::5"), off_lab_scope("2001:db8::/32"), Path("unused.pub"), prover=World().prover())
+    # that could never reach it. It is refused at the lookup's place instead, marked untested, and not counted. The
+    # call is its plan's rank 1, so a refusal after the claim would spend the rank the retry after slice 3.7 needs.
+    sc, public, call = first_look(tmp_path, "2001:db8::5", targets=("2001:db8::5",))
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"'2001:db8::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
     assert docker.calls == [] and docker.guard_events == []
-    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds
     assert _calls()[-1]["family_untested"] is True and json.loads(result.record.read_text())["family_untested"] is True
     assert cred._refused_since_renewal() == 0
 
@@ -1705,12 +1711,16 @@ def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, qui
 
 @needs_opa
 @pytest.mark.parametrize("target", ["127.0.0.1", "::1"])
-def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, quiet_host, target):
+def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, quiet_host, tmp_path, target):
     # Off the lab the tool joins its guard's network namespace, whose loopback holds nothing, so a scan of a loopback
-    # address scanned an empty namespace and reported it as the target.
-    result = run.execute(dict(SCAN, target=target), off_lab_scope(target), Path("unused.pub"), prover=World().prover())
+    # address scanned an empty namespace and reported it as the target. The call is its plan's rank 1, so the refusal
+    # is shown to come before the claim.
+    sc, public, call = first_look(tmp_path, target, targets=(target,))
+    result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"]
     assert docker.calls == [] and docker.guard_events == []
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "plan_claim" not in kinds and "call_started" not in kinds
 
 
 @needs_opa
@@ -1786,18 +1796,34 @@ def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, dock
     assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
 
 
-def signed_off_lab(tmp_path):
-    """off_lab_scope's targets and mode in a signed scope file, for a test that plans against it: (verified scope,
-    private key, public key, path), as `verified` gives them."""
+def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=()):
+    """off_lab_scope's mode in a signed scope file, with its targets or the ones given and the exclusions and decoys
+    given, for a test that plans against it: (verified scope, private key, public key, path), as `verified` gives them."""
     path = tmp_path / "off-lab.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
-    doc["scope"]["targets"] = [NAME, "203.0.113.0/24"]
+    doc["scope"]["targets"] = list(targets)
+    doc["scope"]["excluded"], doc["scope"]["flagged_decoys"] = list(excluded), list(decoys)
     doc["scope"]["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "off.key", tmp_path / "off.pub"
     scope.generate_key(private, public)
     scope.sign(path, private)
     return scope.verify(path, public), private, public, path
+
+
+def first_look(tmp_path, target: str, **fields) -> tuple[dict, Path, dict]:
+    """A plan made and recorded from signed_off_lab(tmp_path, **fields), and the call that is its rank 1, the first-look
+    naabu sweep of `target`: (verified scope, public key, call). The call matches its candidate in every field the claim
+    compares, so a claim of it would succeed, and a test that finds no plan_claim shows the refusal came first."""
+    from knight import decision, plan
+
+    verified = signed_off_lab(tmp_path, **fields)
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    call = dict(SCAN, tool="naabu", target=target)
+    (first,) = [c for c in doc["candidates"] if c["rank"] == 1]
+    assert {k: first.get(k) for k in ("lane", "tool", "profile", "target", "inputs")} == {k: call.get(k) for k in ("lane", "tool", "profile", "target", "inputs")}
+    return verified[0], verified[2], dict(call, plan_sha256=doc["sha256"], rank=1)
 
 
 @needs_opa
