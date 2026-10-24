@@ -21,12 +21,13 @@ from knight import authorize, doh
 
 live = pytest.mark.skipif(os.environ.get("KNIGHT_LIVE_DNS") != "1", reason="set KNIGHT_LIVE_DNS=1 to query public resolvers")
 
-# Names for the target lookups (decision 0023), chosen 2026-10-24 and not yet probed: the owner's first live run
-# confirms each one still has the shape named here and dates this comment.
+# Names for the target lookups (decision 0023), probed through all three bundled resolvers on 2026-10-24.
+# www.ietf.org was the first CDN pick, but it now answers A records at the name itself, so it no longer meets an
+# alias; www.python.org still answers a CNAME into Fastly through every resolver. Probe again when a test here fails.
 LIVE_NAMES = {
     "signed": "ietf.org.",           # a signed zone with A and AAAA records
     "unsigned": "google.com.",       # a zone the walk proves unsigned
-    "cdn": "www.ietf.org.",          # a CNAME into a CDN, so the walk meets an alias at the asked name
+    "cdn": "www.python.org.",        # a CNAME into a CDN, so the walk meets an alias at the asked name
     "varies": "www.microsoft.com.",  # a CDN that steers each resolver to edges of its own, so answers may differ
 }
 
