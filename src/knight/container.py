@@ -35,12 +35,13 @@ kill for output over the cap included. The guard image the call made ready
 before any claim is the one its guards start from, so it is not checked
 again; a guard on the egress network makes that network exist itself
 (guard.py), and so does the read of its subnets for the screen of a name
-off the lab, which comes before the claim. Images are built only here, on
-the daemon the call's containers run on. A kill at the timeout that the
-daemon does not confirm, or a guard it does not confirm removed, ends the
-call with UnstoppedError, or marks a stopped call `unstopped`, so no record
-says a container stopped when nobody confirmed it, and the chain keeps the
-call's start open for the next halt.
+off the lab, which comes before the claim; a network still missing then
+refuses the call. Images are built only here, on the daemon the call's
+containers run on. A kill at the timeout that the daemon does not confirm,
+or a guard it does not confirm removed, ends the call with UnstoppedError,
+or marks a stopped call `unstopped`, so no record says a container stopped
+when nobody confirmed it, and the chain keeps the call's start open for the
+next halt.
 
 Once per call, after its images and before any claim, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
@@ -184,7 +185,8 @@ class Backend(Protocol):
 
     def egress_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         """The egress network's subnets on this backend, the network made to exist first, as a guard there would make it;
-        the screen of a name off the lab refuses answers inside them."""
+        the screen of a name off the lab refuses answers inside them. Raises daemons.DaemonError when the daemon does not
+        answer or the network still does not exist, and the screen refuses on it."""
         ...
 
     def identity(self) -> dict[str, Any]:
@@ -342,9 +344,13 @@ class Docker:
             guard.ensure_egress_network(daemon=self.daemon)
         except guard.GuardError as exc:
             raise daemons.DaemonError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} did not answer: {exc}") from exc
-        return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network")
+        # ensure_egress_network does not read the create's exit status, so a network still missing here is one the
+        # daemon did not create: read as no subnets, it would pass the very answer the read is for.
+        return self._subnets(guard.EGRESS_NETWORK, f"the {guard.EGRESS_NETWORK} network", created=True)
 
-    def _subnets(self, network: str, shown: str) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    def _subnets(self, network: str, shown: str, created: bool = False) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+        """The subnets Docker gives `network`; none when the daemon has no such network, unless the network was just
+        made to exist (`created`), when a missing one raises daemons.DaemonError."""
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         try:
             proc = daemons.bounded(
@@ -360,6 +366,8 @@ class Docker:
         # address unplaced, sent to the egress bridge and out by the host's default route, or an answer inside one of
         # Knight's own networks unscreened.
         if proc.returncode != 0 and re.search(NO_NETWORK.format(re.escape(network)), said):
+            if created:
+                raise daemons.DaemonError(f"{where} has no {network!r} network after Knight asked it to create one, so the subnet Docker will give it cannot be read")
             return []
         if proc.returncode != 0:
             raise daemons.DaemonError(f"{where} did not answer: {said}")

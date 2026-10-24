@@ -1249,8 +1249,8 @@ def own_networks(daemon: daemons.Daemon) -> list[OwnNetwork]:
     machine's own addresses and the prefixes it is on (host_networks). Nothing for knight-re, which carries no egress.
     knight-egress is made to exist before it is read, since Docker picks its subnet only when it is created.
 
-    Raises daemons.DaemonError when the daemon cannot name its networks, and AuthorizationError when this machine's
-    addresses cannot be read; the screen refuses the call on either.
+    Raises daemons.DaemonError when the daemon cannot name its networks or did not create knight-egress, and
+    AuthorizationError when this machine's addresses cannot be read; the screen refuses the call on either.
     """
     if daemon.on_knight_re:
         return []

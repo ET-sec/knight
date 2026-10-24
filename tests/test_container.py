@@ -24,7 +24,7 @@ import dockerargv
 import dockercli
 import dockerinfo
 import fakebackend
-from knight import container, daemons, guard, profile
+from knight import authorize, container, daemons, guard, profile
 
 REAL_RUN = subprocess.run
 REAL_WHICH = shutil.which
@@ -747,8 +747,9 @@ def test_a_refused_guard_removal_docker_ps_no_longer_lists_ends_the_run_as_done(
 
 @pytest.mark.parametrize(("answer", "subnets"), [
     (Inspect(b"172.19.0.0/16 ", network="knight-egress"), ["172.19.0.0/16"]),
-    (Inspect(err=b"Error response from daemon: network knight-egress not found\n", code=1, network="knight-egress"), []),
-], ids=["one-subnet", "not-created-yet"])
+    # A network still missing once Docker was asked to create it refuses (below), so no "not found" case.
+    (Inspect(b"172.19.0.0/16 fd00:19::/64 ", network="knight-egress"), ["172.19.0.0/16", "fd00:19::/64"]),
+], ids=["one-subnet", "two-subnets"])
 def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, answer, subnets):
     # An answer inside knight-egress reaches the bridge's gateway, the daemon host itself, so the screen of a name off
     # the lab reads that network's subnets on the call's own daemon, as it reads the lab's.
@@ -768,12 +769,14 @@ def test_both_backends_name_the_egress_networks_subnets(backend, monkeypatch, an
 
 class EgressDaemon:
     """A daemon with no knight-egress until `docker network create` makes one, with the subnet Docker would pick from its
-    free pools then. `run` answers the guard's inspect and create (guard._docker), `popen` the bounded subnet read."""
+    free pools then. `run` answers the guard's inspect and create (guard._docker), `popen` the bounded subnet read.
+    With `create_fails` the create exits 1 and the network never exists."""
 
     MISSING = "Error response from daemon: network knight-egress not found\n"
+    NO_POOL = "Error response from daemon: all predefined address pools have been fully subnetted\n"
 
-    def __init__(self, hang: bool = False) -> None:
-        self.created, self.hang = False, hang
+    def __init__(self, hang: bool = False, create_fails: bool = False) -> None:
+        self.created, self.hang, self.create_fails = False, hang, create_fails
         self.asked: list[str] = []
 
     def run(self, cmd, **kwargs):
@@ -785,6 +788,8 @@ class EgressDaemon:
             return subprocess.CompletedProcess(cmd, 0 if self.created else 1, "[]" if self.created else "", "" if self.created else self.MISSING)
         if args[:3] == ["network", "create", "knight-egress"]:
             self.asked.append("create")
+            if self.create_fails:
+                return subprocess.CompletedProcess(cmd, 1, "", self.NO_POOL)
             self.created = True
             return subprocess.CompletedProcess(cmd, 0, "0123abcd\n", "")
         pytest.fail(f"the egress daemon fake answers the network's inspect and create, not {list(cmd)!r}")
@@ -812,6 +817,29 @@ def test_the_egress_network_exists_before_its_subnets_are_read(monkeypatch):
     monkeypatch.setattr(subprocess, "run", EgressDaemon(hang=True).run)
     with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(WHERE)} did not answer: cannot tell whether 'knight-egress' exists: docker network inspect did not finish in 60 seconds$"):
         container.Docker(daemons.lanes()).egress_subnets()
+
+
+# --- An egress network the daemon did not create ---------------------------------
+# Each test below failed before its fix.
+
+
+def test_an_egress_network_the_daemon_did_not_create_refuses_the_screen(monkeypatch):
+    # guard.ensure_egress_network ignores a create that exits non-zero, and the subnet read takes Docker's "not found"
+    # for no subnets, so the screen read no egress network at all and passed an answer inside the subnet Docker gives
+    # the network when the guard's own create succeeds after the claim, its gateway on the Docker host included.
+    daemon = EgressDaemon(create_fails=True)
+    monkeypatch.setattr(shutil, "which", lambda cmd, *a, **k: "/usr/bin/docker" if cmd == "docker" else REAL_WHICH(cmd, *a, **k))
+    monkeypatch.setattr(subprocess, "run", daemon.run)
+    monkeypatch.setattr(subprocess, "Popen", daemon.popen)
+    missing = f"{WHERE} has no 'knight-egress' network after Knight asked it to create one, so the subnet Docker will give it cannot be read"
+    with pytest.raises(daemons.DaemonError, match=rf"^{re.escape(missing)}$"):
+        container.Docker(daemons.lanes()).egress_subnets()
+    assert daemon.asked == ["inspect", "create", "subnets"]
+    # The screen refuses an answer in 172.16.0.0/12, which the scope lists, since it cannot read Knight's own networks.
+    four = authorize.Family(["172.18.0.1"], ["172.18.0.1"], "172.18.0.1", "validated", "picked", connected=True)
+    found = authorize.TargetAddress("172.18.0.1", None, None, families={4: four}, name="app.example.test", answered=True)
+    scope = {"targets": ["app.example.test", "172.16.0.0/12"], "excluded": [], "flagged_decoys": []}
+    assert authorize.screen(found, scope, lambda: authorize.own_networks(daemons.lanes())) == (f"cannot check 'app.example.test' against Knight's own networks: {missing}", False)
 
 
 # --- A name off the lab is never looked up in a container ----------------------------------
