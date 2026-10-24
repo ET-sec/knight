@@ -1086,7 +1086,13 @@ def test_a_live_dns_session_stands_aside_only_for_the_live_dns_tests(request, mo
     assert conftest.live_dns_test(node("tests/test_authorize.py", live)) is False
     monkeypatch.delenv("KNIGHT_LIVE_DNS")
     assert conftest.live_dns_test(node("tests/test_doh_live.py", live)) is False
-    # And the client this test was given is the guarded one, whatever the session.
+
+    # And the client this test was given is the guarded one, whatever the session. The request under the client is cut
+    # off, so a run without the guard fails on the cut and asks no resolver for r1.test.
+    def cut(*args, **kwargs):
+        raise doh.DnsError("the unguarded client was called")
+
+    monkeypatch.setattr(doh, "_request", cut)
     with pytest.raises(pytest.fail.Exception, match="DNS over HTTPS resolver"):
         doh.https(URL)
 
@@ -1490,3 +1496,42 @@ def test_an_unsigned_alias_into_a_signed_zone_reads_unsigned():
     h = hosts(("www.unsigned.test.", "CNAME", "edge.example.test."), ("edge.example.test.", "A", "203.0.113.9"))
     v, _ = validator(h, follow=True)
     assert v.addresses(f.N("www.unsigned.test."), A) == doh.Addresses(True, "A", ["203.0.113.9"], "unsigned", [hop("www.unsigned.test.", "unsigned"), hop("edge.example.test.")])
+
+
+# --- The NSEC3 bitmap check and the rule across types at a later hop -------------
+# Each test below pins behavior that has to stay, and fails when its line is broken on purpose.
+
+
+@pytest.mark.parametrize("asked", ["A", "AAAA"])
+def test_an_nsec3_denial_whose_bitmap_lists_the_asked_type_does_not_prove_it_absent(asked):
+    # Only the NSEC half of the asked-type check had a test, so an NSEC3 check that still read TXT passed. Here www
+    # holds both types in an NSEC3 zone, and a resolver drops the asked set and answers NODATA with the signed SOA and
+    # www's own NSEC3 record, whose bitmap lists A and AAAA: read as proof, it would erase a signed set carrying a
+    # tripwire.
+    h = hosts(("www.example.test.", "A", "203.0.113.7"), ("www.example.test.", "AAAA", "2001:db8::7"), owner_nsec3=True)
+    zone = h.zones[f.N("example.test.")]
+    soa = signed(h, zone.records[(zone.origin, dns.rdatatype.SOA)])
+
+    def nodata(resp):
+        resp.set_rcode(dns.rcode.NOERROR)
+        resp.answer = []
+        resp.authority = soa + list(zone.denials[WWW])
+
+    v, _ = validator(h, when("www.example.test.", asked, nodata), follow=True)
+    with pytest.raises(doh.DnsError, match=f"the denial from example.test. does not prove www.example.test. has no {asked} record"):
+        v.addresses(WWW, dns.rdatatype.from_text(asked))
+
+
+def test_a_cname_for_one_type_beside_data_for_the_other_at_a_later_hop_is_refused():
+    # The rule had a test only at the asked name, so a validator that held aliases there alone passed. RFC 1034 section
+    # 3.6.2 holds at every name in the chain: here mid.example.test, the second name, answers a CNAME for A and signed
+    # AAAA data, and the shared validator refuses it whichever type it asks first.
+    h = hosts(("www.example.test.", "CNAME", "mid.example.test."), ("mid.example.test.", "CNAME", "edge.example.test."),
+              ("edge.example.test.", "A", "203.0.113.9"), ("edge.example.test.", "AAAA", "2001:db8::9"))
+    data = signed(h, dns.rrset.from_text("mid.example.test.", 300, "IN", "AAAA", "2001:db8::66"))
+    message = re.escape("mid.example.test. answers a CNAME for A and AAAA data, which one name may not hold (RFC 1034 section 3.6.2)")
+    for first, second in ((A, AAAA), (AAAA, A)):
+        v, _ = validator(h, when("mid.example.test.", "AAAA", answer_with(*data)), follow=True)
+        v.addresses(WWW, first)
+        with pytest.raises(doh.DnsError, match=message):
+            v.addresses(WWW, second)
