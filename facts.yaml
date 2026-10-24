@@ -146,6 +146,31 @@ facts:
       - '(?:under|within) (\d+) seconds'
   second_sweep_seconds:
     source: {python: src/knight/audit.py, name: SECOND_SWEEP_SECONDS}
+  halt_sweep_seconds:
+    # The longest one daemon's sweep may hold a halt before its row reads as not reached.
+    source: {python: src/knight/audit.py, name: SWEEP_SECONDS}
+    untagged:
+      - 'not finished after (\d+) seconds'
+  halt_ps_cap_kib:
+    source: {python: src/knight/daemons.py, name: MAX_PS, divide_by: 1024}
+    untagged:
+      - '(\d+) KiB for a `docker ps`'
+  halt_kill_ids:
+    source: {python: src/knight/daemons.py, name: MAX_IDS}
+    untagged:
+      - 'at most (\d+) to one kill'
+  halt_kill_rounds:
+    source: {python: src/knight/daemons.py, name: ROUNDS}
+    untagged:
+      - 'kills again, up to (\d+) rounds'
+  halt_drop_seconds:
+    source: {python: src/knight/guard.py, name: DROP_SECONDS}
+    untagged:
+      - 'for at most (\d+) seconds, then its containers die'
+  halt_drop_workers:
+    source: {python: src/knight/guard.py, name: DROP_WORKERS}
+    untagged:
+      - 'up to (\d+) at once and for at most'
 
   # Crawler
   crawler_output_cap_mb:

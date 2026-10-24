@@ -64,6 +64,12 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `tier_max` | 1000 | `src/knight/plan.py` `TIER_MAX` |
 | `halt_seconds` | 5 | `tests/test_m1_exit.py` |
 | `second_sweep_seconds` | 1 | `src/knight/audit.py` `SECOND_SWEEP_SECONDS` |
+| `halt_sweep_seconds` | 60 | `src/knight/audit.py` `SWEEP_SECONDS` |
+| `halt_ps_cap_kib` | 64 | `src/knight/daemons.py` `MAX_PS` |
+| `halt_kill_ids` | 256 | `src/knight/daemons.py` `MAX_IDS` |
+| `halt_kill_rounds` | 4 | `src/knight/daemons.py` `ROUNDS` |
+| `halt_drop_seconds` | 5 | `src/knight/guard.py` `DROP_SECONDS` |
+| `halt_drop_workers` | 16 | `src/knight/guard.py` `DROP_WORKERS` |
 | `crawler_output_cap_mb` | 8 | `crawler/crawl.py` `MAX_OUTPUT` |
 | `crawler_links_per_page` | 256 | `crawler/crawl.py` `MAX_LINKS` |
 | `crawler_rate_cap` | 10 | `crawler/crawl.py` |
