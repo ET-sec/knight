@@ -10,20 +10,24 @@
 # when a git call fails, so a hook goes on without the file only when the
 # file is not there.
 private_file() {
-  local top common main
+  local top common bare main
   top="$(git rev-parse --show-toplevel)" || return 2
   if [ -f "$top/$1" ]; then
     printf '%s\n' "$top/$1"
     return 0
   fi
   # The main checkout is taken to be the parent of the common git directory,
-  # and only when that directory is named .git, as after a plain git clone.
-  # A bare repository has no main checkout, and a submodule or a repository
-  # made with --separate-git-dir keeps its main checkout away from its git
-  # directory, where this lookup does not look; a linked worktree there
-  # needs its own copies.
+  # and only when that directory is named .git and the repository is not
+  # bare, as after a plain git clone. A bare repository has no main checkout,
+  # even when it is kept as <dir>/.git. A submodule or a repository made with
+  # --separate-git-dir keeps its main checkout away from its git directory,
+  # so a linked worktree there needs its own copies. When that git directory
+  # is itself named .git, this lookup reads the directory that holds it,
+  # which is not the main checkout.
   common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 2
   [ "$(basename "$common")" = .git ] || return 1
+  bare="$(git config --type=bool --default=false core.bare)" || return 2
+  [ "$bare" = false ] || return 1
   main="$(dirname "$common")"
   if [ -f "$main/$1" ]; then
     printf '%s\n' "$main/$1"

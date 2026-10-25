@@ -4,8 +4,10 @@ Git checks out tracked files only, so a worktree made with `git worktree add`
 has no .githooks/authors.allow and no .gitleaks.local.toml of its own. The
 hooks ask private_file in .githooks/lib.sh for each: the worktree's own copy
 first, then the main checkout's, taken as the parent of the common git
-directory when that directory is named .git. A bare repository has no main
-checkout, so a worktree of one reads only its own copies. private_file
+directory when that directory is named .git and the repository is not
+bare. A bare repository has no main checkout, even when it is kept as
+<dir>/.git, so a worktree of one reads only its own copies, as does a
+worktree of a repository whose git directory has another name. private_file
 returns 1 when neither place has the file, and the hook goes on without it;
 any other failure, a git call that fails or a lib.sh that defines no
 private_file, blocks the hook.
@@ -170,13 +172,22 @@ class Repository:
         self.git(self.base, "clone", "-q", str(self.main), str(path))
         return path
 
-    def bare_worktree(self) -> Path:
-        """A worktree of a bare clone at knight.git, added from the bare repository, so its common git directory is knight.git."""
-        bare = self.base / "knight.git"
+    def bare_worktree(self, at: str) -> Path:
+        """A worktree of a bare clone at `at`, added from the bare repository, so its common git directory is `at`."""
+        bare = self.base / at
         self.git(self.base, "clone", "-q", "--bare", str(self.main), str(bare))
         path = self.base / "bare-worktree"
         self.git(bare, "worktree", "add", "-q", str(path), "main")
         return path
+
+    def separate_worktree(self) -> tuple[Path, Path]:
+        """A clone made with --separate-git-dir=store/knight.git and a linked worktree of it; returns the clone and the worktree."""
+        (self.base / "store").mkdir()
+        checkout = self.base / "separate"
+        self.git(self.base, "clone", "-q", f"--separate-git-dir={self.base / 'store' / 'knight.git'}", str(self.main), str(checkout))
+        path = self.base / "separate-worktree"
+        self.git(checkout, "worktree", "add", "-q", "-b", "other", str(path))
+        return checkout, path
 
     def scan(self, where: Path) -> subprocess.CompletedProcess:
         """Runs the pre-commit hook up to its gitleaks scan, everything before the repo checker, in `where`."""
@@ -295,7 +306,7 @@ def test_with_no_copy_anywhere_the_lookup_prints_nothing_and_commit_msg_lets_the
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("argument", ["--show-toplevel", "--git-common-dir"])
+@pytest.mark.parametrize("argument", ["--show-toplevel", "--git-common-dir", "core.bare"])
 def test_a_git_call_that_fails_makes_the_lookup_print_nothing_and_return_2(repo, argument):
     # Without the failure, the lookup would print the main checkout's copy.
     put(repo.main, RULES, PRIVATE_RULES)
@@ -338,11 +349,24 @@ def test_a_plain_clone_resolves_its_own_files_and_never_its_origins(repo):
         assert found(repo.lookup(clone, name)) == (clone / name).resolve()
 
 
-def test_a_worktree_of_a_bare_repository_resolves_its_own_files_and_never_those_beside_the_repository(repo):
-    tree = repo.bare_worktree()
+# A bare clone kept as knight/.git passes the .git check, as a maintainer's bare clone with worktrees beside it does.
+@pytest.mark.parametrize("at", ["knight.git", "knight/.git"], ids=["knight.git", "dot-git"])
+def test_a_worktree_of_a_bare_repository_resolves_its_own_files_and_never_those_beside_the_repository(repo, at):
+    tree = repo.bare_worktree(at)
     for name in PRIVATE:
-        # A bare repository has no main checkout, so the directory that holds knight.git is never read as one.
-        put(repo.base, name, "beside knight.git\n")
+        # A bare repository has no main checkout, so the directory that holds it is never read as one.
+        put((repo.base / at).parent, name, f"beside {at}\n")
+        missing(repo.lookup(tree, name))
+        put(tree, name, "worktree\n")
+        assert found(repo.lookup(tree, name)) == (tree / name).resolve()
+
+
+def test_a_worktree_of_a_repository_whose_git_directory_is_not_named_dot_git_resolves_only_its_own_files(repo):
+    checkout, tree = repo.separate_worktree()
+    for name in PRIVATE:
+        # The parent of store/knight.git is not the main checkout, and the lookup does not find the main checkout here.
+        put(repo.base / "store", name, "beside knight.git\n")
+        put(checkout, name, "main checkout\n")
         missing(repo.lookup(tree, name))
         put(tree, name, "worktree\n")
         assert found(repo.lookup(tree, name)) == (tree / name).resolve()
