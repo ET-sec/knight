@@ -62,12 +62,17 @@ class Response:
 
 
 class Request:
-    def __init__(self, url, sid="", callback=None, meta=None, **kwargs):
+    def __init__(self, url, sid="", callback=None, meta=None, _retry_count=0, **kwargs):
         self.url = url
         self.sid = sid
         self.callback = callback
         self.meta = meta or {}
+        self._retry_count = _retry_count
         self._session_kwargs = kwargs
+
+    def copy(self):
+        # As Scrapling's: a copy of meta, and the same session arguments, the content callback among them.
+        return Request(self.url, sid=self.sid, callback=self.callback, meta=dict(self.meta), _retry_count=self._retry_count, **self._session_kwargs)
 
 
 class CurlFailure(Exception):
@@ -158,6 +163,12 @@ class World:
 
 
 class Spider:
+    # Scrapling's own defaults: the answers it counts as blocked, and how many times it sends a blocked request again.
+    max_blocked_retries = 3
+
+    async def is_blocked(self, response):
+        return response.status in {401, 403, 407, 429, 444, 500, 502, 503, 504}
+
     async def start_requests(self):
         # Scrapling's own default: one plain request per start URL.
         for url in self.start_urls:
@@ -213,6 +224,14 @@ class Spider:
                 encoding = config.get("encoding", charset(response.headers) or "utf-8")
                 if str(encoding).lower() in LXML_UNKNOWN:
                     await self.on_error(req, LookupError(f"unknown encoding: '{encoding}'"))
+                    continue
+                # The engine asks is_blocked about every answer that arrived in full. A blocked one reaches no
+                # callback: it is sent again while its retries last, and then only a warning is logged.
+                if await self.is_blocked(response):
+                    if req._retry_count < self.max_blocked_retries:
+                        retry = req.copy()
+                        retry._retry_count += 1
+                        queue.append(retry)
                     continue
                 try:
                     async for r in self.parse(response):
@@ -374,6 +393,8 @@ def test_session_headers_and_pacing(crawl, capsys):
     assert kw["impersonate"] is None and kw["stealthy_headers"] is False and kw["follow_redirects"] is False
     s = World.spider
     assert s.download_delay == pytest.approx(0.1) and s.concurrent_requests == 1 and s.autothrottle_max_delay == 5.0
+    # Scrapling sends a blocked request 3 more times by default, outside the max_pages budget.
+    assert s.max_blocked_retries == 0
     crawl({}, port=443, scheme="https", rate=1)
     assert World.sessions["default"].kw["headers"]["Host"] == "app.test"
     assert World.spider.download_delay == 1.0
@@ -384,6 +405,27 @@ def test_only_slow_down_answers_count_as_blocking(crawl, capsys):
     s = World.spider
     blocked = {code: asyncio.run(s.is_blocked(Response("x", {"status": code}))) for code in (200, 401, 403, 404, 429, 503)}
     assert blocked == {200: False, 401: False, 403: False, 404: False, 429: True, 503: True}
+
+
+def test_a_429_or_503_answer_is_neither_retried_nor_recorded(crawl, capsys):
+    # With no blocked retries Scrapling's engine logs a warning and returns before any callback, so such a page is
+    # sent once, not recorded and not counted, and nothing it lists is followed. A 401 is an answer, and recorded.
+    site = {
+        ORIGIN + "/": {"title": "Home", "links": ["/busy", "/down", "/locked", "/after"]},
+        ORIGIN + "/busy": {"status": 429, "headers": {"Content-Type": "text/html", "Retry-After": "1"}, "links": ["/never"]},
+        ORIGIN + "/down": {"status": 503, "links": ["/never"]},
+        ORIGIN + "/locked": {"status": 401, "title": "Sign in"},
+        ORIGIN + "/after": {"title": "After"},
+    }
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    parsed = parse.parse("scrapling_crawl_v1", out.encode())
+    recs = [json.loads(line) for line in out.splitlines()]
+    paths = [r["path"] for r in recs if r["kind"] == "page"]
+    assert "/busy" not in paths and "/down" not in paths and {"/locked", "/after"} <= set(paths)
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(paths) == len(parsed)
+    assert World.fetched.count(ORIGIN + "/busy") == 1 and World.fetched.count(ORIGIN + "/down") == 1
+    assert not any(u.startswith(ORIGIN + "/never") for u in World.fetched)
 
 
 @pytest.mark.parametrize("change", [{"port": 0}, {"port": 65536}, {"max_pages": 0}, {"max_pages": 501}, {"rate": 0}, {"rate": 10001}])
