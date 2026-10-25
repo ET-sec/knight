@@ -7,8 +7,9 @@ traffic to any other address; this script also refuses to queue a URL for
 any other scheme, address or port, so the crawl never even tries.
 
 Scrapling does the fetching (its HTTP fetcher), the link following and the
-backoff: AutoThrottle slows the crawl down when the site answers slowly or
-starts blocking, and the crawl never sends faster than the scope's rate.
+backoff: AutoThrottle slows the crawl down when the site answers slowly and
+on any answer outside 2xx, a redirect or a 404 included, and the crawl never
+sends faster than the scope's rate.
 
 Every response body is read through a cap: curl hands each decoded chunk to
 `Body`, which keeps at most MAX_BODY bytes and stops the transfer past it, so
