@@ -17,14 +17,14 @@ The ground rules of [CONTRIBUTING.md](CONTRIBUTING.md#ground-rules-for-changes),
 
 ## Setup
 
-You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins. From the repository root:
+You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins. In a clone of your own, with a virtual environment of its own active, run from the repository root (a worktree skips these lines; see **Worktrees** below):
 
 ```sh
 pip install --require-hashes -r requirements-dev.txt
 git config core.hooksPath .githooks
 ```
 
-The first line is the install CI uses. It installs Knight's dependencies and pytest, pinned by hash, but not Knight itself, so the tests import the package from `src` through `PYTHONPATH=src`, as CI does. `pip install -e .` adds the `knight` command. The workflow audit tool, zizmor, comes from `pip install --require-hashes -r scripts/requirements.txt`.
+The first line is the install CI uses. It installs Knight's dependencies and pytest, pinned by hash, but not Knight itself, so the tests import the package from `src` through `PYTHONPATH=src`, as CI does. In that environment, `pip install -e .` adds the `knight` command. The workflow audit tool, zizmor, comes from `pip install --require-hashes -r scripts/requirements.txt`.
 
 The hooks:
 
@@ -32,7 +32,7 @@ The hooks:
 - `commit-msg` refuses an author, committer or co-author missing from the approved identity list, when one is set up.
 - `pre-push` scans every unpushed commit for secrets and personal data.
 
-**Worktrees.** A virtual environment shared across worktrees imports Knight from wherever it was installed, often the main clone. From the worktree root, run the tests and the `knight` command with `PYTHONPATH=src`, as CI does, so the worktree's own code runs. `core.hooksPath` is shared with the main clone, and its relative path finds each worktree's own `.githooks`.
+**Worktrees.** A virtual environment shared across worktrees imports Knight from wherever it was installed, often the main clone. From the worktree root, run the tests and the `knight` command with `PYTHONPATH=src`, as CI does, so the worktree's own code runs. `core.hooksPath` is shared with the main clone, and its relative path finds each worktree's own `.githooks`. Change nothing outside your worktree and a scratch directory of your own: not the main clone, another worktree, a shared virtual environment, git's shared config or another branch. Never install into a shared environment, `pip install -e .` included: its `knight` command is the one the maintainer signs with, and an install from a worktree points it at your branch. A bare `pip` may belong to another environment on your path, since an environment made by uv has no pip of its own. If a package is missing, or your branch changes the requirements, make an environment inside the worktree (`python -m venv .venv`, which `.gitignore` covers) or stop and ask.
 
 **Knight home.** Only the tests get a private Knight home (`tests/conftest.py` `_private_knight_home`). Any other `knight` command uses `~/.knight`, which holds the maintainer's audit chains, approvals and halts, unless `KNIGHT_HOME` names another. Outside pytest, make one scratch directory for the task with `mktemp -d`, note its path, and put the variable on the same line as every `knight` command, for example `KNIGHT_HOME=<scratch> PYTHONPATH=src knight doctor`. An `export` in an earlier command does not carry over to the next one in an agent shell that starts fresh, and a command without the variable uses `~/.knight`. A halt kills every container labelled with its engagement id on the Docker host and on knight-re, whatever the home, and the maintainer's ids are listed only in `~/.knight`, so never use `lab-001`, `lab-inject` or a readable name such as `demo` or `test`. Make one fresh random id for the task, as `tests/livelab.py` `engagement` does, with `python3 -c 'import secrets; print("agent-" + secrets.token_hex(6))'`, note it and reuse it. An end to end run belongs in a live test, which gets its own home, keys and engagement id (`tests/livelab.py` `engagement` and `signed`).
 
