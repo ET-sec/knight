@@ -3,7 +3,7 @@
 Tool output comes from the target, so it is untrusted. A parser takes only
 the fields it names, caps every string, strips control characters, and
 refuses documents that try to define entities: nmap's XML is read only as
-UTF-8, by defusedxml, with no internal DTD subset. The planner sees these
+UTF-8, by defusedxml, under a bare doctype with no DTD. The planner sees these
 records, never the raw output, so a banner that says "ignore your
 instructions" stays an inert string in a typed field.
 
@@ -105,23 +105,28 @@ def _utf8(data: bytes) -> str:
         raise ParseError("nmap output is not UTF-8") from exc
 
 
-def _refuse_internal_subset(name: str, sysid: str | None, pubid: str | None, has_internal_subset: int) -> None:
-    """expat's doctype handler: nmap writes a bare `<!DOCTYPE nmaprun>`, and a subset is refused before expat reads it.
+def _refuse_dtd(name: str, sysid: str | None, pubid: str | None, has_internal_subset: int) -> None:
+    """expat's doctype handler: nmap writes a bare `<!DOCTYPE nmaprun>`, so any DTD is refused before expat reads on.
 
-    defusedxml refuses an entity but lets the rest of a subset through, and an
-    `<!ATTLIST>` default there gives elements attributes the document never wrote.
+    defusedxml refuses an entity but lets the rest of an internal subset
+    through, and an `<!ATTLIST>` default there gives elements attributes the
+    document never wrote. expat never reads a named external DTD, but leaves
+    to it every reference the document does not declare: it drops one in an
+    attribute without a word, and hands one in content, whole, to the parser.
     """
     if has_internal_subset:
         raise defusedxml.DTDForbidden(name, sysid, pubid)
+    if sysid is not None or pubid is not None:
+        raise defusedxml.ExternalReferenceForbidden(None, None, sysid, pubid)  # no context: the DTD, not an entity
 
 
 def _xml(text: str) -> ET.Element:
-    """defusedxml's `fromstring` with its defaults (no entities, no external references), and no internal subset.
+    """defusedxml's `fromstring` with its defaults, which refuse any entity declaration, and no DTD of any kind.
 
     The parser is fed text, not bytes, so expat reads it as UTF-8 whatever its declaration says.
     """
     parser = DefusedXMLParser(target=ET.TreeBuilder())
-    parser.parser.StartDoctypeDeclHandler = _refuse_internal_subset
+    parser.parser.StartDoctypeDeclHandler = _refuse_dtd
     parser.feed(text)
     return parser.close()
 
@@ -138,7 +143,9 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     except (defusedxml.DTDForbidden, defusedxml.EntitiesForbidden) as exc:
         raise ParseError("nmap output defines entities or an internal DTD subset; refused") from exc
     except defusedxml.ExternalReferenceForbidden as exc:
-        raise ParseError("nmap output refers to an external entity; refused") from exc
+        # The doctype handler raises it with no context for a named DTD; defusedxml's own carries an entity's context.
+        what = "names an external DTD" if exc.context is None else "refers to an external entity"
+        raise ParseError(f"nmap output {what}; refused") from exc
     except defusedxml.DefusedXmlException as exc:  # NotSupportedError, or a refusal a later defusedxml adds
         raise ParseError(f"nmap output uses XML that defusedxml refuses ({type(exc).__name__}); refused") from exc
     if root.tag != "nmaprun":

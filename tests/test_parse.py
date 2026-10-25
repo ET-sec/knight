@@ -220,6 +220,23 @@ def test_an_internal_subset_is_refused_even_when_it_defines_no_entity(doctype):
         parse.nmap_xml_v1(data.encode())
 
 
+EXTERNAL_DTDS = {
+    "system": '<!DOCTYPE nmaprun SYSTEM "http://198.51.100.7/track.dtd">',
+    "public": '<!DOCTYPE nmaprun PUBLIC "-//Example//DTD Nmap//EN" "file:///etc/passwd">',
+}
+
+
+@pytest.mark.parametrize("doctype", list(EXTERNAL_DTDS.values()), ids=list(EXTERNAL_DTDS))
+def test_a_doctype_naming_an_external_dtd_is_refused(doctype):
+    # nmap writes a bare <!DOCTYPE nmaprun>. expat never reads a named DTD, but leaves to it every reference the
+    # document does not declare: under nmap's doctype "Open&u;SSH" is malformed, under a named DTD it read as OpenSSH.
+    with pytest.raises(parse.ParseError, match="well-formed"):
+        parse.nmap_xml_v1(nmap(SERVICE.format("Open&u;SSH")))
+    for data in (FIXTURE.read_bytes(), nmap(SERVICE.format("Open&u;SSH"))):
+        with pytest.raises(parse.ParseError, match="names an external DTD"):
+            parse.nmap_xml_v1(data.replace(b"<!DOCTYPE nmaprun>", doctype.encode(), 1))
+
+
 def test_a_run_of_doctype_openings_is_refused_at_once():
     # The old pattern <!DOCTYPE[^>]*\[ scanned to the end from every opening, so its time grew with the square of the size.
     data = b"<!DOCTYPE" * (512 * 1024 // 9)
@@ -231,7 +248,7 @@ def test_a_run_of_doctype_openings_is_refused_at_once():
 
 def test_defusedxml_still_refuses_entities_behind_the_subset_rule(monkeypatch):
     # The doctype handler refuses a subset before expat reads it; without the handler, defusedxml refuses the declaration.
-    monkeypatch.setattr(parse, "_refuse_internal_subset", lambda *args: None)
+    monkeypatch.setattr(parse, "_refuse_dtd", lambda *args: None)
     for data in (BOMB, XXE):
         with pytest.raises(parse.ParseError, match="entities"):
             parse.nmap_xml_v1(data)
@@ -252,7 +269,7 @@ def test_every_refusal_from_defusedxml_is_a_parse_error(monkeypatch, refusal):
     def refuse(*args):
         raise refusal
 
-    monkeypatch.setattr(parse, "_refuse_internal_subset", refuse)
+    monkeypatch.setattr(parse, "_refuse_dtd", refuse)
     with pytest.raises(parse.ParseError, match="refused"):
         parse.nmap_xml_v1(FIXTURE.read_bytes())
 
