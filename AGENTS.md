@@ -76,8 +76,8 @@ CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` 
   - `fix(run): lab name lookups run behind a guard open only to Docker's resolver`
   - `test(pipeline): the injection suite runs on a fake container backend, held to Docker's order`
 - One logical change per commit. A fix comes with a test that fails before the fix and passes after it.
-- Pull requests need all five<!--fact:required_checks--> CI jobs green (policy, lab, repo-checks, secrets, workflow-audit) and merge by rebase, so `main` stays linear.
-- Never `--no-verify`, and never a force push to `main`.
+- Pull requests need all five<!--fact:required_checks--> CI jobs green (policy, lab, repo-checks, secrets, workflow-audit), and the maintainer merges them by rebase, so `main` stays linear.
+- Never `--no-verify`.
 - No trailer or line that credits the coding tool or model that wrote the change: no `Co-Authored-By` for a tool, no "Generated with".
 - For the Developer Certificate of Origin sign-off, follow [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin).
 
@@ -97,6 +97,7 @@ Stop and ask the maintainer instead:
 - Signing a scope, an approval or a batch, making or enrolling a key or a passkey, or lifting a halt, by any route: `knight approve`, `knight scope sign`, `knight scope keygen`, `knight approver add` or `knight resume`, the functions behind them in `src/knight/` (`scope.generate_key`, `scope.sign`, `scope.add_approver`, `approval.sign`, `batch.sign`, `audit.resume`), or a test helper such as `tests/livelab.py` `signed` run outside pytest. These are the maintainer's signatures. Throwaway keys live only in a test's temporary directory.
 - Reading, copying or using the maintainer's key files, signed scopes, approvals or batches.
 - Reading, changing or deleting anything in the real Knight home, `~/.knight`: halt files, audit chains, `approvals.db`, `approvers.pin`, `knight.toml`, keys, runs, evidence and the knight-re stamps. Run `knight halt` only with a scratch home you made and an engagement id of your own, because only `knight resume` lifts a halt.
+- `git push`, `gh pr merge` and any other write to this repository on GitHub, its pull requests or its issues, `scripts/tool_freshness.py issue` included. The maintainer pushes and merges. An outside contributor's agent pushes only to the contributor's own fork, when asked.
 - `sudo`, or anything that prompts for a password.
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
