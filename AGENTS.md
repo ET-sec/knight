@@ -63,8 +63,8 @@ A new live test runs under an engagement id of its own, from `livelab.engagement
 | Switch | What the tests reach | Where they run |
 |--------|----------------------|----------------|
 | `KNIGHT_LAB_TESTS=1` | Docker and the bundled lab | CI's `lab` job, or any machine with Docker; the bundled lab only |
-| `KNIGHT_RUNSC_TESTS=1` | A Docker daemon with gVisor's `runsc` registered | CI's `lab` job; on a Mac, against knight-re, with `KNIGHT_RUNSC_DOCKER_HOST` set to knight-re's forwarded Docker socket (its path is in the `tests/test_runsc.py` docstring), since without it they reach the default Docker socket |
-| `KNIGHT_RE_TESTS=1` | knight-re, the confined virtual machine on a Mac ([docs/runtime.md](docs/runtime.md)) | A Mac where the maintainer has started knight-re |
+| `KNIGHT_RUNSC_TESTS=1` | A Docker daemon with gVisor's `runsc` registered | CI's `lab` job. On a Mac only the maintainer runs them, against knight-re, with `KNIGHT_RUNSC_DOCKER_HOST` set to knight-re's forwarded Docker socket (its path is in the `tests/test_runsc.py` docstring), since without it they reach the default Docker socket |
+| `KNIGHT_RE_TESTS=1` | knight-re, the confined virtual machine on a Mac ([docs/runtime.md](docs/runtime.md)) | The maintainer, on a Mac with knight-re started; never an agent |
 | `KNIGHT_BROWSER_TESTS=1` | A headless Chromium on this machine, with Node.js and `npm ci` done | Locally; CI does not run them |
 | `KNIGHT_LIVE_DNS=1` | Public resolvers on the internet (`tests/test_doh_live.py`) | The maintainer, by hand; never an agent |
 
@@ -100,6 +100,7 @@ Stop and ask the maintainer instead:
 - `sudo`, or anything that prompts for a password.
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
+- Creating, building, starting, stopping, updating or deleting knight-re (`vm/knight-re.sh`, or `limactl` by hand); starting Docker Desktop while knight-re runs; opening or closing the encrypted volume knight-re lives on; and any `docker` command typed by hand against knight-re's socket. When a test or `knight doctor` says knight-re is not running or not created, stop and ask.
 - Any edit that weakens the gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
 - Setting a catalog tool to `current` outside the procedure in [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool).
 
