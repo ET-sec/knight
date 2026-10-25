@@ -76,7 +76,7 @@ CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` 
 - One logical change per commit. A fix comes with a test that fails before the fix and passes after it.
 - Pull requests need all five<!--fact:required_checks--> CI jobs green (policy, lab, repo-checks, secrets, workflow-audit) and merge by rebase, so `main` stays linear.
 - Never `--no-verify`, and never a force push to `main`.
-- No trailer or line that names a tool or a model: no `Co-Authored-By` for a tool, no "Generated with".
+- No trailer or line that credits the coding tool or model that wrote the change: no `Co-Authored-By` for a tool, no "Generated with".
 - For the Developer Certificate of Origin sign-off, follow [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin).
 
 ## Writing rules
