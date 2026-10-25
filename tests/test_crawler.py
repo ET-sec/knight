@@ -83,15 +83,23 @@ class CurlResponse:
 
 
 class Selector:
-    """scrapling.parser.Selector over the body the crawler kept: answers from the site spec, and records what it was given."""
+    """scrapling.parser.Selector over the body the crawler kept: answers from the site spec, and records what it was given.
+
+    A spec's "unparsable" makes it fail the way upstream PRs #528 and #536 report the real one failing: "constructor"
+    raises while it parses (malformed bytes), and "css" raises from every query, as when a body that holds only
+    whitespace, a doctype or a comment leaves the root as None and css() calls None.xpath."""
 
     built: list = []
 
     def __init__(self, content=None, url="", **kw):
         Selector.built.append((url, len(content or b"")))
         self.response = Response(url, World.site.get(url, {}))
+        if self.response.spec.get("unparsable") == "constructor":
+            raise ValueError("the parser could not read this body")
 
     def css(self, sel):
+        if self.response.spec.get("unparsable") == "css":
+            raise AttributeError("'NoneType' object has no attribute 'xpath'")
         return self.response.css(sel)
 
 
@@ -155,8 +163,12 @@ class Spider:
                         await self.on_error(req, CurlFailure("stopped", CurlResponse(response.status, response.headers)))
                         continue
                     response.body = b""  # with a content callback, curl keeps no body of its own
-                async for r in self.parse(response):
-                    queue.append(r)
+                try:
+                    async for r in self.parse(response):
+                        queue.append(r)
+                except Exception as error:
+                    # Scrapling's engine sends an exception from the callback to on_error, then takes the next request.
+                    await self.on_error(req, error)
 
         asyncio.run(drive())
 
@@ -582,3 +594,38 @@ def test_a_page_that_answers_resets_the_count_of_timeouts(crawl, capsys, monkeyp
     site[ORIGIN + "/"]["links"] = links
     assert crawl(site) == 0
     assert World.paused == 0 and all(ORIGIN + f"/fast{i}" in World.fetched for i in range(4))
+
+
+# --- a body the parser cannot read: the page is still recorded, and the summary still counts it ------------
+
+
+@pytest.mark.parametrize(
+    "path, spec, truncated",
+    [
+        ("/broken", {"title": "Broken", "forms": [{"action": "/f"}], "scripts": ["/never.js"], "links": ["/never"], "unparsable": "constructor"}, False),
+        ("/broken", {"title": "Broken", "forms": [{"action": "/f"}], "scripts": ["/never.js"], "links": ["/never"], "unparsable": "css"}, False),
+        ("/sitemap.xml", {"headers": {"Content-Type": "application/xml"}, "locs": ["/never"], "unparsable": "css"}, False),
+        # Cut short at the request timeout: on_error records it, and a raise there would end the whole crawl.
+        ("/broken", {"title": "Broken", "links": ["/never"], "body": b"<html>", "timeout": True, "unparsable": "css"}, True),
+    ],
+    ids=["constructor", "none-root", "sitemap", "truncated"],
+)
+def test_a_page_whose_body_cannot_be_parsed_is_still_recorded_and_the_summary_counts_it(crawl, capsys, path, spec, truncated):
+    # Scrapling sends a callback's exception to on_error, which records only a page cut short, so a page the
+    # crawler counted and then failed to parse would leave the summary counting one page more than it printed.
+    site = {ORIGIN + "/": {"title": "Home", "links": [path, "/after"]}, ORIGIN + path: spec, ORIGIN + "/after": {"title": "After"}}
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    parsed = parse.parse("scrapling_crawl_v1", out.encode())
+    recs = [json.loads(line) for line in out.splitlines()]
+    records = [r for r in recs if r["kind"] == "page"]
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(records) == len(parsed)
+    pages = {r["path"]: r for r in records}
+    # Recorded as a page that is not HTML: its status and headers, and nothing read from the body.
+    content_type = spec.get("headers", {}).get("Content-Type", "text/html")
+    broken = pages[path]
+    assert broken["status"] == 200 and broken["content_type"] == content_type and broken["truncated"] is truncated
+    assert broken["title"] == "" and broken["forms"] == [] and broken["scripts"] == []
+    # No link from the body is followed, and the crawl goes on.
+    assert not any(u.startswith(ORIGIN + "/never") for u in World.fetched)
+    assert ORIGIN + "/after" in World.fetched and pages["/after"]["title"] == "After"

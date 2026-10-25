@@ -240,7 +240,6 @@ def main() -> int:
         pages += 1
         headers = {str(k).lower(): v for k, v in dict(raw_headers).items()}
         html = "html" in str(headers.get("content-type", ""))
-        doc = Selector(content=content, url=url) if html and content else None
         page = {
             "kind": "page",
             "path": cap(path),
@@ -249,29 +248,36 @@ def main() -> int:
             "server": cap(headers.get("server")),
             "powered_by": cap(headers.get("x-powered-by")),
             "location": cap(headers.get("location")),
-            "title": cap(doc.css("title::text").get() if doc is not None else ""),
+            "title": "",
             "forms": [],
             "scripts": [],
             "truncated": truncated,
         }
         links: list[str] = []
-        if doc is not None:
-            for form in doc.css("form")[:MAX_LIST]:
-                page["forms"].append({
-                    "action": cap(form.attrib.get("action")),
-                    "method": cap((form.attrib.get("method") or "get").lower()),
-                    "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
-                })
-            page["scripts"] = [cap(s) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
-            links = (doc.css("a::attr(href), link::attr(href)").getall() + page["scripts"])[:MAX_LINKS]
-        elif path == "/robots.txt" and status == 200:
-            # utf-8-sig removes one leading byte order mark, which strip() would leave on the first key.
-            for line in content.decode("utf-8-sig", "replace").splitlines()[:MAX_LINKS]:
-                key, _, value = line.partition(":")
-                if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
-                    links.append(value.strip())
-        elif path == "/sitemap.xml" and status == 200 and content:
-            links = Selector(content=content, url=url).css("loc::text").getall()[:MAX_LINKS]
+        try:
+            doc = Selector(content=content, url=url) if html and content else None
+            if doc is not None:
+                page["title"] = cap(doc.css("title::text").get())
+                for form in doc.css("form")[:MAX_LIST]:
+                    page["forms"].append({
+                        "action": cap(form.attrib.get("action")),
+                        "method": cap((form.attrib.get("method") or "get").lower()),
+                        "inputs": [cap(i.attrib.get("name")) for i in form.css("input, select, textarea")[:MAX_LIST] if i.attrib.get("name")],
+                    })
+                page["scripts"] = [cap(s) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
+                links = (doc.css("a::attr(href), link::attr(href)").getall() + page["scripts"])[:MAX_LINKS]
+            elif path == "/robots.txt" and status == 200:
+                # utf-8-sig removes one leading byte order mark, which strip() would leave on the first key.
+                for line in content.decode("utf-8-sig", "replace").splitlines()[:MAX_LINKS]:
+                    key, _, value = line.partition(":")
+                    if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
+                        links.append(value.strip())
+            elif path == "/sitemap.xml" and status == 200 and content:
+                links = Selector(content=content, url=url).css("loc::text").getall()[:MAX_LINKS]
+        except Exception:
+            # The page is counted already, so a body the parser cannot read (malformed bytes, or no element in it) is
+            # recorded like a page that is not HTML: its status and headers, no field read from the body and no link from it.
+            page["title"], page["forms"], page["scripts"], links = "", [], [], []
         if headers.get("location"):
             links.append(str(headers["location"]))
         if not emit(page):
