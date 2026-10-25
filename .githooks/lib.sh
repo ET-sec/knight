@@ -14,9 +14,12 @@ private_file() {
     printf '%s\n' "$top/$1"
     return 0
   fi
-  # The main checkout holds the repository's common git directory, named .git.
-  # In a bare repository or a submodule that directory has another name and
-  # there is no main checkout to read.
+  # The main checkout is taken to be the parent of the common git directory,
+  # and only when that directory is named .git, as after a plain git clone.
+  # A bare repository has no main checkout, and a submodule or a repository
+  # made with --separate-git-dir keeps its main checkout away from its git
+  # directory, where this lookup does not look; a linked worktree there
+  # needs its own copies.
   common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 1
   [ "$(basename "$common")" = .git ] || return 1
   main="$(dirname "$common")"
