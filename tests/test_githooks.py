@@ -3,7 +3,9 @@
 Git checks out tracked files only, so a worktree made with `git worktree add`
 has no .githooks/authors.allow and no .gitleaks.local.toml of its own. The
 hooks ask private_file in .githooks/lib.sh for each: the worktree's own copy
-first, then the main checkout's.
+first, then the main checkout's, taken as the parent of the common git
+directory when that directory is named .git. A bare repository has no main
+checkout, so a worktree of one reads only its own copies.
 
 Each test builds its own repository, a main checkout and one linked
 worktree, so no test reads this checkout's private files. Git runs with
@@ -13,7 +15,9 @@ dropped, so the developer's git setup never reaches a test. A real commit
 would also run pre-commit, which calls scripts/check_repo.py, so the test
 repository's core.hooksPath holds only this checkout's commit-msg, linked
 in. The private gitleaks rules are tested through the part of pre-commit
-that picks the config and runs gitleaks, read from the hook itself.
+that picks the config and runs gitleaks, read from the hook itself. Each
+lookup calls private_file inside an if, as the hooks do, where set -e stops
+nothing.
 """
 
 import os
@@ -121,13 +125,24 @@ class Repository:
         return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True)
 
     def lookup(self, where: Path, name: str) -> subprocess.CompletedProcess:
-        """Sources this checkout's lib.sh under set -euo pipefail, as the hooks run, and asks private_file for `name`."""
-        script = 'set -euo pipefail; . "$1"; private_file "$2"'
+        """Sources this checkout's lib.sh under set -euo pipefail and asks private_file for `name` as the hooks do, inside an if.
+
+        Inside an if, set -e stops nothing, so a check in lib.sh that holds only under set -e fails here as it fails in the hooks.
+        """
+        script = r"""set -euo pipefail; . "$1"; if out="$(private_file "$2")"; then printf '%s\n' "$out"; else exit 1; fi"""
         return subprocess.run(["bash", "-c", script, "lookup", str(LIB), name], cwd=where, env=self.env, capture_output=True, text=True)
 
     def clone(self) -> Path:
         path = self.base / "clone"
         self.git(self.base, "clone", "-q", str(self.main), str(path))
+        return path
+
+    def bare_worktree(self) -> Path:
+        """A worktree of a bare clone at knight.git, added from the bare repository, so its common git directory is knight.git."""
+        bare = self.base / "knight.git"
+        self.git(self.base, "clone", "-q", "--bare", str(self.main), str(bare))
+        path = self.base / "bare-worktree"
+        self.git(bare, "worktree", "add", "-q", str(path), "main")
         return path
 
     def scan(self, where: Path) -> subprocess.CompletedProcess:
@@ -191,6 +206,16 @@ def test_a_plain_clone_resolves_its_own_files_and_never_its_origins(repo):
         missing(repo.lookup(clone, name))
         put(clone, name, "clone\n")
         assert found(repo.lookup(clone, name)) == (clone / name).resolve()
+
+
+def test_a_worktree_of_a_bare_repository_resolves_its_own_files_and_never_those_beside_the_repository(repo):
+    tree = repo.bare_worktree()
+    for name in PRIVATE:
+        # A bare repository has no main checkout, so the directory that holds knight.git is never read as one.
+        put(repo.base, name, "beside knight.git\n")
+        missing(repo.lookup(tree, name))
+        put(tree, name, "worktree\n")
+        assert found(repo.lookup(tree, name)) == (tree / name).resolve()
 
 
 @pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
