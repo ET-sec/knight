@@ -206,7 +206,9 @@ def ask(fetch: Fetch, resolver: str, name: dns.name.Name, rdtype: dns.rdatatype.
 def load_anchors(path: Path, now: datetime) -> list[dns.rdata.Rdata]:
     """The root zone's DS trust anchors from IANA's root-anchors.xml that are valid at `now`."""
     try:
-        tree = defusedxml.ElementTree.fromstring(path.read_text(encoding="utf-8"))
+        # IANA's file carries no doctype, so none is let through: an <!ATTLIST> default would write dates no KeyDigest
+        # holds, and under a named external DTD the parser drops an undeclared reference without a word.
+        tree = defusedxml.ElementTree.fromstring(path.read_text(encoding="utf-8"), forbid_dtd=True)
     except (OSError, ET.ParseError, defusedxml.DefusedXmlException) as exc:
         raise DnsError(f"cannot read the root trust anchor {path}: {exc}") from exc
     anchors = []

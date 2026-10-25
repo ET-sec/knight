@@ -1473,6 +1473,19 @@ def test_an_anchor_file_that_defines_an_entity_is_refused(tmp_path):
         doh.load_anchors(path, f.NOW)
 
 
+@pytest.mark.parametrize(("doctype", "valid"), [
+    ('<!DOCTYPE TrustAnchor [<!ATTLIST KeyDigest validFrom CDATA "2024-07-18T00:00:00+00:00">]>', ""),
+    ('<!DOCTYPE TrustAnchor SYSTEM "x.dtd">', 'validFrom="2024-07-18T00:00:00+00:00&x;"'),
+], ids=["attribute_default", "external_dtd"])
+def test_an_anchor_file_with_a_doctype_is_refused(tmp_path, doctype, valid):
+    # IANA's file carries no doctype. An <!ATTLIST> default gave this KeyDigest a validFrom it does not write, and under
+    # a doctype naming an external DTD the parser dropped the undeclared &x; from validFrom; each file loaded key tag 38696.
+    path = tmp_path / "root-anchors.xml"
+    path.write_text(f'<?xml version="1.0"?>{doctype}{ANCHOR.format(valid=valid, fields=GOOD_FIELDS)}', encoding="utf-8")
+    with pytest.raises(doh.DnsError, match="cannot read the root trust anchor"):
+        doh.load_anchors(path, f.NOW)
+
+
 def test_https_ignores_a_proxy_named_in_the_environment(server, monkeypatch, real_https):
     # A proxy in the operator's shell would carry every resolver, proof and registry request through a host Knight
     # never chose (gap audit GA-033). The proxy named here listens nowhere, so a request that used it would fail.
