@@ -37,7 +37,7 @@ import logging
 import re
 import sys
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 
 MAX_FIELD = 256
@@ -63,6 +63,8 @@ UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f
 # The discovery files first: with one request at a time, the links they list are queued before the
 # home page's links can fill the request budget.
 SEEDS = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/")
+# What curl_cffi leaves as it is when it percent-encodes a URL before sending it (requote_uri); it encodes the rest.
+URL_SAFE = "!#$%&'()*+,/:;=?@[]~|"
 
 
 def cap(value: object) -> str:
@@ -71,7 +73,8 @@ def cap(value: object) -> str:
 
 
 def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
-    """The path and query of a URL on this one origin, or None for any other place or a URL that does not parse."""
+    """The path and query of a URL on this one origin, percent-encoded as curl sends them, or None for any other
+    place or a URL that does not parse."""
     try:
         parts = urlsplit(url)
         url_port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -85,7 +88,13 @@ def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
     path = parts.path or "/"
     if path.startswith("//") or "\\" in path:
         return None
-    return path + (f"?{parts.query}" if parts.query else "")
+    try:
+        # One form for seen, queued and every recorded path: printable ASCII, as on the wire. A page cut short is
+        # recorded from on_error, which has only the URL as queued, and a space or a letter outside ASCII there
+        # failed the parser's path rule and refused the whole output.
+        return quote(path + (f"?{parts.query}" if parts.query else ""), safe=URL_SAFE)
+    except UnicodeEncodeError:  # a lone surrogate, which curl could not send either
+        return None
 
 
 class Body:

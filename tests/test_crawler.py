@@ -12,6 +12,7 @@ import sys
 import traceback
 import types
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -96,6 +97,20 @@ def charset(headers):
     return found.group(1) if found else None
 
 
+def requote(url):
+    """The URL as curl_cffi 0.16.3 sends it and reports it back, from requote_uri: every character outside its safe
+    set percent-encoded, an escape already there kept. (requote_uri also decodes an escaped letter, digit or -._~,
+    which no test here holds.)"""
+    return quote(url, safe="!#$%&'()*+,/:;=?@[]~|")
+
+
+def site_spec(url, default):
+    """The spec of the page a URL reaches: the server reads the URL curl sent, so a raw and an encoded URL are one page."""
+    if url in World.site:
+        return World.site[url]
+    return next((spec for key, spec in World.site.items() if requote(key) == requote(url)), default)
+
+
 class Selector:
     """scrapling.parser.Selector over the body the crawler kept: answers from the site spec, and records what it was given.
 
@@ -107,7 +122,7 @@ class Selector:
 
     def __init__(self, content=None, url="", **kw):
         Selector.built.append((url, len(content or b"")))
-        self.response = Response(url, World.site.get(url, {}))
+        self.response = Response(url, site_spec(url, {}))
         if self.response.spec.get("unparsable") == "constructor":
             raise ValueError("the parser could not read this body")
 
@@ -160,8 +175,9 @@ class Spider:
             while queue and len(World.fetched) < 200 and not getattr(self, "_paused", False):
                 req = queue.pop(0)
                 World.fetched.append(req.url)
-                spec = World.site.get(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
-                response = Response(req.url, spec)
+                spec = site_spec(req.url, {"status": 404, "headers": {"Content-Type": "text/html"}})
+                # A Request keeps its URL as given, and the response carries the URL curl sent.
+                response = Response(requote(req.url), spec)
                 response.meta = dict(req.meta)
                 write = req._session_kwargs.get("content_callback")
                 if write is not None:
@@ -443,6 +459,12 @@ def test_the_crawler_loads_without_scrapling_and_leaves_no_bytecode(monkeypatch)
         ("http://10.0.0.5:3001/a", None),
         ("http:///a", None),
         ("http://[fd00::5/", None),
+        # Percent-encoded as curl_cffi sends it, an escape already there kept.
+        (ORIGIN + "/a b?q=x y", "/a%20b?q=x%20y"),
+        (ORIGIN + "/über", "/%C3%BCber"),
+        (ORIGIN + "/\u200b/x", "/%E2%80%8B/x"),
+        (ORIGIN + "/a%20b|c", "/a%20b|c"),
+        (ORIGIN + "/a\ud800", None),
     ],
 )
 def test_origin_path_keeps_only_this_origin(crawler, url, path):
@@ -693,3 +715,39 @@ def test_a_page_whose_charset_lxml_does_not_know_is_still_recorded(crawl, capsys
     assert page["status"] == 200 and page["content_type"] == content_type and page["server"] == "nginx" and page["truncated"] is False
     # The page reached the callback, so the crawler read its body and followed what it lists.
     assert ORIGIN + followed in World.fetched and ORIGIN + "/after" in World.fetched
+
+
+# --- a path curl percent-encodes: every record holds the path curl sent, so the output still parses -------------
+
+
+@pytest.mark.parametrize("path, sent", [("/a b", "/a%20b"), ("/über", "/%C3%BCber"), ("/\u200b/x", "/%E2%80%8B/x")], ids=["space", "non-ascii", "zero-width"])
+@pytest.mark.parametrize("via", ["link", "robots"])
+def test_a_page_cut_short_at_a_path_curl_encodes_is_recorded_as_curl_sent_it(crawl, capsys, path, sent, via):
+    # curl_cffi percent-encodes a URL before it sends it, and a page that answers in full is recorded from the URL
+    # curl reports. A page cut short is recorded from on_error, which has only the URL the crawler queued: its raw
+    # path failed the parser's printable path rule (and a zero-width space was stripped, leaving //x), so the
+    # whole output was refused.
+    site = {ORIGIN + path: {"body": b"x" * 20, "timeout": True}, ORIGIN + "/after": {"title": "After"}}
+    if via == "robots":
+        site[ORIGIN + "/robots.txt"] = {"headers": {"Content-Type": "text/plain"}, "body": f"Disallow: {path}\nAllow: /after\n".encode()}
+    else:
+        site[ORIGIN + "/"] = {"title": "Home", "links": [path, "/after"]}
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    parsed = parse.parse("scrapling_crawl_v1", out.encode())
+    recs = [json.loads(line) for line in out.splitlines()]
+    pages = [r for r in recs if r["kind"] == "page"]
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(pages) == len(parsed)
+    cut = next(r for r in pages if r["path"] == sent)
+    assert cut["truncated"] is True and cut["status"] == 200
+    assert World.fetched.count(ORIGIN + path) == 1 and ORIGIN + "/after" in World.fetched
+
+
+def test_a_link_written_raw_and_percent_encoded_is_fetched_once(crawl, capsys):
+    # Both forms are one URL on the wire, so the second would send the same request again.
+    site = {ORIGIN + "/": {"title": "Home", "links": ["/a b", "/a%20b", "/über", "/%C3%BCber"]}, ORIGIN + "/a b": {"title": "A"}, ORIGIN + "/über": {"title": "U"}}
+    assert crawl(site) == 0
+    sent = [requote(u) for u in World.fetched]
+    assert sent.count(ORIGIN + "/a%20b") == 1 and sent.count(ORIGIN + "/%C3%BCber") == 1
+    pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
+    assert pages["/a%20b"]["title"] == "A" and pages["/%C3%BCber"]["title"] == "U"
