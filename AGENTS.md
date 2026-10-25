@@ -34,6 +34,8 @@ The hooks:
 
 **Worktrees.** A virtual environment shared across worktrees imports Knight from wherever it was installed, often the main clone. From the worktree root, run the tests and the `knight` command with `PYTHONPATH=src`, as CI does, so the worktree's own code runs. `core.hooksPath` is shared with the main clone, and its relative path finds each worktree's own `.githooks`.
 
+**Knight home.** Only the tests get a private Knight home (`tests/conftest.py` `_private_knight_home`). Any other `knight` command uses `~/.knight`, which holds the maintainer's audit chains, approvals and halts, unless `KNIGHT_HOME` names another. Outside pytest, run every `knight` command with `KNIGHT_HOME` set to a new scratch directory, for example `export KNIGHT_HOME=$(mktemp -d)`, and never name `lab-001`, `lab-inject` or another engagement the maintainer runs: a halt kills that engagement's containers on the Docker host and on knight-re, whatever the home. An end to end run belongs in a live test, which gets its own home, keys and engagement id (`tests/livelab.py` `engagement` and `signed`).
+
 ## Checks before every commit
 
 Run these from the repository root, or from the worktree root. CI runs each of them on every pull request, the facts check inside `check_repo.py`:
@@ -94,6 +96,7 @@ Stop and ask the maintainer instead:
 
 - Signing a scope, an approval or a batch, making or enrolling a key or a passkey, or lifting a halt, by any route: `knight approve`, `knight scope sign`, `knight scope keygen`, `knight approver add` or `knight resume`, the functions behind them in `src/knight/` (`scope.generate_key`, `scope.sign`, `scope.add_approver`, `approval.sign`, `batch.sign`, `audit.resume`), or a test helper such as `tests/livelab.py` `signed` run outside pytest. These are the maintainer's signatures. Throwaway keys live only in a test's temporary directory.
 - Reading, copying or using the maintainer's key files, signed scopes, approvals or batches.
+- Reading, changing or deleting anything in the real Knight home, `~/.knight`: halt files, audit chains, `approvals.db`, `approvers.pin`, `knight.toml`, keys, runs, evidence and the knight-re stamps. Run `knight halt` only with a scratch home you made and an engagement id of your own, because only `knight resume` lifts a halt.
 - `sudo`, or anything that prompts for a password.
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
