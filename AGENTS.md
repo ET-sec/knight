@@ -116,7 +116,7 @@ In plans, docs and reviews, name code by path and symbol, for example `src/knigh
 
 ## Read next
 
-- [docs/README.md](docs/README.md): the reading order and every document.
+- [docs/README.md](docs/README.md): the reading order and an index of the documents.
 - [docs/how-knight-decides.md](docs/how-knight-decides.md): which choices are code, formula, model or person.
 - [docs/maintenance.md](docs/maintenance.md): where facts live, how tools are reviewed, swapped and attached, and versioning.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability in Knight, privately.
