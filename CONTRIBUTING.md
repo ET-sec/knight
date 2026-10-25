@@ -43,7 +43,7 @@ Plain sentences, spelled-out acronyms on first use in each page, no em dashes, n
 
 ## Developer Certificate of Origin
 
-Every commit must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). By signing off you state that you wrote the change, or otherwise have the right to submit it under the Apache License 2.0. Add the sign-off with:
+Every commit from a contributor who is not a maintainer ([GOVERNANCE.md](GOVERNANCE.md)) must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). By signing off you state that you wrote the change, or otherwise have the right to submit it under the Apache License 2.0. The sign-off is a contributor's statement to the project, so a maintainer's own commits carry none. Add the sign-off with:
 
 ```sh
 git commit -s

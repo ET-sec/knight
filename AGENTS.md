@@ -79,7 +79,7 @@ CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` 
 - Pull requests need all five<!--fact:required_checks--> CI jobs green (policy, lab, repo-checks, secrets, workflow-audit), and the maintainer merges them by rebase, so `main` stays linear.
 - Never get a commit past a hook or a check by any route: `--no-verify`, `git -c core.hooksPath=<folder>`, changing or unsetting `core.hooksPath` (the main clone and every worktree share it), setting `KNIGHT_AUTHORS_OK`, or editing `.githooks/`, `.gitleaks.toml`, `.gitleaks.local.toml` or `.gitleaksignore` to let a refused change through. When a hook refuses a commit, fix what it names in your own change and commit again; stop and ask when getting past it would take one of the routes above, or when a gitleaks or identity refusal names something you did not add.
 - No trailer or line that credits the coding tool or model that wrote the change: no `Co-Authored-By` for a tool, no "Generated with".
-- For the Developer Certificate of Origin sign-off, follow [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin).
+- Never add a `Signed-off-by` line unless the person it names asked for it in the task: the Developer Certificate of Origin sign-off is that person's statement, and [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin) asks for it only from contributors who are not maintainers.
 
 ## Writing rules
 
