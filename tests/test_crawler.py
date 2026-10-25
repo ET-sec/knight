@@ -353,6 +353,13 @@ def test_robots_sitemap_lines_are_followed_and_a_missing_robots_is_not_read(craw
     assert ORIGIN + "/secret" not in World.fetched
 
 
+@pytest.mark.parametrize("body, path", [(b"\xef\xbb\xbfDisallow: /secret\n", "/secret"), (b"\xef\xbb\xbfSitemap: /sm2.xml\n", "/sm2.xml")], ids=["disallow", "sitemap"])
+def test_a_robots_txt_that_starts_with_a_byte_order_mark_keeps_its_first_line(crawl, capsys, body, path):
+    # A byte order mark decoded as text stays on the first key as U+FEFF, and str.strip() does not remove it.
+    crawl({ORIGIN + "/robots.txt": {"status": 200, "headers": {"Content-Type": "text/plain"}, "body": body}})
+    assert ORIGIN + path in World.fetched
+
+
 def test_the_parser_refuses_a_protocol_relative_path():
     data = (json.dumps({"kind": "page", "path": "//evil.example/x", "status": 200}) + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n").encode()
     with pytest.raises(parse.ParseError):

@@ -265,7 +265,8 @@ def main() -> int:
             page["scripts"] = [cap(s) for s in doc.css("script::attr(src)").getall()[:MAX_LIST]]
             links = (doc.css("a::attr(href), link::attr(href)").getall() + page["scripts"])[:MAX_LINKS]
         elif path == "/robots.txt" and status == 200:
-            for line in content.decode("utf-8", "replace").splitlines()[:MAX_LINKS]:
+            # utf-8-sig removes one leading byte order mark, which strip() would leave on the first key.
+            for line in content.decode("utf-8-sig", "replace").splitlines()[:MAX_LINKS]:
                 key, _, value = line.partition(":")
                 if key.strip().lower() in ("allow", "disallow", "sitemap") and value.strip():
                     links.append(value.strip())
