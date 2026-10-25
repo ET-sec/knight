@@ -350,9 +350,14 @@ def test_a_plain_clone_resolves_its_own_files_and_never_its_origins(repo):
 
 
 # A bare clone kept as knight/.git passes the .git check, as a maintainer's bare clone with worktrees beside it does.
+# A sparse checkout in the worktree moves core.bare out of the config the worktree reads, into the bare repository's
+# config.worktree, so the lookup must read core.bare through the common git directory.
+@pytest.mark.parametrize("sparse", [False, True], ids=["full", "sparse"])
 @pytest.mark.parametrize("at", ["knight.git", "knight/.git"], ids=["knight.git", "dot-git"])
-def test_a_worktree_of_a_bare_repository_resolves_its_own_files_and_never_those_beside_the_repository(repo, at):
+def test_a_worktree_of_a_bare_repository_resolves_its_own_files_and_never_those_beside_the_repository(repo, at, sparse):
     tree = repo.bare_worktree(at)
+    if sparse:
+        repo.git(tree, "sparse-checkout", "set")
     for name in PRIVATE:
         # A bare repository has no main checkout, so the directory that holds it is never read as one.
         put((repo.base / at).parent, name, f"beside {at}\n")

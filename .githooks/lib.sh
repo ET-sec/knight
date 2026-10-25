@@ -24,9 +24,12 @@ private_file() {
   # so a linked worktree there needs its own copies. When that git directory
   # is itself named .git, this lookup reads the directory that holds it,
   # which is not the main checkout.
+  # core.bare is read through the common git directory: a sparse checkout in
+  # a linked worktree moves it into that directory's config.worktree, which
+  # the linked worktree's own view of the config leaves out.
   common="$(git rev-parse --path-format=absolute --git-common-dir)" || return 2
   [ "$(basename "$common")" = .git ] || return 1
-  bare="$(git config --type=bool --default=false core.bare)" || return 2
+  bare="$(git --git-dir="$common" config --type=bool --default=false core.bare)" || return 2
   [ "$bare" = false ] || return 1
   main="$(dirname "$common")"
   if [ -f "$main/$1" ]; then
