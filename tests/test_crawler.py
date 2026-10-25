@@ -111,12 +111,17 @@ def site_spec(url, default):
     return next((spec for key, spec in World.site.items() if requote(key) == requote(url)), default)
 
 
+class LxmlParserError(Exception):
+    """Stands in for lxml.etree.ParserError, which derives from lxml's own Error and from Exception only, so no
+    handler for a builtin error type (ValueError, AttributeError, LookupError) catches it."""
+
+
 class Selector:
     """scrapling.parser.Selector over the body the crawler kept: answers from the site spec, and records what it was given.
 
     A spec's "unparsable" makes it fail the way upstream PRs #528 and #536 report the real one failing: "constructor"
-    raises while it parses (malformed bytes), and "css" raises from every query, as when a body that holds only
-    whitespace, a doctype or a comment leaves the root as None and css() calls None.xpath."""
+    raises a parser error while it parses (malformed bytes), and "css" raises from every query, as when a body that
+    holds only whitespace, a doctype or a comment leaves the root as None and css() calls None.xpath."""
 
     built: list = []
 
@@ -124,7 +129,7 @@ class Selector:
         Selector.built.append((url, len(content or b"")))
         self.response = Response(url, site_spec(url, {}))
         if self.response.spec.get("unparsable") == "constructor":
-            raise ValueError("the parser could not read this body")
+            raise LxmlParserError("the parser could not read this body")
 
     def css(self, sel):
         if self.response.spec.get("unparsable") == "css":
@@ -662,10 +667,11 @@ def test_a_page_that_answers_resets_the_count_of_timeouts(crawl, capsys, monkeyp
         ("/broken", {"title": "Broken", "forms": [{"action": "/f"}], "scripts": ["/never.js"], "links": ["/never"], "unparsable": "constructor"}, False),
         ("/broken", {"title": "Broken", "forms": [{"action": "/f"}], "scripts": ["/never.js"], "links": ["/never"], "unparsable": "css"}, False),
         ("/sitemap.xml", {"headers": {"Content-Type": "application/xml"}, "locs": ["/never"], "unparsable": "css"}, False),
+        ("/sitemap.xml", {"headers": {"Content-Type": "application/xml"}, "locs": ["/never"], "unparsable": "constructor"}, False),
         # Cut short at the request timeout: on_error records it, and a raise there would end the whole crawl.
         ("/broken", {"title": "Broken", "links": ["/never"], "body": b"<html>", "timeout": True, "unparsable": "css"}, True),
     ],
-    ids=["constructor", "none-root", "sitemap", "truncated"],
+    ids=["constructor", "none-root", "sitemap", "sitemap-constructor", "truncated"],
 )
 def test_a_page_whose_body_cannot_be_parsed_is_still_recorded_and_the_summary_counts_it(crawl, capsys, path, spec, truncated):
     # Scrapling sends a callback's exception to on_error, which records only a page cut short, so a page the
