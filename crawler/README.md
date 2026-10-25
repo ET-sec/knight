@@ -19,7 +19,31 @@ browser binaries are installed.
 | `crawl.py` | In house: the same-host crawl, the JSON Lines output and the limits |
 | Base image | `python:3.12-slim-trixie`, pinned by digest in `Dockerfile` |
 
-To move to a new Scrapling release: change the version in `requirements.in`,
-run `uv pip compile --universal --python-version 3.12 --generate-hashes
-requirements.in -o requirements.txt`, review the upstream changes, then run
-the crawler tests and the live lab test.
+To move to a new Scrapling release:
+
+1. Change the version in `requirements.in`.
+2. In this folder, with the existing `requirements.txt` in place as the `-o`
+   file, run the command that wrote it, so uv keeps every pin it can:
+
+   ```sh
+   uv pip compile --universal --python-version 3.12 --generate-hashes requirements.in -o requirements.txt
+   ```
+
+   Never pass `--upgrade` and never compile from scratch: either one drops the
+   existing pins, so packages the release does not touch can move too.
+3. Check every pin that changed against the
+   7<!--fact:dependabot_cooldown_days--> day cooldown: the Python Package
+   Index must show it uploaded at least that long ago, unless the owner
+   approved it early. Never pass a blanket `--exclude-newer`, which moves
+   back every pin uploaded after its date, approved early pins included.
+   When a cutoff is needed, pass `--exclude-newer-package <name>=<date>`
+   only for a pin the owner approved early, dated after its upload.
+4. Check on the Python Package Index that every hash line the compile added
+   belongs to the pinned version.
+5. From the top of the repository, run `python scripts/facts.py --write`,
+   update by hand the `scrapling[fetchers]` version quoted in the Image step
+   of [Attaching a tool](../docs/maintenance.md#attaching-a-tool), which
+   facts.py checks but does not rewrite, and run
+   `python scripts/check_repo.py`.
+6. Review the upstream changes, then run the crawler tests and the live lab
+   test.
