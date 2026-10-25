@@ -1464,6 +1464,15 @@ def test_an_anchor_file_with_a_broken_entry_raises_dns_error(tmp_path, valid, fi
         doh.load_anchors(path, f.NOW)
 
 
+def test_an_anchor_file_that_defines_an_entity_is_refused(tmp_path):
+    # The file is vendored in this repository, so this is defense in depth: the parser expands no entity, here a key tag.
+    path = tmp_path / "root-anchors.xml"
+    anchor = ANCHOR.format(valid='validFrom="2024-07-18T00:00:00+00:00"', fields=GOOD_FIELDS.replace("38696", "&tag;"))
+    path.write_text(f'<?xml version="1.0"?><!DOCTYPE TrustAnchor [<!ENTITY tag "38696">]>{anchor}', encoding="utf-8")
+    with pytest.raises(doh.DnsError, match="cannot read the root trust anchor"):
+        doh.load_anchors(path, f.NOW)
+
+
 def test_https_ignores_a_proxy_named_in_the_environment(server, monkeypatch, real_https):
     # A proxy in the operator's shell would carry every resolver, proof and registry request through a host Knight
     # never chose (gap audit GA-033). The proxy named here listens nowhere, so a request that used it would fail.

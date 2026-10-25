@@ -68,6 +68,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import defusedxml.ElementTree
 import dns.dnssec
 import dns.edns
 import dns.exception
@@ -205,8 +206,8 @@ def ask(fetch: Fetch, resolver: str, name: dns.name.Name, rdtype: dns.rdatatype.
 def load_anchors(path: Path, now: datetime) -> list[dns.rdata.Rdata]:
     """The root zone's DS trust anchors from IANA's root-anchors.xml that are valid at `now`."""
     try:
-        tree = ET.fromstring(path.read_text(encoding="utf-8"))
-    except (OSError, ET.ParseError) as exc:
+        tree = defusedxml.ElementTree.fromstring(path.read_text(encoding="utf-8"))
+    except (OSError, ET.ParseError, defusedxml.DefusedXmlException) as exc:
         raise DnsError(f"cannot read the root trust anchor {path}: {exc}") from exc
     anchors = []
     for kd in tree.findall("KeyDigest"):

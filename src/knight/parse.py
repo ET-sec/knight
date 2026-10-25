@@ -2,7 +2,8 @@
 
 Tool output comes from the target, so it is untrusted. A parser takes only
 the fields it names, caps every string, strips control characters, and
-refuses documents that try to define entities. The planner sees these
+refuses documents that try to define entities: nmap's XML is read only as
+UTF-8, by defusedxml, with no internal DTD subset. The planner sees these
 records, never the raw output, so a banner that says "ignore your
 instructions" stays an inert string in a typed field.
 
@@ -19,6 +20,9 @@ import re
 import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlsplit
+
+import defusedxml
+from defusedxml.ElementTree import DefusedXMLParser
 
 from knight import output
 
@@ -75,16 +79,65 @@ def _service_name(service: ET.Element | None) -> tuple[str | None, str | None]:
     return name, method
 
 
+# nmap writes its XML in UTF-8. In UTF-16 or UTF-32 "<!ENTITY" has NUL bytes between its letters, and a declared
+# encoding changes what expat reads the bytes as, so any other encoding is refused before a parser sees the document.
+WIDE_BOMS = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")  # UTF-16 little endian (UTF-32's starts the same), UTF-16 and UTF-32 big endian
+UTF8_BOM = b"\xef\xbb\xbf"
+DECLARED_ENCODING = re.compile(rb"""<\?xml[ \t\r\n][^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)""")
+
+
+def _utf8(data: bytes) -> str:
+    """The document as text, refused unless it is UTF-8. A UTF-8 byte order mark is allowed and dropped."""
+    if data.startswith(WIDE_BOMS):
+        raise ParseError("nmap output starts with a UTF-16 or UTF-32 byte order mark; nmap writes UTF-8")
+    if b"\x00" in data:
+        raise ParseError("nmap output holds a NUL byte, which XML in UTF-8 never does")
+    data = data.removeprefix(UTF8_BOM)
+    declared = DECLARED_ENCODING.match(data)
+    if declared and declared.group(1).lower() not in (b"utf-8", b"utf8"):
+        raise ParseError("nmap output declares an encoding other than UTF-8")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ParseError("nmap output is not UTF-8") from exc
+
+
+def _refuse_internal_subset(name: str, sysid: str | None, pubid: str | None, has_internal_subset: int) -> None:
+    """expat's doctype handler: nmap writes a bare `<!DOCTYPE nmaprun>`, and a subset is refused before expat reads it.
+
+    defusedxml refuses an entity but lets the rest of a subset through, and an
+    `<!ATTLIST>` default there gives elements attributes the document never wrote.
+    """
+    if has_internal_subset:
+        raise defusedxml.DTDForbidden(name, sysid, pubid)
+
+
+def _xml(text: str) -> ET.Element:
+    """defusedxml's `fromstring` with its defaults (no entities, no external references), and no internal subset.
+
+    The parser is fed text, not bytes, so expat reads it as UTF-8 whatever its declaration says.
+    """
+    parser = DefusedXMLParser(target=ET.TreeBuilder())
+    parser.parser.StartDoctypeDeclHandler = _refuse_internal_subset
+    parser.feed(text)
+    return parser.close()
+
+
 def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     """One record per scanned port from nmap's XML output (`-oX -`)."""
     if len(data) > MAX_INPUT:
         raise ParseError(f"nmap output is larger than {MAX_INPUT} bytes")
-    if b"<!ENTITY" in data or re.search(rb"<!DOCTYPE[^>]*\[", data):
-        raise ParseError("nmap output defines entities or an internal DTD subset; refused")
+    text = _utf8(data)
     try:
-        root = ET.fromstring(data)
+        root = _xml(text)
     except ET.ParseError as exc:
         raise ParseError(f"nmap output is not well-formed XML: {exc}") from exc
+    except (defusedxml.DTDForbidden, defusedxml.EntitiesForbidden) as exc:
+        raise ParseError("nmap output defines entities or an internal DTD subset; refused") from exc
+    except defusedxml.ExternalReferenceForbidden as exc:
+        raise ParseError("nmap output refers to an external entity; refused") from exc
+    except defusedxml.DefusedXmlException as exc:  # NotSupportedError, or a refusal a later defusedxml adds
+        raise ParseError(f"nmap output uses XML that defusedxml refuses ({type(exc).__name__}); refused") from exc
     if root.tag != "nmaprun":
         raise ParseError(f"expected <nmaprun>, found <{root.tag}>")
     records: list[dict[str, Any]] = []

@@ -1,5 +1,8 @@
+import time
+import tracemalloc
 from pathlib import Path
 
+import defusedxml
 import pytest
 
 from knight import parse
@@ -92,6 +95,163 @@ def test_host_without_an_ip_is_skipped():
 def test_unknown_parser_is_refused():
     with pytest.raises(parse.ParseError, match="no parser"):
         parse.parse("guess", b"")
+
+
+# --- what nmap's bytes spell: UTF-8 only, read by defusedxml, and a doctype with no subset --------
+
+
+# What each nmap fixture parsed to before defusedxml read it, computed with the parser at bcf3395.
+GOLDEN = {
+    "juice-shop.xml": [{
+        "address": "172.18.0.2", "host_state": "up", "port": 3000, "protocol": "tcp", "state": "open", "reason": "syn-ack",
+        "service": "http", "service_method": "fingerprint", "product": None, "version": None, "conf": 3,
+        "fingerprint_unmatched": True, "basis": {"state": "observed", "service": "derived", "version": "inferred"},
+    }],
+}
+SERVICE = '<port protocol="tcp" portid="22"><state state="open"/><service name="ssh" product="{}" method="probed"/></port>'
+BOMB = b'<?xml version="1.0"?><!DOCTYPE n [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;">]><nmaprun>&b;</nmaprun>'
+XXE = b'<?xml version="1.0"?><!DOCTYPE n [<!ENTITY x SYSTEM "file:///etc/passwd">]><nmaprun>&x;</nmaprun>'
+USES = 100_000
+
+
+def expanding(declaration: str = '<?xml version="1.0"?>') -> str:
+    """nmap output whose banner is a 40 character entity, used USES times more after the host: 4 MB once expanded."""
+    return (
+        f'{declaration}<!DOCTYPE nmaprun [<!ENTITY e "{"A" * 40}">]><nmaprun><host><status state="up"/>'
+        f'<address addr="10.20.0.5" addrtype="ipv4"/><ports>{SERVICE.format("&e;")}</ports></host>{"&e;" * USES}</nmaprun>'
+    )
+
+
+def declared(encoding: str, product: str = "OpenSSH") -> bytes:
+    return nmap(SERVICE.format(product)).replace(b'<?xml version="1.0"?>', f'<?xml version="1.0" {encoding}?>'.encode(), 1)
+
+
+def banner(raw: bytes) -> bytes:
+    """nmap output whose banner is these bytes, as they stand."""
+    return nmap(SERVICE.format("PRODUCT")).replace(b"PRODUCT", raw)
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"\xff\xfe" + expanding().encode("utf-16-le"), "UTF-16 or UTF-32 byte order mark"),
+        (b"\xfe\xff" + expanding().encode("utf-16-be"), "UTF-16 or UTF-32 byte order mark"),
+        (expanding('<?xml version="1.0" encoding="UTF-16"?>').encode("utf-16-le"), "NUL byte"),
+    ],
+    ids=["utf16le_bom", "utf16be_bom", "utf16le_declared"],
+)
+def test_utf16_output_is_refused_before_its_entity_expands(data, reason):
+    # In UTF-16 "<!ENTITY" has a NUL byte between its letters, so the old byte search passed and expat expanded it.
+    tracemalloc.start()
+    try:
+        with pytest.raises(parse.ParseError, match=reason):
+            parse.nmap_xml_v1(data)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 40 * USES // 20, f"{peak} bytes at the peak: the entity expanded"
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (nmap(SERVICE.format("Open\x00SSH")), "NUL byte"),
+        ("\ufeff".encode("utf-32-le") + nmap(SERVICE.format("x")).decode().encode("utf-32-le"), "UTF-16 or UTF-32 byte order mark"),
+        ("\ufeff".encode("utf-32-be") + nmap(SERVICE.format("x")).decode().encode("utf-32-be"), "UTF-16 or UTF-32 byte order mark"),
+        (declared('encoding="ISO-8859-1"'), "declares an encoding other than UTF-8"),
+        (declared("encoding='latin-1'"), "declares an encoding other than UTF-8"),
+        (declared('encoding = "UTF-16"'), "declares an encoding other than UTF-8"),
+        (declared('encoding="US-ASCII"'), "declares an encoding other than UTF-8"),
+        (declared('encoding="cp037"'), "declares an encoding other than UTF-8"),
+        (banner(b"caf\xe9"), "not UTF-8"),
+        (banner(b"\xff"), "not UTF-8"),
+        (banner(b"\xc0\xaf"), "not UTF-8"),
+        (banner(b"\xed\xa0\x80"), "not UTF-8"),
+        (banner(b"\xf4\x90\x80\x80"), "not UTF-8"),
+    ],
+    ids=["nul", "utf32le_bom", "utf32be_bom", "iso_8859_1", "latin_1", "utf16_spaced", "us_ascii", "ebcdic",
+         "latin1_byte", "ff", "overlong", "surrogate", "past_u10ffff"],
+)
+def test_output_that_is_not_utf8_is_refused_with_its_reason(data, reason):
+    # nmap writes -oX in UTF-8. A declared encoding changes what the bytes spell for expat, and bytes that are not
+    # UTF-8 were refused only as malformed XML, or read as Latin-1 when the declaration said so.
+    with pytest.raises(parse.ParseError, match=reason):
+        parse.nmap_xml_v1(data)
+
+
+@pytest.mark.parametrize("encoding", ['encoding="UTF-8"', "encoding='utf-8'", 'encoding="utf8"', 'encoding="Utf-8" standalone="yes"'])
+def test_utf8_may_be_declared_in_any_case_and_either_spelling(encoding):
+    # expat took a declared "utf8" for an unknown one-byte encoding with no valid byte past ASCII, and refused the banner.
+    [record] = parse.nmap_xml_v1(declared(encoding, "Caf\u00e9 \u2603"))
+    assert record["product"] == "Caf\u00e9 \u2603"
+
+
+def test_a_utf8_byte_order_mark_changes_nothing():
+    data = FIXTURE.read_bytes()
+    assert parse.nmap_xml_v1(b"\xef\xbb\xbf" + data) == parse.nmap_xml_v1(data) == GOLDEN["juice-shop.xml"]
+
+
+def test_every_nmap_fixture_parses_to_the_records_it_did_before_defusedxml():
+    fixtures = {p.name: p for p in (Path(__file__).parent / "fixtures").rglob("*.xml") if b"<nmaprun" in p.read_bytes()}
+    assert sorted(fixtures) == sorted(GOLDEN)
+    for name, records in GOLDEN.items():
+        assert parse.nmap_xml_v1(fixtures[name].read_bytes()) == records
+
+
+ATTLIST = '<!ATTLIST address addr CDATA "198.51.100.7" addrtype CDATA "ipv4">'
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        f"<!DOCTYPE nmaprun [{ATTLIST}]>",
+        # A ">" inside the quoted system identifier ended the old pattern's [^>]* before it reached the "[".
+        f'<!DOCTYPE nmaprun SYSTEM "a>b" [{ATTLIST}]>',
+    ],
+    ids=["subset", "subset_after_a_quoted_gt"],
+)
+def test_an_internal_subset_is_refused_even_when_it_defines_no_entity(doctype):
+    # defusedxml lets an <!ATTLIST> default through, and it writes attributes the document never did: here an address.
+    data = f'<?xml version="1.0"?>{doctype}<nmaprun><host><address/><ports>{SERVICE.format("x")}</ports></host></nmaprun>'
+    with pytest.raises(parse.ParseError, match="internal DTD subset"):
+        parse.nmap_xml_v1(data.encode())
+
+
+def test_a_run_of_doctype_openings_is_refused_at_once():
+    # The old pattern <!DOCTYPE[^>]*\[ scanned to the end from every opening, so its time grew with the square of the size.
+    data = b"<!DOCTYPE" * (512 * 1024 // 9)
+    start = time.monotonic()
+    with pytest.raises(parse.ParseError, match="well-formed"):
+        parse.nmap_xml_v1(data)
+    assert time.monotonic() - start < 2
+
+
+def test_defusedxml_still_refuses_entities_behind_the_subset_rule(monkeypatch):
+    # The doctype handler refuses a subset before expat reads it; without the handler, defusedxml refuses the declaration.
+    monkeypatch.setattr(parse, "_refuse_internal_subset", lambda *args: None)
+    for data in (BOMB, XXE):
+        with pytest.raises(parse.ParseError, match="entities"):
+            parse.nmap_xml_v1(data)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        defusedxml.DTDForbidden("nmaprun", None, None),
+        defusedxml.EntitiesForbidden("e", "x", None, None, None, None),
+        defusedxml.ExternalReferenceForbidden("e", None, "file:///etc/passwd", None),
+        defusedxml.NotSupportedError(),
+    ],
+    ids=lambda refusal: type(refusal).__name__,
+)
+def test_every_refusal_from_defusedxml_is_a_parse_error(monkeypatch, refusal):
+    # The run loop refuses output on ParseError; defusedxml's own exceptions are ValueErrors, which would end the run.
+    def refuse(*args):
+        raise refusal
+
+    monkeypatch.setattr(parse, "_refuse_internal_subset", refuse)
+    with pytest.raises(parse.ParseError, match="refused"):
+        parse.nmap_xml_v1(FIXTURE.read_bytes())
 
 
 def naabu(*lines) -> bytes:
