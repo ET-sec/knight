@@ -185,6 +185,11 @@ def main() -> int:
                     follow_redirects=False,
                     timeout=20,
                     retries=1,
+                    # Scrapling builds its own Response, a Selector, with the charset curl read from Content-Type,
+                    # and lxml refuses one it does not know (latin-1) before any callback runs, so the page was lost.
+                    # That Response holds only the empty body the content callback leaves: naming its encoding here
+                    # changes nothing the crawler reads.
+                    selector_config={"encoding": "utf-8"},
                 ),
             )
 

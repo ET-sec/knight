@@ -7,6 +7,7 @@ module is loaded with bytecode writing off and a test checks no __pycache__ was 
 import asyncio
 import importlib.util
 import json
+import re
 import sys
 import traceback
 import types
@@ -81,6 +82,18 @@ class CurlResponse:
     def __init__(self, status, headers):
         self.status_code = status
         self.headers = headers
+
+
+# Charset names lxml refuses with LookupError when it builds a parser, before it reads a byte (lxml 6.1.0 with
+# libxml2 2.14.6, in any letter case). It knows latin1 and iso-8859-1.
+LXML_UNKNOWN = {"latin-1", "utf8mb4", "binary", "none", "x-user-defined"}
+
+
+def charset(headers):
+    """The charset curl_cffi reads from Content-Type, as it is written there (its CHARSET_RE), or None."""
+    content_type = next((str(v) for k, v in headers.items() if k.lower() == "content-type"), "")
+    found = re.search(r"charset=([\w-]+)", content_type)
+    return found.group(1) if found else None
 
 
 class Selector:
@@ -167,6 +180,14 @@ class Spider:
                         await self.on_error(req, CurlFailure("stopped", CurlResponse(response.status, response.headers)))
                         continue
                     response.body = b""  # with a content callback, curl keeps no body of its own
+                # Scrapling then builds its own Response, a Selector, over curl's answer, with the charset curl read
+                # unless the session's selector_config names an encoding. lxml refuses a charset it does not know
+                # before it parses anything, and the engine sends that LookupError to on_error.
+                config = getattr(World.sessions.get(req.sid or "default"), "kw", {}).get("selector_config") or {}
+                encoding = config.get("encoding", charset(response.headers) or "utf-8")
+                if str(encoding).lower() in LXML_UNKNOWN:
+                    await self.on_error(req, LookupError(f"unknown encoding: '{encoding}'"))
+                    continue
                 try:
                     async for r in self.parse(response):
                         queue.append(r)
@@ -643,3 +664,32 @@ def test_a_page_whose_body_cannot_be_parsed_is_still_recorded_and_the_summary_co
     # No link from the body is followed, and the crawl goes on.
     assert not any(u.startswith(ORIGIN + "/never") for u in World.fetched)
     assert ORIGIN + "/after" in World.fetched and pages["/after"]["title"] == "After"
+
+
+# --- a charset lxml does not know: Scrapling's own Response raised before the crawler saw the page ----------------
+
+
+@pytest.mark.parametrize(
+    "path, content_type, spec, followed",
+    [
+        ("/latin", "text/html; charset=latin-1", {"title": "Latin", "links": ["/deeper"]}, "/deeper"),
+        ("/latin", "text/html; charset=utf8mb4", {"title": "Latin", "links": ["/deeper"]}, "/deeper"),
+        ("/robots.txt", "text/plain; charset=Latin-1", {"body": b"Disallow: /deeper\n"}, "/deeper"),
+    ],
+    ids=["latin-1", "utf8mb4", "robots"],
+)
+def test_a_page_whose_charset_lxml_does_not_know_is_still_recorded(crawl, capsys, path, content_type, spec, followed):
+    # curl_cffi reports the charset of Content-Type as it is written, and Scrapling builds its own Response, a
+    # Selector, with it before any callback runs. lxml knows latin1 but refuses latin-1 before it reads a byte, so
+    # the page and every link behind it were lost, while its whole body sat in the request's Body.
+    site = {ORIGIN + "/": {"title": "Home", "links": [path, "/after"]}, ORIGIN + path: {**spec, "headers": {"Content-Type": content_type, "Server": "nginx"}}, ORIGIN + "/after": {"title": "After"}}
+    assert crawl(site) == 0
+    out = capsys.readouterr().out
+    parsed = parse.parse("scrapling_crawl_v1", out.encode())
+    recs = [json.loads(line) for line in out.splitlines()]
+    pages = {r["path"]: r for r in recs if r["kind"] == "page"}
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(pages) == len(parsed)
+    page = pages[path]
+    assert page["status"] == 200 and page["content_type"] == content_type and page["server"] == "nginx" and page["truncated"] is False
+    # The page reached the callback, so the crawler read its body and followed what it lists.
+    assert ORIGIN + followed in World.fetched and ORIGIN + "/after" in World.fetched
