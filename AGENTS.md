@@ -92,7 +92,8 @@ For code comments, docs and commit messages:
 
 Stop and ask the maintainer instead:
 
-- `knight approve`, `knight scope sign`, `knight scope keygen`, `knight approver add` or `knight resume`. These are the maintainer's signatures. Tests make throwaway keys of their own (for example `tests/livelab.py` `signed`).
+- Signing a scope, an approval or a batch, making or enrolling a key or a passkey, or lifting a halt, by any route: `knight approve`, `knight scope sign`, `knight scope keygen`, `knight approver add` or `knight resume`, the functions behind them in `src/knight/` (`scope.generate_key`, `scope.sign`, `scope.add_approver`, `approval.sign`, `batch.sign`, `audit.resume`), or a test helper such as `tests/livelab.py` `signed` run outside pytest. These are the maintainer's signatures. Throwaway keys live only in a test's temporary directory.
+- Reading, copying or using the maintainer's key files, signed scopes, approvals or batches.
 - `sudo`, or anything that prompts for a password.
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
