@@ -25,6 +25,8 @@ Install the hooks once per clone:
 git config core.hooksPath .githooks
 ```
 
+Two files the hooks read are gitignored, so `git worktree add` leaves them out of a linked worktree: `.githooks/authors.allow`, the approved commit identities, and `.gitleaks.local.toml`, a maintainer's private gitleaks rules. A hook in a linked worktree uses the main checkout's copy of each unless the worktree has its own, so the checks run the same in every worktree.
+
 Before you push, run what CI runs:
 
 ```sh

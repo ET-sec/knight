@@ -1,0 +1,211 @@
+"""The hooks in .githooks find the gitignored author list and private gitleaks rules from a linked worktree.
+
+Git checks out tracked files only, so a worktree made with `git worktree add`
+has no .githooks/authors.allow and no .gitleaks.local.toml of its own. The
+hooks ask private_file in .githooks/lib.sh for each: the worktree's own copy
+first, then the main checkout's.
+
+Each test builds its own repository, a main checkout and one linked
+worktree, so no test reads this checkout's private files. Git runs with
+empty global and system config and identities from the environment, and
+every GIT_ variable and KNIGHT_AUTHORS_OK in the developer's shell is
+dropped, so the developer's git setup never reaches a test. A real commit
+would also run pre-commit, which calls scripts/check_repo.py, so the test
+repository's core.hooksPath holds only this checkout's commit-msg, linked
+in. The private gitleaks rules are tested through the part of pre-commit
+that picks the config and runs gitleaks, read from the hook itself.
+"""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+HOOKS = REPO / ".githooks"
+LIB = HOOKS / "lib.sh"
+AUTHORS = ".githooks/authors.allow"
+RULES = ".gitleaks.local.toml"
+PRIVATE = (AUTHORS, RULES)
+
+# The test repository's public rules: the canary matches none of them.
+PUBLIC_RULES = """\
+title = "public rules of the test repository"
+
+[[rules]]
+id = "public-test-rule"
+description = "A public rule the canary does not match"
+regex = '''public-rule-[0-9]{12}'''
+"""
+# Rules only the main checkout holds, as a maintainer's private tripwires are.
+PRIVATE_RULES = """\
+title = "private rules of the test repository"
+
+[[rules]]
+id = "private-test-canary"
+description = "A tripwire only the private rules hold"
+regex = '''knight-canary-[0-9]{6}'''
+"""
+CANARY = "knight-canary-314159"
+
+
+def put(root: Path, name: str, text: str) -> Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def found(result: subprocess.CompletedProcess) -> Path:
+    """The one path private_file printed."""
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert len(lines) == 1, result.stdout
+    return Path(lines[0]).resolve()
+
+
+def missing(result: subprocess.CompletedProcess) -> None:
+    """private_file found no copy: it printed nothing, said nothing and failed."""
+    assert (result.returncode != 0, result.stdout, result.stderr) == (True, "", "")
+
+
+class Repository:
+    """A new repository: a main checkout, one linked worktree, and this checkout's commit-msg as its only hook."""
+
+    def __init__(self, base: Path):
+        self.base = base
+        (base / "global.gitconfig").write_text("")
+        (base / "system.gitconfig").write_text("")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "KNIGHT_AUTHORS_OK"}
+        self.env.update(
+            GIT_CONFIG_GLOBAL=str(base / "global.gitconfig"),
+            GIT_CONFIG_SYSTEM=str(base / "system.gitconfig"),
+            GIT_AUTHOR_NAME="Listed Author",
+            GIT_AUTHOR_EMAIL="ok@example.test",
+            GIT_COMMITTER_NAME="Listed Author",
+            GIT_COMMITTER_EMAIL="ok@example.test",
+        )
+        self.main = base / "main"
+        self.git(base, "init", "-q", "-b", "main", str(self.main))
+        put(self.main, ".gitignore", f"{AUTHORS}\n{RULES}\n")
+        put(self.main, ".gitleaks.toml", PUBLIC_RULES)
+        # The hooks source lib.sh from the checkout they run in, so the repository tracks a copy of this one's.
+        # Copied only when present, so hooks from before lib.sh fail these tests on what they do.
+        if LIB.is_file():
+            put(self.main, ".githooks/lib.sh", LIB.read_text())
+        self.git(self.main, "add", "-A")
+        self.git(self.main, "commit", "-q", "-m", "initial")
+        hooks = base / "hooks"
+        hooks.mkdir()
+        (hooks / "commit-msg").symlink_to(HOOKS / "commit-msg")
+        self.git(self.main, "config", "core.hooksPath", str(hooks))
+        self.linked = base / "linked"
+        self.git(self.main, "worktree", "add", "-q", "-b", "side", str(self.linked))
+
+    def git(self, where: Path, *args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=where, env=self.env, capture_output=True, text=True)
+        assert done.returncode == 0, f"git {' '.join(args)}: {done.stderr}"
+        return done.stdout
+
+    def commits(self, where: Path) -> int:
+        return int(self.git(where, "rev-list", "--count", "HEAD"))
+
+    def commit(self, where: Path, email: str) -> subprocess.CompletedProcess:
+        """Commits one new file with `email` as author and committer, through the commit-msg hook under test."""
+        n = self.commits(where)
+        put(where, f"change-{n}.txt", f"change {n}\n")
+        self.git(where, "add", f"change-{n}.txt")
+        env = {**self.env, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
+        return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True)
+
+    def lookup(self, where: Path, name: str) -> subprocess.CompletedProcess:
+        """Sources this checkout's lib.sh under set -euo pipefail, as the hooks run, and asks private_file for `name`."""
+        script = 'set -euo pipefail; . "$1"; private_file "$2"'
+        return subprocess.run(["bash", "-c", script, "lookup", str(LIB), name], cwd=where, env=self.env, capture_output=True, text=True)
+
+    def clone(self) -> Path:
+        path = self.base / "clone"
+        self.git(self.base, "clone", "-q", str(self.main), str(path))
+        return path
+
+    def scan(self, where: Path) -> subprocess.CompletedProcess:
+        """Runs the pre-commit hook up to its gitleaks scan, everything before the repo checker, in `where`."""
+        lines = (HOOKS / "pre-commit").read_text().splitlines(keepends=True)
+        end = next(i for i, line in enumerate(lines) if "scripts/check_repo.py" in line)
+        script = "".join(lines[:end])
+        assert "gitleaks git --staged" in script
+        return subprocess.run(["bash", "-c", script], cwd=where, env=self.env, capture_output=True, text=True)
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Repository(tmp_path.resolve())
+
+
+# Each test below failed before lib.sh: in the linked worktree the unlisted author's commit went through and the
+# pre-commit scan used the public rules and let the canary through, and the lookup did not exist.
+
+
+def test_commit_msg_in_a_linked_worktree_checks_authors_against_the_main_checkouts_list(repo):
+    put(repo.main, AUTHORS, "# approved identities\nok@example.test\n")
+    before = repo.commits(repo.linked)
+    refused = repo.commit(repo.linked, "bad@example.test")
+    assert refused.returncode != 0
+    assert "commit-msg: BLOCKED, identity 'bad@example.test' is not approved" in refused.stdout + refused.stderr
+    assert repo.commits(repo.linked) == before
+    allowed = repo.commit(repo.linked, "ok@example.test")
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
+    assert repo.commits(repo.linked) == before + 1
+
+
+def test_a_linked_worktree_finds_the_main_checkouts_private_gitleaks_rules(repo):
+    put(repo.main, RULES, PRIVATE_RULES)
+    assert found(repo.lookup(repo.linked, RULES)) == (repo.main / RULES).resolve()
+    # In the main checkout both places are the same one.
+    assert found(repo.lookup(repo.main, RULES)) == (repo.main / RULES).resolve()
+
+
+def test_a_linked_worktrees_own_copy_wins_over_the_main_checkouts(repo):
+    for name in PRIVATE:
+        put(repo.main, name, "main checkout\n")
+        put(repo.linked, name, "linked worktree\n")
+        assert found(repo.lookup(repo.linked, name)) == (repo.linked / name).resolve()
+        assert found(repo.lookup(repo.main, name)) == (repo.main / name).resolve()
+
+
+def test_with_no_copy_anywhere_the_lookup_prints_nothing_and_commit_msg_lets_the_commit_through(repo):
+    for where in (repo.main, repo.linked):
+        for name in PRIVATE:
+            missing(repo.lookup(where, name))
+    # As before: contributors without a list are checked by whoever merges, and no failed lookup aborts the hook.
+    result = repo.commit(repo.linked, "bad@example.test")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_plain_clone_resolves_its_own_files_and_never_its_origins(repo):
+    clone = repo.clone()
+    for name in PRIVATE:
+        put(repo.main, name, "origin\n")
+        missing(repo.lookup(clone, name))
+        put(clone, name, "clone\n")
+        assert found(repo.lookup(clone, name)) == (clone / name).resolve()
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_the_pre_commit_scan_in_a_linked_worktree_uses_the_main_checkouts_private_rules(repo):
+    put(repo.main, RULES, PRIVATE_RULES)
+    put(repo.linked, "notes.txt", "nothing to report\n")
+    repo.git(repo.linked, "add", "notes.txt")
+    # gitleaks exits 1 on a config it cannot load as it does on a finding, so first show the private rules load and pass a harmless change.
+    clean = repo.scan(repo.linked)
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    put(repo.linked, "notes.txt", f"{CANARY}\n")
+    repo.git(repo.linked, "add", "notes.txt")
+    caught = repo.scan(repo.linked)
+    assert caught.returncode == 1, caught.stdout + caught.stderr
+    assert "pre-commit: BLOCKED" in caught.stdout
+    # The public rules alone let the canary through, so the catch came from the main checkout's private rules.
+    (repo.main / RULES).unlink()
+    assert repo.scan(repo.linked).returncode == 0

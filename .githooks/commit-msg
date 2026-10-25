@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Refuses a commit whose author, committer or co-author is not on the approved
-# list in .githooks/authors.allow (gitignored) or KNIGHT_AUTHORS_OK.
+# list in .githooks/authors.allow (gitignored) or KNIGHT_AUTHORS_OK. A linked
+# worktree without its own list uses the main checkout's (lib.sh).
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
+# shellcheck source=.githooks/lib.sh
+. "$ROOT/.githooks/lib.sh"
 ok="${KNIGHT_AUTHORS_OK:-}"
-[ -f "$ROOT/.githooks/authors.allow" ] && ok="$ok $(grep -vE '^\s*(#|$)' "$ROOT/.githooks/authors.allow" | tr '\n' ' ')"
+if LIST="$(private_file .githooks/authors.allow)"; then ok="$ok $(grep -vE '^\s*(#|$)' "$LIST" | tr '\n' ' ')"; fi
 [ -z "${ok// /}" ] && exit 0   # contributors without a list are checked in CI by the reviewer
 check() { case " $ok " in *" $1 "*) ;; *) echo "commit-msg: BLOCKED, identity '$1' is not approved"; exit 1;; esac; }
 check "$(git var GIT_AUTHOR_IDENT | sed -E 's/.*<(.*)>.*/\1/')"

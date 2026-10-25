@@ -3,9 +3,12 @@
 # Install once per clone: git config core.hooksPath .githooks
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
+# shellcheck source=.githooks/lib.sh
+. "$ROOT/.githooks/lib.sh"
 CONFIG="$ROOT/.gitleaks.toml"
-# Maintainers keep personal tripwires in a gitignored local config.
-[ -f "$ROOT/.gitleaks.local.toml" ] && CONFIG="$ROOT/.gitleaks.local.toml"
+# Maintainers keep personal tripwires in a gitignored local config; a linked
+# worktree without its own uses the main checkout's (lib.sh).
+if LOCAL_CONFIG="$(private_file .gitleaks.local.toml)"; then CONFIG="$LOCAL_CONFIG"; fi
 command -v gitleaks >/dev/null || { echo "pre-commit: install gitleaks first"; exit 1; }
 gitleaks git --staged --redact --no-banner --config "$CONFIG" "$ROOT" >/dev/null 2>&1 || {
   echo "pre-commit: BLOCKED, secret or personal data in staged changes:"

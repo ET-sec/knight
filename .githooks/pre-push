@@ -2,7 +2,9 @@
 # Last check before anything leaves the machine: scans every unpushed commit.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
+# shellcheck source=.githooks/lib.sh
+. "$ROOT/.githooks/lib.sh"
 CONFIG="$ROOT/.gitleaks.toml"
-[ -f "$ROOT/.gitleaks.local.toml" ] && CONFIG="$ROOT/.gitleaks.local.toml"
+if LOCAL_CONFIG="$(private_file .gitleaks.local.toml)"; then CONFIG="$LOCAL_CONFIG"; fi
 gitleaks git --redact --no-banner --config "$CONFIG" --log-opts="--branches --not --remotes" "$ROOT" >/dev/null 2>&1 || {
   echo "pre-push: BLOCKED, secret or personal data in unpushed history; rewrite the commit before pushing"; exit 1; }
