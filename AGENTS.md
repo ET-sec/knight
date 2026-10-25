@@ -54,7 +54,9 @@ The first line fails when any line of the gate is not covered by a test. The sec
 
 Unit tests reach no model, no Docker daemon and no resolver. [tests/conftest.py](tests/conftest.py) gives every test its own `KNIGHT_HOME` and replaces `providers.send`, `audit.sweep`, `audit.stop_containers`, `guard.drop_all` and `doh.https` with functions that fail the test. Fakes for the container backend and for name lookups are in `tests/fakebackend.py` and `tests/fakedns.py`.
 
-Live tests skip unless their switch is set. Each opts in through a `skipif` marker of its own or its module's, so a unit test in the same file keeps every guard, even in a live session.
+Live tests skip unless their switch is set. A lab test opts in through its file's `live` marker, or a module `pytestmark`, whose reason contains the literal text `KNIGHT_LAB_TESTS=1` (`KNIGHT_RE_TESTS=1` for knight-re), as every existing marker does. `tests/conftest.py` `live_test` reads that text and lifts the daemon guards for that test alone, so a unit test in the same file keeps every guard, even in a live session. The `runsc` and browser tests skip through their own markers and keep every guard.
+
+A new live test runs under an engagement id of its own, from `livelab.engagement()`, and signs any scope it needs with `livelab.signed()`; it never names `lab-001` or `lab-inject`. `tests/test_livelab.py` fails a lab test that names either, but it finds lab tests only by a `live` decorator or a module `pytestmark` that names `KNIGHT_LAB_TESTS`.
 
 | Switch | What the tests reach | Where they run |
 |--------|----------------------|----------------|
@@ -64,7 +66,7 @@ Live tests skip unless their switch is set. Each opts in through a `skipif` mark
 | `KNIGHT_BROWSER_TESTS=1` | A headless Chromium on this machine, with Node.js and `npm ci` done | Locally; CI does not run them |
 | `KNIGHT_LIVE_DNS=1` | Public resolvers on the internet (`tests/test_doh_live.py`) | The maintainer, by hand; never an agent |
 
-CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` over the files listed in [.github/workflows/ci.yml](.github/workflows/ci.yml), then `tests/test_runsc.py` with `KNIGHT_RUNSC_TESTS=1`, then takes the lab down. A new live test file goes on that list. A live session holds one lab lock ([tests/livelab.py](tests/livelab.py)), so two sessions take turns; every live test runs under an engagement id of its own, and the test that takes the lab down runs last.
+CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` over the files listed in [.github/workflows/ci.yml](.github/workflows/ci.yml), then `tests/test_runsc.py` with `KNIGHT_RUNSC_TESTS=1`, then takes the lab down. A new `KNIGHT_LAB_TESTS` file goes on that list. A live session holds one lab lock ([tests/livelab.py](tests/livelab.py)), so two sessions take turns; every live test runs under an engagement id of its own, and the test that takes the lab down runs last.
 
 ## Commits and pull requests
 
