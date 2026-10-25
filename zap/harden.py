@@ -41,12 +41,12 @@ ADDONS = {
     "commonlib-release-1.44.0.zap": "6450205e07248c20e9c8de185268cf1cd571f3cec7f7c0e5d10178b2126834f9",
     "database-alpha-0.9.0.zap": "4c58ca142288d9ddc6ae3fd8fe6815e3894462bae67eb0776e540a2d9ddaf87d",
     "formhandler-beta-6.9.0.zap": "8eab7ea81b630abca1ece0fef2b134c5f43fbf54624a8ff0f9891b539e50b3df",
-    "network-beta-0.30.0.zap": "009d203e50c9908c468bcc19a40c23b424ef2c2bedf9fb0e477177faa63fb209",
+    "network-beta-0.31.0.zap": "d717c9599c2794b30337fd840a726730e185642b96412bd9c898a0167e5f9219",
     "params-release-0.1.0.zap": "f171bc5660c2122a2c2dd47de7ee5c5c1721ce4780acc1fa3b73f7b641116919",
     "pscan-alpha-0.6.0.zap": "269ff66f0d8a8012f156e90e13238606a8d503b99521170649b62c9aa7295927",
     "pscanrules-release-76.zap": "6201955247e538ddf8d11fd4332450e5821dbf419dbd29ed616b2909e9aabcaa",
     "reports-release-0.46.0.zap": "2e8d42a48e23aefa8a6174b52aa0a8a6b90aca2da0a8bf94ac61f4aaa070bc2c",
-    "retire-release-0.66.0.zap": "38f68b7fcb3831a308d8e3a1391feb8db48990a4b5a464ebc8e629d4bff671cd",
+    "retire-release-0.67.0.zap": "814251eacfbf51c6bcb9709595721ce31dd70ff6dff86e6207bcdbaed993ba5f",
     "spider-release-0.20.0.zap": "82acf7e307fdd4f46ac4d387656370ecad9c2ab940e1c81d9776768bacdedcd5",
 }
 ALLOWED_ADDONS = {f.split("-", 1)[0] for f in ADDONS}
