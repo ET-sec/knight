@@ -8,7 +8,10 @@ directory when that directory is named .git. A bare repository has no main
 checkout, so a worktree of one reads only its own copies.
 
 Each test builds its own repository, a main checkout and one linked
-worktree, so no test reads this checkout's private files. Git runs with no
+worktree, so no test reads this checkout's private files. The repository
+sits in a directory named "test repos" and the linked worktree is named
+"linked tree", so every path a hook builds holds a space, and a missing
+pair of quotes in a hook or in lib.sh fails a test. Git runs with no
 system config and no system attributes file, Apple Git's Command Line Tools
 copies of both included, an empty global config, and HOME and
 XDG_CONFIG_HOME set to the test's own directory, so the developer's ignore
@@ -115,7 +118,7 @@ class Repository:
         hooks.mkdir()
         (hooks / "commit-msg").symlink_to(HOOKS / "commit-msg")
         self.git(self.main, "config", "core.hooksPath", str(hooks))
-        self.linked = base / "linked"
+        self.linked = base / "linked tree"
         self.git(self.main, "worktree", "add", "-q", "-b", "side", str(self.linked))
 
     def git(self, where: Path, *args: str) -> str:
@@ -166,7 +169,9 @@ class Repository:
 
 @pytest.fixture
 def repo(tmp_path):
-    return Repository(tmp_path.resolve())
+    base = tmp_path.resolve() / "test repos"
+    base.mkdir()
+    return Repository(base)
 
 
 @pytest.mark.parametrize("xdg", [False, True], ids=["home", "xdg-config-home"])
@@ -183,7 +188,7 @@ def test_git_in_a_test_repository_reads_no_config_ignore_or_attributes_file_from
         monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
     else:
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    base = tmp_path.resolve() / "repository"
+    base = tmp_path.resolve() / "test repos"
     base.mkdir()
     repo = Repository(base)
     for where in (repo.main, repo.linked):
