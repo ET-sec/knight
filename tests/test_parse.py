@@ -274,6 +274,29 @@ def test_every_refusal_from_defusedxml_is_a_parse_error(monkeypatch, refusal):
         parse.nmap_xml_v1(FIXTURE.read_bytes())
 
 
+def long_name() -> str:
+    """An XML name of 3,000,000 characters, 6 MB as UTF-8. U+06DD and U+115F are name characters output.UNSAFE lists."""
+    return "A۝ᅟ" * 1_000_000
+
+
+def test_an_undeclared_reference_reaches_the_reason_cleaned_and_capped(monkeypatch):
+    # Python's parser writes an undeclared reference's whole name into its error, and the run record and the audit chain
+    # keep the reason. Only a named DTD lets such a reference reach the parser, and the doctype check refuses that first.
+    monkeypatch.setattr(parse, "_refuse_dtd", lambda *args: None)
+    data = nmap(SERVICE.format("x") + f"&{long_name()};").replace(b"<!DOCTYPE nmaprun>", b'<!DOCTYPE nmaprun SYSTEM "nmap.dtd">', 1)
+    with pytest.raises(parse.ParseError, match="well-formed") as refused:
+        parse.nmap_xml_v1(data)
+    assert len(str(refused.value)) <= len("nmap output is not well-formed XML: ") + parse.MAX_FIELD
+    assert not parse.CONTROL.search(str(refused.value))
+
+
+def test_a_root_of_another_name_reaches_the_reason_cleaned_and_capped():
+    with pytest.raises(parse.ParseError, match="expected <nmaprun>") as refused:
+        parse.nmap_xml_v1(f"<{long_name()}/>".encode())
+    assert len(str(refused.value)) <= len("expected <nmaprun>, found <>") + parse.MAX_FIELD
+    assert not parse.CONTROL.search(str(refused.value))
+
+
 def naabu(*lines) -> bytes:
     return "".join(line + "\n" for line in lines).encode()
 

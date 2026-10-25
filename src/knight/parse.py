@@ -139,7 +139,9 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     try:
         root = _xml(text)
     except ET.ParseError as exc:
-        raise ParseError(f"nmap output is not well-formed XML: {exc}") from exc
+        # The reason goes into the run record and the audit chain, and Python's parser quotes an undeclared entity's
+        # whole name, so the text is cleaned and capped like a field. So is the root's name below.
+        raise ParseError(f"nmap output is not well-formed XML: {clean(str(exc))}") from exc
     except (defusedxml.DTDForbidden, defusedxml.EntitiesForbidden) as exc:
         raise ParseError("nmap output defines entities or an internal DTD subset; refused") from exc
     except defusedxml.ExternalReferenceForbidden as exc:
@@ -149,7 +151,7 @@ def nmap_xml_v1(data: bytes) -> list[dict[str, Any]]:
     except defusedxml.DefusedXmlException as exc:  # NotSupportedError, or a refusal a later defusedxml adds
         raise ParseError(f"nmap output uses XML that defusedxml refuses ({type(exc).__name__}); refused") from exc
     if root.tag != "nmaprun":
-        raise ParseError(f"expected <nmaprun>, found <{root.tag}>")
+        raise ParseError(f"expected <nmaprun>, found <{clean(root.tag) or ''}>")
     records: list[dict[str, Any]] = []
     for host in root.iter("host"):
         address = next(
