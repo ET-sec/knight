@@ -20,13 +20,19 @@ Identities come from the environment, and every GIT_ variable and
 KNIGHT_AUTHORS_OK in the developer's shell is dropped, so the developer's
 git setup never reaches a test. A real commit would also run pre-commit,
 which calls scripts/check_repo.py, so the test repository's core.hooksPath
-holds only this checkout's commit-msg, linked in. The private gitleaks
-rules are tested through the part of pre-commit that picks the config and
-runs gitleaks, read from the hook itself. Each lookup calls private_file
-inside an if, as the hooks do, where set -e stops nothing.
+holds only this checkout's commit-msg and pre-push, linked in; pre-push
+runs only on a push, to a bare repository beside the checkouts. The
+private gitleaks rules are tested through pre-push and through the part of
+pre-commit that picks the config and runs gitleaks, read from the hook
+itself. A stub gitleaks first on PATH records the config each hook passes,
+so those tests run without gitleaks, as in the CI job that runs this
+suite; where gitleaks is installed, it also catches a canary that only the
+private rules match. Each lookup calls private_file inside an if, as the
+hooks do, where set -e stops nothing.
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -81,8 +87,16 @@ def missing(result: subprocess.CompletedProcess) -> None:
     assert (result.returncode != 0, result.stdout, result.stderr) == (True, "", "")
 
 
+def configs(log: Path) -> list[Path]:
+    """The --config of each call the stub gitleaks recorded, in order; none when it was never called."""
+    if not log.exists():
+        return []
+    calls = [call.split("\n") for call in log.read_text().split("\n\n") if call]
+    return [Path(args[args.index("--config") + 1]).resolve() for args in calls]
+
+
 class Repository:
-    """A new repository: a main checkout, one linked worktree, and this checkout's commit-msg as its only hook."""
+    """A new repository: a main checkout, one linked worktree, and this checkout's commit-msg and pre-push as its only hooks."""
 
     def __init__(self, base: Path):
         self.base = base
@@ -116,7 +130,9 @@ class Repository:
         self.git(self.main, "commit", "-q", "-m", "initial")
         hooks = base / "hooks"
         hooks.mkdir()
-        (hooks / "commit-msg").symlink_to(HOOKS / "commit-msg")
+        # pre-push runs only on a push, so a commit runs commit-msg alone.
+        for hook in ("commit-msg", "pre-push"):
+            (hooks / hook).symlink_to(HOOKS / hook)
         self.git(self.main, "config", "core.hooksPath", str(hooks))
         self.linked = base / "linked tree"
         self.git(self.main, "worktree", "add", "-q", "-b", "side", str(self.linked))
@@ -165,6 +181,28 @@ class Repository:
         script = "".join(lines[:end])
         assert "gitleaks git --staged" in script
         return subprocess.run(["bash", "-c", script], cwd=where, env=self.env, capture_output=True, text=True)
+
+    def remote(self) -> Path:
+        """A new bare repository beside the checkouts, added as origin, for pushes through the pre-push hook under test."""
+        path = self.base / "remote.git"
+        self.git(self.base, "init", "-q", "--bare", str(path))
+        self.git(self.main, "remote", "add", "origin", str(path))
+        return path
+
+    def push(self, where: Path, branch: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "push", "-q", "origin", branch], cwd=where, env=self.env, capture_output=True, text=True)
+
+    def stub_gitleaks(self) -> Path:
+        """Puts a gitleaks first on PATH that finds nothing and records the arguments of each call; returns its log."""
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        log = self.base / "gitleaks.log"
+        stub = bin_dir / "gitleaks"
+        # One argument per line, and a blank line after each call.
+        stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" '' >> {shlex.quote(str(log))}\n")
+        stub.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
+        return log
 
 
 @pytest.fixture
@@ -275,3 +313,54 @@ def test_the_pre_commit_scan_in_a_linked_worktree_uses_the_main_checkouts_privat
     # The public rules alone let the canary through, so the catch came from the main checkout's private rules.
     (repo.main / RULES).unlink()
     assert repo.scan(repo.linked).returncode == 0
+
+
+def test_the_pre_commit_scan_in_a_linked_worktree_gives_gitleaks_the_main_checkouts_private_rules_or_else_the_public_ones(repo):
+    # The stub stands in for gitleaks, so this runs where gitleaks is not installed, as in CI.
+    log = repo.stub_gitleaks()
+    put(repo.main, RULES, PRIVATE_RULES)
+    first = repo.scan(repo.linked)
+    assert first.returncode == 0, first.stdout + first.stderr
+    (repo.main / RULES).unlink()
+    second = repo.scan(repo.linked)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert configs(log) == [(repo.main / RULES).resolve(), (repo.linked / ".gitleaks.toml").resolve()]
+
+
+def test_pre_push_in_a_linked_worktree_gives_gitleaks_the_main_checkouts_private_rules_or_else_the_public_ones(repo):
+    log = repo.stub_gitleaks()
+    remote = repo.remote()
+
+    def commit_and_push() -> None:
+        committed = repo.commit(repo.linked, "ok@example.test")
+        assert committed.returncode == 0, committed.stdout + committed.stderr
+        pushed = repo.push(repo.linked, "side")
+        assert pushed.returncode == 0, pushed.stdout + pushed.stderr
+        assert repo.git(remote, "rev-parse", "side") == repo.git(repo.linked, "rev-parse", "HEAD")
+
+    put(repo.main, RULES, PRIVATE_RULES)
+    commit_and_push()
+    # With no private rules anywhere, the push goes on with the public rules, as before.
+    (repo.main / RULES).unlink()
+    commit_and_push()
+    assert configs(log) == [(repo.main / RULES).resolve(), (repo.linked / ".gitleaks.toml").resolve()]
+
+
+@pytest.mark.skipif(shutil.which("gitleaks") is None, reason="gitleaks not installed")
+def test_pre_push_in_a_linked_worktree_blocks_a_canary_only_the_main_checkouts_private_rules_catch(repo):
+    repo.remote()
+    put(repo.main, RULES, PRIVATE_RULES)
+    # As in the pre-commit test, first show the private rules load and pass a harmless push.
+    assert repo.commit(repo.linked, "ok@example.test").returncode == 0
+    clean = repo.push(repo.linked, "side")
+    assert clean.returncode == 0, clean.stdout + clean.stderr
+    put(repo.linked, "notes.txt", f"{CANARY}\n")
+    repo.git(repo.linked, "add", "notes.txt")
+    repo.git(repo.linked, "commit", "-q", "-m", "canary")
+    caught = repo.push(repo.linked, "side")
+    assert caught.returncode != 0
+    assert "pre-push: BLOCKED" in caught.stdout + caught.stderr
+    # The public rules alone let the canary through, so the block came from the main checkout's private rules.
+    (repo.main / RULES).unlink()
+    passed = repo.push(repo.linked, "side")
+    assert passed.returncode == 0, passed.stdout + passed.stderr
