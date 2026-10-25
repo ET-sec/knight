@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+import traceback
 import types
 from pathlib import Path
 
@@ -113,6 +114,9 @@ class World:
     fetched: list = []
     sessions: dict = {}
     spider = None
+    # (url, exception) for each exception the fake engine sent from a callback to on_error: Scrapling's engine logs
+    # each one with its traceback, and the crawl fixture fails a test that left one here.
+    callback_errors: list = []
 
 
 class Spider:
@@ -167,7 +171,9 @@ class Spider:
                     async for r in self.parse(response):
                         queue.append(r)
                 except Exception as error:
-                    # Scrapling's engine sends an exception from the callback to on_error, then takes the next request.
+                    # Scrapling's engine logs an exception from the callback, sends it to on_error, then takes the
+                    # next request. on_error keeps nothing for a page that was not cut short, so it is kept here.
+                    World.callback_errors.append((req.url, error))
                     await self.on_error(req, error)
 
         asyncio.run(drive())
@@ -209,12 +215,20 @@ def crawl(monkeypatch, crawler):
     mod = crawler
     World.site, World.fetched, World.sessions, World.spider = {}, [], {}, None
     World.paused = 0
+    World.callback_errors = []
     Selector.built = []
 
-    def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test", timeout=900):
+    def go(site, address="10.0.0.5", port=3000, scheme="http", max_pages=50, rate=5, host="app.test", timeout=900, allow_callback_errors=False):
+        """Run one crawl of `site`. It fails when a callback raised, unless the test passes allow_callback_errors
+        and reads World.callback_errors itself: a raise that on_error swallows would otherwise pass any test that
+        checks only an absence or the session settings."""
         World.site = site
+        World.callback_errors = []
         monkeypatch.setattr(sys, "argv", ["crawl", "--address", address, "--host", host, "--port", str(port), "--scheme", scheme, "--max-pages", str(max_pages), "--rate", str(rate), "--timeout", str(timeout)])
-        return mod.main()
+        code = mod.main()
+        if not allow_callback_errors:
+            assert World.callback_errors == [], "a callback raised:\n" + "".join(traceback.format_exception(World.callback_errors[0][1]))
+        return code
 
     go.mod = mod
     return go
