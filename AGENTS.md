@@ -30,7 +30,7 @@ The hooks:
 
 - `pre-commit` runs gitleaks on the staged change, with the maintainer's private rules when `.gitleaks.local.toml` exists; then `scripts/check_repo.py` through `python3`, so commit with the virtual environment active; then the policy tests when `policy/`, `catalog/` or `examples/scope/` changes.
 - `commit-msg` refuses an author, committer or co-author missing from the approved identity list, when one is set up.
-- `pre-push` scans every unpushed commit for secrets and personal data.
+- `pre-push` scans the changes in every unpushed commit for secrets and personal data.
 
 **Worktrees.** A virtual environment shared across worktrees imports Knight from wherever it was installed, often the main clone. From the worktree root, run the tests and the `knight` command with `PYTHONPATH=src`, as CI does, so the worktree's own code runs. `core.hooksPath` is shared with the main clone, and its relative path finds each worktree's own `.githooks`. Change nothing outside your worktree and a scratch directory of your own: not the main clone, another worktree, a shared virtual environment, git's shared config or another branch. Never install into a shared environment, `pip install -e .` included: its `knight` command is the one the maintainer signs with, and an install from a worktree points it at your branch. A bare `pip` may belong to another environment on your path, since an environment made by uv has no pip of its own. If a package is missing, or your branch changes the requirements, make an environment inside the worktree (`python -m venv .venv`, which `.gitignore` covers) or stop and ask.
 
@@ -88,6 +88,7 @@ For code comments, docs and commit messages:
 - Plain sentences. Spell out each acronym on its first use in each page.
 - No em or en dashes and no marketing words. `scripts/check_repo.py` fails on both in Markdown (the word list is `BANNED`), and on compliance claims (`CLAIMS`).
 - Examples use the documentation address ranges 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, and `example.com` or `.test` names. Never a real company, person or address.
+- No personal data anywhere you write, commit messages included: no person's name, handle or email address, and no home directory path or host name. gitleaks reads only the changes, never a commit message, so no hook or CI job checks what you write there.
 - Counts and values that the docs repeat carry an invisible fact marker right after the value. [facts.yaml](facts.yaml) names the one place each value lives, and its top comment shows the marker. To change a value, change its source and run `python scripts/facts.py --write`, which rewrites every marked copy in the docs and the index in `docs/maintenance.md`; never edit a marked copy by hand. A copy that facts.yaml lists under `copies` (code, config, and a few unmarked lines such as the fenced `version:` in `docs/tools/scout.md`) is checked but never written: edit it to match, and `--check` names each one that disagrees. `--check` also fails on a marked copy that disagrees and on an unmarked copy that a fact's pattern finds. Dated history (`docs/research/`, `docs/decisions/`, `docs/lessons.md`) carries no markers.
 
 ## Never run
