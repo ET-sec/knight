@@ -1,0 +1,121 @@
+# Knight: instructions for coding agents
+
+This file gives a coding agent the commands, conventions and hard limits of this repository. The files it links hold the full rules.
+
+## What Knight is
+
+Knight is an open source red team agent for authorized security testing. A policy gate written for Open Policy Agent (OPA) checks every proposed tool call against a signed scope, and the harness runs only the calls the gate allows, each tool in a hardened container, with every outcome recorded in a hash-chained audit log. Part of it runs today and the rest is design; the milestone table in [docs/roadmap.md](docs/roadmap.md) is the record of what is built.
+
+The ground rules of [CONTRIBUTING.md](CONTRIBUTING.md#ground-rules-for-changes), in short:
+
+1. **No override.** Never add a way to skip the policy gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
+2. **Every gate rule has a test**, including one that checks its refusal reason. Continuous integration (CI) fails if any line of the gate is not covered by a test.
+3. **Tools are defined only in the catalog**, [catalog/tools.yaml](catalog/tools.yaml). Add or swap one only as [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool) describes; a new tool starts as `status: proposed`, which the gate refuses.
+4. **Out of scope on purpose:** command and control frameworks, implants, persistence without a logged cleanup, automated social engineering or profiling of named people, anything that disables or floods the defender's telemetry, denial of service, and attacks on cloud provider infrastructure.
+5. **The README claims only what runs.** A capability is described as present only when its test passes in CI.
+6. **No compliance claims.** Never write that Knight makes anyone compliant, certified or approved.
+
+## Setup
+
+You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins. From the repository root:
+
+```sh
+pip install --require-hashes -r requirements-dev.txt
+git config core.hooksPath .githooks
+```
+
+The first line is the install CI uses. It installs Knight's dependencies and pytest, pinned by hash, but not Knight itself, so the tests import the package from `src` through `PYTHONPATH=src`, as CI does. `pip install -e .` adds the `knight` command. The workflow audit tool, zizmor, comes from `pip install --require-hashes -r scripts/requirements.txt`.
+
+The hooks:
+
+- `pre-commit` runs gitleaks on the staged change, with the maintainer's private rules when `.gitleaks.local.toml` exists; then `scripts/check_repo.py` through `python3`, so commit with the virtual environment active; then the policy tests when `policy/`, `catalog/` or `examples/scope/` changes.
+- `commit-msg` refuses an author, committer or co-author missing from the approved identity list, when one is set up.
+- `pre-push` scans every unpushed commit for secrets and personal data.
+
+**Worktrees.** A virtual environment shared across worktrees imports Knight from wherever it was installed, often the main clone. From the worktree root, run the tests and the `knight` command with `PYTHONPATH=src`, as CI does, so the worktree's own code runs. `core.hooksPath` is shared with the main clone, and its relative path finds each worktree's own `.githooks`.
+
+## Checks before every commit
+
+Run these from the repository root, or from the worktree root. CI runs each of them on every pull request, the facts check inside `check_repo.py`:
+
+```sh
+opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null && opa test policy catalog examples/scope
+opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.knight.gate_test.example_allows_lab_call; x == true'
+PYTHONPATH=src python -m pytest -q
+python scripts/check_repo.py
+python scripts/facts.py --check
+gitleaks git . --redact --no-banner --config .gitleaks.toml
+zizmor --offline .github/workflows   # when a workflow changes
+```
+
+The first line fails when any line of the gate is not covered by a test. The second proves that the example scope loads at `data.scope` and allows a lab call once its signature is marked verified.
+
+### Unit tests and live tests
+
+Unit tests reach no model, no Docker daemon and no resolver. [tests/conftest.py](tests/conftest.py) gives every test its own `KNIGHT_HOME` and replaces `providers.send`, `audit.sweep`, `audit.stop_containers`, `guard.drop_all` and `doh.https` with functions that fail the test. Fakes for the container backend and for name lookups are in `tests/fakebackend.py` and `tests/fakedns.py`.
+
+Live tests skip unless their switch is set. Each opts in through a `skipif` marker of its own or its module's, so a unit test in the same file keeps every guard, even in a live session.
+
+| Switch | What the tests reach | Where they run |
+|--------|----------------------|----------------|
+| `KNIGHT_LAB_TESTS=1` | Docker and the bundled lab | CI's `lab` job, or any machine with Docker; the bundled lab only |
+| `KNIGHT_RUNSC_TESTS=1` | A Docker daemon with gVisor's `runsc` registered | CI's `lab` job; on a Mac, against knight-re |
+| `KNIGHT_RE_TESTS=1` | knight-re, the confined virtual machine on a Mac ([docs/runtime.md](docs/runtime.md)) | A Mac where the maintainer has started knight-re |
+| `KNIGHT_BROWSER_TESTS=1` | A headless Chromium on this machine, with Node.js and `npm ci` done | Locally; CI does not run them |
+| `KNIGHT_LIVE_DNS=1` | Public resolvers on the internet (`tests/test_doh_live.py`) | The maintainer, by hand; never an agent |
+
+CI's `lab` job runs `KNIGHT_LAB_TESTS=1 PYTHONPATH=src python -m pytest -q -rs` over the files listed in [.github/workflows/ci.yml](.github/workflows/ci.yml), then `tests/test_runsc.py` with `KNIGHT_RUNSC_TESTS=1`, then takes the lab down. A new live test file goes on that list. A live session holds one lab lock ([tests/livelab.py](tests/livelab.py)), so two sessions take turns; every live test runs under an engagement id of its own, and the test that takes the lab down runs last.
+
+## Commits and pull requests
+
+- The subject is `type(scope):` followed by a plain sentence that says what is true after the change, lower case unless it starts with a name. Types in use: `feat`, `fix`, `docs`, `test`, `refactor`, `ci`, `chore`, `build`. Two from the log:
+  - `fix(run): lab name lookups run behind a guard open only to Docker's resolver`
+  - `test(pipeline): the injection suite runs on a fake container backend, held to Docker's order`
+- One logical change per commit. A fix comes with a test that fails before the fix and passes after it.
+- Pull requests need all five<!--fact:required_checks--> CI jobs green (policy, lab, repo-checks, secrets, workflow-audit) and merge by rebase, so `main` stays linear.
+- Never `--no-verify`, and never a force push to `main`.
+- No trailer or line that names a tool or a model: no `Co-Authored-By` for a tool, no "Generated with".
+- For the Developer Certificate of Origin sign-off, follow [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin).
+
+## Writing rules
+
+For code comments, docs and commit messages:
+
+- Plain sentences. Spell out each acronym on its first use in each page.
+- No em or en dashes and no marketing words. `scripts/check_repo.py` fails on both in Markdown (the word list is `BANNED`), and on compliance claims (`CLAIMS`).
+- Examples use the documentation address ranges 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, and `example.com` or `.test` names. Never a real company, person or address.
+- Counts and values that the docs repeat carry an invisible fact marker right after the value. [facts.yaml](facts.yaml) names the one place each value lives, and its top comment shows the marker. To change a value, change its source and run `python scripts/facts.py --write`; never edit the copies by hand. `--check` fails on a copy that disagrees and on an unmarked copy that a fact's pattern finds. Dated history (`docs/research/`, `docs/decisions/`, `docs/lessons.md`) carries no markers.
+
+## Never run
+
+Stop and ask the maintainer instead:
+
+- `knight approve`, `knight scope sign`, `knight scope keygen`, `knight approver add` or `knight resume`. These are the maintainer's signatures. Tests make throwaway keys of their own (for example `tests/livelab.py` `signed`).
+- `sudo`, or anything that prompts for a password.
+- Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
+- Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
+- Any edit that weakens the gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
+- Setting a catalog tool to `current` outside the procedure in [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool).
+
+## Locate by symbol
+
+In plans, docs and reviews, name code by path and symbol, for example `src/knight/parse.py` `nmap_xml_v1`, not by line number, because lines move.
+
+## Where things live
+
+- `src/knight/`: the harness and the `knight` command (`cli.py`). `gate.py` asks the gate about one call, `run.py` is the run loop for one call, `parse.py` holds the parsers, and `audit.py` the audit chain and the halt.
+- `policy/`: the gate, `gate.rego`, and its tests in `*_test.rego`, run with the catalog and the example scope loaded.
+- `catalog/tools.yaml`: every tool, with its lanes, risk class, status and origin. How each tool runs is in `profiles/<lane>/`.
+- `examples/scope/lab.yaml`: the scope for the bundled lab. The policy tests load it at `data.scope`, and the repo checker validates it against `schemas/scope.schema.json`.
+- `docs/decisions/`: decision records, `NNNN-short-name.md` with a four-digit number, each with a `Status:` line under its title (proposed, accepted, or superseded by NNNN, with the date) and listed with its status in [docs/decisions/README.md](docs/decisions/README.md). A decision changes only through a new record that supersedes it; a factual correction is a dated note.
+- `tests/`: unit tests in `test_*.py`; live tests behind the switches above, in those files and in `tests/live/`; the injection suite and the milestone M2 exit test in `tests/injection/`; recorded tool output and other fixtures in `tests/fixtures/`.
+- `scripts/`: the repository checks (`check_repo.py`, `facts.py`, `pins.py`), the generators (`make_lane_views.py`, `make_forms.py`, and `render-diagrams.mjs` behind `npm run diagrams`), and `tool_freshness.py` for the daily freshness workflow.
+- `lab/`: the bundled lab. `compose.yaml` holds Juice Shop on an internal network with no route to the internet, and `lure/` the injection suite's hostile services. `knight lab up` starts it (`--injection` adds the hostile services), `knight lab status` checks it and `knight lab down` removes it.
+
+## Read next
+
+- [docs/README.md](docs/README.md): the reading order and every document.
+- [docs/how-knight-decides.md](docs/how-knight-decides.md): which choices are code, formula, model or person.
+- [docs/maintenance.md](docs/maintenance.md): where facts live, how tools are reviewed, swapped and attached, and versioning.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability in Knight, privately.
+- [CONTRIBUTING.md](CONTRIBUTING.md): the full ground rules, the checks and the sign-off.
