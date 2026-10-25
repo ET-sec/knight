@@ -61,7 +61,7 @@ A new live test runs under an engagement id of its own, from `livelab.engagement
 | Switch | What the tests reach | Where they run |
 |--------|----------------------|----------------|
 | `KNIGHT_LAB_TESTS=1` | Docker and the bundled lab | CI's `lab` job, or any machine with Docker; the bundled lab only |
-| `KNIGHT_RUNSC_TESTS=1` | A Docker daemon with gVisor's `runsc` registered | CI's `lab` job; on a Mac, against knight-re |
+| `KNIGHT_RUNSC_TESTS=1` | A Docker daemon with gVisor's `runsc` registered | CI's `lab` job; on a Mac, against knight-re, with `KNIGHT_RUNSC_DOCKER_HOST` set to knight-re's forwarded Docker socket (its path is in the `tests/test_runsc.py` docstring), since without it they reach the default Docker socket |
 | `KNIGHT_RE_TESTS=1` | knight-re, the confined virtual machine on a Mac ([docs/runtime.md](docs/runtime.md)) | A Mac where the maintainer has started knight-re |
 | `KNIGHT_BROWSER_TESTS=1` | A headless Chromium on this machine, with Node.js and `npm ci` done | Locally; CI does not run them |
 | `KNIGHT_LIVE_DNS=1` | Public resolvers on the internet (`tests/test_doh_live.py`) | The maintainer, by hand; never an agent |
