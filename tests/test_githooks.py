@@ -8,16 +8,18 @@ directory when that directory is named .git. A bare repository has no main
 checkout, so a worktree of one reads only its own copies.
 
 Each test builds its own repository, a main checkout and one linked
-worktree, so no test reads this checkout's private files. Git runs with
-empty global and system config and identities from the environment, and
-every GIT_ variable and KNIGHT_AUTHORS_OK in the developer's shell is
-dropped, so the developer's git setup never reaches a test. A real commit
-would also run pre-commit, which calls scripts/check_repo.py, so the test
-repository's core.hooksPath holds only this checkout's commit-msg, linked
-in. The private gitleaks rules are tested through the part of pre-commit
-that picks the config and runs gitleaks, read from the hook itself. Each
-lookup calls private_file inside an if, as the hooks do, where set -e stops
-nothing.
+worktree, so no test reads this checkout's private files. Git runs with no
+system config, Apple Git's Command Line Tools layer included, an empty
+global config, and HOME and XDG_CONFIG_HOME set to the test's own
+directory, so the developer's ignore and attributes files stay out.
+Identities come from the environment, and every GIT_ variable and
+KNIGHT_AUTHORS_OK in the developer's shell is dropped, so the developer's
+git setup never reaches a test. A real commit would also run pre-commit,
+which calls scripts/check_repo.py, so the test repository's core.hooksPath
+holds only this checkout's commit-msg, linked in. The private gitleaks
+rules are tested through the part of pre-commit that picks the config and
+runs gitleaks, read from the hook itself. Each lookup calls private_file
+inside an if, as the hooks do, where set -e stops nothing.
 """
 
 import os
@@ -84,6 +86,11 @@ class Repository:
         (base / "system.gitconfig").write_text("")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") and k != "KNIGHT_AUTHORS_OK"}
         self.env.update(
+            # Git reads the default ignore and attributes files under XDG_CONFIG_HOME, or else under HOME. Apple Git
+            # also reads the Command Line Tools' gitconfig when GIT_CONFIG_SYSTEM is set; only GIT_CONFIG_NOSYSTEM stops it.
+            HOME=str(base),
+            XDG_CONFIG_HOME=str(base),
+            GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=str(base / "global.gitconfig"),
             GIT_CONFIG_SYSTEM=str(base / "system.gitconfig"),
             GIT_AUTHOR_NAME="Listed Author",
@@ -157,6 +164,31 @@ class Repository:
 @pytest.fixture
 def repo(tmp_path):
     return Repository(tmp_path.resolve())
+
+
+@pytest.mark.parametrize("xdg", [False, True], ids=["home", "xdg-config-home"])
+def test_git_in_a_test_repository_reads_no_config_ignore_or_attributes_file_from_outside_it(tmp_path, monkeypatch, xdg):
+    # A developer's git files where git looks for them by default: under XDG_CONFIG_HOME when it is set, else under HOME.
+    home = tmp_path.resolve() / "developer"
+    config = home / "xdg" if xdg else home / ".config"
+    put(home, ".gitconfig", "[user]\n\temail = developer@example.test\n")
+    put(config, "git/config", "[user]\n\temail = developer@example.test\n")
+    put(config, "git/ignore", "notes.txt\nchange-*.txt\n")
+    put(config, "git/attributes", "*.txt binary\n")
+    monkeypatch.setenv("HOME", str(home))
+    if xdg:
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    else:
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    base = tmp_path.resolve() / "repository"
+    base.mkdir()
+    repo = Repository(base)
+    for where in (repo.main, repo.linked):
+        scopes = {line.split("\t")[0] for line in repo.git(where, "config", "--list", "--show-scope").splitlines()}
+        ignored = subprocess.run(["git", "check-ignore", "notes.txt", "change-1.txt"], cwd=where, env=repo.env, capture_output=True, text=True)
+        attributes = repo.git(where, "check-attr", "-a", "notes.txt")
+        # Only the test repository's own config, no file ignored and no attribute set.
+        assert (scopes, ignored.returncode, ignored.stdout, attributes) == ({"local"}, 1, "", "")
 
 
 # Each test below failed before lib.sh: in the linked worktree the unlisted author's commit went through and the
