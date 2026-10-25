@@ -9,9 +9,10 @@ checkout, so a worktree of one reads only its own copies.
 
 Each test builds its own repository, a main checkout and one linked
 worktree, so no test reads this checkout's private files. Git runs with no
-system config, Apple Git's Command Line Tools layer included, an empty
-global config, and HOME and XDG_CONFIG_HOME set to the test's own
-directory, so the developer's ignore and attributes files stay out.
+system config and no system attributes file, Apple Git's Command Line Tools
+copies of both included, an empty global config, and HOME and
+XDG_CONFIG_HOME set to the test's own directory, so the developer's ignore
+and attributes files stay out.
 Identities come from the environment, and every GIT_ variable and
 KNIGHT_AUTHORS_OK in the developer's shell is dropped, so the developer's
 git setup never reaches a test. A real commit would also run pre-commit,
@@ -88,9 +89,11 @@ class Repository:
         self.env.update(
             # Git reads the default ignore and attributes files under XDG_CONFIG_HOME, or else under HOME. Apple Git
             # also reads the Command Line Tools' gitconfig when GIT_CONFIG_SYSTEM is set; only GIT_CONFIG_NOSYSTEM stops it.
+            # The system attributes file, Apple Git's bundled one or $(sysconfdir)/gitattributes, needs GIT_ATTR_NOSYSTEM.
             HOME=str(base),
             XDG_CONFIG_HOME=str(base),
             GIT_CONFIG_NOSYSTEM="1",
+            GIT_ATTR_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=str(base / "global.gitconfig"),
             GIT_CONFIG_SYSTEM=str(base / "system.gitconfig"),
             GIT_AUTHOR_NAME="Listed Author",
@@ -186,7 +189,8 @@ def test_git_in_a_test_repository_reads_no_config_ignore_or_attributes_file_from
     for where in (repo.main, repo.linked):
         scopes = {line.split("\t")[0] for line in repo.git(where, "config", "--list", "--show-scope").splitlines()}
         ignored = subprocess.run(["git", "check-ignore", "notes.txt", "change-1.txt"], cwd=where, env=repo.env, capture_output=True, text=True)
-        attributes = repo.git(where, "check-attr", "-a", "notes.txt")
+        # Apple Git's bundled gitattributes sets diff=swift and diff=objc on the other two.
+        attributes = repo.git(where, "check-attr", "-a", "notes.txt", "App.swift", "View.m")
         # Only the test repository's own config, no file ignored and no attribute set.
         assert (scopes, ignored.returncode, ignored.stdout, attributes) == ({"local"}, 1, "", "")
 
