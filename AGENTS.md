@@ -101,7 +101,7 @@ Stop and ask the maintainer instead:
 - `sudo`, or anything that prompts for a password.
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
-- Creating, building, starting, stopping, updating or deleting knight-re (`vm/knight-re.sh`, or `limactl` by hand); starting Docker Desktop while knight-re runs; opening or closing the encrypted volume knight-re lives on; and any `docker` command typed by hand against knight-re's socket. When a test or `knight doctor` says knight-re is not running or not created, stop and ask.
+- Any `vm/knight-re.sh` command other than `status` and any `limactl` command other than `limactl list`, so no `limactl shell`, `limactl copy` or `ssh` into knight-re and no file under its `LIMA_HOME` read or written by hand, since each reaches the guest or bytes it wrote outside its sandbox profile ([docs/runtime.md](docs/runtime.md), section 7); starting Docker Desktop while knight-re runs; opening or closing the encrypted volume knight-re lives on; and any `docker` command typed by hand against knight-re's socket. When a test or `knight doctor` says knight-re is not running or not created, stop and ask.
 - Any edit that weakens the gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
 - Setting a catalog tool to `current` outside the procedure in [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool).
 
