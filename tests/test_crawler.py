@@ -705,6 +705,20 @@ def test_a_page_that_answers_resets_the_count_of_timeouts(crawl, capsys, monkeyp
     assert World.paused == 0 and all(ORIGIN + f"/fast{i}" in World.fetched for i in range(4))
 
 
+def test_a_run_of_429_answers_still_stops_at_the_deadline_and_prints_its_summary(crawl, capsys, monkeypatch):
+    # A 429 or 503 that arrives in full reaches neither parse nor on_error, which read the deadline. A site that
+    # trips its rate limiter and answers 429 from then on ran the crawl into Knight's timeout, which kills the
+    # container and loses every page and the summary.
+    monkeypatch.setattr(crawl.mod, "clock", Clock(30))
+    site = {ORIGIN + "/": {"title": "Home", "links": [f"/busy{i}" for i in range(60)]}}
+    site.update({ORIGIN + f"/busy{i}": {"status": 429} for i in range(60)})
+    assert crawl(site, max_pages=70) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(recs) - 1
+    assert World.paused == 1 and len(World.fetched) < 30  # each read of the clock moves it 30 seconds, never all 64
+    assert parse.scrapling_crawl_v1(("\n".join(json.dumps(r) for r in recs) + "\n").encode())
+
+
 # --- a body the parser cannot read: the page is still recorded, and the summary still counts it ------------
 
 

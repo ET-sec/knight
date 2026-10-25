@@ -174,6 +174,9 @@ def main() -> int:
         autothrottle_max_delay = max(5.0, 2.0 / a.rate)
 
         async def is_blocked(self, response: Response) -> bool:
+            # Both engines ask this about every answer that arrived in full, and a 429 or 503 then reaches no
+            # callback, so the deadline is read here too: a site that answers 429 to everything still ends on time.
+            self.over()
             # Only "slow down" answers count as blocking. A 401, 403 or 404 is an answer, and the page is recorded.
             return response.status in (429, 503)
 
