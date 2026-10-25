@@ -142,14 +142,21 @@ def banner(raw: bytes) -> bytes:
 )
 def test_utf16_output_is_refused_before_its_entity_expands(data, reason):
     # In UTF-16 "<!ENTITY" has a NUL byte between its letters, so the old byte search passed and expat expanded it.
-    tracemalloc.start()
+    # The test measures only what the parse adds and leaves tracing as it found it (python -X tracemalloc turns it on).
+    # The bound is half the 4 MB expansion, well above the 600 KB input, so reading the input whole is not taken for it.
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    before = tracemalloc.get_traced_memory()[0]
     try:
         with pytest.raises(parse.ParseError, match=reason):
             parse.nmap_xml_v1(data)
-        peak = tracemalloc.get_traced_memory()[1]
+        grown = tracemalloc.get_traced_memory()[1] - before
     finally:
-        tracemalloc.stop()
-    assert peak < 40 * USES // 20, f"{peak} bytes at the peak: the entity expanded"
+        if started:
+            tracemalloc.stop()
+    assert grown < 40 * USES // 2, f"{grown} bytes at the peak: the entity expanded"
 
 
 @pytest.mark.parametrize(
