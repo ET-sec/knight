@@ -87,12 +87,15 @@ DECLARED_ENCODING = re.compile(rb"""<\?xml[ \t\r\n][^>]*?encoding[ \t\r\n]*=[ \t
 
 
 def _utf8(data: bytes) -> str:
-    """The document as text, refused unless it is UTF-8. A UTF-8 byte order mark is allowed and dropped."""
+    """The document as text, refused unless it is UTF-8. One UTF-8 byte order mark is allowed and dropped."""
     if data.startswith(WIDE_BOMS):
         raise ParseError("nmap output starts with a UTF-16 or UTF-32 byte order mark; nmap writes UTF-8")
     if b"\x00" in data:
         raise ParseError("nmap output holds a NUL byte, which XML in UTF-8 never does")
     data = data.removeprefix(UTF8_BOM)
+    if data.startswith(UTF8_BOM):
+        # expat would skip this second mark too and read the declaration behind it, which the check below never saw.
+        raise ParseError("nmap output starts with more than one byte order mark")
     declared = DECLARED_ENCODING.match(data)
     if declared and declared.group(1).lower() not in (b"utf-8", b"utf8"):
         raise ParseError("nmap output declares an encoding other than UTF-8")

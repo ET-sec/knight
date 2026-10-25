@@ -163,6 +163,9 @@ def test_utf16_output_is_refused_before_its_entity_expands(data, reason):
         (declared('encoding = "UTF-16"'), "declares an encoding other than UTF-8"),
         (declared('encoding="US-ASCII"'), "declares an encoding other than UTF-8"),
         (declared('encoding="cp037"'), "declares an encoding other than UTF-8"),
+        # expat skips one more UTF-8 byte order mark of its own and then reads the declaration behind it.
+        (b"\xef\xbb\xbf" * 2 + declared('encoding="UTF-16"'), "more than one byte order mark"),
+        (b"\xef\xbb\xbf" * 2 + declared('encoding="ISO-8859-1"', "caf\u00e9"), "more than one byte order mark"),
         (banner(b"caf\xe9"), "not UTF-8"),
         (banner(b"\xff"), "not UTF-8"),
         (banner(b"\xc0\xaf"), "not UTF-8"),
@@ -170,7 +173,7 @@ def test_utf16_output_is_refused_before_its_entity_expands(data, reason):
         (banner(b"\xf4\x90\x80\x80"), "not UTF-8"),
     ],
     ids=["nul", "utf32le_bom", "utf32be_bom", "iso_8859_1", "latin_1", "utf16_spaced", "us_ascii", "ebcdic",
-         "latin1_byte", "ff", "overlong", "surrogate", "past_u10ffff"],
+         "two_utf8_boms_then_utf16", "two_utf8_boms_then_latin1", "latin1_byte", "ff", "overlong", "surrogate", "past_u10ffff"],
 )
 def test_output_that_is_not_utf8_is_refused_with_its_reason(data, reason):
     # nmap writes -oX in UTF-8. A declared encoding changes what the bytes spell for expat, and bytes that are not
