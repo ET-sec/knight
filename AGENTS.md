@@ -102,7 +102,16 @@ Stop and ask the maintainer instead:
 - Any scan or request against something outside the bundled lab and the documentation ranges, whether through `knight run`, `knight osint run`, the `KNIGHT_LIVE_DNS=1` tests or any other tool.
 - Deleting lab volumes, or any container, image, network, volume or other data outside the lab's own compose project (`knight-lab`). `knight lab down` is how the lab comes down.
 - Any `vm/knight-re.sh` command other than `status` and any `limactl` command other than `limactl list`, so no `limactl shell`, `limactl copy` or `ssh` into knight-re and no file under its `LIMA_HOME` read or written by hand, since each reaches the guest or bytes it wrote outside its sandbox profile ([docs/runtime.md](docs/runtime.md), section 7); starting Docker Desktop while knight-re runs; opening or closing the encrypted volume knight-re lives on; and any `docker` command typed by hand against knight-re's socket. When `knight doctor` or a test says knight-re is stopped, not running or not created, leave it as it is and never follow doctor's hint to start or create it; stop and ask only when the task needs knight-re.
-- Any edit that weakens the gate, the scope, the approval or the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)).
+- Any edit that weakens a security control, even to make a check or a test pass. Besides the gate, the scope, the approval and the kill switch ([decision 0008](docs/decisions/0008-no-master-override.md)), the controls are the ones below; [docs/threat-model.md](docs/threat-model.md), section 4, [docs/runtime.md](docs/runtime.md) and the files' own comments say what they guard against. An edit that lets more through or checks less in any of them is a stop and ask:
+  - knight-re's confinement: the sandbox profiles and the template in `vm/`, and `src/knight/confine.py` (`MACH_DENIED`, `_OFF`);
+  - the egress guard in `guard/`, and the lab's internal network with no published ports in `lab/compose.yaml`;
+  - container isolation and the rootless rule: `src/knight/container.py` `container_argv` and `src/knight/run.py` `rootless_refusal` ([decision 0007](docs/decisions/0007-rootless-containers.md));
+  - the audit chain's hashes in `src/knight/audit.py`;
+  - the owner's proof of authorization: `src/knight/authorize.py` and `config/authorization/` ([decision 0014](docs/decisions/0014-proof-of-authorization.md));
+  - the advisor's checks, `src/knight/advisor.py` `check` ([decision 0017](docs/decisions/0017-model-providers-and-advisor.md));
+  - the person minimization in `src/knight/osint_parse.py` ([decision 0018](docs/decisions/0018-osint-lane.md));
+  - every pin by hash, digest or commit: the hashes in the requirements files, the image digests (`scripts/pins.py`) and the commits the workflows' actions are pinned to (`scripts/check_repo.py`);
+  - the guards in `tests/conftest.py`.
 - Setting a catalog tool to `current` outside the procedure in [docs/maintenance.md](docs/maintenance.md#swapping-or-adding-a-tool).
 
 ## Locate by symbol
