@@ -25,7 +25,7 @@ Install the hooks once per clone:
 git config core.hooksPath .githooks
 ```
 
-Two files the hooks read are gitignored, so `git worktree add` leaves them out of a linked worktree: `.githooks/authors.allow`, the approved commit identities, and `.gitleaks.local.toml`, a maintainer's private gitleaks rules. When the repository's git directory is the `.git` folder of the main checkout, as after a plain `git clone`, a hook in a linked worktree uses the main checkout's copy of each unless the worktree has its own, so the checks run the same in every worktree. A linked worktree of a bare repository, of a submodule or of a repository made with `--separate-git-dir` needs copies of its own, or the hooks run without them.
+Two files the hooks read are gitignored, so `git worktree add` leaves them out of a linked worktree: `.githooks/authors.allow`, the approved commit identities, and `.gitleaks.local.toml`, a maintainer's private gitleaks rules. When the repository's git directory is the `.git` folder of the main checkout, as after a plain `git clone`, a hook in a linked worktree uses the main checkout's copy of each unless the worktree has its own, so the checks run the same in every worktree. A linked worktree of a bare repository, of a submodule or of a repository made with `--separate-git-dir` needs copies of its own, or the hooks run without them. A hook that cannot look for the files, because a git call fails or `.githooks/lib.sh` defines no `private_file`, blocks the commit or push.
 
 Before you push, run what CI runs:
 

@@ -5,7 +5,10 @@ has no .githooks/authors.allow and no .gitleaks.local.toml of its own. The
 hooks ask private_file in .githooks/lib.sh for each: the worktree's own copy
 first, then the main checkout's, taken as the parent of the common git
 directory when that directory is named .git. A bare repository has no main
-checkout, so a worktree of one reads only its own copies.
+checkout, so a worktree of one reads only its own copies. private_file
+returns 1 when neither place has the file, and the hook goes on without it;
+any other failure, a git call that fails or a lib.sh that defines no
+private_file, blocks the hook.
 
 Each test builds its own repository, a main checkout and one linked
 worktree, so no test reads this checkout's private files. The repository
@@ -27,8 +30,8 @@ pre-commit that picks the config and runs gitleaks, read from the hook
 itself. A stub gitleaks first on PATH records the config each hook passes,
 so those tests run without gitleaks, as in the CI job that runs this
 suite; where gitleaks is installed, it also catches a canary that only the
-private rules match. Each lookup calls private_file inside an if, as the
-hooks do, where set -e stops nothing.
+private rules match. Each lookup calls private_file on the left of an ||,
+as the hooks do, where set -e stops nothing, and exits with its status.
 """
 
 import os
@@ -83,8 +86,8 @@ def found(result: subprocess.CompletedProcess) -> Path:
 
 
 def missing(result: subprocess.CompletedProcess) -> None:
-    """private_file found no copy: it printed nothing, said nothing and failed."""
-    assert (result.returncode != 0, result.stdout, result.stderr) == (True, "", "")
+    """private_file found no copy: it printed nothing, said nothing and returned 1."""
+    assert (result.returncode, result.stdout, result.stderr) == (1, "", "")
 
 
 def configs(log: Path) -> list[Path]:
@@ -154,11 +157,12 @@ class Repository:
         return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True)
 
     def lookup(self, where: Path, name: str) -> subprocess.CompletedProcess:
-        """Sources this checkout's lib.sh under set -euo pipefail and asks private_file for `name` as the hooks do, inside an if.
+        """Sources this checkout's lib.sh under set -euo pipefail and asks private_file for `name` as the hooks do, left of an ||.
 
-        Inside an if, set -e stops nothing, so a check in lib.sh that holds only under set -e fails here as it fails in the hooks.
+        There set -e stops nothing, so a check in lib.sh that holds only under set -e fails here as it fails in the hooks.
+        The script exits with the status private_file returned.
         """
-        script = r"""set -euo pipefail; . "$1"; if out="$(private_file "$2")"; then printf '%s\n' "$out"; else exit 1; fi"""
+        script = r"""set -euo pipefail; . "$1"; out="$(private_file "$2")" || exit $?; printf '%s\n' "$out";"""
         return subprocess.run(["bash", "-c", script, "lookup", str(LIB), name], cwd=where, env=self.env, capture_output=True, text=True)
 
     def clone(self) -> Path:
@@ -191,6 +195,19 @@ class Repository:
 
     def push(self, where: Path, branch: str) -> subprocess.CompletedProcess:
         return subprocess.run(["git", "push", "-q", "origin", branch], cwd=where, env=self.env, capture_output=True, text=True)
+
+    def failing_git(self, argument: str) -> None:
+        """Puts a git first on PATH that fails every call given `argument` and hands any other call to the real git."""
+        bin_dir = self.base / "failing git"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "git"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'for a in "$@"; do [ "$a" = {shlex.quote(argument)} ] && {{ echo "git: $a fails in this test" >&2; exit 128; }}; done\n'
+            f'exec {shlex.quote(shutil.which("git"))} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env['PATH']}"
 
     def stub_gitleaks(self) -> Path:
         """Puts a gitleaks first on PATH that finds nothing and records the arguments of each call; returns its log."""
@@ -273,9 +290,43 @@ def test_with_no_copy_anywhere_the_lookup_prints_nothing_and_commit_msg_lets_the
     for where in (repo.main, repo.linked):
         for name in PRIVATE:
             missing(repo.lookup(where, name))
-    # As before: contributors without a list are checked by whoever merges, and no failed lookup aborts the hook.
+    # As before: a contributor has no such list, and a lookup that finds no file stops no hook.
     result = repo.commit(repo.linked, "bad@example.test")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("argument", ["--show-toplevel", "--git-common-dir"])
+def test_a_git_call_that_fails_makes_the_lookup_print_nothing_and_return_2(repo, argument):
+    # Without the failure, the lookup would print the main checkout's copy.
+    put(repo.main, RULES, PRIVATE_RULES)
+    repo.failing_git(argument)
+    result = repo.lookup(repo.linked, RULES)
+    assert (result.returncode, result.stdout) == (2, "")
+    assert f"git: {argument} fails in this test" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("lib", "reason"),
+    [("", ".githooks/lib.sh defines no private_file"), ("private_file() { return 2; }\n", "private file lookup failed")],
+    ids=["no-private-file", "lookup-fails"],
+)
+def test_a_lib_sh_without_private_file_or_a_failed_lookup_blocks_every_hook(repo, lib, reason):
+    log = repo.stub_gitleaks()
+    remote = repo.remote()
+    put(repo.main, AUTHORS, "ok@example.test\n")
+    put(repo.main, RULES, PRIVATE_RULES)
+    # The hooks source the lib.sh of the worktree they run in.
+    put(repo.linked, ".githooks/lib.sh", lib)
+    results = {
+        "commit-msg": repo.commit(repo.linked, "bad@example.test"),
+        "pre-commit": repo.scan(repo.linked),
+        "pre-push": repo.push(repo.linked, "side"),
+    }
+    blocked = {hook: (r.returncode != 0, f"{hook}: BLOCKED, {reason}" in r.stdout + r.stderr) for hook, r in results.items()}
+    assert blocked == dict.fromkeys(results, (True, True)), {hook: r.stdout + r.stderr for hook, r in results.items()}
+    # No hook went on without the list or with the public rules: gitleaks never ran and nothing reached the remote.
+    assert configs(log) == []
+    assert repo.git(remote, "branch", "--list") == ""
 
 
 def test_a_plain_clone_resolves_its_own_files_and_never_its_origins(repo):

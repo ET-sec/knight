@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Refuses a commit whose author, committer or co-author is not on the approved
 # list in .githooks/authors.allow (gitignored) or KNIGHT_AUTHORS_OK. A linked
-# worktree without its own list uses the main checkout's (lib.sh).
+# worktree without its own list uses the main checkout's (lib.sh). A lookup
+# that fails, other than for a list that is not there, refuses the commit.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
 . "$ROOT/.githooks/lib.sh"
+declare -F private_file >/dev/null || { echo "commit-msg: BLOCKED, .githooks/lib.sh defines no private_file"; exit 1; }
 ok="${KNIGHT_AUTHORS_OK:-}"
-if LIST="$(private_file .githooks/authors.allow)"; then ok="$ok $(grep -vE '^\s*(#|$)' "$LIST" | tr '\n' ' ')"; fi
+LIST="$(private_file .githooks/authors.allow)" || [ $? -eq 1 ] || { echo "commit-msg: BLOCKED, private file lookup failed for .githooks/authors.allow"; exit 1; }
+if [ -n "$LIST" ]; then ok="$ok $(grep -vE '^\s*(#|$)' "$LIST" | tr '\n' ' ')"; fi
 [ -z "${ok// /}" ] && exit 0   # contributors without a list are checked in CI by the reviewer
 check() { case " $ok " in *" $1 "*) ;; *) echo "commit-msg: BLOCKED, identity '$1' is not approved"; exit 1;; esac; }
 check "$(git var GIT_AUTHOR_IDENT | sed -E 's/.*<(.*)>.*/\1/')"

@@ -5,10 +5,14 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
 . "$ROOT/.githooks/lib.sh"
+declare -F private_file >/dev/null || { echo "pre-commit: BLOCKED, .githooks/lib.sh defines no private_file"; exit 1; }
 CONFIG="$ROOT/.gitleaks.toml"
 # Maintainers keep personal tripwires in a gitignored local config; a linked
-# worktree without its own uses the main checkout's (lib.sh).
-if LOCAL_CONFIG="$(private_file .gitleaks.local.toml)"; then CONFIG="$LOCAL_CONFIG"; fi
+# worktree without its own uses the main checkout's (lib.sh). Only a config
+# that is not there leaves the public rules in place; any other failure of
+# the lookup blocks the commit.
+LOCAL_CONFIG="$(private_file .gitleaks.local.toml)" || [ $? -eq 1 ] || { echo "pre-commit: BLOCKED, private file lookup failed for .gitleaks.local.toml"; exit 1; }
+if [ -n "$LOCAL_CONFIG" ]; then CONFIG="$LOCAL_CONFIG"; fi
 command -v gitleaks >/dev/null || { echo "pre-commit: install gitleaks first"; exit 1; }
 gitleaks git --staged --redact --no-banner --config "$CONFIG" "$ROOT" >/dev/null 2>&1 || {
   echo "pre-commit: BLOCKED, secret or personal data in staged changes:"

@@ -4,7 +4,10 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 # shellcheck source=.githooks/lib.sh
 . "$ROOT/.githooks/lib.sh"
+declare -F private_file >/dev/null || { echo "pre-push: BLOCKED, .githooks/lib.sh defines no private_file"; exit 1; }
 CONFIG="$ROOT/.gitleaks.toml"
-if LOCAL_CONFIG="$(private_file .gitleaks.local.toml)"; then CONFIG="$LOCAL_CONFIG"; fi
+# As in pre-commit: only a config that is not there leaves the public rules in place.
+LOCAL_CONFIG="$(private_file .gitleaks.local.toml)" || [ $? -eq 1 ] || { echo "pre-push: BLOCKED, private file lookup failed for .gitleaks.local.toml"; exit 1; }
+if [ -n "$LOCAL_CONFIG" ]; then CONFIG="$LOCAL_CONFIG"; fi
 gitleaks git --redact --no-banner --config "$CONFIG" --log-opts="--branches --not --remotes" "$ROOT" >/dev/null 2>&1 || {
   echo "pre-push: BLOCKED, secret or personal data in unpushed history; rewrite the commit before pushing"; exit 1; }
