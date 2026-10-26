@@ -99,6 +99,29 @@ def test_an_ignored_markdown_file_is_never_writing_checked(tmp_path, monkeypatch
     assert errors == ["docs/a.md:1: em or en dash"]
 
 
+def test_a_lane_view_git_does_not_track_is_missing_even_when_it_matches_the_generator(tmp_path, monkeypatch):
+    root = gitrepo.init(tmp_path / "repo")
+    (root / "scripts").mkdir()
+    shutil.copy(REPO / "scripts" / "make_lane_views.py", root / "scripts" / "make_lane_views.py")
+    (root / "docs" / "diagrams" / "src").mkdir(parents=True)
+    subprocess.run([sys.executable, str(root / "scripts" / "make_lane_views.py")], check=True, timeout=60)
+    views = sorted(p.name for p in (root / "docs" / "diagrams" / "src").glob("*.html"))
+    assert "10-lane-scout.html" in views
+    # Every view on disk matches the generator; one of them was never added.
+    gitrepo.stage(root, "scripts", *(f"docs/diagrams/src/{v}" for v in views if v != "10-lane-scout.html"))
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_lane_views(errors)
+    assert errors == ["diagrams: src/10-lane-scout.html is not tracked; run scripts/make_lane_views.py and git add it"]
+    # A tracked view that drifts from the generator is still reported as different.
+    with (root / "docs" / "diagrams" / "src" / "11-lane-web.html").open("a") as f:
+        f.write("<!-- edited by hand -->\n")
+    errors = []
+    mod.check_lane_views(errors)
+    assert errors == ["diagrams: src/10-lane-scout.html is not tracked; run scripts/make_lane_views.py and git add it",
+                      "diagrams: src/11-lane-web.html differs from scripts/make_lane_views.py output; run it"]
+
+
 def test_the_checks_refuse_to_run_where_git_cannot_list_files(tmp_path, monkeypatch, capsys):
     tracked = load("tracked")
     plain = tmp_path / "plain"

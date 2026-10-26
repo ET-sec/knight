@@ -349,9 +349,13 @@ def check_lane_views(errors: list[str]) -> None:
             errors.append(f"diagrams: scripts/make_lane_views.py failed: {run.stderr.strip()[-200:]}")
             return
         # This reads the generator's own output in its temporary folder, which git does not track by design.
+        # The copy in the repository counts only when git tracks it.
+        have = set(tracked.files(ROOT))
         for out in sorted((root / "docs/diagrams/src").glob("*.html")):
             mine = DIAGRAMS / "src" / out.name
-            if not mine.exists() or mine.read_bytes() != out.read_bytes():
+            if mine.relative_to(ROOT).as_posix() not in have:
+                errors.append(f"diagrams: src/{out.name} is not tracked; run scripts/make_lane_views.py and git add it")
+            elif mine.read_bytes() != out.read_bytes():
                 errors.append(f"diagrams: src/{out.name} differs from scripts/make_lane_views.py output; run it")
 
 
