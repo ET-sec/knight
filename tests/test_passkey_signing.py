@@ -625,6 +625,20 @@ def test_an_acknowledgement_assertion_for_one_pause_cannot_lift_another(tmp_path
     assert len(acknowledgements()) == 1
 
 
+def test_an_acknowledgement_counter_that_did_not_go_up_is_warned_in_the_chain_and_on_stderr(tmp_path, home, keys, soft, capsys):
+    path = enrolled(tmp_path, keys, soft)
+    pause_r1()
+    assert cli.main(acknowledge_args(path, keys)) == 0
+    pause_r1()
+    soft.counter -= 1
+    capsys.readouterr()
+    assert cli.main(acknowledge_args(path, keys)) == 0
+    out, err = capsys.readouterr()
+    assert "warning: passkey 'laptop' counter" in err and "did not increase" in err and "warning" not in out
+    first, second = [e["data"]["signer"] for e in acknowledgements()]
+    assert "counter_warning" not in first and "did not increase" in second["counter_warning"]
+
+
 def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
     path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
     pause_r1()
