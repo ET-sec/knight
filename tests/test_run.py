@@ -689,14 +689,24 @@ def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploi
     from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
-    # Both pass the early checks, the ledger's and the chain's, so the spend under the chain's write lock decides.
+    # Both pass the early checks, the ledger's and the chain's, so the spend under the chain's write lock decides. The
+    # early chain check sees every entry but the spends, so the pause check and every other reader keep a real chain.
     monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)
-    monkeypatch.setattr(run.audit, "entries", lambda engagement: [])
+    real_entries = run.audit.entries
+
+    def unspent_entries(engagement):
+        return [e for e in real_entries(engagement) if e["kind"] != "approval_spent"]
+
+    monkeypatch.setattr(run.audit, "entries", unspent_entries)
     signed = _approve(verified, SCAN)
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: run.execute(dict(SCAN), verified[0], verified[2], approval_doc=dict(signed)), range(2)))
     assert sorted(r.status for r in results) == ["done", "refused"]
-    assert [e["kind"] for e in audit.read("lab-001")].count("approval_spent") == 1
+    chain = audit.read("lab-001")
+    assert [e["kind"] for e in chain].count("approval_spent") == 1
+    spent = next(e["seq"] for e in chain if e["kind"] == "approval_spent")
+    refused = next(r for r in results if r.status == "refused")
+    assert refused.reasons == [run.already_spent(signed["nonce"], spent)]
 
 
 # --- lane stops ---------------------------------------------------------------------
