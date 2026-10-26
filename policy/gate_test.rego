@@ -115,6 +115,22 @@ test_proposed_import_and_enumeration_tools_denied if {
 	not allowed(object.union(recon, {"lane": "cicd", "tool": "gato-x-enum"}))
 }
 
+# rea and ghidra wait in proposed until each has a profile, a policy test and a lab fixture
+# (scripts/check_repo.py), so lane re on an in-scope target is refused for status alone.
+test_ghidra_is_refused_in_lane_re_for_its_status_alone if {
+	reasons_with(object.union(recon, {"lane": "re", "tool": "ghidra"}), scope) == {
+		"lane \"re\" may not use \"ghidra\"",
+		"tool \"ghidra\" has status \"proposed\", which the gate refuses",
+	}
+}
+
+test_rea_is_refused_in_lane_re_for_its_status_alone if {
+	reasons_with(object.union(recon, {"lane": "re", "tool": "rea"}), scope) == {
+		"lane \"re\" may not use \"rea\"",
+		"tool \"rea\" has status \"proposed\", which the gate refuses",
+	}
+}
+
 # --- scope matching --------------------------------------------------------
 
 test_out_of_scope_target_denied if not allowed(object.union(recon, {"target": "example.com"}))
@@ -608,6 +624,16 @@ test_example_scope_refuses_other_targets if {
 		with data.scope.authorization.signature_verified as true
 		with time.now_ns as noon
 }
+
+# The lab call in lane re with ghidra: the example scope refuses it for the tool's status alone.
+example_refuses_ghidra := count({1 |
+	r := gate.deny with input as object.union(lab_call, {"lane": "re", "tool": "ghidra"})
+		with data.scope.authorization.signature_verified as true
+		with time.now_ns as noon
+	r == {"lane \"re\" may not use \"ghidra\"", "tool \"ghidra\" has status \"proposed\", which the gate refuses"}
+}) == 1
+
+test_example_scope_refuses_ghidra_on_the_lab_call if example_refuses_ghidra == example_loaded
 
 # --- resolved addresses of excluded and decoy hostnames -----------------------
 

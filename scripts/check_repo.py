@@ -145,6 +145,31 @@ def check_facts(errors: list[str]) -> None:
 # off_plan is the gate's to add, never the catalog's.
 NEVER_AUTO_EFFECTS = {"privilege_escalation", "credential_use", "persistence", "data_change"}
 
+# The statuses the gate lets run; mirrors `runnable` in policy/gate.rego.
+RUNNABLE = {"current", "deprecated"}
+
+
+def _no_profile(name: str, lane: str) -> str:
+    """The one message for a runnable tool with no profile file in a lane, named as profile.load looks for it."""
+    return (f"catalog: {name} has no profile file in lane {lane} (profiles/{lane}/{name}.yaml or "
+            f"profiles/{lane}/{name}.<profile>.yaml); knight run refuses it until it has one")
+
+
+def _re_bar(errors: list[str], name: str, known: tuple[str, ...]) -> None:
+    """A runnable tool in lane re needs a profile file, a policy test that allows it there, and a lab fixture.
+
+    The policy test is a rule named test_re_allows_<tool>, so a test that only names the tool, as a refusal does,
+    does not count.
+    """
+    if not (tracked.match(known, f"profiles/re/{name}.yaml") or tracked.match(known, f"profiles/re/{name}.*.yaml")):
+        errors.append(_no_profile(name, "re"))
+    rule = "test_re_allows_" + name.replace("-", "_")
+    head = re.compile(rf"^{re.escape(rule)}(?![A-Za-z0-9_])", re.MULTILINE)
+    if not any(head.search((ROOT / f).read_text(encoding="utf-8")) for f in tracked.match(known, "policy/*_test.rego")):
+        errors.append(f"catalog: {name} runs in lane re, so a tracked policy/*_test.rego needs a rule named {rule}")
+    if not any(n.startswith(f"tests/fixtures/{name}/") for n in known):
+        errors.append(f"catalog: {name} runs in lane re, so it needs a lab fixture: a tracked file under tests/fixtures/{name}/")
+
 
 def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     data = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]
@@ -207,6 +232,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):
             errors.append(f"catalog: {name} planned_profiles must list profiles the tool's profiles map names")
             planned = []
+        if t["status"] in RUNNABLE and "re" in t["lanes"]:
+            _re_bar(errors, name, known)
         if t["status"] == "current":
             for lane in t["lanes"]:
                 for profile in (t.get("profiles") or {}):

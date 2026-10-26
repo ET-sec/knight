@@ -202,20 +202,21 @@ catalog:
     rea:
       lanes: [re]
       class: analyze
-      status: current
+      status: proposed
       origin: third_party
       license: MIT
       upstream: https://github.com/morluto/rea
       last_reviewed: 2026-10-13
-      notes: single maintainer, organization unverified; pinned to a reviewed version; Ghidra headless is the fallback
+      notes: single maintainer, organization unverified; proposed until it has a profile, a policy test and a lab fixture; Track C uses Ghidra headless
     ghidra:
       lanes: [re]
       class: analyze
-      status: current
+      status: proposed
       origin: third_party
       license: Apache-2.0
       upstream: https://github.com/NationalSecurityAgency/ghidra
       last_reviewed: 2026-10-13
+      notes: Track C runs it headless; proposed until it has a profile, a policy test and a lab fixture
     tshark:
       lanes: [capture]
       class: capture

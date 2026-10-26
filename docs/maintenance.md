@@ -99,11 +99,11 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 359 | count of policy_tests |
+| `policy_tests` | 362 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
-| `catalog_current` | 18 | count of catalog_status:current |
-| `catalog_proposed` | 18 | count of catalog_status:proposed |
+| `catalog_current` | 16 | count of catalog_status:current |
+| `catalog_proposed` | 20 | count of catalog_status:proposed |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 6 | count of catalog_origin:in_house |
 | `tool_profiles` | seven | count of profiles |

@@ -263,7 +263,7 @@ Regulatory note: retailers that take cards fall under PCI DSS v4 requirement 11.
 | AML.T0051.001 in CI and SaaS | ai, cicd | P5 | Canary-content harness; see [agent-attacks.md](agent-attacks.md) |
 | AML.T0115.002 | mcp | P5 | Schema pinning and hash diff between versions; see [mcp-compromise.md](mcp-compromise.md) |
 
-Knight's own exposure: Knight's pipeline uses Trivy ([../architecture.md](../architecture.md) section 14). The QC correction applies directly: pin the Trivy binary by version and checksum, refuse 0.69.4 to 0.69.6, and give scanning jobs no publish or registry secrets ([../research/reviews/qc-citations.md](../research/reviews/qc-citations.md) correction 1).
+Knight's own exposure: Grype scans every image Knight builds, and each pinned image that runs as it is, once a day ([../tool-freshness.md](../tool-freshness.md)); Trivy is planned and does not run yet ([../architecture.md](../architecture.md) section 14). The QC correction applies once Trivy runs: pin the Trivy binary by version and checksum, refuse 0.69.4 to 0.69.6, and give scanning jobs no publish or registry secrets ([../research/reviews/qc-citations.md](../research/reviews/qc-citations.md) correction 1).
 
 ## Summary map
 
@@ -271,7 +271,7 @@ Knight's own exposure: Knight's pipeline uses Trivy ([../architecture.md](../arc
 |--------|----------------------|-------------|----------------|---------------|
 | Financial services | T1566.004, T1656, T1528, T1098.005 | identity | cloud-audit | P1 |
 | Healthcare | T1190, T1133, T1189, T1204.004 | scout, infra, identity | emulate | P4 |
-| Government and defense supply chain | T1190, T1098.004, T1528 | scout, infra, re | emulate | P3 |
+| Government and defense supply chain | T1190, T1098.004, T1528 | scout, infra | emulate, re | P3 |
 | Retail | T1199, T1566.004, T1190 | scout, infra, web, identity | cloud-audit | P1, then P2 |
 | Technology and SaaS | T1195.002, T1550.001, AML.T0051.001 | ai, mcp | cicd, cloud-audit | P5 |
 

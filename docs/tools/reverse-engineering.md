@@ -1,6 +1,6 @@
 # re lane (reverse engineering)
 
-Status: design. REA and Ghidra have `status: current` in the tool catalog for the `re` lane ([catalog/tools.yaml](../../catalog/tools.yaml)). The profiles, parsers and disposable virtual machine are planned (roadmap milestone M7) and do not run yet.
+Status: design. REA and Ghidra have `status: proposed` in the tool catalog for the `re` lane ([catalog/tools.yaml](../../catalog/tools.yaml)), so the gate refuses both. Each stays proposed until it has a profile, a policy test that allows it in the lane and a lab fixture, which `scripts/check_repo.py` requires of any runnable `re` tool. Track C runs Ghidra headless, and Ghidra becomes a runnable tool again later. The profiles, parsers and disposable virtual machine are planned (roadmap milestone M7) and do not run yet.
 
 ## What this lane tests
 

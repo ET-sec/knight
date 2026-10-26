@@ -1,5 +1,6 @@
 """scripts/check_repo.py catalog rules, on a copied catalog: origin and upstream, wrapper folders, one profile file per
-catalog profile, and a profile file's class and build folder agreeing with the catalog."""
+catalog profile, a profile file's class and build folder agreeing with the catalog, and the bar a runnable tool in lane
+re must clear."""
 
 import importlib.util
 import shutil
@@ -12,9 +13,8 @@ import yaml
 REPO = Path(__file__).resolve().parents[1]
 
 
-@pytest.fixture
-def check(tmp_path, monkeypatch):
-    for d in ("catalog", "profiles", "docs/tools"):
+def _checker(tmp_path, monkeypatch, dirs):
+    for d in dirs:
         shutil.copytree(REPO / d, tmp_path / d)
     (tmp_path / "crawler").mkdir()
     (tmp_path / "zap").mkdir()
@@ -40,6 +40,17 @@ def check(tmp_path, monkeypatch):
 
     run.root = tmp_path
     return run
+
+
+@pytest.fixture
+def check(tmp_path, monkeypatch):
+    return _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools"))
+
+
+@pytest.fixture
+def real_tree(tmp_path, monkeypatch):
+    """The checker over a tree that also holds the real policy tests and lab fixtures."""
+    return _checker(tmp_path, monkeypatch, ("catalog", "profiles", "docs/tools", "policy", "tests/fixtures"))
 
 
 def test_the_real_catalog_passes(check):
@@ -79,6 +90,31 @@ def test_each_current_profile_needs_its_file_once_the_tool_has_any(check):
     (check.root / "profiles" / "web" / "scrapling.fetch.yaml").unlink()
     # A tool with no profile file yet is listed as "no profile yet", not an error.
     assert check(two) == []
+
+
+RE_BAR = (
+    "catalog: ghidra has no profile file in lane re (profiles/re/ghidra.yaml or profiles/re/ghidra.<profile>.yaml); knight run refuses it until it has one",
+    "catalog: ghidra runs in lane re, so a tracked policy/*_test.rego needs a rule named test_re_allows_ghidra",
+    "catalog: ghidra runs in lane re, so it needs a lab fixture: a tracked file under tests/fixtures/ghidra/",
+)
+
+
+def _current_ghidra(tools):
+    tools["ghidra"]["status"] = "current"
+
+
+def test_a_current_re_tool_needs_a_profile_a_policy_test_and_a_lab_fixture(check):
+    errors = check(_current_ghidra)
+    for message in RE_BAR:
+        assert errors.count(message) == 1, message
+
+
+def test_the_real_tree_holds_a_current_re_tool_to_all_three_bars(real_tree):
+    # The policy tests that refuse ghidra name it, and naming it is not the rule the bar asks for.
+    assert real_tree() == []
+    errors = real_tree(_current_ghidra)
+    for message in RE_BAR:
+        assert errors.count(message) == 1, message
 
 
 def test_a_planned_profile_needs_no_file_and_may_not_have_one(check):
