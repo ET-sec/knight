@@ -7,6 +7,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 import conftest
 import livelab
 from knight import daemons
@@ -14,8 +16,18 @@ from knight import daemons
 TESTS = Path(__file__).resolve().parent
 # Engagement ids a live test must never name: halting one kills that engagement's containers on the whole host.
 SHARED = ("lab-001", "lab-inject")
-# The files whose helpers poll and probe the lab with docker commands of their own (ledger row GA-247).
-HELPER_FILES = ("livelab.py", "test_audit.py", "test_m1_exit.py", "test_guard.py")
+# The functions in tests/ that may start docker without livelab.docker, each with why. Every other docker command a
+# test starts goes through livelab.docker, so it reaches the lanes daemon Knight uses (ledger row GA-247).
+OWN_DAEMON = {
+    "live/test_halt_live.py::test_halt_from_a_docker_desktop_shell_kills_a_running_knight_re_container":
+        "reads the shell's own context on purpose: its precondition is that a bare docker reaches Docker Desktop",
+    "live/test_isolation_live.py::docker": "knight-re's socket, named with --host",
+    "test_runsc.py::docker": "the runsc daemon KNIGHT_RUNSC_DOCKER_HOST names, with --host",
+    "test_confine.py::test_a_pull_through_docker_env_sends_no_registry_credentials": "a stand-in daemon on a socket the test made, with --host",
+}
+# The ways a test file can start a process.
+STARTERS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput", "create_subprocess_exec",
+            "create_subprocess_shell", "system", "popen"}
 
 
 def _live_functions():
@@ -68,10 +80,77 @@ def test_live_helpers_build_docker_commands_from_knights_own_daemon(monkeypatch)
     livelab.attached()
     assert len(sent) == 2 and all(cmd[:3] == ["/usr/bin/docker", "--host", lanes.host] for cmd, _ in sent)
     assert all(env is not None and "DOCKER_HOST" not in env for _, env in sent)
-    # Every other helper and probe in these files goes through livelab, so none builds a docker command of its own.
-    built = [f"{name}:{node.lineno}" for name in HELPER_FILES for node in ast.walk(ast.parse((TESTS / name).read_text()))
-             if isinstance(node, (ast.List, ast.Tuple)) and node.elts and isinstance(node.elts[0], ast.Constant) and node.elts[0].value == "docker"]
-    assert built == []
+
+
+def _docker_starts(path: Path) -> list[str]:
+    """`function:line` for each process a test file starts whose command mentions docker, by its own text or by an
+    assignment to a name it uses, in the same function or at module level."""
+    tree = ast.parse(path.read_text())
+    imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio")
+                for a in n.names}
+
+    def assigned(scope: ast.AST, names: set[str]) -> str:
+        return " ".join(ast.unparse(n.value) for n in ast.walk(scope) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
+                        and any(isinstance(t, ast.Name) and t.id in names for t in (n.targets if isinstance(n, ast.Assign) else [n.target])))
+
+    found = []
+    scopes = [(n.name, n) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for name, scope in [("<module>", tree), *scopes]:
+        inner = {id(c) for _, f in scopes if f is not scope for c in ast.walk(f)} if scope is tree else set()
+        for call in ast.walk(scope):
+            if not isinstance(call, ast.Call) or not call.args or id(call) in inner:
+                continue
+            func = call.func
+            starts = (isinstance(func, ast.Attribute) and func.attr in STARTERS and ast.unparse(func.value) in ("subprocess", "os", "asyncio")) or (
+                isinstance(func, ast.Name) and func.id in imported and func.id in STARTERS)
+            if not starts:
+                continue
+            names = {n.id for n in ast.walk(call.args[0]) if isinstance(n, ast.Name)}
+            text = ast.unparse(call.args[0]) + " " + assigned(scope, names) + " " + " ".join(
+                ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", None) in names for t in n.targets))
+            if "docker" in text.lower():
+                found.append(f"{name}:{call.lineno}")
+    return found
+
+
+def test_no_test_starts_docker_except_through_livelab():
+    # Failed before its fix: only literal ["docker", ...] lists in four named files were looked at, so a helper that
+    # built [shutil.which("docker"), ...], split "docker ps" or wrote [DOCKER, ...] reached the shell's context unseen.
+    found = []
+    for path in sorted(TESTS.rglob("*.py")):
+        rel = path.relative_to(TESTS).as_posix()
+        if rel.startswith("fixtures/"):
+            continue
+        found += [f"{rel}::{site}" for site in _docker_starts(path) if f"{rel}::{site.split(':')[0]}" not in OWN_DAEMON]
+    assert found == []
+    # Every allowed function still exists and still starts docker, so the list holds no stale entry.
+    for key in OWN_DAEMON:
+        rel, func = key.split("::")
+        assert any(site.split(":")[0] == func for site in _docker_starts(TESTS / rel)), key
+
+
+@pytest.mark.parametrize("source", [
+    'import shutil, subprocess\n\ndef probe():\n    subprocess.run([shutil.which("docker"), "ps"], timeout=5)\n',
+    'import shlex, subprocess\n\ndef probe():\n    cmd = "docker ps"\n    subprocess.run(shlex.split(cmd), timeout=5)\n',
+    'import subprocess\n\nDOCKER = "/usr/bin/docker"\n\ndef probe():\n    subprocess.run([DOCKER, "ps"], timeout=5)\n',
+    'from subprocess import Popen\n\ndef probe():\n    argv = ["docker", "ps"]\n    Popen(argv)\n',
+], ids=["which", "shlex", "constant", "imported-popen"])
+def test_the_docker_scan_finds_a_command_built_without_a_literal_list(tmp_path, source):
+    (tmp_path / "test_x.py").write_text(source)
+    assert [site.split(":")[0] for site in _docker_starts(tmp_path / "test_x.py")] == ["probe"]
+
+
+# Each test below pins behavior this slice must keep.
+
+
+def test_a_docker_ps_that_fails_fails_every_helper_that_reads_it(monkeypatch):
+    # A helper that read a failed ps as "nothing runs" would let a halt that stopped nothing pass.
+    monkeypatch.setattr(daemons, "lanes", lambda path=None: daemons.Daemon("lanes-test", "unix:///knight-test/lanes.sock"))
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon"))
+    for helper in (lambda: livelab.ps("-q"), lambda: livelab.tool_running("x-1"), livelab.attached):
+        with pytest.raises(AssertionError, match="^docker ps .*failed: Cannot connect to the Docker daemon$"):
+            helper()
 
 
 def test_the_lab_lock_is_exclusive_across_processes(tmp_path):

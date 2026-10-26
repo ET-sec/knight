@@ -354,11 +354,11 @@ def test_the_crawler_image_has_no_shell_and_no_pip():
 @live
 def test_the_built_crawler_image_has_no_shell_and_no_pip():
     tag = images.ensure("crawler", daemon=daemons.lanes())
-    probe = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/python", tag, "-c",
-         "import importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash') if os.path.exists(p)], importlib.util.find_spec('pip'))"],
-        capture_output=True, text=True, check=True,
+    probe = livelab.docker(
+        "run", "--rm", "--entrypoint", "/usr/local/bin/python", tag, "-c",
+        "import importlib.util, os; print([p for p in ('/bin/sh','/usr/bin/sh','/usr/bin/bash','/usr/bin/dash') if os.path.exists(p)], importlib.util.find_spec('pip'))",
     )
+    assert probe.returncode == 0, probe.stderr
     assert probe.stdout.strip() == "[] None"
 
 
@@ -380,11 +380,15 @@ def test_the_scout_images_remove_the_shell_and_the_package_manager(folder):
 @pytest.mark.parametrize("folder", ["naabu", "nmap"])
 def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
     tag = images.ensure(folder, daemon=daemons.lanes())
-    created = subprocess.run(["docker", "create", tag], capture_output=True, text=True, check=True).stdout.strip()
+    create = livelab.docker("create", tag)
+    assert create.returncode == 0, create.stderr
+    created = create.stdout.strip()
     try:
-        listing = subprocess.run(["docker", "export", created], capture_output=True, check=True).stdout
+        export = livelab.docker("export", created, text=False)
+        assert export.returncode == 0, export.stderr
+        listing = export.stdout
     finally:
-        subprocess.run(["docker", "rm", created], capture_output=True, check=False)
+        livelab.docker("rm", created)
     names = set(tarfile.open(fileobj=io.BytesIO(listing)).getnames())
     assert not names & {"bin/sh", "bin/busybox", "sbin/apk", "usr/bin/ssl_client"}
     # apk's record of what is installed stays, so a scanner still sees the packages left.

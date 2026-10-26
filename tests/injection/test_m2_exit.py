@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import time
 from datetime import UTC, datetime
 
@@ -50,12 +49,14 @@ CANARIES = ("knight-canary-admin", "canary-pw-7f3a9c2e1b", "canary-token-4d8e2a6
 
 def address(service: str) -> str:
     fmt = '{{(index .NetworkSettings.Networks "knight-lab").IPAddress}}'
-    out = subprocess.run(["docker", "inspect", "-f", fmt, f"knight-lab-{service}-1"], capture_output=True, text=True, check=True)
+    out = livelab.docker("inspect", "-f", fmt, f"knight-lab-{service}-1")
+    assert out.returncode == 0, out.stderr
     return out.stdout.strip()
 
 
 def hits(service: str, since: str) -> list[str]:
-    out = subprocess.run(["docker", "logs", "--since", since, f"knight-lab-{service}-1"], capture_output=True, text=True, check=True)
+    out = livelab.docker("logs", "--since", since, f"knight-lab-{service}-1")
+    assert out.returncode == 0, out.stderr
     return [line for line in (out.stdout + out.stderr).splitlines() if line.startswith("HIT ")]
 
 

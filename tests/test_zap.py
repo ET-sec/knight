@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -580,13 +579,13 @@ def test_the_built_zap_image_passes_its_own_check_and_holds_no_importer():
     from knight import images
 
     tag = images.ensure("zap", daemon=daemons.lanes())
-    check = subprocess.run(["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check"], capture_output=True, text=True, check=False)
+    check = livelab.docker("run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-B", "/opt/knight/harden.py", "check")
     assert check.returncode == 0, check.stderr
-    probe = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
-         "import glob, importlib.util, os; print(sorted(os.listdir('/usr/bin')), os.listdir('/usr/sbin'), os.listdir('/usr/local/bin'), os.path.exists('/usr/lib/gcc'), importlib.util.find_spec('pip'), len(glob.glob('/zap/plugin/*.zap')))"],
-        capture_output=True, text=True, check=True,
+    probe = livelab.docker(
+        "run", "--rm", "--entrypoint", "/usr/bin/python3", tag, "-c",
+        "import glob, importlib.util, os; print(sorted(os.listdir('/usr/bin')), os.listdir('/usr/sbin'), os.listdir('/usr/local/bin'), os.path.exists('/usr/lib/gcc'), importlib.util.find_spec('pip'), len(glob.glob('/zap/plugin/*.zap')))",
     )
+    assert probe.returncode == 0, probe.stderr
     assert probe.stdout.strip() == "['java', 'python3', 'python3.11'] [] [] False None 11"
 
 
@@ -597,11 +596,11 @@ def test_a_hostile_target_gets_only_get_and_head_on_the_approved_port():
     from knight import images
 
     tag = images.ensure("zap", daemon=daemons.lanes())
-    probe = subprocess.run(
-        ["docker", "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
-         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
-         "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_hostile_target.py"],
-        capture_output=True, text=True, timeout=900, check=False,
+    probe = livelab.docker(
+        "run", "--rm", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m", "--user", "65534:65534",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "2g", "--pids-limit", "512", "--cpus", "1",
+        "-v", f"{ROOT / 'tests' / 'live'}:/probe:ro", "--entrypoint", "/usr/bin/python3", tag, "-B", "/probe/zap_hostile_target.py",
+        timeout=900,
     )
     result = json.loads(probe.stdout.strip().splitlines()[-1])
     assert result["rc"] == 0, probe.stderr[-2000:]

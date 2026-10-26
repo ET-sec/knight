@@ -164,10 +164,8 @@ def test_real_lab_comes_up_isolated_and_goes_down():
     lab.up()
     try:
         assert lab.status() == {"juice-shop": "healthy"}
-        net = subprocess.run(
-            ["docker", "network", "inspect", lab.NETWORK, "--format", "{{.Internal}}"],
-            capture_output=True, text=True, check=True,
-        )
+        net = livelab.docker("network", "inspect", lab.NETWORK, "--format", "{{.Internal}}")
+        assert net.returncode == 0, net.stderr
         assert net.stdout.strip() == "true"
     finally:
         lab.down()
