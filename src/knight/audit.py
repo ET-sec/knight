@@ -25,7 +25,10 @@ Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. While it exists the harness hands the gate a halted scope, and
 `halt` also kills every running container labelled with the engagement.
-Resuming needs the operator's key.
+Resuming needs the operator's key, and a passkey when the scope's
+`approval_signers` ask for one, as for an approval (decision 0013). The
+`resume` entry names the halt entry it lifts and who signed, and lands before
+the halt file is removed, on a chain that verifies.
 
 A halt reaches every Docker daemon that may hold the engagement's work, not
 only the one the shell names: the daemons Knight is configured with (the
@@ -67,6 +70,7 @@ word (decision 0020).
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import json
@@ -655,20 +659,87 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why}
 
 
-def resume(engagement: str, operator: str, private_key: Path, public_key: Path) -> None:
-    """Lift a halt. The operator proves they hold the key by signing the resume."""
+def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The newest `halt` entry no `resume` answered, as its seq and hash, or None."""
+    named = None
+    for e in chain:
+        if e.get("kind") == "halt":
+            named = {"seq": e["seq"], "hash": e["hash"]}
+        elif e.get("kind") == "resume":
+            named = None
+    return named
+
+
+def resume(
+    engagement: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """Lift a halt, signed as the scope's signer policy asks, naming the halt entry it lifts; return the `resume` entry.
+
+    The operator signs a statement naming the newest halt entry no resume answered. When the scope lists passkey
+    approvers, `passkey_signer` is asked for an assertion over the same statement, and `passkey.check_document` holds
+    the pair to the scope's `approval_signers`, as it does for an approval: with approvers pinned, the key file alone
+    lifts a halt only when the scope says so. The settings in force and the passkey's counter are recorded, then the
+    `resume` entry with its signer (never the assertion, only its digest), checked under the chain's write lock
+    against a halt that landed meanwhile. Only then is the halt file removed, so a resume the chain cannot take leaves
+    the engagement halted. A chain that does not verify refuses the resume; the recovery is a new engagement id
+    (LIMITATIONS.md).
+    """
+    from knight import passkey
     from knight.scope import _private_key, _public_key
 
     if not halted(engagement):
         raise AuditError(f"engagement {engagement!r} is not halted")
-    statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "time": _now()}, sort_keys=True).encode()
+    if verified_scope.get("engagement") != engagement:
+        raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    try:
+        chain = entries(engagement)
+    except AuditError as exc:
+        raise AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); a halt is lifted only on a chain that verifies, so the recovery is a new engagement id") from exc
+    halt_file = halt_path(engagement).read_bytes()
+    lifts = _unlifted(chain)
+    statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
     signature = _private_key(private_key).sign(statement)
     try:
         _public_key(public_key).verify(signature, statement)
     except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
         raise AuditError("the private key does not match the operator's public key") from exc
-    halt_path(engagement).unlink()
-    append(engagement, "resume", {"operator": operator, "statement": statement.decode(), "signature": signature.hex()})
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    where = f"the halt at audit chain entry {lifts['seq']}" if lifts else "a halt its audit chain does not record"
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"lift {where} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to lift a halt")
+        # The settings in force, recorded again when they changed since the last record, as at an approval spend.
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise AuditError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+
+    def same_halt(chain: list[dict[str, Any]]) -> str | None:
+        now = _unlifted(chain)
+        if now != lifts:
+            if now is None:
+                return "the halt this resume names was lifted while it was signed"
+            return f"a newer halt, audit chain entry {now['seq']}, landed while this resume was signed; run knight resume again to lift it"
+        try:
+            same = halt_path(engagement).read_bytes() == halt_file
+        except OSError:
+            same = False
+        # A halt writes its file before its chain entry, so a new file is a newer halt the chain does not show yet.
+        return None if same else "a newer halt landed while this resume was signed: the halt file changed; run knight resume again to lift it"
+
+    entry = append(engagement, "resume", {"operator": operator, "halt_entry": lifts, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, same_halt)
+    halt_path(engagement).unlink(missing_ok=True)
+    return entry
 
 
 # --- the pause that outlives its process (decision 0016) -------------------------

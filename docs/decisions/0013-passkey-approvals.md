@@ -98,6 +98,7 @@ Facts this record relies on, checked on 2026-10-14 (sources in the notes):
 ## Notes
 
 - Sources checked on 2026-10-14: W3C WebAuthn Level 3 (Recommendation, 25 August 2026), sections 6.1 and 7.2; FIDO Alliance passkey types; Apple WWDC23 "Deploy passkeys at work" (attestation only on managed devices); Yubico WebAuthn developer guide (algorithms by firmware) and attestation guidance; RFC 9864 (COSE Ed25519 as -19); python-fido2 2.2.1 release notes and source (no macOS platform client); Yubico security advisory YSA-2026-01 (CVE-2026-40947, fixed in python-fido2 2.2.0); W3C WebAuthn issue 1204 (localhost as a secure context); SquareX "Passkeys Pwned" (browser extensions, 2025); SpecterOps "Pass-the-Passkey" (August 2026, assertion replay from logs).
+- Note, 2026-10-26: lifting a halt follows the same signer policy as an approval. `knight resume` signs a statement with the operator's key, and when the scope lists approvers its `approval_signers` decide whether a passkey signature is needed beside it (`--no-passkey` works only where `ed25519` is listed). The statement names the halt entry it lifts by sequence number and hash, so an assertion made for one halt cannot lift the next. The `resume` entry records the signer with the SHA-256 of the whole signature object, never the assertion itself, and lands in the audit chain before the halt file is removed. A chain that does not verify refuses the resume, and the recovery is a new engagement id. A halt itself still needs no signature.
 
 ## Built, 2026-10-14
 

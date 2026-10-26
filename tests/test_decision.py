@@ -255,7 +255,7 @@ def test_work_from_the_same_run_does_not_make_its_plan_stale(home, tmp_path, key
 def test_a_halt_and_resume_make_the_plan_stale(home, tmp_path, keys, capsys, docker):
     path, _, calls = planned(tmp_path, keys, capsys)
     audit.halt("lab-001", "drill", "tester")
-    audit.resume("lab-001", "operator", keys[0], keys[1])
+    audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "refused" and "(halt) landed after it was made" in result.reasons[0]
 
@@ -400,7 +400,7 @@ def test_check_says_so_when_the_chain_cannot_be_read_a_second_time(home, tmp_pat
 def test_planning_again_after_a_halt_records_the_plan_anew_and_it_runs(home, tmp_path, keys, capsys, docker):
     path, doc, calls = planned(tmp_path, keys, capsys)
     audit.halt("lab-001", "drill", "tester")
-    audit.resume("lab-001", "operator", keys[0], keys[1])
+    audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     verified = scope.verify(path, keys[1])
     assert "landed after it was made" in run.execute(calls[0], verified, keys[1]).reasons[0]
     # The facts did not change, so the new plan has the same hash; its newer record is current.
@@ -544,7 +544,7 @@ def test_planning_while_a_claimed_job_runs_is_refused_until_it_finishes_or_a_hal
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     assert "claimed work is still running (entry 1)" in capsys.readouterr().err
     audit.halt("lab-001", "drill", "tester")
-    audit.resume("lab-001", "operator", keys[0], keys[1])
+    audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
 
 
@@ -697,7 +697,7 @@ def test_a_rank_claimed_under_an_older_record_can_be_claimed_under_a_newer_one(h
     verified = scope.verify(path, keys[1])
     decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, verified)
     audit.halt("lab-001", "drill", "tester")
-    audit.resume("lab-001", "operator", keys[0], keys[1])
+    audit.resume("lab-001", "operator", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
     _, again, calls2 = planned(tmp_path, keys, capsys, run_id="r10")
     assert again["sha256"] == doc["sha256"]
     assert decision.claim(calls2[0], {"sha256": doc["sha256"], "rank": 1}, verified)["data"]["plan_entry"] == 4

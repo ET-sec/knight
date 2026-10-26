@@ -450,6 +450,104 @@ def test_approve_with_the_key_file_alone_when_allowed(tmp_path, keys, soft):
     assert "passkey" not in json.loads(out.read_text())
 
 
+# --- lifting a halt -----------------------------------------------------
+
+
+def no_authenticator(method):
+    def sign(document, approvers, summary):
+        raise passkey.PasskeyError("no authenticator answered")
+
+    return sign
+
+
+def resume_args(path, keys, *extra):
+    return ["resume", "lab-001", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def resumes():
+    return [e for e in audit.read("lab-001") if e["kind"] == "resume"]
+
+
+def test_a_resume_with_pinned_approvers_and_only_the_key_file_is_refused(tmp_path, home, keys, owner, monkeypatch, capsys):
+    # Failed before: a copied key file alone lifted a halt even when the scope pins passkey approvers.
+    path = enrolled(tmp_path, keys, owner)
+    audit.halt("lab-001", "drill", "tester")
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(resume_args(path, keys)) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main(resume_args(path, keys, "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(audit.AuditError, match="needs a passkey signature from a listed approver to lift a halt"):
+        audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    assert audit.halted("lab-001") and resumes() == []
+
+
+def test_a_resume_signed_by_a_listed_passkey_names_its_signer(tmp_path, home, keys, soft, capsys):
+    path = enrolled(tmp_path, keys, soft)
+    audit.halt("lab-001", "drill", "tester")
+    (halt,) = [e for e in audit.read("lab-001") if e["kind"] == "halt"]
+    assert cli.main(resume_args(path, keys)) == 0
+    assert f"resumed lab-001: lifted the halt at audit chain entry {halt['seq']}, signed with passkey laptop" in capsys.readouterr().out
+    assert not audit.halted("lab-001")
+    (entry,) = resumes()
+    data = entry["data"]
+    named = {"seq": halt["seq"], "hash": halt["hash"]}
+    assert data["halt_entry"] == named and json.loads(data["statement"])["halt_entry"] == named
+    signer = data["signer"]
+    assert signer["kind"] == "webauthn" and signer["credential_id"] == scope.load(path)["approvers"][0]["credential_id"]
+    assert signer["name"] == "laptop" and signer["synced"] is False and len(signer["signature_sha256"]) == 64
+    # The signer is kept, the assertion never is: the chain holds its digest only.
+    assert "passkey" not in data and "authenticator_data" not in json.dumps(data)
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "passkey_policy" in kinds[: kinds.index("resume")]
+
+
+def test_a_resume_assertion_for_one_halt_cannot_lift_the_next(tmp_path, home, keys, owner, monkeypatch, capsys):
+    path = enrolled(tmp_path, keys, owner)
+    made = []
+
+    def keep(method):
+        def sign(document, approvers, summary):
+            made.append(owner.signer()(document, approvers, summary))
+            return made[-1]
+
+        return sign
+
+    audit.halt("lab-001", "drill", "tester")
+    monkeypatch.setattr(authenticator, "signer", keep)
+    assert cli.main(resume_args(path, keys)) == 0
+    # The second halt gets the first one's assertion back: it was made over a statement naming the first halt.
+    audit.halt("lab-001", "drill again", "tester")
+    monkeypatch.setattr(authenticator, "signer", lambda method: lambda document, approvers, summary: made[0])
+    assert cli.main(resume_args(path, keys)) == 2
+    assert "challenge does not match" in capsys.readouterr().err
+    assert audit.halted("lab-001") and len(resumes()) == 1
+
+    # A halt that lands while the passkey is being touched is a newer halt than the one the statement names.
+    def halt_meanwhile(method):
+        def sign(document, approvers, summary):
+            audit.halt("lab-001", "a third halt", "tester")
+            return owner.signer()(document, approvers, summary)
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", halt_meanwhile)
+    assert cli.main(resume_args(path, keys)) == 2
+    assert "landed while this resume was signed" in capsys.readouterr().err
+    assert audit.halted("lab-001") and len(resumes()) == 1
+
+
+def test_a_scope_that_allows_the_key_file_resumes_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
+    audit.halt("lab-001", "drill", "tester")
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(resume_args(path, keys, "--no-passkey")) == 0
+    assert "signed with the key file" in capsys.readouterr().out
+    assert not audit.halted("lab-001")
+    (entry,) = resumes()
+    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+
+
 @needs_opa
 def test_one_touch_approves_a_whole_plan(tmp_path, home, keys, soft, capsys, docker):
     path = enrolled(tmp_path, keys, soft)

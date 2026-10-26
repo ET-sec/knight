@@ -412,8 +412,16 @@ def _resume(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub))
-    print(f"resumed {args.engagement}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    lifted, signer = entry["data"]["halt_entry"], entry["data"]["signer"]
+    where = f"lifted the halt at audit chain entry {lifted['seq']}" if lifted else "lifted a halt its audit chain does not record"
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"resumed {args.engagement}: {where}, signed with {by}")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
 
 
@@ -985,11 +993,13 @@ def build_parser() -> argparse.ArgumentParser:
     halt_cmd.add_argument("--reason", required=True)
     halt_cmd.set_defaults(func=_halt)
 
-    resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key")
+    resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key, and a passkey when the scope lists approvers")
     resume_cmd.add_argument("engagement")
     resume_cmd.add_argument("--scope", required=True)
     resume_cmd.add_argument("--key", required=True, help="the operator's private key")
     resume_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    resume_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    resume_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     resume_cmd.set_defaults(func=_resume)
 
     audit_cmd = sub.add_parser("audit", help="read and check an engagement's audit chain")

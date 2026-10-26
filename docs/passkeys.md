@@ -8,7 +8,7 @@ Acronyms used in this file: Web Authentication (WebAuthn), Fast Identity Online 
 
 Every scope, approval and plan batch is signed with the ed25519 key file `knight scope keygen` makes. Anything that runs as you, or anyone who copies that file, can sign with it. A passkey is a second signature from a key that never leaves its authenticator (a security key, Windows Hello's TPM, or a Mac's or phone's secure hardware) and needs a touch and your fingerprint, face or PIN for each signature.
 
-Once an engagement lists a passkey, a copied key file alone can no longer sign its scope or add its own passkey. It can no longer approve calls either, with two exceptions you choose on purpose: a scope that sets `approval_signers: [webauthn, ed25519]`, and enterprise mode with the administrator's `allow_key_file`. In both, the key file alone still approves.
+Once an engagement lists a passkey, a copied key file alone can no longer sign its scope or add its own passkey. It can no longer approve calls or lift a halt (`knight resume`) either, with two exceptions you choose on purpose: a scope that sets `approval_signers: [webauthn, ed25519]`, and enterprise mode with the administrator's `allow_key_file`. In both, the key file alone still approves and resumes.
 
 A passkey changes what signs. How often you are asked stays where it was: the scope's autonomy level, plan batches that approve every planned call with one signature, and the never-auto effects the scope lifts by name ([scope.md](scope.md#autonomy-and-never-auto-effects)). One touch approves a whole plan.
 
@@ -96,7 +96,7 @@ Every `knight scope verify` and every approval spend records the settings in for
 | Field | Use |
 |-------|-----|
 | `approvers` | The passkeys that may sign, as listed under "What Knight keeps". Two approvers may not share a name |
-| `approval_signers` | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval and batch beside the key file's. `[webauthn, ed25519]` also accepts the key file alone, for a machine with no authenticator (`knight approve --no-passkey`). It must include `webauthn` |
+| `approval_signers` | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval, batch and resume beside the key file's. `[webauthn, ed25519]` also accepts the key file alone, for a machine with no authenticator (`knight approve --no-passkey`, `knight resume --no-passkey`). It must include `webauthn` |
 | `require_attestation` | Accept only passkeys whose authenticator proved its model with an attestation certificate that chains to a vendor root you put in `$KNIGHT_HOME/attestation-roots/`. Knight bundles no roots and checks only the `packed` format. Apple passkeys return no attestation, so this effectively means a security key |
 
 The scope's passkey signature is kept beside it as `<scope>.passkey.json`, next to `<scope>.sig`. Approvals and batches carry theirs under `passkey`. Each covers the same canonical bytes the ed25519 signature covers: the challenge is their SHA-256.

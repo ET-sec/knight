@@ -261,17 +261,38 @@ def test_a_live_session_stands_aside_only_for_live_tests(request, monkeypatch):
 
 
 def test_resume_needs_the_operators_key(home, keys, tmp_path, idle_daemons):
+    lab = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
     audit.halt("lab-001", "drill", "tester")
     other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
     scope.generate_key(other_private, other_public)
     with pytest.raises(audit.AuditError, match="does not match"):
-        audit.resume("lab-001", "operator-1", other_private, keys[1])
+        audit.resume("lab-001", "operator-1", other_private, keys[1], verified_scope=verified)
     assert audit.halted("lab-001")
-    audit.resume("lab-001", "operator-1", keys[0], keys[1])
+    audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
     assert not audit.halted("lab-001")
     assert audit.read("lab-001")[-1]["kind"] == "resume"
     with pytest.raises(audit.AuditError, match="not halted"):
-        audit.resume("lab-001", "operator-1", keys[0], keys[1])
+        audit.resume("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+
+
+def test_a_resume_that_cannot_be_recorded_leaves_the_engagement_halted(home, keys, tmp_path, idle_daemons, capsys):
+    # Slice 1.3: resume deleted the halt file before it wrote its chain entry, so a chain that took no entry left the
+    # engagement running with no record of who lifted the halt. A chain that does not verify now refuses the resume
+    # (decision D14: the recovery is a new engagement id).
+    lab = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.sign(lab, keys[0])
+    audit.halt("lab-001", "drill", "tester")
+    path = audit.chain_path("lab-001")
+    with path.open("a") as fh:
+        fh.write('{"seq": 1, "kind": "ca')
+    before = path.read_bytes()
+    assert cli.main(["resume", "lab-001", "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1])]) == 2
+    assert audit.halted("lab-001") and path.read_bytes() == before
+    assert "the audit chain of 'lab-001' does not verify" in capsys.readouterr().err
 
 
 def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(home, keys, tmp_path, capsys):

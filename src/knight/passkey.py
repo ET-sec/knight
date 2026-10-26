@@ -912,12 +912,14 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
 # --- approvals and batches -----------------------------------------------------
 
 
-def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None) -> dict[str, Any]:
-    """Check an approval's or batch's passkey half against the verified scope; return who signed it.
+def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval") -> dict[str, Any]:
+    """Check an approval's, batch's or resume's passkey half against the verified scope; return who signed it.
 
     `document` is the canonical bytes its ed25519 signature covers, already
     checked. With no approvers in the scope this changes nothing; with
-    approvers, `approval_signers` says whether the key file alone may approve.
+    approvers, `approval_signers` says whether the key file alone may sign.
+    `what` names the act in the refusal: "on every approval", or "to lift a
+    halt" for `audit.resume`.
     """
     scope = scope or {}
     listed = approvers(scope)
@@ -925,10 +927,10 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     assertion = doc.get("passkey")
     if assertion is None:
         if ED25519 not in signers:
-            raise PasskeyError("this scope needs a passkey signature from a listed approver on every approval; sign it with knight approve, which asks the authenticator")
+            raise PasskeyError(f"this scope needs a passkey signature from a listed approver {what}; sign without --no-passkey, so Knight asks the authenticator")
         return {"kind": ED25519, "signature_sha256": digest_json({"ed25519": doc.get("signature")})}
     if WEBAUTHN not in signers:
-        raise PasskeyError("this scope does not take passkey signatures on approvals")
+        raise PasskeyError("this scope does not take passkey signatures: its approval_signers leave out webauthn")
     current = settings()
     checked = verify_assertion(assertion, document, listed, current.device_bound)
     if current.approvers and checked.credential_id not in current.approvers:
