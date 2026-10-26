@@ -8,7 +8,9 @@ scripts/check_repo.py, scripts/facts.py and scripts/pins.py list files here.
 
 git runs on every call, with no cache, so a file staged between two checks is
 seen by the second. When git cannot list the files, the checks fail closed
-with TrackedError and never fall back to walking the disk.
+with TrackedError and never fall back to walking the disk. A tracked symbolic
+link counts only when it points at another tracked file, so no check reads a
+file outside the repository through one.
 """
 from __future__ import annotations
 
@@ -50,7 +52,23 @@ def files(root: Path) -> tuple[str, ...]:
         raise TrackedError(f"git ls-files failed in {root}: the repository's top is {top}; "
                            "the repo checks read only files git tracks")
     names = {n for n in _git(root, "ls-files", "--cached", "-z").split("\0") if n}
-    return tuple(sorted(n for n in names if (root / n).is_file()))
+    return tuple(sorted(n for n in names if (root / n).is_file() and _inside(root, n, names)))
+
+
+def _inside(root: Path, name: str, names: set[str]) -> bool:
+    """Whether `name` is a real file, or a symbolic link whose target is itself a tracked file in the repository.
+
+    A tracked link to a file outside the repository, or to one git does not track, would make the checks read
+    content that is not in the repository.
+    """
+    path = root / name
+    if not path.is_symlink():
+        return True
+    target = path.resolve()
+    try:
+        return target.relative_to(root.resolve()).as_posix() in names
+    except ValueError:
+        return False
 
 
 def match(names: tuple[str, ...] | list[str], pattern: str) -> list[str]:

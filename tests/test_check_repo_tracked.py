@@ -122,6 +122,22 @@ def test_a_lane_view_git_does_not_track_is_missing_even_when_it_matches_the_gene
                       "diagrams: src/11-lane-web.html differs from scripts/make_lane_views.py output; run it"]
 
 
+def test_a_tracked_symlink_to_a_file_outside_the_repository_is_never_read(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.md"
+    outside.write_text("A line with an em dash \u2014 here.\n")
+    root = repo(tmp_path / "repo", {"README.md": "Read [x](docs/x.md) and [y](docs/y.md).\n", "docs/a.md": "# a\n"})
+    (root / "docs" / "x.md").symlink_to(outside)
+    (root / "docs" / "y.md").symlink_to("a.md")
+    gitrepo.stage(root, "docs/x.md", "docs/y.md")
+    # A link that stays inside the repository and names a tracked file is kept.
+    assert load("tracked").files(root) == (".gitignore", "README.md", "docs/a.md", "docs/y.md")
+    mod = checker(monkeypatch, root)
+    errors = []
+    mod.check_writing(errors)
+    mod.check_links(errors)
+    assert errors == ["README.md:1: broken link 'docs/x.md'"]
+
+
 def test_the_checks_refuse_to_run_where_git_cannot_list_files(tmp_path, monkeypatch, capsys):
     tracked = load("tracked")
     plain = tmp_path / "plain"
