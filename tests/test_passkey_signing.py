@@ -548,6 +548,65 @@ def test_a_scope_that_allows_the_key_file_resumes_with_it_and_says_so(tmp_path, 
     assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
 
 
+# --- lifting a pause ------------------------------------------------------
+
+
+def acknowledge_args(path, keys, *extra):
+    return ["audit", "acknowledge", "lab-001", "--run-id", "r1", "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def acknowledgements():
+    return [e for e in audit.read("lab-001") if e["kind"] == audit.ACKNOWLEDGED]
+
+
+def pause_r1():
+    return audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+
+
+def test_an_acknowledgement_with_pinned_approvers_and_only_the_key_file_is_refused(tmp_path, home, keys, owner, monkeypatch, capsys):
+    # Failed before its fix: a copied key file alone lifted an injection pause even when the scope pins
+    # passkey approvers, though it could no longer lift a halt.
+    path = enrolled(tmp_path, keys, owner)
+    pause_r1()
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(acknowledge_args(path, keys)) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main(acknowledge_args(path, keys, "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(audit.AuditError, match="needs a passkey signature from a listed approver to lift a pause"):
+        audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is not None and acknowledgements() == []
+
+
+def test_an_acknowledgement_signed_by_a_listed_passkey_names_its_signer(tmp_path, home, keys, soft, capsys):
+    path = enrolled(tmp_path, keys, soft)
+    pause = pause_r1()
+    assert cli.main(acknowledge_args(path, keys)) == 0
+    assert f"acknowledged the pause of run r1 at audit chain entry {pause['seq']}, signed with passkey laptop" in capsys.readouterr().out
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    (entry,) = acknowledgements()
+    data = entry["data"]
+    assert data["pause_entry"] == {"seq": pause["seq"], "hash": pause["hash"]}
+    signer = data["signer"]
+    assert signer["kind"] == "webauthn" and signer["credential_id"] == scope.load(path)["approvers"][0]["credential_id"]
+    assert signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
+    # The signer is kept, the assertion never is: the chain holds its digest only.
+    assert "passkey" not in data and "authenticator_data" not in json.dumps(data)
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert "passkey_policy" in kinds[: kinds.index(audit.ACKNOWLEDGED)]
+
+
+def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
+    path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
+    pause_r1()
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(acknowledge_args(path, keys, "--no-passkey")) == 0
+    assert "signed with the key file" in capsys.readouterr().out
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    (entry,) = acknowledgements()
+    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
+
+
 @needs_opa
 def test_one_touch_approves_a_whole_plan(tmp_path, home, keys, soft, capsys, docker):
     path = enrolled(tmp_path, keys, soft)

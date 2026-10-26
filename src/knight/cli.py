@@ -435,8 +435,15 @@ def _audit_acknowledge(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     if verified.get("engagement") != args.engagement:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
-    pause = audit.acknowledge(args.engagement, args.run_id, verified.get("operator"), Path(args.key), Path(args.pub))
-    print(f"acknowledged the pause of run {args.run_id} at audit chain entry {pause['seq']} ({pause['kind']}); its calls may run again")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = audit.acknowledge(args.engagement, args.run_id, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    pause, signer = entry["data"]["pause_entry"], entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"acknowledged the pause of run {args.run_id} at audit chain entry {pause['seq']}, signed with {by}; its calls may run again")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
 
 
@@ -1024,12 +1031,14 @@ def build_parser() -> argparse.ArgumentParser:
     att.add_argument("engagement")
     att.add_argument("--json", action="store_true", help="print the call entries")
     att.set_defaults(func=_audit_attempts)
-    ack = audit_sub.add_parser("acknowledge", help="lift the pause of a run id that paused as likely injection or lost its run credential; needs the operator's key")
+    ack = audit_sub.add_parser("acknowledge", help="lift the pause of a run id that paused as likely injection or lost its run credential; needs the operator's key, and a passkey when the scope lists approvers")
     ack.add_argument("engagement")
     ack.add_argument("--run-id", required=True)
     ack.add_argument("--scope", required=True)
     ack.add_argument("--key", required=True, help="the operator's private key")
     ack.add_argument("--pub", required=True, help="the operator's public key")
+    ack.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    ack.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     ack.set_defaults(func=_audit_acknowledge)
 
     authz_cmd = sub.add_parser("authorize", help="the owner's proof of authorization: make a token, print the record the owner publishes, check it")

@@ -19,7 +19,8 @@ read (`_sweep_entries`), so a broken chain never stops a kill.
 Paused runs. An `injection_suspected` or `credential_revoke` entry pauses
 the run ids it names in every process (`paused`), until the operator signs
 a `pause_acknowledged` entry naming that pause's seq and hash with the
-operator's key (`acknowledge`, decision 0016).
+operator's key, and a passkey when the scope's `approval_signers` ask for
+one, as for a resume (`acknowledge`, decision 0016).
 
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
@@ -807,10 +808,29 @@ def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None) 
     return newest
 
 
-def acknowledge(engagement: str, run_id: str, operator: str, private_key: Path, public_key: Path) -> dict[str, Any]:
-    """Lift the pause of one run id. The operator signs a statement naming the pause entry it answers; returns that entry."""
+def acknowledge(
+    engagement: str,
+    run_id: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """Lift the pause of one run id, signed as the scope's signer policy asks; return the `pause_acknowledged` entry.
+
+    The operator signs a statement naming the pause entry it answers. As for a resume, when the scope lists passkey
+    approvers `passkey_signer` is asked for an assertion over the same statement, and `passkey.check_document` holds
+    the pair to the scope's `approval_signers`: with approvers pinned, the key file alone lifts a pause only when the
+    scope says so. The settings in force and the passkey's counter are recorded, then the entry with its signer (never
+    the assertion, only its digest), checked under the chain's write lock against a pause that landed meanwhile.
+    """
+    from knight import passkey
     from knight.scope import _private_key, _public_key
 
+    if verified_scope.get("engagement") != engagement:
+        raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
     pause = paused(entries(engagement), run_id, public_key)
     if pause is None:
         raise AuditError(f"run {run_id} is not paused")
@@ -821,6 +841,19 @@ def acknowledge(engagement: str, run_id: str, operator: str, private_key: Path, 
         _public_key(public_key).verify(signature, statement)
     except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
         raise AuditError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"lift the pause of run {run_id} at audit chain entry {pause['seq']} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to lift a pause")
+        # The settings in force, recorded again when they changed since the last record, as at an approval spend.
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise AuditError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
 
     def same_pause(chain: list[dict[str, Any]]) -> str | None:
         newer = paused(chain, run_id, public_key)
@@ -828,5 +861,4 @@ def acknowledge(engagement: str, run_id: str, operator: str, private_key: Path, 
             return f"run {run_id} was paused again at audit chain entry {newer['seq']} while this acknowledgement was signed; acknowledge that one"
         return None
 
-    append(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": signature.hex(), "signer": {"kind": "ed25519"}}, same_pause)
-    return pause
+    return append(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, same_pause)

@@ -795,7 +795,7 @@ def test_a_paused_run_id_is_refused_in_a_new_process_until_acknowledged(verified
     audit.append("lab-001", "credential_revoke", {"run_id": "r3,r4", "token_id": "abcdefgh", "reason": "1 refused calls since the last renewal"})
     assert run.execute(dict(SCAN, run_id="r4"), verified[0], verified[2]).status == "refused"
     assert run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2]).status == "done"
-    audit.acknowledge("lab-001", "r1", verified[0]["operator"], verified[1], verified[2])
+    audit.acknowledge("lab-001", "r1", verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
     assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
     assert run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2]).status == "refused"
 

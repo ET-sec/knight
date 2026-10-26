@@ -913,13 +913,13 @@ def check_scope(scope: dict[str, Any], document: bytes, assertion: Any, current:
 
 
 def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] | None, what: str = "on every approval") -> dict[str, Any]:
-    """Check an approval's, batch's or resume's passkey half against the verified scope; return who signed it.
+    """Check an approval's, batch's, resume's or acknowledgement's passkey half against the verified scope; return who signed it.
 
     `document` is the canonical bytes its ed25519 signature covers, already
     checked. With no approvers in the scope this changes nothing; with
     approvers, `approval_signers` says whether the key file alone may sign.
-    `what` names the act in the refusal: "on every approval", or "to lift a
-    halt" for `audit.resume`.
+    `what` names the act in the refusal: "on every approval", "to lift a
+    halt" for `audit.resume`, or "to lift a pause" for `audit.acknowledge`.
     """
     scope = scope or {}
     listed = approvers(scope)

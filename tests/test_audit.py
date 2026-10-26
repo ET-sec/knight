@@ -312,14 +312,14 @@ def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(ho
     other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
     scope.generate_key(other_private, other_public)
     with pytest.raises(audit.AuditError, match="does not match"):
-        audit.acknowledge("lab-001", "r1", "operator-1", other_private, keys[1])
+        audit.acknowledge("lab-001", "r1", "operator-1", other_private, keys[1], verified_scope=scope.verify(lab, keys[1]))
     args = ["--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1])]
     assert cli.main(["audit", "acknowledge", "lab-001", "--run-id", "r1", *args]) == 0
     assert "acknowledged the pause of run r1 at audit chain entry 0" in capsys.readouterr().out
     entry = audit.read("lab-001")[-1]
     assert entry["kind"] == "pause_acknowledged" and entry["data"]["run_id"] == "r1" and entry["data"]["operator"] == "operator-1"
     assert entry["data"]["pause_entry"] == {"seq": 0, "hash": audit.read("lab-001")[0]["hash"]}
-    assert entry["data"]["signer"] == {"kind": "ed25519"}
+    assert entry["data"]["signer"]["kind"] == "ed25519" and len(entry["data"]["signer"]["signature_sha256"]) == 64
     assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
     # Its run id only: r2 shares the pause entry and stays paused, and so does r3.
     assert audit.paused(audit.entries("lab-001"), "r2", keys[1])["seq"] == 0

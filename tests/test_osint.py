@@ -669,7 +669,7 @@ def test_a_paused_run_id_is_refused_by_the_osint_lane_in_a_new_process_until_ack
     # A revocation pauses every run id its credential served.
     audit.append("lab-001", "credential_revoke", {"run_id": "r3,r4", "token_id": "abcdefgh", "reason": "1 refused calls since the last renewal"})
     assert "run r4 is paused" in go(box, call(run_id="r4"), verified(signed), public_key=public).reasons[0]
-    audit.acknowledge("lab-001", "r1", verified(signed)["operator"], path.parent / "op.key", public)
+    audit.acknowledge("lab-001", "r1", verified(signed)["operator"], path.parent / "op.key", public, verified_scope=verified(signed))
     # Without the operator's key no acknowledgement can count, so the pause holds.
     assert "run r1 is paused" in go(box, call(), verified(signed)).reasons[0]
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]

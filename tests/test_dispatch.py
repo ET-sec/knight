@@ -782,8 +782,9 @@ def test_an_acknowledged_pause_lets_a_lookup_through_the_dispatcher_to_the_lane(
     # the real lane refuses it as withheld, a check it reaches only past the pause, and nothing is sent.
     path, public = signed
     pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
-    operator = scope.verify(path, public)["operator"]
-    assert audit.acknowledge("lab-001", "r1", operator, path.parent / "op.key", public)["seq"] == pause["seq"]
+    verified = scope.verify(path, public)
+    entry = audit.acknowledge("lab-001", "r1", verified["operator"], path.parent / "op.key", public, verified_scope=verified)
+    assert entry["data"]["pause_entry"]["seq"] == pause["seq"]
     results = dispatch.execute_many([lookup(1, subject="example.org")], OSINT_SCOPE, public, workers=1)
     assert results[0].status == "refused" and results[0].reasons == [osint.WITHHELD_REASON]
     queries = osint_queries()
