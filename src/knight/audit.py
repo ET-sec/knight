@@ -16,6 +16,11 @@ recovery is a new engagement id (LIMITATIONS.md). `entries` is the verified
 read. `read` is unverified, for display and tests, and so is the halt's own
 read (`_sweep_entries`), so a broken chain never stops a kill.
 
+Paused runs. An `injection_suspected` or `credential_revoke` entry pauses
+the run ids it names in every process (`paused`), until the operator signs
+a `pause_acknowledged` entry naming that pause's seq and hash with the
+operator's key (`acknowledge`, decision 0016).
+
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. While it exists the harness hands the gate a halted scope, and
@@ -664,3 +669,92 @@ def resume(engagement: str, operator: str, private_key: Path, public_key: Path) 
         raise AuditError("the private key does not match the operator's public key") from exc
     halt_path(engagement).unlink()
     append(engagement, "resume", {"operator": operator, "statement": statement.decode(), "signature": signature.hex()})
+
+
+# --- the pause that outlives its process (decision 0016) -------------------------
+
+# Entries that pause the run ids they name until the operator acknowledges them.
+PAUSES = ("injection_suspected", "credential_revoke")
+ACKNOWLEDGED = "pause_acknowledged"
+
+
+def _paused_ids(entry: dict[str, Any]) -> list[str]:
+    # `injection_suspected` lists its run ids; `credential_revoke` joins its credential's ids with commas, which a run id
+    # cannot hold (paths.safe_id).
+    data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+    if entry.get("kind") == "injection_suspected":
+        ids = data.get("run_ids")
+        return [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
+    run_id = data.get("run_id")
+    return run_id.split(",") if isinstance(run_id, str) else []
+
+
+def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: dict[str, Any], key: Any) -> bool:
+    # Counted only when the operator's key signed a statement naming this engagement, this run id and this pause entry.
+    data = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+    try:
+        statement = data["statement"]
+        key.verify(bytes.fromhex(data["signature"]), statement.encode())
+        said = json.loads(statement)
+    except Exception:  # noqa: BLE001 - an acknowledgement that does not verify lifts nothing
+        return False
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    return (
+        isinstance(said, dict)
+        and said.get("engagement") == engagement
+        and said.get("run_id") == run_id
+        and said.get("acknowledge") == "pause"
+        and said.get("pause_entry") == named
+        and data.get("run_id") == run_id
+        and data.get("pause_entry") == named
+    )
+
+
+def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path) -> dict[str, Any] | None:
+    """The newest pause entry naming `run_id` that no acknowledgement signed with the operator's key answers, or None.
+
+    `entries` must come from a verified read of the chain. An acknowledgement answers only the pause entry it names, so
+    a pause written after it needs one of its own.
+    """
+    newest = None
+    for entry in entries:
+        if entry.get("kind") in PAUSES and run_id in _paused_ids(entry):
+            newest = entry
+    if newest is None:
+        return None
+    from knight.scope import _public_key
+
+    try:
+        key = _public_key(public_key)
+    except Exception:  # noqa: BLE001 - without the operator's key no acknowledgement can count
+        return newest
+    engagement = newest.get("engagement", "")
+    for entry in entries:
+        if entry["seq"] > newest["seq"] and entry.get("kind") == ACKNOWLEDGED and _acknowledges(entry, engagement, run_id, newest, key):
+            return None
+    return newest
+
+
+def acknowledge(engagement: str, run_id: str, operator: str, private_key: Path, public_key: Path) -> dict[str, Any]:
+    """Lift the pause of one run id. The operator signs a statement naming the pause entry it answers; returns that entry."""
+    from knight.scope import _private_key, _public_key
+
+    pause = paused(entries(engagement), run_id, public_key)
+    if pause is None:
+        raise AuditError(f"run {run_id} is not paused")
+    named = {"seq": pause["seq"], "hash": pause["hash"]}
+    statement = json.dumps({"engagement": engagement, "run_id": run_id, "acknowledge": "pause", "pause_entry": named, "operator": operator, "time": _now()}, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise AuditError("the private key does not match the operator's public key") from exc
+
+    def same_pause(chain: list[dict[str, Any]]) -> str | None:
+        newer = paused(chain, run_id, public_key)
+        if newer is not None and newer["seq"] != pause["seq"]:
+            return f"run {run_id} was paused again at audit chain entry {newer['seq']} while this acknowledgement was signed; acknowledge that one"
+        return None
+
+    append(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": signature.hex(), "signer": {"kind": "ed25519"}}, same_pause)
+    return pause

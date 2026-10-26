@@ -276,7 +276,7 @@ def _run(args: argparse.Namespace) -> int:
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
         if results.paused:
             # No prompt: the run stopped itself, and the operator decides what happens next.
-            print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls, which planted content steering the run would cause. Read knight audit attempts, check the targets, then start a new run.", file=sys.stderr)
+            print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls or withheld lookups, which planted content steering the run would cause. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
         if counts["halted"]:
             return 3
         if counts["failed"]:
@@ -414,6 +414,15 @@ def _resume(args: argparse.Namespace) -> int:
         raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
     audit.resume(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub))
     print(f"resumed {args.engagement}")
+    return 0
+
+
+def _audit_acknowledge(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    pause = audit.acknowledge(args.engagement, args.run_id, verified.get("operator"), Path(args.key), Path(args.pub))
+    print(f"acknowledged the pause of run {args.run_id} at audit chain entry {pause['seq']} ({pause['kind']}); its calls may run again")
     return 0
 
 
@@ -999,6 +1008,13 @@ def build_parser() -> argparse.ArgumentParser:
     att.add_argument("engagement")
     att.add_argument("--json", action="store_true", help="print the call entries")
     att.set_defaults(func=_audit_attempts)
+    ack = audit_sub.add_parser("acknowledge", help="lift the pause of a run id that paused as likely injection or lost its run credential; needs the operator's key")
+    ack.add_argument("engagement")
+    ack.add_argument("--run-id", required=True)
+    ack.add_argument("--scope", required=True)
+    ack.add_argument("--key", required=True, help="the operator's private key")
+    ack.add_argument("--pub", required=True, help="the operator's public key")
+    ack.set_defaults(func=_audit_acknowledge)
 
     authz_cmd = sub.add_parser("authorize", help="the owner's proof of authorization: make a token, print the record the owner publishes, check it")
     authz_sub = authz_cmd.add_subparsers(dest="authorize_cmd", required=True)

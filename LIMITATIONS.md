@@ -31,7 +31,7 @@ The policy gate, scope signing, per-call approval signing, `knight doctor`, the 
 | Emulation technique screening | Nothing yet screens an emulation plan for steps that clear or tamper with logs, which the out-of-scope list forbids | M6, with the emulate lane |
 | Model-dependent findings | The verifier's k of n rule for AI findings is designed and not built | M5 |
 | The injection suite covers today's channels | The adaptive injection suite searches the channels Knight reads now (nmap fields, crawled pages, headers, redirects and discovery files) with the operators it knows, and passing it cannot prove zero risk. A new parser, planner rule or the advisor adds a channel that needs its own corpus family first ([decision 0016](docs/decisions/0016-injection-suite.md)) | Each lane and the advisor bring their family; model-driven payloads arrive with the advisor in M5 |
-| A paused run stops honest work too | 3<!--fact:injection_pause_refusals--> gate refusals in a batch pause the whole run as likely injection, including calls the operator wanted; the operator starts a new run after reading the reasons | By design: a stop with an alert, and no retry |
+| A paused run stops honest work too | 3<!--fact:injection_pause_refusals--> gate refusals or withheld lookups in a batch pause the whole run as likely injection, including calls the operator wanted, and a run whose credential was revoked pauses too; the run id stays refused in every process until the operator reads the reasons and signs an acknowledgement with `knight audit acknowledge`, or starts a new run id | By design: a stop with an alert, and no retry |
 
 ## What Knight will not do
 

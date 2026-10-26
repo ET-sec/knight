@@ -770,6 +770,27 @@ def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docke
 
 
 @needs_opa
+def test_a_paused_run_id_is_refused_in_a_new_process_until_acknowledged(verified, home, docker):
+    # The pause held only in the dispatcher that raised it, so a steered client could send the same calls again under
+    # the same run id from a new process. The run loop reads the verified chain now: a run id an `injection_suspected`
+    # or `credential_revoke` entry names is refused until the operator signs an acknowledgement (GA-255).
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and "run r1 is paused" in result.reasons[0]
+    assert "knight audit acknowledge lab-001 --run-id r1" in result.reasons[0]
+    assert docker.calls == [] and docker.guards == []
+    # It only follows the pause, so a renewal does not count it again.
+    assert [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]["run_stopped"] is True
+    # A revocation pauses every run id its credential served; another run id runs.
+    audit.append("lab-001", "credential_revoke", {"run_id": "r3,r4", "token_id": "abcdefgh", "reason": "1 refused calls since the last renewal"})
+    assert run.execute(dict(SCAN, run_id="r4"), verified[0], verified[2]).status == "refused"
+    assert run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2]).status == "done"
+    audit.acknowledge("lab-001", "r1", verified[0]["operator"], verified[1], verified[2])
+    assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
+    assert run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2]).status == "refused"
+
+
+@needs_opa
 def test_a_refusal_the_whole_run_shares_is_marked_run_wide(verified, home, docker, tmp_path):
     late = dict(verified[0], window={"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T00:00:00Z"})
     result = run.execute(dict(SCAN), late, verified[2])

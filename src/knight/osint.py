@@ -113,6 +113,9 @@ class Result:
     gate_refused: bool = False
     # The gate said the refusal is one the whole run shares (scope, halt, window).
     run_wide: bool = False
+    # Refused before the gate because the signed scope does not list the subject; it counts toward the injection pause
+    # as a gate refusal does (decision 0016).
+    withheld: bool = False
 
 
 # --- where things live ----------------------------------------------------------
@@ -568,6 +571,7 @@ def execute(
     if not recordable(verified_scope, kind, call["subject"]):
         # Refused before the gate: the gate would refuse it too, and nothing built from the subject is written.
         call["subject"] = WITHHELD
+        result.withheld = True
         return refuse([WITHHELD_REASON])
     call["subject"] = canonical_subject(kind, call["subject"])
     verified_scope = audit.apply_halt(verified_scope)

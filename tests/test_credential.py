@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from knight import audit, credential, dispatch, run
+from knight import audit, credential, dispatch, osint, run
 
 SCOPE = {
     "engagement": "lab-001",
@@ -106,6 +106,64 @@ def test_a_refusal_in_another_run_does_not_count(home):
     assert c.renew()
 
 
+# --- The renewal counts refusals from the verified chain, by sequence number ---------------
+# Each test below failed before its fix, except the pin marked as such.
+
+
+def test_a_refusal_edited_out_of_the_chain_revokes_at_renewal(home):
+    # The renewal read the chain unverified (audit.read), so a refusal edited to "done" in the file let the run renew.
+    # Two later entries keep the edit out of the tail an append checks.
+    c = cred()
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused"})
+    audit.append("lab-001", "lane_stopped", {"lane": "web"})
+    audit.append("lab-001", "lane_stopped", {"lane": "osint"})
+    path = audit.chain_path("lab-001")
+    path.write_text(path.read_text().replace('"status": "refused"', '"status": "done"'))
+    assert not c.renew()
+    assert "the audit chain does not verify" in c.revoked_reason and "entry 1 was changed after it was written" in c.revoked_reason
+    assert "credential_renew" not in kinds()
+
+
+def test_a_refusal_counts_at_renewal_whatever_the_clock_says(home, monkeypatch):
+    # The renewal counted refusals by wall-clock time since the last issue, so a clock ahead of the chain's own
+    # timestamps skipped a refusal written after the issue. It counts by sequence number now.
+    ahead = datetime.now(UTC) + timedelta(minutes=5)
+    monkeypatch.setattr(credential, "_now", lambda: ahead)
+    c = cred()
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused"})
+    assert not c.renew()
+    assert c.revoked_reason == "1 refused calls since the last renewal"
+
+
+def test_a_refusal_before_the_last_issue_is_not_counted_again(home):
+    # Guard for the count by sequence number: a refusal the renewal before this one already answered is behind it.
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused"})
+    c = cred()
+    assert c.renew()
+    assert kinds() == ["call", "credential_issue", "credential_renew"]
+
+
+def test_the_uncounted_refusal_marks_are_one_list(home):
+    # Pin: the marks a renewal leaves uncounted live in one constant, with exactly these seven names.
+    assert credential.UNCOUNTED == ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
+    c = cred()
+    for mark in credential.UNCOUNTED:
+        audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", mark: True})
+    assert c.renew()
+
+
+def test_a_revocation_the_chain_cannot_take_still_holds(home):
+    # A revocation raised when the chain refused its entry, so a renewal that failed on a broken chain left the
+    # credential live. It holds in memory now, written or not.
+    c = cred()
+    path = audit.chain_path("lab-001")
+    path.write_text(path.read_text()[:-5])
+    c.revoke("drill")
+    assert c.revoked_reason == "drill"
+    with pytest.raises(credential.CredentialError, match="drill"):
+        c.check()
+
+
 def test_the_window_ending_stops_the_credential_at_once(home, monkeypatch):
     c = credential.RunCredential("lab-001", {"r1"}, lambda: SCOPE, SCOPE)
     c.check()
@@ -186,6 +244,18 @@ def test_a_refused_osint_lookup_counts_at_renewal(home):
     audit.append("lab-001", "osint_query", {"run_id": "r1", "status": "refused"})
     assert not c.renew()
     assert "1 refused calls" in c.revoked_reason
+
+
+def test_a_withheld_lookup_counts_toward_the_injection_pause(home):
+    # A lookup whose subject the signed scope does not list is refused before the gate and recorded as withheld. It
+    # counted at renewal and not toward the pause, so a steered batch could aim its lookups at subjects the scope
+    # never listed without pausing the run (GA-242, decision 0016).
+    calls = [{"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": f"n{n}.example.com"} for n in range(4)]
+    results = dispatch.execute_many(calls, SCOPE, None, workers=1)
+    assert results.paused is not None and results.paused.startswith(dispatch.PAUSED)
+    assert [r.reasons for r in results[:3]] == [[osint.WITHHELD_REASON]] * 3
+    assert results[3].reasons[0].startswith(dispatch.PAUSED)
+    assert "injection_suspected" in kinds() and "example.com" not in audit.chain_path("lab-001").read_text()
 
 
 @pytest.mark.parametrize("flag", ["source_stopped", "lane_stopped", "run_stopped", "decoy"])

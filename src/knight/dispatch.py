@@ -33,13 +33,18 @@ Calls already past their checks are stopped too: each call asks
 `run_stopped` just before its guard starts and again just before its tool
 starts, and that check also answers for a credential revoked by a renewal
 or by an owner's proof that stopped holding. Nothing prompts: the operator
-reads the reasons with `knight audit attempts` and starts a new run, and
-the result list's `paused` says why the run paused, or None.
+reads the reasons with `knight audit attempts`, and the result list's
+`paused` says why the run paused, or None. The pause outlives the process:
+`run.execute` refuses every call of a run id named by an
+`injection_suspected` or `credential_revoke` entry, in any process, until
+the operator signs a `pause_acknowledged` entry with `knight audit
+acknowledge` (audit.paused); a new run id starts clean.
 
 A call in lane `osint` is a passive lookup (osint.py) and goes to that
 lane's own path in place of the run loop, under the same run credential and
 the same run and lane stops; its gate refusals count toward the pause like
-any other call's. It names a source and no target, so the limit per target
+any other call's, and so does a lookup withheld because the signed scope
+does not list its subject (decision 0016). It names a source and no target, so the limit per target
 holds one slot per source. No approval, batch, owner's proof or rootless
 override reaches a lookup yet. A lookup the dispatcher refuses before it
 runs is still recorded as an `osint_query` entry, marked as following the
@@ -215,8 +220,9 @@ def execute_many(
         audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "kill_error": kill_error})
 
     def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
-        """Count a gate refusal; at the threshold, revoke the run credential and record why, once."""
-        if result.status != "refused" or not result.gate_refused or result.stop_lane or result.run_wide:
+        """Count a gate refusal or a withheld lookup; at the threshold, revoke the run credential and record why, once."""
+        withheld = isinstance(result, osint.Result) and result.withheld
+        if result.status != "refused" or not (result.gate_refused or withheld) or result.stop_lane or result.run_wide:
             return
         if cred is not None and cred.revoked_reason is not None:
             # The run already stopped for another reason; what follows is not a target's doing.
@@ -225,7 +231,7 @@ def execute_many(
             refusals.append({"call": n, "lane": result.call.get("lane"), "tool": result.call.get("tool"), "target": result.call.get("target"), "reasons": result.reasons})
             if len(refusals) < PAUSE_AFTER_REFUSALS or paused:
                 return
-            why = f"{PAUSED}: the gate refused {len(refusals)} of this run's calls; read the reasons with knight audit attempts, then start a new run"
+            why = f"{PAUSED}: the gate refused or withheld {len(refusals)} of this run's calls; read the reasons with knight audit attempts, then acknowledge the pause with knight audit acknowledge or start a new run"
             paused.append(why)
             seen = list(refusals)
         if cred is not None:

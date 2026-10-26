@@ -274,6 +274,42 @@ def test_resume_needs_the_operators_key(home, keys, tmp_path, idle_daemons):
         audit.resume("lab-001", "operator-1", keys[0], keys[1])
 
 
+def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(home, keys, tmp_path, capsys):
+    # GA-255: a paused run id stays paused in every process until the operator signs an acknowledgement. Only an
+    # acknowledgement whose signature verifies under the operator's key, and that names the newest pause, lifts it.
+    lab = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.sign(lab, keys[0])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1", "r2"], "threshold": 3, "refusals": []})
+    audit.append("lab-001", "credential_revoke", {"run_id": "r3", "token_id": "abcdefgh", "reason": "engagement halted"})
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1])["seq"] == 0
+    assert audit.paused(audit.entries("lab-001"), "r3", keys[1])["kind"] == "credential_revoke"
+    assert audit.paused(audit.entries("lab-001"), "r9", keys[1]) is None
+    # An entry that only says so lifts nothing, and neither does another key.
+    audit.append("lab-001", "pause_acknowledged", {"run_id": "r1", "pause_entry": {"seq": 0}, "statement": "{}", "signature": "00"})
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1])["seq"] == 0
+    other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
+    scope.generate_key(other_private, other_public)
+    with pytest.raises(audit.AuditError, match="does not match"):
+        audit.acknowledge("lab-001", "r1", "operator-1", other_private, keys[1])
+    args = ["--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1])]
+    assert cli.main(["audit", "acknowledge", "lab-001", "--run-id", "r1", *args]) == 0
+    assert "acknowledged the pause of run r1 at audit chain entry 0" in capsys.readouterr().out
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "pause_acknowledged" and entry["data"]["run_id"] == "r1" and entry["data"]["operator"] == "operator-1"
+    assert entry["data"]["pause_entry"] == {"seq": 0, "hash": audit.read("lab-001")[0]["hash"]}
+    assert entry["data"]["signer"] == {"kind": "ed25519"}
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+    # Its run id only: r2 shares the pause entry and stays paused, and so does r3.
+    assert audit.paused(audit.entries("lab-001"), "r2", keys[1])["seq"] == 0
+    assert audit.paused(audit.entries("lab-001"), "r3", keys[1])["seq"] == 1
+    # A pause after the acknowledgement needs one of its own; a run id with no pause has nothing to acknowledge.
+    audit.append("lab-001", "credential_revoke", {"run_id": "r1,r5", "token_id": "abcdefgh", "reason": "1 refused calls since the last renewal"})
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1])["kind"] == "credential_revoke"
+    assert cli.main(["audit", "acknowledge", "lab-001", "--run-id", "r9", *args]) == 2
+    assert "run r9 is not paused" in capsys.readouterr().err
+
+
 # --- command line ---------------------------------------------------------------
 
 

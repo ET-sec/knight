@@ -4,7 +4,12 @@ Order matters, and every step fails closed:
 
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
-2. Verify the approval, if the call carries one, and refuse a spent nonce:
+2. Refuse a run id the verified audit chain names in an
+   `injection_suspected` or `credential_revoke` entry that no
+   `pause_acknowledged` entry signed with the operator's key answers
+   (audit.paused, decision 0016), so a paused run stays paused in every
+   process; a chain that does not verify refuses too. Then verify the
+   approval, if the call carries one, and refuse a spent nonce:
    one the verified audit chain records as spent, citing that entry, or one
    the spend ledger names; a chain that does not verify refuses too. A batch
    approval over a signed plan (batch.py) is expanded here into the
@@ -525,6 +530,22 @@ def execute(
             extra["lane_stopped"] = bool(stopped_why) and not halted_why
             return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
         return None
+
+    # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it.
+    try:
+        pause = audit.paused(audit.entries(call["engagement"]), call["run_id"], public_key)
+    except (audit.AuditError, UnicodeDecodeError) as exc:
+        return refuse([f"the audit chain does not verify, so whether run {call['run_id']} is paused cannot be checked: {exc}"])
+    if pause is not None:
+        # The pause was counted once, when it was written; this call only follows it.
+        extra["run_stopped"] = True
+        return refuse(
+            [
+                f"run {call['run_id']} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
+                f"acknowledged it; read the reasons with knight audit attempts {call['engagement']}, then run "
+                f"knight audit acknowledge {call['engagement']} --run-id {call['run_id']}, or start a new run"
+            ]
+        )
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None

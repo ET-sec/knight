@@ -286,10 +286,10 @@ def test_a_kill_that_raises_is_still_recorded_and_the_lane_still_stops(monkeypat
 def test_a_worker_that_dies_leaves_no_call_unanswered(monkeypatch, home):
     real = audit.append
 
-    def cannot_write(engagement, kind, data):
+    def cannot_write(engagement, kind, data, *rest, **options):
         if kind == "lane_stopped":
             raise OSError("disk full")
-        return real(engagement, kind, data)
+        return real(engagement, kind, data, *rest, **options)
 
     monkeypatch.setattr(run, "execute", Recorder(decoys={"lure.lab.test"}))
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
@@ -390,10 +390,10 @@ def test_once_one_worker_fails_no_other_worker_takes_another_call(monkeypatch, h
 
     real = audit.append
 
-    def cannot_write(engagement, kind, data):
+    def cannot_write(engagement, kind, data, *rest, **options):
         if kind == "lane_stopped":
             raise OSError("disk full")
-        return real(engagement, kind, data)
+        return real(engagement, kind, data, *rest, **options)
 
     monkeypatch.setattr(run, "execute", run_one)
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: [])
@@ -556,10 +556,11 @@ def test_a_call_past_its_checks_does_not_start_its_tool_after_the_pause(monkeypa
 
     real_append = audit.append
 
-    def append(engagement, kind, data):
-        real_append(engagement, kind, data)
+    def append(engagement, kind, data, *rest, **options):
+        entry = real_append(engagement, kind, data, *rest, **options)
         if kind == "injection_suspected":
             paused.set()
+        return entry
 
     monkeypatch.setattr(run, "execute", execute)
     monkeypatch.setattr(audit, "append", append)

@@ -10,13 +10,22 @@ is a refusal that only follows a stopped lane, a stopped run, a lost plan
 claim or a source that answered 403 or 429, nor a lab name Knight would not
 look up on a Docker Engine too old for a guarded lookup, nor a target
 refused as untested in a family Knight does not connect over yet (an IPv6
-address, or a name with only IPv6 addresses, until slice 3.7). A name off
-the lab refused at its lookup or its screen is counted, unless a decoy
-among its answers stopped the lane. Any failed check revokes it, and
-workers start no further calls. Every issue, renewal and revocation goes
-into the audit chain. A halt revokes at once, because a credential checks
-the halt file every time it is used, and so does the end of the window,
-which it checks against the last scope that verified.
+address, or a name with only IPv6 addresses, until slice 3.7): the marks in
+UNCOUNTED. A name off the lab refused at its lookup or its screen is
+counted, unless a decoy among its answers stopped the lane.
+
+The refusals are counted from the verified audit chain, by sequence number:
+the `credential_renew` entry is written with a check that reads the whole
+chain under its write lock and counts every refusal of the run after the
+entry that issued the credential in use, so no refusal can land between the
+count and the renewal, and the clock plays no part. A chain that does not
+verify revokes the credential, as any failed check does, and workers start
+no further calls. Every issue, renewal and revocation goes into the audit
+chain; a revocation the chain cannot take still holds in memory. A halt
+revokes at once, because a credential checks the halt file every time it is
+used, and so does the end of the window, which it checks against the last
+scope that verified. A revocation also pauses the run's ids in every
+process until the operator acknowledges it (audit.paused).
 
 Lanes never renew their own credentials; only this harness does.
 """
@@ -33,6 +42,10 @@ from knight import audit
 
 LIFETIME = timedelta(minutes=15)
 RENEW_EVERY = timedelta(minutes=1)
+# Refusals no target caused here, left uncounted at renewal: a plan's bookkeeping refused it, a decoy stopped its lane,
+# it only follows a stopped lane, run or source (a 403 or 429 from the source itself), Knight would not look its lab
+# name up, or Knight does not connect over its address family yet.
+UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
 
 
 class CredentialError(Exception):
@@ -65,24 +78,33 @@ class RunCredential:
         self.token = ""
         self.expires = _now()
         self.renewed_at = _now()
+        # The seq of the chain entry that issued the credential in use; the next renewal counts refusals after it.
+        self.issued_seq = -1
         self._issue("issue")
 
-    def _issue(self, kind: str) -> None:
-        old = self.token
-        self.token = secrets.token_urlsafe(24)
-        self.renewed_at = _now()
-        self.expires = self.renewed_at + LIFETIME
-        audit.append(
+    def _issue(self, kind: str, check: Callable[[list[dict[str, Any]]], str | None] | None = None) -> None:
+        """Write the issue or renewal entry, then take its token, its times and its seq; nothing changes if the chain refuses it."""
+        token = secrets.token_urlsafe(24)
+        renewed = _now()
+        expires = renewed + LIFETIME
+        entry = audit.append(
             self.engagement,
             f"credential_{kind}",
-            {"run_id": self.run_id, "token_id": self.token[:8], "replaces": old[:8] or None, "expires": self.expires.isoformat()},
+            {"run_id": self.run_id, "token_id": token[:8], "replaces": self.token[:8] or None, "expires": expires.isoformat()},
+            check,
         )
+        self.token, self.renewed_at, self.expires, self.issued_seq = token, renewed, expires, entry["seq"]
 
     def revoke(self, reason: str) -> None:
+        """Revoke for good. Never raises: the revocation holds in memory even when the chain cannot take its entry."""
         with self._lock:
-            if self.revoked_reason is None:
-                self.revoked_reason = reason
+            if self.revoked_reason is not None:
+                return
+            self.revoked_reason = reason
+            try:
                 audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": self.token[:8], "reason": reason})
+            except Exception:  # noqa: BLE001, S110 - a chain that cannot take the entry must not keep the credential alive
+                pass
 
     def check(self) -> None:
         """Raise unless the credential may start a call right now."""
@@ -107,20 +129,8 @@ class RunCredential:
         return None
 
     def _refused_since_renewal(self) -> int:
-        since = self.renewed_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        return sum(
-            1
-            for e in audit.read(self.engagement)
-            # A lookup runs under the run credential too (dispatch.py), and its refusal is an osint_query entry.
-            if e["kind"] in ("call", "osint_query")
-            and e["data"].get("run_id") in self.run_ids
-            and e["data"].get("status") == "refused"
-            # A plan's bookkeeping refused it, a decoy stopped its lane, it only follows a stopped lane, run or source (a
-            # 403 or 429 from the source itself), Knight would not look its lab name up, or Knight does not connect over
-            # its address family yet: no target caused it here.
-            and not any(e["data"].get(k) for k in ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested"))
-            and e["time"] >= since
-        )
+        """The count the next renewal would make now, from a verified read of the chain (the renewal itself counts under the write lock)."""
+        return refused_since(audit.entries(self.engagement), self.run_ids, self.issued_seq)
 
     def renew(self) -> bool:
         """Run every check; issue a fresh credential if they pass, revoke if any fails."""
@@ -138,15 +148,47 @@ class RunCredential:
             reason = "outside the engagement window"
         elif audit.halted(self.engagement) or scope.get("halted") is not False:
             reason = "engagement halted"
-        elif (refused := self._refused_since_renewal()) > 0:
-            reason = f"{refused} refused calls since the last renewal"
         if reason:
             self.revoke(reason)
             return False
-        with self._lock:
-            self.scope = scope
-            self._issue("renew")
+        counted: list[str] = []
+
+        def unrefused(entries: list[dict[str, Any]]) -> str | None:
+            # Read under the chain's write lock: no refusal lands between this count and the renewal entry.
+            refused = refused_since(entries, self.run_ids, self.issued_seq)
+            if refused:
+                counted.append(f"{refused} refused calls since the last renewal")
+                return counted[0]
+            return None
+
+        try:
+            with self._lock:
+                if self.revoked_reason is not None:
+                    return False
+                self._issue("renew", unrefused)
+                self.scope = scope
+        except audit.AuditError as exc:
+            self.revoke(counted[0] if counted else f"the audit chain does not verify, so the run credential cannot be renewed: {exc}")
+            return False
         return True
+
+
+def refused_since(entries: list[dict[str, Any]], run_ids: set[str], seq: int) -> int:
+    """The refused calls and lookups of these run ids after chain entry `seq`, leaving out the marks in UNCOUNTED.
+
+    `entries` must come from a verified read of the chain. A lookup runs under the run credential too (dispatch.py),
+    and its refusal is an `osint_query` entry.
+    """
+    return sum(
+        1
+        for e in entries
+        if e["seq"] > seq
+        and e["kind"] in ("call", "osint_query")
+        and isinstance(e.get("data"), dict)
+        and e["data"].get("run_id") in run_ids
+        and e["data"].get("status") == "refused"
+        and not any(e["data"].get(k) for k in UNCOUNTED)
+    )
 
 
 class Renewer:
