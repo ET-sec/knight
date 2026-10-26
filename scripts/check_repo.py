@@ -156,6 +156,26 @@ MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
 GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
 
 
+# Capabilities no profile may add and no tool may be allowed (decision 0007): the raw scan and sensor runners that
+# would need them come in M6, and validation in the harness and the gate check land in slice 3.3. The guard's own
+# NET_ADMIN and NET_RAW (src/knight/guard.py) are outside this rule.
+NEVER_CAPS = frozenset({"NET_ADMIN", "NET_RAW", "SYS_ADMIN"})
+CAP_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+
+
+def _cap(name: str) -> str:
+    """A capability name as Docker reads it: upper case, without the CAP_ prefix (Moby daemon/pkg/oci/caps/utils.go)."""
+    return name.upper().removeprefix("CAP_")
+
+
+def _caps_allowed(t: dict) -> list[str] | None:
+    """A tool's capabilities_allowed, empty when absent, or None when it is not a list of strings."""
+    allowed = t.get("capabilities_allowed", [])
+    if not isinstance(allowed, list) or not all(isinstance(c, str) for c in allowed):
+        return None
+    return allowed
+
+
 def _no_profile(name: str, lane: str) -> str:
     """The one message for a runnable tool with no profile file in a lane, named as profile.load looks for it."""
     return (f"catalog: {name} has no profile file in lane {lane} (profiles/{lane}/{name}.yaml or "
@@ -213,6 +233,14 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
             errors.append(f"catalog: {name} code {code} must be an existing folder holding an in_house tool's code")
         if "osint" in t["lanes"] or "osint" in t:
             check_osint_source(errors, name, t)
+        allowed = _caps_allowed(t)
+        if allowed is None:
+            errors.append(f"catalog: {name} capabilities_allowed must be a list of capability names")
+        for cap in allowed or []:
+            if _cap(cap) == "ALL" or _cap(cap) in NEVER_CAPS:
+                errors.append(f"catalog: {name} capabilities_allowed names {_cap(cap)}, which no tool may be allowed (decision 0007)")
+            elif cap != _cap(cap) or not CAP_NAME.fullmatch(cap):
+                errors.append(f"catalog: {name} capabilities_allowed names {cap}; write each name as Docker reads it, upper case without CAP_ ({_cap(cap)})")
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
@@ -291,6 +319,37 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if tool_docs and name.replace("_", " ") not in tool_docs and name not in tool_docs:
             warnings.append(f"catalog: {name} is not described in docs/tools/")
     check_lane_index(errors, lanes)
+
+
+def check_profiles(errors: list[str]) -> None:
+    """Every tracked profile file is for a catalog tool in one of its lanes and adds only the capabilities the
+    catalog allows that tool, never NET_ADMIN, NET_RAW, SYS_ADMIN or ALL.
+
+    The harness passes each name in a profile's capabilities to Docker as its own --cap-add (src/knight/container.py),
+    and Docker upper-cases it and adds CAP_, so every spelling is read the way Docker reads it.
+    """
+    tools = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text())["catalog"]["tools"]
+    for f in under(ROOT / "profiles", "*/*.yaml"):
+        at = f.relative_to(ROOT).as_posix()
+        lane = f.parent.name
+        data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        name = data.get("tool") if isinstance(data, dict) else None
+        t = tools.get(name) if isinstance(name, str) else None
+        if t is None:
+            errors.append(f"catalog: {at} is a profile for {name}, which is not in the catalog")
+            continue
+        if lane not in t.get("lanes", []):
+            errors.append(f"catalog: {at} is a profile for {name} in lane {lane}, which the catalog does not list for it")
+        caps = data.get("capabilities", [])
+        if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps):
+            errors.append(f"catalog: {at} capabilities must be a list of capability names")
+            continue
+        allowed = {_cap(c) for c in _caps_allowed(t) or []}
+        for cap in map(_cap, caps):
+            if cap == "ALL" or cap in NEVER_CAPS:
+                errors.append(f"catalog: {at} adds {cap}, which no profile may add (decision 0007; the raw scan and sensor runners come in M6)")
+            elif cap not in allowed:
+                errors.append(f"catalog: {at} adds {cap}, which is not in {name}'s capabilities_allowed")
 
 
 # The subject kinds the osint lane takes (decision 0018); none names a person.
@@ -904,6 +963,7 @@ def run(args: argparse.Namespace) -> int:
     check_links(errors)
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
+    check_profiles(errors)
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)

@@ -1,6 +1,6 @@
 """scripts/check_repo.py catalog rules, on a copied catalog: origin and upstream, wrapper folders, one profile file per
-catalog profile, a profile file's class and build folder agreeing with the catalog, the grandfather list, and the bar a
-runnable tool in lane re must clear."""
+catalog profile, a profile file's class and build folder agreeing with the catalog, the grandfather list, the bar a runnable
+tool in lane re must clear, and the capabilities a profile may add."""
 
 import importlib.util
 import shutil
@@ -56,6 +56,7 @@ def real_tree(tmp_path, monkeypatch):
 
 def test_the_real_catalog_passes(check):
     assert check() == []
+    assert _profiles(check) == []
 
 
 def test_origin_is_required(check):
@@ -152,6 +153,64 @@ def test_the_real_tree_holds_a_current_re_tool_to_all_three_bars(real_tree):
     for message in RE_BAR:
         assert errors.count(message) == 1, message
 
+
+def _nmap_capabilities(check, value):
+    path = check.root / "profiles" / "scout" / "nmap.yaml"
+    path.write_text(path.read_text().replace("capabilities: []", f"capabilities: {value}"))
+    gitrepo.stage(check.root, "profiles/scout/nmap.yaml")
+
+
+def _profile_errors(check, edit=None):
+    return check(edit) + _profiles(check)
+
+
+def _profiles(check):
+    errors = []
+    check.mod.check_profiles(errors)
+    return errors
+
+
+NEVER = "which no profile may add (decision 0007; the raw scan and sensor runners come in M6)"
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "allowed", "message"),
+    [
+        ("[NET_ADMIN]", None, f"catalog: profiles/scout/nmap.yaml adds NET_ADMIN, {NEVER}"),
+        ("[net_admin]", None, f"catalog: profiles/scout/nmap.yaml adds NET_ADMIN, {NEVER}"),
+        ("[CAP_NET_ADMIN]", None, f"catalog: profiles/scout/nmap.yaml adds NET_ADMIN, {NEVER}"),
+        ("[NET_RAW]", None, f"catalog: profiles/scout/nmap.yaml adds NET_RAW, {NEVER}"),
+        ("[SYS_ADMIN]", None, f"catalog: profiles/scout/nmap.yaml adds SYS_ADMIN, {NEVER}"),
+        ("[ALL]", None, f"catalog: profiles/scout/nmap.yaml adds ALL, {NEVER}"),
+        # A string would reach Docker one character at a time, as one --cap-add flag each.
+        ("NET_RAW", None, "catalog: profiles/scout/nmap.yaml capabilities must be a list of capability names"),
+        ("[CHOWN]", None, "catalog: profiles/scout/nmap.yaml adds CHOWN, which is not in nmap's capabilities_allowed"),
+        ("[]", ["NET_ADMIN"], "catalog: nmap capabilities_allowed names NET_ADMIN, which no tool may be allowed (decision 0007)"),
+    ],
+    ids=["NET_ADMIN", "net_admin", "CAP_NET_ADMIN", "NET_RAW", "SYS_ADMIN", "ALL", "a_string", "not_allowed", "allowed_NET_ADMIN"],
+)
+def test_a_profile_may_not_add_a_network_or_admin_capability(check, capabilities, allowed, message):
+    assert _profile_errors(check) == []
+    _nmap_capabilities(check, capabilities)
+    edit = (lambda t: t["nmap"].update(capabilities_allowed=allowed)) if allowed is not None else None
+    assert message in _profile_errors(check, edit)
+
+
+def test_a_capability_the_catalog_allows_passes_under_any_spelling(check):
+    _nmap_capabilities(check, "[cap_chown]")
+    assert _profile_errors(check, lambda t: t["nmap"].update(capabilities_allowed=["CHOWN"])) == []
+    errors = _profile_errors(check, lambda t: t["nmap"].update(capabilities_allowed=["chown"]))
+    assert "catalog: nmap capabilities_allowed names chown; write each name as Docker reads it, upper case without CAP_ (CHOWN)" in errors
+
+
+def test_a_profile_must_name_a_catalog_tool_in_one_of_its_lanes(check):
+    path = check.root / "profiles" / "scout" / "nmap.yaml"
+    (check.root / "profiles" / "web" / "nmap.yaml").write_text(path.read_text())
+    (check.root / "profiles" / "scout" / "ghost.yaml").write_text(path.read_text().replace("tool: nmap", "tool: ghost"))
+    gitrepo.stage(check.root, "profiles")
+    errors = _profiles(check)
+    assert "catalog: profiles/web/nmap.yaml is a profile for nmap in lane web, which the catalog does not list for it" in errors
+    assert "catalog: profiles/scout/ghost.yaml is a profile for ghost, which is not in the catalog" in errors
 
 def test_a_planned_profile_needs_no_file_and_may_not_have_one(check):
     # ZAP's active profile is classed for the gate and has no file, so knight run refuses it.
