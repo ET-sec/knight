@@ -7,6 +7,15 @@ edited, deleted, reordered or inserted line breaks every hash after it.
 `verify` checks a chain without trusting the code that wrote it. Nothing yet
 anchors the newest hash outside this machine (LIMITATIONS.md).
 
+Every append verifies before it writes: one given a `check` verifies the
+whole chain, and one without verifies its tail (`_tail`: the last line ends
+in a newline, and its seq, its digest and its link to the line before hold).
+A chain whose tail does not verify takes no new entry but a halt's, which is
+written on top of a last line that parses and not at all on a torn one; the
+recovery is a new engagement id (LIMITATIONS.md). `entries` is the verified
+read. `read` is unverified, for display and tests, and so is the halt's own
+read (`_sweep_entries`), so a broken chain never stops a kill.
+
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. While it exists the harness hands the gate a halted scope, and
@@ -117,11 +126,85 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _entry_at(line: str, n: int) -> dict[str, Any]:
+    """Line `n` of a chain, counted from 1, parsed as an entry, or AuditError in verified_entries' words."""
+    if not line.strip():
+        raise AuditError(f"line {n} is blank")
+    try:
+        entry = json.loads(line)
+    except (ValueError, RecursionError) as exc:
+        raise AuditError(f"line {n} is not JSON") from exc
+    if not isinstance(entry, dict):
+        raise AuditError(f"line {n} is not an entry")
+    return entry
+
+
+def _intact(entry: dict[str, Any], n: int) -> bool:
+    try:
+        return entry.get("hash") == _digest(entry)
+    except (ValueError, TypeError, RecursionError):
+        raise AuditError(f"line {n} is not an entry") from None
+
+
+def _whole(text: str) -> None:
+    """Refuse a chain whose last line has no newline: a write cut short, or an entry the next one would share a line with."""
+    if text and not text.endswith("\n"):
+        raise AuditError(f"the chain's last line, line {len(text.splitlines())}, is cut short: it has no newline")
+
+
+def _tail(text: str) -> tuple[str, int]:
+    """The hash and seq the next entry takes, read from the chain's last two lines, or AuditError when the tail does not verify.
+
+    The text must be empty or end in a newline; the last line must be an entry whose seq is the line count minus 1,
+    whose own digest matches, and whose `prev` is the hash of the line before it, that line's digest checked too,
+    or GENESIS when it is the only line. Lines further back are verified by `verify` and by every check an append
+    is given; reading only the tail keeps an append on a long chain cheap.
+    """
+    _whole(text)
+    lines = text.splitlines()
+    if not lines:
+        return GENESIS, 0
+    n = len(lines)
+    last = _entry_at(lines[-1], n)
+    if type(last.get("seq")) is not int or last["seq"] != n - 1:
+        raise AuditError(f"line {n} has seq {last.get('seq')}, expected {n - 1}")
+    if not _intact(last, n):
+        raise AuditError(f"entry {n - 1} was changed after it was written")
+    prev = GENESIS
+    if n > 1:
+        before = _entry_at(lines[-2], n - 1)
+        if not _intact(before, n - 1):
+            raise AuditError(f"entry {n - 2} was changed after it was written")
+        prev = before.get("hash")
+    if last.get("prev") != prev:
+        raise AuditError(f"entry {n - 1} does not follow entry {n - 2}")
+    return last["hash"], n
+
+
+def _broken_tail(text: str, why: AuditError) -> tuple[str, int]:
+    """Where a halt writes on a tail that does not verify: on top of a last line that parses as an entry, or nowhere.
+
+    A torn last line, or one that names no whole seq and hash, still raises `why`, and the halt records nothing (LIMITATIONS.md).
+    """
+    lines = text.splitlines()
+    if not text.endswith("\n") or not lines:
+        raise why
+    try:
+        last = json.loads(lines[-1])
+    except (ValueError, RecursionError):
+        raise why from None
+    if not isinstance(last, dict) or type(last.get("seq")) is not int or not isinstance(last.get("hash"), str):
+        raise why
+    return last["hash"], last["seq"] + 1
+
+
 def append(
     engagement: str,
     kind: str,
     data: dict[str, Any],
     check: Callable[[list[dict[str, Any]]], str | None] | None = None,
+    *,
+    follow_broken_tail: bool = False,
 ) -> dict[str, Any]:
     """Add one entry under an exclusive lock, so two writers cannot fork the chain.
 
@@ -129,6 +212,12 @@ def append(
     returns why the entry must not be written, or None. Nothing can land
     between that check and the write, which is what makes a claim atomic.
     The check may fill in `data` from what it read; the entry is built after it.
+    Without a check the chain's tail is verified (`_tail`). Either way a chain
+    that does not verify refuses the entry with AuditError, so no entry is
+    chained onto an edit, a missing line or a line cut short.
+    `follow_broken_tail` is for the halt alone: it writes on top of a last line
+    that parses as an entry but does not verify, so the halt is recorded where
+    it can be, and still refuses a torn last line (LIMITATIONS.md).
     """
     path = chain_path(engagement)
     paths.private_dir(path.parent)
@@ -138,14 +227,19 @@ def append(
         fh.seek(0)
         text = fh.read()
         if check is not None:
-            refused = check(verified_entries(text))
+            _whole(text)
+            verified = verified_entries(text)
+            refused = check(verified)
             if refused:
                 raise AuditError(refused)
-        lines = [line for line in text.splitlines() if line.strip()]
-        prev, seq = (GENESIS, 0)
-        if lines:
-            last = json.loads(lines[-1])
-            prev, seq = last["hash"], last["seq"] + 1
+            prev, seq = (verified[-1]["hash"], verified[-1]["seq"] + 1) if verified else (GENESIS, 0)
+        else:
+            try:
+                prev, seq = _tail(text)
+            except AuditError as exc:
+                if not follow_broken_tail:
+                    raise
+                prev, seq = _broken_tail(text, exc)
         entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data}
         entry["hash"] = _digest(entry)
         fh.write(json.dumps(entry, sort_keys=True) + "\n")
@@ -198,7 +292,14 @@ def read_text(engagement: str, errors: str = "strict") -> str | None:
         return fh.read()
 
 
+def entries(engagement: str) -> list[dict[str, Any]]:
+    """The chain's entries, verified, read once under a shared lock; empty when no chain exists. Raises AuditError at the first break."""
+    text = read_text(engagement)
+    return [] if text is None else verified_entries(text)
+
+
 def read(engagement: str) -> list[dict[str, Any]]:
+    """Every line of the chain as written, unverified: for display and tests. Code that decides anything reads `entries`."""
     path = chain_path(engagement)
     if not path.exists():
         return []
@@ -539,11 +640,13 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     gaps = _gaps(entries, rows, broken or broken_again)
     why: list[str] = gaps.pop("why") if gaps is not None else []
     try:
-        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows})
+        # The only writer that goes on past a tail that does not verify: on a last line that parses, never on a torn one.
+        entry = append(engagement, "halt", {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows}, follow_broken_tail=True)
         if gaps is not None:
-            append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps})
+            append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps}, follow_broken_tail=True)
     except Exception as exc:  # noqa: BLE001 - the kill is done and the halt file stands; a chain Knight cannot write to is said, never a traceback
-        why.append(f"the halt could not be written to the audit chain ({type(exc).__name__}: {exc}); the halt file stands")
+        said = str(exc) if isinstance(exc, AuditError) else f"{type(exc).__name__}: {exc}"
+        why.append(f"the halt could not be recorded in the audit chain: {said}; the halt file stands")
     return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why}
 
 

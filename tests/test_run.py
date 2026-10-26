@@ -1437,6 +1437,63 @@ def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refus
     assert _open_starts() == [entry["start_entry"]]
 
 
+# --- A chain whose tail breaks while a call runs takes no call entry ---------------------------
+# Each test below failed before its fix.
+
+
+def _break_tail_while_the_tool_runs(fake):
+    """Edit the chain's last line, the call's own start, once the tool container is up, as someone with the file could."""
+
+    def edit(r):
+        if not r.resolving:
+            path = audit.chain_path("lab-001")
+            lines = path.read_text().splitlines()
+            lines[-1] = lines[-1].replace('"tool": "nmap"', '"tool": "naabu"')
+            path.write_text("\n".join(lines) + "\n")
+
+    fake.on_tool = edit
+
+
+def _cli_run(verified, tmp_path):
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(SCAN))
+    return cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--call", str(call)])
+
+
+@needs_opa
+def test_a_chain_broken_during_a_call_refuses_its_record_cleanly_and_keeps_the_evidence(verified, home, monkeypatch, tmp_path, capsys):
+    # The call entry was written on top of the edited line, so the call read as recorded in a chain that no longer
+    # verified. Now the append refuses, the command line says so with exit 2, and the record and evidence stand.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    _break_tail_while_the_tool_runs(fake)
+    assert _cli_run(verified, tmp_path) == 2
+    (record,) = (home / "runs" / "r1").glob("*-done.json")
+    err = capsys.readouterr().err
+    assert "was changed after it was written" in err and str(record) in err
+    assert (home / "evidence" / json.loads(record.read_text())["evidence_sha256"]).read_bytes() == NMAP_XML
+    assert json.loads(audit.chain_path("lab-001").read_text().splitlines()[-1])["kind"] == audit.CALL_STARTED
+    assert "may still run" not in err and not audit.halted("lab-001")
+
+
+@needs_opa
+def test_a_broken_tail_after_an_unstopped_call_names_the_container_and_the_halt_command(verified, home, monkeypatch, tmp_path, capsys):
+    # Decision NEW-1.3-1 (a): the call entry is the only record that says a container may still run. When the chain
+    # refuses it, the operator is told which container, on which daemon, and the halt that reaches it; Knight halts
+    # nothing by itself, and the open start still leads the next halt there.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.hang = lambda r: not r.resolving
+    fake.kill_fails = STALLED
+    _break_tail_while_the_tool_runs(fake)
+    assert _cli_run(verified, tmp_path) == 2
+    (tool,) = fake.tools
+    (record,) = (home / "runs" / "r1").glob("*-failed.json")
+    err = capsys.readouterr().err
+    assert str(record) in err and tool.name in err and fake.daemon.host in err
+    assert "knight halt lab-001 --reason 'a call may still run'" in err
+    assert tool.tool_box.state == "running" and not audit.halted("lab-001")
+
+
 # --- Names off the lab are looked up over DNS over HTTPS before the claim (decision 0023) -------
 # Each test below failed before its fix.
 

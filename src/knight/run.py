@@ -65,7 +65,10 @@ Order matters, and every step fails closed:
 7. Store the output under its SHA-256 and write a run record. Refusals are
    recorded too, with the gate's reasons. A call whose daemon did not
    confirm the kill at its timeout or its guard's removal is marked
-   `unstopped`, and its start stays open for the next halt.
+   `unstopped`, and its start stays open for the next halt. A chain whose
+   tail does not verify refuses the call's entry: the record and evidence
+   stand, and for an `unstopped` call the refusal names its containers and
+   the `knight halt` command; Knight halts nothing by itself.
 
 Lab targets run on the lab's internal network; every other target runs on
 the `knight-egress` bridge, behind the same per-container guard. Every docker
@@ -79,6 +82,7 @@ import hashlib
 import json
 import re
 import secrets
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -140,7 +144,14 @@ def store_evidence(data: bytes) -> str:
     return digest
 
 
-def write_record(result: Result, extra: dict[str, Any]) -> Path:
+def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | None = None) -> Path:
+    """Write the call's run record, then its `call` entry in the audit chain.
+
+    A chain that refuses the entry (its tail does not verify) raises AuditError naming the record, which stays on
+    disk with its evidence. When the call is `unstopped`, the refusal also names the containers in `may_run` and the
+    daemon they may still run on, and the `knight halt` command that reaches them: Knight halts nothing by itself,
+    and the call's open start still leads the next halt to that daemon.
+    """
     run_dir = paths.private_dir(knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", result.call["run_id"]))
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     path = run_dir / f"{stamp}-{result.call['tool']}-{result.status}.json"
@@ -164,6 +175,28 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
         **extra,
     }
     paths.write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    try:
+        _record_call(result, extra, path)
+    except audit.AuditError as exc:
+        raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run)) from exc
+    return path
+
+
+def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None) -> str:
+    """Why a call's `call` entry was not written, what stands on disk, and, for a call that may still run, how to stop it."""
+    said = f"the audit chain took no entry for this call: {exc}; its run record {record} and its evidence stand"
+    if not extra.get("unstopped"):
+        return said
+    daemon = extra.get("daemon") if isinstance(extra.get("daemon"), dict) else {}
+    where = f"the Docker daemon {daemon.get('name')} at {daemon.get('host')}" if daemon else "its Docker daemon"
+    names = f" ({' or '.join(may_run)})" if may_run else ""
+    return (
+        f"{said}. A container of this call may still run on {where}{names}, and Knight halts nothing by itself; "
+        f"to stop it, run: knight halt {shlex.quote(engagement)} --reason 'a call may still run'"
+    )
+
+
+def _record_call(result: Result, extra: dict[str, Any], path: Path) -> None:
     audit.append(
         result.call["engagement"],
         "call",
@@ -198,7 +231,6 @@ def write_record(result: Result, extra: dict[str, Any]) -> Path:
             **({"family_untested": True} if extra.get("family_untested") else {}),
         },
     )
-    return path
 
 
 def same_address(a: Any, b: Any) -> bool:
@@ -324,6 +356,7 @@ def resolve(
     lane: str = "",
     guard_image: str | None = None,
     stopped: container.Stopped | None = None,
+    name: str | None = None,
 ) -> str:
     """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
@@ -342,7 +375,7 @@ def resolve(
         # On the egress network Docker's resolver forwards a lookup from the daemon's own namespace, past any guard.
         raise RunError(f"{target!r} is off the lab, and Knight looks names off the lab up only over DNS over HTTPS, never in a container")
     prof = resolver(prof)
-    name = f"knight-resolve-{secrets.token_hex(4)}"
+    name = name or f"knight-resolve-{secrets.token_hex(4)}"
     box = backend or container.backend()
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
     # one, the backend makes it ready on the daemon the lookup runs on.
@@ -440,16 +473,19 @@ def execute(
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
 
+    # The containers of the lookup or the tool last started, named here so a call that may still run can name them.
+    may_run: list[str] = []
+
     def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
         result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
-        result.record = write_record(result, extra)
+        result.record = write_record(result, extra, may_run)
         return result
 
     def failed_run(exc: RunError, argv: list[str]) -> Result:
         result = Result("failed", call, reasons=[str(exc)], argv=argv)
         # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
         extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
-        result.record = write_record(result, extra)
+        result.record = write_record(result, extra, may_run)
         return result
 
     # Built from the call, its record's extra fields and the two stop callbacks alone, so the name lookup and the
@@ -633,7 +669,9 @@ def execute(
                 address = found.address
             else:
                 # An address is its own; a lab name is looked up here, behind its guard.
-                address = resolve(prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped)
+                lookup = f"knight-resolve-{secrets.token_hex(4)}"
+                may_run[:] = [lookup, f"{lookup}-guard"]
+                address = resolve(prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped, name=lookup)
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
             # killed lookup finds no address. Then the stop answers for the call, as once a tool ran: halted, never
@@ -692,8 +730,10 @@ def execute(
     argv = prof.argv(inputs, {**slots, "resolved_ip": address})
     egress = {"network": network, "allowed": address, "port": egress_port}
     isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
+    tool_name = f"knight-{secrets.token_hex(6)}"
+    may_run[:] = [tool_name, f"{tool_name}-guard"]
     try:
-        outcome = box.run(prof, argv, image, isolation, stopped=stopped)
+        outcome = box.run(prof, argv, image, isolation, name=tool_name, stopped=stopped)
     except (guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)])
     except RunError as exc:

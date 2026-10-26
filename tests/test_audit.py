@@ -109,6 +109,64 @@ def test_engagement_ids_cannot_escape_the_directory(home, name):
         audit.chain_path(name)
 
 
+# --- An append verifies the chain's tail, and only a halt writes on one that does not ----------
+# Each test below failed before its fix. The two torn-line tests hold until slice 1.6 adds its narrow repair.
+
+
+def test_append_refuses_a_chain_whose_last_entry_was_edited(chain):
+    # An append read the last line's hash and seq without checking them, so it chained a new entry onto an edit.
+    lines = _lines(chain)
+    lines[3] = lines[3].replace('"n": 3', '"n": 9')
+    chain.write_text("\n".join(lines) + "\n")
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="entry 3 was changed after it was written"):
+        audit.append("lab-001", "call", {"n": 4})
+    assert chain.read_bytes() == before
+
+
+def test_append_refuses_a_torn_last_line(chain):
+    # A write cut short left half a line; the next append raised JSONDecodeError, which the command line does not catch.
+    with chain.open("a") as fh:
+        fh.write('{"seq": 4, "kind": "ca')
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="the chain's last line, line 5, is cut short: it has no newline"):
+        audit.append("lab-001", "call", {"n": 4})
+    assert chain.read_bytes() == before
+
+
+def test_append_refuses_a_chain_with_a_line_missing(chain):
+    # With a whole line gone the append still wrote, numbering on from the last line it found.
+    lines = _lines(chain)
+    del lines[1]
+    chain.write_text("\n".join(lines) + "\n")
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="line 3 has seq 3, expected 2"):
+        audit.append("lab-001", "call", {"n": 4})
+    assert chain.read_bytes() == before
+
+
+def test_append_refuses_a_last_line_with_no_newline(chain):
+    # A whole entry whose newline never reached the disk took the next entry onto the same line, breaking both.
+    chain.write_text(chain.read_text().removesuffix("\n"))
+    before = chain.read_bytes()
+    with pytest.raises(audit.AuditError, match="the chain's last line, line 4, is cut short: it has no newline"):
+        audit.append("lab-001", "call", {"n": 4}, check=lambda entries: None)
+    with pytest.raises(audit.AuditError, match="is cut short"):
+        audit.append("lab-001", "call", {"n": 4})
+    assert chain.read_bytes() == before
+
+
+def test_entries_reads_only_a_chain_that_verifies(chain):
+    # The verified read security code uses; audit.read stays the unverified one for display and tests.
+    assert [e["data"]["n"] for e in audit.entries("lab-001")] == [0, 1, 2, 3]
+    assert audit.entries("nothing-here") == []
+    lines = _lines(chain)
+    lines[1] = lines[1].replace('"n": 1', '"n": 9')
+    chain.write_text("\n".join(lines) + "\n")
+    with pytest.raises(audit.AuditError, match="entry 1 was changed"):
+        audit.entries("lab-001")
+
+
 # --- halt ----------------------------------------------------------------------
 
 
@@ -407,6 +465,23 @@ def test_a_broken_chain_still_halts_on_the_configured_daemons(home, real_stop_co
     assert here.state == there.state == "killed"
     gap = audit.read("lab-001")[-1]["data"]
     assert gap["chain_verified"] is False and "entry 1 was changed after it was written" in gap["reason"]
+
+
+def test_a_halt_on_a_chain_with_a_torn_tail_still_kills_and_exits_1(home, real_stop_containers, monkeypatch, capsys):
+    # Decision D14 (holds until slice 1.6's repair): a halt writes on top of a last line that parses but
+    # does not verify, and records nothing on a torn one. It still kills, exits 1 and says why in the chain's words;
+    # it said only that json could not decode the line.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    path = audit.chain_path("lab-001")
+    with path.open("a") as fh:
+        fh.write('{"seq": 1, "kind": "ca')
+    before = path.read_bytes()
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert here.state == there.state == "killed" and audit.halted("lab-001")
+    assert "INCOMPLETE: the halt could not be recorded in the audit chain: the chain's last line, line 2, is cut short: it has no newline" in capsys.readouterr().err
+    assert path.read_bytes() == before
 
 
 def test_a_hostile_daemons_ps_output_never_becomes_a_flag(home, real_stop_containers, real_drop_all, monkeypatch):
