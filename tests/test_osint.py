@@ -862,6 +862,9 @@ def test_every_lookup_hands_the_gate_the_port_its_guard_opens(signed, box, monke
     assert all("egress_port" not in q for q in entries(osint.QUERY))
 
 
+# Each test below pins behavior this slice must keep.
+
+
 def test_a_caller_cannot_choose_the_port_of_an_osint_call(signed, box):
     # The harness fills the port from the catalog; a call that brings its own is refused before anything else.
     with pytest.raises(osint.OsintError, match="'egress_port' is not one of them"):
