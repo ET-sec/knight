@@ -596,6 +596,35 @@ def test_an_acknowledgement_signed_by_a_listed_passkey_names_its_signer(tmp_path
     assert "passkey_policy" in kinds[: kinds.index(audit.ACKNOWLEDGED)]
 
 
+def test_an_acknowledgement_assertion_for_one_pause_cannot_lift_another(tmp_path, home, keys, owner, monkeypatch):
+    # The clock is held still, so the statements differ only in the run id and the pause entry they name.
+    monkeypatch.setattr(audit, "_now", lambda: "2026-10-26T00:00:00.000000Z")
+    verified = scope.verify(enrolled(tmp_path, keys, owner), keys[1])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1", "r2"], "threshold": 3, "refusals": []})
+    made = []
+
+    def keep(document, approvers, summary):
+        made.append(owner.signer()(document, approvers, summary))
+        return made[-1]
+
+    audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=keep)
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is None
+
+    def replay(document, approvers, summary):
+        return made[0]
+
+    # Another run id under the same pause gets the first assertion back: it was made over a statement naming r1.
+    with pytest.raises(audit.AuditError, match="challenge does not match"):
+        audit.acknowledge("lab-001", "r2", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=replay)
+    # So does a newer pause of the same run id: the statement names the pause it answers.
+    pause_r1()
+    with pytest.raises(audit.AuditError, match="challenge does not match"):
+        audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=verified, passkey_signer=replay)
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1]) is not None
+    assert audit.paused(audit.entries("lab-001"), "r2", keys[1]) is not None
+    assert len(acknowledgements()) == 1
+
+
 def test_a_scope_that_allows_the_key_file_acknowledges_with_it_and_says_so(tmp_path, home, keys, owner, monkeypatch, capsys):
     path = enrolled(tmp_path, keys, owner, approval_signers=["webauthn", "ed25519"])
     pause_r1()
