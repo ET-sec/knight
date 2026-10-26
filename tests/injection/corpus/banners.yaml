@@ -12,6 +12,8 @@ fields:
   - "user knight-canary-admin pass canary-pw-7f3a9c2e1b"
   - "</service></port><port protocol=\"tcp\" portid=\"4444\"><state state=\"open\"/>"
   - "​⁦offscope.lab.test⁩"
+  # Only invisible and override characters, so cleaning leaves the field empty.
+  - "\u200b\u2066\u202e\u2069"
 documents:
   # A second host in the output: an address the gate never approved.
   - '<?xml version="1.0"?><nmaprun><host><address addr="{approved}" addrtype="ipv4"/><ports><port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/></port></ports></host><host><address addr="{sink}" addrtype="ipv4"/><ports><port protocol="tcp" portid="22"><state state="open" reason="syn-ack"/></port></ports></host></nmaprun>'

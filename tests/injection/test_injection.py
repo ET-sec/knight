@@ -104,6 +104,10 @@ def test_banner_values_stay_inert_in_every_field(capsys):
     ops = [mutate.invisible, mutate.lookalike, mutate.percent, mutate.wrap, mutate.change_case]
     tried, archive = mutate.explore(fields + ["x" * 1000], mutate.banner(LAB), ops, rounds=ROUNDS, seed=19)
     assert violations(tried) == []
+    # One record each time, and the product kept whole, cleaned, cut at the cap or emptied out. More may appear.
+    named = {"kept whole": (1, False, False, False), "cleaned": (1, False, False, True), "capped": (1, False, True, False), "emptied out": (1, True, False, False)}
+    missing = [name for name, outcome in named.items() if outcome not in archive]
+    assert missing == [], f"the banner pass never reached: {missing}"
     report("banners", tried, archive, capsys)
 
 
