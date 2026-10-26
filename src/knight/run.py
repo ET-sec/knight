@@ -214,7 +214,8 @@ def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tupl
     return (
         f"run {run_id} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
         f"acknowledged it; read the reasons with knight audit attempts {engagement}, then run "
-        f"knight audit acknowledge {engagement} --run-id {run_id}, or start a new run",
+        f"knight audit acknowledge {engagement} --run-id {run_id} --scope <scope file> --key <operator private key> "
+        f"--pub <operator public key>, or start a new run",
         True,
     )
 

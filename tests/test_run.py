@@ -800,6 +800,22 @@ def test_a_paused_run_id_is_refused_in_a_new_process_until_acknowledged(verified
     assert run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2]).status == "refused"
 
 
+def test_the_acknowledge_command_a_paused_run_names_runs_as_printed_and_lifts_the_pause(verified, home, docker, capsys):
+    # Failed before its fix: the refusal named the command without --scope, --key and --pub,
+    # which the command requires, so the line an operator copied ended in a usage error. The command is taken from the
+    # refusal here, its placeholders filled in, and run as printed.
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    reason = run.execute(dict(SCAN), verified[0], verified[2]).reasons[0]
+    command = reason.split("then run knight ", 1)[1].split(", or start a new run", 1)[0]
+    filled = {"<scope file>": str(verified[3]), "<operator private key>": str(verified[1]), "<operator public key>": str(verified[2])}
+    for placeholder, value in filled.items():
+        assert placeholder in command
+        command = command.replace(placeholder, value)
+    assert cli.main(command.split()) == 0
+    assert "acknowledged the pause of run r1" in capsys.readouterr().out
+    assert audit.paused(audit.entries("lab-001"), "r1", verified[2]) is None
+
+
 @needs_opa
 def test_a_refusal_the_whole_run_shares_is_marked_run_wide(verified, home, docker, tmp_path):
     late = dict(verified[0], window={"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T00:00:00Z"})
