@@ -648,8 +648,9 @@ def _never_auto_crtsh() -> dict[str, Any]:
 def disagreement_cases() -> list[dict[str, Any]]:
     """At least one case per class R1 to R7 (docs): an OSINT call the gate at 6404559 got wrong.
 
-    Only R2 carries the port the guard opens: the gate at 6404559 refused any egress_port on an OSINT call, and that
-    reason would hide the class of every other case. So the corrected verdict of R1 and R3 to R7 also names the port.
+    Every case carries the port the guard opens, so each corrected verdict holds its class's reason alone. The gate at
+    6404559 refused any egress_port on an OSINT call, so its recorded verdict on every case also holds that refusal
+    beside allow: the R2 class, which the two R2 cases show by itself.
     """
     sc = osint_scope()
 
@@ -660,17 +661,20 @@ def disagreement_cases() -> list[dict[str, Any]]:
 
     letter = copy.deepcopy(sc["authorization"])
     letter.update({"mode": "letter", "letter_sha256": "ef" * 32})
+    def lookup(**change: Any) -> dict[str, Any]:
+        return _lookup(egress_port=443, **change)
+
     return [
-        {"class": "R1", "input": _lookup(), "scope": scope(), "now_ns": NOW_NS, "tools": _never_auto_crtsh()},
-        {"class": "R2", "input": _lookup(egress_port=443), "scope": scope(), "now_ns": NOW_NS},
-        {"class": "R2", "input": _lookup(egress_port=443, destination_address=PUBLIC_V6), "scope": scope(), "now_ns": NOW_NS},
-        {"class": "R3", "input": _lookup(resolved_address=PUBLIC_V6), "scope": scope(authorization=letter), "now_ns": NOW_NS},
-        {"class": "R4", "input": _lookup(resolved_address="crt.sh"), "scope": scope(), "now_ns": NOW_NS},
-        {"class": "R5", "input": _lookup(), "scope": scope(targets=[*sc["targets"], "jüice-shop.lab.test"]), "now_ns": NOW_NS},
-        {"class": "R6", "input": _lookup(resolved_address=PUBLIC_V4), "scope": scope(flagged_decoys=[PUBLIC_V4]), "now_ns": NOW_NS},
-        {"class": "R7", "input": _lookup(resolved_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
-        {"class": "R7", "input": _lookup(destination_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
-        {"class": "R7", "input": _lookup(destination_address=PUBLIC_V6), "scope": scope(flagged_decoys=["edge"], resolved={"edge": [PUBLIC_V6]}), "now_ns": NOW_NS},
+        {"class": "R1", "input": lookup(), "scope": scope(), "now_ns": NOW_NS, "tools": _never_auto_crtsh()},
+        {"class": "R2", "input": lookup(), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R2", "input": lookup(destination_address=PUBLIC_V6), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R3", "input": lookup(resolved_address=PUBLIC_V6), "scope": scope(authorization=letter), "now_ns": NOW_NS},
+        {"class": "R4", "input": lookup(resolved_address="crt.sh"), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R5", "input": lookup(), "scope": scope(targets=[*sc["targets"], "jüice-shop.lab.test"]), "now_ns": NOW_NS},
+        {"class": "R6", "input": lookup(resolved_address=PUBLIC_V4), "scope": scope(flagged_decoys=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": lookup(resolved_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": lookup(destination_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": lookup(destination_address=PUBLIC_V6), "scope": scope(flagged_decoys=["edge"], resolved={"edge": [PUBLIC_V6]}), "now_ns": NOW_NS},
     ]
 
 

@@ -496,6 +496,36 @@ def fixture() -> dict[str, Any]:
     return json.loads(generator.FIXTURE.read_text(encoding="utf-8"))
 
 
+_RESOLVED = 'an OSINT call to "crt.sh" carries the address it reaches as destination_address, never resolved_address; remove resolved_address'
+
+# What the gate must answer on each case of generator.disagreement_cases, written by hand from the fix and not from
+# any gate's output, so a gate that lost a class's check cannot record its own answer as correct: the class, the
+# one reason (none for R2, which is allowed), and whether the OSINT lane stops.
+CORRECTED: list[tuple[str, list[str], bool]] = [
+    ("R1", ['"crtsh" has never-auto effects ["credential_use"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope'], False),
+    ("R2", [], False),
+    ("R2", [], False),
+    ("R3", [_RESOLVED], False),
+    ("R4", [_RESOLVED], False),
+    ("R5", ['scope target "jüice-shop.lab.test" is not ASCII; write an internationalized name in its xn-- form'], False),
+    ("R6", [_RESOLVED], False),
+    ("R7", [_RESOLVED], False),
+    ("R7", [f'destination address "{generator.PUBLIC_V4}" of "crt.sh" is excluded in the scope'], False),
+    ("R7", [f'destination address "{generator.PUBLIC_V6}" of "crt.sh" is flagged as a decoy in the scope, so the OSINT lane stops'], True),
+]
+
+
+def corrected_gaps(classes: list[str], answers: list[dict[str, Any]]) -> list[str]:
+    """Where the answers differ from the hand-written CORRECTED verdicts."""
+    assert classes == [c for c, _, _ in CORRECTED]
+    gaps = []
+    for (cls, deny, stops), v in zip(CORRECTED, answers, strict=True):
+        want = {"allow": deny == [], "deny": deny, "stop_lane": stops}
+        if v != want:
+            gaps.append(f"{cls}: the gate answers {json.dumps(v)}, the fix calls for {json.dumps(want)}")
+    return gaps
+
+
 @needs_opa
 def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
     doc = fixture()
@@ -505,6 +535,8 @@ def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
     cases = [{k: v for k, v in c.items() if k not in ("recorded", "corrected")} for c in doc["cases"]]
     assert cases == generator.disagreement_cases()
     now = generator.answer(GATE, CATALOG, cases)
+    assert not corrected_gaps([c["class"] for c in cases], now)
+    assert not corrected_gaps([c["class"] for c in cases], [c["corrected"] for c in doc["cases"]])
     for c, v in zip(doc["cases"], now, strict=True):
         assert v == c["corrected"], c["class"]
         assert v["allow"] == (v["deny"] == []), c["class"]
@@ -521,6 +553,32 @@ def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path, monkeyp
     gate_file, catalog_dir = old
     assert generator.blob_sha(gate_file.read_bytes()) == generator.OLD_BLOB
     assert generator.blob_sha((catalog_dir / "tools.yaml").read_bytes()) == generator.OLD_CATALOG_BLOB
+
+
+# A gate that lost one class's check, and the class that must then disagree with CORRECTED.
+LOST_CLASS_CHECKS: dict[str, tuple[Patch, str]] = {
+    "resolved_address read on a lookup": (
+        drop_between(['\tnot "target" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"]),
+        "R6",
+    ),
+    "a non-ASCII scope target passes a lookup": (
+        drop_between(['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"], ["\tosint_sound"]),
+        "R5",
+    ),
+    "a decoy destination address never stops the lane": (
+        drop_once(["stop_lane if {", "\tosint_call", "\taddress_is_decoy(destination_address)", "}"]),
+        "R7",
+    ),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("lost", sorted(LOST_CLASS_CHECKS))
+def test_the_hand_written_verdicts_catch_a_gate_that_lost_a_class_check(lost: str, tmp_path: Path) -> None:
+    patch, cls = LOST_CLASS_CHECKS[lost]
+    cases = generator.disagreement_cases()
+    gaps = corrected_gaps([c["class"] for c in cases], generator.answer(patched_gate(tmp_path, patch), CATALOG, cases))
+    assert any(g.startswith(f"{cls}:") for g in gaps), f"a gate where {lost} still matches every hand-written verdict"
 
 
 @needs_opa

@@ -13,7 +13,8 @@
     "tool": "crtsh",
     "subject_kind": "domain",
     "subject": "example.com",
-    "destination": "crt.sh"
+    "destination": "crt.sh",
+    "egress_port": 443
    },
    "scope": {
     "engagement": "lab-001",
@@ -114,15 +115,15 @@
    "recorded": {
     "allow": true,
     "deny": [
-     "\"crtsh\" has never-auto effects [\"credential_use\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope"
+     "\"crtsh\" has never-auto effects [\"credential_use\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope",
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
     ],
     "stop_lane": false
    },
    "corrected": {
     "allow": false,
     "deny": [
-     "\"crtsh\" has never-auto effects [\"credential_use\"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "\"crtsh\" has never-auto effects [\"credential_use\"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope"
     ],
     "stop_lane": false
    }
@@ -314,6 +315,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "resolved_address": "2606:2800:220:1::1"
    },
    "scope": {
@@ -383,6 +385,7 @@
    "recorded": {
     "allow": true,
     "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one",
      "letter mode needs the address \"2606:2800:220:1::1\" to sit in an attested range: Knight has not checked it"
     ],
     "stop_lane": false
@@ -390,8 +393,7 @@
    "corrected": {
     "allow": false,
     "deny": [
-     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address"
     ],
     "stop_lane": false
    }
@@ -406,6 +408,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "resolved_address": "crt.sh"
    },
    "scope": {
@@ -474,6 +477,7 @@
    "recorded": {
     "allow": true,
     "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one",
      "resolved_address crt.sh is not an IP address"
     ],
     "stop_lane": false
@@ -481,8 +485,7 @@
    "corrected": {
     "allow": false,
     "deny": [
-     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address"
     ],
     "stop_lane": false
    }
@@ -496,7 +499,8 @@
     "tool": "crtsh",
     "subject_kind": "domain",
     "subject": "example.com",
-    "destination": "crt.sh"
+    "destination": "crt.sh",
+    "egress_port": 443
    },
    "scope": {
     "engagement": "lab-001",
@@ -565,6 +569,7 @@
    "recorded": {
     "allow": true,
     "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one",
      "scope target \"j\u00fcice-shop.lab.test\" is not ASCII; write an internationalized name in its xn-- form"
     ],
     "stop_lane": false
@@ -572,8 +577,7 @@
    "corrected": {
     "allow": false,
     "deny": [
-     "scope target \"j\u00fcice-shop.lab.test\" is not ASCII; write an internationalized name in its xn-- form",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "scope target \"j\u00fcice-shop.lab.test\" is not ASCII; write an internationalized name in its xn-- form"
     ],
     "stop_lane": false
    }
@@ -588,6 +592,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "resolved_address": "9.9.9.9"
    },
    "scope": {
@@ -657,14 +662,15 @@
    "now_ns": 1803902400000000000,
    "recorded": {
     "allow": true,
-    "deny": [],
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
     "stop_lane": true
    },
    "corrected": {
     "allow": false,
     "deny": [
-     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address"
     ],
     "stop_lane": false
    }
@@ -679,6 +685,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "resolved_address": "9.9.9.9"
    },
    "scope": {
@@ -748,14 +755,15 @@
    "now_ns": 1803902400000000000,
    "recorded": {
     "allow": true,
-    "deny": [],
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
     "stop_lane": false
    },
    "corrected": {
     "allow": false,
     "deny": [
-     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address"
     ],
     "stop_lane": false
    }
@@ -770,6 +778,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "destination_address": "9.9.9.9"
    },
    "scope": {
@@ -839,14 +848,15 @@
    "now_ns": 1803902400000000000,
    "recorded": {
     "allow": true,
-    "deny": [],
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
     "stop_lane": false
    },
    "corrected": {
     "allow": false,
     "deny": [
-     "destination address \"9.9.9.9\" of \"crt.sh\" is excluded in the scope",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "destination address \"9.9.9.9\" of \"crt.sh\" is excluded in the scope"
     ],
     "stop_lane": false
    }
@@ -861,6 +871,7 @@
     "subject_kind": "domain",
     "subject": "example.com",
     "destination": "crt.sh",
+    "egress_port": 443,
     "destination_address": "2606:2800:220:1::1"
    },
    "scope": {
@@ -935,14 +946,15 @@
    "now_ns": 1803902400000000000,
    "recorded": {
     "allow": true,
-    "deny": [],
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
     "stop_lane": false
    },
    "corrected": {
     "allow": false,
     "deny": [
-     "destination address \"2606:2800:220:1::1\" of \"crt.sh\" is flagged as a decoy in the scope, so the OSINT lane stops",
-     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+     "destination address \"2606:2800:220:1::1\" of \"crt.sh\" is flagged as a decoy in the scope, so the OSINT lane stops"
     ],
     "stop_lane": true
    }
