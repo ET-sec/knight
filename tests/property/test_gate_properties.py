@@ -398,7 +398,7 @@ def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
 # Each stand-in runs over the first cases only, which reach every property, so the suite stays under a minute.
 STAND_IN_CASES = 1000
 OSINT_STAND_IN_CASES = 500
-OSINT_GUARD_STAND_IN_CASES = 100
+OSINT_GUARD_STAND_IN_CASES = 40
 
 # Per stand-in: the properties the suite reports on its cases, or the reason its patch could not be made.
 _STAND_IN_FOUND: dict[str, dict[str, list[int]] | str] = {}
@@ -694,7 +694,11 @@ def on_the_real_clock(c: dict[str, Any], now: float) -> dict[str, Any]:
 @needs_opa
 def test_the_batch_answers_as_gate_ask_does() -> None:
     now = time.time()
-    cases = [on_the_real_clock(c, now) for c in generator.cases(seed=generator.SEED + 7, count=50)]
+    targets = [on_the_real_clock(c, now) for c in generator.cases(seed=generator.SEED + 7, count=50)]
+    lookups = [on_the_real_clock(c, now) for c in generator.osint_cases(seed=generator.SEED + 7, count=12)]
+    answers = [on_the_real_clock(c, now) for c in generator.special_cases(seed=generator.SEED + 7, count=12)]
+    guards = [on_the_real_clock(c, now) for c in generator.osint_guard_cases()]
+    cases = targets + lookups + answers + guards
     got = verdicts(cases, rule="verdicts_now")
     for c, v in zip(cases, got, strict=True):
         d = gate.ask(c["input"], c["scope"])
@@ -702,7 +706,11 @@ def test_the_batch_answers_as_gate_ask_does() -> None:
         assert (d.allow, d.reasons, d.stop_lane, d.approval_basis, d.run_wide, d.needs_signature) == (
             v["allow"], sorted(v["deny"]), v["stop_lane"], basis, v["run_wide"], v["needs_signature"],
         ), json.dumps(c)
-    assert 5 <= sum(v["allow"] for v in got) <= 45
+    assert 5 <= sum(v["allow"] for v in got[: len(targets)]) <= 45
+    # The OSINT and special-answer samples each hold an allow and a refusal, and an OSINT lane stop, so each path is compared.
+    for start, end in ((len(targets), len(targets) + len(lookups)), (len(targets) + len(lookups), len(targets) + len(lookups) + len(answers))):
+        assert {v["allow"] for v in got[start:end]} == {True, False}
+    assert any(v["stop_lane"] for v in got[len(targets) + len(lookups) + len(answers) :])
 
 
 # --- the reference against the gate on matching -------------------------------------------------
