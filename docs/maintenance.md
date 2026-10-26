@@ -118,7 +118,7 @@ Every job below is in `.github/workflows/ci.yml`, except the daily tool freshnes
 | Every pull request | Every line of the gate covered by a test (`--coverage --threshold 100`) | `policy` |
 | Every pull request | Python unit tests (`python -m pytest -q`) | `policy` |
 | Every pull request | Live tests against the bundled lab, including the M1 exit test (`KNIGHT_LAB_TESTS=1`). Each live test runs under an engagement id of its own, since a halt or a lane stop kills every container of its engagement on the whole Docker host; a session that runs them holds an exclusive lock at `/tmp/knight-lab-tests-<uid>.lock`, one fixed path whatever `TMPDIR` says, so two sessions on one machine take turns; and the test that takes the lab down runs last and skips while another run's tools are attached (`tests/livelab.py`) | `lab` |
-| Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA | `repo-checks` (`scripts/check_repo.py`) |
+| Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA; it reads only files git tracks (`scripts/tracked.py`) | `repo-checks` (`scripts/check_repo.py`) |
 | Every pull request | Secrets in the full git history | `secrets` (gitleaks) |
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
 | Weekly | Tools and bundled authorization data past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |

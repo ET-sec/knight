@@ -5,6 +5,7 @@ import importlib.util
 import shutil
 from pathlib import Path
 
+import gitrepo
 import pytest
 import yaml
 
@@ -20,6 +21,8 @@ def check(tmp_path, monkeypatch):
     (tmp_path / "osint").mkdir()
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -83,6 +86,7 @@ def test_a_planned_profile_needs_no_file_and_may_not_have_one(check):
     assert check() == []
     assert any("zap profile active has no file profiles/web/zap.active.yaml" in e for e in check(lambda t: t["zap"].pop("planned_profiles")))
     (check.root / "profiles" / "web" / "zap.active.yaml").write_text("class: exploit\ncatalog_profile: active\n")
+    gitrepo.stage(check.root, "profiles/web/zap.active.yaml")
     assert any("zap profile active is planned but profiles/web/zap.active.yaml exists" in e for e in check())
 
 

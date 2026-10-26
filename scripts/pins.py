@@ -17,9 +17,11 @@ What it reads, with no list to keep up to date:
 - the setup actions in SETUP_ACTIONS, which need a fixed `version`
 
 A new profile, a new build folder or a new compose service is picked up the
-day it lands. Tests and fixtures, dependency folders and hidden folders other
-than .github are skipped, so a fixture that is unpinned on purpose never
-reaches the real check.
+day it lands, once git tracks it: only the files git tracks are read
+(scripts/tracked.py), so a gitignored build copy is never a build folder.
+Tests and fixtures, dependency folders and hidden folders other than .github
+are skipped, so a fixture that is unpinned on purpose never reaches the real
+check.
 
 python scripts/pins.py           prints every pin
 python scripts/pins.py --json    the same as JSON
@@ -35,9 +37,13 @@ import re
 import shlex
 import sys
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tracked  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SKIP_DIRS = {"node_modules", "tests", "__pycache__", "site-packages"}
@@ -122,10 +128,12 @@ def _skipped(folder: str) -> bool:
 
 
 def _files(root: Path, match) -> list[Path]:
+    """The tracked files under `root` whose name `match` accepts, outside the skipped folders."""
     found = []
-    for here, folders, files in os.walk(root):
-        folders[:] = [f for f in folders if not _skipped(f)]
-        found += [Path(here) / f for f in files if match(f)]
+    for name in tracked.files(root):
+        parts = PurePosixPath(name).parts
+        if match(parts[-1]) and not any(_skipped(f) for f in parts[:-1]):
+            found.append(root / name)
     return sorted(found)
 
 
@@ -139,7 +147,7 @@ def _line_of(text: str, needle: str, after: int = 0) -> int:
 
 def profile_pins(root: Path) -> list[Pin]:
     pins = []
-    for path in sorted((root / "profiles").glob("*/*.yaml")):
+    for path in [root / n for n in tracked.matching(root, "profiles/*/*.yaml")]:
         text = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
         if not isinstance(doc, dict) or "image" not in doc:
@@ -377,7 +385,7 @@ def download_pins(rel: str, text: str, at: int, run: str, env: dict) -> tuple[li
 
 def workflow_pins(root: Path) -> list[Pin]:
     pins = []
-    for path in sorted((root / ".github/workflows").glob("*.y*ml")):
+    for path in [root / n for n in tracked.matching(root, ".github/workflows/*.y*ml")]:
         text = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(text) or {}
         rel = str(path.relative_to(root))

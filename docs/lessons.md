@@ -189,6 +189,8 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 ### Repository
 
+**S2. Repo checks that read gitignored output (2026-10-24, quality gates).** `pip install .` copies the lab, the profiles and the configs into `build/lib/knight/_resources`, which git ignores. The repo checks walked the disk, so they read that copy as if it were the repository: `scripts/pins.py` took the copied lab folders for build folders Dependabot does not watch, the link check followed the copied `lab/lure/README.md` and reported its links as broken, and the Docker call check would have flagged a copied module. The same walk read a Mac `.DS_Store` beside the authorization data and passed a link to a file nobody had committed. Now every check lists files through `scripts/tracked.py`, which asks git on each call for the files it tracks and fails closed when git cannot answer; a new doc or diagram source is checked once it is staged. Lesson: a check of the repository reads what the repository holds, which is what git tracks, never what happens to sit in the folder. Tests: `test_a_gitignored_build_copy_is_neither_a_build_folder_nor_a_dependabot_gap` in `tests/test_pins.py`, `test_a_markdown_file_git_does_not_track_is_not_read_for_facts` in `tests/test_facts.py`, and the six tests in `tests/test_check_repo_tracked.py` that this change made pass.
+
 **S1. A public IP address in a test (2026-10-13, M1, caught before commit).** The pre-commit secret scan flagged a public IP address in a test. Tests now use private and documentation ranges (RFC 1918, RFC 5737) and lab names only, and the `public-ipv4` rule in `.gitleaks.toml` enforces it.
 
 ## Why things look the way they do

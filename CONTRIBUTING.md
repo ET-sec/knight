@@ -35,6 +35,8 @@ python3 scripts/check_repo.py
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 
+The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or diagram source before you run `scripts/check_repo.py` or `scripts/check_repo.py --record-renders`; until then neither sees it.
+
 Pull requests need five<!--fact:required_checks--> green continuous integration (CI) checks (policy, repo-checks, secrets, workflow-audit, lab) and are merged by rebase so `main` stays linear.
 
 ## Writing style

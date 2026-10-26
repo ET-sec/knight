@@ -11,6 +11,7 @@ which watches every command a call sends.
 import importlib.util
 from pathlib import Path
 
+import gitrepo
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -27,11 +28,13 @@ def load():
 def check(tmp_path, monkeypatch):
     mod = load()
     monkeypatch.setattr(mod, "ROOT", tmp_path)
+    gitrepo.init(tmp_path)
     (tmp_path / "src" / "knight").mkdir(parents=True)
 
     def run(files: dict[str, str]) -> list[str]:
         for name, text in files.items():
             (tmp_path / "src" / "knight" / name).write_text(text)
+            gitrepo.stage(tmp_path, f"src/knight/{name}")
         errors: list[str] = []
         mod.check_docker_calls(errors)
         return errors

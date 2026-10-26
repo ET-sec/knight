@@ -5,6 +5,7 @@ import importlib.util
 import shutil
 from pathlib import Path
 
+import gitrepo
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -31,6 +32,8 @@ class Calendar:
 def check(tmp_path, monkeypatch):
     shutil.copytree(REPO / "config" / "authorization", tmp_path / "config" / "authorization")
     shutil.copytree(REPO / "catalog", tmp_path / "catalog")
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, ".")
     spec = importlib.util.spec_from_file_location("check_repo_under_test", REPO / "scripts" / "check_repo.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -44,6 +47,7 @@ def check(tmp_path, monkeypatch):
         return errors, warnings
 
     run.data = tmp_path / "config" / "authorization"
+    run.root = tmp_path
     return run
 
 
@@ -61,6 +65,7 @@ def test_a_changed_file_fails(check):
 def test_a_missing_or_unlisted_file_fails(check):
     (check.data / "rdap-ipv6.json").unlink()
     (check.data / "extra.txt").write_text("x")
+    gitrepo.stage(check.root, "config/authorization/extra.txt")  # tracked, so the check reads it, and still unlisted
     errors, _ = check()
     assert "config/authorization/sources.toml: [rdap_ipv6] names rdap-ipv6.json, which does not exist" in errors
     assert "config/authorization/extra.txt: not listed in config/authorization/sources.toml" in errors

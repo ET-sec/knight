@@ -5,6 +5,7 @@ import importlib.util
 import textwrap
 from pathlib import Path
 
+import gitrepo
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -39,6 +40,7 @@ facts:
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
+    gitrepo.init(tmp_path)
     (tmp_path / "src").mkdir()
     (tmp_path / "src/a.py").write_text(
         "from datetime import timedelta\nTTL = 10\nCAP = 64 * 1024 * 1024\n"
@@ -57,6 +59,7 @@ def repo(tmp_path, monkeypatch):
     monkeypatch.setattr(facts, "ROOT", tmp_path)
     monkeypatch.setattr(facts, "REGISTRY", tmp_path / "facts.yaml")
     monkeypatch.setattr(facts, "INDEX_FILE", tmp_path / "docs/maintenance.md")
+    gitrepo.stage(tmp_path, ".")
     facts.run(fix=True)  # fill the index
     return tmp_path
 
@@ -64,6 +67,7 @@ def repo(tmp_path, monkeypatch):
 def write(repo: Path, text: str) -> Path:
     p = repo / "README.md"
     p.write_text(textwrap.dedent(text))
+    gitrepo.stage(repo, "README.md")
     return p
 
 
@@ -86,6 +90,12 @@ def test_a_marked_copy_that_disagrees_fails_and_names_the_source(repo):
     write(repo, "It expires after 12<!--fact:ttl--> minutes.\n")
     errors = facts.run()
     assert errors == ["README.md:1: says 12 for ttl, `src/a.py` `TTL` holds 10"]
+
+
+def test_a_markdown_file_git_does_not_track_is_not_read_for_facts(repo):
+    # Failed before its fix: prose_files listed untracked files too, so a draft nobody had added failed the check.
+    (repo / "draft.md").write_text("It expires after 12<!--fact:ttl--> minutes.\n")
+    assert facts.run() == []
 
 
 def test_write_rewrites_every_marked_copy_keeping_case_and_commas(repo):

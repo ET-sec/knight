@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import gitrepo
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -29,10 +30,13 @@ pins = load("pins")
 def tree(tmp_path):
     root = tmp_path / "repo"
     shutil.copytree(FIXTURE, root)
-    # Folders the walk must skip: dependencies, virtual environments and tests. Made here, since git ignores two of them.
+    # Folders the walk must skip: dependencies, virtual environments and tests. Made here, since git ignores two of them,
+    # and tracked, so the skip and not git keeps them out.
     for skip in ("node_modules/pkg", ".venv/lib", "tests/inner"):
         (root / skip).mkdir(parents=True)
         (root / skip / "Dockerfile").write_text("FROM example/ignored:latest\n")
+    gitrepo.init(root)
+    gitrepo.stage(root, ".")
     return root
 
 
@@ -128,10 +132,12 @@ def test_a_release_tag_with_a_word_before_its_version_is_a_fixed_version():
 
 
 def test_a_bare_arg_in_a_stage_keeps_the_global_default(tmp_path):
+    gitrepo.init(tmp_path)
     (tmp_path / "b").mkdir()
     (tmp_path / "b" / "Dockerfile").write_text(
         f"ARG BASE=example/base:1.0.0@{D1}\nFROM ${{BASE}} AS one\nARG BASE\nCOPY --from=${{BASE}} /a /a\n"
         f"ARG OTHER=example/loose:1\nFROM ${{BASE}}\n")
+    gitrepo.stage(tmp_path, "b/Dockerfile")
     got = [(p.line, p.ref, p.pinned) for p in pins.discover(tmp_path)]
     assert got == [(2, f"example/base:1.0.0@{D1}", True), (4, f"example/base:1.0.0@{D1}", True),
                    (6, f"example/base:1.0.0@{D1}", True)]
@@ -146,6 +152,7 @@ def test_only_images_a_build_starts_from_or_copies_are_base_images(tree):
 
 def test_an_image_that_also_runs_directly_is_not_only_a_base(tree):
     (tree / "profiles" / "scout" / "golang.yaml").write_text(f"tool: go\nimage: golang:1.25-bookworm@{D2}\n")
+    gitrepo.stage(tree, "profiles/scout/golang.yaml")
     row = next(p for p in pins.grouped(pins.discover(tree)) if p.repository == "library/golang")
     assert row.base is False
     only_base = next(p for p in pins.grouped(pins.discover(tree)) if p.repository == "example/stage")
@@ -160,6 +167,7 @@ def test_every_build_file_is_found_outside_skipped_folders(tree):
 def test_a_new_profile_is_picked_up_with_no_edits(tree):
     (tree / "profiles" / "osint").mkdir()
     (tree / "profiles" / "osint" / "new.yaml").write_text("tool: new\nimage: example/new:0.1.0\n")
+    gitrepo.stage(tree, "profiles/osint/new.yaml")
     new = [p for p in pins.discover(tree) if p.file == "profiles/osint/new.yaml"]
     assert [(p.name, p.pinned) for p in new] == [("new", False)]
 
@@ -167,6 +175,7 @@ def test_a_new_profile_is_picked_up_with_no_edits(tree):
 def test_a_new_build_folder_is_picked_up_with_no_edits(tree):
     (tree / "zap").mkdir()
     (tree / "zap" / "Dockerfile").write_text(f"FROM ghcr.io/zaproxy/zaproxy:2.17.0@{D1}\n")
+    gitrepo.stage(tree, "zap/Dockerfile")
     new = [p for p in pins.discover(tree) if p.file == "zap/Dockerfile"]
     assert [(p.registry, p.repository, p.tag, p.digest, p.pinned) for p in new] == [
         ("ghcr.io", "zaproxy/zaproxy", "2.17.0", D1, True)]
@@ -194,6 +203,7 @@ def test_a_digest_with_no_tag_is_not_a_pin():
 def test_pins_written_twice_collapse_into_one_row(tree):
     (tree / "lure").mkdir()
     (tree / "lure" / "Dockerfile").write_text(f"FROM golang:1.25-bookworm@{D2}\n")
+    gitrepo.stage(tree, "lure/Dockerfile")
     rows = [p for p in pins.grouped(pins.discover(tree)) if p.repository == "library/golang"]
     assert len(rows) == 1
     assert rows[0].used_in == ["app/Dockerfile:2", "lure/Dockerfile:1"]
@@ -206,7 +216,7 @@ def test_the_real_repository_has_no_unpinned_image():
 
 def test_the_command_line_check_fails_on_an_unpinned_tree(tree):
     run = subprocess.run([sys.executable, str(REPO / "scripts" / "pins.py"), "--root", str(tree), "--check"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, check=False)
     assert run.returncode == 1
     assert "profiles/web/tag_only.yaml:3: ghcr.io/example/loose:2.0.0 is not pinned by digest" in run.stderr
 
@@ -215,6 +225,8 @@ def test_check_repo_fails_on_a_profile_image_without_a_digest(tmp_path, monkeypa
     check_repo = load("check_repo")
     root = tmp_path / "repo"
     shutil.copytree(REPO / "profiles", root / "profiles")
+    gitrepo.init(root)
+    gitrepo.stage(root, "profiles")
     monkeypatch.setattr(check_repo, "ROOT", root)
     errors = []
     check_repo.check_pins(errors)
@@ -232,9 +244,10 @@ def test_check_repo_fails_on_a_profile_image_without_a_digest(tmp_path, monkeypa
 
 def test_check_repo_fails_on_a_digest_only_image(tmp_path, monkeypatch):
     check_repo = load("check_repo")
-    root = tmp_path / "repo"
+    root = gitrepo.init(tmp_path / "repo")
     (root / "profiles" / "scout").mkdir(parents=True)
     (root / "profiles" / "scout" / "x.yaml").write_text(f"tool: x\nimage: example/x@{D1}\n")
+    gitrepo.stage(root, "profiles/scout/x.yaml")
     monkeypatch.setattr(check_repo, "ROOT", root)
     errors = []
     check_repo.check_pins(errors)
@@ -247,12 +260,15 @@ def dependabot(root, *dirs):
     lines = ["version: 2", "updates:", "  - package-ecosystem: docker", "    directories:"]
     lines += [f"      - {d}" for d in dirs]
     (root / ".github" / "dependabot.yml").write_text("\n".join(lines) + "\n")
+    gitrepo.stage(root, ".github/dependabot.yml")
 
 
 def test_a_build_folder_missing_from_dependabot_is_reported(tmp_path):
+    gitrepo.init(tmp_path)
     for folder in ("a", "b/c", "tests/fixtures/d"):
         (tmp_path / folder).mkdir(parents=True)
         (tmp_path / folder / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+        gitrepo.stage(tmp_path, f"{folder}/Dockerfile")
     dependabot(tmp_path, "/a")
     assert pins.dependabot_gaps(tmp_path) == [
         "b/c/Dockerfile: the folder /b/c is not under the docker entry's directories in .github/dependabot.yml, "
@@ -262,9 +278,25 @@ def test_a_build_folder_missing_from_dependabot_is_reported(tmp_path):
 
 
 def test_a_missing_dependabot_file_is_reported(tmp_path):
+    gitrepo.init(tmp_path)
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    gitrepo.stage(tmp_path, "a/Dockerfile")
     assert pins.dependabot_gaps(tmp_path) == [".github/dependabot.yml: missing, so no build folder gets base image bumps"]
+
+
+def test_a_gitignored_build_copy_is_neither_a_build_folder_nor_a_dependabot_gap(tmp_path):
+    # Failed before its fix: pip install . copies guard/ into build/lib/knight/_resources (setup.py), which .gitignore
+    # keeps out of the repository, and the walk on disk read the copy as a build folder Dependabot does not watch.
+    root = gitrepo.init(tmp_path / "repo")
+    (root / ".gitignore").write_text("build/\n")
+    for folder in ("guard", "build/lib/knight/_resources/guard"):
+        (root / folder).mkdir(parents=True)
+        (root / folder / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    gitrepo.stage(root, ".gitignore", "guard/Dockerfile")
+    dependabot(root, "/guard")
+    assert pins.build_files(root) == [("guard", "guard/Dockerfile")]
+    assert pins.dependabot_gaps(root) == []
 
 
 def test_the_real_repository_lists_every_build_folder_for_dependabot():
@@ -273,9 +305,10 @@ def test_the_real_repository_lists_every_build_folder_for_dependabot():
 
 def test_check_repo_fails_on_a_build_folder_dependabot_does_not_know(tmp_path, monkeypatch):
     check_repo = load("check_repo")
-    root = tmp_path / "repo"
+    root = gitrepo.init(tmp_path / "repo")
     (root / "newtool").mkdir(parents=True)
     (root / "newtool" / "Dockerfile").write_text(f"FROM example/x:1@{D1}\n")
+    gitrepo.stage(root, "newtool/Dockerfile")
     dependabot(root, "/other")
     monkeypatch.setattr(check_repo, "ROOT", root)
     errors = []

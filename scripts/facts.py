@@ -35,6 +35,10 @@ from pathlib import Path
 
 import yaml
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tracked  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = ROOT / "facts.yaml"
 INDEX_FILE = ROOT / "docs/maintenance.md"
@@ -45,7 +49,7 @@ MARKER = re.compile(r"<!--fact:([a-z0-9_]+)-->")
 LOOSE = re.compile(r"<!--\s*fact\s*:.*?-->", re.IGNORECASE | re.DOTALL)
 FENCE = re.compile(r"[ ]{0,3}(```|~~~)")
 # Prose that may carry markers: every Markdown file and diagram source git
-# knows about. Dated history keeps the values that were true at the time: the
+# tracks. Dated history keeps the values that were true at the time: the
 # research reports, the lessons log and the decision records.
 SKIP_PARTS = {"research", "decisions", "node_modules"}
 SKIP_FILES = {"docs/lessons.md"}
@@ -66,15 +70,9 @@ class FactError(Exception):
 
 
 def prose_files() -> list[Path]:
-    """Markdown files and diagram sources that git tracks or does not ignore."""
-    try:
-        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-                             cwd=ROOT, capture_output=True, text=True, timeout=60, check=True).stdout
-        names = [n for n in out.split("\0") if n]
-    except (OSError, subprocess.SubprocessError):
-        names = [rel(p) for p in ROOT.rglob("*")]
+    """Markdown files and diagram sources that git tracks; a new one is read once it is staged."""
     files = []
-    for n in sorted(set(names)):
+    for n in tracked.files(ROOT):
         if SKIP_PARTS & set(Path(n).parts) or n in SKIP_FILES or not (ROOT / n).is_file():
             continue
         if n.endswith(".md") or (n.startswith("docs/diagrams/src/") and n.endswith(".html")):
@@ -106,7 +104,7 @@ def _literal(node: ast.AST, file: str, name: str):
     if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return [_literal(e, file, name) for e in node.elts]
     if isinstance(node, ast.Dict) and None not in node.keys:
-        return {_literal(k, file, name): _literal(v, file, name) for k, v in zip(node.keys, node.values)}
+        return {_literal(k, file, name): _literal(v, file, name) for k, v in zip(node.keys, node.values, strict=True)}
     raise FactError(f"{file}: {name} is not a constant facts.py can read")
 
 
@@ -154,11 +152,11 @@ def walk(data, path: str, file: str):
 def count(what: str):
     if what == "policy_tests":
         return sum(len(re.findall(r"^test_", p.read_text(encoding="utf-8"), re.MULTILINE))
-                   for p in (ROOT / "policy").glob("*_test.rego"))
+                   for p in (ROOT / n for n in tracked.matching(ROOT, "policy/*_test.rego")))
     if what == "ci_jobs":
         return len(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"])
     if what == "profiles":
-        return len(list((ROOT / "profiles").glob("*/*.yaml")))
+        return len(tracked.matching(ROOT, "profiles/*/*.yaml"))
     catalog = yaml.safe_load((ROOT / "catalog/tools.yaml").read_text(encoding="utf-8"))["catalog"]
     tools = catalog["tools"]
     if what == "catalog_tools":
@@ -420,7 +418,7 @@ def check_ruleset() -> list[str]:
     """The required_checks fact assumes every ci.yml job is required on main."""
     jobs = ci_check_names(yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")))
     out = subprocess.run(["gh", "api", "repos/{owner}/{repo}/rules/branches/main"],
-                         capture_output=True, text=True, timeout=60, cwd=ROOT)
+                         capture_output=True, text=True, timeout=60, cwd=ROOT, check=False)
     if out.returncode:
         return [f"gh api failed: {out.stderr.strip()}"]
     required = {c["context"] for r in json.loads(out.stdout) if r["type"] == "required_status_checks"

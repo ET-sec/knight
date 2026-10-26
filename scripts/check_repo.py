@@ -31,13 +31,12 @@ from knight.schema import validate  # noqa: E402  the checker and the harness sh
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import facts  # noqa: E402
 import pins  # noqa: E402
+import tracked  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCS = [p for p in ROOT.rglob("*.md") if "node_modules" not in p.parts]
 DIAGRAMS = ROOT / "docs/diagrams"
 RENDERED = DIAGRAMS / ".rendered.json"
 SCHEMA = ROOT / "schemas/scope.schema.json"
-EXAMPLE_SCOPES = sorted((ROOT / "examples/scope").glob("*.yaml"))
 WINDOW_WARN_DAYS = 60
 
 # Writing rules for every Markdown file.
@@ -68,6 +67,25 @@ def rel(p: Path) -> str:
     return str(p.relative_to(ROOT))
 
 
+# Every check reads only the files git tracks (scripts/tracked.py), listed again on each call, so a build copy,
+# an editor's leftovers and an unstaged draft are never read. A new file is checked once it is staged.
+
+
+def under(folder: Path, pattern: str) -> list[Path]:
+    """The tracked files in `folder` that `pattern` matches as a whole path relative to it, sorted."""
+    base = folder.relative_to(ROOT).as_posix()
+    return [ROOT / n for n in tracked.matching(ROOT, f"{base}/{pattern}" if base != "." else pattern)]
+
+
+def docs() -> list[Path]:
+    """Every tracked Markdown file."""
+    return [ROOT / n for n in tracked.files(ROOT) if n.endswith(".md") and "node_modules" not in n.split("/")]
+
+
+def example_scopes() -> list[Path]:
+    return under(ROOT / "examples/scope", "*.yaml")
+
+
 def prose_lines(path: Path):
     """Yield (line number, text) outside fenced code blocks."""
     in_code = False
@@ -80,7 +98,7 @@ def prose_lines(path: Path):
 
 
 def check_writing(errors: list[str]) -> None:
-    for path in DOCS:
+    for path in docs():
         if rel(path) in EXEMPT:
             continue
         for n, line in prose_lines(path):
@@ -92,7 +110,7 @@ def check_writing(errors: list[str]) -> None:
             if m := CLAIMS.search(prose):
                 errors.append(f"{rel(path)}:{n}: compliance claim '{m.group(0)}'")
     # Diagram sources carry visible text too.
-    for path in sorted((DIAGRAMS / "src").glob("*.html")):
+    for path in under(DIAGRAMS / "src", "*.html"):
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             text = html.unescape(re.sub(r"<[^>]+>", " ", line))
             if DASHES.search(text):
@@ -102,12 +120,19 @@ def check_writing(errors: list[str]) -> None:
 
 
 def check_links(errors: list[str]) -> None:
-    for path in DOCS:
+    """A relative link names a tracked file, or a folder holding one; a link to a gitignored build copy is broken."""
+    names = tracked.files(ROOT)
+    files = set(names)
+    folders = {p.as_posix() for n in names for p in Path(n).parents}
+    root = ROOT.resolve()
+    for path in docs():
         for n, line in prose_lines(path):
             for target, _ in LINK.findall(line):
                 if re.match(r"^[a-z]+:", target):
                     continue
-                if not (path.parent / target).resolve().exists():
+                at = (path.parent / target).resolve()
+                key = at.relative_to(root).as_posix() if at.is_relative_to(root) else None
+                if key not in files and key not in folders:
                     errors.append(f"{rel(path)}:{n}: broken link '{target}'")
 
 
@@ -127,7 +152,8 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
     required = {"lanes", "class", "status", "origin", "license", "upstream", "last_reviewed"}
     classes = {"recon", "scan", "analyze", "verify", "exploit", "capture"}
     statuses = {"current", "deprecated", "proposed", "retired"}
-    tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in (ROOT / "docs/tools").glob("*.md"))
+    tool_docs = " ".join(p.read_text(encoding="utf-8").lower() for p in under(ROOT / "docs/tools", "*.md"))
+    known = tracked.files(ROOT)
     lanes: set[str] = set()
     for name, t in data["tools"].items():
         missing = required - t.keys()
@@ -158,7 +184,7 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         # A profile file's class and build folder must agree with the catalog: the gate classes from the catalog,
         # the harness reads the file (the rootless rule, the image), and the two must never drift.
         for lane in t["lanes"]:
-            for f in sorted((ROOT / "profiles" / lane).glob(f"{name}.yaml")) + sorted((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")):
+            for f in [ROOT / n for n in tracked.match(known, f"profiles/{lane}/{name}.yaml") + tracked.match(known, f"profiles/{lane}/{name}.*.yaml")]:
                 data = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
                 cp = data.get("catalog_profile")
                 want = (t.get("profiles") or {}).get(cp) if cp else t["class"]
@@ -185,10 +211,10 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
                 for profile in (t.get("profiles") or {}):
                     f = ROOT / "profiles" / lane / f"{name}.{profile}.yaml"
                     if profile in planned:
-                        if f.is_file():
+                        if f.relative_to(ROOT).as_posix() in known:
                             errors.append(f"catalog: {name} profile {profile} is planned but {f.relative_to(ROOT)} exists; take it off planned_profiles")
                         continue
-                    if (ROOT / "profiles" / lane).is_dir() and any((ROOT / "profiles" / lane).glob(f"{name}.*.yaml")) and not f.is_file():
+                    if tracked.match(known, f"profiles/{lane}/{name}.*.yaml") and f.relative_to(ROOT).as_posix() not in known:
                         errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}; add it, or remove the profile from the catalog")
         # Effects the gate reads; a misspelled one would silently cover nothing.
         effect_lists = [("never_auto", t.get("never_auto", []))]
@@ -280,7 +306,7 @@ def check_lane_index(errors: list[str], lanes: set[str]) -> None:
 
 def diagram_sources() -> dict[str, str]:
     src = DIAGRAMS / "src"
-    files = sorted(src.glob("*.html")) + sorted(src.glob("*.css"))
+    files = under(src, "*.html") + under(src, "*.css")
     return {rel(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
 
 
@@ -318,10 +344,11 @@ def check_lane_views(errors: list[str]) -> None:
         (root / "docs/diagrams/src").mkdir(parents=True)
         copy = root / "scripts" / generator.name
         copy.write_bytes(generator.read_bytes())
-        run = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True)
+        run = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True, check=False)
         if run.returncode != 0:
             errors.append(f"diagrams: scripts/make_lane_views.py failed: {run.stderr.strip()[-200:]}")
             return
+        # This reads the generator's own output in its temporary folder, which git does not track by design.
         for out in sorted((root / "docs/diagrams/src").glob("*.html")):
             mine = DIAGRAMS / "src" / out.name
             if not mine.exists() or mine.read_bytes() != out.read_bytes():
@@ -338,7 +365,7 @@ def parse_time(s: str) -> dt.datetime:
 def check_scopes(errors: list[str], warnings: list[str], strict: bool) -> None:
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     now = dt.datetime.now(dt.timezone.utc)
-    for path in EXAMPLE_SCOPES:
+    for path in example_scopes():
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         problems: list[str] = []
         validate(doc, schema, schema, rel(path), problems)
@@ -381,7 +408,7 @@ def check_authorization_data(errors: list[str], warnings: list[str], strict: boo
         if age > every:
             msg = f"{rel(path)}: fetched {age} days ago, past the {every} day review; refresh it from {entry['source']}"
             (errors if strict else warnings).append(msg)
-    for path in sorted(AUTHORIZATION_DATA.iterdir()):
+    for path in under(AUTHORIZATION_DATA, "*"):
         if path.name != "sources.toml" and path.name not in listed:
             errors.append(f"{rel(path)}: not listed in config/authorization/sources.toml")
 
@@ -602,7 +629,7 @@ def check_files(errors: list[str], at: str, files: object) -> str | None:
 
 def check_workflows(errors: list[str]) -> None:
     """Every action a workflow uses is pinned to a full commit SHA."""
-    for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+    for path in under(ROOT / ".github/workflows", "*.y*ml"):
         for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             m = USES.match(line)
             if not m or m.group(1).startswith("./"):
@@ -618,7 +645,7 @@ def check_docker_calls(errors: list[str]) -> None:
     binary and a list or tuple that starts with "docker"; a command rebuilt from another's first word is left to
     tests/test_daemons.py, which watches every command a call sends.
     """
-    for path in sorted((ROOT / "src" / "knight").rglob("*.py")):
+    for path in [ROOT / n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         if path.name == "daemons.py":
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -654,6 +681,14 @@ def main() -> int:
     )
     ap.add_argument("--record-renders", action="store_true", help="record diagram source hashes after npm run diagrams")
     args = ap.parse_args()
+    try:
+        return run(args)
+    except tracked.TrackedError as exc:
+        print("error:", exc)
+        return 1
+
+
+def run(args: argparse.Namespace) -> int:
     if args.record_renders:
         record_renders()
         return 0
