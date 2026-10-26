@@ -84,7 +84,10 @@ rules:
         - /scripts/
     pattern-either:
       - pattern: $FN(..., verify=False, ...)
-      - pattern: ssl._create_unverified_context(...)
+      # The bare name also catches a call, and the factory kept or swapped in as the default for later urllib calls.
+      - pattern: ssl._create_unverified_context
+      - pattern: ssl._create_default_https_context = ...
+      - pattern: $SESSION.verify = False
       - pattern: $CONTEXT.check_hostname = False
       - pattern: $CONTEXT.verify_mode = ssl.CERT_NONE
       - pattern: $FN(..., cert_reqs=ssl.CERT_NONE, ...)

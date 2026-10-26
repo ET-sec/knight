@@ -72,6 +72,15 @@ context.check_hostname = False
 context.verify_mode = ssl.CERT_NONE
 # ruleid: knight.tls-unverified
 ssl._create_unverified_context()
+# ruleid: knight.tls-unverified
+ssl._create_default_https_context = ssl._create_unverified_context
+# ruleid: knight.tls-unverified
+make_context = ssl._create_unverified_context
+session = requests.Session()
+# ruleid: knight.tls-unverified
+session.verify = False
+# ok: knight.tls-unverified
+session.verify = "/etc/ssl/certs/ca-certificates.crt"
 # ok: knight.tls-unverified
 requests.get("https://example.com", timeout=10)
 

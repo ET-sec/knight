@@ -83,3 +83,20 @@ def test_an_imported_name_or_a_timeout_of_none_does_not_get_past_the_scan(tmp_pa
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
     assert rule in bad.stdout
+
+
+@needs_semgrep
+@pytest.mark.parametrize("planted", [
+    "import ssl\n\nssl._create_default_https_context = ssl._create_unverified_context\n",
+    "import ssl\n\nmake = ssl._create_unverified_context\n",
+    "import requests\n\nsession = requests.Session()\nsession.verify = False\n",
+], ids=["default-context-swapped", "unverified-factory-kept", "session-verify-false"])
+def test_turning_certificate_checks_off_for_later_calls_fails_the_scan(tmp_path, planted):
+    # Failed before its fix: the rule matched only a call to ssl._create_unverified_context, so a
+    # line that makes every later urllib call or every request of a session skip the check passed.
+    root = tmp_path / "tree"
+    (root / "src" / "knight").mkdir(parents=True)
+    (root / "src" / "knight" / "stray.py").write_text(planted, encoding="utf-8")
+    bad = scan(root, tmp_path)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    assert "knight.tls-unverified" in bad.stdout
