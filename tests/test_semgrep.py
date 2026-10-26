@@ -35,7 +35,7 @@ def scan(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
     env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
            "SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml"),
            "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log")}
-    return subprocess.run([SEMGREP, "scan", "--metrics=off", "--error", "--config", str(RULES),
+    return subprocess.run([SEMGREP, "scan", "--metrics=off", "--error", "--disable-nosem", "--config", str(RULES),
                            "--exclude", "scripts/semgrep", "."],
                           cwd=root, env=env, capture_output=True, text=True, timeout=SCAN_SECONDS, check=False)
 
@@ -100,3 +100,20 @@ def test_turning_certificate_checks_off_for_later_calls_fails_the_scan(tmp_path,
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
     assert "knight.tls-unverified" in bad.stdout
+
+
+@needs_semgrep
+@pytest.mark.parametrize("comment", ["# nosem", "# nosemgrep", "# nosemgrep: knight.subprocess-shell"])
+def test_a_nosem_comment_does_not_get_a_call_past_the_scan(tmp_path, comment):
+    # Failed before its fix: Semgrep honours an inline nosem comment, so one comment let a
+    # shell=True call through the policy job's scan.
+    workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    scans = [line for line in workflow.splitlines() if "semgrep/bin/semgrep\" scan" in line]
+    assert scans and all("--disable-nosem" in line for line in scans), scans
+    root = tmp_path / "tree"
+    (root / "src" / "knight").mkdir(parents=True)
+    (root / "src" / "knight" / "stray.py").write_text(
+        f'import subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)  {comment}\n', encoding="utf-8")
+    bad = scan(root, tmp_path)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    assert "knight.subprocess-shell" in bad.stdout

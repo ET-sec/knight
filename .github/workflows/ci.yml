@@ -54,12 +54,13 @@ jobs:
           python -m venv "$RUNNER_TEMP/semgrep"
           "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
       # The planted cases in scripts/semgrep/ would fail the scan, so the scan leaves that folder out.
+      # --disable-nosem keeps an inline nosem comment from silencing a rule.
       - name: Knight's Semgrep rules catch their planted cases, then find nothing in the tree
         env:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
           "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
-          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
+          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --disable-nosem --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
       - name: Python unit tests
         env:
           PYTHONPATH: src

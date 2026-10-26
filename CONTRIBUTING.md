@@ -34,7 +34,7 @@ opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null &&
 python3 scripts/check_repo.py
 ruff check .
 mypy
-semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --error --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
+semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --error --disable-nosem --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 
