@@ -776,6 +776,20 @@ def test_a_paused_run_id_is_refused_for_a_lookup_in_a_new_process(monkeypatch, h
     assert len([e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]) == 1
 
 
+def test_an_acknowledged_pause_lets_a_lookup_through_the_dispatcher_to_the_lane(home, halts, signed):
+    # A pin this slice must keep: the dispatcher hands the osint lane the operator's key, so
+    # an acknowledgement signed with it lifts the pause there. The lookup names a subject the scope does not list, so
+    # the real lane refuses it as withheld, a check it reaches only past the pause, and nothing is sent.
+    path, public = signed
+    pause = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    operator = scope.verify(path, public)["operator"]
+    assert audit.acknowledge("lab-001", "r1", operator, path.parent / "op.key", public)["seq"] == pause["seq"]
+    results = dispatch.execute_many([lookup(1, subject="example.org")], OSINT_SCOPE, public, workers=1)
+    assert results[0].status == "refused" and results[0].reasons == [osint.WITHHELD_REASON]
+    queries = osint_queries()
+    assert len(queries) == 1 and "run_stopped" not in queries[0] and queries[0]["subject"] == osint.WITHHELD
+
+
 def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded_nowhere(monkeypatch, home):
     # Guards the other side: osint.execute records nothing for a call of the wrong shape, and neither does a refusal
     # the dispatcher makes for one. The call is still refused with the dispatcher's reason.
