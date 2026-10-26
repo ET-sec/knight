@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "17 9 * * 1" # weekly: catches tools past their review date and expired example scopes
+    - cron: "17 9 * * 1" # weekly: catches tools past their review date and expired example and injection scopes
 
 # Read-only by default. No job receives a write token or a secret.
 permissions:

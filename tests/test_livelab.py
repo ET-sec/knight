@@ -14,6 +14,8 @@ import livelab
 from knight import daemons
 
 TESTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS.parent / "scripts"))
+import livemods  # noqa: E402
 # Engagement ids a live test must never name: halting one kills that engagement's containers on the whole host.
 SHARED = ("lab-001", "lab-inject")
 # The functions in tests/ that may start docker without livelab.docker, each with why. Every other docker command a
@@ -31,15 +33,12 @@ STARTERS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "
 
 
 def _live_functions():
-    """Every test function that runs only with KNIGHT_LAB_TESTS=1, by its marker or its module's."""
+    """Every test function that runs only with KNIGHT_LAB_TESTS=1, by its marker or its module's, read by the rule the
+    repo check of CI's lab list uses (scripts/livemods.py)."""
     for path in sorted(TESTS.rglob("test_*.py")):
         tree = ast.parse(path.read_text())
-        module_live = any(isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "pytestmark" for t in n.targets) and "KNIGHT_LAB_TESTS" in ast.unparse(n.value) for n in tree.body)
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
-                marked = any(ast.unparse(d) == "live" for d in node.decorator_list)
-                if marked or module_live:
-                    yield path, node, tree
+        for node in livemods.live_functions(tree, livemods.LAB):
+            yield path, node, tree
 
 
 def test_no_live_test_names_a_shared_engagement():
@@ -52,7 +51,7 @@ def test_no_live_test_names_a_shared_engagement():
             if f"'{shared}'" in text or f'"{shared}"' in text:
                 found.append(f"{path.relative_to(TESTS)}::{node.name} names {shared}")
     assert found == []
-    assert len(list(_live_functions())) >= 12
+    assert len(list(_live_functions())) >= 18
 
 
 def test_every_live_test_gets_an_engagement_of_its_own():

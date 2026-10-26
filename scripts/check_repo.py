@@ -18,6 +18,7 @@ import html
 import json
 import math
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from knight.schema import validate  # noqa: E402  the checker and the harness sh
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import facts  # noqa: E402
+import livemods  # noqa: E402
 import pins  # noqa: E402
 import tracked  # noqa: E402
 
@@ -38,6 +40,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DIAGRAMS = ROOT / "docs/diagrams"
 RENDERED = DIAGRAMS / ".rendered.json"
 SCHEMA = ROOT / "schemas/scope.schema.json"
+# The injection suite asks the gate on the real clock (tests/injection/mutate.py), so its window is checked too.
+INJECTION_SCOPE = "tests/injection/data/scope.yaml"
 WINDOW_WARN_DAYS = 60
 
 # Writing rules for every Markdown file.
@@ -486,7 +490,10 @@ def parse_time(s: str) -> dt.datetime:
 def check_scopes(errors: list[str], warnings: list[str], strict: bool) -> None:
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     now = dt.datetime.now(dt.timezone.utc)
-    for path in example_scopes():
+    injection = [ROOT / INJECTION_SCOPE] if INJECTION_SCOPE in tracked.files(ROOT) else []
+    if not injection:
+        errors.append(f"{INJECTION_SCOPE}: missing or not tracked; the injection suite reads it and its window is checked here")
+    for path in example_scopes() + injection:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         problems: list[str] = []
         validate(doc, schema, schema, rel(path), problems)
@@ -759,6 +766,32 @@ def check_workflows(errors: list[str]) -> None:
                 errors.append(f"{rel(path)}:{n}: '{m.group(1)}' is not pinned to a commit SHA")
 
 
+CI = ".github/workflows/ci.yml"
+
+
+def check_lab_list(errors: list[str]) -> None:
+    """The CI lab job's live test step names every tracked test module with a KNIGHT_LAB_TESTS marker, and no other.
+
+    A live module left off the list never runs in CI, so its tests would pass review without ever reaching the lab.
+    """
+    names = tracked.files(ROOT)
+    if CI not in names:
+        errors.append(f"{CI}: missing or not tracked; its lab job runs the live tests")
+        return
+    lab = (yaml.safe_load((ROOT / CI).read_text(encoding="utf-8")).get("jobs") or {}).get("lab") or {}
+    steps = [s for s in lab.get("steps") or [] if isinstance(s, dict) and (s.get("env") or {}).get(livemods.LAB) == "1"]
+    if len(steps) != 1:
+        errors.append(f"{CI}: the lab job needs exactly one step with {livemods.LAB}: \"1\" in its env, found {len(steps)}")
+        return
+    listed = {w for w in shlex.split(str(steps[0].get("run", ""))) if w.endswith(".py")}
+    live = {n for n in names if n.startswith("tests/") and PurePosixPath(n).name.startswith("test_") and n.endswith(".py")
+            and livemods.live_markers(ast.parse((ROOT / n).read_text(encoding="utf-8"), filename=n))}
+    for n in sorted(live - listed):
+        errors.append(f"{n}: holds a {livemods.LAB} marker but the lab job's live test step in {CI} does not run it; add it to that list")
+    for n in sorted(listed - live):
+        errors.append(f"{CI}: the lab job's live test step names {n}, which is not a tracked test module with a {livemods.LAB} marker")
+
+
 def check_docker_calls(errors: list[str]) -> None:
     """Every docker command under src/knight is built by daemons.py, so each names its daemon with --host (06-build-review).
 
@@ -942,7 +975,7 @@ def main() -> int:
     ap.add_argument(
         "--strict-freshness",
         action="store_true",
-        help="fail on tools and bundled authorization data past their review date, and on example scopes whose window has ended",
+        help="fail on tools and bundled authorization data past their review date, and on example scopes and the injection suite's scope whose window has ended",
     )
     ap.add_argument("--record-renders", action="store_true", help="record diagram source hashes after npm run diagrams")
     args = ap.parse_args()
@@ -970,6 +1003,7 @@ def run(args: argparse.Namespace) -> int:
     check_models(errors)
     check_benchmark_suites(warnings)
     check_workflows(errors)
+    check_lab_list(errors)
     check_docker_calls(errors)
     check_quality_gates(errors)
     check_pins(errors)
