@@ -2,11 +2,14 @@
 count, how the issue renders, and that the one tracking issue is never duplicated."""
 
 import datetime as dt
+import gzip
 import importlib.util
+import io
 import json
 import stat
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -290,8 +293,8 @@ def test_only_unpinned_references_open_the_issue(monkeypatch):
 class StubPins:
     """Stands in for scripts/pins.py discovery."""
 
-    def __init__(self, rows, unpinned=(), builds=()):
-        self.result = (list(rows), list(unpinned), list(builds))
+    def __init__(self, rows, unpinned=(), builds=(), apk=()):
+        self.result = (list(rows), list(unpinned), list(builds), list(apk))
 
     def __call__(self):
         return self.result
@@ -398,6 +401,65 @@ def test_the_tag_list_running_past_its_page_limit_is_an_error(monkeypatch):
         200, {"Link": '</v2/x/tags/list?last=a&n=1000>; rel="next"'}, b'{"tags": ["1.0.0"]}'))
     with pytest.raises(RuntimeError, match="pages"):
         reg.tags("x")
+
+
+def apkindex(*packages):
+    """An APKINDEX.tar.gz as the Alpine mirrors serve it, holding each (name, version): a signature archive cut
+    before its end blocks, then the index archive, each its own gzip stream."""
+    text = "".join(f"C:Q1{'A' * 27}=\nP:{name}\nV:{version}\nA:x86_64\n\n" for name, version in packages).encode()
+    sig = tarfile.TarInfo(".SIGN.RSA.signing-key.rsa.pub")
+    sig.size = 64
+    signature = sig.tobuf(tarfile.USTAR_FORMAT) + b"s" * 64 + b"\0" * (512 - 64)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in (("DESCRIPTION", b"v3.24 test"), ("APKINDEX", text)):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(signature) + gzip.compress(buf.getvalue())
+
+
+def apk_pin(package, revision, line):
+    return pins.ApkPin("guard/Dockerfile", line, package, revision, "v3.24")
+
+
+def test_a_dropped_alpine_revision_is_reported(tmp_path, monkeypatch):
+    # Failed before its fix: the freshness check read no apk pin, so a revision Alpine had replaced went unreported
+    # until a build failed.
+    cdn = "https://dl-cdn.alpinelinux.org/alpine/v3.24"
+    served = {f"{cdn}/main/x86_64/APKINDEX.tar.gz": apkindex(("iptables", "1.8.13-r1"), ("zlib", "1.3.2-r1")),
+              f"{cdn}/community/x86_64/APKINDEX.tar.gz": apkindex(("nmap", "7.99-r0"))}
+    asked = []
+
+    def fake_http(url, headers=None, method="GET"):
+        asked.append(url)
+        return (200, {}, served[url]) if url in served else (404, {}, b"")
+
+    monkeypatch.setattr(tf, "http", fake_http)
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[
+        apk_pin("iptables", "1.8.13-r0", 11), apk_pin("zlib", "1.3.2-r1", 11), apk_pin("zlib", "1.3.2-r1", 30),
+        apk_pin("gone", "1.0-r0", 11)]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    got = [(x["name"], x["kind"], x["pinned"], x["latest"], x["behind"], x["used_in"]) for x in r["rows"]]
+    assert got == [
+        ("iptables (Alpine v3.24)", "apk", "1.8.13-r0", "1.8.13-r1 (1.8.13-r0 dropped)", True, ["guard/Dockerfile:11"]),
+        ("zlib (Alpine v3.24)", "apk", "1.3.2-r1", "1.3.2-r1", False, ["guard/Dockerfile:11", "guard/Dockerfile:30"]),
+        ("gone (Alpine v3.24)", "apk", "1.0-r0", "not in the index (1.0-r0 dropped)", True, ["guard/Dockerfile:11"])]
+    assert r["errors"] == [] and r["findings"] is True
+    assert sorted(asked) == sorted(served)  # each index is read once, however many pins it serves
+    body = tf.render(tf.vet(r))
+    assert "| iptables (Alpine v3.24) (guard/Dockerfile:11) | 1.8.13-r0 | 1.8.13-r1 (1.8.13-r0 dropped) | n/a | n/a | none |" in body
+    did, fake = sync(monkeypatch, [], tf.vet(r))
+    assert did.startswith("opened")
+
+
+def test_an_alpine_index_that_cannot_be_read_is_an_error_not_current(tmp_path, monkeypatch):
+    monkeypatch.setattr(tf, "http", lambda url, headers=None, method="GET": (503, {}, b""))
+    monkeypatch.setattr(tf, "find_pins", StubPins([], apk=[apk_pin("iptables", "1.8.13-r0", 11)]))
+    r = tf.finish(tf.lookups(TODAY), tmp_path)
+    assert r["rows"][0]["behind"] is False
+    assert any(e.startswith("iptables=1.8.13-r0: upstream check failed") and "503" in e for e in r["errors"])
+    assert any("iptables=1.8.13-r0: upstream was not checked" == e for e in r["errors"])
 
 
 # --- days behind ----------------------------------------------------------------------------------------

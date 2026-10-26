@@ -18,6 +18,8 @@ What it reads, with no list to keep up to date:
 - every `pip install` in a workflow `run:` and in a Dockerfile `RUN` (pip_installs): it needs
   --require-hashes -r FILE, and every requirement line in FILE needs a --hash=sha256:. A Dockerfile's FILE
   is the destination of a COPY in the same file, read from the tracked file that COPY takes
+- every package an `apk add` in a Dockerfile `RUN` installs (apk_pins): its exact revision, and the Alpine
+  branch whose package index serves it, read from the tag of the stage's base image
 
 A new profile, a new build folder or a new compose service is picked up the
 day it lands, once git tracks it: only the files git tracks are read
@@ -68,6 +70,14 @@ SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}
 # pip, pip3 or pip3.12, by itself or as <venv>/bin/pip, python -m pip or uv pip.
 PIP = re.compile(r"^pip(\d+(\.\d+)*)?$")
 NO_HASHES = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
+# An Alpine package pinned to one build: name=version-rN.
+APK_EXACT = re.compile(r"^\S+-r\d+$")
+APK_CONSTRAINT = re.compile(r"^([^=<>~]+)(=|[<>~]=?|=~)?(.*)$")
+# apk options that take a value, so the word after them is not a package.
+APK_VALUE_OPTIONS = {"-t", "--virtual", "-X", "--repository", "-p", "--root", "--arch", "--keys-dir", "--cache-dir",
+                     "--repositories-file", "--timeout", "--cache-max-age", "--progress-fd", "--wait"}
+APK_LOOSE = "not pinned to an exact revision, so apk takes whatever the index serves"
+APK_NO_BRANCH = "installed on a base image whose tag names no Alpine release, so nothing can say which index serves it"
 
 
 @dataclass
@@ -551,6 +561,113 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
                 if args is not None:
                     out.append(_pip_install(root, rel, n, command, args,
                                             lambda req, rel=rel, folder=folder, insts=insts: _copied_from(rel, folder, insts, req)))
+    return out
+
+
+@dataclass
+class ApkPin:
+    file: str  # the Dockerfile, from the repository root
+    line: int
+    package: str
+    revision: str  # the exact version-rN, or empty when the package is not pinned to one
+    branch: str  # the Alpine branch whose index serves it, such as v3.24, or empty when the base names none
+    problem: str = ""  # why it is not a pin; empty when it is
+
+    @property
+    def ref(self) -> str:
+        return f"{self.package}={self.revision}" if self.revision else self.package
+
+
+def alpine_branch(ref: str) -> str:
+    """The Alpine branch an image is built on, from its tag: alpine:3.24.2 and golang:1.26.9-alpine3.24 give v3.24."""
+    _, repository, tag, _ = parse_image(ref)
+    if repository == "library/alpine":
+        if tag == "edge":
+            return "edge"
+        m = re.match(r"^(\d+)\.(\d+)(?:\.|$)", tag)
+    else:
+        m = re.search(r"(?:^|-)alpine(\d+)\.(\d+)(?:$|[.-])", tag)
+    return f"v{m.group(1)}.{m.group(2)}" if m else ""
+
+
+def _run_commands(body: str) -> list[list[str]]:
+    """The commands of a RUN, each as its words: one for the exec form, one per shell command otherwise."""
+    words = body.split()
+    while words and words[0].startswith("--"):  # RUN --mount=... and the like
+        body = body.split(None, 1)[1] if len(words) > 1 else ""
+        words = body.split()
+    if body.startswith("["):
+        try:
+            argv = json.loads(body)
+        except ValueError:
+            argv = None
+        if isinstance(argv, list) and all(isinstance(a, str) for a in argv):
+            if len(argv) >= 3 and os.path.basename(argv[0]) in ("sh", "ash", "bash") and argv[-2] == "-c":
+                body = argv[-1]
+            else:
+                return [argv]
+    return [_words(command) for command, _ in _pieces(body)]
+
+
+def _apk_added(words: list[str]) -> list[str]:
+    """The packages `words` installs when they run apk add, or nothing when they do not."""
+    rest = []
+    for i, w in enumerate(words):
+        if os.path.basename(w) == "apk":
+            rest = words[i + 1:]
+            break
+    out, verb, skip = [], "", False
+    for w in rest:
+        if skip:
+            skip = False
+        elif w in APK_VALUE_OPTIONS:
+            skip = True
+        elif w.startswith("-"):
+            continue
+        elif not verb:
+            verb = w
+            if verb != "add":
+                return []
+        else:
+            out.append(w)
+    return out
+
+
+def apk_pins(root: Path = ROOT) -> list[ApkPin]:
+    """Every package an apk add in a Dockerfile RUN installs, with its revision and the Alpine branch it comes from."""
+    out = []
+    for _, rel in build_files(root):
+        global_args: dict[str, str | None] = {}
+        stage_args: dict[str, str | None] | None = None
+        stages: dict[str, str] = {}  # stage name or number to its Alpine branch
+        branch, count = "", 0
+        for n, inst in _instructions((root / rel).read_text(encoding="utf-8")):
+            words = inst.split()
+            verb = words[0].upper() if words else ""
+            if verb == "ARG":
+                _arg_defaults(words[1:], global_args if stage_args is None else stage_args,
+                              {} if stage_args is None else global_args)
+            elif verb == "FROM":
+                rest = [w for w in words[1:] if not w.startswith("--")]
+                ref = _resolve(rest[0], global_args) if rest else ""
+                branch = stages.get(ref.lower()) or alpine_branch(ref)
+                stages[str(count)] = branch
+                count += 1
+                if len(rest) >= 3 and rest[1].upper() == "AS":
+                    stages[rest[2].lower()] = branch
+                stage_args = {}
+            elif verb == "RUN" and len(words) > 1:
+                for command in _run_commands(inst.split(None, 1)[1]):
+                    for spec in _apk_added(command):
+                        m = APK_CONSTRAINT.match(spec)
+                        name, op, version = (m.group(1), m.group(2), m.group(3)) if m else (spec, None, "")
+                        exact = op == "=" and bool(APK_EXACT.match(version))
+                        pin = ApkPin(rel, n, name, version if exact else "", branch)
+                        if not exact:
+                            pin.problem = APK_LOOSE
+                        elif not branch:
+                            pin.problem = APK_NO_BRANCH
+                        out.append(pin)
     return out
 
 

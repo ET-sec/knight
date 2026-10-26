@@ -337,6 +337,49 @@ def test_every_pip_install_in_the_real_repository_is_hashed():
     assert len(installs) == 7
 
 
+def apk(root, rel, text):
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(text)
+    gitrepo.stage(root, rel)
+
+
+def test_an_apk_add_with_an_exact_revision_is_a_pin(tmp_path):
+    # Failed before its fix: pins.py read no apk add, so an Alpine revision the index had dropped was never reported.
+    root = gitrepo.init(tmp_path / "repo")
+    apk(root, "tool/Dockerfile",
+        f"ARG GO=golang:1.26.9-alpine3.24@{D1}\n"
+        "FROM ${GO} AS build\n"
+        "RUN apk add --no-cache --virtual .deps build-base=0.5-r4 \\\n"
+        "      libpcap-dev=1.10.7-r0 && make\n"
+        "FROM build AS more\n"
+        "RUN apk add --no-cache zlib-dev=1.3.2-r1\n"
+        f"FROM alpine:3.24.2@{D2}\n"
+        'RUN ["apk", "add", "--no-cache", "--upgrade", "libstdc++=15.2.0-r5", "curl", "zlib>=1.3"]\n'
+        'RUN ["apk", "del", "--purge", "busybox"]\n'
+        f"FROM debian:13@{D3}\n"
+        "RUN apk add musl=1.2.5-r0\n")
+    got = [(p.file, p.line, p.package, p.revision, p.branch, p.problem) for p in pins.apk_pins(root)]
+    loose = "not pinned to an exact revision, so apk takes whatever the index serves"
+    assert got == [
+        ("tool/Dockerfile", 3, "build-base", "0.5-r4", "v3.24", ""),
+        ("tool/Dockerfile", 3, "libpcap-dev", "1.10.7-r0", "v3.24", ""),
+        # A stage built from an earlier stage keeps that stage's Alpine branch.
+        ("tool/Dockerfile", 6, "zlib-dev", "1.3.2-r1", "v3.24", ""),
+        ("tool/Dockerfile", 8, "libstdc++", "15.2.0-r5", "v3.24", ""),
+        ("tool/Dockerfile", 8, "curl", "", "v3.24", loose),
+        ("tool/Dockerfile", 8, "zlib", "", "v3.24", loose),
+        ("tool/Dockerfile", 11, "musl", "1.2.5-r0", "",
+         "installed on a base image whose tag names no Alpine release, so nothing can say which index serves it")]
+
+
+def test_every_apk_add_in_the_real_repository_pins_an_exact_revision():
+    found = pins.apk_pins(REPO)
+    assert [(p.file, p.package, p.problem) for p in found if p.problem] == []
+    assert {p.branch for p in found} == {"v3.24"}
+    assert {(p.file, p.line) for p in found} >= {("nmap/Dockerfile", 22), ("guard/Dockerfile", 11)}
+    assert ("guard/Dockerfile", 11, "iptables", "1.8.13-r0") in {(p.file, p.line, p.package, p.revision) for p in found}
+
+
 def dependabot(root, *dirs):
     (root / ".github").mkdir(parents=True, exist_ok=True)
     lines = ["version: 2", "updates:", "  - package-ecosystem: docker", "    directories:"]

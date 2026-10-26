@@ -7,7 +7,9 @@ and runs the scanner holds no token at all:
 
 python scripts/tool_freshness.py lookups --out freshness
     Finds every pin (scripts/pins.py) and asks each registry or GitHub for
-    newer stable releases. Writes freshness/lookups.json.
+    newer stable releases, and each Alpine package index whether it still
+    serves every package revision an apk add pins. Writes
+    freshness/lookups.json.
 
 python scripts/tool_freshness.py scan --grype ./grype --out freshness
     Builds each folder with a Dockerfile and scans the image it builds, and
@@ -49,11 +51,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
@@ -80,7 +84,7 @@ SAFE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~%/?#=&:+-]*)?$")
 ADVISORY_ID = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[A-Za-z0-9._:-]+$")
 FINGERPRINT = re.compile(r"^[0-9a-f]{16}$")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-KINDS = ("image", "release", "build")
+KINDS = ("image", "release", "build", "apk")
 MAX_ADVISORIES = 12  # per row, so the issue stays readable and under the body limit
 TIMEOUT = 30
 SCAN_TIMEOUT = 420  # seconds per Grype run, so one stuck pull is one failed row and not the whole job
@@ -93,6 +97,11 @@ SCAN_BUDGET = 60 * 60
 NOT_SCANNED = {"docker.io/bkimminich/juice-shop": "deliberately vulnerable lab target"}
 BASE_NOT_SCANNED = "base image: the image built from it is scanned"
 MAX_TAG_PAGES = 60
+# Alpine keeps only the newest build of each package in a branch, so a pinned revision that a fix replaced is gone
+# from its index, and the next build of that folder fails. Each branch's index is read for the scanned platform.
+ALPINE_CDN = "https://dl-cdn.alpinelinux.org/alpine"
+ALPINE_REPOSITORIES = ("main", "community")
+ALPINE_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}
 RELEASE_PAGES = 3  # of 100 releases each
 
 
@@ -287,6 +296,47 @@ def check_image(pin, registries: dict[str, Registry], today: dt.date) -> dict:
     return row
 
 
+def apk_index(branch: str, arch: str = ALPINE_ARCH[PLATFORM[1]]) -> dict[str, str]:
+    """Each package the branch's main and community indexes serve for `arch`, with the one version they hold."""
+    out: dict[str, str] = {}
+    for repo in ALPINE_REPOSITORIES:
+        url = f"{ALPINE_CDN}/{branch}/{repo}/{arch}/APKINDEX.tar.gz"
+        status, _, body = http(url)
+        if status != 200:
+            raise RuntimeError(f"{url} answered {status}")
+        # The file is a signature archive and the index archive, one gzip stream after the other. Only the index
+        # member is read, into memory; nothing is written to disk.
+        try:
+            with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tar:
+                member = tar.extractfile("APKINDEX")
+                text = member.read().decode("utf-8") if member else ""
+        except (tarfile.TarError, KeyError, OSError, EOFError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"{url} is not an Alpine package index: {exc}") from exc
+        for record in text.split("\n\n"):
+            fields = dict(line.split(":", 1) for line in record.splitlines() if ":" in line)
+            if fields.get("P") and fields.get("V"):
+                out[fields["P"]] = fields["V"]
+        if not text.strip():
+            raise RuntimeError(f"{url} holds no APKINDEX")
+    return out
+
+
+def check_apk(pin, indexes: dict[str, dict[str, str] | Exception]) -> dict:
+    """Whether the branch's index still serves the pinned revision. One fetch per branch, a failure included."""
+    if pin.branch not in indexes:
+        try:
+            indexes[pin.branch] = apk_index(pin.branch)
+        except Exception as exc:  # noqa: BLE001 - kept so every pin on that branch says the same error
+            indexes[pin.branch] = exc
+    index = indexes[pin.branch]
+    if isinstance(index, Exception):
+        raise index
+    now = index.get(pin.package)
+    if now == pin.revision:
+        return {"latest": now, "behind": False}
+    return {"latest": f"{now or 'not in the index'} ({pin.revision} dropped)", "behind": True}
+
+
 def check_release(pin, today: dt.date) -> dict:
     releases = []
     for page in range(1, RELEASE_PAGES + 1):
@@ -412,18 +462,38 @@ def fixable(report: dict) -> list[dict]:
     return sorted(found.values(), key=lambda e: (order[e["severity"]], e["id"]))
 
 
-def find_pins() -> tuple[list, list, list[tuple[str, str]]]:
-    """Distinct pins, the places that are not pinned, and the build files, from scripts/pins.py."""
+def find_pins() -> tuple[list, list, list[tuple[str, str]], list]:
+    """Distinct pins, the places that are not pinned, the build files and the apk add packages, from scripts/pins.py."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pins as pins_mod  # noqa: PLC0415  needs PyYAML, which only the check job installs
 
     found = pins_mod.discover()
-    return pins_mod.grouped(found), pins_mod.unpinned(found), pins_mod.build_files()
+    return pins_mod.grouped(found), pins_mod.unpinned(found), pins_mod.build_files(), pins_mod.apk_pins()
+
+
+def apk_rows(apk: list, errors: list[str]) -> list[dict]:
+    """One row per Alpine branch, package and revision, with every place it is installed in used_in."""
+    grouped: dict = {}  # (branch, package, revision) to the first pin and every place it is installed
+    for p in apk:
+        grouped.setdefault((p.branch, p.package, p.revision), (p, []))[1].append(f"{p.file}:{p.line}")
+    rows, indexes = [], {}
+    for pin, used_in in grouped.values():
+        alpine = f"Alpine {pin.branch}" if pin.branch else "Alpine"
+        row = {"name": f"{pin.package} ({alpine})", "kind": "apk", "ref": pin.ref, "pinned": pin.revision,
+               "used_in": used_in, "problem": pin.problem, "latest": "", "days_behind": None, "behind": False,
+               "advisories": [], "scanned": False, "not_scanned": "", "target": None}
+        try:
+            if not pin.problem:
+                row.update(check_apk(pin, indexes))
+        except Exception as exc:  # noqa: BLE001 - one unreadable index must not hide the other pins
+            errors.append(f"{pin.ref}: upstream check failed: {exc}")
+        rows.append(row)
+    return rows
 
 
 def lookups(today: dt.date) -> dict:
     """Every pin and build folder as a row, with what upstream says about each pin. No scans yet."""
-    distinct, loose, builds = find_pins()
+    distinct, loose, builds, apk = find_pins()
     rows, errors = [], []
     registries: dict[str, Registry] = {}
     for pin in distinct:
@@ -449,8 +519,10 @@ def lookups(today: dt.date) -> dict:
         rows.append({"name": f"{folder} image, built here", "kind": "build", "ref": file, "pinned": "n/a",
                      "used_in": [file], "problem": "", "latest": "n/a", "days_behind": None, "behind": False,
                      "advisories": [], "scanned": False, "not_scanned": "", "target": {"build": [folder, file]}})
+    rows += apk_rows(apk, errors)
     return {"checked": today.isoformat(), "rows": rows, "errors": errors,
-            "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in loose]}
+            "unpinned": [f"{p.file}:{p.line}: {p.ref} is {p.problem}" for p in loose]
+            + [f"{p.file}:{p.line}: apk add {p.ref} is {p.problem}" for p in apk if p.problem]}
 
 
 def scan_rows(report: dict, grype: str | None, docker: str = "docker", budget: float = SCAN_BUDGET) -> dict:
@@ -490,7 +562,7 @@ def completeness(rows: list[dict]) -> list[str]:
     for r in rows:
         if r["problem"]:
             continue
-        if r["kind"] in ("image", "release") and not r["latest"]:
+        if r["kind"] in ("image", "release", "apk") and not r["latest"]:
             out.append(f"{r['ref']}: upstream was not checked")
         if r["kind"] in ("image", "build") and not r["scanned"] and not r["not_scanned"]:
             out.append(f"{r['ref']}: not scanned, and not on the list of images that are not scanned")
@@ -581,7 +653,7 @@ def render(report: dict) -> str:
     ]
     for r in report["rows"]:
         days = "unknown" if r["days_behind"] is None else str(r["days_behind"])
-        if r["kind"] == "build":
+        if r["kind"] in ("build", "apk"):
             days = "n/a"
         if r["problem"]:
             latest, days = f"not checked: {r['problem']}", "unknown"
@@ -589,7 +661,7 @@ def render(report: dict) -> str:
             latest = r["latest"] or "unknown"
         if r["scanned"]:
             count = str(len(r["advisories"]))
-        elif r["kind"] == "release":
+        elif r["kind"] in ("release", "apk"):
             count = "n/a"
         else:
             count = f"not scanned: {cell(r['not_scanned'])}" if r.get("not_scanned") else "not scanned"
