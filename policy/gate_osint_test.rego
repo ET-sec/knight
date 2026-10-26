@@ -184,16 +184,24 @@ test_unlisted_subject_refused_with_reason if {
 	"subject \"example.org\" is not listed under osint.subjects.domains in the signed scope" in D(i)
 }
 
+test_decoy_subject_refused if not A_with(ct, object.union(scope, {"flagged_decoys": ["EXAMPLE.com"]}))
+
+test_range_overlapping_exclusion_refused if {
+	s := object.union(scope, {"excluded": ["198.51.100.64/26", "tunnel"]})
+	not A_with(rdap_ip, s)
+	A_with(object.union(rdap_ip, {"subject": "198.51.100.128/25"}), s)
+}
+
+# Each test below failed before its fix.
+
+# An excluded subject had one reason with a decoy, "excluded or flagged as a decoy"; it now names
+# the exclusion alone, and an exclusion never stops the lane.
 test_excluded_subject_refused if {
 	s := object.union(scope, {"excluded": ["example.com"]})
 	not A_with(ct, s)
 	"subject \"example.com\" is excluded in the scope" in D_with(ct, s)
 	not gate.stop_lane with input as ct with data.scope as s with time.now_ns as g.noon
 }
-
-test_decoy_subject_refused if not A_with(ct, object.union(scope, {"flagged_decoys": ["EXAMPLE.com"]}))
-
-# Each test below failed before its fix.
 
 # A decoy reached by any route stops the lane (decision 0016, point 4). A decoy named as a lookup
 # subject was refused as an exclusion is, and the OSINT lane went on to the next lookup.
@@ -207,12 +215,6 @@ test_a_decoy_named_as_a_lookup_subject_stops_the_osint_lane if {
 	gate.stop_lane with input as rdap_ip with data.scope as r with time.now_ns as g.noon
 	h := object.union(ct, {"subject_kind": "hostname", "subject": "mail.example.net"})
 	gate.stop_lane with input as h with data.scope as object.union(scope, {"flagged_decoys": ["mail.example.net"]}) with time.now_ns as g.noon
-}
-
-test_range_overlapping_exclusion_refused if {
-	s := object.union(scope, {"excluded": ["198.51.100.64/26", "tunnel"]})
-	not A_with(rdap_ip, s)
-	A_with(object.union(rdap_ip, {"subject": "198.51.100.128/25"}), s)
 }
 
 # --- the source is listed, takes the kind, and lookups are allowed ----------------------
@@ -505,6 +507,14 @@ test_osint_source_refused_in_another_lane if not A(object.union(ct, {"lane": "sc
 
 test_other_lane_tool_refused_in_osint if not A(object.union(ct, {"tool": "nmap"}))
 
+test_only_recon_class if {
+	tools := object.union(data.catalog.tools, {"crtsh": object.union(data.catalog.tools.crtsh, {"class": "exploit"})})
+	i := ct
+	not gate.allow with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
+	r := gate.deny with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
+	"OSINT calls are recon class only, and \"crtsh\" is not" in r
+}
+
 # --- the port, the destination and the target-lane rules ---------------------------
 # Each test below failed before its fix.
 
@@ -606,14 +616,6 @@ test_an_osint_destination_flagged_as_a_decoy_stops_the_lane if {
 			gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
 		}
 	}
-}
-
-test_only_recon_class if {
-	tools := object.union(data.catalog.tools, {"crtsh": object.union(data.catalog.tools.crtsh, {"class": "exploit"})})
-	i := ct
-	not gate.allow with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
-	r := gate.deny with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
-	"OSINT calls are recon class only, and \"crtsh\" is not" in r
 }
 
 # --- the run-wide checks still apply ------------------------------------------------------
