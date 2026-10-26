@@ -663,8 +663,19 @@ def _runs_docker(node: ast.AST) -> bool:
     return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
 
 
+# The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
+SECURITY_MODULES = (
+    "src/knight/records.py",
+    "src/knight/addresses.py",
+    "src/knight/evidence.py",
+    "src/knight/keystore.py",
+    "src/knight/parsers",
+)
+
+
 def check_quality_gates(errors: list[str]) -> None:
-    """pyproject.toml names the rules ruff checks in CI, since ruff with none named runs defaults nobody chose (06-build-review)."""
+    """pyproject.toml names the rules ruff checks in CI, since ruff with none named runs defaults nobody chose,
+    and holds every security module git tracks to strict typing under mypy (06-build-review)."""
     path = ROOT / "pyproject.toml"
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -677,6 +688,27 @@ def check_quality_gates(errors: list[str]) -> None:
     select = table.get("select") if isinstance(table, dict) else None
     if not isinstance(select, list) or not select or not all(isinstance(rule, str) and rule for rule in select):
         errors.append("pyproject.toml: [tool.ruff.lint] select must name the rules ruff checks in CI, as a list of rule codes; with none named ruff runs its defaults")
+    tool = doc.get("tool")
+    mypy = tool.get("mypy") if isinstance(tool, dict) else None
+    if not isinstance(mypy, dict):
+        errors.append("pyproject.toml: [tool.mypy] is missing; it holds the security modules to strict typing in CI")
+        return
+    if mypy.get("strict") is not True:
+        errors.append("pyproject.toml: [tool.mypy] strict must be true, so mypy holds the security modules to strict typing")
+    if mypy.get("follow_imports") != "silent":
+        errors.append('pyproject.toml: [tool.mypy] follow_imports must be "silent", so an imported module gives its types '
+                      "and its own errors wait until it joins files")
+    files = mypy.get("files")
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        errors.append("pyproject.toml: [tool.mypy] files must list the security modules mypy checks, as a list of paths")
+        return
+    named = {f.strip("/") for f in files}
+    names = tracked.files(ROOT)
+    for path in SECURITY_MODULES:
+        if path in named or not (path in names or any(n.startswith(path + "/") for n in names)):
+            continue
+        errors.append(f"pyproject.toml: [tool.mypy] files leaves out {path}, a security module; "
+                      "add it so mypy holds it to strict typing (docs/research/06-build-review.md)")
 
 
 def check_pins(errors: list[str]) -> None:

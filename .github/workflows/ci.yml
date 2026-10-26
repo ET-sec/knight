@@ -45,6 +45,9 @@ jobs:
       # The rules ruff checks are the ones pyproject.toml names, at the version requirements-dev.txt pins.
       - name: Ruff lint
         run: ruff check --output-format github .
+      # The modules mypy holds to strict typing are the ones pyproject.toml [tool.mypy] files lists.
+      - name: Strict typing of the security modules
+        run: mypy
       - name: Python unit tests
         env:
           PYTHONPATH: src

@@ -88,7 +88,9 @@ def read_record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
         body = json.loads(raw)
     except (ValueError, RecursionError) as exc:
         raise RecordError(f"record {name} is not a JSON document") from exc
-    call = body.get("call") if isinstance(body, dict) else None
+    if not isinstance(body, dict):
+        raise RecordError(f"record {name} has no call with a target")
+    call = body.get("call")
     if not isinstance(call, dict) or not isinstance(call.get("target"), str):
         raise RecordError(f"record {name} has no call with a target")
     if call.get("engagement") != engagement or call.get("run_id") != run_id:
