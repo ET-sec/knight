@@ -107,6 +107,14 @@ def test_a_flagged_image_is_refused_with_the_finding_count(tmp_path, monkeypatch
     assert not audit.chain_path("eng-scan").exists()
 
 
+def test_a_flagged_image_does_not_stop_tools_build(tmp_path, monkeypatch):
+    # Building is how a flagged image gets replaced, so the refusal belongs to the call path alone.
+    _built(tmp_path, monkeypatch)
+    _record()
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    assert tools.build(tmp_path, daemon=daemons.lanes()) == [("box", images.tag("box", tmp_path))]
+
+
 def test_a_dated_waiver_bound_to_the_image_id_lets_it_run_and_is_recorded(tmp_path, monkeypatch):
     _built(tmp_path, monkeypatch)
     _record()

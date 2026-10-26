@@ -63,6 +63,10 @@ def folders(root: Path | None = None) -> list[str]:
 
 
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
-    """Build the egress guard and every image a runnable profile names under `build`, on `daemon` or the lanes daemon; returns (folder, tag) pairs."""
+    """Build the egress guard and every image a runnable profile names under `build`, on `daemon` or the lanes daemon; returns (folder, tag) pairs.
+
+    Images are made ready without the scan check (images.ready): building is how a flagged image is replaced,
+    and the refusal belongs to the calls that run it (images.ensure).
+    """
     daemon = daemon or daemons.lanes()
-    return [(f, images.ensure(f, root, daemon=daemon)) for f in folders(root)]
+    return [(f, images.ready(f, root, daemon=daemon)) for f in folders(root)]

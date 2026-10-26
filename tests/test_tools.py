@@ -206,7 +206,7 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
 
 def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
-    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
+    monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once.
     assert built == ["crawler", "guard", "naabu", "nmap", "osint", "zap"]

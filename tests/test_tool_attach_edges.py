@@ -132,7 +132,7 @@ def test_build_makes_the_guard_and_each_current_tool_folder_once(monkeypatch):
         {"status": "planned", "builds": ["next"]},
     ]
     monkeypatch.setattr(tools, "rows", lambda root=None: rows)
-    monkeypatch.setattr(tools.images, "ensure", lambda f, root=None, **_: built.append(f) or "t")
+    monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or "t")
     assert tools.build() == [("crawler", "t"), ("guard", "t")] and built == ["crawler", "guard"]
     monkeypatch.setattr(tools, "rows", lambda root=None: [])
     assert tools.build() == [("guard", "t")]
@@ -165,7 +165,7 @@ def test_tools_build_failure_is_a_refusal(monkeypatch, capsys):
     def broken(f, root=None, **_):
         raise images.ImageError("cannot build crawler: boom")
 
-    monkeypatch.setattr(tools.images, "ensure", broken)
+    monkeypatch.setattr(tools.images, "ready", broken)
     assert cli.main(["tools", "build"]) == 2
     assert "refuse: cannot build crawler: boom" in capsys.readouterr().err
 
