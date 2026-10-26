@@ -13,7 +13,7 @@ import yaml
 
 import dockerargv
 import livelab
-from knight import cli, daemons, images, parse, profile, run, scope, tools
+from knight import cli, daemons, images, parse, profile, run, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -384,7 +384,7 @@ def test_the_built_scout_images_have_no_shell_and_no_package_manager(folder):
     try:
         listing = subprocess.run(["docker", "export", created], capture_output=True, check=True).stdout
     finally:
-        subprocess.run(["docker", "rm", created], capture_output=True)
+        subprocess.run(["docker", "rm", created], capture_output=True, check=False)
     names = set(tarfile.open(fileobj=io.BytesIO(listing)).getnames())
     assert not names & {"bin/sh", "bin/busybox", "sbin/apk", "usr/bin/ssl_client"}
     # apk's record of what is installed stays, so a scanner still sees the packages left.

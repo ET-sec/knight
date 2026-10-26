@@ -143,7 +143,7 @@ class Repository:
         self.git(self.main, "worktree", "add", "-q", "-b", "side", str(self.linked))
 
     def git(self, where: Path, *args: str) -> str:
-        done = subprocess.run(["git", *args], cwd=where, env=self.env, capture_output=True, text=True)
+        done = subprocess.run(["git", *args], cwd=where, env=self.env, capture_output=True, text=True, check=False)
         assert done.returncode == 0, f"git {' '.join(args)}: {done.stderr}"
         return done.stdout
 
@@ -156,7 +156,7 @@ class Repository:
         put(where, f"change-{n}.txt", f"change {n}\n")
         self.git(where, "add", f"change-{n}.txt")
         env = {**self.env, "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
-        return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True)
+        return subprocess.run(["git", "commit", "-q", "-m", f"change {n}"], cwd=where, env=env, capture_output=True, text=True, check=False)
 
     def lookup(self, where: Path, name: str) -> subprocess.CompletedProcess:
         """Sources this checkout's lib.sh under set -euo pipefail and asks private_file for `name` as the hooks do, left of an ||.
@@ -165,7 +165,7 @@ class Repository:
         The script exits with the status private_file returned.
         """
         script = r"""set -euo pipefail; . "$1"; out="$(private_file "$2")" || exit $?; printf '%s\n' "$out";"""
-        return subprocess.run(["bash", "-c", script, "lookup", str(LIB), name], cwd=where, env=self.env, capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", script, "lookup", str(LIB), name], cwd=where, env=self.env, capture_output=True, text=True, check=False)
 
     def clone(self) -> Path:
         path = self.base / "clone"
@@ -195,7 +195,7 @@ class Repository:
         end = next(i for i, line in enumerate(lines) if "scripts/check_repo.py" in line)
         script = "".join(lines[:end])
         assert "gitleaks git --staged" in script
-        return subprocess.run(["bash", "-c", script], cwd=where, env=self.env, capture_output=True, text=True)
+        return subprocess.run(["bash", "-c", script], cwd=where, env=self.env, capture_output=True, text=True, check=False)
 
     def remote(self) -> Path:
         """A new bare repository beside the checkouts, added as origin, for pushes through the pre-push hook under test."""
@@ -205,7 +205,7 @@ class Repository:
         return path
 
     def push(self, where: Path, branch: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "push", "-q", "origin", branch], cwd=where, env=self.env, capture_output=True, text=True)
+        return subprocess.run(["git", "push", "-q", "origin", branch], cwd=where, env=self.env, capture_output=True, text=True, check=False)
 
     def failing_git(self, argument: str) -> None:
         """Puts a git first on PATH that fails every call given `argument` and hands any other call to the real git."""
@@ -259,7 +259,7 @@ def test_git_in_a_test_repository_reads_no_config_ignore_or_attributes_file_from
     repo = Repository(base)
     for where in (repo.main, repo.linked):
         scopes = {line.split("\t")[0] for line in repo.git(where, "config", "--list", "--show-scope").splitlines()}
-        ignored = subprocess.run(["git", "check-ignore", "notes.txt", "change-1.txt"], cwd=where, env=repo.env, capture_output=True, text=True)
+        ignored = subprocess.run(["git", "check-ignore", "notes.txt", "change-1.txt"], cwd=where, env=repo.env, capture_output=True, text=True, check=False)
         # Apple Git's bundled gitattributes sets diff=swift and diff=objc on the other two.
         attributes = repo.git(where, "check-attr", "-a", "notes.txt", "App.swift", "View.m")
         # Only the test repository's own config, no file ignored and no attribute set.

@@ -153,11 +153,11 @@ def test_runnable_looks_in_every_lane(monkeypatch):
 def test_tools_list_text_for_unwrapped_and_profileless_tools(capsys):
     cli.main(["tools", "list"])
     lines = capsys.readouterr().out.splitlines()
-    playwright = next(i for i, l in enumerate(lines) if l.startswith("playwright "))
+    playwright = next(i for i, line in enumerate(lines) if line.startswith("playwright "))
     assert "wrapped by" not in lines[playwright]
-    nmap = next(i for i, l in enumerate(lines) if l.startswith("nmap "))
+    nmap = next(i for i, line in enumerate(lines) if line.startswith("nmap "))
     assert "wrapped by nmap/" in lines[nmap]
-    burp = next(i for i, l in enumerate(lines) if l.startswith("burp "))
+    burp = next(i for i, line in enumerate(lines) if line.startswith("burp "))
     assert lines[burp + 1].strip() == "runs as: nothing yet (no profile file)"
 
 

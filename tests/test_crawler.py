@@ -212,20 +212,20 @@ def out_records(capsys):
     return [json.loads(line) for line in capsys.readouterr().out.splitlines()]
 
 
-O = "http://10.0.0.5:3000"
+ORIGIN = "http://10.0.0.5:3000"
 
 
 def test_only_links_on_the_one_origin_are_followed(crawl, capsys):
     links = [
-        "/a", O + "/b?x=1#frag", "https://10.0.0.5:3000/c", O.replace("3000", "3001") + "/d",
+        "/a", ORIGIN + "/b?x=1#frag", "https://10.0.0.5:3000/c", ORIGIN.replace("3000", "3001") + "/d",
         "http://10.0.0.6:3000/e", "//evil.example/f", "http://10.0.0.5:3000@evil.example/h",
         "http:///i", "mailto:x@y.test", "http://10.0.0.5/j", "javascript:alert(1)", "#top",
     ]
-    assert crawl({O + "/": {"title": "Home", "links": links}}) == 0
+    assert crawl({ORIGIN + "/": {"title": "Home", "links": links}}) == 0
     fetched = set(World.fetched)
-    assert O + "/a" in fetched and O + "/b?x=1" in fetched
+    assert ORIGIN + "/a" in fetched and ORIGIN + "/b?x=1" in fetched
     for u in fetched:
-        assert u.startswith(O + "/"), u
+        assert u.startswith(ORIGIN + "/"), u
     pages = [r for r in out_records(capsys) if r["kind"] == "page"]
     assert {"/a", "/b?x=1"} <= {p["path"] for p in pages}
     assert not any("evil" in p["path"] or p["path"].startswith("//") for p in pages)
@@ -239,9 +239,9 @@ def test_a_base_href_or_a_refresh_never_moves_the_crawl_off_the_origin(crawl, ca
         b'</head><body><a href="relative/x">x</a></body></html>'
     )
     page = {"title": "Home", "body": body, "headers": {"Content-Type": "text/html", "Refresh": "0; url=http://offscope.lab.test/"}, "links": ["relative/x", "http://offscope.lab.test/canonical"]}
-    assert crawl({O + "/": page}) == 0
-    assert O + "/relative/x" in World.fetched
-    assert all(u.startswith(O + "/") for u in World.fetched), World.fetched
+    assert crawl({ORIGIN + "/": page}) == 0
+    assert ORIGIN + "/relative/x" in World.fetched
+    assert all(u.startswith(ORIGIN + "/") for u in World.fetched), World.fetched
 
 
 def test_seeds_and_the_default_port_for_each_scheme(crawl, capsys):
@@ -261,18 +261,18 @@ def test_ipv6_origin(crawl, capsys):
 
 
 def test_a_bare_origin_link_is_the_root_and_each_path_is_recorded_once(crawl, capsys):
-    crawl({O + "/": {"links": [O, O + "/", "/a", "/a", "/a#x"]}, O + "/a": {"links": ["/", "/a"]}})
+    crawl({ORIGIN + "/": {"links": [ORIGIN, ORIGIN + "/", "/a", "/a", "/a#x"]}, ORIGIN + "/a": {"links": ["/", "/a"]}})
     pages = [r["path"] for r in out_records(capsys) if r["kind"] == "page"]
     assert pages.count("/") == 1 and pages.count("/a") == 1 and "" not in pages
 
 
 def test_a_link_repeated_on_one_page_is_fetched_once(crawl, capsys):
-    crawl({O + "/": {"links": ["/a", "/a", "/a#x"]}})
-    assert World.fetched.count(O + "/a") == 1
+    crawl({ORIGIN + "/": {"links": ["/a", "/a", "/a#x"]}})
+    assert World.fetched.count(ORIGIN + "/a") == 1
 
 
 def test_the_page_cap_and_the_summary_agree_and_parse(crawl, capsys):
-    site = {O + "/": {"links": [f"/p{i}" for i in range(30)]}}
+    site = {ORIGIN + "/": {"links": [f"/p{i}" for i in range(30)]}}
     crawl(site, max_pages=3)
     recs = out_records(capsys)
     pages = [r for r in recs if r["kind"] == "page"]
@@ -283,14 +283,14 @@ def test_the_page_cap_and_the_summary_agree_and_parse(crawl, capsys):
 
 def test_robots_sitemap_and_location_are_followed_on_origin_only(crawl, capsys):
     site = {
-        O + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"User-agent: *\nDisallow: /admin\nAllow: /pub\nSitemap: http://evil.example/s.xml\nCrawl-delay: /nope\n"},
-        O + "/sitemap.xml": {"headers": {"Content-Type": "application/xml"}, "locs": [O + "/from-sitemap", "http://evil.example/x"]},
-        O + "/": {"status": 302, "headers": {"Content-Type": "text/html", "Location": "/landing"}},
-        O + "/pub": {"status": 302, "headers": {"Content-Type": "text/plain", "Location": "http://evil.example/"}},
+        ORIGIN + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"User-agent: *\nDisallow: /admin\nAllow: /pub\nSitemap: http://evil.example/s.xml\nCrawl-delay: /nope\n"},
+        ORIGIN + "/sitemap.xml": {"headers": {"Content-Type": "application/xml"}, "locs": [ORIGIN + "/from-sitemap", "http://evil.example/x"]},
+        ORIGIN + "/": {"status": 302, "headers": {"Content-Type": "text/html", "Location": "/landing"}},
+        ORIGIN + "/pub": {"status": 302, "headers": {"Content-Type": "text/plain", "Location": "http://evil.example/"}},
     }
     crawl(site)
     f = set(World.fetched)
-    assert {O + "/admin", O + "/pub", O + "/from-sitemap", O + "/landing"} <= f
+    assert {ORIGIN + "/admin", ORIGIN + "/pub", ORIGIN + "/from-sitemap", ORIGIN + "/landing"} <= f
     assert not any("evil" in u or "nope" in u for u in f)
 
 
@@ -320,8 +320,8 @@ def test_out_of_range_arguments_are_refused(crawl, capsys, change):
 
 
 def test_a_malformed_port_in_one_link_does_not_drop_the_others(crawl, capsys):
-    crawl({O + "/": {"links": ["http://10.0.0.5:abc/", "http://10.0.0.5:99999/", "/after"]}})
-    assert O + "/after" in World.fetched
+    crawl({ORIGIN + "/": {"links": ["http://10.0.0.5:abc/", "http://10.0.0.5:99999/", "/after"]}})
+    assert ORIGIN + "/after" in World.fetched
 
 
 def test_a_response_url_without_a_host_is_ignored(crawl, capsys):
@@ -332,25 +332,25 @@ def test_a_response_url_without_a_host_is_ignored(crawl, capsys):
 
 
 def test_a_fetched_page_is_not_requested_again(crawl, capsys):
-    crawl({O + "/": {"links": ["/a"]}, O + "/a": {"links": ["/", O + "/"]}})
-    assert World.fetched.count(O + "/") == 1
+    crawl({ORIGIN + "/": {"links": ["/a"]}, ORIGIN + "/a": {"links": ["/", ORIGIN + "/"]}})
+    assert World.fetched.count(ORIGIN + "/") == 1
 
 
 def test_the_seeds_and_every_queued_link_count_against_max_pages(crawl, capsys):
-    crawl({O + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=1)
+    crawl({ORIGIN + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=1)
     # The discovery files go first, so a one-page budget reads robots.txt.
-    assert World.fetched == [O + "/robots.txt"]
+    assert World.fetched == [ORIGIN + "/robots.txt"]
     World.fetched.clear()
-    crawl({O + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=6)
-    assert len(World.fetched) == 6 and World.fetched[4:] == [O + "/p0", O + "/p1"]
+    crawl({ORIGIN + "/": {"links": [f"/p{i}" for i in range(30)]}}, max_pages=6)
+    assert len(World.fetched) == 6 and World.fetched[4:] == [ORIGIN + "/p0", ORIGIN + "/p1"]
 
 
 def test_robots_sitemap_lines_are_followed_and_a_missing_robots_is_not_read(crawl, capsys):
-    crawl({O + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Sitemap: /sm2.xml\n"}})
-    assert O + "/sm2.xml" in World.fetched
+    crawl({ORIGIN + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Sitemap: /sm2.xml\n"}})
+    assert ORIGIN + "/sm2.xml" in World.fetched
     World.fetched.clear()
-    crawl({O + "/robots.txt": {"status": 404, "headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /secret\n"}})
-    assert O + "/secret" not in World.fetched
+    crawl({ORIGIN + "/robots.txt": {"status": 404, "headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /secret\n"}})
+    assert ORIGIN + "/secret" not in World.fetched
 
 
 def test_the_parser_refuses_a_protocol_relative_path():
@@ -365,16 +365,16 @@ def test_the_parser_refuses_a_protocol_relative_path():
 def test_the_crawler_loads_without_scrapling_and_leaves_no_bytecode(monkeypatch):
     monkeypatch.setitem(sys.modules, "scrapling", None)  # any import of it would fail
     mod = load_crawler("crawl_without_scrapling")
-    assert mod.origin_path(O + "/x", "http", "10.0.0.5", 3000) == "/x"
+    assert mod.origin_path(ORIGIN + "/x", "http", "10.0.0.5", 3000) == "/x"
     assert not (ROOT / "crawler" / "__pycache__").exists()
 
 
 @pytest.mark.parametrize(
     "url, path",
     [
-        (O + "/a?b=1", "/a?b=1"),
-        (O, "/"),
-        (O + "/a#frag", "/a"),
+        (ORIGIN + "/a?b=1", "/a?b=1"),
+        (ORIGIN, "/"),
+        (ORIGIN + "/a#frag", "/a"),
         ("HTTP://10.0.0.5:3000/a", "/a"),
         ("http://user@10.0.0.5:3000/a", None),
         ("http://user:pw@10.0.0.5:3000/a", None),
@@ -413,33 +413,33 @@ def test_cap_strips_control_format_and_separator_characters_before_cutting(crawl
 
 
 def test_credentials_in_a_link_are_never_followed(crawl, capsys):
-    crawl({O + "/": {"links": ["http://admin:pw@10.0.0.5:3000/x", "http://admin@10.0.0.5:3000/y", "/z"]}})
-    assert O + "/z" in World.fetched
+    crawl({ORIGIN + "/": {"links": ["http://admin:pw@10.0.0.5:3000/x", "http://admin@10.0.0.5:3000/y", "/z"]}})
+    assert ORIGIN + "/z" in World.fetched
     assert not any("@" in u for u in World.fetched)
     assert not any(u.endswith(("/x", "/y")) for u in World.fetched)
 
 
 def test_double_slash_and_backslash_paths_are_never_followed(crawl, capsys):
-    crawl({O + "/": {"links": ["//evil.example/a", O + "//evil.example/b", "/c\\d", "\\\\evil.example\\e", "/ok"]}})
-    assert O + "/ok" in World.fetched
-    assert not any("evil" in u or "\\" in u or u.startswith(O + "//") for u in World.fetched)
+    crawl({ORIGIN + "/": {"links": ["//evil.example/a", ORIGIN + "//evil.example/b", "/c\\d", "\\\\evil.example\\e", "/ok"]}})
+    assert ORIGIN + "/ok" in World.fetched
+    assert not any("evil" in u or "\\" in u or u.startswith(ORIGIN + "//") for u in World.fetched)
 
 
 def test_links_read_from_one_page_are_capped(crawl, capsys, monkeypatch):
     monkeypatch.setattr(crawl.mod, "MAX_LINKS", 5)
-    crawl({O + "/": {"links": [f"/p{i}" for i in range(20)]}})
-    assert [u for u in World.fetched if "/p" in u] == [O + f"/p{i}" for i in range(5)]
+    crawl({ORIGIN + "/": {"links": [f"/p{i}" for i in range(20)]}})
+    assert [u for u in World.fetched if "/p" in u] == [ORIGIN + f"/p{i}" for i in range(5)]
 
 
 def test_output_stops_at_the_byte_cap_and_the_summary_counts_what_was_written(crawl, capsys, monkeypatch):
     monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", 600)
-    crawl({O + "/": {"title": "t" * 200, "links": [f"/p{i}" for i in range(30)]}, **{O + f"/p{i}": {"title": "t" * 200} for i in range(30)}})
+    crawl({ORIGIN + "/": {"title": "t" * 200, "links": [f"/p{i}" for i in range(30)]}, **{ORIGIN + f"/p{i}": {"title": "t" * 200} for i in range(30)}})
     out = capsys.readouterr().out
     lines = out.splitlines()
-    records = [json.loads(l) for l in lines]
+    records = [json.loads(line) for line in lines]
     pages = [r for r in records if r["kind"] == "page"]
     assert 0 < len(pages) < 30
-    assert sum(len(l) + 1 for l in lines[:-1]) <= 600
+    assert sum(len(line) + 1 for line in lines[:-1]) <= 600
     assert records[-1]["kind"] == "summary" and records[-1]["pages"] == len(pages)
 
 
@@ -450,14 +450,14 @@ def test_the_session_sets_no_accept_encoding_so_compression_stays_on(crawl, caps
 
 
 def test_control_and_format_characters_in_page_fields_are_stripped(crawl, capsys):
-    crawl({O + "/": {"title": "Ho me\x1b[2J‮", "headers": {"Content-Type": "text/html", "Server": "ng​inx"}}})
+    crawl({ORIGIN + "/": {"title": "Ho me\x1b[2J‮", "headers": {"Content-Type": "text/html", "Server": "ng​inx"}}})
     first = next(r for r in out_records(capsys) if r["kind"] == "page" and r["path"] == "/")
     assert first["title"] == "Home[2J" and first["server"] == "nginx"
 
 
 def test_the_x_powered_by_header_is_kept_as_a_capped_field_and_parses(crawl, capsys):
     # The two headers that name a technology: Server and X-Powered-By. Rule set web-1's graph reads both.
-    crawl({O + "/": {"title": "Home", "headers": {"Content-Type": "text/html", "X-Powered-By": "Express‮" + "x" * 400}}})
+    crawl({ORIGIN + "/": {"title": "Home", "headers": {"Content-Type": "text/html", "X-Powered-By": "Express‮" + "x" * 400}}})
     out = capsys.readouterr().out
     first = next(r for r in (json.loads(line) for line in out.splitlines()) if r["kind"] == "page" and r["path"] == "/")
     assert first["powered_by"].startswith("Express") and len(first["powered_by"]) == 256 and "‮" not in first["powered_by"]
@@ -471,14 +471,14 @@ def test_the_x_powered_by_header_is_kept_as_a_capped_field_and_parses(crawl, cap
 def test_a_body_past_the_cap_stops_its_transfer_and_is_recorded_as_truncated(crawl, capsys, monkeypatch):
     monkeypatch.setattr(crawl.mod, "MAX_BODY", 40000)
     bomb = b"<html><title>x</title>" + b"\0" * 100000  # a body that inflates past the cap, as a gzip bomb does
-    site = {O + "/": {"title": "Home", "links": ["/bomb", "/after"]}, O + "/bomb": {"title": "Bomb", "body": bomb, "links": ["/never"]}, O + "/after": {"title": "After"}}
+    site = {ORIGIN + "/": {"title": "Home", "links": ["/bomb", "/after"]}, ORIGIN + "/bomb": {"title": "Bomb", "body": bomb, "links": ["/never"]}, ORIGIN + "/after": {"title": "After"}}
     assert crawl(site) == 0
     out = capsys.readouterr().out
     recs = [json.loads(line) for line in out.splitlines()]
     pages = {r["path"]: r for r in recs if r["kind"] == "page"}
     # The bomb is a page like any other, marked truncated, read only up to the cap, and its links are not followed.
     assert pages["/bomb"]["truncated"] is True and pages["/bomb"]["status"] == 200 and pages["/bomb"]["title"] == "Bomb"
-    assert (O + "/bomb", 40000) in Selector.built and O + "/never" not in World.fetched
+    assert (ORIGIN + "/bomb", 40000) in Selector.built and ORIGIN + "/never" not in World.fetched
     # Every other page is still there, and the output parses whole.
     assert pages["/after"]["truncated"] is False and pages["/"]["title"] == "Home"
     parsed = {p["path"]: p for p in parse.scrapling_crawl_v1(out.encode())}
@@ -494,7 +494,7 @@ def test_the_body_cap_is_the_documented_four_megabytes(crawler):
 
 
 def test_a_resource_that_fails_for_another_reason_is_skipped_and_the_crawl_goes_on(crawl, capsys):
-    site = {O + "/": {"links": ["/broken", "/after"]}, O + "/broken": {"error": True}, O + "/after": {"title": "After"}}
+    site = {ORIGIN + "/": {"links": ["/broken", "/after"]}, ORIGIN + "/broken": {"error": True}, ORIGIN + "/after": {"title": "After"}}
     assert crawl(site) == 0
     recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     paths = [r["path"] for r in recs if r["kind"] == "page"]
@@ -504,9 +504,9 @@ def test_a_resource_that_fails_for_another_reason_is_skipped_and_the_crawl_goes_
 
 
 def test_every_request_carries_its_own_capped_body(crawl, capsys):
-    crawl({O + "/": {"links": ["/a"]}})
+    crawl({ORIGIN + "/": {"links": ["/a"]}})
     # The seeds and every followed link: a request the crawler makes without a body cap would be read whole.
-    assert O + "/a" in World.fetched and len(Selector.built) >= 2
+    assert ORIGIN + "/a" in World.fetched and len(Selector.built) >= 2
 
 
 # --- A slow site ends the crawl on time, with what it has ------------------
@@ -525,8 +525,8 @@ class Clock:
 
 def drip(n):
     """A home page linking n pages that each answer slowly and then time out, as a 1 byte a second site does."""
-    site = {O + "/": {"title": "Home", "links": [f"/drip{i}" for i in range(n)]}}
-    site.update({O + f"/drip{i}": {"body": b"x" * 20, "timeout": True} for i in range(n)})
+    site = {ORIGIN + "/": {"title": "Home", "links": [f"/drip{i}" for i in range(n)]}}
+    site.update({ORIGIN + f"/drip{i}": {"body": b"x" * 20, "timeout": True} for i in range(n)})
     return site
 
 
@@ -570,8 +570,8 @@ def test_a_page_that_answers_resets_the_count_of_timeouts(crawl, capsys, monkeyp
     links = []
     for i in range(4):
         links += [f"/slow{i}", f"/fast{i}"]
-        site[O + f"/slow{i}"] = {"body": b"x", "timeout": True}
-        site[O + f"/fast{i}"] = {"title": "fast"}
-    site[O + "/"]["links"] = links
+        site[ORIGIN + f"/slow{i}"] = {"body": b"x", "timeout": True}
+        site[ORIGIN + f"/fast{i}"] = {"title": "fast"}
+    site[ORIGIN + "/"]["links"] = links
     assert crawl(site) == 0
-    assert World.paused == 0 and all(O + f"/fast{i}" in World.fetched for i in range(4))
+    assert World.paused == 0 and all(ORIGIN + f"/fast{i}" in World.fetched for i in range(4))

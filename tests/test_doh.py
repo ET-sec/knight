@@ -547,9 +547,9 @@ def test_a_signed_domain_under_an_opt_out_parent_cannot_be_downgraded(opt_out):
 def test_unit_a_denial_resting_on_a_delegation_or_dname_is_refused():
     ns, dname, apex = {dns.rdatatype.NS}, {dns.rdatatype.DNAME}, {dns.rdatatype.NS, dns.rdatatype.SOA}
     name, zone = f.N("a.b.example.test."), f.N("example.test.")
-    for types in (ns, dname):
+    for kinds in (ns, dname):
         with pytest.raises(doh.DnsError, match="rests on b.example.test., a delegation or alias"):
-            doh._not_below_a_cut(f.N("b.example.test."), types, name, zone)
+            doh._not_below_a_cut(f.N("b.example.test."), kinds, name, zone)
     # The zone's own apex, the name itself and an unrelated owner are fine.
     doh._not_below_a_cut(zone, apex, name, zone)
     doh._not_below_a_cut(name, ns, name, zone)

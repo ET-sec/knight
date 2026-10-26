@@ -32,8 +32,11 @@ Before you push, run what CI runs:
 ```sh
 opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null && opa test policy catalog examples/scope
 python3 scripts/check_repo.py
+ruff check .
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
+
+`ruff check .` checks the rules `[tool.ruff.lint]` in `pyproject.toml` names, with the ruff version `requirements-dev.txt` pins, as the `policy` job does.
 
 The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or diagram source before you run `scripts/check_repo.py` or `scripts/check_repo.py --record-renders`; until then neither sees it.
 

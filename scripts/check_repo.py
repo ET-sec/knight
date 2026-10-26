@@ -663,6 +663,22 @@ def _runs_docker(node: ast.AST) -> bool:
     return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
 
 
+def check_quality_gates(errors: list[str]) -> None:
+    """pyproject.toml names the rules ruff checks in CI, since ruff with none named runs defaults nobody chose (06-build-review)."""
+    path = ROOT / "pyproject.toml"
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"pyproject.toml: cannot read it: {exc}")
+        return
+    table: object = doc
+    for key in ("tool", "ruff", "lint"):
+        table = table.get(key) if isinstance(table, dict) else None
+    select = table.get("select") if isinstance(table, dict) else None
+    if not isinstance(select, list) or not select or not all(isinstance(rule, str) and rule for rule in select):
+        errors.append("pyproject.toml: [tool.ruff.lint] select must name the rules ruff checks in CI, as a list of rule codes; with none named ruff runs its defaults")
+
+
 def check_pins(errors: list[str]) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
     every release binary a workflow downloads is checked by SHA-256, and every build folder is one
@@ -705,6 +721,7 @@ def run(args: argparse.Namespace) -> int:
     check_benchmark_suites(warnings)
     check_workflows(errors)
     check_docker_calls(errors)
+    check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:
         print("warning:", w)

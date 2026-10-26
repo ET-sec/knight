@@ -875,7 +875,7 @@ def check(doc: Any, pub: Path) -> list[str]:
     if not isinstance(mine, list) or len(mine) != len(theirs):
         problems.append(f"recomputing gives {len(theirs)} candidates, the plan holds {len(mine) if isinstance(mine, list) else 'none'}")
     else:
-        for a, b in zip(mine, theirs):
+        for a, b in zip(mine, theirs, strict=True):
             if a != b:
                 held = a if isinstance(a, dict) else {}
                 fields = sorted(k for k in {*held, *b} if held.get(k) != b.get(k))

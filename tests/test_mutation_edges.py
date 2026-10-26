@@ -10,7 +10,7 @@ import pytest
 
 import dockerargv
 from knight import daemons, images, parse
-from test_crawler import O, Response, World, crawl, crawler, out_records  # noqa: F401
+from test_crawler import ORIGIN, Response, World, crawl, crawler, out_records  # noqa: F401
 
 BOUNDARY = ["\x00", "\x1f", "\x7f", "\x9f", "؜", "​", "‏", " ", "‮", "⁠", "⁯", "﻿"]
 
@@ -26,7 +26,7 @@ def test_parser_strips_every_range_boundary(c):
 
 
 def _site(n):
-    return {O + "/": {"links": [f"/p{i}" for i in range(n)]}, **{O + f"/p{i}": {"title": "t" * 50} for i in range(n)}}
+    return {ORIGIN + "/": {"links": [f"/p{i}" for i in range(n)]}, **{ORIGIN + f"/p{i}": {"title": "t" * 50} for i in range(n)}}
 
 
 def _lines(crawl, capsys, monkeypatch, cap):
@@ -38,21 +38,21 @@ def _lines(crawl, capsys, monkeypatch, cap):
 def test_output_budget_is_exact_at_the_boundary(crawl, capsys, monkeypatch):
     full = _lines(crawl, capsys, monkeypatch, 10**9)[:-1]
     k = 6
-    exact = sum(len(l) + 1 for l in full[:k])
+    exact = sum(len(line) + 1 for line in full[:k])
     assert len(_lines(crawl, capsys, monkeypatch, exact)) - 1 == k
     assert len(_lines(crawl, capsys, monkeypatch, exact - 1)) - 1 == k - 1
 
 
 def test_nothing_is_written_after_the_budget_stops(crawl, capsys, monkeypatch):
-    big, small = O + "/big", O + "/small"
+    big, small = ORIGIN + "/big", ORIGIN + "/small"
     site = {
-        O + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /big\nDisallow: /small\n"},
+        ORIGIN + "/robots.txt": {"headers": {"Content-Type": "text/plain"}, "body": b"Disallow: /big\nDisallow: /small\n"},
         big: {"title": "t" * 250}, small: {},
     }
     crawl(site)
     full = capsys.readouterr().out.splitlines()[:-1]
-    paths = [json.loads(l)["path"] for l in full]
-    before = sum(len(l) + 1 for l, p in zip(full, paths) if p not in ("/big", "/small"))
+    paths = [json.loads(line)["path"] for line in full]
+    before = sum(len(line) + 1 for line, p in zip(full, paths, strict=True) if p not in ("/big", "/small"))
     small_len = len(full[paths.index("/small")]) + 1
     monkeypatch.setattr(crawl.mod, "MAX_OUTPUT", before + small_len)
     crawl(site)
@@ -61,8 +61,8 @@ def test_nothing_is_written_after_the_budget_stops(crawl, capsys, monkeypatch):
 
 
 def test_a_link_with_a_broken_ipv6_host_is_skipped(crawl, capsys):
-    crawl({O + "/": {"links": ["http://[bad/", "/after"]}})
-    assert O + "/after" in World.fetched
+    crawl({ORIGIN + "/": {"links": ["http://[bad/", "/after"]}})
+    assert ORIGIN + "/after" in World.fetched
 
 
 def _yielded(crawl, url, spec):
@@ -77,12 +77,12 @@ def _yielded(crawl, url, spec):
 def test_links_per_page_cap_is_256_for_html_robots_and_sitemap(crawl, capsys, monkeypatch):
     monkeypatch.setattr(crawl.mod, "SEEDS", ("/",))
     crawl({}, max_pages=500)
-    assert len(_yielded(crawl, O + "/x", {"links": [f"/h{i}" for i in range(300)]})) == 256
+    assert len(_yielded(crawl, ORIGIN + "/x", {"links": [f"/h{i}" for i in range(300)]})) == 256
     body = "".join(f"Disallow: /r{i}\n" for i in range(300)).encode()
     crawl({}, max_pages=500)
-    assert len(_yielded(crawl, O + "/robots.txt", {"headers": {"Content-Type": "text/plain"}, "body": body})) == 256
+    assert len(_yielded(crawl, ORIGIN + "/robots.txt", {"headers": {"Content-Type": "text/plain"}, "body": body})) == 256
     crawl({}, max_pages=500)
-    assert len(_yielded(crawl, O + "/sitemap.xml", {"headers": {"Content-Type": "application/xml"}, "locs": [O + f"/s{i}" for i in range(300)]})) == 256
+    assert len(_yielded(crawl, ORIGIN + "/sitemap.xml", {"headers": {"Content-Type": "application/xml"}, "locs": [ORIGIN + f"/s{i}" for i in range(300)]})) == 256
 
 
 def test_crawler_output_cap_leaves_room_under_the_parser_input_cap(crawler):

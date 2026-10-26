@@ -75,7 +75,7 @@ class GateClock:
         # A gate that asks some other way would leave its clock real; stop here instead.
         assert cmd[1] == "eval" and cmd[-1] == "data.knight.gate", cmd
         ns = (self.now() - EPOCH) // timedelta(microseconds=1) * 1000
-        return subprocess.run([*cmd[:-1], f"data.knight.gate with time.now_ns as {ns}"], **kwargs)
+        return subprocess.run([*cmd[:-1], f"data.knight.gate with time.now_ns as {ns}"], check=kwargs.pop("check", False), **kwargs)
 
 
 def on_the_clock(monkeypatch, now: Callable[[], datetime]) -> None:

@@ -19,13 +19,26 @@ dependencies = [
 [project.optional-dependencies]
 # Reaching a USB security key or Windows Hello for a passkey (decision 0013). Verification never needs it.
 passkey = ["fido2>=2.2.0"]
-dev = ["pytest>=8", "fido2>=2.2.0"]
+# The linters are pinned: CI runs the versions the lock holds, and a new release can add findings.
+dev = ["pytest>=8", "fido2>=2.2.0", "ruff==0.17.1", "mypy==2.4.0", "types-PyYAML==6.0.12.20260906"]
 
 [project.scripts]
 knight = "knight.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = ["scripts/semgrep/knight.py"]   # planted calls, on purpose
+
+# The rules are named because ruff's defaults gave 704 findings on this tree, and its old defaults 509.
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "PLW1510"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["F811"]                            # fixtures imported from another test module return as parameters
+"tests/live/zap_hostile_target.py" = ["E402", "E702"]  # a packed hostile server; imports follow its sys.path setup
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

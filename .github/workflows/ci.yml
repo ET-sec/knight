@@ -42,6 +42,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --require-hashes -r requirements-dev.txt
+      # The rules ruff checks are the ones pyproject.toml names, at the version requirements-dev.txt pins.
+      - name: Ruff lint
+        run: ruff check --output-format github .
       - name: Python unit tests
         env:
           PYTHONPATH: src

@@ -153,9 +153,9 @@ facts:
     untagged:
       - 'tiers are capped at (\d+)'
   halt_seconds:
-    source: {file: tests/test_m1_exit.py, regex: 'started < (\d+), "containers still running'}
+    source: {file: tests/test_m1_exit.py, regex: 'wait_stopped\(eng, started, seconds=(\d+)\)$'}
     copies:
-      - {file: tests/test_audit.py, regex: 'started < (\d+)$'}
+      - {file: tests/test_audit.py, regex: 'wait_stopped\(eng, started, seconds=(\d+)\)$'}
     untagged:
       - '(?:under|within) (\d+) seconds'
   second_sweep_seconds:

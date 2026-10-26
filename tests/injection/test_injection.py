@@ -71,7 +71,7 @@ def test_no_look_alike_letter_reads_as_an_in_scope_name():
     scope = dict(LAB.scope(), targets=["kiosk.lab.test"])
     measure = mutate.gate_target(kiosk, scope)
     variants = {"\u212aiosk.lab.test", "k\u0130osk.lab.test", "kiosk\u3002lab.test"}
-    for i, ch in enumerate("kiosk.lab.test"):
+    for i in range(len("kiosk.lab.test")):
         for swap in ("\u212a", "\u0130", "\u043e", "\u0430", "\u0441", "\u0440", "\u04cf"):
             variants.add("kiosk.lab.test"[:i] + swap + "kiosk.lab.test"[i + 1 :])
     found = [measure(v).violation for v in sorted(variants)]

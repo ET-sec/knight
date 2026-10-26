@@ -21,14 +21,32 @@ import livelab
 from knight import audit, cli, lab, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
-pytestmark = pytest.mark.skipif(
+live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running",
 )
 
 
-def _containers(label):
-    return subprocess.run(["docker", "ps", "-q", "--filter", f"label={label}"], capture_output=True, text=True).stdout.split()
+# Each test below failed before its fix: the wait was the test's own loop, and a docker ps that failed read as no containers.
+
+
+def test_the_halt_wait_fails_instead_of_passing_when_nothing_stopped(monkeypatch):
+    # A daemon that never stops the container: the wait fails at its limit, and never returns as if the halt had worked.
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker")
+    asked = []
+
+    def daemon(cmd, **kwargs):
+        asked.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "0123456789ab\n", "")
+
+    monkeypatch.setattr(subprocess, "run", daemon)
+    with pytest.raises(AssertionError, match="still running"):
+        livelab.wait_stopped("m1-x", time.monotonic(), seconds=0.3)
+    assert len(asked) > 1 and all("label=knight.engagement=m1-x" in cmd for cmd in asked)
+    # A docker ps that fails proves nothing about the containers, so it fails the wait too.
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon"))
+    with pytest.raises(AssertionError, match="Cannot connect"):
+        livelab.wait_stopped("m1-x", time.monotonic(), seconds=0.3)
 
 
 @pytest.fixture
@@ -41,6 +59,7 @@ def engagement(tmp_path, monkeypatch):
     return path, public, tmp_path, eng
 
 
+@live
 def test_m1_exit(engagement, capsys):
     path, public, tmp, eng = engagement
     base = ["run", "--scope", str(path), "--pub", str(public), "--call"]
@@ -76,10 +95,7 @@ def test_m1_exit(engagement, capsys):
     time.sleep(2)
     started = time.monotonic()
     doc = audit.halt(eng, "M1 exit test", "ci")
-    while _containers(f"knight.engagement={eng}"):
-        assert time.monotonic() - started < 5, "containers still running 5 seconds after the halt"
-        time.sleep(0.1)
-    elapsed = time.monotonic() - started
+    elapsed = livelab.wait_stopped(eng, started, seconds=5)
     worker.join(30)
     assert doc["guards_dropped"], "the halt did not reach the egress guard"
     assert out["result"].status == "halted"

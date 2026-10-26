@@ -833,7 +833,7 @@ def test_a_signature_with_junk_appended_fails_the_check(made):
 def test_a_plan_missing_a_recorded_input_fails_the_check(made):
     doc, keys = made
     for key in ("done", "chain_head"):
-        assert "the plan holds no recorded inputs" in plan.check(mutated(doc, lambda d: d["recorded"].pop(key)), keys[1])
+        assert "the plan holds no recorded inputs" in plan.check(mutated(doc, lambda d, key=key: d["recorded"].pop(key)), keys[1])
 
 
 def test_a_signed_scope_that_breaks_the_schema_fails_the_check(home, tmp_path, keys):

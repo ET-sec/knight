@@ -1,4 +1,3 @@
-import json
 
 from knight import cli, run
 from knight.output import terminal

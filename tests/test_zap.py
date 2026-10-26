@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, cli, daemons, findings, gate, parse, profile, run
+from knight import cli, daemons, findings, gate, parse, profile, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab

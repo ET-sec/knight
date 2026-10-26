@@ -125,10 +125,9 @@ def test_no_docker(monkeypatch, real_drop_all):
 
 
 def _scan(guard_name, address, ports):
-    return subprocess.run(
-        ["docker", "run", "--rm", "--network", f"container:{guard_name}", "--cap-drop", "ALL", "--user", "65534:65534",
-         "--read-only", "--entrypoint", "nmap", nmap_image(), "-n", "-Pn", "-sT", "-p", ports, "--max-retries", "0", "--host-timeout", "8s", address],
-        capture_output=True, text=True, check=False,
+    return livelab.docker(
+        "run", "--rm", "--network", f"container:{guard_name}", "--cap-drop", "ALL", "--user", "65534:65534",
+        "--read-only", "--entrypoint", "nmap", nmap_image(), "-n", "-Pn", "-sT", "-p", ports, "--max-retries", "0", "--host-timeout", "8s", address,
     ).stdout
 
 
@@ -144,10 +143,9 @@ def test_real_guard_allows_only_the_approved_address():
         assert "3000/tcp open" in _scan(name, address, "3000")
         gateway = address.rsplit(".", 1)[0] + ".1"
         assert "open" not in _scan(name, gateway, "53,80")
-        tamper = subprocess.run(
-            ["docker", "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "0",
-             "--entrypoint", "iptables", guard.image_tag(), "-P", "OUTPUT", "ACCEPT"],
-            capture_output=True, text=True, check=False,
+        tamper = livelab.docker(
+            "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "0",
+            "--entrypoint", "iptables", guard.image_tag(), "-P", "OUTPUT", "ACCEPT",
         )
         assert tamper.returncode != 0
         assert len(guard.drop_all(eng, daemon=daemons.lanes())) == 1
@@ -198,10 +196,9 @@ def test_the_dns_drop_comes_before_the_loopback_accept():
 
 
 def _lookup(network, name="example.com"):
-    return subprocess.run(
-        ["docker", "run", "--rm", "--network", network, "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
-         "--entrypoint", "nslookup", guard.image_tag(), name],
-        capture_output=True, text=True, timeout=90, check=False,
+    return livelab.docker(
+        "run", "--rm", "--network", network, "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
+        "--entrypoint", "nslookup", guard.image_tag(), name, timeout=90,
     )
 
 
@@ -582,10 +579,9 @@ def test_real_resolve_guard_on_the_lab_answers_lab_names_and_nothing_else():
     address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng, lane="scout")
     name = guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", f"knight-test-resolve-guard-{eng}", "g", eng, "scout", resolve=True, daemon=daemons.lanes())
     try:
-        conf = subprocess.run(
-            ["docker", "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
-             "--entrypoint", "cat", guard.image_tag(), "/etc/resolv.conf"],
-            capture_output=True, text=True, timeout=90, check=False,
+        conf = livelab.docker(
+            "run", "--rm", "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "65534:65534", "--read-only",
+            "--entrypoint", "cat", guard.image_tag(), "/etc/resolv.conf", timeout=90,
         )
         assert "nameserver 127.0.0.11" in conf.stdout, conf.stdout
         answered = _lookup(f"container:{name}", "juice-shop.lab.test")

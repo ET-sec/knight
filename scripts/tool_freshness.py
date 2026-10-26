@@ -335,7 +335,7 @@ def grype_scan(target: str, grype: str) -> list[dict]:
     cmd = [grype, target, "--only-fixed", "-o", "json", "-q"]
     if target.startswith("registry:"):
         cmd[2:2] = ["--platform", "/".join(PLATFORM)]
-    run = subprocess.run(cmd, capture_output=True, text=True, env=_no_token_env(), timeout=SCAN_TIMEOUT)
+    run = subprocess.run(cmd, capture_output=True, text=True, env=_no_token_env(), timeout=SCAN_TIMEOUT, check=False)
     if run.returncode != 0:
         raise RuntimeError(f"grype exited {run.returncode}: {run.stderr.strip()[-300:]}")
     return fixable(json.loads(run.stdout))
@@ -351,7 +351,7 @@ def build_image(folder: str, file: str, docker: str) -> str:
     tag = build_tag(folder, file)
     try:
         run = subprocess.run([docker, "build", "-q", "-f", file, "-t", tag, folder], capture_output=True, text=True,
-                             env=_no_token_env() | {"DOCKER_BUILDKIT": "1"}, timeout=BUILD_TIMEOUT, cwd=ROOT)
+                             env=_no_token_env() | {"DOCKER_BUILDKIT": "1"}, timeout=BUILD_TIMEOUT, cwd=ROOT, check=False)
     except OSError as exc:
         raise RuntimeError(f"cannot run {docker}: {exc}") from exc
     if run.returncode != 0:

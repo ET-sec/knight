@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -496,7 +497,7 @@ def _chains(chain: list[x509.Certificate], roots: list[x509.Certificate]) -> boo
     states key usage) inside its validity window, and so must the root.
     """
     # The issuer at position n has n - 1 certificate authorities beneath it, above the leaf.
-    if not all(_issued_by(cert, issuer, n) for n, (cert, issuer) in enumerate(zip(chain, chain[1:]))):
+    if not all(_issued_by(cert, issuer, n) for n, (cert, issuer) in enumerate(itertools.pairwise(chain))):
         return False
     last = chain[-1]
     # An installed certificate equal to the top of the chain counts: a vendor root sent in x5c, or one leaf pinned on purpose.

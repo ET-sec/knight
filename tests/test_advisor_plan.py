@@ -721,7 +721,7 @@ def model_clients_after(code):
     """Run `code` in a fresh Python and list the advisor modules it loaded."""
     script = code + "\nimport sys\nprint(sorted(m for m in sys.modules if m in ('knight.advisor', 'knight.consult', 'knight.providers')))"
     env = {"PYTHONPATH": str(ROOT / "src"), "KNIGHT_HOME": os.environ["KNIGHT_HOME"], "PATH": os.environ.get("PATH", "")}
-    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+    done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=False)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip().splitlines()[-1]
 

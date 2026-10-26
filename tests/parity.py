@@ -57,7 +57,7 @@ class GuardLog:
         self.on_start = on_start
 
     def start(self, *args: Any, **kwargs: Any) -> str:
-        got = dict(zip(GUARD_ARGS, args))
+        got = dict(zip(GUARD_ARGS, args, strict=False))
         got.update({k: v for k, v in kwargs.items() if k in GUARD_ARGS})
         got.setdefault("lane", "")
         got.setdefault("port", None)

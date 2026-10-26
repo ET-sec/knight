@@ -897,9 +897,7 @@ def test_real_halt_stops_a_running_scan_within_five_seconds(home, keys, tmp_path
     time.sleep(2)  # let the scan itself start
     started = time.monotonic()
     audit.halt(eng, "drill", "test")
-    while subprocess.run(["docker", "ps", "-q", "--filter", f"label=knight.engagement={eng}"], capture_output=True, text=True).stdout.strip():
-        time.sleep(0.1)
-    assert time.monotonic() - started < 5
+    livelab.wait_stopped(eng, started, seconds=5)
     worker.join(30)
     assert out["result"].status == "halted"
     assert audit.verify(audit.chain_path(eng)) >= 2

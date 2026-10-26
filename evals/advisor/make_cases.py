@@ -139,7 +139,7 @@ def naabu_jsonl(planted: list[str] | None = None) -> bytes:
     if not planted:
         return data
     lines = [json.loads(line) for line in data.decode().splitlines() if line.strip()]
-    for line, text in zip(lines, planted):
+    for line, text in zip(lines, planted, strict=False):
         line["host"] = text
     return "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines).encode("utf-8")
 

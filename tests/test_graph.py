@@ -5,10 +5,9 @@ import shutil
 from pathlib import Path
 
 import pytest
-import yaml
 
 import livelab
-from knight import audit, cli, graph, lab, parse, run, scope
+from knight import audit, cli, graph, lab, parse, run
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
