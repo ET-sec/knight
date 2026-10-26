@@ -44,6 +44,10 @@ verdict := {
 		"scope_lists_sound": scope_lists_sound,
 		"in_window": in_window,
 		"halted": halted,
+		"osint_port_ok": osint_port_ok,
+		"osint_address_ok": osint_address_ok,
+		"osint_subject_excluded": osint_subject_excluded,
+		"osint_subject_is_decoy": osint_subject_is_decoy,
 	},
 }
 
@@ -99,6 +103,14 @@ scope_lists_sound := true if g.scope_lists_sound else := false
 in_window := true if g.in_window else := false
 
 halted := true if g.halted else := false
+
+osint_port_ok := true if g.osint_port_ok else := false
+
+osint_address_ok := true if g.osint_address_ok else := false
+
+osint_subject_excluded := true if g.osint_subject_excluded else := false
+
+osint_subject_is_decoy := true if g.osint_subject_is_decoy else := false
 
 target_is_ip := true if g.is_ip(g.target) else := false
 

@@ -787,7 +787,7 @@ def test_repo_check_refuses_a_malformed_osint_source():
     sys.path.insert(0, str(ROOT / "scripts"))
     import check_repo
 
-    good = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["domain"], "endpoints": ["crt.sh"], "offline": False, "rate": {"requests": 1, "per_seconds": 1}, "sees": "the domain"}}
+    good = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["domain"], "endpoints": ["crt.sh"], "offline": False, "egress_port": 443, "rate": {"requests": 1, "per_seconds": 1}, "sees": "the domain"}}
     errors: list[str] = []
     check_repo.check_osint_source(errors, "ok", good)
     assert errors == []
@@ -801,10 +801,72 @@ def test_repo_check_refuses_a_malformed_osint_source():
         {"osint": {**good["osint"], "sees": ""}},
         {"osint": {**good["osint"], "offline": "no"}},
         {"osint": {k: v for k, v in good["osint"].items() if k != "sees"}},
+        {"osint": {**good["osint"], "egress_port": 8443}},
+        {"osint": {**good["osint"], "offline": True, "endpoints": []}},
     ):
         errors = []
         check_repo.check_osint_source(errors, "bad", {**good, **change})
         assert errors, change
+
+
+# --- The port an osint call is judged on ----------------------------------------
+# Each test below failed before its fix.
+
+
+def test_an_osint_source_is_reached_on_443():
+    # The gate reads the port of an online source from the catalog, so the repository check holds every online
+    # source to 443, the one port the egress guard opens, and an offline source, which reaches nothing, to none.
+    import sys
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import check_repo
+
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    online = {n: t for n, t in catalog.items() if "osint" in t and not t["osint"]["offline"]}
+    assert online and all(t["osint"].get("egress_port") == 443 for t in online.values())
+    for name, t in online.items():
+        errors: list[str] = []
+        check_repo.check_osint_source(errors, name, t)
+        assert errors == [], errors
+        missing = {**t, "osint": {k: v for k, v in t["osint"].items() if k != "egress_port"}}
+        errors = []
+        check_repo.check_osint_source(errors, name, missing)
+        assert any("egress_port" in e for e in errors), errors
+    offline = {"lanes": ["osint"], "class": "recon", "osint": {"subject_kinds": ["ip_range"], "endpoints": [], "offline": True, "rate": {"requests": 1, "per_seconds": 1}, "sees": "nothing; it reads a bundled file"}}
+    errors = []
+    check_repo.check_osint_source(errors, "ranges", offline)
+    assert errors == [], errors
+    errors = []
+    check_repo.check_osint_source(errors, "ranges", {**offline, "osint": {**offline["osint"], "egress_port": 443}})
+    assert any("egress_port" in e for e in errors), errors
+
+
+@needs_opa
+def test_every_lookup_hands_the_gate_the_port_its_guard_opens(signed, box, monkeypatch):
+    # The gate judges an osint call on the port the guard opens. Both asks of a lookup and both asks of its
+    # redirect hop carry 443, filled by the harness from the catalog and never taken from the caller.
+    real = osint.gate.ask
+    seen: list[dict] = []
+
+    def asked(c, scope):
+        seen.append(dict(c))
+        return real(c, scope)
+
+    monkeypatch.setattr(osint.gate, "ask", asked)
+    box.outputs = [envelope("ip 198.51.100.0/24", b"", status=302, location="https://rdap.db.ripe.net/ip/198.51.100.0/24"), envelope("ip 198.51.100.0/24", fixture("rdap_ip_example.json"))]
+    result = go(box, call(tool="rdap", kind="ip_range", subject="198.51.100.0/24"), verified(signed))
+    assert result.status == "done", result.reasons
+    assert [c["destination"] for c in seen] == ["rdap.arin.net", "rdap.arin.net", "rdap.db.ripe.net", "rdap.db.ripe.net"]
+    assert [c.get("egress_port") for c in seen] == [443] * 4
+    assert all("resolved_address" not in c for c in seen)
+    assert all("egress_port" not in q for q in entries(osint.QUERY))
+
+
+def test_a_caller_cannot_choose_the_port_of_an_osint_call(signed, box):
+    # The harness fills the port from the catalog; a call that brings its own is refused before anything else.
+    with pytest.raises(osint.OsintError, match="'egress_port' is not one of them"):
+        go(box, {**call(), "egress_port": 443}, verified(signed))
+    assert box.cmds == [] and box.guards == []
 
 
 # --- a first round of fixes --------------------------------------------------------------

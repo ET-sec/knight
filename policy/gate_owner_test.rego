@@ -82,8 +82,12 @@ test_an_address_outside_every_attested_range_is_denied_with_the_harness_reason i
 	"letter mode needs the address \"198.51.100.8\" to sit in an attested range: the address 198.51.100.8 is in no attested range" in r
 }
 
+# 198.51.100.8 is a documentation address, so a target entry inside its block must cover it too.
+covering := ["juice-shop", "keycloak", "10.20.0.0/24", "198.51.100.0/24"]
+
 test_an_address_in_an_attested_range_allowed if {
-	gate.allow with input as to_address("198.51.100.8") with data.scope as with_address_proofs({"198.51.100.8": {"attested": true}}) with time.now_ns as g.noon
+	s := object.union(with_address_proofs({"198.51.100.8": {"attested": true}}), {"targets": covering})
+	gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
 }
 
 test_a_proof_for_another_address_does_not_count if {
@@ -95,6 +99,6 @@ test_address_proofs_that_are_not_an_object_denied if {
 }
 
 test_address_proofs_are_read_only_in_letter_mode if {
-	s := object.union(object.remove(g.scope, ["authorization"]), {"authorization": {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}})
+	s := object.union(object.remove(g.scope, ["authorization"]), {"targets": covering, "authorization": {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}})
 	gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
 }

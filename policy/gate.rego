@@ -112,7 +112,8 @@ call_class := tools[input.tool].class if {
 # target. The harness reads that port from the profile's typed port input and
 # hands it over as `egress_port`, the same value the egress guard opens; the
 # gate refuses such a call without it, and refuses `egress_port` on any other
-# call, so a profile cannot claim one port and the harness open another.
+# call outside the osint lane, so a profile cannot claim one port and the
+# harness open another. An osint call is judged on its own port (osint_port_ok).
 one_port_profile if {
 	tool_runnable
 	input.profile in object.get(tools[input.tool], "single_port", [])
@@ -462,6 +463,33 @@ address_ok if {
 	not address_excluded(a)
 	not address_is_decoy(a)
 	self_owned_address_ok(a)
+	not uncovered_special_row(a)
+}
+
+# A name off the lab whose answer is a private or special-use IPv4 address is
+# refused in internal and letter mode unless an IP address or range under the
+# scope's targets lies inside that block and covers the answer, as the screen
+# before the claim refuses it (authorize.screen, step 5). A record pointing a
+# public name at the operator's own network is how a poisoned or rebinding
+# answer reaches it. The IPv4 rows of special_ranges never nest, so an answer
+# sits in at most one; IPv6 rows wait for their own slice. A self_owned scope
+# has its own rule above, and a lab name or an address target is not screened.
+uncovered_special_row(a) := r if {
+	t := target
+	not is_ip(t)
+	not endswith(t, ".lab.test")
+	auth.mode in {"internal", "letter"}
+	some r in special_ranges
+	contains(r, ".")
+	net.cidr_contains(r, a)
+	not special_row_covered(r, a)
+}
+
+special_row_covered(r, a) if {
+	some e in data.scope.targets
+	n := net_of(canonical(e))
+	net.cidr_contains(r, n)
+	net.cidr_contains(n, a)
 }
 
 resolved_address := a if {
@@ -742,6 +770,7 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	not osint_call
 	auth.mode == "letter"
 	"resolved_address" in object.keys(input)
 	not address_owner_ok
@@ -832,12 +861,14 @@ deny contains msg if {
 deny contains "scope excluded, flagged_decoys or resolved is missing or holds an entry the gate cannot parse" if not scope_lists_sound
 
 deny contains msg if {
+	not osint_call
 	one_port_profile
 	not valid_port(object.get(input, "egress_port", null))
 	msg := sprintf("profile %q of %q reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard", [input.profile, input.tool])
 }
 
 deny contains msg if {
+	not osint_call
 	not one_port_profile
 	"egress_port" in object.keys(input)
 	msg := sprintf("%q may reach the whole address, so egress_port %v is refused; only single_port profiles carry one", [input.tool, input.egress_port])
@@ -905,7 +936,20 @@ stop_lane if {
 	target_is_decoy
 }
 
-stop_lane if address_is_decoy(resolved_address)
+stop_lane if {
+	not osint_call
+	address_is_decoy(resolved_address)
+}
+
+stop_lane if {
+	osint_call
+	osint_subject_is_decoy
+}
+
+stop_lane if {
+	osint_call
+	address_is_decoy(destination_address)
+}
 
 # A refusal every call in the run shares: the scope, its signature or its
 # lists, the owner's proof, the halt, the engagement id, the window or the
@@ -964,29 +1008,40 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	not osint_call
 	translated(resolved_address)
 	msg := sprintf("resolved address %q of %q carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself", [resolved_address, input.target])
 }
 
 deny contains msg if {
+	not osint_call
 	"resolved_address" in object.keys(input)
 	not resolved_address
 	msg := sprintf("resolved_address %v is not an IP address", [input.resolved_address])
 }
 
 deny contains msg if {
+	not osint_call
 	address_excluded(resolved_address)
 	msg := sprintf("resolved address %q of %q is excluded", [resolved_address, input.target])
 }
 
 deny contains msg if {
+	not osint_call
 	address_is_decoy(resolved_address)
 	msg := sprintf("resolved address %q of %q is flagged as a decoy, lane stops", [resolved_address, input.target])
 }
 
 deny contains msg if {
+	not osint_call
 	not self_owned_address_ok(resolved_address)
 	msg := sprintf("resolved address %q of %q is not loopback or private, which a self_owned scope cannot reach", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	not osint_call
+	r := uncovered_special_row(resolved_address)
+	msg := sprintf("resolved address %q of %q is a private or special-use address in %s, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it", [resolved_address, input.target, r])
 }
 
 deny contains "scope knowledge must name a level of black_box, gray_box or white_box, and list only known provided material" if {
@@ -1069,10 +1124,14 @@ osint_checks if {
 	autonomy_sound
 	call_class == "recon"
 	not "target" in object.keys(input)
+	not "resolved_address" in object.keys(input)
+	scope_targets_ascii
 	osint_sound
 	osint_subject_ok
 	not osint_subject_excluded
+	not osint_subject_is_decoy
 	osint_source_ok
+	osint_port_ok
 	osint_destination_ok
 }
 
@@ -1180,17 +1239,23 @@ osint_host_listed(s) if {
 	endswith(s, concat("", [".", canonical(d)]))
 }
 
-# A subject the scope also excludes or flags as a decoy is refused: the scope
-# contradicts itself, and the gate takes the narrower reading.
-osint_subject_excluded if {
+# A subject the scope also excludes is refused: the scope contradicts itself,
+# and the gate takes the narrower reading. A subject the scope flags as a decoy
+# is refused too, and it stops the lane as a decoy reached any other way does
+# (decision 0016, point 4).
+osint_subject_excluded if osint_subject_in(data.scope.excluded)
+
+osint_subject_is_decoy if osint_subject_in(data.scope.flagged_decoys)
+
+osint_subject_in(entries) if {
 	input.subject_kind in {"domain", "hostname"}
-	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	some e in entries
 	canonical(e) == canonical(input.subject)
 }
 
-osint_subject_excluded if {
+osint_subject_in(entries) if {
 	input.subject_kind == "ip_range"
-	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	some e in entries
 	is_ip(split(canonical(e), "/")[0])
 	net.cidr_intersects(net_of(canonical(e)), net_of(canonical(input.subject)))
 }
@@ -1218,6 +1283,21 @@ osint_lookups_ok if {
 	osint.third_party_lookups == "allowed"
 }
 
+# The fetcher dials 443 and the egress guard opens that port and no other
+# (osint.EGRESS_PORT), so an online source sits on 443 in the catalog and its
+# call carries egress_port 443, which the harness fills from the catalog. An
+# offline source reaches nothing and its call carries no port.
+osint_port_ok if {
+	osint_offline
+	not "egress_port" in object.keys(input)
+}
+
+osint_port_ok if {
+	not osint_offline
+	object.get(osint_source, "egress_port", null) == 443
+	object.get(input, "egress_port", null) == 443
+}
+
 # An offline source reaches nothing, so its call names no destination. Every
 # other call names the endpoint the harness chose; the harness asks again with
 # the address it resolved, and the egress guard opens that address only.
@@ -1240,6 +1320,8 @@ osint_address_ok if not "destination_address" in object.keys(input)
 osint_address_ok if {
 	a := destination_address
 	not osint_bad_address(a)
+	not address_excluded(a)
+	not address_is_decoy(a)
 }
 
 destination_address := a if {
@@ -1350,7 +1432,13 @@ deny contains msg if {
 deny contains msg if {
 	osint_call
 	osint_subject_excluded
-	msg := sprintf("subject %q is excluded or flagged as a decoy in the scope", [input.subject])
+	msg := sprintf("subject %q is excluded in the scope", [input.subject])
+}
+
+deny contains msg if {
+	osint_call
+	osint_subject_is_decoy
+	msg := sprintf("subject %q is flagged as a decoy in the scope, so the OSINT lane stops", [input.subject])
 }
 
 deny contains msg if {
@@ -1412,4 +1500,56 @@ deny contains msg if {
 	osint_call
 	osint_bad_address(destination_address)
 	msg := sprintf("destination address %q of %q is not a public address, which a catalog endpoint never is", [destination_address, input.destination])
+}
+
+# An OSINT call reaches its destination, never a resolved target, and the
+# harness sends the address it will reach as destination_address.
+deny contains msg if {
+	osint_call
+	"resolved_address" in object.keys(input)
+	msg := sprintf("an OSINT call to %q carries the address it reaches as destination_address, never resolved_address; remove resolved_address", [object.get(input, "destination", "")])
+}
+
+deny contains msg if {
+	osint_call
+	is_object(tools[input.tool].osint)
+	not osint_offline
+	object.get(osint_source, "egress_port", null) != 443
+	msg := sprintf("the catalog gives source %q at %q no egress_port of 443, the only port the egress guard opens", [input.tool, object.get(input, "destination", "")])
+}
+
+deny contains msg if {
+	osint_call
+	is_object(tools[input.tool].osint)
+	not osint_offline
+	not "egress_port" in object.keys(input)
+	msg := sprintf("source %q at %q is reached on port 443, and the call carries no egress_port for the egress guard", [input.tool, object.get(input, "destination", "")])
+}
+
+deny contains msg if {
+	osint_call
+	is_object(tools[input.tool].osint)
+	not osint_offline
+	"egress_port" in object.keys(input)
+	input.egress_port != 443
+	msg := sprintf("source %q at %q is reached on port 443 only, so egress_port %v is refused", [input.tool, object.get(input, "destination", ""), input.egress_port])
+}
+
+deny contains msg if {
+	osint_call
+	osint_offline
+	"egress_port" in object.keys(input)
+	msg := sprintf("source %q works offline and reaches nothing, so its call carries no egress_port", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	address_excluded(destination_address)
+	msg := sprintf("destination address %q of %q is excluded in the scope", [destination_address, object.get(input, "destination", "")])
+}
+
+deny contains msg if {
+	osint_call
+	address_is_decoy(destination_address)
+	msg := sprintf("destination address %q of %q is flagged as a decoy in the scope, so the OSINT lane stops", [destination_address, object.get(input, "destination", "")])
 }

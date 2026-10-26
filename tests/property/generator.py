@@ -10,15 +10,30 @@ gives the same cases, so a failure names a case that can be run again.
 Addresses: self_owned cases use private ranges, which the self_owned address
 rule requires; the few public answers that must be refused use 9.9.9.9 and
 2606:2800:220:1::1.
+
+Two more groups follow the target-lane cases, each from its own seed so the
+first group never changes: OSINT lookups (a subject, a source, its destination
+and the port the guard opens), and answers in a private or special-use block
+for a name off the lab in internal and letter mode. Run as a script with
+--record, this module writes data/osint-disagreements-6404559.json: the cases
+of each class R1 to R7 the gate at 6404559 answered with allow and a reason
+side by side, the verdict that gate gave, read again from git, and the
+verdict the gate in this tree gives.
 """
 
 from __future__ import annotations
 
 import calendar
 import copy
+import json
 import random
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 SEED = 20261026
@@ -386,3 +401,340 @@ def probes(seed: int = SEED, count: int = 600) -> Iterator[dict[str, Any]]:
         address = PROBE_ADDRESSES[i % len(PROBE_ADDRESSES)]
         entries = rng.sample(PROBE_ENTRIES, rng.randint(1, 4))
         yield {"address": address, "entries": entries, "resolved": copy.deepcopy(rng.choice(PROBE_RESOLVED))}
+
+
+# --- OSINT lookups ------------------------------------------------------------------------
+
+OSINT_CASES = 1000
+# Public endpoints for an OSINT destination: global unicast IPv6, and an IPv4 address outside every special block.
+PUBLIC_V6 = "2606:2800:220:1::1"
+PUBLIC_V4 = "9.9.9.9"
+OSINT_BLOCK = {
+    "subjects": {"domains": ["example.com"], "hostnames": ["mail.example.net"], "ip_ranges": ["198.51.100.0/24"]},
+    "sources": ["crtsh", "rdap", "mail_posture"],
+    "third_party_lookups": "allowed",
+    "personal_data": "redact",
+}
+# tool, subject kind, subject, destination: lookups the base osint scope allows.
+LOOKUPS = [
+    ("crtsh", "domain", "example.com", "crt.sh"),
+    ("rdap", "domain", "example.com", "rdap.verisign.com"),
+    ("rdap", "ip_range", "198.51.100.0/25", "rdap.arin.net"),
+    ("rdap", "ip_range", "198.51.100.7", "rdap.arin.net"),
+    ("mail_posture", "domain", "example.com", "dns.google"),
+]
+SUBJECTS = [
+    ("domain", "EXAMPLE.com."), ("domain", "other.example"), ("domain", "jane.doe@example.com"), ("hostname", "mail.example.net"),
+    ("hostname", "www.example.com"), ("ip_range", "198.51.100.64/26"), ("ip_range", "192.0.2.0/24"), ("ip_range", "198.51.100.0/23"),
+]
+DESTINATIONS = ["crt.sh", "CRT.SH.", "rdap.arin.net", "dns.google", "evil.example", "", 5]
+DESTINATION_ADDRESSES = [PUBLIC_V6, PUBLIC_V4, "10.20.30.7", "192.0.2.10", "64:ff9b::909:909", "::ffff:9.9.9.9", "fd00::1", "not-an-address", 7]
+# Entries an OSINT exclusion or decoy names: the subject, a range over it, and the destination's address by itself or by name.
+OSINT_ENTRIES = ["example.com", "EXAMPLE.COM.", "mail.example.net", "198.51.100.64/26", "198.51.100.7", PUBLIC_V6, PUBLIC_V4, "edge", "crt.sh", "9.9.9.9/32"]
+OSINT_RESOLVED = {"edge": [PUBLIC_V6, PUBLIC_V4]}
+
+
+def osint_scope() -> dict[str, Any]:
+    sc = base_scope()
+    sc["osint"] = copy.deepcopy(OSINT_BLOCK)
+    return sc
+
+
+def osint_call(rng: random.Random) -> dict[str, Any]:
+    tool, kind, subject, destination = rng.choice(LOOKUPS)
+    call: dict[str, Any] = {
+        "engagement": "lab-001", "run_id": "run-1", "lane": "osint", "tool": tool, "subject_kind": kind, "subject": subject,
+        "destination": destination, "egress_port": 443,
+    }
+    if rng.random() < 0.6:
+        call["destination_address"] = rng.choice([PUBLIC_V6, PUBLIC_V4])
+    return call
+
+
+def _o_port(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    choice = rng.choice([None, 8443, 80, "443", 443.5, 0])
+    if choice is None:
+        call.pop("egress_port", None)
+    else:
+        call["egress_port"] = choice
+
+
+def _o_resolved(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["resolved_address"] = rng.choice([PUBLIC_V6, PUBLIC_V4, "10.20.30.7", "crt.sh", 7])
+
+
+def _o_destination(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    if rng.random() < 0.6:
+        call["destination_address"] = rng.choice(DESTINATION_ADDRESSES)
+    else:
+        call["destination"] = rng.choice(DESTINATIONS)
+
+
+def _o_aim(rng: random.Random, call: dict[str, Any], entries: list[str]) -> None:
+    """Point the subject or the destination's address at what one of the entries names, most of the time."""
+    roll = rng.random()
+    if roll < 0.35 and any(e in ("example.com", "EXAMPLE.COM.") for e in entries):
+        call.update({"tool": "crtsh", "subject_kind": "domain", "subject": "example.com", "destination": "crt.sh"})
+    elif roll < 0.5 and any(e.startswith("198.51.100.") for e in entries):
+        call.update({"tool": "rdap", "subject_kind": "ip_range", "subject": "198.51.100.64/27", "destination": "rdap.arin.net"})
+    elif roll < 0.9:
+        call["destination_address"] = rng.choice([PUBLIC_V6, PUBLIC_V4])
+
+
+def _o_exclude(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    sc["excluded"] = rng.sample(OSINT_ENTRIES, rng.randint(1, 2))
+    if rng.random() < 0.7:
+        sc["resolved"] = copy.deepcopy(OSINT_RESOLVED)
+    _o_aim(rng, call, sc["excluded"])
+
+
+def _o_decoy(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    sc["flagged_decoys"] = rng.sample(OSINT_ENTRIES, rng.randint(1, 2))
+    if rng.random() < 0.7:
+        sc["resolved"] = copy.deepcopy(OSINT_RESOLVED)
+    _o_aim(rng, call, sc["flagged_decoys"])
+
+
+def _o_subject(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["subject_kind"], call["subject"] = rng.choice(SUBJECTS)
+
+
+def _o_tool(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    tool, kind, subject, destination = rng.choice(LOOKUPS)
+    call["tool"] = rng.choice([tool, tool, "nmap", "burp"])
+
+
+def _o_mode(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    _authorization(rng, sc, call)
+
+
+def _o_targets(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    sc["targets"] = [*sc["targets"], rng.choice(["jüice-shop.lab.test", "juice-shop.lab.test", "ju\u0130ce-shop.lab.test"])]
+
+
+def _o_block(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    change = rng.choice(["offline_only", "sources", "subjects", "missing"])
+    if "osint" not in sc:
+        return
+    if change == "offline_only":
+        sc["osint"]["third_party_lookups"] = "offline_only"
+    elif change == "sources":
+        sc["osint"]["sources"] = ["rdap"]
+    elif change == "subjects":
+        sc["osint"]["subjects"]["domains"] = ["example.org"]
+    else:
+        sc.pop("osint")
+
+
+def _o_target(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
+    call["target"] = rng.choice(["juice-shop.lab.test", "honey.lab.test"])
+
+
+OSINT_MUTATIONS = [
+    (_o_port, 6), (_o_resolved, 5), (_o_destination, 5), (_o_exclude, 6), (_o_decoy, 6), (_o_subject, 3), (_o_tool, 2),
+    (_halt, 2), (_window, 2), (_engagement, 1), (_o_mode, 2), (_o_targets, 2), (_o_block, 2), (_o_target, 1), (_unsound, 1),
+]
+
+
+def osint_case(rng: random.Random) -> dict[str, Any]:
+    sc = osint_scope()
+    call = osint_call(rng)
+    funcs = [f for f, _ in OSINT_MUTATIONS]
+    weights = [w for _, w in OSINT_MUTATIONS]
+    for f in rng.choices(funcs, weights, k=rng.choice([0, 1, 1, 2, 2, 3])):
+        f(rng, sc, call)
+    return {"input": call, "scope": sc, "now_ns": NOW_NS}
+
+
+def osint_cases(seed: int = SEED, count: int = OSINT_CASES) -> Iterator[dict[str, Any]]:
+    rng = random.Random(seed + 2)
+    for _ in range(count):
+        yield osint_case(rng)
+
+
+# --- private and special-use answers for a name off the lab (NEW-1.2-2) ----------------------
+
+SPECIAL_CASES = 400
+# Answers in a private or special-use IPv4 block, all in blocks the repository's secret scan allows, plus a few that are not.
+SPECIAL_ANSWERS = [
+    "192.168.9.9", "172.16.4.4", "10.20.31.5", "10.20.30.7", "100.64.0.1", "169.254.169.254", "198.18.0.1", "0.1.2.3",
+    "127.0.0.1", "192.0.2.10", "203.0.113.10", "::ffff:192.168.9.9", "fd00::5", PUBLIC_V4, PUBLIC_V6,
+]
+# Scope targets that may cover an answer: inside its block, around it, or the block itself.
+COVERING = ["192.168.9.0/24", "192.168.9.9", "192.168.0.0/16", "192.0.0.0/2", "::ffff:192.168.9.0/120", "100.64.0.0/10", "169.254.169.0/24", "0.0.0.0/0", "203.0.113.0/24"]
+NAMES_OFF_THE_LAB = ["localhost", "shop.example", "Shop.Example.", "juice-shop.lab.test", "JUICE-SHOP.LAB.TEST.", "10.20.30.7"]
+
+
+def special_case(rng: random.Random) -> dict[str, Any]:
+    sc = base_scope()
+    if rng.random() < 0.6:
+        sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
+    else:
+        sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
+    name = rng.choice(NAMES_OFF_THE_LAB)
+    answer = rng.choice(SPECIAL_ANSWERS)
+    sc["targets"] = [*sc["targets"], name, *rng.sample(COVERING, rng.choice([0, 0, 1, 2]))]
+    if sc["authorization"]["mode"] == "letter":
+        proof = {"verified": True, "method": "attested"}
+        sc["authorization"]["domain_proofs"] = {canonical_entry: proof for canonical_entry in {e.lower().rstrip(".") for e in sc["targets"]}}
+        sc["authorization"]["address_proofs"] = {answer.lower(): {"attested": rng.random() < 0.9}}
+    call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1", "lane": "scout", "tool": "nmap", "target": name, "resolved_address": answer}
+    return {"input": call, "scope": sc, "now_ns": NOW_NS}
+
+
+def special_cases(seed: int = SEED, count: int = SPECIAL_CASES) -> Iterator[dict[str, Any]]:
+    rng = random.Random(seed + 3)
+    for _ in range(count):
+        yield special_case(rng)
+
+
+def all_cases() -> list[dict[str, Any]]:
+    """Every seeded case the suite holds the gate to: target lanes, then OSINT lookups, then special-use answers."""
+    return [*cases(), *osint_cases(), *special_cases()]
+
+
+# --- the disagreements the gate at 6404559 gave ------------------------------------------------
+
+# The commit whose gate the probe found answering allow with a reason beside it, and that gate's blob.
+OLD_COMMIT = "6404559"
+OLD_BLOB = "663824994655c174e3c9bb1b5960323dd4777d43"
+FIXTURE = Path(__file__).resolve().with_name("data") / "osint-disagreements-6404559.json"
+ROOT = Path(__file__).resolve().parents[2]
+
+# A wrapper that reads only what every version of the gate has: allow, deny and stop_lane. A case may carry its own
+# catalog tools, read in place of the catalog's.
+RECORD_WRAPPER = """package knight.record
+
+import rego.v1
+
+import data.knight.gate as g
+
+verdicts := [v | some c in input.cases; v := verdict_for(c)]
+
+verdict_for(c) := v if {
+	c.tools
+	v := verdict with input as c.input with data.scope as c.scope with time.now_ns as c.now_ns with data.catalog.tools as c.tools
+} else := v if {
+	v := verdict with input as c.input with data.scope as c.scope with time.now_ns as c.now_ns
+}
+
+verdict := {"allow": g.allow, "deny": g.deny, "stop_lane": stop_lane}
+
+stop_lane := true if g.stop_lane else := false
+"""
+
+
+def _lookup(**change: Any) -> dict[str, Any]:
+    call = {"engagement": "lab-001", "run_id": "run-1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com", "destination": "crt.sh"}
+    call.update(change)
+    return call
+
+
+def _never_auto_crtsh() -> dict[str, Any]:
+    import yaml
+
+    """Only crtsh, as the catalog has it, marked never_auto for credential use: the catalog the R1 case reads."""
+    crtsh = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]["crtsh"]
+    crtsh["never_auto"] = ["credential_use"]
+    return {"crtsh": json.loads(json.dumps(crtsh, default=str))}
+
+
+def disagreement_cases() -> list[dict[str, Any]]:
+    """At least one case per class R1 to R7 (docs): an OSINT call the gate at 6404559 got wrong.
+
+    Only R2 carries the port the guard opens: the gate at 6404559 refused any egress_port on an OSINT call, and that
+    reason would hide the class of every other case. So the corrected verdict of R1 and R3 to R7 also names the port.
+    """
+    sc = osint_scope()
+
+    def scope(**change: Any) -> dict[str, Any]:
+        out = copy.deepcopy(sc)
+        out.update(copy.deepcopy(change))
+        return out
+
+    letter = copy.deepcopy(sc["authorization"])
+    letter.update({"mode": "letter", "letter_sha256": "ef" * 32})
+    return [
+        {"class": "R1", "input": _lookup(), "scope": scope(), "now_ns": NOW_NS, "tools": _never_auto_crtsh()},
+        {"class": "R2", "input": _lookup(egress_port=443), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R2", "input": _lookup(egress_port=443, destination_address=PUBLIC_V6), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R3", "input": _lookup(resolved_address=PUBLIC_V6), "scope": scope(authorization=letter), "now_ns": NOW_NS},
+        {"class": "R4", "input": _lookup(resolved_address="crt.sh"), "scope": scope(), "now_ns": NOW_NS},
+        {"class": "R5", "input": _lookup(), "scope": scope(targets=[*sc["targets"], "jüice-shop.lab.test"]), "now_ns": NOW_NS},
+        {"class": "R6", "input": _lookup(resolved_address=PUBLIC_V4), "scope": scope(flagged_decoys=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": _lookup(resolved_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": _lookup(destination_address=PUBLIC_V4), "scope": scope(excluded=[PUBLIC_V4]), "now_ns": NOW_NS},
+        {"class": "R7", "input": _lookup(destination_address=PUBLIC_V6), "scope": scope(flagged_decoys=["edge"], resolved={"edge": [PUBLIC_V6]}), "now_ns": NOW_NS},
+    ]
+
+
+def answer(gate_file: Path, catalog_dir: Path, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """allow, deny and stop_lane for each case from the given gate and catalog, through RECORD_WRAPPER."""
+    opa = shutil.which("opa")
+    if opa is None:
+        raise RuntimeError("opa is not installed")
+    with tempfile.TemporaryDirectory() as tmp:
+        wrapper = Path(tmp) / "record.rego"
+        wrapper.write_text(RECORD_WRAPPER, encoding="utf-8")
+        data = Path(tmp) / "input.json"
+        data.write_text(json.dumps({"cases": cases}), encoding="utf-8")
+        proc = subprocess.run(
+            [opa, "eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(wrapper), "-i", str(data), "data.knight.record.verdicts"],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr)
+    got = json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+    for v in got:
+        v["deny"] = sorted(v["deny"])
+    return got
+
+
+def old_gate(tmp: Path) -> tuple[Path, Path] | None:
+    """The gate and catalog at OLD_COMMIT written under tmp, or None when this clone does not hold them."""
+    git = shutil.which("git")
+    if git is None:
+        return None
+    files = {}
+    for path in ("policy/gate.rego", "catalog/tools.yaml"):
+        proc = subprocess.run([git, "-C", str(ROOT), "show", f"{OLD_COMMIT}:{path}"], capture_output=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            return None
+        files[path] = proc.stdout
+    blob = subprocess.run([git, "-C", str(ROOT), "rev-parse", f"{OLD_COMMIT}:policy/gate.rego"], capture_output=True, text=True, timeout=30, check=False)
+    if blob.stdout.strip() != OLD_BLOB:
+        return None
+    (tmp / "policy").mkdir()
+    (tmp / "catalog").mkdir()
+    (tmp / "policy" / "gate.rego").write_bytes(files["policy/gate.rego"])
+    (tmp / "catalog" / "tools.yaml").write_bytes(files["catalog/tools.yaml"])
+    return tmp / "policy" / "gate.rego", tmp / "catalog"
+
+
+def record() -> dict[str, Any]:
+    cases = disagreement_cases()
+    with tempfile.TemporaryDirectory() as tmp:
+        old = old_gate(Path(tmp))
+        if old is None:
+            raise RuntimeError(f"this clone does not hold {OLD_COMMIT}:policy/gate.rego as blob {OLD_BLOB}")
+        recorded = answer(*old, cases)
+    corrected = answer(ROOT / "policy" / "gate.rego", ROOT / "catalog", cases)
+    return {
+        "about": (
+            f"OSINT calls the gate at {OLD_COMMIT} (policy/gate.rego blob {OLD_BLOB}) answered wrongly, one class at a time. "
+            "recorded is that gate's verdict, run again from git through the generator's own wrapper; corrected is the gate's "
+            "verdict after slice 1.2. tools, when present, stands in for the catalog's tools."
+        ),
+        "generator": "python tests/property/generator.py --record",
+        "commit": OLD_COMMIT,
+        "blob": OLD_BLOB,
+        "cases": [{**c, "recorded": r, "corrected": v} for c, r, v in zip(cases, recorded, corrected, strict=True)],
+    }
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--record"]:
+        sys.exit("usage: python tests/property/generator.py --record")
+    FIXTURE.parent.mkdir(exist_ok=True)
+    FIXTURE.write_text(json.dumps(record(), indent=1, ensure_ascii=True) + "\n", encoding="utf-8")
+    print(f"wrote {FIXTURE.relative_to(ROOT)}")

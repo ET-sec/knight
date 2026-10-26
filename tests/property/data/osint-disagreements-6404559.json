@@ -1,0 +1,951 @@
+{
+ "about": "OSINT calls the gate at 6404559 (policy/gate.rego blob 663824994655c174e3c9bb1b5960323dd4777d43) answered wrongly, one class at a time. recorded is that gate's verdict, run again from git through the generator's own wrapper; corrected is the gate's verdict after slice 1.2. tools, when present, stands in for the catalog's tools.",
+ "generator": "python tests/property/generator.py --record",
+ "commit": "6404559",
+ "blob": "663824994655c174e3c9bb1b5960323dd4777d43",
+ "cases": [
+  {
+   "class": "R1",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "tools": {
+    "crtsh": {
+     "lanes": [
+      "osint"
+     ],
+     "class": "recon",
+     "status": "current",
+     "origin": "in_house",
+     "code": "osint/",
+     "license": "Apache-2.0",
+     "upstream": "https://github.com/ET-sec/knight",
+     "last_reviewed": "2026-10-16",
+     "osint": {
+      "subject_kinds": [
+       "domain"
+      ],
+      "endpoints": [
+       "crt.sh"
+      ],
+      "offline": false,
+      "egress_port": 443,
+      "rate": {
+       "requests": 5,
+       "per_seconds": 60
+      },
+      "sees": "the domain asked about and the operator's IP address; no key is sent"
+     },
+     "notes": "names from certificate transparency logs through crt.sh's JSON output; the maintainer has stated 5 requests a minute per address, so Knight waits 12 seconds between requests and stops the source for the run on 403 or 429",
+     "never_auto": [
+      "credential_use"
+     ]
+    }
+   },
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "\"crtsh\" has never-auto effects [\"credential_use\"]: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "\"crtsh\" has never-auto effects [\"credential_use\"]: no approval can sign an osint lookup yet; add each effect to autonomy.allow_never_auto and re-sign the scope",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R2",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "egress_port": 443
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R2",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "egress_port": 443,
+    "destination_address": "2606:2800:220:1::1"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "\"crtsh\" may reach the whole address, so egress_port 443 is refused; only single_port profiles carry one"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R3",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "resolved_address": "2606:2800:220:1::1"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "letter",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ],
+     "letter_sha256": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "letter mode needs the address \"2606:2800:220:1::1\" to sit in an attested range: Knight has not checked it"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R4",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "resolved_address": "crt.sh"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "resolved_address crt.sh is not an IP address"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R5",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120",
+     "j\u00fcice-shop.lab.test"
+    ],
+    "excluded": [],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [
+     "scope target \"j\u00fcice-shop.lab.test\" is not ASCII; write an internationalized name in its xn-- form"
+    ],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "scope target \"j\u00fcice-shop.lab.test\" is not ASCII; write an internationalized name in its xn-- form",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R6",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "resolved_address": "9.9.9.9"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [
+     "9.9.9.9"
+    ],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": true
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R7",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "resolved_address": "9.9.9.9"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [
+     "9.9.9.9"
+    ],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R7",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "destination_address": "9.9.9.9"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [
+     "9.9.9.9"
+    ],
+    "flagged_decoys": [],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "destination address \"9.9.9.9\" of \"crt.sh\" is excluded in the scope",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": false
+   }
+  },
+  {
+   "class": "R7",
+   "input": {
+    "engagement": "lab-001",
+    "run_id": "run-1",
+    "lane": "osint",
+    "tool": "crtsh",
+    "subject_kind": "domain",
+    "subject": "example.com",
+    "destination": "crt.sh",
+    "destination_address": "2606:2800:220:1::1"
+   },
+   "scope": {
+    "engagement": "lab-001",
+    "operator": "operator-1",
+    "halted": false,
+    "window": {
+     "start": "2026-10-13T00:00:00Z",
+     "end": "2027-12-31T23:59:59Z"
+    },
+    "authorization": {
+     "mode": "self_owned",
+     "owner_statement": "I own and operate every target in this lab.",
+     "signature_verified": true,
+     "owned": [
+      {
+       "range": "10.20.30.0/24",
+       "statement": "Our lab segment."
+      },
+      {
+       "range": "fd00:20:30::/120",
+       "statement": "Our IPv6 lab segment."
+      }
+     ]
+    },
+    "targets": [
+     "juice-shop.lab.test",
+     "api.lab.test",
+     "secret.lab.test",
+     "honey.lab.test",
+     "localhost",
+     "127.0.0.1",
+     "::1",
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "excluded": [],
+    "flagged_decoys": [
+     "edge"
+    ],
+    "capture": [
+     "10.20.30.0/24",
+     "fd00:20:30::/120"
+    ],
+    "standing_approvals": [],
+    "osint": {
+     "subjects": {
+      "domains": [
+       "example.com"
+      ],
+      "hostnames": [
+       "mail.example.net"
+      ],
+      "ip_ranges": [
+       "198.51.100.0/24"
+      ]
+     },
+     "sources": [
+      "crtsh",
+      "rdap",
+      "mail_posture"
+     ],
+     "third_party_lookups": "allowed",
+     "personal_data": "redact"
+    },
+    "resolved": {
+     "edge": [
+      "2606:2800:220:1::1"
+     ]
+    }
+   },
+   "now_ns": 1803902400000000000,
+   "recorded": {
+    "allow": true,
+    "deny": [],
+    "stop_lane": false
+   },
+   "corrected": {
+    "allow": false,
+    "deny": [
+     "destination address \"2606:2800:220:1::1\" of \"crt.sh\" is flagged as a decoy in the scope, so the OSINT lane stops",
+     "source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"
+    ],
+    "stop_lane": true
+   }
+  }
+ ]
+}

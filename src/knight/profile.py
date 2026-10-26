@@ -155,13 +155,28 @@ def egress_fields(lane: Any, tool: Any, catalog_profile: Any, inputs: Any, root:
     planner's preflight, `knight gate check`) adds this, so the gate sees the
     port the egress guard will open. A call this cannot read (no profile file,
     bad inputs) gets nothing, and the gate refuses it if its profile is one-port.
+
+    An osint lookup takes its port from the catalog's `egress_port` for the
+    source, the port the fetcher dials and the guard opens. A source the
+    catalog gives no whole-number port gets nothing, and the gate refuses it.
     """
+    if lane == "osint":
+        return _osint_port(tool, root)
     try:
         prof = load(str(lane), str(tool), root, catalog_profile=catalog_profile or None)
         port = prof.egress_port(inputs if isinstance(inputs, dict) else {})
     except (ProfileError, TypeError):
         return {}
     return {} if port is None else {"egress_port": port}
+
+
+def _osint_port(tool: Any, root: Path | None) -> dict[str, Any]:
+    try:
+        doc = yaml.safe_load(((root or repo_root()) / "catalog" / "tools.yaml").read_text(encoding="utf-8"))
+        port = doc["catalog"]["tools"][tool]["osint"].get("egress_port")
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError):
+        return {}
+    return {"egress_port": port} if type(port) is int else {}
 
 
 def fill(template: list[str], slots: dict[str, str]) -> list[str]:

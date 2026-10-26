@@ -105,3 +105,22 @@ def test_a_profile_can_pass_its_own_timeout_to_its_tool():
     argv = prof.argv({"scheme": "http", "port": 3000}, {"target": "a.lab.test", "limits.requests_per_second_per_target": "5"})
     assert argv[argv.index("--timeout") + 1] == str(prof.timeout_seconds) == "900"
     assert "timeout_seconds" in p.KNOWN_SLOTS
+
+
+# --- The port an osint call is judged on ----------------------------------------
+# The test below failed before its fix.
+
+
+def test_profile_egress_fields_gives_an_osint_call_its_port(tmp_path):
+    # An osint source has no profile with a port input; its port is the catalog's egress_port, which the gate
+    # reads too, so every caller that asks the gate about a lookup hands it the port the guard opens.
+    for tool in ("crtsh", "rdap", "mail_posture"):
+        assert profile.egress_fields("osint", tool, None, {}) == {"egress_port": 443}
+    assert profile.egress_fields("osint", "no_such_source", None, {}) == {}
+    # A catalog with no port for a source gives the call none, and the gate refuses it.
+    root = tmp_path / "root"
+    (root / "catalog").mkdir(parents=True)
+    doc = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())
+    doc["catalog"]["tools"]["crtsh"]["osint"].pop("egress_port", None)
+    (root / "catalog" / "tools.yaml").write_text(yaml.safe_dump(doc))
+    assert profile.egress_fields("osint", "crtsh", None, {}, root=root) == {}

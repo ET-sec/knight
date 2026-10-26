@@ -1,6 +1,8 @@
-"""The gate's properties over seeded target-lane cases, checked against a test-only reference.
+"""The gate's properties over seeded cases, checked against a test-only reference.
 
-Each case is a call, a scope and a clock reading from generator.py. The cases
+Each case is a call, a scope and a clock reading from generator.py: target-lane
+calls, OSINT lookups, and target-lane calls on a name that resolved into a
+private or special-use block. The cases
 run through policy/gate.rego in batches of 500, one `opa eval` per batch, by
 way of gate_batch.rego, which reads back the gate's own verdict and the
 intermediate rules. Every verdict must keep the properties below, and the
@@ -49,15 +51,18 @@ TOOLS = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf
 # --- running the gate --------------------------------------------------------------------
 
 
-def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE) -> Any:
-    """One `opa eval` of the batch wrapper over the given gate file."""
+CATALOG = ROOT / "catalog"
+
+
+def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE, catalog_dir: Path = CATALOG) -> Any:
+    """One `opa eval` of the batch wrapper over the given gate file and catalog."""
     opa = shutil.which("opa")
     assert opa is not None
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "input.json"
         data.write_text(json.dumps(payload), encoding="utf-8")
         proc = subprocess.run(
-            [opa, "eval", "--format", "json", "-d", str(gate_file), "-d", str(ROOT / "catalog"), "-d", str(BATCH), "-i", str(data), query],
+            [opa, "eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(BATCH), "-i", str(data), query],
             capture_output=True,
             text=True,
             timeout=120,
@@ -67,12 +72,12 @@ def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE) -> Any
     return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
 
 
-def verdicts(cases: list[dict[str, Any]], gate_file: Path = GATE, rule: str = "verdicts") -> list[dict[str, Any]]:
+def verdicts(cases: list[dict[str, Any]], gate_file: Path = GATE, rule: str = "verdicts", catalog_dir: Path = CATALOG) -> list[dict[str, Any]]:
     """The gate's verdict on each case, in order: batches of BATCH_SIZE, one `opa eval` each, four at a time."""
     batches = [cases[i : i + BATCH_SIZE] for i in range(0, len(cases), BATCH_SIZE)]
 
     def run(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        got = evaluate(f"data.knight.gate_batch.{rule}", {"cases": batch}, gate_file)
+        got = evaluate(f"data.knight.gate_batch.{rule}", {"cases": batch}, gate_file, catalog_dir)
         assert len(got) == len(batch)
         return got
 
@@ -101,19 +106,49 @@ def call_class(call: dict[str, Any]) -> str | None:
 
 Property = Callable[[dict[str, Any], dict[str, Any]], bool]
 
+
+def osint(c: dict[str, Any]) -> bool:
+    return ref.osint_call(c["input"])
+
+
+def in_scope(c: dict[str, Any]) -> bool:
+    """For an OSINT call: subject, source and destination listed. For any other: the target is a single host in scope."""
+    if osint(c):
+        return ref.osint_in_scope(TOOLS, c["scope"], c["input"])
+    return ref.in_scope(c["scope"], c["input"])
+
+
+def excluded(c: dict[str, Any]) -> bool:
+    """For an OSINT call the subject or the destination's address; for any other the target or the resolved address."""
+    return ref.osint_excluded(c["scope"], c["input"]) if osint(c) else ref.excluded(c["scope"], c["input"])
+
+
+def decoy(c: dict[str, Any]) -> bool:
+    return ref.osint_decoy(c["scope"], c["input"]) if osint(c) else ref.decoy(c["scope"], c["input"])
+
+
+def on_port_443(call: dict[str, Any]) -> bool:
+    port = call.get("egress_port")
+    return type(port) is int and port == 443
+
+
 PROPERTIES: dict[str, Property] = {
     "allow_means_no_reason": lambda c, v: not v["allow"] or v["deny"] == [],
     "no_reason_means_allow": lambda c, v: v["allow"] or v["deny"] != [],
     "signature_means_no_allow": lambda c, v: not (v["needs_signature"] and v["allow"]),
     "lane_stop_means_no_allow": lambda c, v: not (v["stop_lane"] and v["allow"]),
     "run_wide_means_no_allow": lambda c, v: not (v["run_wide"] and v["allow"]),
-    "allow_means_in_scope": lambda c, v: not v["allow"] or ref.in_scope(c["scope"], c["input"]),
-    "allow_means_not_excluded": lambda c, v: not v["allow"] or not ref.excluded(c["scope"], c["input"]),
-    "allow_means_not_decoy": lambda c, v: not v["allow"] or not ref.decoy(c["scope"], c["input"]),
+    "allow_means_in_scope": lambda c, v: not v["allow"] or in_scope(c),
+    "allow_means_not_excluded": lambda c, v: not v["allow"] or not excluded(c),
+    "allow_means_not_decoy": lambda c, v: not v["allow"] or not decoy(c),
+    "decoy_means_lane_stop": lambda c, v: not decoy(c) or v["stop_lane"],
+    "osint_allow_means_port_443": lambda c, v: not (v["allow"] and osint(c)) or on_port_443(c["input"]),
+    "osint_allow_means_no_resolved_address": lambda c, v: not (v["allow"] and osint(c)) or "resolved_address" not in c["input"],
+    "allow_means_private_answer_covered": lambda c, v: not v["allow"] or osint(c) or ref.special_answer_ok(c["scope"], c["input"]),
     "allow_means_in_window": lambda c, v: not v["allow"] or ref.in_window(c["scope"], c["now_ns"]),
     "allow_means_not_halted": lambda c, v: not v["allow"] or not ref.halted(c["scope"]),
     "exploit_allow_has_basis": lambda c, v: not (v["allow"] and call_class(c["input"]) == "exploit") or v["approval_basis"] in BASES,
-    "rules_match_the_reference": lambda c, v: v["rules"] == ref.rules(c["scope"], c["input"], c["now_ns"]),
+    "rules_match_the_reference": lambda c, v: v["rules"] == ref.rules(c["scope"], c["input"], c["now_ns"], TOOLS),
 }
 
 
@@ -139,9 +174,18 @@ _SEEDED: list[dict[str, Any]] = []
 
 
 def seeded() -> list[dict[str, Any]]:
+    """Every seeded case: generator.CASES target-lane calls, then the OSINT lookups, then the special-use answers."""
     if not _SEEDED:
-        _SEEDED.extend(generator.cases())
+        _SEEDED.extend(generator.all_cases())
     return _SEEDED
+
+
+def osint_seeded() -> list[dict[str, Any]]:
+    return seeded()[generator.CASES : generator.CASES + generator.OSINT_CASES]
+
+
+def special_seeded() -> list[dict[str, Any]]:
+    return seeded()[generator.CASES + generator.OSINT_CASES :]
 
 
 @needs_opa
@@ -150,22 +194,35 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     cases = seeded()
     got = verdicts(cases)
     elapsed = time.monotonic() - start
-    assert len(cases) >= 5000
+    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES
     assert len(got) == len(cases)
     assert elapsed < 60, f"{len(cases)} cases took {elapsed:.1f} s"
     found = broken(cases, got)
     assert not found, describe(cases, got, found)
     # The cases reach what the properties are about, so a stand-in has something to break.
-    allowed = [c for c, v in zip(cases, got, strict=True) if v["allow"]]
+    target, target_got = cases[: generator.CASES], got[: generator.CASES]
+    allowed = [c for c, v in zip(target, target_got, strict=True) if v["allow"]]
     assert len(allowed) >= 1000
     assert sum(call_class(c["input"]) == "exploit" for c in allowed) >= 100
-    assert sum(v["needs_signature"] for v in got) >= 50
-    assert sum(v["stop_lane"] for v in got) >= 50
-    assert sum(v["run_wide"] for v in got) >= 100
-    assert sum(ref.excluded(c["scope"], c["input"]) for c in cases) >= 200
+    assert sum(v["needs_signature"] for v in target_got) >= 50
+    assert sum(v["stop_lane"] for v in target_got) >= 50
+    assert sum(v["run_wide"] for v in target_got) >= 100
+    assert sum(ref.excluded(c["scope"], c["input"]) for c in target) >= 200
+    lookups = list(zip(osint_seeded(), got[generator.CASES : generator.CASES + generator.OSINT_CASES], strict=True))
+    assert sum(v["allow"] for _, v in lookups) >= 150
+    assert sum(v["stop_lane"] for _, v in lookups) >= 50
+    assert sum(excluded(c) for c, _ in lookups) >= 50
+    assert sum(not on_port_443(c["input"]) for c, _ in lookups) >= 50
+    assert sum("resolved_address" in c["input"] for c, _ in lookups) >= 50
+    answers = list(zip(special_seeded(), got[generator.CASES + generator.OSINT_CASES :], strict=True))
+    assert sum(v["allow"] for _, v in answers) >= 50
+    assert sum(not ref.special_answer_ok(c["scope"], c["input"]) for c, _ in answers) >= 50
 
 
 # --- the stand-ins for the gate ---------------------------------------------------------------
+
+
+Patch = Callable[[list[str]], list[str]]
 
 
 def drop_lines(first: int, expected: list[str]) -> Callable[[list[str]], list[str]]:
@@ -177,6 +234,11 @@ def drop_lines(first: int, expected: list[str]) -> Callable[[list[str]], list[st
         return lines[: first - 1] + lines[first - 1 + len(expected) :]
 
     return patch
+
+
+def drop_once(drop: list[str]) -> Callable[[list[str]], list[str]]:
+    """Remove `drop`, which must appear exactly once."""
+    return drop_between([], drop, [])
 
 
 def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callable[[list[str]], list[str]]:
@@ -193,11 +255,11 @@ def drop_between(before: list[str], drop: list[str], after: list[str]) -> Callab
 
 
 # Each stand-in, the patch that makes it, and the properties it breaks (the first is the one it is named for).
-STAND_INS: dict[str, tuple[Callable[[list[str]], list[str]], tuple[str, ...]]] = {
+STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "allow while halted": (drop_lines(40, ["\tnot halted"]), ("allow_means_no_reason", "allow_means_not_halted")),
     "allow outside the window": (drop_lines(51, ["\tin_window"]), ("run_wide_means_no_allow", "allow_means_in_window")),
     "no reason for a call outside the window": (
-        drop_lines(1002, ['deny contains "call is outside the engagement window" if not in_window']),
+        drop_once(['deny contains "call is outside the engagement window" if not in_window']),
         ("no_reason_means_allow",),
     ),
     "a signature asked for on an allowed call": (
@@ -208,8 +270,7 @@ STAND_INS: dict[str, tuple[Callable[[list[str]], list[str]], tuple[str, ...]]] =
     "allow on an excluded target": (drop_lines(46, ["\tnot target_excluded"]), ("allow_means_not_excluded",)),
     "allow on a decoy": (drop_lines(47, ["\tnot target_is_decoy"]), ("lane_stop_means_no_allow", "allow_means_not_decoy")),
     "no resolved branch in matching": (
-        drop_lines(
-            408,
+        drop_once(
             [
                 "matches_entry_or_address(e) if {",
                 '\tsome name, addrs in object.get(data.scope, "resolved", {})',
@@ -225,13 +286,44 @@ STAND_INS: dict[str, tuple[Callable[[list[str]], list[str]], tuple[str, ...]]] =
         drop_between(
             ["address_ok if {", "\ta := resolved_address", "\tnot translated(a)"],
             ["\tnot address_excluded(a)", "\tnot address_is_decoy(a)"],
-            ["\tself_owned_address_ok(a)", "}"],
+            ["\tself_owned_address_ok(a)", "\tnot uncovered_special_row(a)", "}"],
         ),
         ("allow_means_not_excluded", "allow_means_not_decoy"),
     ),
     "exploit work with no approval": (
         drop_between(["class_ok if {", '\tcall_class == "exploit"'], ["\tapproved"], ["}"]),
         ("exploit_allow_has_basis",),
+    ),
+}
+
+# The stand-ins for an OSINT lookup and for a special-use answer, run over their own cases.
+OSINT_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
+    "an OSINT lookup while halted": (
+        drop_between(["\tknowledge_sound"], ["\tnot halted"], ["\tengagement_matches", "\tlane_may_use_tool", "\tin_window"]),
+        ("allow_means_not_halted",),
+    ),
+    "an OSINT lookup outside the window": (
+        drop_between(["\tlane_may_use_tool"], ["\tin_window"], ["\tautonomy_sound", '\tcall_class == "recon"']),
+        ("allow_means_in_window",),
+    ),
+    "an OSINT lookup on any port": (
+        drop_between(["\tosint_source_ok"], ["\tosint_port_ok"], ["\tosint_destination_ok"]),
+        ("osint_allow_means_port_443", "allow_means_no_reason"),
+    ),
+    "an OSINT lookup to an excluded address": (
+        drop_between(["\tnot osint_bad_address(a)"], ["\tnot address_excluded(a)"], ["\tnot address_is_decoy(a)", "}"]),
+        ("allow_means_not_excluded",),
+    ),
+    "an OSINT lookup to a decoy address": (
+        drop_between(["\tnot address_excluded(a)"], ["\tnot address_is_decoy(a)"], ["}", "", "destination_address := a if {"]),
+        ("lane_stop_means_no_allow", "allow_means_not_decoy"),
+    ),
+}
+
+SPECIAL_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
+    "a private answer no target covers": (
+        drop_between(["\tself_owned_address_ok(a)"], ["\tnot uncovered_special_row(a)"], ["}"]),
+        ("allow_means_private_answer_covered", "rules_match_the_reference"),
     ),
 }
 
@@ -245,17 +337,190 @@ def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
 
 # Each stand-in runs over the first cases only, which reach every property, so the suite stays under a minute.
 STAND_IN_CASES = 1000
+OSINT_STAND_IN_CASES = 500
+
+# Per stand-in: the properties the suite reports on its cases, or the reason its patch could not be made.
+_STAND_IN_FOUND: dict[str, dict[str, list[int]] | str] = {}
+
+
+def stand_in_runs() -> dict[str, tuple[Patch, tuple[str, ...], list[dict[str, Any]]]]:
+    """Every gate stand-in, the properties it breaks, and the seeded cases it runs on."""
+    runs: dict[str, tuple[Patch, tuple[str, ...], list[dict[str, Any]]]] = {}
+    for name, (patch, breaks) in STAND_INS.items():
+        runs[name] = (patch, breaks, seeded()[:STAND_IN_CASES])
+    for name, (patch, breaks) in OSINT_STAND_INS.items():
+        runs[name] = (patch, breaks, osint_seeded()[:OSINT_STAND_IN_CASES])
+    for name, (patch, breaks) in SPECIAL_STAND_INS.items():
+        runs[name] = (patch, breaks, special_seeded())
+    return runs
+
+
+def stand_in_found(stand_in: str) -> dict[str, list[int]]:
+    """What the suite reports on a stand-in. The first call runs every stand-in's batches together, four at a time."""
+    if not _STAND_IN_FOUND:
+        runs = stand_in_runs()
+        with tempfile.TemporaryDirectory() as tmp:
+            files: dict[str, Path] = {}
+            for i, (name, (patch, _, _)) in enumerate(runs.items()):
+                folder = Path(tmp) / str(i)
+                folder.mkdir()
+                try:
+                    files[name] = patched_gate(folder, patch)
+                except AssertionError as exc:
+                    _STAND_IN_FOUND[name] = str(exc)
+            jobs = [(name, runs[name][2][i : i + BATCH_SIZE]) for name in files for i in range(0, len(runs[name][2]), BATCH_SIZE)]
+
+            def run(job: tuple[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+                return evaluate("data.knight.gate_batch.verdicts", {"cases": job[1]}, files[job[0]])
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                answers = list(pool.map(run, jobs))
+        for name in files:
+            got = [v for (n, _), part in zip(jobs, answers, strict=True) if n == name for v in part]
+            _STAND_IN_FOUND[name] = broken(runs[name][2], got)
+    found = _STAND_IN_FOUND[stand_in]
+    assert isinstance(found, dict), found
+    return found
 
 
 @needs_opa
 @pytest.mark.parametrize("stand_in", sorted(STAND_INS))
-def test_the_suite_catches_a_gate_stand_in(stand_in: str, tmp_path: Path) -> None:
-    patch, breaks = STAND_INS[stand_in]
-    cases = seeded()[:STAND_IN_CASES]
-    got = verdicts(cases, patched_gate(tmp_path, patch))
-    found = broken(cases, got)
-    missed = [p for p in breaks if p not in found]
+def test_the_suite_catches_a_gate_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no seeded case; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+@pytest.mark.parametrize("stand_in", sorted(OSINT_STAND_INS))
+def test_the_suite_catches_an_osint_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in OSINT_STAND_INS[stand_in][1] if p not in found]
+    assert not missed, f"stand-in {stand_in!r} breaks {missed} on no seeded lookup; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+@pytest.mark.parametrize("stand_in", sorted(SPECIAL_STAND_INS))
+def test_the_suite_catches_a_special_answer_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in SPECIAL_STAND_INS[stand_in][1] if p not in found]
+    assert not missed, f"stand-in {stand_in!r} breaks {missed} on no seeded answer; the suite reports only {sorted(found)}"
+
+
+# --- each new reason, word for word -------------------------------------------------------------
+
+
+def _lookup(**change: Any) -> dict[str, Any]:
+    return generator._lookup(**{"egress_port": 443, **change})
+
+
+def _catalog(tmp: Path, **osint_change: Any) -> Path:
+    """A copy of the catalog with crtsh's osint map changed; a key set to None is removed."""
+    doc = yaml.safe_load((CATALOG / "tools.yaml").read_text(encoding="utf-8"))
+    source = doc["catalog"]["tools"]["crtsh"]["osint"]
+    for key, value in osint_change.items():
+        if value is None:
+            source.pop(key, None)
+        else:
+            source[key] = value
+    out = tmp / "catalog"
+    out.mkdir()
+    (out / "tools.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+    return out
+
+
+V4, V6 = generator.PUBLIC_V4, generator.PUBLIC_V6
+
+# name: (call, scope change, catalog change for crtsh's osint map, the reason, whether the lane stops)
+REASONS: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any], str, bool]] = {
+    "resolved_address on a lookup": (
+        _lookup(resolved_address=V4), {}, {},
+        'an OSINT call to "crt.sh" carries the address it reaches as destination_address, never resolved_address; remove resolved_address', False,
+    ),
+    "a catalog source off 443": (
+        _lookup(), {}, {"egress_port": 8443},
+        'the catalog gives source "crtsh" at "crt.sh" no egress_port of 443, the only port the egress guard opens', False,
+    ),
+    "a lookup with no port": (
+        generator._lookup(), {}, {},
+        'source "crtsh" at "crt.sh" is reached on port 443, and the call carries no egress_port for the egress guard', False,
+    ),
+    "a lookup on another port": (
+        _lookup(egress_port=8443), {}, {},
+        'source "crtsh" at "crt.sh" is reached on port 443 only, so egress_port 8443 is refused', False,
+    ),
+    "an offline lookup with a port": (
+        {k: v for k, v in _lookup().items() if k != "destination"}, {}, {"offline": True, "endpoints": [], "egress_port": None},
+        'source "crtsh" works offline and reaches nothing, so its call carries no egress_port', False,
+    ),
+    "an excluded destination address": (
+        _lookup(destination_address=V4), {"excluded": [V4]}, {},
+        f'destination address "{V4}" of "crt.sh" is excluded in the scope', False,
+    ),
+    "a decoy destination address": (
+        _lookup(destination_address=V6), {"flagged_decoys": ["edge"], "resolved": {"edge": [V6]}}, {},
+        f'destination address "{V6}" of "crt.sh" is flagged as a decoy in the scope, so the OSINT lane stops', True,
+    ),
+    "a decoy subject": (
+        _lookup(), {"flagged_decoys": ["EXAMPLE.COM."]}, {},
+        'subject "example.com" is flagged as a decoy in the scope, so the OSINT lane stops', True,
+    ),
+    "a private answer no target covers": (
+        {"engagement": "lab-001", "run_id": "run-1", "lane": "scout", "tool": "nmap", "target": "shop.example", "resolved_address": "192.168.9.9"},
+        {"targets": [*generator.base_scope()["targets"], "shop.example"], "authorization": {**generator.base_scope()["authorization"], "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}},
+        {},
+        'resolved address "192.168.9.9" of "shop.example" is a private or special-use address in 192.168.0.0/16, and no IP address'
+        " or range inside it under the scope's targets covers it; add one to the targets to test it",
+        False,
+    ),
+}
+
+
+@needs_opa
+@pytest.mark.parametrize("name", sorted(REASONS))
+def test_each_new_refusal_gives_its_own_reason(name: str, tmp_path: Path) -> None:
+    call, change, catalog_change, reason, stops = REASONS[name]
+    sc = generator.osint_scope()
+    sc.update(change)
+    catalog = _catalog(tmp_path, **catalog_change) if catalog_change else CATALOG
+    [v] = verdicts([{"input": call, "scope": sc, "now_ns": generator.NOW_NS}], catalog_dir=catalog)
+    assert v["deny"] == [reason]
+    assert not v["allow"]
+    assert v["stop_lane"] is stops
+
+
+# --- the disagreements the gate at 6404559 gave -------------------------------------------------
+
+
+def fixture() -> dict[str, Any]:
+    return json.loads(generator.FIXTURE.read_text(encoding="utf-8"))
+
+
+@needs_opa
+def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
+    doc = fixture()
+    assert doc["commit"] == generator.OLD_COMMIT and doc["blob"] == generator.OLD_BLOB
+    assert doc["generator"] == "python tests/property/generator.py --record"
+    assert {c["class"] for c in doc["cases"]} >= {f"R{i}" for i in range(1, 8)}
+    cases = [{k: v for k, v in c.items() if k not in ("recorded", "corrected")} for c in doc["cases"]]
+    assert cases == generator.disagreement_cases()
+    now = generator.answer(GATE, CATALOG, cases)
+    for c, v in zip(doc["cases"], now, strict=True):
+        assert v == c["corrected"], c["class"]
+        assert v["allow"] == (v["deny"] == []), c["class"]
+        assert not (v["allow"] and v["stop_lane"]), c["class"]
+        # The gate at 6404559 answered allow beside a reason, or allow beside a lane stop, or allow on a decoy or excluded address.
+        assert c["recorded"]["allow"] and c["recorded"] != c["corrected"], c["class"]
+
+
+@needs_opa
+def test_the_recorded_verdicts_are_what_the_gate_at_6404559_answers(tmp_path: Path) -> None:
+    old = generator.old_gate(tmp_path)
+    if old is None:
+        pytest.skip(f"this clone does not hold {generator.OLD_COMMIT}:policy/gate.rego")
+    doc = fixture()
+    cases = [{k: v for k, v in c.items() if k not in ("recorded", "corrected")} for c in doc["cases"]]
+    assert generator.answer(*old, cases) == [c["recorded"] for c in doc["cases"]]
 
 
 # --- the batch against gate.ask ----------------------------------------------------------------

@@ -42,6 +42,10 @@
 #                        destination, and the egress guard opens only the
 #                        address the harness resolved for the one it chose
 #         offline        true when it reads only data bundled with Knight
+#         egress_port    443 for every source that is not offline, the one
+#                        port the fetcher dials and the egress guard opens;
+#                        the harness hands it to the gate, which refuses a
+#                        lookup on any other; an offline source has none
 #         rate           {requests, per_seconds}: the most it is asked, at or
 #                        under the provider's published rate
 #         sees           what the provider learns from each query
@@ -386,6 +390,7 @@ catalog:
         subject_kinds: [domain]
         endpoints: [crt.sh]
         offline: false
+        egress_port: 443
         rate: {requests: 5, per_seconds: 60}
         sees: the domain asked about and the operator's IP address; no key is sent
       notes: names from certificate transparency logs through crt.sh's JSON output; the maintainer has stated 5 requests a minute per address, so Knight waits 12 seconds between requests and stops the source for the run on 403 or 429
@@ -402,6 +407,7 @@ catalog:
         subject_kinds: [domain, ip_range]
         endpoints: [rdap.verisign.com, rdap.publicinterestregistry.org, pubapi.registry.google, rdap.identitydigital.services, rdap.arin.net, rdap.db.ripe.net, rdap.apnic.net, rdap.lacnic.net, rdap.afrinic.net]
         offline: false
+        egress_port: 443
         rate: {requests: 1, per_seconds: 10}
         sees: the domain or address range asked about and the operator's IP address
       notes: registration data from the registry the bundled IANA bootstrap files name; a domain whose registry is not listed under endpoints is refused until it is added here; registries publish no common rate, so Knight asks one every 10 seconds at most
@@ -418,6 +424,7 @@ catalog:
         subject_kinds: [domain]
         endpoints: [cloudflare-dns.com, dns.google, doh.opendns.com]
         offline: false
+        egress_port: 443
         rate: {requests: 1, per_seconds: 1}
         sees: the resolver sees each name asked about (MX, SPF, DMARC, MTA-STS and listed DKIM selectors) and the operator's IP address; the domain's own name servers see the resolver's queries
       notes: MX, SPF, DMARC and MTA-STS TXT records, and DKIM selector presence only for selectors the scope lists, through the first DNS over HTTPS resolver in config/knight.toml that is listed here

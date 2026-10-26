@@ -246,6 +246,9 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
 # The subject kinds the osint lane takes (decision 0018); none names a person.
 OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account"}
 OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees"}
+# egress_port: the port an online source is reached on, which the harness hands the gate. The fetcher dials 443 and
+# the egress guard opens that port alone (osint.EGRESS_PORT), so an online source carries 443 and an offline one none.
+OSINT_OPTIONAL = {"egress_port"}
 ENDPOINT = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+")
 
 
@@ -255,8 +258,8 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
     if t["lanes"] != ["osint"] or not isinstance(o, dict):
         errors.append(f"catalog: {name} is an osint source only when it lists lane osint alone and carries an osint map")
         return
-    if set(o) != OSINT_KEYS:
-        errors.append(f"catalog: {name} osint fields: {_difference(set(o), OSINT_KEYS)}")
+    if not OSINT_KEYS <= set(o) <= OSINT_KEYS | OSINT_OPTIONAL:
+        errors.append(f"catalog: {name} osint fields: {_difference(set(o) - OSINT_OPTIONAL, OSINT_KEYS) or _difference(set(o), OSINT_KEYS | OSINT_OPTIONAL)}")
         return
     if t["class"] != "recon" or t.get("profiles"):
         errors.append(f"catalog: {name} is an osint source, which is recon class with no profiles")
@@ -270,6 +273,10 @@ def check_osint_source(errors: list[str], name: str, t: dict) -> None:
         errors.append(f"catalog: {name} osint endpoints must be lower-case host names, each once")
     elif bool(ends) == (o["offline"] is True):
         errors.append(f"catalog: {name} osint endpoints must be empty for an offline source and listed for any other")
+    if o["offline"] is True and "egress_port" in o:
+        errors.append(f"catalog: {name} osint egress_port must be absent for an offline source, which reaches nothing")
+    elif o["offline"] is not True and (type(o.get("egress_port")) is not int or o.get("egress_port") != 443):
+        errors.append(f"catalog: {name} osint egress_port must be 443, the only port the egress guard opens for a lookup")
     rate = o["rate"]
     if not isinstance(rate, dict) or set(rate) != {"requests", "per_seconds"} or not all(type(v) is int and v >= 1 for v in rate.values()):
         errors.append(f"catalog: {name} osint rate must be {{requests, per_seconds}}, whole numbers of at least 1")
@@ -345,7 +352,7 @@ def check_lane_views(errors: list[str]) -> None:
         (root / "docs/diagrams/src").mkdir(parents=True)
         copy = root / "scripts" / generator.name
         copy.write_bytes(generator.read_bytes())
-        run = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True, check=False)
+        run = subprocess.run([sys.executable, str(copy)], capture_output=True, text=True, timeout=120, check=False)
         if run.returncode != 0:
             errors.append(f"diagrams: scripts/make_lane_views.py failed: {run.stderr.strip()[-200:]}")
             return

@@ -1,4 +1,4 @@
-"""A test-only reference for the target-lane rules of policy/gate.rego, written again in Python.
+"""A test-only reference for the target-lane rules of policy/gate.rego, and the OSINT rules the property suite reads, written again in Python.
 
 The property suite checks the gate against this module, so it is written from
 the policy text and from the Go functions the policy's builtins call, never
@@ -242,6 +242,35 @@ def cidr_contains(cidr: Any, value: Any) -> bool:
     return _contains(network, ip)
 
 
+def cidr_contains_net(cidr: Any, value: Any) -> bool:
+    """net.cidr_contains for a network and an address or a network: OPA reads the second as an address first, and a
+    network counts when the first network contains its first and its last address."""
+    if not isinstance(cidr, str) or not isinstance(value, str):
+        return False
+    network = parse_cidr(cidr)
+    if network is None:
+        return False
+    ip = parse_ip(value)
+    if ip is not None:
+        return _contains(network, ip)
+    inner = parse_cidr(value)
+    if inner is None:
+        return False
+    first, mask = inner
+    last = bytes(a | (~m & 0xFF) for a, m in zip(first, mask, strict=True))
+    return _contains(network, first) and _contains(network, last)
+
+
+def cidr_intersects(a: Any, b: Any) -> bool:
+    """net.cidr_intersects: either network contains the other's first address."""
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    na, nb = parse_cidr(a), parse_cidr(b)
+    if na is None or nb is None:
+        return False
+    return _contains(na, nb[0]) or _contains(nb, na[0])
+
+
 # --- the gate's rules ---------------------------------------------------------------
 
 
@@ -473,16 +502,196 @@ def in_scope(scope: dict[str, Any], call: dict[str, Any]) -> bool:
 
 def address_allowed(scope: dict[str, Any], call: dict[str, Any]) -> bool:
     """The gate's address_ok: no resolved address given, or one it reads that is not translated,
-    excluded or a decoy and that a self_owned scope owns."""
+    excluded or a decoy, that a self_owned scope owns, and that is no uncovered special-use answer."""
     if "resolved_address" not in call:
         return True
     a = resolved_address(call)
     if a is None:
         return False
-    return not translated(a) and not address_excluded(scope, a) and not address_is_decoy(scope, a) and self_owned_address_ok(scope, a)
+    return (
+        not translated(a)
+        and not address_excluded(scope, a)
+        and not address_is_decoy(scope, a)
+        and self_owned_address_ok(scope, a)
+        and uncovered_special_row(scope, call, a) is None
+    )
 
 
-def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int) -> dict[str, bool]:
+def _mode(scope: dict[str, Any]) -> Any:
+    auth = scope.get("authorization")
+    return auth.get("mode") if isinstance(auth, dict) else None
+
+
+def uncovered_special_row(scope: dict[str, Any], call: dict[str, Any], a: str | None) -> str | None:
+    """The private or special-use IPv4 block a name off the lab resolved into, in internal or letter mode, when no
+    IP address or range under the scope's targets lies inside the block and covers the answer; else None."""
+    t = target_of(call)
+    if a is None or t is None or is_ip(t) or t.endswith(".lab.test") or _mode(scope) not in ("internal", "letter"):
+        return None
+    for r in SPECIAL_RANGES:
+        if "." not in r or not cidr_contains(r, a):
+            continue
+        covered = False
+        for e in _items(scope.get("targets")):
+            n = net_of(canonical(e))
+            if n is not None and cidr_contains_net(r, n) and cidr_contains_net(n, a):
+                covered = True
+        if not covered:
+            return r
+    return None
+
+
+def special_answer_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return uncovered_special_row(scope, call, resolved_address(call)) is None
+
+
+# --- the OSINT rules the suite reads ---------------------------------------------------
+
+# special_ranges in policy/gate.rego: the IANA special-purpose blocks, multicast and the reserved space above it.
+SPECIAL_RANGES = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.31.196.0/24", "192.52.193.0/24", "192.88.99.0/24", "192.168.0.0/16", "192.175.48.0/24",
+    "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3",
+    "::/128", "::1/128", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "100:0:0:1::/64", "2001::/23", "2001:db8::/32",
+    "2002::/16", "2620:4f:8000::/48", "3fff::/20", "5f00::/16", "fc00::/7", "fe80::/10", "fec0::/10", "ff00::/8",
+]
+
+
+def osint_call(call: dict[str, Any]) -> bool:
+    return call.get("lane") == "osint"
+
+
+def osint_source(tools: dict[str, Any], call: dict[str, Any]) -> dict[str, Any] | None:
+    """The catalog's osint map for the call's tool: None when the catalog has no such tool, {} when it has no map."""
+    tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
+    if not isinstance(tool, dict):
+        return None
+    o = tool.get("osint", {})
+    return o if isinstance(o, dict) else {}
+
+
+def osint_offline(tools: dict[str, Any], call: dict[str, Any]) -> bool:
+    src = osint_source(tools, call)
+    return src is not None and src.get("offline") is True
+
+
+def osint_port_ok(tools: dict[str, Any], call: dict[str, Any]) -> bool:
+    """An offline source's call carries no port; any other needs 443 in the catalog and in the call."""
+    if osint_offline(tools, call):
+        return "egress_port" not in call
+    src = osint_source(tools, call)
+    if src is None:
+        return False
+
+    def is_443(v: Any) -> bool:
+        return not isinstance(v, bool) and isinstance(v, int | float) and v == 443
+
+    return is_443(src.get("egress_port")) and is_443(call.get("egress_port"))
+
+
+def destination_address(call: dict[str, Any]) -> str | None:
+    raw = call.get("destination_address")
+    if not isinstance(raw, str):
+        return None
+    a = canonical(raw)
+    return a if is_ip(a) else None
+
+
+def osint_bad_address(a: str) -> bool:
+    if translated(a) or any(cidr_contains(r, a) for r in SPECIAL_RANGES):
+        return True
+    return is_ipv6(a) and not cidr_contains("2000::/3", a)
+
+
+def osint_address_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    if "destination_address" not in call:
+        return True
+    a = destination_address(call)
+    if a is None:
+        return False
+    return not osint_bad_address(a) and not address_excluded(scope, a) and not address_is_decoy(scope, a)
+
+
+def osint_subject_in(entries: Any, call: dict[str, Any]) -> bool:
+    kind, subject = call.get("subject_kind"), call.get("subject")
+    if not isinstance(subject, str) or not isinstance(entries, list):
+        return False
+    if kind in ("domain", "hostname"):
+        return any(canonical(e) is not None and canonical(e) == canonical(subject) for e in entries)
+    if kind == "ip_range":
+        for e in entries:
+            c = canonical(e)
+            if c is not None and is_ip(c.split("/")[0]) and cidr_intersects(net_of(c), net_of(canonical(subject))):
+                return True
+    return False
+
+
+def osint_subject_excluded(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return osint_subject_in(scope.get("excluded"), call)
+
+
+def osint_subject_is_decoy(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return osint_subject_in(scope.get("flagged_decoys"), call)
+
+
+def _osint_listed(scope: dict[str, Any], key: str) -> list[Any]:
+    block = scope.get("osint")
+    subjects = block.get("subjects") if isinstance(block, dict) else None
+    listed = subjects.get(key) if isinstance(subjects, dict) else None
+    return listed if isinstance(listed, list) else []
+
+
+def osint_subject_listed(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """osint_subject_ok for the kinds the generator writes: domain, hostname and ip_range. Any other kind reads False."""
+    kind, subject = call.get("subject_kind"), call.get("subject")
+    if not ascii_text(subject):
+        return False
+    s = canonical(subject)
+    if kind == "domain":
+        return hostname(s) and any(isinstance(d, str) and canonical(d) == s for d in _osint_listed(scope, "domains"))
+    if kind == "hostname":
+        if not hostname(s):
+            return False
+        if any(isinstance(h, str) and canonical(h) == s for h in _osint_listed(scope, "hostnames")):
+            return True
+        return any(isinstance(d, str) and s.endswith("." + canonical(d)) for d in _osint_listed(scope, "domains"))
+    if kind == "ip_range":
+        n = net_of(s)
+        if not cidr_is_valid(n):
+            return False
+        for r in _osint_listed(scope, "ip_ranges"):
+            if ascii_text(r) and cidr_is_valid(net_of(canonical(r))) and cidr_contains_net(net_of(canonical(r)), n):
+                return True
+    return False
+
+
+def osint_in_scope(tools: dict[str, Any], scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The subject is listed, the source is listed, and the destination is an endpoint the catalog lists for it."""
+    block = scope.get("osint")
+    sources = block.get("sources") if isinstance(block, dict) else None
+    src = osint_source(tools, call)
+    if src is None or not isinstance(sources, list) or call.get("tool") not in sources:
+        return False
+    if not osint_subject_listed(scope, call):
+        return False
+    if src.get("offline") is True:
+        return "destination" not in call
+    d = call.get("destination")
+    endpoints = {canonical(e) for e in src.get("endpoints", []) if isinstance(e, str)}
+    return ascii_text(d) and d != "" and canonical(d) in endpoints
+
+
+def osint_excluded(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The subject, or the address the call reaches, is excluded."""
+    return osint_subject_excluded(scope, call) or address_excluded(scope, destination_address(call))
+
+
+def osint_decoy(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The subject, or the address the call reaches, is a flagged decoy."""
+    return osint_subject_is_decoy(scope, call) or address_is_decoy(scope, destination_address(call))
+
+
+def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int, tools: dict[str, Any] | None = None) -> dict[str, bool]:
     """The reference's value for each intermediate rule the batch reports."""
     t = target_of(call)
     return {
@@ -495,4 +704,8 @@ def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int) -> dict[str,
         "scope_lists_sound": scope_lists_sound(scope),
         "in_window": in_window(scope, now_ns),
         "halted": halted(scope),
+        "osint_port_ok": osint_port_ok(tools or {}, call),
+        "osint_address_ok": osint_address_ok(scope, call),
+        "osint_subject_excluded": osint_subject_excluded(scope, call),
+        "osint_subject_is_decoy": osint_subject_is_decoy(scope, call),
     }

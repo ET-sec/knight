@@ -667,7 +667,10 @@ test_resolved_address_must_be_an_ip if {
 	"resolved_address 42 is not an IP address" in reasons(resolved(42))
 }
 
-test_letter_mode_allows_a_public_resolved_address_in_an_attested_range if allowed(resolved("203.0.113.10"))
+# 203.0.113.10 is a documentation address, so a target entry inside its block must cover it too.
+test_letter_mode_allows_a_public_resolved_address_in_an_attested_range if {
+	allowed_with(resolved("203.0.113.10"), object.union(scope, {"targets": ["juice-shop", "203.0.113.0/24"]}))
+}
 
 test_self_owned_lab_name_resolving_to_private_allowed if {
 	s := owned_scope(["juice-shop.lab.test"])
@@ -680,6 +683,57 @@ test_self_owned_lab_name_resolving_to_public_denied if {
 	call := object.union(resolved("203.0.113.10"), {"target": "juice-shop.lab.test"})
 	not allowed_with(call, s)
 	"resolved address \"203.0.113.10\" of \"juice-shop.lab.test\" is not loopback or private, which a self_owned scope cannot reach" in reasons_with(call, s)
+}
+
+# --- private and special-use answers for a name off the lab ------
+# Each test below failed before its fix.
+
+# The screen before the claim (authorize.screen, step 5) refuses a name off the lab whose answer is
+# a private or special-use IPv4 address unless an IP address or range under the scope's targets
+# lies inside that block and covers it. The gate passed such an answer in internal and letter mode.
+special_msg(a, row) := sprintf("resolved address %q of \"juice-shop\" is a private or special-use address in %s, and no IP address or range inside it under the scope's targets covers it; add one to the targets to test it", [a, row])
+
+# Letter mode also asks for an attested range, so the letter cases attest the address.
+attested(a) := with_auth(object.union(scope.authorization, {"address_proofs": object.union(address_proofs, {a: {"attested": true}})}))
+
+test_a_private_answer_for_a_name_off_the_lab_is_refused_without_a_covering_entry if {
+	every a in ["192.168.1.10", "172.16.4.4"] {
+		row := {"192.168.1.10": "192.168.0.0/16", "172.16.4.4": "172.16.0.0/12"}[a]
+		not allowed_with(resolved(a), with_auth(internal_auth))
+		reasons_with(resolved(a), with_auth(internal_auth)) == {special_msg(a, row)}
+		not allowed_with(resolved(a), attested(a))
+		reasons_with(resolved(a), attested(a)) == {special_msg(a, row)}
+	}
+	# A range around the block covers the answer but does not lie inside the block.
+	wide := object.union(with_auth(internal_auth), {"targets": ["juice-shop", "192.0.0.0/2"]})
+	reasons_with(resolved("192.168.1.10"), wide) == {special_msg("192.168.1.10", "192.168.0.0/16")}
+}
+
+test_a_private_answer_inside_a_covering_scope_entry_passes if {
+	every e in ["192.168.1.0/24", "192.168.1.10", "192.168.0.0/16", "::ffff:192.168.1.0/120"] {
+		allowed_with(resolved("192.168.1.10"), object.union(with_auth(internal_auth), {"targets": ["juice-shop", e]}))
+		s := object.union(attested("192.168.1.10"), {"targets": ["juice-shop", e]})
+		allowed_with(resolved("192.168.1.10"), s)
+	}
+	# The scope's own 10.20.0.0/24 covers its answers, and a lab name or an address target is not screened.
+	allowed_with(resolved("10.20.0.5"), with_auth(internal_auth))
+	lab := object.union(with_auth(internal_auth), {"targets": ["juice-shop.lab.test", "10.20.0.0/24"]})
+	allowed_with(object.union(resolved("192.168.1.10"), {"target": "juice-shop.lab.test"}), lab)
+	allowed_with(object.union(resolved("10.20.0.5"), {"target": "10.20.0.5"}), with_auth(internal_auth))
+	# Public answers and IPv6 answers are not screened here.
+	allowed_with(resolved("9.9.9.9"), with_auth(internal_auth))
+	allowed_with(resolved("fd00::5"), with_auth(internal_auth))
+}
+
+test_a_special_block_answer_is_refused if {
+	every a in ["100.64.0.1", "169.254.169.254", "198.18.0.1", "0.1.2.3"] {
+		row := {"100.64.0.1": "100.64.0.0/10", "169.254.169.254": "169.254.0.0/16", "198.18.0.1": "198.18.0.0/15", "0.1.2.3": "0.0.0.0/8"}[a]
+		not allowed_with(resolved(a), with_auth(internal_auth))
+		reasons_with(resolved(a), with_auth(internal_auth)) == {special_msg(a, row)}
+	}
+	# 203.0.113.10 is attested in letter mode; the documentation block still needs a target inside it.
+	not allowed(resolved("203.0.113.10"))
+	reasons(resolved("203.0.113.10")) == {special_msg("203.0.113.10", "203.0.113.0/24")}
 }
 
 # --- knowledge level -------------------------------------------------------

@@ -601,6 +601,10 @@ def execute(
         if src.get("offline"):
             raise OsintError(f"{call['tool']} is an offline source, and no offline source is built yet")
         call["destination"], url = destination(call["tool"], src, kind, call["subject"], verified_scope, via)
+        # The gate judges the call on the port the guard opens, which the catalog names for the source.
+        call |= profile.egress_fields(LANE, call["tool"], None, {})
+        if call.get("egress_port") != EGRESS_PORT:
+            raise OsintError(f"the catalog gives {call['tool']} no egress_port of {EGRESS_PORT}, the one port the osint guard opens")
     except (OsintError, authorize.AuthorizationError, ValueError) as exc:
         return refuse([str(exc)])
     verdict = gate.ask(call, verified_scope)

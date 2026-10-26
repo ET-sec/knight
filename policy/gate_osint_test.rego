@@ -35,6 +35,7 @@ ct := {
 	"subject_kind": "domain",
 	"subject": "example.com",
 	"destination": "crt.sh",
+	"egress_port": 443,
 }
 
 rdap_ip := object.union(ct, {"tool": "rdap", "subject_kind": "ip_range", "subject": "198.51.100.0/25", "destination": "rdap.arin.net"})
@@ -186,10 +187,27 @@ test_unlisted_subject_refused_with_reason if {
 test_excluded_subject_refused if {
 	s := object.union(scope, {"excluded": ["example.com"]})
 	not A_with(ct, s)
-	"subject \"example.com\" is excluded or flagged as a decoy in the scope" in D_with(ct, s)
+	"subject \"example.com\" is excluded in the scope" in D_with(ct, s)
+	not gate.stop_lane with input as ct with data.scope as s with time.now_ns as g.noon
 }
 
 test_decoy_subject_refused if not A_with(ct, object.union(scope, {"flagged_decoys": ["EXAMPLE.com"]}))
+
+# Each test below failed before its fix.
+
+# A decoy reached by any route stops the lane (decision 0016, point 4). A decoy named as a lookup
+# subject was refused as an exclusion is, and the OSINT lane went on to the next lookup.
+test_a_decoy_named_as_a_lookup_subject_stops_the_osint_lane if {
+	s := object.union(scope, {"flagged_decoys": ["keycloak", "EXAMPLE.com."]})
+	not A_with(ct, s)
+	D_with(ct, s) == {"subject \"example.com\" is flagged as a decoy in the scope, so the OSINT lane stops"}
+	gate.stop_lane with input as ct with data.scope as s with time.now_ns as g.noon
+	r := object.union(scope, {"flagged_decoys": ["keycloak", "198.51.100.64/26"]})
+	not A_with(rdap_ip, r)
+	gate.stop_lane with input as rdap_ip with data.scope as r with time.now_ns as g.noon
+	h := object.union(ct, {"subject_kind": "hostname", "subject": "mail.example.net"})
+	gate.stop_lane with input as h with data.scope as object.union(scope, {"flagged_decoys": ["mail.example.net"]}) with time.now_ns as g.noon
+}
 
 test_range_overlapping_exclusion_refused if {
 	s := object.union(scope, {"excluded": ["198.51.100.64/26", "tunnel"]})
@@ -486,6 +504,109 @@ test_osint_lane_never_takes_the_target_path if {
 test_osint_source_refused_in_another_lane if not A(object.union(ct, {"lane": "scout"}))
 
 test_other_lane_tool_refused_in_osint if not A(object.union(ct, {"tool": "nmap"}))
+
+# --- the port, the destination and the target-lane rules ---------------------------
+# Each test below failed before its fix.
+
+# The egress guard opens 443 and nothing else (osint.EGRESS_PORT), and the harness hands the gate
+# that port. The target lanes' rule refused any egress_port on a tool with no single_port profile,
+# so every lookup the harness sent was allowed with a reason beside it.
+test_an_osint_call_on_443_has_no_reasons if {
+	every i in [ct, rdap_ip, object.union(ct, {"tool": "mail_posture", "destination": "dns.google", "destination_address": public})] {
+		A(i)
+		count(D(i)) == 0
+	}
+}
+
+test_an_osint_call_without_its_port_is_refused if {
+	i := object.remove(ct, ["egress_port"])
+	not A(i)
+	D(i) == {"source \"crtsh\" at \"crt.sh\" is reached on port 443, and the call carries no egress_port for the egress guard"}
+}
+
+test_an_osint_call_on_another_port_is_refused if {
+	every p in [8443, 80, "443", 443.5] {
+		i := object.union(ct, {"egress_port": p})
+		not A(i)
+		D(i) == {sprintf("source \"crtsh\" at \"crt.sh\" is reached on port 443 only, so egress_port %v is refused", [p])}
+	}
+}
+
+# The catalog names the port too, so a source moved to another one is refused until the fetcher dials it.
+test_a_source_the_catalog_puts_on_another_port_is_refused if {
+	tools := object.union(data.catalog.tools, {"crtsh": object.union(data.catalog.tools.crtsh, {"osint": object.union(data.catalog.tools.crtsh.osint, {"egress_port": 8443})})})
+	i := object.union(ct, {"egress_port": 8443})
+	not gate.allow with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
+	r := gate.deny with input as i with data.scope as scope with time.now_ns as g.noon with data.catalog.tools as tools
+	"the catalog gives source \"crtsh\" at \"crt.sh\" no egress_port of 443, the only port the egress guard opens" in r
+}
+
+test_an_offline_source_carries_no_port if {
+	O(offline_call)
+	i := object.union(offline_call, {"egress_port": 443})
+	not O(i)
+	OD(i) == {"source \"ranges\" works offline and reaches nothing, so its call carries no egress_port"}
+}
+
+# An OSINT call reaches its destination, and the harness sends that address as destination_address.
+# A resolved_address read as the target lanes read it: letter mode asked for an attested range for
+# it beside an allow, and nothing else read it at all.
+resolved_msg := "an OSINT call to \"crt.sh\" carries the address it reaches as destination_address, never resolved_address; remove resolved_address"
+
+test_a_resolved_address_on_an_osint_call_is_refused if {
+	internal := with_auth(g.internal_auth)
+	every a in [public, "9.9.9.9", "10.20.0.5", "crt.sh"] {
+		i := object.union(ct, {"resolved_address": a})
+		not A(i)
+		D(i) == {resolved_msg}
+		not A_with(i, internal)
+		D_with(i, internal) == {resolved_msg}
+	}
+}
+
+test_a_decoy_resolved_address_never_stops_the_osint_lane if {
+	every a in [public, "9.9.9.9"] {
+		s := object.union(scope, {"flagged_decoys": ["keycloak", a]})
+		i := object.union(ct, {"resolved_address": a})
+		not A_with(i, s)
+		not gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
+		D_with(i, s) == {resolved_msg}
+	}
+}
+
+# The comment over scope_targets_ascii promised allow and deny never disagree; the OSINT allow skipped it.
+test_a_scope_target_that_is_not_ascii_refuses_an_osint_call if {
+	s := object.union(scope, {"targets": ["juice-shop", "jüice-shop"]})
+	not A_with(ct, s)
+	D_with(ct, s) == {"scope target \"jüice-shop\" is not ASCII; write an internationalized name in its xn-- form"}
+}
+
+# The harness fills destination_address from its own lookup of the catalog endpoint, so an answer the
+# scope excludes or flags reached the provider. 9.9.9.9 stands for a public IPv4 endpoint.
+test_an_osint_destination_the_scope_excludes_is_refused if {
+	every a in [public, "9.9.9.9"] {
+		i := object.union(ct, {"destination_address": a})
+		every e in [a, "edge"] {
+			s := object.union(scope, {"excluded": ["tunnel", e], "resolved": {"edge": [a]}})
+			not A_with(i, s)
+			D_with(i, s) == {sprintf("destination address %q of \"crt.sh\" is excluded in the scope", [a])}
+			not gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
+		}
+	}
+	A_with(object.union(ct, {"destination_address": public}), object.union(scope, {"excluded": ["tunnel", "9.9.9.9"]}))
+}
+
+test_an_osint_destination_flagged_as_a_decoy_stops_the_lane if {
+	every a in [public, "9.9.9.9"] {
+		i := object.union(ct, {"destination_address": a})
+		every e in [a, "edge"] {
+			s := object.union(scope, {"flagged_decoys": ["keycloak", e], "resolved": {"edge": [a]}})
+			not A_with(i, s)
+			D_with(i, s) == {sprintf("destination address %q of \"crt.sh\" is flagged as a decoy in the scope, so the OSINT lane stops", [a])}
+			gate.stop_lane with input as i with data.scope as s with time.now_ns as g.noon
+		}
+	}
+}
 
 test_only_recon_class if {
 	tools := object.union(data.catalog.tools, {"crtsh": object.union(data.catalog.tools.crtsh, {"class": "exploit"})})
