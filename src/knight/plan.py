@@ -50,7 +50,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, authorize, decision, gate, graph, paths, profile, run, scope
+from knight import addresses, audit, authorize, decision, gate, graph, paths, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -174,6 +174,11 @@ def load_weights(path: Path | None = None) -> dict[str, Any]:
 def _network(entry: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
     if "/" not in entry:
         return None
+    address, _, prefix = entry.partition("/")
+    # The gate reads a range the way Go's net.ParseCIDR does: an address its own patterns take, then a prefix
+    # length in decimal digits. Python's ipaddress also takes a netmask after the slash, which the gate refuses.
+    if not (prefix.isascii() and prefix.isdigit()) or not _gate_is_ip(address.lower()):
+        return None
     try:
         net = ipaddress.ip_network(entry, strict=False)
     except ValueError:
@@ -203,6 +208,8 @@ def _gate_valid_entry(entry: Any) -> bool:
         return True
     if not _gate_is_ip(c.split("/")[0]):
         return False
+    if "/" in c:
+        return _network(c) is not None
     try:
         ipaddress.ip_network(c, strict=False)
     except ValueError:
@@ -217,7 +224,14 @@ def _single_host_problem(entry: str) -> str | None:
         return "not a host name, an IP address or a range"
     if not _gate_is_ip(spelled) and not GATE_HOSTNAME.fullmatch(spelled):
         return "not a single host the gate accepts"
+    if _gate_is_ip(spelled) and _gate_translated(ipaddress.ip_address(graph._ip(spelled))):
+        return "an IPv6 address that carries an IPv4 address (NAT64, 6to4, Teredo or IPv4-compatible), which the gate refuses"
     return None
+
+
+def _gate_translated(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """The gate's `translated`: an IPv6 address in one of its translated ranges, outside the ::/127 carve-out."""
+    return ip.version == 6 and ip not in addresses.CARVE_OUT and any(ip in r for r in addresses.CARRYING)
 
 
 def _gate_refuses_scope(sc: dict[str, Any]) -> str | None:
@@ -241,11 +255,18 @@ def _gate_refuses_scope(sc: dict[str, Any]) -> str | None:
 
 
 def _matches_one(target: str, entry: str) -> bool:
+    # The gate's matches: an ASCII entry, read in the gate's canonical form, so "10.0.0.0/8." is a range to both.
+    if not entry.isascii():
+        return False
+    entry = _gate_canonical(entry)
     net = _network(entry)
     if net is not None:
         ip = graph._ip(target)
         return ip is not None and ipaddress.ip_address(ip) in net
-    return "/" not in entry and graph.canonical_target(entry) == target
+    if "/" in entry:
+        return False
+    # An address matches by value, whatever its spelling; a name matches by its canonical spelling alone.
+    return ((graph._ip(entry) if _gate_is_ip(entry) else None) or entry) == target
 
 
 def _matches(target: str, entries: list[Any], resolved: Any = None) -> bool:

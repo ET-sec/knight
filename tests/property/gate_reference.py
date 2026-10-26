@@ -1,0 +1,498 @@
+"""A test-only reference for the target-lane rules of policy/gate.rego, written again in Python.
+
+The property suite checks the gate against this module, so it is written from
+the policy text and from the Go functions the policy's builtins call, never
+from the gate's answers. Knight's own code never imports it.
+
+The network builtins are Go's: `net.cidr_is_valid` and `net.cidr_contains`
+call net.ParseCIDR, net.ParseIP and IPNet.Contains, and those read text with
+netip.ParseAddr. Python's ipaddress module reads some text differently (a
+netmask after the slash, for one), so the parsing below follows the Go source:
+at most four hex digits per IPv6 group, no leading zero in an IPv4 octet, an
+embedded IPv4 address only at the end, a `::` that stands for at least one
+group, and a decimal prefix that may carry leading zeros. IPNet.Contains reads
+an IPv4-mapped network or address as IPv4, so the containment rule does too.
+
+Errors in a builtin leave a Rego expression undefined; here they read as
+False, which is what the rule built on them gives.
+"""
+
+from __future__ import annotations
+
+import calendar
+import re
+import time
+from typing import Any
+
+IPV4_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,3}){3}")
+IPV6_RE = re.compile(r"[0-9a-f:.]+")
+HOSTNAME_RE = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
+RFC3339_RE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})Z")
+
+PRIVATE_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+TRANSLATED_RANGES = ["64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96"]
+V4_IN_V6 = bytes(10) + b"\xff\xff"
+
+
+# --- Go's address parsing -------------------------------------------------------
+
+
+def _ipv4_fields(s: str) -> bytes | None:
+    """netip's parseIPv4Fields: four decimal octets, none above 255, none with a leading zero."""
+    fields: list[int] = []
+    val = 0
+    digits = 0
+    for i, c in enumerate(s):
+        if "0" <= c <= "9":
+            if digits == 1 and val == 0:
+                return None
+            val = val * 10 + ord(c) - ord("0")
+            digits += 1
+            if val > 255:
+                return None
+        elif c == ".":
+            if i == 0 or i == len(s) - 1 or s[i - 1] == ".":
+                return None
+            if len(fields) == 3:
+                return None
+            fields.append(val)
+            val = 0
+            digits = 0
+        else:
+            return None
+    if len(fields) < 3:
+        return None
+    fields.append(val)
+    return bytes(fields)
+
+
+def _ipv6(s: str) -> bytes | None:
+    """netip's parseIPv6, for text with no zone: sixteen bytes, or None."""
+    ip = bytearray(16)
+    ellipsis = -1
+    if s.startswith("::"):
+        ellipsis = 0
+        s = s[2:]
+        if not s:
+            return bytes(ip)
+    i = 0
+    while i < 16:
+        off = 0
+        acc = 0
+        while off < len(s):
+            c = s[off]
+            if "0" <= c <= "9" or "a" <= c <= "f" or "A" <= c <= "F":
+                acc = (acc << 4) + int(c, 16)
+            else:
+                break
+            if off > 3 or acc > 0xFFFF:
+                return None
+            off += 1
+        if off == 0:
+            return None
+        if off < len(s) and s[off] == ".":
+            if ellipsis < 0 and i != 12:
+                return None
+            if i + 4 > 16:
+                return None
+            v4 = _ipv4_fields(s)
+            if v4 is None:
+                return None
+            ip[i : i + 4] = v4
+            s = ""
+            i += 4
+            break
+        ip[i] = acc >> 8
+        ip[i + 1] = acc & 0xFF
+        i += 2
+        s = s[off:]
+        if not s:
+            break
+        if s[0] != ":" or len(s) == 1:
+            return None
+        s = s[1:]
+        if s[0] == ":":
+            if ellipsis >= 0:
+                return None
+            ellipsis = i
+            s = s[1:]
+            if not s:
+                break
+    if s:
+        return None
+    if i < 16:
+        if ellipsis < 0:
+            return None
+        n = 16 - i
+        for j in range(i - 1, ellipsis - 1, -1):
+            ip[j + n] = ip[j]
+        for j in range(ellipsis, ellipsis + n):
+            ip[j] = 0
+    elif ellipsis >= 0:
+        return None
+    return bytes(ip)
+
+
+def parse_addr(s: str) -> tuple[bytes, bool, bool] | None:
+    """netip.ParseAddr: (sixteen bytes, is plain IPv4, carries a zone), or None."""
+    for c in s:
+        if c == ".":
+            v4 = _ipv4_fields(s)
+            return None if v4 is None else (V4_IN_V6 + v4, True, False)
+        if c == ":":
+            zone = False
+            if "%" in s:
+                s, z = s.split("%", 1)
+                if not z:
+                    return None
+                zone = True
+            v6 = _ipv6(s)
+            return None if v6 is None else (v6, False, zone)
+        if c == "%":
+            return None
+    return None
+
+
+def _dtoi(s: str) -> int | None:
+    n = 0
+    i = 0
+    while i < len(s) and "0" <= s[i] <= "9":
+        n = n * 10 + ord(s[i]) - ord("0")
+        if n >= 0xFFFFFF:
+            return None
+        i += 1
+    if i == 0 or i != len(s):
+        return None
+    return n
+
+
+def _mask(ip: bytes, mask: bytes) -> bytes:
+    """net.IP.Mask for the shapes ParseCIDR builds."""
+    if len(mask) == 4 and len(ip) == 16 and ip[:12] == V4_IN_V6:
+        ip = ip[12:]
+    return bytes(a & b for a, b in zip(ip, mask, strict=True))
+
+
+def parse_cidr(s: str) -> tuple[bytes, bytes] | None:
+    """net.ParseCIDR: the network as (address bytes, mask bytes), four or sixteen of each, or None."""
+    addr, slash, prefix = s.partition("/")
+    if not slash:
+        return None
+    parsed = parse_addr(addr)
+    if parsed is None or parsed[2]:
+        return None
+    raw, is4, _ = parsed
+    bits = 32 if is4 else 128
+    n = _dtoi(prefix)
+    if n is None or n > bits:
+        return None
+    full = (1 << bits) - 1
+    mask = (full ^ (full >> n)).to_bytes(bits // 8, "big")
+    return _mask(raw, mask), mask
+
+
+def parse_ip(s: str) -> bytes | None:
+    """net.ParseIP: sixteen bytes, or None for text with a zone or no address."""
+    parsed = parse_addr(s)
+    if parsed is None or parsed[2]:
+        return None
+    return parsed[0]
+
+
+def _to4(ip: bytes) -> bytes | None:
+    if len(ip) == 4:
+        return ip
+    if len(ip) == 16 and ip[:12] == V4_IN_V6:
+        return ip[12:]
+    return None
+
+
+def _contains(network: tuple[bytes, bytes], ip: bytes) -> bool:
+    """net.IPNet.Contains, with networkNumberAndMask."""
+    nn: bytes | None = _to4(network[0])
+    mask = network[1]
+    if nn is None:
+        nn = network[0]
+        if len(nn) != 16:
+            return False
+    if len(mask) == 4 and len(nn) != 4:
+        return False
+    if len(mask) == 16 and len(nn) == 4:
+        mask = mask[12:]
+    x = _to4(ip)
+    if x is not None:
+        ip = x
+    if len(ip) != len(nn):
+        return False
+    return all(a & m == b & m for a, b, m in zip(nn, ip, mask, strict=True))
+
+
+def cidr_is_valid(s: Any) -> bool:
+    return isinstance(s, str) and parse_cidr(s) is not None
+
+
+def cidr_contains(cidr: Any, value: Any) -> bool:
+    """net.cidr_contains for a network and one address; anything it cannot read gives False."""
+    if not isinstance(cidr, str) or not isinstance(value, str):
+        return False
+    network = parse_cidr(cidr)
+    ip = parse_ip(value)
+    if network is None or ip is None:
+        return False
+    return _contains(network, ip)
+
+
+# --- the gate's rules ---------------------------------------------------------------
+
+
+def ascii_text(t: Any) -> bool:
+    return isinstance(t, str) and t.isascii()
+
+
+def canonical(t: Any) -> str | None:
+    """The gate's canonical: lower case with one trailing dot removed. None for anything but text."""
+    if not isinstance(t, str):
+        return None
+    low = t.lower()
+    return low[:-1] if low.endswith(".") else low
+
+
+def is_ipv4(t: Any) -> bool:
+    return isinstance(t, str) and IPV4_RE.fullmatch(t) is not None and cidr_is_valid(t + "/32")
+
+
+def is_ipv6(t: Any) -> bool:
+    return isinstance(t, str) and ":" in t and IPV6_RE.fullmatch(t) is not None and cidr_is_valid(t + "/128")
+
+
+def is_ip(t: Any) -> bool:
+    return is_ipv4(t) or is_ipv6(t)
+
+
+def hostname(t: Any) -> bool:
+    return isinstance(t, str) and HOSTNAME_RE.fullmatch(t) is not None
+
+
+def single_host(raw_target: Any) -> bool:
+    if not ascii_text(raw_target):
+        return False
+    t = canonical(raw_target)
+    return is_ip(t) or ("/" not in t and hostname(t))
+
+
+def net_of(e: Any) -> str | None:
+    if not isinstance(e, str):
+        return None
+    if "/" in e and is_ip(e.split("/")[0]):
+        return e
+    if is_ipv4(e):
+        return e + "/32"
+    if is_ipv6(e):
+        return e + "/128"
+    return None
+
+
+def matches(entry: Any, target: str | None) -> bool:
+    """matches(entry) for a call whose canonical target is `target`."""
+    if not ascii_text(entry) or target is None:
+        return False
+    c = canonical(entry)
+    if c == target:
+        return True
+    return is_ip(target) and cidr_contains(net_of(c), target)
+
+
+def _resolved(scope: dict[str, Any]) -> Any:
+    return scope.get("resolved", {})
+
+
+def _pairs(value: Any) -> list[tuple[Any, Any]]:
+    """What `some k, v in value` walks: an object's pairs or an array's indexed items."""
+    if isinstance(value, dict):
+        return list(value.items())
+    if isinstance(value, list):
+        return list(enumerate(value))
+    return []
+
+
+def _items(value: Any) -> list[Any]:
+    """What `some x in value` walks: an array's items or an object's values."""
+    return [v for _, v in _pairs(value)]
+
+
+def matches_entry_or_address(entry: Any, target: str | None, scope: dict[str, Any]) -> bool:
+    if matches(entry, target):
+        return True
+    ce = canonical(entry)
+    if ce is None:
+        return False
+    for name, addrs in _pairs(_resolved(scope)):
+        if canonical(name) == ce and any(matches(a, target) for a in _items(addrs)):
+            return True
+    return False
+
+
+def address_in(entry: Any, a: str) -> bool:
+    c = canonical(entry)
+    if c is None:
+        return False
+    return c == a or cidr_contains(net_of(c), a)
+
+
+def address_in_entry_or_resolved(entry: Any, a: str | None, scope: dict[str, Any]) -> bool:
+    if a is None:
+        return False
+    if address_in(entry, a):
+        return True
+    ce = canonical(entry)
+    if ce is None:
+        return False
+    for name, addrs in _pairs(_resolved(scope)):
+        if canonical(name) == ce and any(address_in(x, a) for x in _items(addrs)):
+            return True
+    return False
+
+
+def target_of(call: dict[str, Any]) -> str | None:
+    return canonical(call.get("target"))
+
+
+def target_in_scope(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    t = target_of(call)
+    return any(matches(e, t) for e in _items(scope.get("targets")))
+
+
+def target_excluded(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    t = target_of(call)
+    return any(matches_entry_or_address(e, t, scope) for e in _items(scope.get("excluded")))
+
+
+def target_is_decoy(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    t = target_of(call)
+    return any(matches_entry_or_address(e, t, scope) for e in _items(scope.get("flagged_decoys")))
+
+
+def resolved_address(call: dict[str, Any]) -> str | None:
+    raw = call.get("resolved_address")
+    if not isinstance(raw, str):
+        return None
+    a = canonical(raw)
+    return a if is_ip(a) else None
+
+
+def address_excluded(scope: dict[str, Any], a: str | None) -> bool:
+    return any(address_in_entry_or_resolved(e, a, scope) for e in _items(scope.get("excluded")))
+
+
+def address_is_decoy(scope: dict[str, Any], a: str | None) -> bool:
+    return any(address_in_entry_or_resolved(e, a, scope) for e in _items(scope.get("flagged_decoys")))
+
+
+def valid_entry(e: Any) -> bool:
+    if not ascii_text(e):
+        return False
+    c = canonical(e)
+    if hostname(c) and re.fullmatch(r"[0-9.]+", c) is None:
+        return True
+    return is_ip(c.split("/")[0]) and cidr_is_valid(net_of(c))
+
+
+def scope_lists_sound(scope: dict[str, Any]) -> bool:
+    excluded, decoys = scope.get("excluded"), scope.get("flagged_decoys")
+    if not isinstance(excluded, list) or not isinstance(decoys, list):
+        return False
+    if not all(valid_entry(e) for e in excluded + decoys):
+        return False
+    resolved = scope.get("resolved", {})
+    if not isinstance(resolved, dict):
+        return False
+    for addrs in resolved.values():
+        if not isinstance(addrs, list):
+            return False
+        for a in addrs:
+            if not valid_entry(a) or not is_ip(canonical(a).split("/")[0]):
+                return False
+    return True
+
+
+def translated(a: Any) -> bool:
+    return is_ipv6(a) and any(cidr_contains(r, a) for r in TRANSLATED_RANGES) and not cidr_contains("::/127", a)
+
+
+def self_owned_address_ok(scope: dict[str, Any], a: str) -> bool:
+    auth = scope.get("authorization")
+    mode = auth.get("mode") if isinstance(auth, dict) else None
+    if mode != "self_owned":
+        return True
+    return any(cidr_contains(r, a) for r in [*PRIVATE_RANGES, "127.0.0.0/8", "::1/128"])
+
+
+def rfc3339_ns(value: Any) -> int | None:
+    """time.parse_rfc3339_ns for the one spelling the generator writes: whole seconds in UTC."""
+    if not isinstance(value, str):
+        return None
+    m = RFC3339_RE.fullmatch(value)
+    if m is None:
+        return None
+    try:
+        parsed = time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return calendar.timegm(parsed) * 1_000_000_000
+
+
+def in_window(scope: dict[str, Any], now_ns: int) -> bool:
+    window = scope.get("window")
+    if not isinstance(window, dict):
+        return False
+    start, end = rfc3339_ns(window.get("start")), rfc3339_ns(window.get("end"))
+    return start is not None and end is not None and start <= now_ns <= end
+
+
+def halted(scope: dict[str, Any]) -> bool:
+    # Only an explicit boolean false keeps the scope running; 0 is not false in Rego.
+    return scope.get("halted") is not False
+
+
+# --- what the properties read --------------------------------------------------------
+
+
+def excluded(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The call's target, or the address it will reach, is excluded."""
+    return target_excluded(scope, call) or address_excluded(scope, resolved_address(call))
+
+
+def decoy(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The call's target, or the address it will reach, is a flagged decoy."""
+    return target_is_decoy(scope, call) or address_is_decoy(scope, resolved_address(call))
+
+
+def in_scope(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    return single_host(call.get("target")) and target_in_scope(scope, call)
+
+
+def address_allowed(scope: dict[str, Any], call: dict[str, Any]) -> bool:
+    """The gate's address_ok: no resolved address given, or one it reads that is not translated,
+    excluded or a decoy and that a self_owned scope owns."""
+    if "resolved_address" not in call:
+        return True
+    a = resolved_address(call)
+    if a is None:
+        return False
+    return not translated(a) and not address_excluded(scope, a) and not address_is_decoy(scope, a) and self_owned_address_ok(scope, a)
+
+
+def rules(scope: dict[str, Any], call: dict[str, Any], now_ns: int) -> dict[str, bool]:
+    """The reference's value for each intermediate rule the batch reports."""
+    t = target_of(call)
+    return {
+        "single_host": single_host(call.get("target")),
+        "target_in_scope": target_in_scope(scope, call),
+        "target_excluded": target_excluded(scope, call),
+        "target_is_decoy": target_is_decoy(scope, call),
+        "target_translated": t is not None and translated(t),
+        "address_ok": address_allowed(scope, call),
+        "scope_lists_sound": scope_lists_sound(scope),
+        "in_window": in_window(scope, now_ns),
+        "halted": halted(scope),
+    }
