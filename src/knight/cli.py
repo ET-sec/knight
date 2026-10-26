@@ -210,7 +210,13 @@ def _check(args: argparse.Namespace) -> int:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)
         # The chain decides, as in the run loop, and the ledger is a second witness; a chain that does not verify refuses.
-        spent = approval.spent_at(audit.entries(call["approval"]["engagement"]), signed["nonce"])
+        engagement = call["approval"].get("engagement")
+        if not isinstance(engagement, str):
+            raise approval.ApprovalError(f"approval nonce {signed['nonce']} names no engagement, so the audit chain cannot say whether it was spent")
+        try:
+            spent = approval.spent_at(audit.entries(engagement), signed["nonce"])
+        except (audit.AuditError, UnicodeDecodeError) as exc:
+            raise approval.ApprovalError(f"the audit chain does not verify, so approval nonce {signed['nonce']} cannot be checked: {exc}") from exc
         if spent is not None:
             raise approval.ApprovalError(run.already_spent(signed["nonce"], spent))
         ledger = approval.Ledger(Path(args.ledger) if args.ledger else approval.default_ledger())

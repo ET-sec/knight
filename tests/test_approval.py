@@ -247,6 +247,28 @@ def test_cli_gate_check_refuses_an_approval_the_chain_records_as_spent(lab, keys
     assert f"approval nonce {nonce} was already used: spent at audit chain entry {spent['seq']}" in capsys.readouterr().err
 
 
+def test_cli_gate_check_refuses_a_chain_it_cannot_decode_with_a_reason(lab, keys, files, tmp_path, monkeypatch, capsys):
+    # A chain holding bytes that are not UTF-8 raised UnicodeDecodeError out of gate check's
+    # nonce lookup as a traceback. It is refused with the reason now, as the run loop refuses it. The scope check reads
+    # the chain first, so the bad byte is put in the nonce lookup's own read.
+    call, signed = files
+
+    def undecodable(engagement):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(cli.audit, "entries", undecodable)
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
+    assert "the audit chain does not verify, so approval nonce" in capsys.readouterr().err
+
+
+def test_cli_gate_check_refuses_an_approval_that_names_no_engagement(lab, keys, files, tmp_path, monkeypatch, capsys):
+    # A verified approval without an engagement raised KeyError as a traceback.
+    call, signed = files
+    monkeypatch.setattr(cli.approval, "verify", lambda *a, **k: {"signature_verified": True})
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
+    assert "names no engagement" in capsys.readouterr().err
+
+
 def test_spent_at_names_the_entry_that_spent_the_nonce():
     entries = [
         {"seq": 0, "kind": "call_started", "data": {"nonce": "n1"}},
