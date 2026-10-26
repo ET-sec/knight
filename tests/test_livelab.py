@@ -84,9 +84,13 @@ def test_live_helpers_build_docker_commands_from_knights_own_daemon(monkeypatch)
 
 def _docker_starts(path: Path) -> list[str]:
     """`function:line` for each process a test file starts whose command mentions docker, by its own text or by an
-    assignment to a name it uses, in the same function or at module level."""
+    assignment to a name it uses, in the same function or at module level. A module or starter imported under
+    another name is followed, and the command is read from the first argument or from args=."""
     tree = ast.parse(path.read_text())
-    imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio")
+    modules = {"subprocess", "os", "asyncio"}
+    modules |= {a.asname for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name in modules and a.asname}
+    # Each local name a starter was imported under, mapped to the starter's own name.
+    imported = {a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module in ("subprocess", "os", "asyncio")
                 for a in n.names}
 
     def assigned(scope: ast.AST, names: set[str]) -> str:
@@ -98,15 +102,18 @@ def _docker_starts(path: Path) -> list[str]:
     for name, scope in [("<module>", tree), *scopes]:
         inner = {id(c) for _, f in scopes if f is not scope for c in ast.walk(f)} if scope is tree else set()
         for call in ast.walk(scope):
-            if not isinstance(call, ast.Call) or not call.args or id(call) in inner:
+            if not isinstance(call, ast.Call) or id(call) in inner:
+                continue
+            command = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
+            if command is None:
                 continue
             func = call.func
-            starts = (isinstance(func, ast.Attribute) and func.attr in STARTERS and ast.unparse(func.value) in ("subprocess", "os", "asyncio")) or (
-                isinstance(func, ast.Name) and func.id in imported and func.id in STARTERS)
+            starts = (isinstance(func, ast.Attribute) and func.attr in STARTERS and ast.unparse(func.value) in modules) or (
+                isinstance(func, ast.Name) and imported.get(func.id) in STARTERS)
             if not starts:
                 continue
-            names = {n.id for n in ast.walk(call.args[0]) if isinstance(n, ast.Name)}
-            text = ast.unparse(call.args[0]) + " " + assigned(scope, names) + " " + " ".join(
+            names = {n.id for n in ast.walk(command) if isinstance(n, ast.Name)}
+            text = ast.unparse(command) + " " + assigned(scope, names) + " " + " ".join(
                 ast.unparse(n.value) for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", None) in names for t in n.targets))
             if "docker" in text.lower():
                 found.append(f"{name}:{call.lineno}")
@@ -134,7 +141,11 @@ def test_no_test_starts_docker_except_through_livelab():
     'import shlex, subprocess\n\ndef probe():\n    cmd = "docker ps"\n    subprocess.run(shlex.split(cmd), timeout=5)\n',
     'import subprocess\n\nDOCKER = "/usr/bin/docker"\n\ndef probe():\n    subprocess.run([DOCKER, "ps"], timeout=5)\n',
     'from subprocess import Popen\n\ndef probe():\n    argv = ["docker", "ps"]\n    Popen(argv)\n',
-], ids=["which", "shlex", "constant", "imported-popen"])
+    # Failed before its fix: an aliased module or name, or a command passed as args=, was not read.
+    'import subprocess as sp\n\ndef probe():\n    sp.run(["docker", "ps"], timeout=5)\n',
+    'from subprocess import run as go\n\ndef probe():\n    go(["docker", "ps"], timeout=5)\n',
+    'import subprocess\n\ndef probe():\n    subprocess.run(args=["docker", "ps"], timeout=5)\n',
+], ids=["which", "shlex", "constant", "imported-popen", "aliased-module", "aliased-name", "args-keyword"])
 def test_the_docker_scan_finds_a_command_built_without_a_literal_list(tmp_path, source):
     (tmp_path / "test_x.py").write_text(source)
     assert [site.split(":")[0] for site in _docker_starts(tmp_path / "test_x.py")] == ["probe"]
