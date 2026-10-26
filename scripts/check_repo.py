@@ -715,10 +715,13 @@ def check_quality_gates(errors: list[str]) -> None:
         errors.append("pyproject.toml: [tool.mypy] files must list the security modules mypy checks, as a list of paths")
         return
     # Read each entry as mypy does: ./src/x.py and src/x.py/ are src/x.py; an absolute /src/x.py is another path.
+    # A folder entry covers every module under it, so src/knight covers src/knight/records.py.
     named = {PurePosixPath(f).as_posix() for f in files}
     names = tracked.files(ROOT)
     for path in SECURITY_MODULES:
-        if path in named or not (path in names or any(n.startswith(path + "/") for n in names)):
+        if any(e in (".", path) or path.startswith(e + "/") for e in named):
+            continue
+        if not (path in names or any(n.startswith(path + "/") for n in names)):
             continue
         errors.append(f"pyproject.toml: [tool.mypy] files leaves out {path}, a security module; "
                       "add it so mypy holds it to strict typing (docs/research/06-build-review.md)")

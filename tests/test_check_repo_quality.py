@@ -124,9 +124,16 @@ def test_a_security_module_left_out_of_the_mypy_gate_is_an_error(monkeypatch, tm
     ('["src/knight/records.py/", "src/knight/parsers//"]', []),
     ('["/src/knight/records.py", "src/knight/parsers"]', ["src/knight/records.py"]),
     ('["src/knight/records.py", "src/knight/parsers/nmap.py"]', ["src/knight/parsers"]),
-], ids=["folder-trailing-slash", "leading-dot-slash", "trailing-slashes", "absolute-path", "one-file-of-the-folder"])
+    ('["src/knight"]', []),
+    ('["./src/"]', []),
+    ('["."]', []),
+    ('["src/kni"]', ["src/knight/records.py", "src/knight/parsers"]),
+], ids=["folder-trailing-slash", "leading-dot-slash", "trailing-slashes", "absolute-path", "one-file-of-the-folder",
+        "parent-folder", "grandparent-folder", "repository-root", "name-prefix-is-no-folder"])
 def test_a_mypy_files_entry_is_read_as_the_path_mypy_reads(monkeypatch, tmp_path, files, left_out):
     # Failed before its fix: a module written with a leading ./ was reported as left out, though mypy checks it.
+    # The parent-folder cases failed before the fix: a folder holding the module, such as src/knight, which mypy
+    # checks every module under, was reported as leaving it out.
     mypy = MYPY.replace('files = ["src/knight/records.py"]', f"files = {files}")
     root = tree(tmp_path, RUFF + mypy, ("src/knight/records.py", "src/knight/parsers/nmap.py"))
     assert gates(monkeypatch, root) == [
