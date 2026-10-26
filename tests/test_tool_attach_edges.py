@@ -264,6 +264,26 @@ def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified
     assert json.loads(result.record.read_text())["image"] == "build:crawler"
 
 
+REAL_ENSURE = images.ensure
+
+
+@needs_opa
+def test_a_tool_image_its_scan_flags_refuses_the_call_before_any_container_starts(verified, home, docker, monkeypatch):
+    # Pins behavior: the refusal in images.vet reaches a real call through the backend, and nothing runs.
+    monkeypatch.setattr(run.images, "ensure", REAL_ENSURE)
+    monkeypatch.setattr(images, "ready", lambda folder, root=None, **_: f"knight-{folder}:test")
+    image_id = "sha256:" + "c" * 64
+    monkeypatch.setattr(images, "image_id", lambda wanted, **_: image_id)
+    record = home / "freshness" / f"{image_id.removeprefix('sha256:')}.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"image_id": image_id, "image": "knight-nmap:test", "scanned": "2026-10-25T08:00:00+00:00",
+                                  "findings": [{"id": "CVE-2026-1", "severity": "Critical"}]}))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.reasons[0].startswith(f"knight-nmap:test ({image_id[:19]}) is refused: its scan of 2026-10-25T08:00:00+00:00 lists 1 fixable")
+    assert docker.calls == [] and docker.guard_events == []
+
+
 # --- parse.py: format characters, paths and links that leave the origin ---------------------
 
 

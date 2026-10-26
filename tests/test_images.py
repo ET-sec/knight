@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 import dockerargv
-from knight import audit, daemons, decision, doctor, images, imagescan, tools
+from knight import audit, container, daemons, decision, doctor, guard, images, imagescan, profile, tools
 
 REPO = Path(__file__).resolve().parents[1]
 IMAGE_ID = "sha256:" + "a" * 64
@@ -127,6 +127,42 @@ def test_a_dated_waiver_bound_to_the_image_id_lets_it_run_and_is_recorded(tmp_pa
                              "expires": w["expires"], "reason": w["reason"], "waiver_sha256": hashlib.sha256(waiver.read_bytes()).hexdigest()}
     # A waiver is spent at image time, while a planned call is checked, so it changes no fact a plan was made from.
     assert images.WAIVER in decision.NO_FACT
+
+
+def _repo_built(monkeypatch, *names):
+    """A daemon that already holds the images of these repository folders, each with IMAGE_ID as its id."""
+    full = {images.tag(n): images.source_sha256(n) for n in names}
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
+            return subprocess.CompletedProcess(cmd, 0, IMAGE_ID + "\n", "")
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, full[args[4]] + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+
+
+def test_the_backend_vets_the_tool_and_guard_images_a_call_asks_for(monkeypatch):
+    # Pins behavior: the images a call runs come through container.Docker, and both are refused or waived there.
+    _repo_built(monkeypatch, "nmap", "guard")
+    _record()
+    box = container.Docker(daemons.lanes())
+    prof = profile.load("scout", "nmap")
+    tool, guard_tag = images.tag("nmap"), images.tag("guard")
+    with pytest.raises(images.ImageError, match=rf"^{tool} \({IMAGE_ID[:19]}\) is refused: its scan of "):
+        box.image(prof, "eng-x")
+    # The guard's refusal reaches run.py as a GuardError, which it already turns into a refused call.
+    with pytest.raises(guard.GuardError, match=rf"^cannot build the egress guard: {guard_tag} \({IMAGE_ID[:19]}\) is refused: ") as caught:
+        box.guard_image("eng-x")
+    assert isinstance(caught.value.__cause__, images.ImageError)
+    assert not audit.chain_path("eng-x").exists()
+    _waiver()
+    assert (box.image(prof, "eng-x"), box.guard_image("eng-x")) == (tool, guard_tag)
+    assert [e["data"]["image"] for e in audit.read("eng-x") if e["kind"] == images.WAIVER] == [tool, guard_tag]
 
 
 @pytest.mark.parametrize("waiver, why", [
