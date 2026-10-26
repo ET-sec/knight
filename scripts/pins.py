@@ -69,6 +69,11 @@ VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}
 # pip, pip3 or pip3.12, by itself or as <venv>/bin/pip, python -m pip or uv pip.
 PIP = re.compile(r"^pip(\d+(\.\d+)*)?$")
+# pip's global options that take a value as the next word, so the word after one is never the command.
+PIP_VALUE_OPTIONS = {"--python", "--log", "--log-file", "--local-log", "--proxy", "--retries", "--timeout",
+                     "--exists-action", "--trusted-host", "--cert", "--client-cert", "--cache-dir", "--src",
+                     "--keyring-provider", "--use-feature", "--use-deprecated", "--resume-retries"}
+SHELLS = {"sh", "ash", "bash", "dash"}
 NO_HASHES = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
 # An Alpine package pinned to one build: name=version-rN.
 APK_EXACT = re.compile(r"^\S+-r\d+$")
@@ -445,19 +450,62 @@ class PipInstall:
     problem: str = ""  # why it is not a hashed install; empty when it is
 
 
+def _split(line: str) -> list[str]:
+    """`line` cut at each &&, || and ; that no quote holds, so the command a shell -c runs stays in one piece."""
+    out, start, quote, i = [], 0, "", 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\" and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = ""
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            quote = c
+        elif c == ";" or line.startswith(("&&", "||"), i):
+            out.append(line[start:i])
+            i += 1 if c == ";" else 2
+            start = i
+            continue
+        i += 1
+    return out + [line[start:]]
+
+
 def _pieces(run: str):
     """Each command of a shell run, with a needle from its first line to find it in the file by."""
     for line in run.replace("\\\n", "  ").splitlines():
-        for piece in re.split(r"&&|\|\||;", line):
+        for piece in _split(line):
             if piece.strip():
                 yield piece.strip(), re.split(r"\s{2,}", piece.strip())[0]
 
 
+def _commands(words: list[str]) -> list[list[str]]:
+    """`words` as one command, or, when they run sh, ash, bash or dash with -c, each command of the string it runs."""
+    for i, w in enumerate(words):
+        if os.path.basename(w) not in SHELLS:
+            continue
+        for j in range(i + 1, len(words) - 1):
+            if not words[j].startswith("-") or words[j].startswith("--"):
+                break
+            if "c" in words[j][1:]:
+                return [inner for piece, _ in _pieces(words[j + 1]) for inner in _commands(_words(piece))]
+    return [words]
+
+
 def _pip_args(words: list[str]) -> list[str] | None:
-    """The words after `install` when `words` runs pip install, or None when they do not."""
-    for i, w in enumerate(words[:-1]):
-        if PIP.match(os.path.basename(w)) and words[i + 1] == "install":
-            return words[i + 2:]
+    """The words after `install` when `words` runs pip install, or None when they do not.
+
+    Global options may come between pip and install, as in pip -q install or pip --timeout 30 install."""
+    for i, w in enumerate(words):
+        if not PIP.match(os.path.basename(w)):
+            continue
+        j = i + 1
+        while j < len(words) and words[j].startswith("-"):
+            j += 2 if words[j] in PIP_VALUE_OPTIONS else 1
+        if j < len(words) and words[j] == "install":
+            return words[j + 1:]
     return None
 
 
@@ -545,11 +593,13 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
                 env = {**(doc.get("env") or {}), **(job.get("env") or {}), **(step.get("env") or {})}
                 wd = str(step.get("working-directory") or ((job.get("defaults") or {}).get("run") or {}).get("working-directory") or ".")
                 for command, needle in _pieces(str(step.get("run") or "")):
-                    args = _pip_args(_words(_fill(command, env)))
-                    if args is None:
-                        continue
-                    at = _line_of(text, needle, at)
-                    out.append(_pip_install(root, rel, at, command, args, lambda req, wd=wd: _normal(os.path.join(wd, req))))
+                    for words in _commands(_words(_fill(command, env))):
+                        args = _pip_args(words)
+                        if args is None:
+                            continue
+                        at = _line_of(text, needle, at)
+                        out.append(_pip_install(root, rel, at, command, args,
+                                                lambda req, wd=wd: _normal(os.path.join(wd, req))))
     for folder, rel in build_files(root):
         insts = list(_instructions((root / rel).read_text(encoding="utf-8")))
         for n, inst in insts:
@@ -557,10 +607,11 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
             if len(words) < 2 or words[0].upper() != "RUN":
                 continue
             for command, _ in _pieces(words[1]):
-                args = _pip_args(_words(command))
-                if args is not None:
-                    out.append(_pip_install(root, rel, n, command, args,
-                                            lambda req, rel=rel, folder=folder, insts=insts: _copied_from(rel, folder, insts, req)))
+                for argv in _commands(_words(command)):
+                    args = _pip_args(argv)
+                    if args is not None:
+                        out.append(_pip_install(root, rel, n, command, args,
+                                                lambda req, rel=rel, folder=folder, insts=insts: _copied_from(rel, folder, insts, req)))
     return out
 
 

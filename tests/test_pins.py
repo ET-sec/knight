@@ -298,6 +298,31 @@ def test_a_workflow_pip_install_without_require_hashes_is_not_a_pin(tmp_path, mo
                       f".github/workflows/ci.yml:14: pip install --require-hashes ruff==0.17.1 {reason}"]
 
 
+def test_a_pip_install_after_a_global_option_or_inside_a_shell_is_read(tmp_path):
+    # Failed before its fix: pins.py read pip install only when install came straight after pip, and never looked inside
+    # sh -c, so each unhashed install below passed.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "requirements.txt", HASHED)
+    workflow(root, "pip --disable-pip-version-check install foo",
+             "python -m pip --quiet install foo",
+             "pip -q install foo",
+             "bash -c 'pip install foo'",
+             "pip --timeout 30 --log /tmp/pip.log install foo",
+             "bash -ec 'pip --no-input install --require-hashes -r requirements.txt && pip install foo'",
+             "pip --timeout 30 install --require-hashes -r requirements.txt")
+    reason = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
+    assert problems(root) == [(".github/workflows/ci.yml", n, reason) for n in (8, 10, 12, 14, 16, 18)]
+    requirements(root, "tool/requirements.txt", HASHED)
+    (root / "tool" / "Dockerfile").write_text(
+        f"FROM example/x:1@{D1}\n"
+        "COPY requirements.txt /opt/knight/requirements.txt\n"
+        "RUN sh -c \"pip -q install --require-hashes -r /opt/knight/requirements.txt\"\n"
+        "RUN /bin/sh -c 'pip3 --quiet install evilpkg'\n")
+    gitrepo.stage(root, "tool/Dockerfile")
+    assert [p for p in problems(root) if p[0] == "tool/Dockerfile"] == [("tool/Dockerfile", 4, reason)]
+    assert len([i for i in pins.pip_installs(root) if i.file == "tool/Dockerfile"]) == 2
+
+
 def test_a_dockerfile_pip_install_without_require_hashes_is_not_a_pin(tmp_path):
     # Failed before its fix: pins.py read no pip install.
     root = gitrepo.init(tmp_path / "repo")
