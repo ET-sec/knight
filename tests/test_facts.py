@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import sys
 import textwrap
 from pathlib import Path
 
@@ -96,6 +98,16 @@ def test_a_markdown_file_git_does_not_track_is_not_read_for_facts(repo):
     # Failed before its fix: prose_files listed untracked files too, so a draft nobody had added failed the check.
     (repo / "draft.md").write_text("It expires after 12<!--fact:ttl--> minutes.\n")
     assert facts.run() == []
+
+
+def test_the_check_says_why_in_one_line_where_git_cannot_list_files(repo, monkeypatch, capsys):
+    # Failed before its fix: tracked.TrackedError escaped main as a traceback, with no facts line.
+    shutil.rmtree(repo / ".git")
+    monkeypatch.setattr(sys, "argv", ["facts.py", "--check"])
+    assert facts.main() == 1
+    out = capsys.readouterr().out
+    assert out.startswith("error: git ") and "the repo checks read only files git tracks" in out
+    assert out.count("\n") == 1
 
 
 def test_write_rewrites_every_marked_copy_keeping_case_and_commas(repo):

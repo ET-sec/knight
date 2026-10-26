@@ -434,14 +434,18 @@ def main() -> int:
     for flag in ("--check", "--write", "--tag", "--list", "--ruleset"):
         mode.add_argument(flag, action="store_true")
     args = ap.parse_args()
-    if args.list:
-        errors: list[str] = []
-        for name, fact in load(errors).items():
-            print(f"{name} = {render(fact)}  ({describe(fact['source'])})")
-    elif args.ruleset:
-        errors = check_ruleset()
-    else:
-        errors = run(fix=args.write, tag=args.tag)
+    try:
+        if args.list:
+            errors: list[str] = []
+            for name, fact in load(errors).items():
+                print(f"{name} = {render(fact)}  ({describe(fact['source'])})")
+        elif args.ruleset:
+            errors = check_ruleset()
+        else:
+            errors = run(fix=args.write, tag=args.tag)
+    except tracked.TrackedError as exc:
+        print(f"error: {exc}")
+        return 1
     for e in errors:
         print("error:", e)
     print(f"facts: {len(errors)} errors")
