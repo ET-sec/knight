@@ -22,7 +22,7 @@ OTHER_ID = "sha256:" + "b" * 64
 
 
 def _box(tmp_path):
-    (tmp_path / "box").mkdir()
+    (tmp_path / "box").mkdir(exist_ok=True)
     (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\n")
 
 
@@ -50,7 +50,8 @@ def test_inspecting_an_image_on_a_hung_daemon_is_an_image_error(tmp_path, monkey
 
 
 def _built(tmp_path, monkeypatch, image_id=IMAGE_ID):
-    """A daemon that already holds the box image under its full hash, with `image_id` as its id; nothing builds."""
+    """A daemon that already holds the box image under its full hash, with `image_id` as its id; nothing builds.
+    With `image_id` None the daemon answers that it has no such image when asked for its id."""
     _box(tmp_path)
     full = images.source_sha256("box", tmp_path)
     seen = []
@@ -60,6 +61,8 @@ def _built(tmp_path, monkeypatch, image_id=IMAGE_ID):
         seen.append(args)
         assert kw.get("timeout"), f"docker {args} has no time limit"
         if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
+            if image_id is None:
+                return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
             return subprocess.CompletedProcess(cmd, 0, image_id + "\n", "")
         if args[:2] == ["image", "inspect"]:
             return subprocess.CompletedProcess(cmd, 0, full + "\n", "")
@@ -230,6 +233,96 @@ def test_a_clean_scan_within_fourteen_days_runs_quietly_and_doctor_is_ok(tmp_pat
     assert not audit.chain_path("eng-scan").exists()
     check = doctor.image_scans(tmp_path)
     assert (check.status, check.detail) == (doctor.OK, "every image has a scan record with no fixable Critical or High finding")
+
+
+def _write_record(body):
+    path = _home() / "freshness" / f"{IMAGE_ID.removeprefix('sha256:')}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body if isinstance(body, str) else json.dumps(body))
+    return path
+
+
+GOOD = {"image_id": IMAGE_ID, "scanned": "2026-10-25T08:00:00+00:00", "findings": []}
+
+
+@pytest.mark.parametrize("body, why", [
+    ("{not json", "cannot be read ("),
+    ([GOOD], "is not a scan of"),
+    ({**GOOD, "image_id": OTHER_ID}, "is not a scan of"),
+    ({**GOOD, "findings": "none"}, "is not a scan of"),
+    ({**GOOD, "findings": [{"id": "CVE-2026-1"}]}, "is not a scan of"),
+    ({**GOOD, "findings": [{"id": 1, "severity": "High"}]}, "is not a scan of"),
+], ids=["corrupt-json", "not-an-object", "another-image-id", "findings-not-a-list", "finding-without-severity", "finding-id-not-text"])
+def test_a_scan_record_that_cannot_be_trusted_refuses_the_call(tmp_path, monkeypatch, body, why):
+    # Pins behavior: a record Knight cannot read as a scan of this image stops the call rather than passing it.
+    _built(tmp_path, monkeypatch)
+    path = _write_record(body)
+    with pytest.raises(images.ImageError, match=r"; run knight tools scan again$") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert str(caught.value).startswith(f"the scan record {path} {why}")
+    assert not audit.chain_path("eng-scan").exists()
+
+
+@pytest.mark.parametrize("body, why", [("{not json", "cannot be read as JSON"), ("[]", "is not a JSON object")])
+def test_a_waiver_that_is_not_a_json_object_does_not_apply(tmp_path, monkeypatch, body, why):
+    # Pins behavior.
+    _built(tmp_path, monkeypatch)
+    _record()
+    path = _waiver()
+    path.write_text(body)
+    with pytest.raises(images.ImageError, match="is refused: ") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert f"the waiver {path} {why}" in str(caught.value)
+    assert not audit.chain_path("eng-scan").exists()
+
+
+def test_an_image_the_daemon_loses_after_it_is_ready_is_refused(tmp_path, monkeypatch):
+    # Pins behavior: with records kept, an image whose id cannot be read cannot be vetted, so it does not run.
+    _built(tmp_path, monkeypatch, image_id=None)
+    _record(OTHER_ID)
+    wanted = images.tag("box", tmp_path)
+    with pytest.raises(images.ImageError, match=rf"^the Docker daemon has no image {wanted} after it was built or found; run knight tools build$"):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+
+
+def test_with_no_record_kept_the_image_id_is_never_asked_for(tmp_path, monkeypatch):
+    # Pins behavior: an empty freshness folder holds no record, so vet asks the daemon nothing more.
+    seen = _built(tmp_path, monkeypatch)
+    (_home() / "freshness").mkdir(parents=True)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == images.tag("box", tmp_path)
+    assert [a[3] for a in seen] == ['{{index .Config.Labels "knight.src"}}']
+
+
+def test_doctor_names_refused_waived_and_unbuilt_images(tmp_path, monkeypatch):
+    # Pins behavior: each state doctor reports for the image scans, and which of them is a warning.
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _built(tmp_path, monkeypatch)
+    _record()
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, "refused for fixable Critical or High findings with no waiver: box (2); "
+                                                         "rebuild them, or see docs/tool-freshness.md for a waiver")
+    _waiver()
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.OK, "running under a waiver: box (2)")
+    _built(tmp_path, monkeypatch, image_id=None)
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, "not built yet: box; knight tools build, then knight tools scan")
+
+
+def test_doctor_warns_when_the_image_scans_cannot_be_read(tmp_path, monkeypatch):
+    # Pins behavior: a record that cannot be read and a daemon that cannot be named are each a warning with the reason.
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _built(tmp_path, monkeypatch)
+    path = _write_record("{not json")
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail.startswith(f"cannot read the image scans: the scan record {path} cannot be read (")) == (doctor.WARN, True)
+
+    def no_daemon():
+        raise daemons.DaemonError("no docker command line")
+
+    monkeypatch.setattr(doctor.daemons, "lanes", no_daemon)
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.WARN, "cannot read the image scans: no docker command line")
 
 
 def _tarball(binary=b"#!/bin/sh\necho grype\n"):
