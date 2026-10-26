@@ -331,6 +331,9 @@ facts:
     source: {count: "catalog_status:current"}
   catalog_proposed:
     source: {count: "catalog_status:proposed"}
+  catalog_grandfathered:
+    format: word
+    source: {count: catalog_grandfathered}
   catalog_lanes:
     source: {count: catalog_lanes}
   catalog_in_house:

@@ -204,6 +204,16 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert rows["crtsh"]["builds"] == ["osint"] and rows["crtsh"]["runnable"] == ["osint/crtsh"]
 
 
+def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys):
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("metasploit "))
+    assert lines[at + 1].split() == ["runs", "as:", "grandfathered", "until", "M6;", "knight", "run", "refuses", "it"]
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["playwright"]["grandfathered"] == "M3b" and rows["nmap"]["grandfathered"] is None
+
+
 def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     built = []
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")

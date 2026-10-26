@@ -580,7 +580,10 @@ def _tools_list(args: argparse.Namespace) -> int:
     for r in rows:
         where = "in house" if r["origin"] == "in_house" else f"third party, {r['upstream']}"
         wrap = f", wrapped by {r['wrapper']}" if r["wrapper"] else ""
-        ready = ", ".join(r["runnable"]) or "nothing yet (no profile file)"
+        if r["grandfathered"] is not None:
+            ready = f"grandfathered until {r['grandfathered']}; knight run refuses it"
+        else:
+            ready = ", ".join(r["runnable"]) or "nothing yet (no profile file)"
         print(f"{t(r['tool']):<15} {t(r['status']):<10} {t(where)}{t(wrap)}")
         print(f"{'':<15} runs as: {t(ready)}")
     return 0

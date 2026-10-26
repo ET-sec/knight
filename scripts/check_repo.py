@@ -148,6 +148,13 @@ NEVER_AUTO_EFFECTS = {"privilege_escalation", "credential_use", "persistence", "
 # The statuses the gate lets run; mirrors `runnable` in policy/gate.rego.
 RUNNABLE = {"current", "deprecated"}
 
+# The milestones in docs/roadmap.md a grandfathered tool may wait for.
+MILESTONES = frozenset({"M0", "M1", "M2", "M3", "M3b", "M4", "M5", "M6", "M7"})
+
+# The tools the gate allows that had no profile file when the grandfather list was made. knight run refuses each of
+# them until the milestone that builds its lane takes its grandfathered key off. Names leave this set; none joins it.
+GRANDFATHER_CEILING = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+
 
 def _no_profile(name: str, lane: str) -> str:
     """The one message for a runnable tool with no profile file in a lane, named as profile.load looks for it."""
@@ -156,13 +163,12 @@ def _no_profile(name: str, lane: str) -> str:
 
 
 def _re_bar(errors: list[str], name: str, known: tuple[str, ...]) -> None:
-    """A runnable tool in lane re needs a profile file, a policy test that allows it there, and a lab fixture.
+    """A runnable tool in lane re needs a policy test that allows it there and a lab fixture, beside the profile file
+    every runnable tool needs.
 
     The policy test is a rule named test_re_allows_<tool>, so a test that only names the tool, as a refusal does,
     does not count.
     """
-    if not (tracked.match(known, f"profiles/re/{name}.yaml") or tracked.match(known, f"profiles/re/{name}.*.yaml")):
-        errors.append(_no_profile(name, "re"))
     rule = "test_re_allows_" + name.replace("-", "_")
     head = re.compile(rf"^{re.escape(rule)}(?![A-Za-z0-9_])", re.MULTILINE)
     if not any(head.search((ROOT / f).read_text(encoding="utf-8")) for f in tracked.match(known, "policy/*_test.rego")):
@@ -232,17 +238,34 @@ def check_catalog(errors: list[str], warnings: list[str], strict: bool) -> None:
         if not isinstance(planned, list) or not set(planned) <= set(t.get("profiles") or {}):
             errors.append(f"catalog: {name} planned_profiles must list profiles the tool's profiles map names")
             planned = []
+        # A grandfathered tool runs in the gate but knight run refuses it (tools.py, run.py); the list only shrinks.
+        until = t.get("grandfathered")
+        if until is not None:
+            if name not in GRANDFATHER_CEILING:
+                errors.append(f"catalog: {name} is grandfathered but is not on the grandfather ceiling in scripts/check_repo.py; the list only shrinks, so give the tool a profile file instead")
+            if t["status"] not in RUNNABLE:
+                errors.append(f"catalog: {name} is grandfathered but has status {t['status']}; the list holds only tools the gate allows, so take the key off")
+            if until not in MILESTONES:
+                errors.append(f"catalog: {name} is grandfathered until {until}, which is not a milestone in docs/roadmap.md ({', '.join(sorted(MILESTONES))})")
         if t["status"] in RUNNABLE and "re" in t["lanes"]:
             _re_bar(errors, name, known)
-        if t["status"] == "current":
+        if t["status"] in RUNNABLE:
             for lane in t["lanes"]:
-                for profile in (t.get("profiles") or {}):
+                if not t.get("profiles"):
+                    # A call with no catalog profile loads profiles/<lane>/<tool>.yaml (profile.load).
+                    if until is None and f"profiles/{lane}/{name}.yaml" not in known:
+                        errors.append(_no_profile(name, lane))
+                    continue
+                if until is None and not tracked.match(known, f"profiles/{lane}/{name}.*.yaml"):
+                    errors.append(_no_profile(name, lane))
+                    continue
+                for profile in t["profiles"]:
                     f = ROOT / "profiles" / lane / f"{name}.{profile}.yaml"
                     if profile in planned:
                         if f.relative_to(ROOT).as_posix() in known:
                             errors.append(f"catalog: {name} profile {profile} is planned but {f.relative_to(ROOT)} exists; take it off planned_profiles")
                         continue
-                    if tracked.match(known, f"profiles/{lane}/{name}.*.yaml") and f.relative_to(ROOT).as_posix() not in known:
+                    if until is None and f.relative_to(ROOT).as_posix() not in known:
                         errors.append(f"catalog: {name} profile {profile} has no file {f.relative_to(ROOT)}; add it, or remove the profile from the catalog")
         # Effects the gate reads; a misspelled one would silently cover nothing.
         effect_lists = [("never_auto", t.get("never_auto", []))]

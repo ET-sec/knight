@@ -2,12 +2,14 @@
 
 import copy
 import json
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
+import yaml
 
 from knight import advisor, parse, plan, schema
 
@@ -215,6 +217,25 @@ def test_the_menu_is_every_current_tool_with_a_profile_file():
     nmap = menu[1]["inputs"]
     assert nmap["port_profile"]["values"] == ["top100", "top1000", "listed"]
     assert nmap["ports"] == {"type": "port_list", "default": [], "max_items": 1000, "only_when": {"port_profile": ["listed"]}}
+
+
+def test_the_advisor_menu_never_offers_a_grandfathered_tool(tmp_path):
+    shutil.copytree(ROOT / "catalog", tmp_path / "catalog")
+    shutil.copytree(ROOT / "profiles", tmp_path / "profiles")
+    # A metasploit profile file the harness could load, as one would be once someone writes it.
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text(encoding="utf-8"))
+    data.update({"tool": "metasploit", "lane": "infra", "class": "exploit", "catalog_profile": "check"})
+    data["argv_by_profile"] = {k: ["metasploit", *v[1:]] for k, v in data["argv_by_profile"].items()}
+    data.pop("resolve_argv", None)
+    (tmp_path / "profiles" / "infra").mkdir()
+    (tmp_path / "profiles" / "infra" / "metasploit.check.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    assert not any(m["tool"] == "metasploit" for m in advisor.menu(tmp_path))
+    # Off the list, the same file puts it on the menu, so the profile is not what keeps it off.
+    path = tmp_path / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["metasploit"].pop("grandfathered", None)
+    path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert ("infra", "metasploit", "check") in [(m["lane"], m["tool"], m["profile"]) for m in advisor.menu(tmp_path)]
 
 
 def test_a_scope_the_planner_refuses_gives_no_view():

@@ -1,6 +1,6 @@
 """scripts/check_repo.py catalog rules, on a copied catalog: origin and upstream, wrapper folders, one profile file per
-catalog profile, a profile file's class and build folder agreeing with the catalog, and the bar a runnable tool in lane
-re must clear."""
+catalog profile, a profile file's class and build folder agreeing with the catalog, the grandfather list, and the bar a
+runnable tool in lane re must clear."""
 
 import importlib.util
 import shutil
@@ -39,6 +39,7 @@ def _checker(tmp_path, monkeypatch, dirs):
         return errors
 
     run.root = tmp_path
+    run.mod = mod
     return run
 
 
@@ -76,20 +77,55 @@ def test_a_wrapper_is_an_existing_folder_around_a_third_party_tool(check):
     assert any("wrapper" in e for e in check(lambda t: t["mcp-fuzz"].update(wrapper="w/")))
 
 
-def test_each_current_profile_needs_its_file_once_the_tool_has_any(check):
+def test_each_runnable_profile_needs_its_file(check):
     def two(t):
         t["scrapling"]["profiles"] = {"fetch": "recon", "stealth": "recon"}
 
-    assert any("scrapling profile stealth has no file profiles/web/scrapling.stealth.yaml" in e for e in check(two))
+    stealth = "scrapling profile stealth has no file profiles/web/scrapling.stealth.yaml"
+    assert any(stealth in e for e in check(two))
 
     def deprecated(t):
         two(t)
         t["scrapling"]["status"] = "deprecated"
 
-    assert check(deprecated) == []
+    # A deprecated tool still runs, so it is held to the same rule.
+    assert any(stealth in e for e in check(deprecated))
     (check.root / "profiles" / "web" / "scrapling.fetch.yaml").unlink()
-    # A tool with no profile file yet is listed as "no profile yet", not an error.
-    assert check(two) == []
+    # A runnable tool with no profile file at all is an error unless it is grandfathered.
+    assert check.mod._no_profile("scrapling", "web") in check(two)
+
+
+# The nine tools that ran without a profile when the list was made. A tool leaves the list when its milestone builds
+# its lane; none ever joins it, so this copy may only lose names.
+GRANDFATHERED = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+
+
+def test_a_tool_cannot_join_the_grandfather_list(check):
+    def newcomer(t):
+        t["newcomer"] = dict(t["dnsx"], status="current", grandfathered="M6")
+
+    assert any(e.startswith("catalog: newcomer is grandfathered but is not on the grandfather ceiling") for e in check(newcomer))
+    errors = check(lambda t: t["bloodhound"].update(grandfathered="M6"))
+    assert any(e.startswith("catalog: bloodhound is grandfathered but is not on the grandfather ceiling") for e in errors)
+
+
+def test_a_current_tool_without_a_profile_must_be_grandfathered(check):
+    assert check() == []
+    errors = check(lambda t: t["metasploit"].pop("grandfathered", None))
+    assert errors == [check.mod._no_profile("metasploit", "infra")]
+
+
+def test_a_grandfathered_tool_must_stay_runnable(check):
+    errors = check(lambda t: t["metasploit"].update(status="proposed"))
+    assert any(e.startswith("catalog: metasploit is grandfathered but has status proposed") for e in errors)
+    errors = check(lambda t: t["metasploit"].update(grandfathered="M9"))
+    assert any(e.startswith("catalog: metasploit is grandfathered until M9, which is not a milestone") for e in errors)
+
+
+def test_the_grandfather_ceiling_only_shrinks(check):
+    assert check.mod.GRANDFATHER_CEILING <= GRANDFATHERED
+    listed = {name for name, t in yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"].items() if "grandfathered" in t}
+    assert listed <= check.mod.GRANDFATHER_CEILING
 
 
 RE_BAR = (

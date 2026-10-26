@@ -161,6 +161,8 @@ def count(what: str):
     tools = catalog["tools"]
     if what == "catalog_tools":
         return len(tools)
+    if what == "catalog_grandfathered":
+        return sum(1 for t in tools.values() if t.get("grandfathered") is not None)
     if what == "catalog_lanes":
         return len({lane for t in tools.values() for lane in t["lanes"]})
     if what.startswith("catalog_status:"):

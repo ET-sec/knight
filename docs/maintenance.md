@@ -104,6 +104,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `catalog_tools` | 36 | count of catalog_tools |
 | `catalog_current` | 16 | count of catalog_status:current |
 | `catalog_proposed` | 20 | count of catalog_status:proposed |
+| `catalog_grandfathered` | nine | count of catalog_grandfathered |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 6 | count of catalog_origin:in_house |
 | `tool_profiles` | seven | count of profiles |
@@ -187,7 +188,7 @@ Files you will touch:
    - OSINT sources: a source in the `osint` lane carries an `osint` map with `subject_kinds`, `endpoints`, `offline`, `rate` and `sees` ([tools/osint.md](tools/osint.md)).
    - Profiles: give each mode with its own risk one line under `profiles`.
    - Never-auto tags: tag never-auto effects under `never_auto` or `profile_never_auto` (privilege escalation, credential use, persistence, data change).
-   - What the repo checker refuses: an unknown origin, an `in_house` tool whose `upstream` is not exactly `https://github.com/ET-sec/knight` (or a `third_party` tool whose upstream is), a wrapper that is not an existing folder around a third-party tool, a `code` folder that is not an existing folder of an `in_house` tool, a profile file whose `class` differs from the catalog's class for its catalog profile, a profile file whose `build` folder is not the tool's wrapper or code folder, and an osint source whose `osint` map is incomplete, takes a kind outside the seven, lists no endpoint while asking an outside service, or is not `recon` class.
+   - What the repo checker refuses: an unknown origin, an `in_house` tool whose `upstream` is not exactly `https://github.com/ET-sec/knight` (or a `third_party` tool whose upstream is), a wrapper that is not an existing folder around a third-party tool, a `code` folder that is not an existing folder of an `in_house` tool, a profile file whose `class` differs from the catalog's class for its catalog profile, a profile file whose `build` folder is not the tool's wrapper or code folder, a current or deprecated tool with no profile file in one of its lanes unless it carries `grandfathered`, a `grandfathered` tool that is not in `scripts/check_repo.py` `GRANDFATHER_CEILING`, is not current or deprecated, or names a milestone outside `MILESTONES`, and an osint source whose `osint` map is incomplete, takes a kind outside the seven, lists no endpoint while asking an outside service, or is not `recon` class.
 
    Scrapling's entry:
 

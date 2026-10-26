@@ -412,10 +412,37 @@ def test_a_call_whose_hash_differs_from_the_profile_is_refused(verified, home, d
 
 
 def test_a_tool_without_a_profile_is_refused_and_recorded(verified, home, docker):
-    result = run.execute(dict(SCAN, lane="infra", tool="metasploit"), verified[0], verified[2])
+    # dnsx is proposed, has no profile file and is not grandfathered, so profile.load is what refuses it.
+    result = run.execute(dict(SCAN, tool="dnsx"), verified[0], verified[2])
     assert result.status == "refused"
     assert "no usable profile" in result.reasons[0]
     assert result.record.exists()
+
+
+# The marks that keep a refusal out of the run credential's count (credential.py); a grandfathered tool carries none.
+UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_a_grandfathered_tool_is_refused_even_once_its_profile_exists(verified, home, docker, monkeypatch, dry_run):
+    nmap = profile.load("scout", "nmap")
+    monkeypatch.setattr(run.profile, "load", lambda *a, **k: nmap)
+    monkeypatch.setattr(run.gate, "ask", lambda *a, **k: pytest.fail("a grandfathered tool reached the gate"))
+    call = dict(SCAN, lane="infra", tool="metasploit", profile="check")
+    result = run.execute(call, verified[0], verified[2], dry_run=dry_run)
+    assert result.status == "refused"
+    assert "grandfather list" in result.reasons[0] and "knight run refuses" in result.reasons[0]
+    assert docker.calls == []
+    if dry_run:
+        assert result.record is None and audit.read("lab-001") == []
+        return
+    assert result.record.exists()
+    entries = [e for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert len(entries) == 1
+    data = entries[0]["data"]
+    assert data["status"] == "refused" and data["tool"] == "metasploit" and data["reasons"] == result.reasons
+    # Counted like a refused profile: none of the uncounted marks.
+    assert not any(data.get(k) for k in UNCOUNTED)
 
 
 @pytest.mark.parametrize("rate", ["50; rm", -1, 0, True, 10001])

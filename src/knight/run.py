@@ -103,7 +103,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile
+from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -477,6 +477,13 @@ def execute(
     for key in ("engagement", "run_id"):
         if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
+    # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
+    # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
+    if call["tool"] in tools.grandfathered():
+        result = Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"])
+        if not dry_run:
+            result.record = write_record(result, {"plan": ref})
+        return result
     # A halt file overrides the signed scope's initial value.
     verified_scope = audit.apply_halt(verified_scope)
     inputs = call.get("inputs") or {}

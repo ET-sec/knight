@@ -3,7 +3,8 @@
 `knight tools list` reads the catalog and the profile files: every tool with
 its status, lanes, origin (third party or in house), upstream repository, any
 wrapper folder of Knight's own code, and which profiles have a profile file
-the harness can run. `knight tools build` builds the egress guard and every image a profile
+the harness can run. A grandfathered tool (catalog/tools.yaml) runs as nothing
+until the milestone its catalog entry names. `knight tools build` builds the egress guard and every image a profile
 builds from a folder in this repository (images.py), so the first call does
 not wait for a build. `knight tools scan` scans those images (imagescan.py).
 """
@@ -23,8 +24,15 @@ def catalog(root: Path | None = None) -> dict[str, Any]:
     return yaml.safe_load(((root or repo_root()) / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
 
 
+def grandfathered(root: Path | None = None) -> frozenset[str]:
+    """The tools on the catalog's grandfather list: the gate allows them, and knight run refuses them until their milestone."""
+    return frozenset(name for name, t in catalog(root).items() if t.get("grandfathered") is not None)
+
+
 def runnable(name: str, t: dict[str, Any], root: Path | None = None) -> list[profile.Profile]:
-    """The profiles the harness can load for this tool, in every lane it serves."""
+    """The profiles the harness can load for this tool, in every lane it serves; none for a grandfathered tool."""
+    if t.get("grandfathered") is not None:
+        return []
     found = []
     for lane in t.get("lanes") or []:
         for p in sorted(t.get("profiles") or {}) or [None]:
@@ -47,6 +55,7 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
             "upstream": t.get("upstream"),
             "wrapper": t.get("wrapper"),
             "license": t.get("license"),
+            "grandfathered": t.get("grandfathered"),
             "runnable": [f"{p.data['lane']}/{name}" + (f"/{p.data['catalog_profile']}" if p.data.get("catalog_profile") else "") for p in profs],
             "builds": sorted({p.data["build"] for p in profs if "build" in p.data}),
         })
