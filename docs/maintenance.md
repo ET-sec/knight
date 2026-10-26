@@ -96,6 +96,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `python_min` | 3.11 | `pyproject.toml` |
 | `package_version` | 0.0.1 | `pyproject.toml` `project.version` |
 | `dependabot_cooldown_days` | 7 | `.github/dependabot.yml` `updates.*.cooldown.default-days` |
+| `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
 | `policy_tests` | 344 | count of policy_tests |

@@ -162,12 +162,12 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
     """Whether each image Knight builds for a current tool, and the guard's, has a scan record, and which ones a call refuses.
 
     It asks the lanes daemon, or `daemon`, only for image ids and builds nothing. An image with no scan record still runs,
-    as every image did before scans were kept, so that is a warning; so is a flagged image no waiver covers, which every
-    call refuses (images.vet).
+    as every image did before scans were kept, so that is a warning; so is a clean record older than images.SCAN_MAX_DAYS,
+    and a flagged image no waiver covers, which every call refuses (images.vet).
     """
     try:
         daemon = daemon or daemons.lanes()
-        unbuilt, unscanned, refused, waived = [], [], [], []
+        unbuilt, unscanned, refused, waived, old = [], [], [], [], []
         for name in tools.folders(root):
             found = images.image_id(images.tag(name, root), daemon=daemon)
             if found is None:
@@ -179,6 +179,8 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
             elif images.flagged(rec):
                 applied, _ = images.waiver(found)
                 (waived if applied else refused).append(f"{name} ({len(images.flagged(rec))})")
+            elif images.stale(rec):
+                old.append(f"{name} (scanned {rec.get('scanned')})")
     except (daemons.DaemonError, images.ImageError) as exc:
         return Check("image scans", WARN, f"cannot read the image scans: {exc}")
     parts = []
@@ -186,11 +188,14 @@ def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) 
         parts.append(f"refused for fixable Critical or High findings with no waiver: {', '.join(refused)}; rebuild them, or see docs/tool-freshness.md for a waiver")
     if unscanned:
         parts.append(f"no scan record for {', '.join(unscanned)}; knight tools scan scans it, and until then its calls run unchecked")
+    if old:
+        parts.append(f"scan record older than {images.SCAN_MAX_DAYS} days for {', '.join(old)}; knight tools scan scans it "
+                     "again, and until then its calls run on a scan that misses newer advisories")
     if unbuilt:
         parts.append(f"not built yet: {', '.join(unbuilt)}; knight tools build, then knight tools scan")
     if waived:
         parts.append(f"running under a waiver: {', '.join(waived)}")
-    if refused or unscanned or unbuilt:
+    if refused or unscanned or old or unbuilt:
         return Check("image scans", WARN, "; ".join(parts))
     return Check("image scans", OK, "; ".join(parts) or "every image has a scan record with no fixable Critical or High finding")
 

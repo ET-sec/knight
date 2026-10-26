@@ -51,8 +51,9 @@ MAX_RANK = 1_000_000
 # planning and adds no fact. An owner's proof check and a
 # security.txt read are written while planning and before a call starts, so counting them would make every
 # plan stale; a revocation does count. A waiver for a flagged tool image (images.WAIVER) is applied while a call's
-# image is made ready, before its claim, and says nothing about the targets.
-NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver")
+# image is made ready, before its claim, and says nothing about the targets; so is the note that a call ran on a stale
+# clean scan record (images.STALE).
+NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 

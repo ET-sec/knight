@@ -78,11 +78,11 @@ def _finding(vid, severity):
     return {"id": vid, "severity": severity, "url": f"https://nvd.nist.gov/vuln/detail/{vid}", "packages": ["openssl 3.5.4-r0"]}
 
 
-def _record(image_id=IMAGE_ID, findings=None):
+def _record(image_id=IMAGE_ID, findings=None, scanned="2026-10-25T08:00:00+00:00"):
     path = _home() / "freshness" / f"{image_id.removeprefix('sha256:')}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     found = [_finding("CVE-2026-1", "Critical"), _finding("CVE-2026-2", "High")] if findings is None else findings
-    path.write_text(json.dumps({"image_id": image_id, "image": "knight-box:x", "scanned": "2026-10-25T08:00:00+00:00",
+    path.write_text(json.dumps({"image_id": image_id, "image": "knight-box:x", "scanned": scanned,
                                 "grype_version": imagescan.GRYPE_VERSION, "db_built": "2026-10-25T04:00:00Z", "findings": found}))
     return path
 
@@ -156,6 +156,44 @@ def test_an_unscanned_image_runs_and_doctor_says_so(tmp_path, monkeypatch):
     check = doctor.image_scans(tmp_path)
     assert (check.name, check.status) == ("image scans", doctor.WARN)
     assert check.detail == f"no scan record for box ({IMAGE_ID[:19]}); knight tools scan scans it, and until then its calls run unchecked"
+
+
+def _ago(days):
+    return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+
+def test_a_clean_scan_past_fourteen_days_is_stale_in_the_audit_chain_and_in_doctor(tmp_path, monkeypatch):
+    # Failed before its fix: a clean record never aged, so a year-old scan kept every call quiet and
+    # doctor said every image was fine, though advisories published since were never looked for.
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    wanted = images.tag("box", tmp_path)
+    scanned = _ago(15)
+    _record(findings=[], scanned=scanned)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    [entry] = [e for e in audit.read("eng-scan") if e["kind"] == "image_scan_stale"]
+    assert entry["data"] == {"image": wanted, "image_id": IMAGE_ID, "scanned": scanned, "max_days": 14}
+    # Written while the call's image is made ready, before its claim; it says nothing about the targets.
+    assert "image_scan_stale" in decision.NO_FACT
+    check = doctor.image_scans(tmp_path)
+    assert (check.name, check.status) == ("image scans", doctor.WARN)
+    assert check.detail == (f"scan record older than 14 days for box (scanned {scanned}); knight tools scan scans it "
+                            "again, and until then its calls run on a scan that misses newer advisories")
+    # A scan with no readable time is as stale as an old one.
+    _record(findings=[], scanned="yesterday")
+    images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert len([e for e in audit.read("eng-scan") if e["kind"] == "image_scan_stale"]) == 2
+
+
+def test_a_clean_scan_within_fourteen_days_runs_quietly_and_doctor_is_ok(tmp_path, monkeypatch):
+    # Pins behavior: a recent clean record writes nothing and doctor passes.
+    _built(tmp_path, monkeypatch)
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    _record(findings=[], scanned=_ago(13))
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == images.tag("box", tmp_path)
+    assert not audit.chain_path("eng-scan").exists()
+    check = doctor.image_scans(tmp_path)
+    assert (check.status, check.detail) == (doctor.OK, "every image has a scan record with no fixable Critical or High finding")
 
 
 def _tarball(binary=b"#!/bin/sh\necho grype\n"):

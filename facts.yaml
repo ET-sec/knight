@@ -296,6 +296,12 @@ facts:
     untagged:
       - '\b(\d+)[ -]day cooldown'
       - 'waits (\d+) days after release'
+  scan_max_days:
+    # A clean local scan record older than this is stale: the call is noted in its audit chain and doctor warns.
+    source: {python: src/knight/images.py, name: SCAN_MAX_DAYS}
+    untagged:
+      - 'scan record older than (\d+) days'
+      - 'record is more than (\d+) days old'
   review_every_days:
     source: {yaml: catalog/tools.yaml, path: catalog.review_every_days}
     untagged:

@@ -16,7 +16,9 @@ the image's id. `ensure` refuses an image whose scan record lists one,
 unless `$KNIGHT_HOME/waivers/` holds a waiver for that same id with a reason
 and an `expires` time still ahead; a waiver applied to a call is written to
 its engagement's audit chain. An image with no scan record runs as before,
-and `knight doctor` names it. docs/tool-freshness.md describes both files.
+and `knight doctor` names it. A clean record older than SCAN_MAX_DAYS runs
+too, with an entry in the call's chain and a warning from doctor.
+docs/tool-freshness.md describes both files.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ import hashlib
 import json
 import re
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,10 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SEVERITIES = ("Critical", "High")
 # The audit chain entry an applied waiver writes; decision.NO_FACT lists it.
 WAIVER = "image_waiver"
+# A clean scan record older than this many days misses advisories published since, so it is stale.
+SCAN_MAX_DAYS = 14
+# The audit chain entry a call on a stale clean record writes; decision.NO_FACT lists it.
+STALE = "image_scan_stale"
 
 
 class ImageError(Exception):
@@ -179,6 +185,12 @@ def _moment(value: object) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
+def stale(rec: dict[str, Any], now: datetime | None = None) -> bool:
+    """Whether the record was made more than SCAN_MAX_DAYS ago, or names no time it was made."""
+    scanned = _moment(rec.get("scanned"))
+    return scanned is None or (now or datetime.now(UTC)) - scanned > timedelta(days=SCAN_MAX_DAYS)
+
+
 def waiver(image_id: str, now: datetime | None = None) -> tuple[dict[str, Any] | None, str]:
     """The waiver for this image id when it applies now, with the hash of its file; otherwise None and why not."""
     path = waiver_path(image_id)
@@ -215,6 +227,7 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
     waiver bound to its id applies now; a waiver applied for a call goes into `engagement`'s audit chain.
 
     An image with no scan record passes, as every image did before scans were kept, and knight doctor names it.
+    So does one whose clean record is older than SCAN_MAX_DAYS; the call writes that to `engagement`'s chain.
     """
     if not _any_record():
         return  # nothing was ever scanned here, so no record can name this image
@@ -226,6 +239,10 @@ def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -
         return
     found = flagged(rec)
     if not found:
+        # A stale clean record is no worse than none, so the call runs, and its chain says the scan was old.
+        if engagement is not None and stale(rec):
+            audit.append(engagement, STALE, {"image": wanted, "image_id": found_id, "scanned": rec.get("scanned"),
+                                             "max_days": SCAN_MAX_DAYS})
         return
     applied, why = waiver(found_id)
     count = f"{len(found)} fixable Critical or High finding{'' if len(found) == 1 else 's'}"
