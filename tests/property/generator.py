@@ -14,7 +14,8 @@ rule requires; the few public answers that must be refused use 9.9.9.9 and
 Two more groups follow the target-lane cases, each from its own seed so the
 first group never changes: OSINT lookups (a subject, a source, its destination
 and the port the guard opens), and answers in a private or special-use block
-for a name off the lab in internal and letter mode. Run as a script with
+for a name off the lab in internal and letter mode. A short fixed list of
+lookups, each aimed at one OSINT check, closes the set. Run as a script with
 --record, this module writes data/osint-disagreements-6404559.json: the cases
 of each class R1 to R7 the gate at 6404559 answered with allow and a reason
 side by side, the verdict that gate gave, read again from the copy of it
@@ -553,6 +554,37 @@ def osint_cases(seed: int = SEED, count: int = OSINT_CASES) -> Iterator[dict[str
         yield osint_case(rng)
 
 
+def osint_guard_cases() -> list[dict[str, Any]]:
+    """Lookups each aimed at one OSINT check or at one target-lane rule an OSINT call must skip.
+
+    The seeded lookups seldom carry a target and a resolved address at once, and the target-lane address reasons
+    quote the target, so these cases make sure a stand-in that drops a `not osint_call` guard has a case to break.
+    """
+    internal = {**base_scope()["authorization"], "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}
+    letter = {**base_scope()["authorization"], "mode": "letter", "letter_sha256": "ef" * 32}
+    off = "shop.example"
+    rows: list[tuple[dict[str, Any], dict[str, Any]]] = [
+        ({"resolved_address": PUBLIC_V4}, {}),
+        ({"resolved_address": PUBLIC_V6}, {"authorization": letter}),
+        ({"resolved_address": "crt.sh"}, {}),
+        ({"target": off, "resolved_address": "64:ff9b::909:909"}, {}),
+        ({"target": off, "resolved_address": PUBLIC_V4}, {"excluded": [PUBLIC_V4]}),
+        ({"target": off, "resolved_address": PUBLIC_V6}, {"flagged_decoys": [PUBLIC_V6]}),
+        ({"resolved_address": PUBLIC_V4}, {"flagged_decoys": ["edge"], "resolved": {"edge": [PUBLIC_V4]}}),
+        ({"target": off, "resolved_address": PUBLIC_V4}, {}),
+        ({"target": off, "resolved_address": "192.168.9.9"}, {"authorization": internal, "targets": [*base_scope()["targets"], off]}),
+        ({}, {"flagged_decoys": ["example.com"]}),
+        ({}, {"targets": [*base_scope()["targets"], "jüice-shop.lab.test"]}),
+        ({}, {}),
+    ]
+    out = []
+    for change, scope_change in rows:
+        sc = osint_scope()
+        sc.update(copy.deepcopy(scope_change))
+        out.append({"input": _lookup(egress_port=443, **change), "scope": sc, "now_ns": NOW_NS})
+    return out
+
+
 # --- private and special-use answers for a name off the lab (NEW-1.2-2) ----------------------
 
 SPECIAL_CASES = 400
@@ -590,8 +622,8 @@ def special_cases(seed: int = SEED, count: int = SPECIAL_CASES) -> Iterator[dict
 
 
 def all_cases() -> list[dict[str, Any]]:
-    """Every seeded case the suite holds the gate to: target lanes, then OSINT lookups, then special-use answers."""
-    return [*cases(), *osint_cases(), *special_cases()]
+    """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, then the guard cases."""
+    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases()]
 
 
 # --- the disagreements the gate at 6404559 gave ------------------------------------------------

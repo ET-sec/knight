@@ -1,8 +1,9 @@
 """The gate's properties over seeded cases, checked against a test-only reference.
 
 Each case is a call, a scope and a clock reading from generator.py: target-lane
-calls, OSINT lookups, and target-lane calls on a name that resolved into a
-private or special-use block. The cases
+calls, OSINT lookups, target-lane calls on a name that resolved into a
+private or special-use block, and a few lookups aimed at one OSINT check or
+target-lane guard each. The cases
 run through policy/gate.rego in batches of 500, one `opa eval` per batch, by
 way of gate_batch.rego, which reads back the gate's own verdict and the
 intermediate rules. Every verdict must keep the properties below, and the
@@ -127,6 +128,19 @@ def decoy(c: dict[str, Any]) -> bool:
     return ref.osint_decoy(c["scope"], c["input"]) if osint(c) else ref.decoy(c["scope"], c["input"])
 
 
+def named_decoy(c: dict[str, Any]) -> bool:
+    """For an OSINT call: its subject, its destination's address or a target it should not carry is a flagged decoy."""
+    return decoy(c) or ("target" in c["input"] and ref.target_is_decoy(c["scope"], c["input"]))
+
+
+# The openings of the target lane's address and port reasons, which an OSINT call must never get.
+TARGET_ADDRESS_REASONS = ("resolved address ", "resolved_address ", "letter mode needs the address ")
+
+
+def target_address_reason(reason: str) -> bool:
+    return reason.startswith(TARGET_ADDRESS_REASONS) or "may reach the whole address, so egress_port" in reason
+
+
 def on_port_443(call: dict[str, Any]) -> bool:
     port = call.get("egress_port")
     return type(port) is int and port == 443
@@ -144,6 +158,8 @@ PROPERTIES: dict[str, Property] = {
     "decoy_means_lane_stop": lambda c, v: not decoy(c) or v["stop_lane"],
     "osint_allow_means_port_443": lambda c, v: not (v["allow"] and osint(c)) or on_port_443(c["input"]),
     "osint_allow_means_no_resolved_address": lambda c, v: not (v["allow"] and osint(c)) or "resolved_address" not in c["input"],
+    "osint_lane_stop_means_a_decoy": lambda c, v: not (v["stop_lane"] and osint(c)) or named_decoy(c),
+    "osint_reasons_skip_target_address_rules": lambda c, v: not osint(c) or not any(target_address_reason(r) for r in v["deny"]),
     "allow_means_private_answer_covered": lambda c, v: not v["allow"] or osint(c) or ref.special_answer_ok(c["scope"], c["input"]),
     "allow_means_in_window": lambda c, v: not v["allow"] or ref.in_window(c["scope"], c["now_ns"]),
     "allow_means_not_halted": lambda c, v: not v["allow"] or not ref.halted(c["scope"]),
@@ -185,7 +201,7 @@ def osint_seeded() -> list[dict[str, Any]]:
 
 
 def special_seeded() -> list[dict[str, Any]]:
-    return seeded()[generator.CASES + generator.OSINT_CASES :]
+    return seeded()[generator.CASES + generator.OSINT_CASES : generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES]
 
 
 @needs_opa
@@ -194,7 +210,7 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     cases = seeded()
     got = verdicts(cases)
     elapsed = time.monotonic() - start
-    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES
+    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases())
     assert len(got) == len(cases)
     assert elapsed < 60, f"{len(cases)} cases took {elapsed:.1f} s"
     found = broken(cases, got)
@@ -214,7 +230,7 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     assert sum(excluded(c) for c, _ in lookups) >= 50
     assert sum(not on_port_443(c["input"]) for c, _ in lookups) >= 50
     assert sum("resolved_address" in c["input"] for c, _ in lookups) >= 50
-    answers = list(zip(special_seeded(), got[generator.CASES + generator.OSINT_CASES :], strict=True))
+    answers = list(zip(special_seeded(), got[generator.CASES + generator.OSINT_CASES : generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES], strict=True))
     assert sum(v["allow"] for _, v in answers) >= 50
     assert sum(not ref.special_answer_ok(c["scope"], c["input"]) for c, _ in answers) >= 50
 
@@ -320,6 +336,50 @@ OSINT_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     ),
 }
 
+# Each drops one check osint_checks gained, the lane stop on a decoy subject, or the `not osint_call` guard on a
+# target-lane rule, and runs over the guard cases and the first seeded lookups. The guard on the one-port profile
+# reason has no stand-in: no OSINT source in the catalog has a single_port profile, so dropping it changes no answer.
+def _unguard(*rule: str) -> Patch:
+    """Remove the `not osint_call` line opening the rule whose next lines are `rule`."""
+    return drop_between(["deny contains msg if {"], ["\tnot osint_call"], list(rule))
+
+
+OSINT_GUARD_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
+    "an OSINT lookup carrying resolved_address": (
+        drop_between(['\tnot "target" in object.keys(input)'], ['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"]),
+        ("osint_allow_means_no_resolved_address", "allow_means_no_reason"),
+    ),
+    "an OSINT lookup beside a scope target that is not ASCII": (
+        drop_between(['\tnot "resolved_address" in object.keys(input)'], ["\tscope_targets_ascii"], ["\tosint_sound"]),
+        ("allow_means_no_reason",),
+    ),
+    "a decoy subject that never stops the lane": (
+        drop_once(["stop_lane if {", "\tosint_call", "\tosint_subject_is_decoy", "}"]),
+        ("decoy_means_lane_stop",),
+    ),
+    "a decoy resolved address that stops the OSINT lane": (
+        drop_between(["stop_lane if {"], ["\tnot osint_call"], ["\taddress_is_decoy(resolved_address)", "}"]),
+        ("osint_lane_stop_means_a_decoy",),
+    ),
+    "the whole-address port reason on a lookup": (
+        _unguard("\tnot one_port_profile", '\t"egress_port" in object.keys(input)'),
+        ("allow_means_no_reason", "osint_reasons_skip_target_address_rules"),
+    ),
+    "the attested-range reason on a lookup": (
+        _unguard('\tauth.mode == "letter"', '\t"resolved_address" in object.keys(input)'),
+        ("osint_reasons_skip_target_address_rules",),
+    ),
+    "the translated-address reason on a lookup": (_unguard("\ttranslated(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+    "the not-an-address reason on a lookup": (
+        _unguard('\t"resolved_address" in object.keys(input)', "\tnot resolved_address"),
+        ("osint_reasons_skip_target_address_rules",),
+    ),
+    "the excluded-address reason on a lookup": (_unguard("\taddress_excluded(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+    "the decoy-address reason on a lookup": (_unguard("\taddress_is_decoy(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+    "the self_owned address reason on a lookup": (_unguard("\tnot self_owned_address_ok(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+    "the special-use answer reason on a lookup": (_unguard("\tr := uncovered_special_row(resolved_address)"), ("osint_reasons_skip_target_address_rules",)),
+}
+
 SPECIAL_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "a private answer no target covers": (
         drop_between(["\tself_owned_address_ok(a)"], ["\tnot uncovered_special_row(a)"], ["}"]),
@@ -338,6 +398,7 @@ def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
 # Each stand-in runs over the first cases only, which reach every property, so the suite stays under a minute.
 STAND_IN_CASES = 1000
 OSINT_STAND_IN_CASES = 500
+OSINT_GUARD_STAND_IN_CASES = 100
 
 # Per stand-in: the properties the suite reports on its cases, or the reason its patch could not be made.
 _STAND_IN_FOUND: dict[str, dict[str, list[int]] | str] = {}
@@ -350,6 +411,8 @@ def stand_in_runs() -> dict[str, tuple[Patch, tuple[str, ...], list[dict[str, An
         runs[name] = (patch, breaks, seeded()[:STAND_IN_CASES])
     for name, (patch, breaks) in OSINT_STAND_INS.items():
         runs[name] = (patch, breaks, osint_seeded()[:OSINT_STAND_IN_CASES])
+    for name, (patch, breaks) in OSINT_GUARD_STAND_INS.items():
+        runs[name] = (patch, breaks, generator.osint_guard_cases() + osint_seeded()[:OSINT_GUARD_STAND_IN_CASES])
     for name, (patch, breaks) in SPECIAL_STAND_INS.items():
         runs[name] = (patch, breaks, special_seeded())
     return runs
@@ -397,6 +460,14 @@ def test_the_suite_catches_an_osint_stand_in(stand_in: str) -> None:
     found = stand_in_found(stand_in)
     missed = [p for p in OSINT_STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no seeded lookup; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+@pytest.mark.parametrize("stand_in", sorted(OSINT_GUARD_STAND_INS))
+def test_the_suite_catches_an_osint_check_or_guard_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in OSINT_GUARD_STAND_INS[stand_in][1] if p not in found]
+    assert not missed, f"stand-in {stand_in!r} breaks {missed} on no guard case or seeded lookup; the suite reports only {sorted(found)}"
 
 
 @needs_opa
