@@ -9,7 +9,9 @@ for one call, failing closed at every step:
    (the registry for an RDAP lookup) or from `config/knight.toml` (the first
    DNS over HTTPS resolver the catalog lists, for mail posture). A domain that
    is a public suffix is refused here, and so is a source this run already
-   stopped after a 403 or 429.
+   stopped after a 403 or 429. Before any of that, a run id the verified
+   audit chain names in a pause no signed acknowledgement answers is
+   refused, as the run loop refuses it (decision 0016).
 2. Ask the gate with the destination's name, resolve the name, and ask again
    with the address. The gate checks the subject against the scope's
    `osint` block and the destination against the catalog, separately. A run
@@ -532,8 +534,14 @@ def execute(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     via: str | None = None,
     redirects: int = 1,
+    public_key: Path | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
+
+    A run id the verified audit chain names in a pause that no acknowledgement signed with the operator's key
+    (`public_key`) answers is refused first, as run.execute refuses it (run.pause_refusal, decision 0016), so a
+    paused run stays paused in this lane in every process; without the key no acknowledgement counts, and a chain
+    that does not verify refuses too. The refusal is marked `run_stopped` when it only follows a pause.
 
     `lane_stopped` and `run_stopped`, when given, are the dispatcher's, as run.execute takes them: each returns
     why the osint lane or the whole run stopped, or None. Both are asked once the gate passes the destination's
@@ -568,12 +576,18 @@ def execute(
         why = lane_stopped() if lane_stopped else None
         return (why, "lane_stopped") if why else None
 
-    if not recordable(verified_scope, kind, call["subject"]):
-        # Refused before the gate: the gate would refuse it too, and nothing built from the subject is written.
-        call["subject"] = WITHHELD
+    listed = recordable(verified_scope, kind, call["subject"])
+    # Nothing built from a subject the scope does not list is written, whatever refuses the lookup.
+    call["subject"] = canonical_subject(kind, call["subject"]) if listed else WITHHELD
+    # A pause outlives the process that wrote it. A lookup refused by it only follows it, so it counts neither as
+    # withheld nor at renewal.
+    held = run.pause_refusal(call["engagement"], call["run_id"], public_key)
+    if held is not None:
+        return refuse([held[0]], run_stopped=held[1])
+    if not listed:
+        # Refused before the gate: the gate would refuse it too.
         result.withheld = True
         return refuse([WITHHELD_REASON])
-    call["subject"] = canonical_subject(kind, call["subject"])
     verified_scope = audit.apply_halt(verified_scope)
     halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
     if halted_status is not None:
@@ -705,7 +719,7 @@ def execute(
             return result
         again = {k: call[k] for k in CALL_FIELDS}
         # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops.
-        return execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1)
+        return execute(again, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=nxt, redirects=redirects - 1, public_key=public_key)
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
 
 

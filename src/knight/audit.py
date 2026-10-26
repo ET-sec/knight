@@ -781,18 +781,19 @@ def _acknowledges(entry: dict[str, Any], engagement: str, run_id: str, pause: di
     )
 
 
-def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path) -> dict[str, Any] | None:
+def paused(entries: list[dict[str, Any]], run_id: str, public_key: Path | None) -> dict[str, Any] | None:
     """The newest pause entry naming `run_id` that no acknowledgement signed with the operator's key answers, or None.
 
     `entries` must come from a verified read of the chain. An acknowledgement answers only the pause entry it names, so
-    a pause written after it needs one of its own.
+    a pause written after it needs one of its own. Without the operator's key (None, or a file that cannot be read)
+    no acknowledgement counts.
     """
     newest = None
     for entry in entries:
         if entry.get("kind") in PAUSES and run_id in _paused_ids(entry):
             newest = entry
-    if newest is None:
-        return None
+    if newest is None or public_key is None:
+        return newest
     from knight.scope import _public_key
 
     try:

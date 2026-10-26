@@ -35,10 +35,10 @@ starts, and that check also answers for a credential revoked by a renewal
 or by an owner's proof that stopped holding. Nothing prompts: the operator
 reads the reasons with `knight audit attempts`, and the result list's
 `paused` says why the run paused, or None. The pause outlives the process:
-`run.execute` refuses every call of a run id named by an
-`injection_suspected` or `credential_revoke` entry, in any process, until
-the operator signs a `pause_acknowledged` entry with `knight audit
-acknowledge` (audit.paused); a new run id starts clean.
+`run.execute` and `osint.execute` refuse every call and lookup of a run id
+named by an `injection_suspected` or `credential_revoke` entry, in any
+process, until the operator signs a `pause_acknowledged` entry with
+`knight audit acknowledge` (audit.paused); a new run id starts clean.
 
 A call in lane `osint` is a passive lookup (osint.py) and goes to that
 lane's own path in place of the run loop, under the same run credential and
@@ -177,7 +177,7 @@ def execute_many(
             if call.get("lane") == osint.LANE:
                 try:
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped)
+                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
             if batch_doc is not None and approval_doc is not None:

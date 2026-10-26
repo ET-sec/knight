@@ -762,6 +762,20 @@ def test_a_dispatcher_refusal_never_records_a_subject_the_scope_does_not_list(mo
     assert "Jane" not in audit.chain_path("lab-001").read_text()
 
 
+def test_a_paused_run_id_is_refused_for_a_lookup_in_a_new_process(monkeypatch, home, halts):
+    # Failed before its fix: the dispatcher gave a lookup under a paused run id to the osint
+    # lane with a fresh run credential, and the lane never read the chain. It hands the lane the operator's key now,
+    # and the lane refuses the run id; here the key cannot be read, so no acknowledgement could lift the pause.
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    results = dispatch.execute_many([lookup(1)], OSINT_SCOPE, Path("x"), workers=1)
+    assert results[0].status == "refused" and "run r1 is paused" in results[0].reasons[0]
+    queries = osint_queries()
+    assert len(queries) == 1 and queries[0]["run_stopped"] is True and queries[0]["sent"] is False
+    # Following a pause is not a refusal of its own, so this run does not pause again.
+    assert results.paused is None
+    assert len([e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]) == 1
+
+
 def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded_nowhere(monkeypatch, home):
     # Guards the other side: osint.execute records nothing for a call of the wrong shape, and neither does a refusal
     # the dispatcher makes for one. The call is still refused with the dispatcher's reason.

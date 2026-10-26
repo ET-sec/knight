@@ -198,6 +198,27 @@ def already_spent(nonce: str, seq: int) -> str:
     return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
 
 
+def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tuple[str, bool] | None:
+    """Why a call of `run_id` is refused because a pause outlived the process that wrote it, or None when nothing holds it.
+
+    The second value is True when the refusal only follows a pause, and False when the verified chain could not be
+    read. Both lanes ask this before anything else reads the chain: run.execute and osint.execute. Without the
+    operator's key no acknowledgement counts, so a paused run id stays refused (audit.paused).
+    """
+    try:
+        pause = audit.paused(audit.entries(engagement), run_id, public_key)
+    except (audit.AuditError, UnicodeDecodeError) as exc:
+        return f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False
+    if pause is None:
+        return None
+    return (
+        f"run {run_id} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
+        f"acknowledged it; read the reasons with knight audit attempts {engagement}, then run "
+        f"knight audit acknowledge {engagement} --run-id {run_id}, or start a new run",
+        True,
+    )
+
+
 def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None) -> str:
     """Why a call's `call` entry was not written, what stands on disk, and, for a call that may still run, how to stop it."""
     said = f"the audit chain took no entry for this call: {exc}; its run record {record} and its evidence stand"
@@ -532,20 +553,12 @@ def execute(
         return None
 
     # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it.
-    try:
-        pause = audit.paused(audit.entries(call["engagement"]), call["run_id"], public_key)
-    except (audit.AuditError, UnicodeDecodeError) as exc:
-        return refuse([f"the audit chain does not verify, so whether run {call['run_id']} is paused cannot be checked: {exc}"])
-    if pause is not None:
-        # The pause was counted once, when it was written; this call only follows it.
-        extra["run_stopped"] = True
-        return refuse(
-            [
-                f"run {call['run_id']} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
-                f"acknowledged it; read the reasons with knight audit attempts {call['engagement']}, then run "
-                f"knight audit acknowledge {call['engagement']} --run-id {call['run_id']}, or start a new run"
-            ]
-        )
+    held = pause_refusal(call["engagement"], call["run_id"], public_key)
+    if held is not None:
+        # A pause was counted once, when it was written; a call refused by it only follows it.
+        if held[1]:
+            extra["run_stopped"] = True
+        return refuse([held[0]])
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None

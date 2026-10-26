@@ -646,6 +646,36 @@ def test_halt_stops_the_lookup_before_the_fetch(signed, box, idle_daemons):
     assert result.status == "refused" and box.cmds == []
 
 
+# The test below failed before its fix.
+
+
+@needs_opa
+def test_a_paused_run_id_is_refused_by_the_osint_lane_in_a_new_process_until_acknowledged(signed, box):
+    # GA-255 held only in run.execute: a lookup under a paused run id, sent from a new process with a fresh run
+    # credential, reached its source. The lane reads the verified chain now, before anything is resolved or sent.
+    path, public = signed
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    result = go(box, call(), verified(signed), public_key=public)
+    assert result.status == "refused" and "run r1 is paused" in result.reasons[0]
+    assert "knight audit acknowledge lab-001 --run-id r1" in result.reasons[0]
+    assert box.cmds == [] and box.guards == [] and "resolved" not in box.__dict__
+    # It only follows the pause, so neither a renewal nor the dispatcher counts it again.
+    q = entries(osint.QUERY)[-1]
+    assert q["run_stopped"] is True and q["subject"] == "example.com" and result.gate_refused is False
+    # A subject the scope does not list is still withheld from the chain, and the lookup is not counted as withheld.
+    result = go(box, call(kind="organization", subject="Jane Doe"), verified(signed), public_key=public)
+    assert result.status == "refused" and "run r1 is paused" in result.reasons[0] and result.withheld is False
+    assert entries(osint.QUERY)[-1]["subject"] == osint.WITHHELD and "Jane" not in chain_text()
+    # A revocation pauses every run id its credential served.
+    audit.append("lab-001", "credential_revoke", {"run_id": "r3,r4", "token_id": "abcdefgh", "reason": "1 refused calls since the last renewal"})
+    assert "run r4 is paused" in go(box, call(run_id="r4"), verified(signed), public_key=public).reasons[0]
+    audit.acknowledge("lab-001", "r1", verified(signed)["operator"], path.parent / "op.key", public)
+    # Without the operator's key no acknowledgement can count, so the pause holds.
+    assert "run r1 is paused" in go(box, call(), verified(signed)).reasons[0]
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed), public_key=public).status == "done"
+
+
 @needs_opa
 def test_list_reads_only_records_the_chain_vouches_for(signed, box):
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]

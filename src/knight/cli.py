@@ -783,7 +783,7 @@ def _plan(args: argparse.Namespace) -> int:
 def _osint_run(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     call = {"engagement": str(verified.get("engagement")), "run_id": args.run_id, "lane": osint.LANE, "tool": args.source, "subject_kind": args.kind, "subject": args.subject}
-    result = osint.execute(call, verified)
+    result = osint.execute(call, verified, public_key=Path(args.pub))
     print(result.status)
     for reason in result.reasons:
         print(f"  - {t(reason)}")
