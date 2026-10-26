@@ -233,6 +233,9 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     answers = list(zip(special_seeded(), got[generator.CASES + generator.OSINT_CASES : generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES], strict=True))
     assert sum(v["allow"] for _, v in answers) >= 50
     assert sum(not ref.special_answer_ok(c["scope"], c["input"]) for c, _ in answers) >= 50
+    # Some answers sit in self_owned scopes, which the special-use rule must not screen, and some of those are allowed.
+    owned = [v for c, v in answers if c["scope"]["authorization"]["mode"] == "self_owned"]
+    assert len(owned) >= 20 and any(v["allow"] for v in owned)
 
 
 # --- the stand-ins for the gate ---------------------------------------------------------------
@@ -384,6 +387,11 @@ SPECIAL_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
     "a private answer no target covers": (
         drop_between(["\tself_owned_address_ok(a)"], ["\tnot uncovered_special_row(a)"], ["}"]),
         ("allow_means_private_answer_covered", "rules_match_the_reference"),
+    ),
+    # A self_owned scope has its own address rule, so its answers are never screened for a covering entry.
+    "a self_owned answer screened for a covering entry": (
+        drop_between(["\tnot endswith(t, \".lab.test\")"], ['\tauth.mode in {"internal", "letter"}'], ["\tsome r in special_ranges"]),
+        ("rules_match_the_reference",),
     ),
 }
 

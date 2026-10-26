@@ -736,6 +736,20 @@ test_a_special_block_answer_is_refused if {
 	reasons(resolved("203.0.113.10")) == {special_msg("203.0.113.10", "203.0.113.0/24")}
 }
 
+# Each test below pins behavior this slice must keep.
+
+# A self_owned scope has its own address rule, so the screen above never reads its answers: loopback
+# for localhost passes with no entry covering it, and a public name is refused for the self_owned
+# limits, never for its private answer.
+test_a_self_owned_answer_is_not_screened_for_a_covering_entry if {
+	allowed_with(object.union(resolved("127.0.0.5"), {"target": "localhost"}), owned_scope(["localhost"]))
+	r := reasons_with(object.union(resolved("192.168.1.10"), {"target": "example.com"}), owned_scope(["example.com"]))
+	r != set()
+	every m in r {
+		not startswith(m, "resolved address")
+	}
+}
+
 # --- knowledge level -------------------------------------------------------
 
 with_knowledge(k) := object.union(scope, {"knowledge": k})

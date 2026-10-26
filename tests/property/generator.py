@@ -14,8 +14,9 @@ rule requires; the few public answers that must be refused use 9.9.9.9 and
 Two more groups follow the target-lane cases, each from its own seed so the
 first group never changes: OSINT lookups (a subject, a source, its destination
 and the port the guard opens), and answers in a private or special-use block
-for a name off the lab in internal and letter mode. A short fixed list of
-lookups, each aimed at one OSINT check, closes the set. Run as a script with
+for a name off the lab in internal and letter mode, and in self_owned mode,
+which that rule must not screen. A short fixed list of lookups, each aimed at
+one OSINT check, closes the set. Run as a script with
 --record, this module writes data/osint-disagreements-6404559.json: the cases
 of each class R1 to R7 the gate at 6404559 answered with allow and a reason
 side by side, the verdict that gate gave, read again from the copy of it
@@ -600,9 +601,11 @@ NAMES_OFF_THE_LAB = ["localhost", "shop.example", "Shop.Example.", "juice-shop.l
 
 def special_case(rng: random.Random) -> dict[str, Any]:
     sc = base_scope()
-    if rng.random() < 0.6:
+    mode = rng.random()
+    # Most cases are in the two modes the rule screens; the rest stay self_owned, which has its own address rule.
+    if mode < 0.6:
         sc["authorization"].update({"mode": "internal", "approver": "ciso", "ticket": "SEC-1"})
-    else:
+    elif mode < 0.88:
         sc["authorization"].update({"mode": "letter", "letter_sha256": "ef" * 32})
     name = rng.choice(NAMES_OFF_THE_LAB)
     answer = rng.choice(SPECIAL_ANSWERS)
