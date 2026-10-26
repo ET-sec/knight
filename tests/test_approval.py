@@ -247,18 +247,16 @@ def test_cli_gate_check_refuses_an_approval_the_chain_records_as_spent(lab, keys
     assert f"approval nonce {nonce} was already used: spent at audit chain entry {spent['seq']}" in capsys.readouterr().err
 
 
-def test_cli_gate_check_refuses_a_chain_it_cannot_decode_with_a_reason(lab, keys, files, tmp_path, monkeypatch, capsys):
-    # A chain holding bytes that are not UTF-8 raised UnicodeDecodeError out of gate check's
-    # nonce lookup as a traceback. It is refused with the reason now, as the run loop refuses it. The scope check reads
-    # the chain first, so the bad byte is put in the nonce lookup's own read.
+def test_cli_gate_check_refuses_a_chain_it_cannot_decode_with_a_reason(lab, keys, files, tmp_path, capsys):
+    # Failed before its fix: a chain file holding a byte that is not UTF-8 raised
+    # UnicodeDecodeError as a traceback. The scope check reads the chain first, for the passkey policy record, so that
+    # is where a real file of such bytes is refused, with the reason, before the nonce lookup is reached.
     call, signed = files
-
-    def undecodable(engagement):
-        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
-
-    monkeypatch.setattr(cli.audit, "entries", undecodable)
+    audit.append("lab-001", "call_started", {"run_id": "r1"})
+    path = audit.chain_path("lab-001")
+    path.write_bytes(path.read_bytes()[:-2] + b"\xff}\n")
     assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
-    assert "the audit chain does not verify, so approval nonce" in capsys.readouterr().err
+    assert "the audit chain does not verify: it holds bytes that are not UTF-8 text" in capsys.readouterr().err
 
 
 def test_cli_gate_check_refuses_an_approval_that_names_no_engagement(lab, keys, files, tmp_path, monkeypatch, capsys):

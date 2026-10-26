@@ -272,6 +272,9 @@ def _check_passkey(scope_path: Path, scope: dict[str, Any]) -> None:
         passkey.record_policy(engagement, current, force=checked is not None or pin is not None)
     except (passkey.PasskeyError, audit.AuditError) as exc:
         raise ScopeError(f"{scope_path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        # The policy record reads the engagement's audit chain; a byte that is not UTF-8 there is a chain that does not verify.
+        raise ScopeError(f"{scope_path}: the audit chain does not verify: it holds bytes that are not UTF-8 text: {exc}") from exc
 
 
 def add_approver(scope_path: Path, entry: dict[str, Any]) -> str:
