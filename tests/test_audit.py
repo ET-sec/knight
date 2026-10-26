@@ -331,6 +331,18 @@ def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(ho
     assert "run r9 is not paused" in capsys.readouterr().err
 
 
+def test_an_acknowledgement_with_a_scope_for_another_engagement_is_refused(home, keys, tmp_path):
+    # The scope sets the signer policy, so one for another engagement must not decide who lifts this one's pause.
+    other = tmp_path / "other.yaml"
+    other.write_text((ROOT / "examples" / "scope" / "lab.yaml").read_text().replace("engagement: lab-001", "engagement: lab-002"))
+    scope.sign(other, keys[0])
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    with pytest.raises(audit.AuditError, match="the scope is for 'lab-002', not 'lab-001'"):
+        audit.acknowledge("lab-001", "r1", "operator-1", keys[0], keys[1], verified_scope=scope.verify(other, keys[1]))
+    assert audit.paused(audit.entries("lab-001"), "r1", keys[1])["seq"] == 0
+    assert [e["kind"] for e in audit.read("lab-001")] == ["injection_suspected"]
+
+
 # Each test below pins behavior this slice must keep. An acknowledgement counts only when
 # the operator's key signed a statement naming this engagement, this run id and this pause entry, and its own fields
 # say the same; every other one leaves the pause in place.
