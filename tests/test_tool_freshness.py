@@ -485,6 +485,26 @@ def test_a_build_folder_is_built_and_its_image_scanned_and_its_base_is_not(tmp_p
     assert "| guard image, built here (guard/Dockerfile) | n/a | n/a | n/a | 1 |" in body
 
 
+def test_the_local_scan_record_holds_the_image_id_and_the_fixable_rows(tmp_path):
+    # What `knight tools scan` keeps for one image (src/knight/imagescan.py): the same fixable rows the daily scan reports.
+    out = json.dumps({"matches": [match("CVE-2026-5", "High", name="openssl", version="3.5.4-r0"),
+                                  match("CVE-2026-6", "Medium"), match("CVE-2026-7", "Critical", state="not-fixed")]})
+    log = tmp_path / "calls.log"
+    grype = script(tmp_path / "grype", f'echo "grype $*" >> {log}\ncase "$1" in '
+                                       'version) echo \'{"application": "grype", "version": "0.120.1"}\';; '
+                                       'db) echo \'{"schemaVersion": "v6.1.4", "built": "2026-10-25T04:00:00Z", "valid": true}\';; '
+                                       f"docker-archive:*) echo '{out}';; *) exit 3;; esac\n")
+    image_id = "sha256:" + "b" * 64
+    now = dt.datetime(2026, 10, 25, 8, 0, tzinfo=dt.UTC)
+    r = tf.local_record("docker-archive:/scratch/image.tar", image_id, grype, now=now)
+    assert r == {"image_id": image_id, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": "0.120.1",
+                 "db_built": "2026-10-25T04:00:00Z", "findings": tf.fixable(json.loads(out))}
+    assert [f["id"] for f in r["findings"]] == ["CVE-2026-5"]
+    calls = log.read_text().splitlines()
+    assert calls[0] == "grype docker-archive:/scratch/image.tar --only-fixed -o json -q"
+    assert sorted(calls[1:]) == ["grype db status -o json", "grype version -o json"]
+
+
 def test_a_failed_build_is_an_error_row_and_its_base_is_not_scanned_instead(tmp_path, monkeypatch, fakes):
     monkeypatch.setattr(tf, "find_pins", StubPins([base_pin()], builds=[("guard", "guard/Dockerfile")]))
     monkeypatch.setattr(tf, "Registry", FakeRegistry(tags=["3.23.6"]))

@@ -167,12 +167,14 @@ Stopped = Callable[[bool], str | None]
 class Backend(Protocol):
     """A place to run tool containers. Docker is the only one."""
 
-    def image(self, prof: profile.Profile) -> str:
-        """The tool's image, built or found. Raises images.ImageError, profile.ProfileError or daemons.DaemonError."""
+    def image(self, prof: profile.Profile, engagement: str | None = None) -> str:
+        """The tool's image, built or found, and refused when its scan flags it and no waiver covers it (images.vet).
+        A waiver applied goes into `engagement`'s audit chain. Raises images.ImageError, profile.ProfileError or
+        daemons.DaemonError."""
         ...
 
-    def guard_image(self) -> str:
-        """The egress guard's image, built or found. Raises guard.GuardError or daemons.DaemonError."""
+    def guard_image(self, engagement: str | None = None) -> str:
+        """The egress guard's image, built or found and vetted as `image` is. Raises guard.GuardError or daemons.DaemonError."""
         ...
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -325,13 +327,13 @@ class Docker:
     def __init__(self, daemon: daemons.Daemon) -> None:
         self.daemon = daemon
 
-    def image(self, prof: profile.Profile) -> str:
+    def image(self, prof: profile.Profile, engagement: str | None = None) -> str:
         if "build" in prof.data:
-            return images.ensure(prof.data["build"], daemon=self.daemon)
+            return images.ensure(prof.data["build"], daemon=self.daemon, engagement=engagement)
         return prof.data["image"]
 
-    def guard_image(self) -> str:
-        return guard.ensure_image(daemon=self.daemon)
+    def guard_image(self, engagement: str | None = None) -> str:
+        return guard.ensure_image(daemon=self.daemon, engagement=engagement)
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         return self._subnets(lab.NETWORK, "the lab network")

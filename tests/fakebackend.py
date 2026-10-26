@@ -149,11 +149,11 @@ class FakeBackend:
     def resolves(self) -> list[Run]:
         return [r for r in self.runs if r.resolving]
 
-    def image(self, prof: profile.Profile) -> str:
+    def image(self, prof: profile.Profile, engagement: str | None = None) -> str:
         # Docker builds a folder's image here; the fake names it and builds nothing.
         return prof.data.get("image") or f"knight-{prof.data['build']}:fake"
 
-    def guard_image(self) -> str:
+    def guard_image(self, engagement: str | None = None) -> str:
         return "knight-guard:fake"
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:

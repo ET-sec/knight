@@ -346,7 +346,7 @@ def resolve(
     box = backend or container.backend()
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
     # one, the backend makes it ready on the daemon the lookup runs on.
-    image = image or box.image(prof)
+    image = image or box.image(prof, engagement)
     isolation = container.Isolation(network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE)
     outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=60, stopped=stopped)
     if outcome.stopped and outcome.unstopped:
@@ -534,12 +534,12 @@ def execute(
         # step of its own), and nmap is built from a folder too, so that image is ready here as well. A name
         # off the lab is looked up over DNS over HTTPS below and needs no image.
         try:
-            image = box.image(prof)
+            image = box.image(prof, call["engagement"])
             resolve_image = None
             if network == lab.NETWORK and not gate.is_ip_literal(target):
                 lookup_prof = resolver(prof)
-                resolve_image = image if lookup_prof is prof else box.image(lookup_prof)
-            guard_image = box.guard_image()
+                resolve_image = image if lookup_prof is prof else box.image(lookup_prof, call["engagement"])
+            guard_image = box.guard_image(call["engagement"])
         except (images.ImageError, guard.GuardError, profile.ProfileError, daemons.DaemonError) as exc:
             return refuse([str(exc)])
         extra["image"] = image

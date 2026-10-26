@@ -190,7 +190,7 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
+    for name in ("python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     names = [c.name for c in doctor.run_all()]
     # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.

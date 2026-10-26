@@ -908,10 +908,10 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def __init__(self):
             self.runs = []
 
-        def image(self, prof):
+        def image(self, prof, engagement=None):
             return f"img-{prof.binary.rsplit('/', 1)[-1]}"
 
-        def guard_image(self):
+        def guard_image(self, engagement=None):
             return "guard-img"
 
         def lab_subnets(self):
@@ -1652,10 +1652,10 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def __init__(self):
             self.runs = []
 
-        def image(self, prof):
+        def image(self, prof, engagement=None):
             return f"img-{prof.binary.rsplit('/', 1)[-1]}"
 
-        def guard_image(self):
+        def guard_image(self, engagement=None):
             return "guard-img"
 
         def lab_subnets(self):

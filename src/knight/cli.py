@@ -25,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -561,6 +561,20 @@ def _tools_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _tools_scan(args: argparse.Namespace) -> int:
+    names = tools.folders()
+    if args.name is not None and args.name not in names:
+        print(f"knight: {args.name} is not a folder knight tools build builds; choose one of {', '.join(names)}", file=sys.stderr)
+        return 2
+    for folder, record in imagescan.scan([args.name] if args.name else names, daemon=daemons.lanes()):
+        found = images.flagged(record)
+        applied, _ = images.waiver(record["image_id"]) if found else (None, "")
+        verdict = "no fixable Critical or High finding" if not found else f"{len(found)} fixable Critical or High: {', '.join(f['id'] for f in found)}; " + (
+            "running under its waiver" if applied else "calls refuse it until it is rebuilt or waived (docs/tool-freshness.md)")
+        print(f"{t(folder)}: {t(record['image'])} {t(record['image_id'][:19])}, Grype {t(record['grype_version'])}, database of {t(record['db_built'])}: {t(verdict)}")
+    return 0
+
+
 def _basis_label(basis: Any) -> str:
     """How a port's service is known; a port sweep alone leaves it for a service scan."""
     known = basis.get("service") if isinstance(basis, dict) else None
@@ -919,6 +933,9 @@ def build_parser() -> argparse.ArgumentParser:
     tools_list.set_defaults(func=_tools_list)
     tools_build = tools_sub.add_parser("build", help="build every tool image Knight builds from this repository")
     tools_build.set_defaults(func=_tools_build)
+    tools_scan = tools_sub.add_parser("scan", help="scan tool images with the pinned Grype and keep their fixable Critical and High findings, which calls then refuse")
+    tools_scan.add_argument("name", nargs="?", help="one build folder, such as zap (default: every image knight tools build builds)")
+    tools_scan.set_defaults(func=_tools_scan)
 
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
     assets_cmd.add_argument("run_id")

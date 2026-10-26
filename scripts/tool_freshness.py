@@ -341,6 +341,30 @@ def grype_scan(target: str, grype: str) -> list[dict]:
     return fixable(json.loads(run.stdout))
 
 
+def _grype_json(grype: str, *args: str) -> dict:
+    run = subprocess.run([grype, *args, "-o", "json"], capture_output=True, text=True, env=_no_token_env(), timeout=TIMEOUT, check=False)
+    if run.returncode != 0:
+        raise RuntimeError(f"grype {' '.join(args)} exited {run.returncode}: {run.stderr.strip()[-300:]}")
+    out = json.loads(run.stdout)
+    if not isinstance(out, dict):
+        raise ValueError(f"grype {' '.join(args)} did not answer with a JSON object")
+    return out
+
+
+def local_record(target: str, image_id: str, grype: str, now: dt.datetime | None = None) -> dict:
+    """What `knight tools scan` keeps for one image: its id, when it was scanned, the Grype version and the date of
+    the vulnerability database it used, and the same fixable Critical and High rows the daily scan reports."""
+    when = now or dt.datetime.now(dt.UTC)
+    findings = grype_scan(target, grype)
+    version = _grype_json(grype, "version").get("version")
+    built = _grype_json(grype, "db", "status").get("built")
+    if not isinstance(version, str) or not version:
+        raise ValueError("grype version named no version")
+    if not isinstance(built, str) or not built:
+        raise ValueError("grype db status named no database build date")
+    return {"image_id": image_id, "scanned": when.isoformat(), "grype_version": version, "db_built": built, "findings": findings}
+
+
 def build_tag(folder: str, file: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", f"{folder}-{Path(file).name}".lower()).strip("-")
     return f"knight-freshness/{slug}:check"

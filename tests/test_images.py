@@ -1,12 +1,24 @@
-"""Edges of images.ensure on a Docker daemon that stops answering."""
+"""images.ensure on a Docker daemon that stops answering, and the local scan record and waiver it reads."""
 
+import hashlib
+import io
+import json
+import os
 import shutil
 import subprocess
+import tarfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
+import yaml
 
 import dockerargv
-from knight import daemons, images
+from knight import audit, daemons, decision, doctor, images, imagescan, tools
+
+REPO = Path(__file__).resolve().parents[1]
+IMAGE_ID = "sha256:" + "a" * 64
+OTHER_ID = "sha256:" + "b" * 64
 
 
 def _box(tmp_path):
@@ -32,3 +44,158 @@ def test_inspecting_an_image_on_a_hung_daemon_is_an_image_error(tmp_path, monkey
         images.ensure("box", tmp_path, daemon=daemons.lanes())
     assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
     assert calls == [("image", daemons.INSPECT_SECONDS)]
+
+
+# --- the local scan record and the waiver ---------------------------------------------------------------
+
+
+def _built(tmp_path, monkeypatch, image_id=IMAGE_ID):
+    """A daemon that already holds the box image under its full hash, with `image_id` as its id; nothing builds."""
+    _box(tmp_path)
+    full = images.source_sha256("box", tmp_path)
+    seen = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        seen.append(args)
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        if args[:2] == ["image", "inspect"] and args[3] == "{{.Id}}":
+            return subprocess.CompletedProcess(cmd, 0, image_id + "\n", "")
+        if args[:2] == ["image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, full + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    return seen
+
+
+def _home():
+    return Path(os.environ["KNIGHT_HOME"])
+
+
+def _finding(vid, severity):
+    return {"id": vid, "severity": severity, "url": f"https://nvd.nist.gov/vuln/detail/{vid}", "packages": ["openssl 3.5.4-r0"]}
+
+
+def _record(image_id=IMAGE_ID, findings=None):
+    path = _home() / "freshness" / f"{image_id.removeprefix('sha256:')}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    found = [_finding("CVE-2026-1", "Critical"), _finding("CVE-2026-2", "High")] if findings is None else findings
+    path.write_text(json.dumps({"image_id": image_id, "image": "knight-box:x", "scanned": "2026-10-25T08:00:00+00:00",
+                                "grype_version": imagescan.GRYPE_VERSION, "db_built": "2026-10-25T04:00:00Z", "findings": found}))
+    return path
+
+
+def _waiver(image_id=IMAGE_ID, expires=None, reason="the fixed base is not released yet; tracked in issue 67"):
+    path = _home() / "waivers" / f"{IMAGE_ID.removeprefix('sha256:')}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = {"image_id": image_id, "expires": expires or (datetime.now(UTC) + timedelta(days=7)).isoformat(), "reason": reason}
+    path.write_text(json.dumps(body))
+    return path
+
+
+def test_a_flagged_image_is_refused_with_the_finding_count(tmp_path, monkeypatch):
+    _built(tmp_path, monkeypatch)
+    _record()
+    wanted = images.tag("box", tmp_path)
+    with pytest.raises(images.ImageError) as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    said = str(caught.value)
+    assert said.startswith(f"{wanted} ({IMAGE_ID[:19]}) is refused: its scan of 2026-10-25T08:00:00+00:00 lists 2 fixable Critical or High findings (CVE-2026-1, CVE-2026-2)")
+    assert "no waiver" in said and "docs/tool-freshness.md" in said
+    assert not audit.chain_path("eng-scan").exists()
+
+
+def test_a_dated_waiver_bound_to_the_image_id_lets_it_run_and_is_recorded(tmp_path, monkeypatch):
+    _built(tmp_path, monkeypatch)
+    _record()
+    waiver = _waiver()
+    wanted = images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    [entry] = [e for e in audit.read("eng-scan") if e["kind"] == images.WAIVER]
+    w = json.loads(waiver.read_text())
+    assert entry["data"] == {"image": wanted, "image_id": IMAGE_ID, "findings": 2, "scanned": "2026-10-25T08:00:00+00:00",
+                             "expires": w["expires"], "reason": w["reason"], "waiver_sha256": hashlib.sha256(waiver.read_bytes()).hexdigest()}
+    # A waiver is spent at image time, while a planned call is checked, so it changes no fact a plan was made from.
+    assert images.WAIVER in decision.NO_FACT
+
+
+@pytest.mark.parametrize("waiver, why", [
+    ({"expires": "2026-01-01"}, "expired at 2026-01-01"),
+    ({"image_id": OTHER_ID}, f"names {OTHER_ID[:19]}, another image"),
+    ({"reason": " "}, "gives no reason"),
+    ({"expires": "next week"}, "has no expires date"),
+])
+def test_an_expired_or_mismatched_waiver_does_not(tmp_path, monkeypatch, waiver, why):
+    _built(tmp_path, monkeypatch)
+    _record()
+    path = _waiver(**waiver)
+    with pytest.raises(images.ImageError, match="is refused: ") as caught:
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan")
+    assert f"the waiver {path} {why}" in str(caught.value)
+    assert not audit.chain_path("eng-scan").exists()
+
+
+def test_an_unscanned_image_runs_and_doctor_says_so(tmp_path, monkeypatch):
+    _built(tmp_path, monkeypatch)
+    # A record for another image says nothing about this one.
+    _record(OTHER_ID)
+    wanted = images.tag("box", tmp_path)
+    assert images.ensure("box", tmp_path, daemon=daemons.lanes(), engagement="eng-scan") == wanted
+    assert not audit.chain_path("eng-scan").exists()
+    monkeypatch.setattr(tools, "folders", lambda root=None: ["box"])
+    check = doctor.image_scans(tmp_path)
+    assert (check.name, check.status) == ("image scans", doctor.WARN)
+    assert check.detail == f"no scan record for box ({IMAGE_ID[:19]}); knight tools scan scans it, and until then its calls run unchecked"
+
+
+def _tarball(binary=b"#!/bin/sh\necho grype\n"):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz") as tar:
+        info = tarfile.TarInfo("grype")
+        info.size = len(binary)
+        tar.addfile(info, io.BytesIO(binary))
+    return out.getvalue()
+
+
+def test_the_grype_pin_matches_the_freshness_workflow_and_a_tarball_off_the_pin_is_refused(monkeypatch):
+    steps = yaml.safe_load((REPO / ".github" / "workflows" / "tool-freshness.yml").read_text())["jobs"]["check"]["steps"]
+    env = next(s["env"] for s in steps if s.get("name", "").startswith("Install Grype"))
+    assert (env["VERSION"], env["SHA256"]) == (imagescan.GRYPE_VERSION, imagescan.GRYPE_SHA256["linux_amd64"])
+    monkeypatch.setattr(imagescan, "platform_name", lambda: "linux_amd64")
+    monkeypatch.setattr(imagescan, "_download", lambda url: _tarball())
+    with pytest.raises(images.ImageError, match=r"^the Grype download .* has SHA-256 [0-9a-f]{64}, not the pinned "):
+        imagescan.grype()
+    assert not imagescan.grype_path().exists()
+
+
+def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
+    seen = _built(tmp_path, monkeypatch)
+    saved = []
+
+    def save(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "save"]:
+            saved.append(args)
+            Path(args[args.index("-o") + 1]).write_bytes(b"tar")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return inspect(cmd, **kw)
+
+    inspect = images.subprocess.run
+    monkeypatch.setattr(images.subprocess, "run", save)
+    record = {"image_id": IMAGE_ID, "scanned": "2026-10-25T08:00:00+00:00", "grype_version": imagescan.GRYPE_VERSION,
+              "db_built": "2026-10-25T04:00:00Z", "findings": [_finding("CVE-2026-2", "High")]}
+
+    class Freshness:
+        @staticmethod
+        def local_record(target, image_id, grype):
+            assert target.startswith("docker-archive:") and target.endswith("image.tar") and image_id == IMAGE_ID
+            return dict(record)
+
+    monkeypatch.setattr(imagescan, "freshness", lambda: Freshness)
+    monkeypatch.setattr(imagescan, "grype", lambda: "/fake/grype")
+    [(folder, wrote)] = imagescan.scan(["box"], tmp_path, daemon=daemons.lanes())
+    assert folder == "box"
+    assert json.loads((_home() / "freshness" / f"{'a' * 64}.json").read_text()) == wrote == record | {"image": images.tag("box", tmp_path), "folder": "box"}
+    assert saved and saved[0][-1] == IMAGE_ID and ["image", "inspect", "--format", "{{.Id}}", images.tag("box", tmp_path)] in seen

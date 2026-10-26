@@ -614,8 +614,8 @@ def execute(
             "osint.dkim_selectors": ",".join(selectors) or ".",
             "resolved_ip": call["destination_address"],
         })
-        image = box.image(prof)
-        guard_image = box.guard_image()
+        image = box.image(prof, call["engagement"])
+        guard_image = box.guard_image(call["engagement"])
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
         # there costs no wait, and every query from here on names the one that runs the fetcher.
         ident = box.identity()

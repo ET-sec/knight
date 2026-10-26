@@ -63,9 +63,9 @@ def image_tag(root: Path | None = None) -> str:
     return images.tag("guard", root)
 
 
-def ensure_image(*, daemon: daemons.Daemon) -> str:
+def ensure_image(*, daemon: daemons.Daemon, engagement: str | None = None) -> str:
     try:
-        return images.ensure("guard", daemon=daemon)
+        return images.ensure("guard", daemon=daemon, engagement=engagement)
     except images.ImageError as exc:
         raise GuardError(f"cannot build the egress guard: {exc}") from exc
 

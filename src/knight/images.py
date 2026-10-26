@@ -9,20 +9,36 @@ digest and its packages by hash; `knight tools build` builds every one ahead
 of time. The egress guard is built the same way. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
 will run on; nothing is built on knight-re until slice 3.6's bake path.
+
+`knight tools scan` (imagescan.py) scans a built image with Grype and keeps
+the fixable Critical and High findings in `$KNIGHT_HOME/freshness/`, under
+the image's id. `ensure` refuses an image whose scan record lists one,
+unless `$KNIGHT_HOME/waivers/` holds a waiver for that same id with a reason
+and an `expires` time still ahead; a waiver applied to a call is written to
+its engagement's audit chain. An image with no scan record runs as before,
+and `knight doctor` names it. docs/tool-freshness.md describes both files.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from knight import daemons
+from knight import approval, audit, daemons
 from knight.gate import repo_root
 
 FOLDER = re.compile(r"[a-z0-9_-]+")
 BUILD_SECONDS = 1800
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+# The levels a fixable finding refuses an image at: scripts/tool_freshness.py SEVERITIES, which the daily scan reports.
+SEVERITIES = ("Critical", "High")
+# The audit chain entry an applied waiver writes; decision.NO_FACT lists it.
+WAIVER = "image_waiver"
 
 
 class ImageError(Exception):
@@ -59,11 +75,20 @@ def tag(name: str, root: Path | None = None) -> str:
     return f"knight-{name}:{source_sha256(name, root)[:16]}"
 
 
-def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
-    """The image tag for this folder, building it first if `daemon` does not have it.
+def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engagement: str | None = None) -> str:
+    """The image tag for this folder, building it first if `daemon` does not have it, and refusing it when its
+    scan record lists a fixable Critical or High finding that no waiver covers (`vet`).
 
-    Raises daemons.DaemonError when no docker command line can be found.
+    A waiver applied for a call is written to `engagement`'s audit chain. Raises daemons.DaemonError when no
+    docker command line can be found.
     """
+    wanted = ready(name, root, daemon=daemon)
+    vet(wanted, daemon=daemon, engagement=engagement)
+    return wanted
+
+
+def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
+    """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read."""
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
         raise ImageError("image builds on knight-re wait for the bake path (slice 3.6); docs/runtime.md section 7")
@@ -85,3 +110,132 @@ def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> st
         if built.returncode != 0:
             raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
     return wanted
+
+
+def home() -> Path:
+    return approval.default_ledger().parent
+
+
+def _hex(image_id: str) -> str:
+    if not IMAGE_ID.fullmatch(image_id):
+        raise ImageError(f"{image_id!r} is not an image id of the form sha256:<64 hexadecimal characters>")
+    return image_id.removeprefix("sha256:")
+
+
+def record_path(image_id: str) -> Path:
+    """`$KNIGHT_HOME/freshness/<hex>.json`: the newest scan of the image with this id, from `knight tools scan`."""
+    return home() / "freshness" / f"{_hex(image_id)}.json"
+
+
+def waiver_path(image_id: str) -> Path:
+    """`$KNIGHT_HOME/waivers/<hex>.json`: the operator's dated waiver for the image with this id."""
+    return home() / "waivers" / f"{_hex(image_id)}.json"
+
+
+def image_id(wanted: str, *, daemon: daemons.Daemon) -> str | None:
+    """The id `daemon` gives the image `wanted`, or None when it has no such image."""
+    try:
+        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{.Id}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
+    except subprocess.TimeoutExpired as exc:
+        raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+    if have.returncode != 0:
+        return None
+    found = have.stdout.strip()
+    if not IMAGE_ID.fullmatch(found):
+        raise ImageError(f"the Docker daemon gave {wanted} the id {found[:80]!r}, which is not sha256:<64 hexadecimal characters>")
+    return found
+
+
+def scan_record(image_id: str) -> dict[str, Any] | None:
+    """The scan record for this image id, or None when it was never scanned. A record that cannot be read refuses."""
+    path = record_path(image_id)
+    if not path.exists():
+        return None
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ImageError(f"the scan record {path} cannot be read ({exc}); run knight tools scan again") from exc
+    findings = rec.get("findings") if isinstance(rec, dict) else None
+    if not isinstance(rec, dict) or rec.get("image_id") != image_id or not isinstance(findings, list) or not all(
+        isinstance(f, dict) and isinstance(f.get("id"), str) and isinstance(f.get("severity"), str) for f in findings
+    ):
+        raise ImageError(f"the scan record {path} is not a scan of {image_id[:19]} with a list of findings; run knight tools scan again")
+    return rec
+
+
+def flagged(rec: dict[str, Any]) -> list[dict[str, Any]]:
+    """The record's fixable findings at a level in SEVERITIES."""
+    return [f for f in rec["findings"] if f["severity"] in SEVERITIES]
+
+
+def _moment(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    # A bare date or a time with no zone is read in UTC.
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def waiver(image_id: str, now: datetime | None = None) -> tuple[dict[str, Any] | None, str]:
+    """The waiver for this image id when it applies now, with the hash of its file; otherwise None and why not."""
+    path = waiver_path(image_id)
+    if not path.exists():
+        return None, f"no waiver at {path}"
+    try:
+        raw = path.read_bytes()
+        body = json.loads(raw)
+    except (OSError, ValueError):
+        return None, f"the waiver {path} cannot be read as JSON"
+    if not isinstance(body, dict):
+        return None, f"the waiver {path} is not a JSON object"
+    named = body.get("image_id")
+    if named != image_id:
+        return None, f"the waiver {path} names {str(named)[:19]}, another image"
+    reason = body.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return None, f"the waiver {path} gives no reason"
+    expires = _moment(body.get("expires"))
+    if expires is None:
+        return None, f"the waiver {path} has no expires date"
+    if expires <= (now or datetime.now(UTC)):
+        return None, f"the waiver {path} expired at {body['expires']}"
+    return {"expires": body["expires"], "reason": reason, "sha256": hashlib.sha256(raw).hexdigest()}, ""
+
+
+def _any_record() -> bool:
+    folder = home() / "freshness"
+    return folder.is_dir() and any(folder.glob("*.json"))
+
+
+def vet(wanted: str, *, daemon: daemons.Daemon, engagement: str | None = None) -> None:
+    """Refuse the image `wanted` when its newest scan record lists a fixable Critical or High finding, unless a
+    waiver bound to its id applies now; a waiver applied for a call goes into `engagement`'s audit chain.
+
+    An image with no scan record passes, as every image did before scans were kept, and knight doctor names it.
+    """
+    if not _any_record():
+        return  # nothing was ever scanned here, so no record can name this image
+    found_id = image_id(wanted, daemon=daemon)
+    if found_id is None:
+        raise ImageError(f"the Docker daemon has no image {wanted} after it was built or found; run knight tools build")
+    rec = scan_record(found_id)
+    if rec is None:
+        return
+    found = flagged(rec)
+    if not found:
+        return
+    applied, why = waiver(found_id)
+    count = f"{len(found)} fixable Critical or High finding{'' if len(found) == 1 else 's'}"
+    if applied is None:
+        ids = ", ".join(f["id"] for f in found[:5]) + (", and more" if len(found) > 5 else "")
+        raise ImageError(
+            f"{wanted} ({found_id[:19]}) is refused: its scan of {rec.get('scanned')} lists {count} ({ids}); "
+            f"rebuild it on a fixed base and run knight tools scan again, or write a dated waiver for this image id "
+            f"({why}; docs/tool-freshness.md)"
+        )
+    if engagement is not None:
+        audit.append(engagement, WAIVER, {"image": wanted, "image_id": found_id, "findings": len(found), "scanned": rec.get("scanned"),
+                                          "expires": applied["expires"], "reason": applied["reason"], "waiver_sha256": applied["sha256"]})

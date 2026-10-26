@@ -50,8 +50,9 @@ MAX_RANK = 1_000_000
 # Entries that change no fact a plan was made from, whoever wrote them. An advisor call is spent while
 # planning and adds no fact. An owner's proof check and a
 # security.txt read are written while planning and before a call starts, so counting them would make every
-# plan stale; a revocation does count.
-NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check")
+# plan stale; a revocation does count. A waiver for a flagged tool image (images.WAIVER) is applied while a call's
+# image is made ready, before its claim, and says nothing about the targets.
+NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 

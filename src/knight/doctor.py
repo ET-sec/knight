@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from knight import approval, authorize, confine, daemons, doh, lab, passkey
+from knight import approval, authorize, confine, daemons, doh, images, lab, passkey, tools
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -158,6 +158,43 @@ def rootless(daemon: daemons.Daemon | None = None) -> Check:
     )
 
 
+def image_scans(root: Path | None = None, daemon: daemons.Daemon | None = None) -> Check:
+    """Whether each image Knight builds for a current tool, and the guard's, has a scan record, and which ones a call refuses.
+
+    It asks the lanes daemon, or `daemon`, only for image ids and builds nothing. An image with no scan record still runs,
+    as every image did before scans were kept, so that is a warning; so is a flagged image no waiver covers, which every
+    call refuses (images.vet).
+    """
+    try:
+        daemon = daemon or daemons.lanes()
+        unbuilt, unscanned, refused, waived = [], [], [], []
+        for name in tools.folders(root):
+            found = images.image_id(images.tag(name, root), daemon=daemon)
+            if found is None:
+                unbuilt.append(name)
+                continue
+            rec = images.scan_record(found)
+            if rec is None:
+                unscanned.append(f"{name} ({found[:19]})")
+            elif images.flagged(rec):
+                applied, _ = images.waiver(found)
+                (waived if applied else refused).append(f"{name} ({len(images.flagged(rec))})")
+    except (daemons.DaemonError, images.ImageError) as exc:
+        return Check("image scans", WARN, f"cannot read the image scans: {exc}")
+    parts = []
+    if refused:
+        parts.append(f"refused for fixable Critical or High findings with no waiver: {', '.join(refused)}; rebuild them, or see docs/tool-freshness.md for a waiver")
+    if unscanned:
+        parts.append(f"no scan record for {', '.join(unscanned)}; knight tools scan scans it, and until then its calls run unchecked")
+    if unbuilt:
+        parts.append(f"not built yet: {', '.join(unbuilt)}; knight tools build, then knight tools scan")
+    if waived:
+        parts.append(f"running under a waiver: {', '.join(waived)}")
+    if refused or unscanned or unbuilt:
+        return Check("image scans", WARN, "; ".join(parts))
+    return Check("image scans", OK, "; ".join(parts) or "every image has a scan record with no fixable Critical or High finding")
+
+
 def lab_health() -> Check:
     if not lab.compose_file().exists():
         return Check("lab", FAIL, f"{lab.compose_file()} is missing")
@@ -287,7 +324,7 @@ def re_runtimes() -> Check:
 
 
 def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, resolvers, docker, docker_variables, rootless, lab_health, state_dir, passkeys, re_vm, re_runtimes]
+    checks: list[Callable[[], Check]] = [python, opa, gate_tests, resolvers, docker, docker_variables, rootless, image_scans, lab_health, state_dir, passkeys, re_vm, re_runtimes]
     if key is not None:
         checks.append(lambda: signing_key(key))
     return [check() for check in checks]

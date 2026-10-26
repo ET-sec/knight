@@ -5,7 +5,7 @@ its status, lanes, origin (third party or in house), upstream repository, any
 wrapper folder of Knight's own code, and which profiles have a profile file
 the harness can run. `knight tools build` builds the egress guard and every image a profile
 builds from a folder in this repository (images.py), so the first call does
-not wait for a build.
+not wait for a build. `knight tools scan` scans those images (imagescan.py).
 """
 
 from __future__ import annotations
@@ -57,8 +57,12 @@ def rows(root: Path | None = None) -> list[dict[str, Any]]:
 HARNESS_IMAGES = ("guard",)
 
 
+def folders(root: Path | None = None) -> list[str]:
+    """The egress guard and every folder a runnable profile of a current tool names under `build`, sorted."""
+    return sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
+
+
 def build(root: Path | None = None, *, daemon: daemons.Daemon | None = None) -> list[tuple[str, str]]:
     """Build the egress guard and every image a runnable profile names under `build`, on `daemon` or the lanes daemon; returns (folder, tag) pairs."""
-    folders = sorted({*HARNESS_IMAGES, *(f for r in rows(root) if r["status"] == "current" for f in r["builds"])})
     daemon = daemon or daemons.lanes()
-    return [(f, images.ensure(f, root, daemon=daemon)) for f in folders]
+    return [(f, images.ensure(f, root, daemon=daemon)) for f in folders(root)]

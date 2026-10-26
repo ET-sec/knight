@@ -2,7 +2,7 @@
 
 Every image and tool binary Knight runs is pinned by digest or by checksum, so what runs is exactly what a person reviewed. A pin also stops moving on its own, so without a reminder a pinned tool keeps the bugs it had on the day it was pinned. This page explains how Knight finds out that a pin is stale, how an update reaches `main`, and why nothing updates itself.
 
-Acronyms used in this file: continuous integration (CI), Open Policy Agent (OPA), Common Vulnerabilities and Exposures (CVE), GitHub Security Advisory (GHSA), Secure Hash Algorithm 256 (SHA-256), Zed Attack Proxy (ZAP), Python Package Index (PyPI), YAML Ain't Markup Language (YAML).
+Acronyms used in this file: continuous integration (CI), Open Policy Agent (OPA), Common Vulnerabilities and Exposures (CVE), GitHub Security Advisory (GHSA), Secure Hash Algorithm 256 (SHA-256), Zed Attack Proxy (ZAP), Python Package Index (PyPI), YAML Ain't Markup Language (YAML), JavaScript Object Notation (JSON), International Organization for Standardization (ISO).
 
 ## What watches the pins
 
@@ -40,6 +40,35 @@ python scripts/tool_freshness.py check --grype grype --out /tmp/freshness  # wit
 `python scripts/check_repo.py` also uses `scripts/pins.py`. It fails when an image is named without both a tag and a `sha256` digest, when a workflow downloads anything but a fixed GitHub release, or saves a download without a `sha256sum -c` or `shasum -a 256 -c` of that file, against a SHA-256, in the same step, and when a folder that holds a Dockerfile is missing from the `docker` entry of `.github/dependabot.yml`, so nothing unpinned or unwatched reaches the freshness check in the first place.
 
 There is no chat notification. The repository has no notification secret today, and the issue already notifies its watchers when it opens or changes.
+
+## Scanning images on this machine
+
+The workflow's report lives in GitHub, where a run on your machine cannot read it. `knight tools scan` scans the images Knight builds here and keeps what it finds where every call reads it:
+
+```
+knight tools scan        # every image knight tools build builds
+knight tools scan zap    # one build folder
+```
+
+It downloads Grype 0.120.1, the version the workflow pins, into `$KNIGHT_HOME/tools/` and checks the SHA-256 of the release archive against the pin in `src/knight/imagescan.py` every time it takes the binary out; an archive off the pin is refused and not kept. It never runs a Grype from your `PATH`. It builds or finds each image, saves it from Knight's own Docker daemon, scans it with `--only-fixed` through the same code the workflow runs (`scripts/tool_freshness.py`), and writes `$KNIGHT_HOME/freshness/<hex>.json`, where `<hex>` is the 64 hexadecimal characters of the image id. The record holds the full `image_id`, the scan time, the Grype version, the date of its vulnerability database, and every fixable finding. The command loads that script from the repository, so run it from a clone.
+
+Before every call, Knight looks up the id of the image it is about to run, and of the guard image, and reads the record for that id. When the record lists a fixable Critical or High finding, the call is refused with the count and the advisory ids. `knight tools build` refuses the same image too. Rebuild the image on a fixed base and scan again, or write a waiver. A record that cannot be read refuses the call as well. An image with no record runs as it did before scans were kept, and `knight doctor` warns about it under "image scans", along with each image a record refuses.
+
+A waiver is a JSON file at `$KNIGHT_HOME/waivers/<hex>.json`, with the same `<hex>` as the record:
+
+```json
+{
+  "image_id": "sha256:<the 64 hexadecimal characters of the image id>",
+  "expires": "2026-11-30",
+  "reason": "CVE-2026-0000 is in a library the scanner never loads; upstream fix expected this month"
+}
+```
+
+- `image_id` must be the full id of the image the record names. A rebuilt image has a new id, so a waiver never carries over to it.
+- `expires` is an ISO 8601 date or date and time. One with no time zone is read in Coordinated Universal Time (UTC). On and after that moment the waiver no longer applies.
+- `reason` must say why running the image is acceptable until then.
+
+A waiver missing any of these, naming another id or already expired is ignored, and the refusal says which. Each call that runs under a waiver writes an `image_waiver` entry to the engagement's audit chain with the image, its id, the finding count, the scan time, the expiry, the reason and the SHA-256 of the waiver file. That entry does not make an approved plan stale.
 
 ## How an update reaches main
 
