@@ -8,7 +8,9 @@ list is missing or empty, or leaves out a rule family CI checks.
 mypy holds the security modules to strict typing. Each module in
 `SECURITY_MODULES` that git tracks must be in `[tool.mypy] files`, with
 `strict = true` and `follow_imports = "silent"`, so a module joins the gate
-the day it lands and the gate cannot be loosened quietly.
+the day it lands and the gate cannot be loosened quietly. A key that takes files
+or checks out of either gate, such as ruff's `ignore` or mypy's `ignore_errors`,
+is an error too.
 """
 
 import importlib.util
@@ -152,3 +154,66 @@ def test_a_mypy_files_entry_is_read_as_the_path_mypy_reads(monkeypatch, tmp_path
 def test_the_mypy_gate_stays_strict(monkeypatch, tmp_path, mypy, wanted):
     errors = gates(monkeypatch, tree(tmp_path, RUFF + mypy))
     assert len(errors) == 1 and wanted in errors[0], errors
+
+
+# Each test below failed before its fix: only select, strict, follow_imports and files were read, so a
+# key that switches a check off for the security modules passed.
+
+OVERRIDE = '\n[[tool.mypy.overrides]]\nmodule = {module}\n{setting}\n'
+
+
+@pytest.mark.parametrize("extra, key", [
+    ('exclude = ["records"]', "exclude"),
+    ("ignore_errors = true", "ignore_errors"),
+    ('disable_error_code = ["no-any-return"]', "disable_error_code"),
+    ("disallow_untyped_defs = false", "disallow_untyped_defs"),
+    ("warn_return_any = false", "warn_return_any"),
+    ("implicit_reexport = true", "implicit_reexport"),
+    ("strict_optional = false", "strict_optional"),
+    (OVERRIDE.format(module='"knight.records"', setting="ignore_errors = true"), "overrides"),
+    (OVERRIDE.format(module='["yaml", "knight.*"]', setting='follow_imports = "skip"'), "overrides"),
+    (OVERRIDE.format(module='"knight.parsers.nmap"', setting="disallow_untyped_defs = false"), "overrides"),
+], ids=["exclude", "ignore-errors", "disable-error-code", "untyped-defs-allowed", "return-any-allowed",
+        "implicit-reexport", "strict-optional-off", "override-ignores-records", "override-skips-knight",
+        "override-in-parsers"])
+def test_a_mypy_key_that_switches_checks_off_is_an_error(monkeypatch, tmp_path, extra, key):
+    root = tree(tmp_path, RUFF + MYPY + extra + "\n", ("src/knight/records.py", "src/knight/parsers/nmap.py"))
+    errors = [e for e in gates(monkeypatch, root) if "leaves out" not in e]
+    assert len(errors) == 1 and f"[tool.mypy] {key}" in errors[0], errors
+
+
+@pytest.mark.parametrize("extra", [
+    "disallow_untyped_defs = true",
+    "warn_unreachable = true",
+    OVERRIDE.format(module='"yaml.*"', setting="ignore_missing_imports = true"),
+    OVERRIDE.format(module='"knightly"', setting="ignore_errors = true"),
+], ids=["strict-flag-kept", "stricter", "override-for-a-library", "override-for-another-name"])
+def test_a_mypy_key_that_keeps_or_tightens_the_checks_passes(monkeypatch, tmp_path, extra):
+    # Pins behavior: only a key that loosens the checks on the security modules is an error.
+    assert gates(monkeypatch, tree(tmp_path, RUFF + MYPY + extra + "\n")) == []
+
+
+@pytest.mark.parametrize("extra, key", [
+    ('[tool.ruff.lint]\nignore = ["B", "F"]', "[tool.ruff.lint] ignore"),
+    ('[tool.ruff]\nextend-ignore = ["B"]', "[tool.ruff] extend-ignore"),
+    ('[tool.ruff]\nexclude = ["build"]', "[tool.ruff] exclude"),
+    ('[tool.ruff]\nextend-exclude = ["src"]', "[tool.ruff] extend-exclude"),
+    ('[tool.ruff]\ninclude = ["tests/*.py"]', "[tool.ruff] include"),
+    ('[tool.ruff.lint]\nexclude = ["scripts"]', "[tool.ruff.lint] exclude"),
+    ('[tool.ruff.lint.per-file-ignores]\n"src/**" = ["B"]', "[tool.ruff.lint] per-file-ignores"),
+    ('[tool.ruff.lint.per-file-ignores]\n"**/*.py" = ["F"]', "[tool.ruff.lint] per-file-ignores"),
+    ('[tool.ruff.lint.extend-per-file-ignores]\n"scripts/pins.py" = ["E4"]', "[tool.ruff.lint] extend-per-file-ignores"),
+    ('[tool.ruff.per-file-ignores]\n"scripts/*" = ["B"]', "[tool.ruff] per-file-ignores"),
+], ids=["lint-ignore", "extend-ignore", "exclude", "extend-exclude-src", "include", "lint-exclude", "per-file-src",
+        "per-file-everything", "extend-per-file-scripts", "top-level-per-file"])
+def test_a_ruff_key_that_switches_checks_off_is_an_error(monkeypatch, tmp_path, extra, key):
+    root = tree(tmp_path, f"{extra}\n" + RUFF.replace("[tool.ruff.lint]\n", "[tool.ruff.lint]\n" if "[tool.ruff.lint]\n" not in extra else "") + MYPY)
+    errors = gates(monkeypatch, root)
+    assert len(errors) == 1 and key in errors[0], errors
+
+
+def test_the_named_test_ignores_and_the_planted_case_exclude_pass(monkeypatch, tmp_path):
+    # Pins behavior: per-file ignores for tests, and the exclude of Semgrep's planted cases, are allowed.
+    ruff = ('[tool.ruff]\nextend-exclude = ["scripts/semgrep/knight.py"]\n' + RUFF +
+            '[tool.ruff.lint.per-file-ignores]\n"tests/**" = ["F811"]\n"tests/live/zap_hostile_target.py" = ["E402", "E702"]\n')
+    assert gates(monkeypatch, tree(tmp_path, ruff + MYPY)) == []

@@ -12,6 +12,7 @@ import argparse
 import ast
 import importlib.util
 import datetime as dt
+import fnmatch
 import hashlib
 import html
 import json
@@ -679,6 +680,21 @@ SECURITY_MODULES = (
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
 RUFF_RULES = ("E4", "E7", "E9", "F", "B", "PLW1510")
 
+# mypy keys that take files or checks out of the gate whatever their value, and the flags strict turns on, each with the
+# value that undoes it. implicit_reexport and strict_optional are not flags strict sets, but undo it the same way.
+MYPY_OFF = ("exclude", "ignore_errors", "disable_error_code")
+MYPY_LOOSE = {
+    "disallow_any_generics": False, "disallow_subclassing_any": False, "disallow_untyped_calls": False,
+    "disallow_untyped_defs": False, "disallow_incomplete_defs": False, "check_untyped_defs": False,
+    "disallow_untyped_decorators": False, "warn_redundant_casts": False, "warn_unused_ignores": False,
+    "warn_return_any": False, "no_implicit_reexport": False, "implicit_reexport": True, "strict_equality": False,
+    "extra_checks": False, "strict_optional": False,
+}
+
+# ruff keys that drop rules or files. Only tests may carry per-file ignores, and only Semgrep's planted cases are excluded.
+RUFF_OFF = ("ignore", "extend-ignore", "exclude", "include")
+RUFF_EXCLUDES = {"scripts/semgrep/knight.py"}
+
 
 def check_quality_gates(errors: list[str]) -> None:
     """pyproject.toml names the rules ruff checks in CI, since ruff with none named runs defaults nobody chose,
@@ -701,6 +717,7 @@ def check_quality_gates(errors: list[str]) -> None:
             errors.append(f"pyproject.toml: [tool.ruff.lint] select leaves out {', '.join(missing)}; CI checks at least "
                           f"{', '.join(RUFF_RULES[:-1])} and {RUFF_RULES[-1]} (docs/research/06-build-review.md)")
     tool = doc.get("tool")
+    _ruff_loosened(tool.get("ruff") if isinstance(tool, dict) else None, errors)
     mypy = tool.get("mypy") if isinstance(tool, dict) else None
     if not isinstance(mypy, dict):
         errors.append("pyproject.toml: [tool.mypy] is missing; it holds the security modules to strict typing in CI")
@@ -710,6 +727,7 @@ def check_quality_gates(errors: list[str]) -> None:
     if mypy.get("follow_imports") != "silent":
         errors.append('pyproject.toml: [tool.mypy] follow_imports must be "silent", so an imported module gives its types '
                       "and its own errors wait until it joins files")
+    _mypy_loosened(mypy, errors)
     files = mypy.get("files")
     if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
         errors.append("pyproject.toml: [tool.mypy] files must list the security modules mypy checks, as a list of paths")
@@ -725,6 +743,70 @@ def check_quality_gates(errors: list[str]) -> None:
             continue
         errors.append(f"pyproject.toml: [tool.mypy] files leaves out {path}, a security module; "
                       "add it so mypy holds it to strict typing (docs/research/06-build-review.md)")
+
+
+def _ruff_loosened(ruff: object, errors: list[str]) -> None:
+    """An error for each ruff key that drops a rule, or a file outside tests, from what CI checks."""
+    if not isinstance(ruff, dict):
+        return
+    lint = ruff.get("lint")
+    for name, table in (("[tool.ruff]", ruff), ("[tool.ruff.lint]", lint if isinstance(lint, dict) else {})):
+        for key in RUFF_OFF:
+            if key in table:
+                errors.append(f"pyproject.toml: {name} {key} takes rules or files out of what ruff checks in CI; remove it "
+                              "(docs/research/06-build-review.md)")
+        extra = table.get("extend-exclude")
+        if extra is not None and (not isinstance(extra, list) or not set(extra) <= RUFF_EXCLUDES):
+            errors.append(f"pyproject.toml: {name} extend-exclude may name only {', '.join(sorted(RUFF_EXCLUDES))}, "
+                          "Semgrep's planted cases; anything else takes files out of what ruff checks in CI")
+        for key in ("per-file-ignores", "extend-per-file-ignores"):
+            ignores = table.get(key)
+            if ignores is None:
+                continue
+            keys = list(ignores) if isinstance(ignores, dict) else [repr(ignores)]
+            outside = [p for p in keys if not (p.startswith("tests/") and ".." not in p)]
+            if outside:
+                errors.append(f"pyproject.toml: {name} {key} {', '.join(outside)} reaches beyond tests/; only test files "
+                              "may have rules ignored (docs/research/06-build-review.md)")
+
+
+def _module_name(path: str) -> str:
+    """src/knight/records.py gives knight.records, and src/knight/parsers gives knight.parsers."""
+    return path.removeprefix("src/").removesuffix(".py").replace("/", ".")
+
+
+def _override_touches(pattern: str, module: str) -> bool:
+    """Whether a mypy override's module pattern reaches `module` or a module inside it, as mypy matches a.b.* to a.b."""
+    if pattern == module or pattern.startswith(module + "."):
+        return True
+    if pattern.endswith(".*") and (module == pattern[:-2] or module.startswith(pattern[:-2] + ".")):
+        return True
+    return fnmatch.fnmatchcase(module, pattern.replace(".*", "*"))
+
+
+def _mypy_loosened(mypy: dict, errors: list[str]) -> None:
+    """An error for each mypy key that takes a file or a check out of the gate on the security modules."""
+    for key in MYPY_OFF:
+        if key in mypy:
+            errors.append(f"pyproject.toml: [tool.mypy] {key} takes files or checks out of the mypy gate; remove it "
+                          "(docs/research/06-build-review.md)")
+    for key, loose in MYPY_LOOSE.items():
+        if key in mypy and mypy[key] == loose:
+            errors.append(f"pyproject.toml: [tool.mypy] {key} = {str(loose).lower()} undoes what strict turns on; "
+                          "remove it (docs/research/06-build-review.md)")
+    overrides = mypy.get("overrides", [])
+    for entry in overrides if isinstance(overrides, list) else [overrides]:
+        patterns = entry.get("module") if isinstance(entry, dict) else None
+        patterns = [patterns] if isinstance(patterns, str) else patterns
+        if not isinstance(patterns, list):
+            errors.append("pyproject.toml: [tool.mypy] overrides has an entry with no module list, so nothing can say "
+                          "which modules it loosens")
+            continue
+        touched = sorted({_module_name(path) for path in SECURITY_MODULES for p in patterns
+                          if isinstance(p, str) and _override_touches(p, _module_name(path))})
+        if touched:
+            errors.append(f"pyproject.toml: [tool.mypy] overrides reaches {', '.join(touched)}, a security module; "
+                          "it is held to the strict settings as they stand (docs/research/06-build-review.md)")
 
 
 def check_pins(errors: list[str]) -> None:
