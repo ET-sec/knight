@@ -276,6 +276,13 @@ def test_a_waiver_that_is_not_a_json_object_does_not_apply(tmp_path, monkeypatch
     assert not audit.chain_path("eng-scan").exists()
 
 
+def test_a_waiver_with_a_bare_date_ends_at_the_start_of_that_day_in_utc():
+    # Pins behavior docs/tool-freshness.md states: "expires": "2026-11-30" last applies on 2026-11-29.
+    _waiver(expires="2026-11-30")
+    assert images.waiver(IMAGE_ID, now=datetime(2026, 11, 29, 23, 59, 59, tzinfo=UTC))[0] is not None
+    assert images.waiver(IMAGE_ID, now=datetime(2026, 11, 30, 0, 0, 0, tzinfo=UTC))[1].endswith("expired at 2026-11-30")
+
+
 def test_an_image_the_daemon_loses_after_it_is_ready_is_refused(tmp_path, monkeypatch):
     # Pins behavior: with records kept, an image whose id cannot be read cannot be vetted, so it does not run.
     _built(tmp_path, monkeypatch, image_id=None)
