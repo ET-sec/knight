@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
@@ -676,6 +676,9 @@ SECURITY_MODULES = (
     "src/knight/parsers",
 )
 
+# The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.
+RUFF_RULES = ("E4", "E7", "E9", "F", "B", "PLW1510")
+
 
 def check_quality_gates(errors: list[str]) -> None:
     """pyproject.toml names the rules ruff checks in CI, since ruff with none named runs defaults nobody chose,
@@ -692,6 +695,11 @@ def check_quality_gates(errors: list[str]) -> None:
     select = table.get("select") if isinstance(table, dict) else None
     if not isinstance(select, list) or not select or not all(isinstance(rule, str) and rule for rule in select):
         errors.append("pyproject.toml: [tool.ruff.lint] select must name the rules ruff checks in CI, as a list of rule codes; with none named ruff runs its defaults")
+    else:
+        missing = [code for code in RUFF_RULES if not any(rule == "ALL" or code.startswith(rule) for rule in select)]
+        if missing:
+            errors.append(f"pyproject.toml: [tool.ruff.lint] select leaves out {', '.join(missing)}; CI checks at least "
+                          f"{', '.join(RUFF_RULES[:-1])} and {RUFF_RULES[-1]} (docs/research/06-build-review.md)")
     tool = doc.get("tool")
     mypy = tool.get("mypy") if isinstance(tool, dict) else None
     if not isinstance(mypy, dict):
@@ -706,7 +714,8 @@ def check_quality_gates(errors: list[str]) -> None:
     if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
         errors.append("pyproject.toml: [tool.mypy] files must list the security modules mypy checks, as a list of paths")
         return
-    named = {f.strip("/") for f in files}
+    # Read each entry as mypy does: ./src/x.py and src/x.py/ are src/x.py; an absolute /src/x.py is another path.
+    named = {PurePosixPath(f).as_posix() for f in files}
     names = tracked.files(ROOT)
     for path in SECURITY_MODULES:
         if path in named or not (path in names or any(n.startswith(path + "/") for n in names)):

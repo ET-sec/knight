@@ -3,7 +3,7 @@
 Ruff with no rules named runs its defaults, which on this tree gave hundreds
 of findings nobody had chosen, so CI could only ignore it. The rules ruff
 checks are named in `[tool.ruff.lint] select`, and the check fails when that
-list is missing or empty.
+list is missing or empty, or leaves out a rule family CI checks.
 
 mypy holds the security modules to strict typing. Each module in
 `SECURITY_MODULES` that git tracks must be in `[tool.mypy] files`, with
@@ -39,7 +39,7 @@ def gates(monkeypatch, root: Path) -> list[str]:
     return errors
 
 
-RUFF = "[tool.ruff.lint]\nselect = [\"E4\", \"F\"]\n"
+RUFF = "[tool.ruff.lint]\nselect = [\"E4\", \"E7\", \"E9\", \"F\", \"B\", \"PLW1510\"]\n"
 MYPY = "[tool.mypy]\nfiles = [\"src/knight/records.py\"]\nstrict = true\nfollow_imports = \"silent\"\n"
 
 
@@ -62,6 +62,25 @@ def test_the_ruff_rules_are_named_in_pyproject(monkeypatch, tmp_path, table):
     assert gates(monkeypatch, REPO) == []
     errors = gates(monkeypatch, tree(tmp_path, table + MYPY))
     assert len(errors) == 1 and "[tool.ruff.lint] select" in errors[0]
+
+
+@pytest.mark.parametrize("select, missing", [
+    ('["E4"]', "E7, E9, F, B, PLW1510"),
+    ('["E4", "E7", "E9", "F", "B"]', "PLW1510"),
+    ('["E", "F", "B904"]', "B, PLW1510"),
+], ids=["only-e4", "no-plw1510", "one-b-rule"])
+def test_a_ruff_select_that_drops_a_named_rule_family_is_an_error(monkeypatch, tmp_path, select, missing):
+    # Failed before its fix: any non-empty list passed, so the rule set could be cut down without an error.
+    errors = gates(monkeypatch, tree(tmp_path, f"[tool.ruff.lint]\nselect = {select}\n" + MYPY))
+    assert errors == [f"pyproject.toml: [tool.ruff.lint] select leaves out {missing}; CI checks at least "
+                      "E4, E7, E9, F, B and PLW1510 (docs/research/06-build-review.md)"]
+
+
+@pytest.mark.parametrize("select", ['["E", "F", "B", "PLW"]', '["ALL"]', '["E4", "E7", "E9", "F", "B", "PLW1510", "UP"]'],
+                         ids=["broader-prefixes", "all", "more-rules"])
+def test_a_ruff_select_that_covers_every_named_family_passes(monkeypatch, tmp_path, select):
+    # Pins behavior: a selector covers every rule code it is a prefix of, as ruff reads it.
+    assert gates(monkeypatch, tree(tmp_path, f"[tool.ruff.lint]\nselect = {select}\n" + MYPY)) == []
 
 
 # Each test below failed before its fix: pyproject.toml had no [tool.mypy] table, and no check read one.
@@ -91,7 +110,29 @@ def test_a_security_module_left_out_of_the_mypy_gate_is_an_error(monkeypatch, tm
     (root / "src" / "knight" / "parsers").mkdir()
     (root / "src" / "knight" / "parsers" / "nmap.py").write_text("x = 1\n")
     gitrepo.stage(root, "src/knight/parsers/nmap.py")
-    assert [e for e in gates(monkeypatch, root) if "src/knight/parsers," in e]
+    assert gates(monkeypatch, root) == [
+        "pyproject.toml: [tool.mypy] files leaves out src/knight/evidence.py, a security module; "
+        "add it so mypy holds it to strict typing (docs/research/06-build-review.md)",
+        "pyproject.toml: [tool.mypy] files leaves out src/knight/parsers, a security module; "
+        "add it so mypy holds it to strict typing (docs/research/06-build-review.md)",
+    ]
+
+
+@pytest.mark.parametrize("files, left_out", [
+    ('["src/knight/records.py", "src/knight/parsers/"]', []),
+    ('["./src/knight/records.py", "./src/knight/parsers"]', []),
+    ('["src/knight/records.py/", "src/knight/parsers//"]', []),
+    ('["/src/knight/records.py", "src/knight/parsers"]', ["src/knight/records.py"]),
+    ('["src/knight/records.py", "src/knight/parsers/nmap.py"]', ["src/knight/parsers"]),
+], ids=["folder-trailing-slash", "leading-dot-slash", "trailing-slashes", "absolute-path", "one-file-of-the-folder"])
+def test_a_mypy_files_entry_is_read_as_the_path_mypy_reads(monkeypatch, tmp_path, files, left_out):
+    # Failed before its fix: a module written with a leading ./ was reported as left out, though mypy checks it.
+    mypy = MYPY.replace('files = ["src/knight/records.py"]', f"files = {files}")
+    root = tree(tmp_path, RUFF + mypy, ("src/knight/records.py", "src/knight/parsers/nmap.py"))
+    assert gates(monkeypatch, root) == [
+        f"pyproject.toml: [tool.mypy] files leaves out {path}, a security module; "
+        "add it so mypy holds it to strict typing (docs/research/06-build-review.md)" for path in left_out
+    ]
 
 
 @pytest.mark.parametrize("mypy, wanted", [
