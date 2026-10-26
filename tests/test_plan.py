@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 import livelab
-from knight import audit, cli, graph, parse, paths, plan, profile, run, scope
+from knight import audit, cli, decision, graph, parse, paths, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -376,6 +376,30 @@ def test_check_needs_no_live_state(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     shutil.rmtree(home)
     assert plan.check(doc, keys[1]) == []
+
+
+@pytest.mark.parametrize("kind", decision.NO_FACT)
+def test_no_fact_entries_never_make_a_plan_stale(home, tmp_path, keys, kind):
+    # Failed before its fix: plan check counted every entry but plan records and advisor calls, while the
+    # claim counted only those outside decision.NO_FACT, so a plan could be current for one and stale for the other.
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    audit.append("lab-001", kind, {})
+    chained = plan.against_chain(doc)
+    assert chained["problems"] == [] and chained["behind"] == 0
+    (line,) = chained["newer"]
+    assert line.startswith(f"entry 1: {kind} ")
+    if kind not in ("plan", *plan.ADVISOR_ENTRIES):
+        assert line.endswith("(changes no fact)")
+
+
+def test_plan_check_counts_entries_that_change_a_fact(home, tmp_path, keys):
+    scan("top100")
+    doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
+    audit.append("lab-001", "credential_revoke", {"run_id": "r1"})
+    audit.append("lab-001", "authorization_check", {})
+    chained = plan.against_chain(doc)
+    assert chained["behind"] == 1 and chained["newer"][1].endswith("(changes no fact)")
 
 
 def mutated(doc, change):

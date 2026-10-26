@@ -137,12 +137,12 @@ def test_a_plan_head_that_is_not_in_the_chain_is_refused(home):
     audit.append("lab-001", "note", {})
     entries = audit.read("lab-001")
     with pytest.raises(decision.DecisionError, match="not in this audit chain"):
-        decision._moved(entries, {"seq": 0, "hash": "0" * 64})
+        decision.moved(entries, {"seq": 0, "hash": "0" * 64})
     with pytest.raises(decision.DecisionError, match="not in this audit chain"):
-        decision._moved(entries, {"seq": 5, "hash": entries[0]["hash"]})
+        decision.moved(entries, {"seq": 5, "hash": entries[0]["hash"]})
     with pytest.raises(decision.DecisionError, match="sequence number"):
-        decision._moved(entries, {"seq": "0"})
-    assert decision._moved(entries, {"seq": 0, "hash": entries[0]["hash"]}) == []
+        decision.moved(entries, {"seq": "0"})
+    assert decision.moved(entries, {"seq": 0, "hash": entries[0]["hash"]}) == []
 
 
 # --- claiming planned calls -----------------------------------------------------------
@@ -481,7 +481,7 @@ def test_only_a_plan_entry_can_vouch_for_a_plan(home, tmp_path, keys):
 def test_a_negative_chain_head_is_refused(home):
     audit.append("lab-001", "halt", {})
     with pytest.raises(decision.DecisionError, match="sequence number"):
-        decision._moved(audit.read("lab-001"), {"seq": -3, "hash": "x"})
+        decision.moved(audit.read("lab-001"), {"seq": -3, "hash": "x"})
 
 
 def test_inputs_compare_as_json(home, tmp_path, keys, capsys):
@@ -584,6 +584,24 @@ def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_d
     assert f"claimed work is still running (entry 1); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
 
 
+def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_path, keys, capsys):
+    # Failed before its fix: a call entry closed its claim even when it said a container of the call may
+    # still run, so a new plan could fire the same job again while the first container ran.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    claimed = decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]), daemon=DAEMON)
+    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": claimed["data"]["plan_entry"]}})
+    assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [claimed["seq"]]
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    assert f"claimed work is still running (entry {claimed['seq']})" in capsys.readouterr().err
+    # A halt that did not reach the claim's daemon leaves it open; one that did closes it.
+    audit.append("lab-001", "halt", {"halted": True, "daemons": [{"name": "test", "host": DAEMON["host"], "reached": False, "id": None}]})
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
+    capsys.readouterr()
+    audit.append("lab-001", "halt", {"halted": True, "daemons": [{"name": "test", "host": DAEMON["host"], "reached": True, "id": DAEMON["id"]}]})
+    assert decision.open_claims(audit.read("lab-001")) == []
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
+
+
 def test_a_call_started_entry_is_its_own_plans_work(home, tmp_path, keys, capsys):
     # A batch's own call starts are the plan's work, like its claims and its calls: counted as new facts, the first
     # start would make the plan stale for every later rank of the same batch.
@@ -648,17 +666,17 @@ def _chain(*specs):
 def test_a_call_from_an_older_record_of_the_same_plan_is_stale(home):
     entries = _chain(("plan", {"sha256": "a" * 64}), ("plan", {"sha256": "a" * 64}), ("call", {"status": "done", "plan": {"sha256": "a" * 64, "rank": 1, "entry": 0}}))
     head = {"seq": 0, "hash": entries[0]["hash"]}
-    assert [e["seq"] for e in decision._moved(entries, head, entries[1])] == [2]
+    assert [e["seq"] for e in decision.moved(entries, head, entries[1])] == [2]
 
 
 def test_only_refused_calls_naming_the_plan_are_exempt(home):
     entries = _chain(("plan", {"sha256": "a" * 64}), ("call", {"status": "done", "plan": {"sha256": "a" * 64, "rank": 1}}), ("call", {"status": "refused", "plan": {"sha256": "a" * 64, "rank": 1}}), ("approval_spent", {"plan": {"sha256": "a" * 64, "rank": 1, "entry": 0}}))
-    assert [e["seq"] for e in decision._moved(entries, None, entries[0])] == [1]
+    assert [e["seq"] for e in decision.moved(entries, None, entries[0])] == [1]
 
 
 def test_passkey_bookkeeping_does_not_make_a_plan_stale(home):
     entries = _chain(("plan", {"sha256": "a" * 64}), ("approver_added", {}), ("passkey_policy", {}), ("passkey_policy_changed", {}), ("passkey_fresh_engagement", {}), ("passkey_pin_moved", {}), ("passkey_pin_dropped", {}), ("halt", {}))
-    assert [e["kind"] for e in decision._moved(entries, None, entries[0])] == ["halt"]
+    assert [e["kind"] for e in decision.moved(entries, None, entries[0])] == ["halt"]
 
 @pytest.mark.parametrize("field", ["scope_sha256", "selected"])
 def test_records_that_disagree_on_any_field_refuse(home, tmp_path, keys, capsys, field):

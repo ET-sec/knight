@@ -840,7 +840,7 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     entries = audit.read("lab-001")
     (spent,) = [e for e in entries if e["kind"] == "approval_spent"]
     assert spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
-    assert decision._moved(entries, None, entries[0]) == []
+    assert decision.moved(entries, None, entries[0]) == []
 
 
 def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker, capsys):

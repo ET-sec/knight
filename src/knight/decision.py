@@ -20,11 +20,15 @@ record. The claim is refused when:
 - the call differs from the plan's candidate at that rank in lane, tool,
   profile, target or inputs (compared as JSON);
 - the scope the call runs under is not the scope the plan was made from;
-- the plan is stale: after the plan's head, an entry landed that is not a
-  plan record, a credential issue or renewal, or this plan record's own work
-  (its claims, the call starts, calls and approval spends that name it, and
-  refused calls that name the plan). Another run's work, a halt, a resume,
-  a revoked credential or a stopped lane makes the plan stale;
+- the plan is stale: after the plan's head, an entry landed whose kind is
+  not in `NO_FACT` (plan records, advisor calls, credential issues and
+  renewals, passkey bookkeeping, the owner's proof checks, acknowledged
+  pauses) and that is not this plan record's own work (its claims, the call
+  starts, calls and approval spends that name it, and refused calls that
+  name the plan). `moved` is that one definition; plan check and the
+  estimate count with it too, without the own work exemption. Another
+  run's work, a halt, a resume, a revoked credential or a stopped lane
+  makes the plan stale;
 - that rank was already claimed under the same plan record, by any run, or
   is still running under an older record of the same plan.
 
@@ -47,7 +51,8 @@ PLAN = "plan"
 CLAIM = "plan_claim"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_RANK = 1_000_000
-# Entries that change no fact a plan was made from, whoever wrote them. An advisor call is spent while
+# Entries that change no fact a plan was made from, whoever wrote them: the one list, read by `moved` for a
+# claim, for recording a plan and for plan check and the estimate. An advisor call is spent while
 # planning and adds no fact. An owner's proof check and a
 # security.txt read are written while planning and before a call starts, so counting them would make every
 # plan stale; a revocation does count. A waiver for a flagged tool image (images.WAIVER) is applied while a call's
@@ -79,19 +84,20 @@ def _same(a: Any, b: Any) -> bool:
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
-def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Entries after the plan's head that change what the plan was made from.
+def moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Entries after the plan's head that change what the plan was made from: the one definition of stale.
 
-    With `own`, the plan record a claim is checked against, the plan's own
-    work does not count: its claims and the call starts, calls and approval
-    spends that name that record, and refused calls that name the plan, which
-    change no fact. A run id proves nothing here, because the operator
+    `entries` is the whole chain, since the head is checked against it. A
+    `NO_FACT` kind never counts. With `own`, the plan record a claim is
+    checked against, the plan's own work does not count: its claims and the
+    call starts, calls and approval spends that name that record, and refused
+    calls that name the plan, which change no fact. A run id proves nothing here, because the operator
     chooses it.
     """
     start = _head_seq(head) + 1
     if start > len(entries) or (start > 0 and {"seq": entries[start - 1]["seq"], "hash": entries[start - 1]["hash"]} != head):
         raise DecisionError("the plan's chain head is not in this audit chain")
-    moved = []
+    found = []
     for e in entries[start:]:
         kind = e.get("kind")
         data = e.get("data") if isinstance(e.get("data"), dict) else {}
@@ -106,15 +112,18 @@ def _moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None 
                 continue
             if kind == "call" and data.get("status") == "refused" and ref.get("sha256") == own["data"].get("sha256"):
                 continue
-        moved.append(e)
-    return moved
+        found.append(e)
+    return found
 
 
 def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
     """Claims whose job may still be running: no call has finished them and no halt has reached them since.
 
-    A halt kills every container of the engagement on each daemon it
-    reaches, so it closes the claims whose recorded daemon id it reached,
+    A call entry that says a container of the call may still run
+    (`unstopped`) leaves its claim open, as it leaves its call start open
+    (audit.open_starts), so planning stays refused until a halt reaches
+    that daemon. A halt kills every container of the engagement on each
+    daemon it reaches, so it closes the claims whose recorded daemon id it reached,
     and every claim when it or the claim predates daemon records (audit.py).
     A claim on a daemon the halt did not reach stays open, so planning stays
     refused until a later halt reaches it; one whose daemon was replaced
@@ -135,7 +144,7 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
             claimed = key(data.get("plan_entry"), data.get("rank"))
             if claimed is not None:
                 open_[claimed] = e
-        elif kind == "call" and "entry" in ref:
+        elif kind == "call" and "entry" in ref and data.get("unstopped") is not True:
             finished = key(ref.get("entry"), ref.get("rank"))
             if finished is not None:
                 open_.pop(finished, None)
@@ -196,11 +205,11 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
             at = f" ({recorded['name']} at {recorded['host']})" if isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host")) else ""
             return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
         try:
-            moved = _moved(entries, head)
+            later = moved(entries, head)
         except DecisionError as exc:
             return str(exc)
-        if moved:
-            return f"the audit chain moved while planning (entry {moved[0]['seq']}: {moved[0].get('kind')}); plan again"
+        if later:
+            return f"the audit chain moved while planning (entry {later[0]['seq']}: {later[0].get('kind')}); plan again"
         return None
 
     try:
@@ -240,11 +249,11 @@ def current_record(entries: list[dict[str, Any]], sha: str, scope_sha: str) -> t
     if data.get("scope_sha256") != scope_sha:
         return None, f"plan {sha[:12]} was made from another scope; plan again under this one"
     try:
-        moved = _moved(entries, data.get("chain_head"), entry)
+        later = moved(entries, data.get("chain_head"), entry)
     except DecisionError as exc:
         return None, str(exc)
-    if moved:
-        first = moved[0]
+    if later:
+        first = later[0]
         return None, f"plan {sha[:12]} is stale: entry {first['seq']} ({first.get('kind')}) landed after it was made; plan again"
     return entry, None
 

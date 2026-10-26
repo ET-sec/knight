@@ -50,7 +50,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import audit, authorize, gate, graph, paths, profile, run, scope
+from knight import audit, authorize, decision, gate, graph, paths, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -935,8 +935,9 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
     """Rebuild the plan's graph and jobs done from the local audit chain at its recorded head.
 
     Returns the problems found and `behind`, the number of chain entries
-    written after the plan was made, other than plan records: a plan that
-    reproduces can still be stale. None when this machine holds no audit chain for the engagement.
+    written after the plan was made that change a fact, counted by
+    `decision.moved`, the definition a claim uses: a plan that reproduces can
+    still be stale. None when this machine holds no audit chain for the engagement.
     Only call this on a plan that passed `check`.
     """
     engagement, recorded = doc["engagement"], doc["recorded"]
@@ -958,8 +959,8 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         return {"problems": [f"the audit chain cannot vouch for the plan's inputs: {exc}"], "behind": 0, "newer": []}
     if head is None:
         if recorded["graph"]["nodes"] or recorded["graph"]["edges"] or recorded["done"] or recorded["failed"]:
-            return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": _moved(entries), "newer": []}
-        return {"problems": _advisor_chain(entries, recorded), "behind": _moved(entries), "newer": _newer(entries)}
+            return {"problems": ["the plan records facts but no audit chain entry they came from"], "behind": len(decision.moved(entries, None)), "newer": []}
+        return {"problems": _advisor_chain(entries, recorded), "behind": len(decision.moved(entries, None)), "newer": _newer(entries)}
     if not isinstance(head, dict) or type(head.get("seq")) is not int:
         return {"problems": ["the plan's chain head is not a sequence number and hash"], "behind": 0, "newer": []}
     try:
@@ -975,8 +976,16 @@ def against_chain(doc: dict[str, Any]) -> dict[str, Any] | None:
         problems.append("the recorded jobs done differ from those the audit chain gives at the plan's head")
     if g["failed"] != recorded["failed"]:
         problems.append("the recorded failed crawls differ from those the audit chain gives at the plan's head")
+    try:
+        # The whole chain and the head: moved checks the head against the chain before it counts.
+        behind = len(decision.moved(entries, head))
+    except decision.DecisionError as exc:
+        # A head the chain does not hold is a problem; the graph check above may have named it already.
+        behind = 0
+        if not problems:
+            problems.append(str(exc))
     newer = entries[head["seq"] + 1 :]
-    return {"problems": problems + _advisor_chain(entries, recorded), "behind": _moved(newer), "newer": _newer(newer)}
+    return {"problems": problems + _advisor_chain(entries, recorded), "behind": behind, "newer": _newer(newer)}
 
 
 def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> list[str]:
@@ -1019,13 +1028,8 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     return []
 
 
-def _moved(entries: list[dict[str, Any]]) -> int:
-    """How many entries change what a plan was made from. Recording a plan or an advisor call changes nothing, so those do not count."""
-    return sum(e.get("kind") not in ("plan", *ADVISOR_ENTRIES) for e in entries)
-
-
 def _newer(entries: list[dict[str, Any]]) -> list[str]:
-    """One line per audit chain entry written after the plan was made."""
+    """One line per audit chain entry written after the plan was made, each `decision.NO_FACT` kind marked as such."""
     lines = []
     for e in entries:
         d = e.get("data") if isinstance(e.get("data"), dict) else {}
@@ -1033,6 +1037,8 @@ def _newer(entries: list[dict[str, Any]]) -> list[str]:
             what = f"{str(d.get('sha256'))[:12]} (recording a plan changes nothing)"
         elif e.get("kind") in ADVISOR_ENTRIES:
             what = f"{d.get('provider') or d.get('status') or ''} (an advisor call changes no fact)".strip()
+        elif e.get("kind") in decision.NO_FACT:
+            what = "(changes no fact)"
         elif e.get("kind") == "plan_claim":
             what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
         else:

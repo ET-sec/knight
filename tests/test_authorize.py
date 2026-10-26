@@ -1214,6 +1214,31 @@ def test_planning_in_letter_mode_checks_the_owners_proof_first(lab):
     assert plan.preflight(doc, verified, World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)).prover())["candidates_allowed"] == 1
 
 
+@needs_opa
+def test_a_plan_made_in_letter_mode_is_current_right_after(lab, world_cli, monkeypatch, capsys):
+    # Failed before its fix: planning checks the owner's proof after it takes the chain head, and plan check
+    # counted that authorization_check entry as a new fact, so a plan made in letter mode was stale on arrival.
+    from knight import estimate, plan
+
+    verified, pub, sc = lab
+    world_cli(World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,)))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return f.NOW
+
+    # The plan's window check reads the real time; the scope's window holds the World's.
+    monkeypatch.setattr(plan, "datetime", Clock)
+    path = pub.parent / "scope.yaml"
+    assert cli.main(["plan", "eng-1", "--scope", str(path), "--pub", str(pub)]) == 0
+    record = Path(capsys.readouterr().out.strip().splitlines()[-1].removeprefix("record: "))
+    assert "authorization_check" in [e["kind"] for e in audit.read("eng-1")]
+    assert cli.main(["plan", "--check", str(record), "--pub", str(pub)]) == 0
+    assert "stale" not in capsys.readouterr().out
+    estimate.estimate(json.loads(record.read_text()), pub)
+
+
 # --- living beside passkeys (decision 0013) -------------------------------------------------
 
 
