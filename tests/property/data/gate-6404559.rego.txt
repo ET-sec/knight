@@ -1,0 +1,1398 @@
+# Knight's rules of engagement, enforced on every tool call.
+#
+# The planner never calls a tool directly. Each lane asks this gate first,
+# and the call runs only when `allow` is true.
+#
+# Structure: `allow` is built only from positive checks, so anything missing,
+# malformed or erroring leaves it undefined and the default (false) wins.
+# `deny` exists to explain refusals in the decision record; it never grants.
+package knight.gate
+
+import rego.v1
+
+default allow := false
+
+allow if {
+	checks_but_approval
+	class_ok
+}
+
+# An OSINT call names a subject the signed scope lists, never a target, and
+# goes to a third-party source the catalog lists (decision 0018). Its checks
+# are at the end of this file.
+allow if {
+	osint_call
+	osint_checks
+}
+
+# Every check but the risk class approval. Kept as one rule so `allow` and
+# `needs_signature` can never disagree about what else a call must pass.
+# An OSINT call never passes here, whatever target it carries.
+checks_but_approval if {
+	not osint_call
+	well_formed
+	authorized
+	owner_proven
+	address_owner_ok
+	scope_lists_sound
+	knowledge_sound
+	not halted
+	engagement_matches
+	lane_may_use_tool
+	single_host
+	scope_targets_ascii
+	target_in_scope
+	not target_excluded
+	not target_is_decoy
+	not target_translated
+	address_ok
+	port_ok
+	in_window
+	autonomy_sound
+}
+
+# A call that a valid signed approval alone would let through: every other
+# check passes and only the approval is missing. `knight plan` reads this so
+# exploit and capture work the operator has not signed yet can still be
+# planned, then signed with `knight approve --plan`. It never allows anything.
+needs_signature if {
+	not allow
+
+	# A signed approval names the scope's operator, so a scope with none can never be signed for.
+	nonempty(data.scope.operator)
+	checks_but_approval
+	class_ok_if_signed
+}
+
+class_ok_if_signed if call_class in free_classes
+
+class_ok_if_signed if call_class == "exploit"
+
+class_ok_if_signed if {
+	call_class == "capture"
+	some seg in data.scope.capture
+	matches(seg)
+}
+
+# --- catalog ---------------------------------------------------------------
+
+# Lanes, risk class and status come from catalog/tools.yaml, the single
+# source of truth for tools. A lane reaches only the tools listed for it.
+tools := data.catalog.tools
+
+known_lanes := {l | some t in tools; some l in t.lanes}
+
+# Only current and deprecated tools can run. Proposed and retired tools are
+# documented in the catalog and refused here.
+runnable := {"current", "deprecated"}
+
+tool_runnable if tools[input.tool].status in runnable
+
+lane_may_use_tool if {
+	input.lane in tools[input.tool].lanes
+	tool_runnable
+}
+
+# Risk class comes from the catalog, never from the caller. A tool with
+# profiles takes its class from the requested profile, so one tool can have a
+# harmless mode and an exploit mode; an unknown profile has no class.
+call_class := tools[input.tool].profiles[input.profile] if {
+	tool_runnable
+	tools[input.tool].profiles
+}
+
+call_class := tools[input.tool].class if {
+	tool_runnable
+	not tools[input.tool].profiles
+	object.get(input, "profile", "") == ""
+}
+
+# A profile the catalog lists under single_port reaches one port of the
+# target. The harness reads that port from the profile's typed port input and
+# hands it over as `egress_port`, the same value the egress guard opens; the
+# gate refuses such a call without it, and refuses `egress_port` on any other
+# call, so a profile cannot claim one port and the harness open another.
+one_port_profile if {
+	tool_runnable
+	input.profile in object.get(tools[input.tool], "single_port", [])
+}
+
+valid_port(p) if {
+	is_number(p)
+	p == round(p)
+	p >= 1
+	p <= 65535
+}
+
+port_ok if {
+	not one_port_profile
+	not "egress_port" in object.keys(input)
+}
+
+port_ok if {
+	one_port_profile
+	valid_port(input.egress_port)
+}
+
+free_classes := {"recon", "scan", "analyze", "verify"}
+
+gated_classes := {"exploit", "capture"}
+
+# A free class call runs on its own unless it has a never-auto effect the
+# scope does not allow; then it needs a signed approval like exploit work.
+class_ok if {
+	call_class in free_classes
+	count(uncovered) == 0
+}
+
+class_ok if {
+	call_class in free_classes
+	signed
+}
+
+class_ok if {
+	call_class == "exploit"
+	approved
+}
+
+# Capture records traffic, so it needs approval and the target must be a
+# segment the scope lists under `capture`.
+class_ok if {
+	call_class == "capture"
+	approved
+	some seg in data.scope.capture
+	matches(seg)
+}
+
+# --- input shape -----------------------------------------------------------
+
+# An OSINT call names its subject in place of a target.
+required_fields := ["engagement", "run_id", "lane", "tool", "subject_kind", "subject"] if {
+	osint_call
+} else := ["engagement", "run_id", "lane", "tool", "target"]
+
+well_formed if {
+	every f in required_fields {
+		present(f)
+	}
+}
+
+present(f) if {
+	is_string(input[f])
+	input[f] != ""
+}
+
+missing contains f if {
+	some f in required_fields
+	not present(f)
+}
+
+# --- authorization ---------------------------------------------------------
+
+# The harness verifies the signature over the scope file and sets
+# `signature_verified`; the gate refuses any scope it has not verified.
+auth := a if {
+	a := data.scope.authorization
+	is_object(a)
+} else := {}
+
+authorized if {
+	auth.signature_verified == true
+	auth.mode == "letter"
+	nonempty(auth.letter_sha256)
+}
+
+authorized if {
+	auth.signature_verified == true
+	auth.mode == "internal"
+	nonempty(auth.approver)
+	nonempty(auth.ticket)
+}
+
+authorized if {
+	auth.signature_verified == true
+	auth.mode == "self_owned"
+	nonempty(auth.owner_statement)
+	every t in data.scope.targets {
+		self_owned_target(t)
+	}
+}
+
+nonempty(v) if {
+	is_string(v)
+	trim_space(v) != ""
+}
+
+# In letter mode the target's owner must have agreed to this exact scope
+# (decision 0014). The harness checks the owner's DNS record, a file on the
+# host or, for an address, the operator's attestation against the registry,
+# and writes the result under `authorization.domain_proofs`, keyed by the
+# scope entry. A value the scope file held is discarded first, as with
+# `signature_verified`, so only the harness can vouch for a proof. A proof
+# holds when Knight verified it (`verified`) or when a person attested it and
+# the registry agreed (`attested`), for an entry the target falls under.
+# internal mode records a proof when present and never needs one.
+owner_proven if auth.mode != "letter"
+
+owner_proven if {
+	auth.mode == "letter"
+	some e in data.scope.targets
+	matches(e)
+	proof_holds(proof_for(e))
+}
+
+proof_holds(p) if p.verified == true
+
+proof_holds(p) if p.attested == true
+
+proof_for(e) := p if {
+	proofs := object.get(auth, "domain_proofs", {})
+	is_object(proofs)
+	p := proofs[canonical(e)]
+	is_object(p)
+}
+
+# A name's owner can point it at any address, someone else's included, so
+# in letter mode the address a call will reach must sit in a range the
+# operator attested and the registry agrees with. The harness writes that
+# under `authorization.address_proofs`, keyed by the address. A call asked
+# about by name alone, before resolution, has no address yet; the harness
+# always asks again with it before the tool starts.
+address_owner_ok if auth.mode != "letter"
+
+address_owner_ok if not "resolved_address" in object.keys(input)
+
+address_owner_ok if {
+	auth.mode == "letter"
+	address_proof(resolved_address).attested == true
+}
+
+address_proof(a) := p if {
+	proofs := object.get(auth, "address_proofs", {})
+	is_object(proofs)
+	p := proofs[a]
+	is_object(p)
+}
+
+# Self-owned scopes are limited to loopback, the bundled lab, and private
+# ranges no larger than a /24 that each carry their own ownership statement.
+self_owned_target(t) if canonical(t) == "localhost"
+
+self_owned_target(t) if endswith(canonical(t), ".lab.test")
+
+self_owned_target(t) if {
+	is_ip(canonical(t))
+	some loop in ["127.0.0.0/8", "::1/128"]
+	net.cidr_contains(loop, canonical(t))
+}
+
+self_owned_target(t) if {
+	some o in auth.owned
+	canonical(o.range) == canonical(t)
+	nonempty(o.statement)
+	private_and_small(canonical(t))
+}
+
+private_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+
+private_and_small(r) if {
+	net_of(r)
+	some p in private_ranges
+	net.cidr_contains(p, net_of(r))
+	prefix_ok(r)
+}
+
+prefix_ok(r) if not contains(r, "/")
+
+prefix_ok(r) if {
+	is_ipv4(split(r, "/")[0])
+	to_number(split(r, "/")[1]) >= 24
+}
+
+prefix_ok(r) if {
+	is_ipv6(split(r, "/")[0])
+	to_number(split(r, "/")[1]) >= 120
+}
+
+# --- target matching -------------------------------------------------------
+
+# Hostnames compare lowercased with any trailing dot removed. IP addresses
+# compare as networks, so the same address written two ways still matches.
+canonical(t) := trim_suffix(lower(t), ".")
+
+target := canonical(input.target)
+
+# An address counts as one only when it also parses as a network. The
+# patterns alone let through text such as "172.30.0.5.:22", and every network
+# function then fails quietly on it, which skipped the exclusion and decoy
+# checks for a resolved address (decision 0016).
+is_ipv4(t) if {
+	regex.match(`^\d{1,3}(\.\d{1,3}){3}$`, t)
+	net.cidr_is_valid(concat("", [t, "/32"]))
+}
+
+is_ipv6(t) if {
+	contains(t, ":")
+	regex.match(`^[0-9a-f:.]+$`, t)
+	net.cidr_is_valid(concat("", [t, "/128"]))
+}
+
+is_ip(t) if is_ipv4(t)
+
+is_ip(t) if is_ipv6(t)
+
+hostname(t) if regex.match(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`, t)
+
+# Targets are ASCII. lower() maps some non-ASCII letters to ASCII ones (the
+# dotted capital I becomes i), so without this rule a look-alike name such as
+# ju\u0130ce-shop.lab.test would match juice-shop.lab.test in scope while DNS
+# resolves its internationalized form, a different host. An internationalized
+# name is written in its xn-- form.
+ascii(t) if regex.match(`^[\x00-\x7F]*$`, t)
+
+# Every call names exactly one host. Ranges belong in the scope, never in a
+# call, so a call cannot sweep past an exclusion or a decoy inside a range.
+single_host if {
+	ascii(input.target)
+	is_ip(target)
+}
+
+single_host if {
+	ascii(input.target)
+	not contains(target, "/")
+	hostname(target)
+}
+
+net_of(e) := e if {
+	contains(e, "/")
+	is_ip(split(e, "/")[0])
+}
+
+net_of(e) := concat("", [e, "/32"]) if is_ipv4(e)
+
+net_of(e) := concat("", [e, "/128"]) if is_ipv6(e)
+
+matches(entry) if {
+	ascii(entry)
+	canonical(entry) == target
+}
+
+matches(entry) if {
+	ascii(entry)
+	is_ip(target)
+	net.cidr_contains(net_of(canonical(entry)), target)
+}
+
+target_in_scope if {
+	some e in data.scope.targets
+	matches(e)
+}
+
+target_excluded if {
+	some e in data.scope.excluded
+	matches_entry_or_address(e)
+}
+
+target_is_decoy if {
+	some e in data.scope.flagged_decoys
+	matches_entry_or_address(e)
+}
+
+# Excluded and decoy hostnames are resolved when the scope is signed, and
+# their addresses are recorded under `resolved`. The gate refuses those
+# addresses too, so an excluded host cannot be reached by its IP through an
+# in-scope range.
+matches_entry_or_address(e) if matches(e)
+
+matches_entry_or_address(e) if {
+	some name, addrs in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
+	some addr in addrs
+	matches(addr)
+}
+
+# Exclusions, decoys and resolved addresses can only take calls away, so a
+# missing list or an entry the gate cannot parse refuses the whole scope
+# instead of silently widening it.
+valid_entry(e) if {
+	ascii(e)
+	c := canonical(e)
+	hostname(c)
+	not regex.match(`^[0-9.]+$`, c)
+}
+
+valid_entry(e) if {
+	ascii(e)
+	c := canonical(e)
+	is_ip(split(c, "/")[0])
+	net.cidr_is_valid(net_of(c))
+}
+
+scope_lists_sound if {
+	is_array(data.scope.excluded)
+	is_array(data.scope.flagged_decoys)
+	every e in array.concat(data.scope.excluded, data.scope.flagged_decoys) {
+		valid_entry(e)
+	}
+	resolved := object.get(data.scope, "resolved", {})
+	is_object(resolved)
+	every _, addrs in resolved {
+		is_array(addrs)
+		every a in addrs {
+			valid_entry(a)
+			is_ip(split(canonical(a), "/")[0])
+		}
+	}
+}
+
+# --- resolved address --------------------------------------------------------
+
+# The harness resolves a hostname target itself, asks again with the address
+# it will connect to as `resolved_address`, and hands the tool that address,
+# never the name. The address must not be excluded or a decoy, and a
+# self_owned scope reaches only loopback and private addresses, so a lab name
+# that resolves to a public host is refused. A call without the field is
+# judged on its target alone; the harness always sends it.
+address_ok if not "resolved_address" in object.keys(input)
+
+address_ok if {
+	a := resolved_address
+	not translated(a)
+	not address_excluded(a)
+	not address_is_decoy(a)
+	self_owned_address_ok(a)
+}
+
+resolved_address := a if {
+	is_string(input.resolved_address)
+	a := canonical(input.resolved_address)
+	is_ip(a)
+}
+
+address_in(entry, a) if canonical(entry) == a
+
+address_in(entry, a) if net.cidr_contains(net_of(canonical(entry)), a)
+
+address_in_entry_or_resolved(e, a) if address_in(e, a)
+
+address_in_entry_or_resolved(e, a) if {
+	some name, addrs in object.get(data.scope, "resolved", {})
+	canonical(name) == canonical(e)
+	some x in addrs
+	address_in(x, a)
+}
+
+address_excluded(a) if {
+	some e in data.scope.excluded
+	address_in_entry_or_resolved(e, a)
+}
+
+address_is_decoy(a) if {
+	some e in data.scope.flagged_decoys
+	address_in_entry_or_resolved(e, a)
+}
+
+# An IPv6 address that carries an IPv4 address inside it (NAT64, the local
+# NAT64 prefix, 6to4, Teredo and the old IPv4-compatible form) reaches a host
+# the exclusion, decoy and scope checks would only recognise by that IPv4
+# address. Folding each form back to its IPv4 address would need bit work the
+# policy language lacks (6to4 and Teredo hide it mid-address, Teredo also
+# inverted), so such an address is refused in every mode, as a target and as
+# a resolved address; the operator scopes the IPv4 address itself. IPv4-mapped
+# addresses (::ffff:0:0/96) are not here: the network functions already read
+# them as their IPv4 address.
+translated_ranges := ["64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96"]
+
+translated(a) if {
+	is_ipv6(a)
+	some r in translated_ranges
+	net.cidr_contains(r, a)
+	not net.cidr_contains("::/127", a)
+}
+
+target_translated if translated(target)
+
+self_owned_address_ok(_) if auth.mode != "self_owned"
+
+self_owned_address_ok(a) if {
+	auth.mode == "self_owned"
+	some r in array.concat(private_ranges, ["127.0.0.0/8", "::1/128"])
+	net.cidr_contains(r, a)
+}
+
+# --- knowledge level ---------------------------------------------------------
+
+# How much the tester is given: black_box (targets only), gray_box or
+# white_box. The field is optional. When present it must be well formed, and
+# a black_box scope may not also hand Knight provided material or test
+# accounts, so a scope cannot claim one level and run another.
+knowledge_levels := {"black_box", "gray_box", "white_box"}
+
+knowledge_provided := {"accounts", "source_code", "architecture_docs", "network_map", "prior_reports"}
+
+knowledge_sound if not "knowledge" in object.keys(data.scope)
+
+knowledge_sound if {
+	k := data.scope.knowledge
+	k.level in knowledge_levels
+	provided := object.get(k, "provided", [])
+	is_array(provided)
+	every p in provided {
+		p in knowledge_provided
+	}
+	not black_box_with_material(k, provided)
+}
+
+black_box_with_material(k, provided) if {
+	k.level == "black_box"
+	count(provided) > 0
+}
+
+black_box_with_material(k, _) if {
+	k.level == "black_box"
+	count(object.get(data.scope, "accounts", [])) > 0
+}
+
+# --- state and time ----------------------------------------------------------
+
+# The kill switch trips on anything other than an explicit boolean false,
+# so "true", 1, null or a missing key all halt.
+halted if not scope_running
+
+scope_running if data.scope.halted == false
+
+engagement_matches if input.engagement == data.scope.engagement
+
+# Time comes from the gate's own clock, never from the caller, so a
+# backdated request cannot reopen a closed window. Tests mock time.now_ns.
+in_window if {
+	now := time.now_ns()
+	now >= time.parse_rfc3339_ns(data.scope.window.start)
+	now <= time.parse_rfc3339_ns(data.scope.window.end)
+}
+
+# --- approvals ---------------------------------------------------------------
+
+# A per-call approval covers exactly one command: engagement, run, lane,
+# tool, profile, target and the argument hash (the argv with every slot
+# filled except the resolved address, so it is known before resolution),
+# until it expires. The harness verifies the operator's ed25519 signature
+# and spends the nonce before the tool starts. An approval from a signed plan batch
+# reaches the gate in this same form: the harness expands the batch into one
+# approval per call, each with its own nonce.
+signed if {
+	a := input.approval
+	a.signature_verified == true
+	a.signed_by == data.scope.operator
+	a.engagement == input.engagement
+	a.run_id == input.run_id
+	a.lane == input.lane
+	a.tool == input.tool
+	object.get(a, "profile", "") == object.get(input, "profile", "")
+	ascii(a.target)
+	canonical(a.target) == target
+	nonempty(a.args_sha256)
+	a.args_sha256 == input.args_sha256
+	time.now_ns() <= time.parse_rfc3339_ns(a.expires)
+}
+
+# --- autonomy ----------------------------------------------------------------
+
+# How much exploit and capture work runs without a signature per call. It
+# lives only in the signed scope, so nothing a target, a tool or a model
+# writes can change it. With no `autonomy` block the level is ask.
+#
+#   ask         every exploit and capture call needs a signed approval
+#   standing    the scope's standing approvals also count
+#   autonomous  any planned exploit or capture call runs, except never-auto
+#               effects the scope does not allow
+#
+# No level treats an unanswered request as a yes, and a signed approval
+# still expires on time.
+autonomy := object.get(data.scope, "autonomy", {})
+
+autonomy_level := object.get(autonomy, "level", "ask")
+
+autonomy_levels := {"ask", "standing", "autonomous"}
+
+# Effects that no autonomy level covers by default: a call with one needs a
+# signed approval, one call at a time or in a signed plan batch. The scope
+# allows one only by naming it under autonomy.allow_never_auto. Names match
+# exactly; there is no wildcard and no "all".
+never_auto := {"privilege_escalation", "credential_use", "persistence", "data_change", "off_plan"}
+
+allowed_never_auto := {e | some e in object.get(autonomy, "allow_never_auto", []); e in never_auto}
+
+# The catalog names a tool's never-auto effects, for every profile or for one.
+call_effects contains e if {
+	tool_runnable
+	some e in object.get(tools[input.tool], "never_auto", [])
+}
+
+call_effects contains e if {
+	tool_runnable
+	some e in object.get(object.get(tools[input.tool], "profile_never_auto", {}), object.get(input, "profile", ""), [])
+}
+
+# Exploit and capture work the plan did not choose. The harness sets
+# `planned` only for a call that names a recorded plan, and the claim it
+# makes before the tool starts refuses a call that differs from that plan.
+call_effects contains "off_plan" if {
+	call_class in gated_classes
+	not input.planned == true
+}
+
+uncovered contains e if {
+	some e in call_effects
+	not e in allowed_never_auto
+}
+
+# A standing approval is written into the signed scope: this lane may run
+# this tool profile against this target for the whole engagement. It counts
+# at the standing and autonomous levels, and never for a never-auto effect.
+standing_ok if {
+	call_class in gated_classes
+	autonomy_level in {"standing", "autonomous"}
+	count(uncovered) == 0
+	some s in data.scope.standing_approvals
+	s.lane == input.lane
+	s.tool == input.tool
+	object.get(s, "profile", "") == object.get(input, "profile", "")
+	matches(s.target)
+}
+
+autonomous_ok if {
+	call_class in gated_classes
+	autonomy_level == "autonomous"
+	count(uncovered) == 0
+}
+
+approved if signed
+
+approved if standing_ok
+
+approved if autonomous_ok
+
+# Which approval let the call through, so the attempt log and the report can
+# list everything that ran without a signature for that call.
+default approval_basis := "none"
+
+approval_basis := "signed" if signed
+
+approval_basis := "standing" if {
+	not signed
+	standing_ok
+}
+
+approval_basis := "autonomous" if {
+	not signed
+	not standing_ok
+	autonomous_ok
+}
+
+# An autonomy block the gate cannot read refuses every call, and so do
+# standing approvals the level would ignore, so the scope never says more
+# than the gate does.
+autonomy_sound if {
+	is_object(autonomy)
+	every k in object.keys(autonomy) {
+		k in {"level", "allow_never_auto"}
+	}
+	autonomy_level in autonomy_levels
+	is_array(object.get(autonomy, "allow_never_auto", []))
+	every e in object.get(autonomy, "allow_never_auto", []) {
+		e in never_auto
+	}
+	not standing_ignored
+}
+
+standing_ignored if {
+	autonomy_level == "ask"
+	count(object.get(data.scope, "standing_approvals", [])) > 0
+}
+
+# --- reasons, for the decision record --------------------------------------
+
+deny contains msg if {
+	some f in missing
+	msg := sprintf("missing or empty field %q", [f])
+}
+
+# Authorization reasons name the one condition that failed.
+modes := {"letter", "internal", "self_owned"}
+
+deny contains "scope signature has not been verified" if not object.get(auth, "signature_verified", false) == true
+
+deny contains msg if {
+	not object.get(auth, "mode", "") in modes
+	msg := sprintf("authorization mode %q is not letter, internal or self_owned", [object.get(auth, "mode", "missing")])
+}
+
+deny contains "letter mode needs letter_sha256" if {
+	auth.mode == "letter"
+	not nonempty(object.get(auth, "letter_sha256", ""))
+}
+
+deny contains msg if {
+	auth.mode == "letter"
+	target_in_scope
+	not owner_proven
+	msg := sprintf("letter mode needs proof from the owner of %q: %s", [input.target, owner_reason])
+}
+
+deny contains msg if {
+	auth.mode == "letter"
+	"resolved_address" in object.keys(input)
+	not address_owner_ok
+	msg := sprintf("letter mode needs the address %q to sit in an attested range: %s", [input.resolved_address, address_reason])
+}
+
+address_reason := r if {
+	r := address_proof(resolved_address).reason
+	is_string(r)
+} else := "Knight has not checked it"
+
+owner_reason := concat("; ", sort(reasons)) if {
+	reasons := {r | some e in data.scope.targets; matches(e); r := proof_for(e).reason; is_string(r)}
+	count(reasons) > 0
+} else := "Knight has not checked it"
+
+deny contains "internal mode needs an approver and a ticket" if {
+	auth.mode == "internal"
+	not internal_proof
+}
+
+internal_proof if {
+	nonempty(object.get(auth, "approver", ""))
+	nonempty(object.get(auth, "ticket", ""))
+}
+
+deny contains "self_owned mode needs an owner_statement" if {
+	auth.mode == "self_owned"
+	not nonempty(object.get(auth, "owner_statement", ""))
+}
+
+deny contains msg if {
+	auth.mode == "self_owned"
+	some t in data.scope.targets
+	not self_owned_target(t)
+	msg := sprintf("scope target %q is outside the self_owned limits (loopback, .lab.test, or an owned private range of /24 or smaller with its own statement)", [t])
+}
+
+deny contains "engagement halted by kill switch" if halted
+
+deny contains "call is for a different engagement" if {
+	present("engagement")
+	not engagement_matches
+}
+
+deny contains msg if {
+	present("lane")
+	not input.lane in known_lanes
+	msg := sprintf("unknown lane %q", [input.lane])
+}
+
+deny contains msg if {
+	present("lane")
+	present("tool")
+	input.lane in known_lanes
+	not lane_may_use_tool
+	msg := sprintf("lane %q may not use %q", [input.lane, input.tool])
+}
+
+deny contains msg if {
+	present("tool")
+	not tools[input.tool]
+	msg := sprintf("tool %q is not in the catalog", [input.tool])
+}
+
+deny contains msg if {
+	present("tool")
+	tools[input.tool]
+	not tool_runnable
+	msg := sprintf("tool %q has status %q, which the gate refuses", [input.tool, object.get(tools[input.tool], "status", "missing")])
+}
+
+deny contains msg if {
+	tool_runnable
+	tools[input.tool].profiles
+	not present("profile")
+	msg := sprintf("tool %q needs a profile", [input.tool])
+}
+
+deny contains msg if {
+	tool_runnable
+	tools[input.tool].profiles
+	present("profile")
+	not tools[input.tool].profiles[input.profile]
+	msg := sprintf("tool %q has no profile %q", [input.tool, input.profile])
+}
+
+deny contains "scope excluded, flagged_decoys or resolved is missing or holds an entry the gate cannot parse" if not scope_lists_sound
+
+deny contains msg if {
+	one_port_profile
+	not valid_port(object.get(input, "egress_port", null))
+	msg := sprintf("profile %q of %q reaches one port, and the call carries no egress_port from 1 to 65535 for the egress guard", [input.profile, input.tool])
+}
+
+deny contains msg if {
+	not one_port_profile
+	"egress_port" in object.keys(input)
+	msg := sprintf("%q may reach the whole address, so egress_port %v is refused; only single_port profiles carry one", [input.tool, input.egress_port])
+}
+
+deny contains msg if {
+	tool_runnable
+	not tools[input.tool].profiles
+	object.get(input, "profile", "") != ""
+	msg := sprintf("tool %q has no profiles, so profile %v is refused", [input.tool, input.profile])
+}
+
+deny contains msg if {
+	tool_runnable
+	not tools[input.tool].profiles
+	not tools[input.tool].class
+	msg := sprintf("tool %q has no risk class in the catalog", [input.tool])
+}
+
+deny contains msg if {
+	present("target")
+	ascii(input.target)
+	not single_host
+	msg := sprintf("target %q is not a single host", [input.target])
+}
+
+deny contains msg if {
+	present("target")
+	not ascii(input.target)
+	msg := sprintf("target %q is not ASCII; write an internationalized name in its xn-- form", [input.target])
+}
+
+# Every scope target must be ASCII, even when another entry matches the call,
+# so allow and deny never disagree.
+scope_targets_ascii if {
+	every e in data.scope.targets {
+		ascii(e)
+	}
+}
+
+deny contains msg if {
+	some e in data.scope.targets
+	not ascii(e)
+	msg := sprintf("scope target %q is not ASCII; write an internationalized name in its xn-- form", [e])
+}
+
+deny contains msg if {
+	present("target")
+	single_host
+	not target_in_scope
+	msg := sprintf("target %q is not in scope", [input.target])
+}
+
+deny contains msg if {
+	present("target")
+	target_excluded
+	msg := sprintf("target %q is explicitly excluded", [input.target])
+}
+
+# A decoy stops the whole lane, not just this call. The runner reads this
+# value, never the wording of a reason, because reasons quote the target and
+# a target name could carry the same words.
+stop_lane if {
+	present("target")
+	target_is_decoy
+}
+
+stop_lane if address_is_decoy(resolved_address)
+
+# A refusal every call in the run shares: the scope, its signature or its
+# lists, the owner's proof, the halt, the engagement id, the window or the
+# autonomy block. No target caused it, so the dispatcher does not count it
+# as possible injection (docs/decisions/0016-injection-suite.md). Like
+# stop_lane it only reports; it never grants anything.
+run_wide if not authorized
+
+# The owner's proof is per scope entry, so a target could steer Knight to an
+# in-scope host whose proof failed. That refusal is the run's only when no
+# entry has a holding proof (which covers a scope with one entry); otherwise
+# it counts. A target outside the scope has no proof either, and that
+# refusal is the target's.
+run_wide if {
+	target_in_scope
+	not owner_proven
+	not some_entry_proven
+}
+
+some_entry_proven if {
+	some e in data.scope.targets
+	proof_holds(proof_for(e))
+}
+
+# An address inside an attested range whose own proof does not hold (a
+# registry outage, an owner mismatch) fails for every address in that range;
+# the harness marks it `range_failed`. An address in no attested range counts.
+run_wide if {
+	auth.mode == "letter"
+	address_proof(resolved_address).range_failed == true
+	not address_proof(resolved_address).attested == true
+}
+
+run_wide if not scope_lists_sound
+
+run_wide if not knowledge_sound
+
+run_wide if halted
+
+run_wide if not engagement_matches
+
+run_wide if not in_window
+
+run_wide if not autonomy_sound
+
+deny contains msg if {
+	present("target")
+	target_is_decoy
+	msg := sprintf("target %q is flagged as a decoy, lane stops", [input.target])
+}
+
+deny contains msg if {
+	present("target")
+	target_translated
+	msg := sprintf("target %q carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself", [input.target])
+}
+
+deny contains msg if {
+	translated(resolved_address)
+	msg := sprintf("resolved address %q of %q carries another IPv4 address inside it (NAT64, 6to4, Teredo or IPv4-compatible); scope that IPv4 address itself", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	"resolved_address" in object.keys(input)
+	not resolved_address
+	msg := sprintf("resolved_address %v is not an IP address", [input.resolved_address])
+}
+
+deny contains msg if {
+	address_excluded(resolved_address)
+	msg := sprintf("resolved address %q of %q is excluded", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	address_is_decoy(resolved_address)
+	msg := sprintf("resolved address %q of %q is flagged as a decoy, lane stops", [resolved_address, input.target])
+}
+
+deny contains msg if {
+	not self_owned_address_ok(resolved_address)
+	msg := sprintf("resolved address %q of %q is not loopback or private, which a self_owned scope cannot reach", [resolved_address, input.target])
+}
+
+deny contains "scope knowledge must name a level of black_box, gray_box or white_box, and list only known provided material" if {
+	"knowledge" in object.keys(data.scope)
+	not knowledge_sound
+	not black_box_with_material(data.scope.knowledge, object.get(data.scope.knowledge, "provided", []))
+}
+
+deny contains "a black_box scope cannot also provide material or test accounts" if {
+	black_box_with_material(data.scope.knowledge, object.get(data.scope.knowledge, "provided", []))
+}
+
+deny contains "call is outside the engagement window" if not in_window
+
+deny contains msg if {
+	call_class == "exploit"
+	not approved
+	msg := sprintf("%q is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan", [input.tool])
+}
+
+deny contains msg if {
+	count(uncovered) > 0
+	not signed
+	never_auto_blocked
+	msg := sprintf("%q has never-auto effects %v: sign it (knight approve --call or --plan), run it from a plan if off_plan is listed, or add each effect to autonomy.allow_never_auto and re-sign the scope", [input.tool, sort(uncovered)])
+}
+
+# Named when a never-auto effect is what stands in the way: a free class
+# call, or a level that would otherwise have covered the call.
+never_auto_blocked if call_class in free_classes
+
+never_auto_blocked if autonomy_level in {"standing", "autonomous"}
+
+deny contains "scope autonomy must be a mapping with level and allow_never_auto; fix it and re-sign the scope" if not is_object(autonomy)
+
+deny contains msg if {
+	is_object(autonomy)
+	not autonomy_level in autonomy_levels
+	msg := sprintf("scope autonomy level %v is not ask, standing or autonomous; fix it and re-sign the scope", [autonomy_level])
+}
+
+deny contains "scope autonomy is malformed: only level and allow_never_auto are allowed, and allow_never_auto must list effects from privilege_escalation, credential_use, persistence, data_change, off_plan; fix it and re-sign the scope" if {
+	is_object(autonomy)
+	autonomy_level in autonomy_levels
+	not standing_ignored
+	not autonomy_sound
+}
+
+deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" if standing_ignored
+
+deny contains msg if {
+	call_class == "capture"
+	not class_ok
+	msg := sprintf("%q captures traffic and needs an approval and a segment listed under capture", [input.tool])
+}
+
+# --- OSINT lane (decision 0018) -----------------------------------------------
+
+# Organization-level open source intelligence. A call asks one outside source
+# (crt.sh, a registry's RDAP server, a DNS over HTTPS resolver) about one
+# subject. The subject is typed, and no kind names a person: there is no kind
+# for an email address, a personal name, a username, a phone number or a
+# social media handle. The subject must be listed in the signed scope's
+# `osint` block, and so must the source. The network destination is checked
+# on its own, against the endpoints the catalog lists for the source, because
+# the call reaches the source and never the subject. Passive lookups need no
+# owner's proof, even in letter mode (decision 0018, owner decision 6).
+osint_call if input.lane == "osint"
+
+osint_checks if {
+	well_formed
+	authorized
+	scope_lists_sound
+	knowledge_sound
+	not halted
+	engagement_matches
+	lane_may_use_tool
+	in_window
+	autonomy_sound
+	call_class == "recon"
+	not "target" in object.keys(input)
+	osint_sound
+	osint_subject_ok
+	not osint_subject_excluded
+	osint_source_ok
+	osint_destination_ok
+}
+
+osint := o if {
+	o := data.scope.osint
+	is_object(o)
+} else := {}
+
+# Each subject kind and the key it is listed under in osint.subjects.
+osint_kinds := {
+	"domain": "domains",
+	"hostname": "hostnames",
+	"organization": "organizations",
+	"asn": "asns",
+	"ip_range": "ip_ranges",
+	"code_org": "code_orgs",
+	"cloud_account": "cloud_accounts",
+}
+
+osint_subject_keys := {k | some _, k in osint_kinds}
+
+# The block is signed with the scope. One the gate cannot read refuses every
+# OSINT call, so a typo never widens what is asked or where.
+osint_sound if {
+	subjects := osint.subjects
+	is_object(subjects)
+	every k, v in subjects {
+		k in osint_subject_keys
+		is_array(v)
+	}
+	is_array(osint.sources)
+	osint.third_party_lookups in {"allowed", "offline_only"}
+	osint.personal_data in {"redact", "drop"}
+	is_boolean(object.get(osint, "keep_raw", false))
+}
+
+osint_listed(key) := l if {
+	l := osint.subjects[key]
+	is_array(l)
+} else := []
+
+# Subjects match the way targets do: lower-cased, trailing dot removed, ASCII
+# only, address ranges as networks. A hostname counts when it is listed
+# itself or sits under a listed domain.
+osint_subject_ok if {
+	input.subject_kind == "domain"
+	ascii(input.subject)
+	hostname(canonical(input.subject))
+	some d in osint_listed("domains")
+	is_string(d)
+	canonical(d) == canonical(input.subject)
+}
+
+osint_subject_ok if {
+	input.subject_kind == "hostname"
+	ascii(input.subject)
+	hostname(canonical(input.subject))
+	osint_host_listed(canonical(input.subject))
+}
+
+osint_subject_ok if {
+	input.subject_kind == "ip_range"
+	ascii(input.subject)
+	n := net_of(canonical(input.subject))
+	net.cidr_is_valid(n)
+	some r in osint_listed("ip_ranges")
+	is_string(r)
+	ascii(r)
+	net.cidr_is_valid(net_of(canonical(r)))
+	net.cidr_contains(net_of(canonical(r)), n)
+}
+
+osint_subject_ok if {
+	input.subject_kind == "asn"
+	regex.match(`^AS[0-9]{1,10}$`, upper(input.subject))
+	some a in osint_listed("asns")
+	is_string(a)
+	upper(a) == upper(input.subject)
+}
+
+osint_subject_ok if {
+	input.subject_kind in {"organization", "code_org", "cloud_account"}
+	nonempty(input.subject)
+	some n in osint_listed(osint_kinds[input.subject_kind])
+	is_string(n)
+	lower(trim_space(n)) == lower(trim_space(input.subject))
+}
+
+osint_host_listed(s) if {
+	some h in osint_listed("hostnames")
+	is_string(h)
+	canonical(h) == s
+}
+
+osint_host_listed(s) if {
+	some d in osint_listed("domains")
+	is_string(d)
+	endswith(s, concat("", [".", canonical(d)]))
+}
+
+# A subject the scope also excludes or flags as a decoy is refused: the scope
+# contradicts itself, and the gate takes the narrower reading.
+osint_subject_excluded if {
+	input.subject_kind in {"domain", "hostname"}
+	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	canonical(e) == canonical(input.subject)
+}
+
+osint_subject_excluded if {
+	input.subject_kind == "ip_range"
+	some e in array.concat(data.scope.excluded, data.scope.flagged_decoys)
+	is_ip(split(canonical(e), "/")[0])
+	net.cidr_intersects(net_of(canonical(e)), net_of(canonical(input.subject)))
+}
+
+# What the catalog says about the source: the subject kinds it takes, its
+# endpoints, and whether it works offline from data bundled with Knight.
+osint_source := object.get(tools[input.tool], "osint", {})
+
+osint_offline if osint_source.offline == true
+
+osint_endpoints := {canonical(e) | some e in object.get(osint_source, "endpoints", []); is_string(e)}
+
+osint_source_ok if {
+	input.tool in osint.sources
+	input.subject_kind in object.get(osint_source, "subject_kinds", [])
+	osint_lookups_ok
+}
+
+# offline_only keeps a covert engagement to data bundled with Knight: every
+# source that asks an outside service is refused.
+osint_lookups_ok if osint_offline
+
+osint_lookups_ok if {
+	not osint_offline
+	osint.third_party_lookups == "allowed"
+}
+
+# An offline source reaches nothing, so its call names no destination. Every
+# other call names the endpoint the harness chose; the harness asks again with
+# the address it resolved, and the egress guard opens that address only.
+osint_destination_ok if {
+	osint_offline
+	not "destination" in object.keys(input)
+	not "destination_address" in object.keys(input)
+}
+
+osint_destination_ok if {
+	not osint_offline
+	present("destination")
+	ascii(input.destination)
+	canonical(input.destination) in osint_endpoints
+	osint_address_ok
+}
+
+osint_address_ok if not "destination_address" in object.keys(input)
+
+osint_address_ok if {
+	a := destination_address
+	not osint_bad_address(a)
+}
+
+destination_address := a if {
+	is_string(input.destination_address)
+	a := canonical(input.destination_address)
+	is_ip(a)
+}
+
+# A catalog endpoint is a public service, so its address must be globally
+# reachable. Refused: every block in the IANA IPv4 and IPv6 special-purpose
+# address registries, whether or not the registry marks it reachable
+# (documentation, benchmarking, protocol assignments, AS112, relays), plus
+# multicast, the reserved space above it and the deprecated site-local
+# block. An IPv6 address must also sit in global unicast space, which
+# refuses every other reserved block and every IPv4-mapped spelling: the
+# network functions read ::ffff:a.b.c.d as the IPv4 address itself. So a
+# poisoned answer cannot point a source at the operator's own network.
+special_ranges := [
+	"0.0.0.0/8", # this network
+	"10.0.0.0/8", # private use
+	"100.64.0.0/10", # shared address space
+	"127.0.0.0/8", # loopback
+	"169.254.0.0/16", # link local
+	"172.16.0.0/12", # private use
+	"192.0.0.0/24", # IETF protocol assignments
+	"192.0.2.0/24", # documentation
+	"192.31.196.0/24", # AS112
+	"192.52.193.0/24", # AMT
+	"192.88.99.0/24", # deprecated 6to4 relay anycast
+	"192.168.0.0/16", # private use
+	"192.175.48.0/24", # direct delegation AS112
+	"198.18.0.0/15", # benchmarking
+	"198.51.100.0/24", # documentation
+	"203.0.113.0/24", # documentation
+	"224.0.0.0/3", # multicast, reserved and limited broadcast
+	"::/128", # unspecified
+	"::1/128", # loopback
+	"64:ff9b::/96", # NAT64
+	"64:ff9b:1::/48", # local NAT64
+	"100::/64", # discard only
+	"100:0:0:1::/64", # dummy prefix
+	"2001::/23", # IETF protocol assignments, Teredo included
+	"2001:db8::/32", # documentation
+	"2002::/16", # 6to4
+	"2620:4f:8000::/48", # direct delegation AS112
+	"3fff::/20", # documentation
+	"5f00::/16", # segment routing
+	"fc00::/7", # unique local
+	"fe80::/10", # link local
+	"fec0::/10", # deprecated site local
+	"ff00::/8", # multicast
+]
+
+osint_bad_address(a) if translated(a)
+
+osint_bad_address(a) if {
+	some r in special_ranges
+	net.cidr_contains(r, a)
+}
+
+osint_bad_address(a) if {
+	is_ipv6(a)
+	not net.cidr_contains("2000::/3", a)
+}
+
+# --- OSINT reasons -------------------------------------------------------------
+
+deny contains "an OSINT call names a subject, never a target; remove target" if {
+	osint_call
+	"target" in object.keys(input)
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not call_class == "recon"
+	msg := sprintf("OSINT calls are recon class only, and %q is not", [input.tool])
+}
+
+deny contains "the scope's osint block is missing or malformed: it needs subjects listed by kind, sources, third_party_lookups (allowed or offline_only) and personal_data (redact or drop); fix it and re-sign the scope" if {
+	osint_call
+	not osint_sound
+}
+
+deny contains msg if {
+	osint_call
+	present("subject_kind")
+	not input.subject_kind in object.keys(osint_kinds)
+	msg := sprintf("subject kind %q is not one the OSINT lane takes: domain, hostname, organization, asn, ip_range, code_org or cloud_account; no kind names a person", [input.subject_kind])
+}
+
+deny contains msg if {
+	osint_call
+	input.subject_kind in object.keys(osint_kinds)
+	present("subject")
+	not osint_subject_ok
+	msg := sprintf("subject %q is not listed under osint.subjects.%s in the signed scope", [input.subject, osint_kinds[input.subject_kind]])
+}
+
+deny contains msg if {
+	osint_call
+	osint_subject_excluded
+	msg := sprintf("subject %q is excluded or flagged as a decoy in the scope", [input.subject])
+}
+
+deny contains msg if {
+	osint_call
+	present("tool")
+	not input.tool in object.get(osint, "sources", [])
+	msg := sprintf("source %q is not listed under osint.sources in the signed scope", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	input.subject_kind in object.keys(osint_kinds)
+	not input.subject_kind in object.get(osint_source, "subject_kinds", [])
+	msg := sprintf("source %q does not take subject kind %q", [input.tool, input.subject_kind])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	osint.third_party_lookups == "offline_only"
+	msg := sprintf("third_party_lookups is offline_only, so source %q, which asks an outside service, is refused", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	not present("destination")
+	msg := sprintf("source %q needs the destination the harness fills from the catalog", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	tools[input.tool]
+	not osint_offline
+	present("destination")
+	not canonical(input.destination) in osint_endpoints
+	msg := sprintf("destination %q is not an endpoint the catalog lists for source %q", [input.destination, input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	osint_offline
+	some f in ["destination", "destination_address"]
+	f in object.keys(input)
+	msg := sprintf("source %q works offline and reaches nothing, so its call names no destination", [input.tool])
+}
+
+deny contains msg if {
+	osint_call
+	"destination_address" in object.keys(input)
+	not destination_address
+	msg := sprintf("destination_address %v is not an IP address", [input.destination_address])
+}
+
+deny contains msg if {
+	osint_call
+	osint_bad_address(destination_address)
+	msg := sprintf("destination address %q of %q is not a public address, which a catalog endpoint never is", [destination_address, input.destination])
+}

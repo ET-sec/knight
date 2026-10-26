@@ -1,5 +1,5 @@
 {
- "about": "OSINT calls the gate at 6404559 (policy/gate.rego blob 663824994655c174e3c9bb1b5960323dd4777d43) answered wrongly, one class at a time. recorded is that gate's verdict, run again from git through the generator's own wrapper; corrected is the gate's verdict after slice 1.2. tools, when present, stands in for the catalog's tools.",
+ "about": "OSINT calls the gate at 6404559 (policy/gate.rego blob 663824994655c174e3c9bb1b5960323dd4777d43) answered wrongly, one class at a time. recorded is that gate's verdict, run again through the generator's own wrapper over the copies of that gate and its catalog in tests/property/data, whose git blobs are 663824994655c174e3c9bb1b5960323dd4777d43 and f2afbe2f667047a8adce99a28da290ca1c938335; corrected is the gate's verdict after slice 1.2. tools, when present, stands in for the catalog's tools.",
  "generator": "python tests/property/generator.py --record",
  "commit": "6404559",
  "blob": "663824994655c174e3c9bb1b5960323dd4777d43",

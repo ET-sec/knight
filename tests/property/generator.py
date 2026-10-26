@@ -17,14 +17,15 @@ and the port the guard opens), and answers in a private or special-use block
 for a name off the lab in internal and letter mode. Run as a script with
 --record, this module writes data/osint-disagreements-6404559.json: the cases
 of each class R1 to R7 the gate at 6404559 answered with allow and a reason
-side by side, the verdict that gate gave, read again from git, and the
-verdict the gate in this tree gives.
+side by side, the verdict that gate gave, read again from the copy of it
+under data/, and the verdict the gate in this tree gives.
 """
 
 from __future__ import annotations
 
 import calendar
 import copy
+import hashlib
 import json
 import random
 import shutil
@@ -598,7 +599,12 @@ def all_cases() -> list[dict[str, Any]]:
 # The commit whose gate the probe found answering allow with a reason beside it, and that gate's blob.
 OLD_COMMIT = "6404559"
 OLD_BLOB = "663824994655c174e3c9bb1b5960323dd4777d43"
-FIXTURE = Path(__file__).resolve().with_name("data") / "osint-disagreements-6404559.json"
+OLD_CATALOG_BLOB = "f2afbe2f667047a8adce99a28da290ca1c938335"
+DATA = Path(__file__).resolve().with_name("data")
+FIXTURE = DATA / "osint-disagreements-6404559.json"
+# That commit's policy/gate.rego and catalog/tools.yaml, byte for byte, so no checkout needs the commit itself.
+OLD_GATE_COPY = DATA / "gate-6404559.rego.txt"
+OLD_CATALOG_COPY = DATA / "tools-6404559.yaml.txt"
 ROOT = Path(__file__).resolve().parents[2]
 
 # A wrapper that reads only what every version of the gate has: allow, deny and stop_lane. A case may carry its own
@@ -690,39 +696,40 @@ def answer(gate_file: Path, catalog_dir: Path, cases: list[dict[str, Any]]) -> l
     return got
 
 
-def old_gate(tmp: Path) -> tuple[Path, Path] | None:
-    """The gate and catalog at OLD_COMMIT written under tmp, or None when this clone does not hold them."""
-    git = shutil.which("git")
-    if git is None:
-        return None
+def blob_sha(content: bytes) -> str:
+    """The id git gives a file holding these bytes (`git hash-object`)."""
+    return hashlib.sha1(b"blob %d\0" % len(content) + content, usedforsecurity=False).hexdigest()
+
+
+def old_gate(tmp: Path) -> tuple[Path, Path]:
+    """The gate and catalog at OLD_COMMIT, from the copies under data/, written under tmp.
+
+    The copies are checked against the blobs git holds for that commit, so the recorded verdicts come from that gate in
+    any checkout, a one-commit CI checkout included.
+    """
     files = {}
-    for path in ("policy/gate.rego", "catalog/tools.yaml"):
-        proc = subprocess.run([git, "-C", str(ROOT), "show", f"{OLD_COMMIT}:{path}"], capture_output=True, timeout=30, check=False)
-        if proc.returncode != 0:
-            return None
-        files[path] = proc.stdout
-    blob = subprocess.run([git, "-C", str(ROOT), "rev-parse", f"{OLD_COMMIT}:policy/gate.rego"], capture_output=True, text=True, timeout=30, check=False)
-    if blob.stdout.strip() != OLD_BLOB:
-        return None
+    for name, blob, copy_file in (("gate.rego", OLD_BLOB, OLD_GATE_COPY), ("tools.yaml", OLD_CATALOG_BLOB, OLD_CATALOG_COPY)):
+        content = copy_file.read_bytes()
+        if blob_sha(content) != blob:
+            raise RuntimeError(f"{copy_file.name} is not blob {blob} of {OLD_COMMIT}")
+        files[name] = content
     (tmp / "policy").mkdir()
     (tmp / "catalog").mkdir()
-    (tmp / "policy" / "gate.rego").write_bytes(files["policy/gate.rego"])
-    (tmp / "catalog" / "tools.yaml").write_bytes(files["catalog/tools.yaml"])
+    (tmp / "policy" / "gate.rego").write_bytes(files["gate.rego"])
+    (tmp / "catalog" / "tools.yaml").write_bytes(files["tools.yaml"])
     return tmp / "policy" / "gate.rego", tmp / "catalog"
 
 
 def record() -> dict[str, Any]:
     cases = disagreement_cases()
     with tempfile.TemporaryDirectory() as tmp:
-        old = old_gate(Path(tmp))
-        if old is None:
-            raise RuntimeError(f"this clone does not hold {OLD_COMMIT}:policy/gate.rego as blob {OLD_BLOB}")
-        recorded = answer(*old, cases)
+        recorded = answer(*old_gate(Path(tmp)), cases)
     corrected = answer(ROOT / "policy" / "gate.rego", ROOT / "catalog", cases)
     return {
         "about": (
             f"OSINT calls the gate at {OLD_COMMIT} (policy/gate.rego blob {OLD_BLOB}) answered wrongly, one class at a time. "
-            "recorded is that gate's verdict, run again from git through the generator's own wrapper; corrected is the gate's "
+            "recorded is that gate's verdict, run again through the generator's own wrapper over the copies of that gate and its catalog in tests/property/data, "
+            f"whose git blobs are {OLD_BLOB} and {OLD_CATALOG_BLOB}; corrected is the gate's "
             "verdict after slice 1.2. tools, when present, stands in for the catalog's tools."
         ),
         "generator": "python tests/property/generator.py --record",

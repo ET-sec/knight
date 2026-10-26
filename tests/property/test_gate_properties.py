@@ -513,11 +513,19 @@ def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
         assert c["recorded"]["allow"] and c["recorded"] != c["corrected"], c["class"]
 
 
+def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # CI checks out one commit, so the copy the recorded verdicts come from must not need git.
+    monkeypatch.setattr(generator.shutil, "which", lambda name: None if name == "git" else shutil.which(name))
+    old = generator.old_gate(tmp_path)
+    assert old is not None
+    gate_file, catalog_dir = old
+    assert generator.blob_sha(gate_file.read_bytes()) == generator.OLD_BLOB
+    assert generator.blob_sha((catalog_dir / "tools.yaml").read_bytes()) == generator.OLD_CATALOG_BLOB
+
+
 @needs_opa
 def test_the_recorded_verdicts_are_what_the_gate_at_6404559_answers(tmp_path: Path) -> None:
     old = generator.old_gate(tmp_path)
-    if old is None:
-        pytest.skip(f"this clone does not hold {generator.OLD_COMMIT}:policy/gate.rego")
     doc = fixture()
     cases = [{k: v for k, v in c.items() if k not in ("recorded", "corrected")} for c in doc["cases"]]
     assert generator.answer(*old, cases) == [c["recorded"] for c in doc["cases"]]
