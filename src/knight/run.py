@@ -4,8 +4,10 @@ Order matters, and every step fails closed:
 
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
-2. Verify the approval, if the call carries one, and refuse a spent nonce.
-   A batch approval over a signed plan (batch.py) is expanded here into the
+2. Verify the approval, if the call carries one, and refuse a spent nonce:
+   one the verified audit chain records as spent, citing that entry, or one
+   the spend ledger names; a chain that does not verify refuses too. A batch
+   approval over a signed plan (batch.py) is expanded here into the
    approval for this one call, with a nonce of its own.
 3. In letter mode, check the owner's proof for the target (authorize.py):
    a DNS record, a file on the host, or an attestation for an address. The
@@ -56,9 +58,13 @@ Order matters, and every step fails closed:
    same stop questions as the tool, and a lookup a halt or a lane stop
    killed reads as halted, as a killed tool does. Then ask the gate again
    with the address.
-6. Spend the approval's nonce, start an egress guard whose firewall lets
-   traffic reach only the approved address, then start the tool inside the
-   guard's network: a container with no shell, the binary as entrypoint, no
+6. Spend the approval's nonce: record the passkey settings and the
+   signature counter, then write `approval_spent` under the chain's write
+   lock with a check that refuses a nonce the chain already names, then
+   write the ledger, whose failure still refuses with the chain entry
+   standing. Then start an egress guard whose firewall lets traffic reach
+   only the approved address, then start the tool inside the guard's
+   network: a container with no shell, the binary as entrypoint, no
    capabilities, a read-only root, a non-root user and memory, process and
    time limits. The container pipeline in container.py does this step for
    this lane and the osint lane alike.
@@ -180,6 +186,11 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     except audit.AuditError as exc:
         raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run)) from exc
     return path
+
+
+def already_spent(nonce: str, seq: int) -> str:
+    """Why a call is refused when the audit chain records its approval's nonce as spent."""
+    return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
 
 
 def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None) -> str:
@@ -533,8 +544,17 @@ def execute(
                 return refuse([str(exc)])
             spend = call["approval"]
             from_batch = True
-        if spend is not None and ledger.is_spent(spend["nonce"]):
-            return refuse([f"approval nonce {spend['nonce']} was already used"])
+        if spend is not None:
+            # The chain decides and the ledger is a second witness: either one naming the nonce refuses the call,
+            # before its start, so a replay never reaches a lookup or a container.
+            try:
+                spent = approval.spent_at(audit.entries(call["engagement"]), spend["nonce"])
+            except (audit.AuditError, UnicodeDecodeError) as exc:
+                return refuse([f"the audit chain does not verify, so approval nonce {spend['nonce']} cannot be checked: {exc}"])
+            if spent is not None:
+                return refuse([already_spent(spend["nonce"], spent)])
+            if ledger.is_spent(spend["nonce"]):
+                return refuse([f"approval nonce {spend['nonce']} was already used"])
         if ref is not None:
             # Set here and nowhere else; the claim below refuses a call its plan did not choose.
             call["planned"] = True
@@ -714,16 +734,28 @@ def execute(
                 passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
             except (passkey.PasskeyError, audit.AuditError) as exc:
                 return refuse([str(exc)])
-            try:
-                # The INSERT is atomic, so of two runs racing on one approval exactly one wins.
-                ledger.spend(spend)
-            except approval.ApprovalError as exc:
-                return refuse([str(exc)])
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
             warning = passkey.note_counter(signer)
             if warning:
                 signer["counter_warning"] = warning
-            audit.append(call["engagement"], "approval_spent", {"nonce": spend["nonce"], "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer})
+            nonce = spend["nonce"]
+
+            def unspent(entries: list[dict[str, Any]]) -> str | None:
+                spent = approval.spent_at(entries, nonce)
+                return None if spent is None else already_spent(nonce, spent)
+
+            try:
+                # The spend itself: checked and written under the chain's write lock, so of two runs racing on one
+                # approval exactly one writes it, and a chain that does not verify spends nothing.
+                audit.append(call["engagement"], "approval_spent", {"nonce": nonce, "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer}, check=unspent)
+            except audit.AuditError as exc:
+                return refuse([str(exc)])
+            try:
+                # The second witness, after the chain: a failure here still refuses, and the chain entry stands, so a
+                # crash between the two writes leaves the nonce spent.
+                ledger.spend(spend)
+            except approval.ApprovalError as exc:
+                return refuse([str(exc)])
     finally:
         ledger.close()
 

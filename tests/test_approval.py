@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import approval, cli, scope
+from knight import approval, audit, cli, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
@@ -232,6 +232,31 @@ def test_cli_refuses_a_spent_approval(lab, keys, files, tmp_path, capsys):
 def test_cli_default_ledger_lives_under_knight_home(tmp_path, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     assert approval.default_ledger() == tmp_path / "home" / "approvals.db"
+
+
+# Each test below failed before its fix.
+
+
+def test_cli_gate_check_refuses_an_approval_the_chain_records_as_spent(lab, keys, files, tmp_path, capsys):
+    call, signed = files
+    nonce = json.loads(signed.read_text())["nonce"]
+    audit.append("lab-001", "call_started", {"run_id": "r1"})
+    spent = audit.append("lab-001", "approval_spent", {"nonce": nonce, "run_id": "r1"})
+    # The ledger is new and empty: only the chain names the nonce.
+    assert check(lab, keys, call, "--approval", str(signed), "--ledger", str(tmp_path / "a.db")) == 2
+    assert f"approval nonce {nonce} was already used: spent at audit chain entry {spent['seq']}" in capsys.readouterr().err
+
+
+def test_spent_at_names_the_entry_that_spent_the_nonce():
+    entries = [
+        {"seq": 0, "kind": "call_started", "data": {"nonce": "n1"}},
+        {"seq": 1, "kind": "approval_spent", "data": {"nonce": "n2"}},
+        {"seq": 2, "kind": "approval_spent", "data": {"nonce": "n1"}},
+    ]
+    assert approval.spent_at(entries, "n1") == 2
+    assert approval.spent_at(entries, "n2") == 1
+    assert approval.spent_at(entries, "n3") is None
+    assert approval.spent_at([], "n1") is None
 
 
 def test_cli_approve_needs_an_operator(tmp_path, keys, capsys):

@@ -17,9 +17,15 @@ Verify checks it against the scope's approvers and records who signed, with
 which kind of signature, whether the passkey was synced, and the SHA-256 of
 the whole signature object, so the audit chain can name it.
 
-The nonce makes an approval single use. `Ledger` records spent nonces in a
-local SQLite file; the run loop spends a nonce after the gate allows the call
-and before the tool starts, so a second use of the same approval is refused.
+The nonce makes an approval single use. The audit chain decides whether a
+nonce was spent: the run loop writes an `approval_spent` entry under the
+chain's write lock, with a check that refuses a nonce the verified chain
+already names, after the gate allows the call and before the tool starts.
+`spent_at` finds that entry. `Ledger` records spent nonces in a local SQLite
+file as a second witness, written after the chain entry: it outlives a chain
+file that was replaced, and a call is refused when either one names its
+nonce, so deleting the ledger or a crash between the two writes never lets
+an approval run twice.
 """
 
 from __future__ import annotations
@@ -166,8 +172,25 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     return verified
 
 
+def spent_at(entries: list[dict[str, Any]], nonce: str) -> int | None:
+    """The seq of the audit chain entry that spent `nonce`, or None when no entry did.
+
+    `entries` must come from a verified read of the chain. Audit imports this
+    module, so this one never imports audit and the caller reads the chain.
+    """
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == "approval_spent" and isinstance(data, dict) and data.get("nonce") == nonce:
+            return entry["seq"]
+    return None
+
+
 class Ledger:
-    """Spent approval nonces. A nonce is spent once; the database enforces it."""
+    """Spent approval nonces, a second witness beside the audit chain, which decides.
+
+    A nonce is spent once; the database enforces it. The run loop writes here
+    after the chain's `approval_spent` entry and refuses a nonce either names.
+    """
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

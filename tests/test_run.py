@@ -533,6 +533,44 @@ def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit
     ledger.close()
 
 
+# Each test below failed before its fix.
+
+
+def test_deleting_the_ledger_between_two_uses_of_an_approval_is_refused_by_the_chain(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
+    (spent,) = [e for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    approval.default_ledger().unlink()
+    before = len(docker.calls)
+    again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert again.status == "refused"
+    assert again.reasons == [f"approval nonce {signed['nonce']} was already used: spent at audit chain entry {spent['seq']}"]
+    # Refused before the call's start, so no lookup and no tool container ran a second time.
+    assert len(docker.calls) == before
+
+
+def test_a_crash_between_the_chain_spend_and_the_ledger_cannot_replay(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+
+    def crash(self, approval_doc):
+        raise RuntimeError("the process died before the ledger write")
+
+    with monkeypatch.context() as m:
+        m.setattr(approval.Ledger, "spend", crash)
+        with pytest.raises(RuntimeError, match="died"):
+            run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    (spent,) = [e for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    assert spent["data"]["nonce"] == signed["nonce"]
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert again.status == "refused"
+    assert again.reasons == [f"approval nonce {signed['nonce']} was already used: spent at audit chain entry {spent['seq']}"]
+
+
 # --- command line -----------------------------------------------------------------
 
 
@@ -651,11 +689,14 @@ def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploi
     from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
-    monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)  # both pass the early check
+    # Both pass the early checks, the ledger's and the chain's, so the spend under the chain's write lock decides.
+    monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)
+    monkeypatch.setattr(run.audit, "entries", lambda engagement: [])
     signed = _approve(verified, SCAN)
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: run.execute(dict(SCAN), verified[0], verified[2], approval_doc=dict(signed)), range(2)))
     assert sorted(r.status for r in results) == ["done", "refused"]
+    assert [e["kind"] for e in audit.read("lab-001")].count("approval_spent") == 1
 
 
 # --- lane stops ---------------------------------------------------------------------
