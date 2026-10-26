@@ -10,6 +10,7 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+from subprocess import Popen, run
 
 import requests
 import yaml
@@ -21,6 +22,10 @@ text = "a: 1"
 subprocess.run("nmap -sV 192.0.2.10", shell=True, timeout=60, check=False)
 # ruleid: knight.subprocess-shell
 asyncio.create_subprocess_shell("nmap -sV 192.0.2.10")
+# ruleid: knight.subprocess-shell
+run("nmap -sV 192.0.2.10", shell=True, timeout=60, check=False)
+# ruleid: knight.subprocess-shell
+Popen("nmap -sV 192.0.2.10", shell=True)
 # ok: knight.subprocess-shell
 subprocess.run(argv, shell=False, timeout=60, check=False)
 
@@ -79,5 +84,13 @@ tempfile.mkstemp()
 subprocess.run(argv, check=False)
 # ruleid: knight.subprocess-timeout
 subprocess.check_output(argv)
+# ruleid: knight.subprocess-timeout
+run(argv, check=False)
+# ruleid: knight.subprocess-timeout
+subprocess.run(argv, timeout=None, check=False)
+# ruleid: knight.subprocess-timeout
+run(argv, timeout=None, check=False)
 # ok: knight.subprocess-timeout
 subprocess.run(argv, timeout=60, check=False)
+# ok: knight.subprocess-timeout
+run(argv, timeout=60, check=False)

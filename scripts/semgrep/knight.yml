@@ -8,6 +8,7 @@ rules:
     message: >-
       A subprocess started through a shell runs whatever the string turns into after the shell expands it.
       Pass an argument list with shell=False.
+    # Semgrep resolves imports, so subprocess.$FN here also matches Popen after `from subprocess import Popen`.
     patterns:
       - pattern-either:
           - pattern: subprocess.$FN(..., shell=$SHELL, ...)
@@ -100,15 +101,20 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      A subprocess with no timeout waits forever on a hung daemon or tool. Pass timeout= and handle
-      subprocess.TimeoutExpired with the module's own error.
+      A subprocess with no timeout, or with timeout=None, waits forever on a hung daemon or tool. Pass a
+      number of seconds as timeout= and handle subprocess.TimeoutExpired with the module's own error.
     paths:
       include:
         - /src/knight/
+    # Semgrep resolves imports, so subprocess.run here also matches run after `from subprocess import run`.
     patterns:
       - pattern-either:
           - pattern: subprocess.run(...)
           - pattern: subprocess.call(...)
           - pattern: subprocess.check_call(...)
           - pattern: subprocess.check_output(...)
-      - pattern-not: subprocess.$FN(..., timeout=$SECONDS, ...)
+      - pattern-either:
+          - patterns:
+              - pattern: subprocess.$FN(...)
+              - pattern-not: subprocess.$FN(..., timeout=$SECONDS, ...)
+          - pattern: subprocess.$FN(..., timeout=None, ...)

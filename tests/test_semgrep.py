@@ -65,3 +65,21 @@ def test_a_planted_shell_true_call_fails_the_policy_job_semgrep_scan(tmp_path):
     bad = scan(root, tmp_path)
     assert bad.returncode == 1, bad.stdout + bad.stderr
     assert "knight.subprocess-shell" in bad.stdout
+
+
+@needs_semgrep
+@pytest.mark.parametrize("planted, rule", [
+    ('from subprocess import run\n\nrun(["id"], check=False)\n', "knight.subprocess-timeout"),
+    ('import subprocess\n\nsubprocess.run(["id"], timeout=None, check=False)\n', "knight.subprocess-timeout"),
+    ('from subprocess import run\n\nrun(["id"], timeout=None, check=False)\n', "knight.subprocess-timeout"),
+    ('from subprocess import Popen\n\nPopen("id", shell=True)\n', "knight.subprocess-shell"),
+    ('import subprocess as sp\n\nsp.run("id", shell=True, timeout=5, check=False)\n', "knight.subprocess-shell"),
+], ids=["imported-run", "timeout-none", "imported-run-timeout-none", "imported-popen-shell", "aliased-module-shell"])
+def test_an_imported_name_or_a_timeout_of_none_does_not_get_past_the_scan(tmp_path, planted, rule):
+    # timeout=None waits forever, as a call with no timeout does.
+    root = tmp_path / "tree"
+    (root / "src" / "knight").mkdir(parents=True)
+    (root / "src" / "knight" / "stray.py").write_text(planted, encoding="utf-8")
+    bad = scan(root, tmp_path)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    assert rule in bad.stdout
