@@ -331,6 +331,71 @@ def test_an_acknowledgement_is_signed_and_lifts_the_pause_for_its_run_id_only(ho
     assert "run r9 is not paused" in capsys.readouterr().err
 
 
+# Each test below pins behavior this slice must keep. An acknowledgement counts only when
+# the operator's key signed a statement naming this engagement, this run id and this pause entry, and its own fields
+# say the same; every other one leaves the pause in place.
+
+PAUSE_HASH, STALE_HASH = "a" * 64, "c" * 64
+HAND_PAUSE = {"seq": 0, "engagement": "lab-001", "kind": "injection_suspected", "data": {"run_ids": ["r1"]}, "hash": PAUSE_HASH}
+
+
+def hand_ack(private, seq=1, statement=None, data=None, **said):
+    named = {"seq": 0, "hash": PAUSE_HASH}
+    body = {"engagement": "lab-001", "run_id": "r1", "acknowledge": "pause", "pause_entry": named, "operator": "operator-1", "time": "2026-10-26T00:00:00Z", **said}
+    text = statement if statement is not None else json.dumps(body, sort_keys=True)
+    fields = {"run_id": "r1", "operator": "operator-1", "pause_entry": named, "statement": text, "signature": scope._private_key(private).sign(text.encode()).hex(), "signer": {"kind": "ed25519"}}
+    return {"seq": seq, "engagement": "lab-001", "kind": audit.ACKNOWLEDGED, "data": {**fields, **(data or {})}, "hash": "b" * 64}
+
+
+def test_a_hand_built_acknowledgement_lifts_its_pause(keys):
+    assert audit.paused([HAND_PAUSE, hand_ack(keys[0])], "r1", keys[1]) is None
+
+
+def _other_key(keys, tmp_path):
+    private, public = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(private, public)
+    return [HAND_PAUSE, hand_ack(private)], keys[1]
+
+
+def _edited_after_signing(keys, tmp_path):
+    ack = hand_ack(keys[0])
+    ack["data"]["statement"] = ack["data"]["statement"].replace('"r1"', '"r1" ')
+    return [HAND_PAUSE, ack], keys[1]
+
+
+def _garbage_key(keys, tmp_path):
+    (tmp_path / "garbage.pub").write_text("not a key\n")
+    return [HAND_PAUSE, hand_ack(keys[0])], tmp_path / "garbage.pub"
+
+
+WRONG_ACKNOWLEDGEMENTS = {
+    "signed by another key": _other_key,
+    "statement edited after signing": _edited_after_signing,
+    "another engagement": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], engagement="lab-002")], keys[1]),
+    "another run id": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], run_id="r2")], keys[1]),
+    "a stale pause hash": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], pause_entry={"seq": 0, "hash": STALE_HASH})], keys[1]),
+    "another pause seq": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], pause_entry={"seq": 5, "hash": PAUSE_HASH})], keys[1]),
+    "not an acknowledgement": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], acknowledge="halt")], keys[1]),
+    "a statement that is not a mapping": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], statement="[]")], keys[1]),
+    "entry names another pause than it signed": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], data={"pause_entry": {"seq": 0, "hash": STALE_HASH}})], keys[1]),
+    "entry names another run id than it signed": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0], data={"run_id": "r2"})], keys[1]),
+    "written before the pause": lambda keys, tmp: (
+        [hand_ack(keys[0], seq=0, pause_entry={"seq": 1, "hash": PAUSE_HASH}, data={"pause_entry": {"seq": 1, "hash": PAUSE_HASH}}), dict(HAND_PAUSE, seq=1)],
+        keys[1],
+    ),
+    "no public key": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0])], None),
+    "a public key file that is missing": lambda keys, tmp: ([HAND_PAUSE, hand_ack(keys[0])], tmp / "missing.pub"),
+    "a public key file that is garbage": _garbage_key,
+}
+
+
+@pytest.mark.parametrize("wrong", WRONG_ACKNOWLEDGEMENTS.values(), ids=WRONG_ACKNOWLEDGEMENTS.keys())
+def test_an_acknowledgement_that_is_wrong_in_any_way_leaves_the_pause(keys, tmp_path, wrong):
+    chain, public = wrong(keys, tmp_path)
+    pause = next(e for e in chain if e["kind"] == "injection_suspected")
+    assert audit.paused(chain, "r1", public) is pause
+
+
 # --- command line ---------------------------------------------------------------
 
 
