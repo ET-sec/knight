@@ -340,6 +340,31 @@ def test_a_dockerfile_pip_install_without_require_hashes_is_not_a_pin(tmp_path):
         ("tool/Dockerfile", 6, "reads /opt/elsewhere.txt, which no COPY in tool/Dockerfile puts there, so nothing can check its hashes")]
 
 
+def test_a_requirements_file_copied_to_a_relative_path_is_found_through_workdir(tmp_path):
+    # Failed before its fix: a COPY to . or ./ never matched the relative path pip reads, so each hashed install was
+    # reported as reading a file no COPY puts there.
+    root = gitrepo.init(tmp_path / "repo")
+    for name in ("requirements.txt", "other.txt", "third.txt", "fourth.txt"):
+        requirements(root, f"tool/{name}", HASHED)
+    (root / "tool" / "Dockerfile").write_text(
+        f"FROM example/x:1@{D1}\n"
+        "WORKDIR /opt/knight\n"
+        "COPY requirements.txt .\n"
+        "RUN pip install --require-hashes -r requirements.txt\n"
+        "COPY other.txt ./\n"
+        "RUN pip install --require-hashes -r ./other.txt -r /opt/knight/requirements.txt\n"
+        "WORKDIR sub\n"
+        "COPY third.txt fourth.txt ../lib/\n"
+        "RUN pip install --require-hashes -r ../lib/third.txt -r /opt/knight/lib/fourth.txt\n"
+        "COPY --chmod=0444 requirements.txt /opt/knight/sub\n"
+        "RUN pip install --require-hashes -r requirements.txt\n"
+        f"FROM example/x:1@{D1}\n"
+        "RUN pip install --require-hashes -r requirements.txt\n")
+    gitrepo.stage(root, "tool/Dockerfile")
+    assert problems(root) == [
+        ("tool/Dockerfile", 13, "reads requirements.txt, which no COPY in tool/Dockerfile puts there, so nothing can check its hashes")]
+
+
 def test_a_requirements_file_with_an_unhashed_line_is_not_a_pin(tmp_path):
     # Failed before its fix: pins.py read no requirements file.
     root = gitrepo.init(tmp_path / "repo")

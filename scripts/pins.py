@@ -38,6 +38,7 @@ import argparse
 import fnmatch
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -563,20 +564,37 @@ def _normal(path: str) -> str:
     return os.path.normpath(path).replace(os.sep, "/")
 
 
-def _copied_from(rel: str, folder: str, insts: list[tuple[int, str]], dest: str) -> str:
-    """The tracked path a COPY in a Dockerfile puts at `dest`, read from the build folder."""
-    for _, inst in insts:
+def _copied_from(rel: str, folder: str, insts: list[tuple[int, str]], dest: str, at: int) -> str:
+    """The tracked path a COPY in a Dockerfile puts at `dest`, read from the build folder, as the RUN on line `at` sees it.
+
+    A relative path joins the WORKDIR in force, and a COPY destination that ends in a slash, names a WORKDIR (. and ./
+    included) or takes more than one source is a folder, so each source keeps its own name there. Only a COPY in the
+    RUN's own stage and before it counts, and one with --from copies from another image, never from the build folder."""
+    workdir, folders, placed = "/", {"/"}, {}
+    for n, inst in insts:
         words = inst.split()
-        if not words or words[0].upper() != "COPY":
+        if not words:
             continue
-        rest = [w for w in words[1:] if not w.startswith("--")]
-        if len(rest) < 2:
-            continue
-        to = rest[-1]
-        for src in rest[:-1]:
-            if to == dest or (to.endswith("/") and to + os.path.basename(src) == dest):
-                return _normal(os.path.join(folder, src)) if folder != "." else _normal(src)
-    return f"!which no COPY in {rel} puts there"
+        kind = words[0].upper()
+        if n >= at:
+            break
+        if kind == "FROM":
+            workdir, folders, placed = "/", {"/"}, {}
+        elif kind == "WORKDIR" and len(words) > 1:
+            workdir = posixpath.normpath(posixpath.join(workdir, words[1]))
+            folders.add(workdir)
+        elif kind == "COPY" and not any(w.startswith("--from") for w in words[1:]):
+            rest = [w for w in words[1:] if not w.startswith("--")]
+            if len(rest) < 2:
+                continue
+            to = posixpath.normpath(posixpath.join(workdir, rest[-1]))
+            into = rest[-1].endswith("/") or to in folders or len(rest) > 2
+            if into:
+                folders.add(to)
+            for src in rest[:-1]:
+                placed[posixpath.join(to, posixpath.basename(src)) if into else to] = (
+                    _normal(os.path.join(folder, src)) if folder != "." else _normal(src))
+    return placed.get(posixpath.normpath(posixpath.join(workdir, dest)), f"!which no COPY in {rel} puts there")
 
 
 def pip_installs(root: Path = ROOT) -> list[PipInstall]:
@@ -611,7 +629,7 @@ def pip_installs(root: Path = ROOT) -> list[PipInstall]:
                     args = _pip_args(argv)
                     if args is not None:
                         out.append(_pip_install(root, rel, n, command, args,
-                                                lambda req, rel=rel, folder=folder, insts=insts: _copied_from(rel, folder, insts, req)))
+                                                lambda req, rel=rel, folder=folder, insts=insts, n=n: _copied_from(rel, folder, insts, req, n)))
     return out
 
 
