@@ -48,9 +48,22 @@ jobs:
       # The modules mypy holds to strict typing are the ones pyproject.toml [tool.mypy] files lists.
       - name: Strict typing of the security modules
         run: mypy
+      # Semgrep pulls in packages the test environment should not carry, so it gets an environment of its own.
+      - name: Install Semgrep in an environment of its own (version and hashes pinned)
+        run: |
+          python -m venv "$RUNNER_TEMP/semgrep"
+          "$RUNNER_TEMP/semgrep/bin/pip" install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt
+      # The planted cases in scripts/semgrep/ would fail the scan, so the scan leaves that folder out.
+      - name: Knight's Semgrep rules catch their planted cases, then find nothing in the tree
+        env:
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          "$RUNNER_TEMP/semgrep/bin/semgrep" --test --metrics=off scripts/semgrep/
+          "$RUNNER_TEMP/semgrep/bin/semgrep" scan --metrics=off --error --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
       - name: Python unit tests
         env:
           PYTHONPATH: src
+          KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
         run: python -m pytest -q
 
   # Every live test against the real lab on a clean runner: the lab, real

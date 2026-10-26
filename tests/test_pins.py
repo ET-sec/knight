@@ -255,6 +255,88 @@ def test_check_repo_fails_on_a_digest_only_image(tmp_path, monkeypatch):
                       "which release it is; pin it so the tool freshness check and the lab test what runs"]
 
 
+HASHED = "pyyaml==6.0.3 \\\n    --hash=sha256:" + "a" * 64 + "\n"
+
+
+def workflow(root, *runs):
+    """A workflow whose one job has a step for each `run`."""
+    (root / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+    lines = ["name: ci", "on: push", "jobs:", "  test:", "    runs-on: ubuntu-latest", "    steps:"]
+    for run in runs:
+        lines += ["      - run: |"] + [f"          {line}" for line in run.splitlines()]
+    (root / ".github" / "workflows" / "ci.yml").write_text("\n".join(lines) + "\n")
+    gitrepo.stage(root, ".github/workflows/ci.yml")
+
+
+def requirements(root, name, text):
+    (root / name).parent.mkdir(parents=True, exist_ok=True)
+    (root / name).write_text(text)
+    gitrepo.stage(root, name)
+
+
+def problems(root):
+    return [(i.file, i.line, i.problem) for i in pins.pip_installs(root) if i.problem]
+
+
+def test_a_workflow_pip_install_without_require_hashes_is_not_a_pin(tmp_path, monkeypatch):
+    # Failed before its fix: pins.py read no pip install, so an install that takes whatever the index serves passed.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "requirements.txt", HASHED)
+    workflow(root, "pip install --require-hashes -r requirements.txt",
+             "python -m pip install -r requirements.txt",
+             '"$RUNNER_TEMP/venv/bin/pip" install ruff==0.17.1',
+             "pip install --require-hashes ruff==0.17.1")
+    reason = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
+    assert problems(root) == [(".github/workflows/ci.yml", 10, reason), (".github/workflows/ci.yml", 12, reason),
+                              (".github/workflows/ci.yml", 14, reason)]
+    check_repo = load("check_repo")
+    monkeypatch.setattr(check_repo, "ROOT", root)
+    errors = []
+    check_repo.check_pins(errors)
+    assert errors == [f".github/workflows/ci.yml:10: python -m pip install -r requirements.txt {reason}",
+                      f'.github/workflows/ci.yml:12: "$RUNNER_TEMP/venv/bin/pip" install ruff==0.17.1 {reason}',
+                      f".github/workflows/ci.yml:14: pip install --require-hashes ruff==0.17.1 {reason}"]
+
+
+def test_a_dockerfile_pip_install_without_require_hashes_is_not_a_pin(tmp_path):
+    # Failed before its fix: pins.py read no pip install.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "tool/requirements.txt", HASHED)
+    (root / "tool" / "Dockerfile").write_text(
+        f"FROM example/x:1@{D1}\n"
+        "COPY requirements.txt /opt/knight/requirements.txt\n"
+        "RUN pip install --no-cache-dir --require-hashes --only-binary=:all: -r /opt/knight/requirements.txt \\\n"
+        "    && rm -rf /usr/local/bin/pip*\n"
+        "RUN pip3 install --no-cache-dir -r /opt/knight/requirements.txt\n"
+        "RUN pip install --require-hashes -r /opt/elsewhere.txt\n")
+    gitrepo.stage(root, "tool/Dockerfile")
+    assert problems(root) == [
+        ("tool/Dockerfile", 5, "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"),
+        ("tool/Dockerfile", 6, "reads /opt/elsewhere.txt, which no COPY in tool/Dockerfile puts there, so nothing can check its hashes")]
+
+
+def test_a_requirements_file_with_an_unhashed_line_is_not_a_pin(tmp_path):
+    # Failed before its fix: pins.py read no requirements file.
+    root = gitrepo.init(tmp_path / "repo")
+    requirements(root, "scripts/requirements.txt", "# Tools\n" + HASHED + "\nzizmor==1.17.0\n")
+    requirements(root, "scripts/hashed.txt", HASHED)
+    workflow(root, "pip install --require-hashes -r scripts/requirements.txt",
+             "pip install --require-hashes -r scripts/hashed.txt",
+             "pip install --require-hashes -r scripts/not-there.txt")
+    assert problems(root) == [
+        (".github/workflows/ci.yml", 8, "reads scripts/requirements.txt, whose line 5 (zizmor==1.17.0) has no --hash=sha256:"),
+        (".github/workflows/ci.yml", 12, "reads scripts/not-there.txt, which git does not track, so nothing can check its hashes")]
+
+
+def test_every_pip_install_in_the_real_repository_is_hashed():
+    installs = pins.pip_installs(REPO)
+    assert [(i.file, i.problem) for i in installs if i.problem] == []
+    # ci.yml's policy and lab jobs, the Semgrep environment, repo-checks and workflow-audit; the freshness workflow; the crawler.
+    assert sorted({i.file for i in installs}) == [".github/workflows/ci.yml", ".github/workflows/tool-freshness.yml",
+                                                  "crawler/Dockerfile"]
+    assert len(installs) == 7
+
+
 def dependabot(root, *dirs):
     (root / ".github").mkdir(parents=True, exist_ok=True)
     lines = ["version: 2", "updates:", "  - package-ecosystem: docker", "    directories:"]

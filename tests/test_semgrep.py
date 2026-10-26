@@ -1,0 +1,67 @@
+"""Knight's own Semgrep rules, scripts/semgrep/knight.yml: each one has a planted case, and the scan the policy job runs
+fails on a planted call.
+
+The scan test needs Semgrep, found through KNIGHT_SEMGREP or on the path. It skips on a machine without it and fails
+under CI, where the policy job installs it from scripts/requirements-semgrep.txt.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO = Path(__file__).resolve().parents[1]
+RULES = REPO / "scripts" / "semgrep" / "knight.yml"
+PLANTED = REPO / "scripts" / "semgrep" / "knight.py"
+SEMGREP = os.environ.get("KNIGHT_SEMGREP") or shutil.which("semgrep")
+SCAN_SECONDS = 300
+
+needs_semgrep = pytest.mark.skipif(SEMGREP is None and "CI" not in os.environ,
+                                   reason="semgrep not installed; set KNIGHT_SEMGREP or put it on the path")
+
+
+def rule_ids() -> list[str]:
+    return [r["id"] for r in yaml.safe_load(RULES.read_text(encoding="utf-8"))["rules"]]
+
+
+def scan(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+    """The policy job's scan, run in `root`, with Semgrep's settings and log kept in the test's own folder."""
+    if SEMGREP is None:
+        pytest.fail("CI is set and Semgrep is missing, so the policy job's scan was never tested")
+    env = {**os.environ, "SEMGREP_ENABLE_VERSION_CHECK": "0",
+           "SEMGREP_SETTINGS_FILE": str(tmp_path / "semgrep-settings.yml"),
+           "SEMGREP_LOG_FILE": str(tmp_path / "semgrep.log")}
+    return subprocess.run([SEMGREP, "scan", "--metrics=off", "--error", "--config", str(RULES),
+                           "--exclude", "scripts/semgrep", "."],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=SCAN_SECONDS, check=False)
+
+
+def test_every_knight_semgrep_rule_has_a_planted_case():
+    # Failed before its fix: there was no rules file.
+    ids = rule_ids()
+    assert len(ids) == len(set(ids)) == 8
+    text = PLANTED.read_text(encoding="utf-8")
+    for rid in ids:
+        assert re.search(rf"#\s*ruleid:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ruleid: case"
+        assert re.search(rf"#\s*ok:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ok: case"
+
+
+@needs_semgrep
+def test_a_planted_shell_true_call_fails_the_policy_job_semgrep_scan(tmp_path):
+    # Failed before its fix: there was no rules file.
+    root = tmp_path / "tree"
+    (root / "src" / "knight").mkdir(parents=True)
+    module = root / "src" / "knight" / "paths.py"
+    clean = (REPO / "src" / "knight" / "paths.py").read_text(encoding="utf-8")
+    module.write_text(clean, encoding="utf-8")
+    ok = scan(root, tmp_path)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    module.write_text(clean + '\n\nimport subprocess\n\nsubprocess.run("id", shell=True, timeout=5, check=False)\n',
+                      encoding="utf-8")
+    bad = scan(root, tmp_path)
+    assert bad.returncode == 1, bad.stdout + bad.stderr
+    assert "knight.subprocess-shell" in bad.stdout

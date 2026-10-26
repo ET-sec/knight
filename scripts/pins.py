@@ -15,6 +15,9 @@ What it reads, with no list to keep up to date:
   saved to needs a `sha256sum -c` or `shasum -a 256 -c` of its own in the same
   `run:`, against a SHA-256 written there or held in the env
 - the setup actions in SETUP_ACTIONS, which need a fixed `version`
+- every `pip install` in a workflow `run:` and in a Dockerfile `RUN` (pip_installs): it needs
+  --require-hashes -r FILE, and every requirement line in FILE needs a --hash=sha256:. A Dockerfile's FILE
+  is the destination of a COPY in the same file, read from the tracked file that COPY takes
 
 A new profile, a new build folder or a new compose service is picked up the
 day it lands, once git tracks it: only the files git tracks are read
@@ -62,6 +65,9 @@ FIXED_VERSION = re.compile(r"^(?:v|[a-z]+-)?\d+(\.\d+)*$")
 VARIABLE = re.compile(r"\$\{(\w+)\}|\$(\w+)")
 # Setup actions that install a tool at the version given in `with: version:`, and where that tool is released.
 SETUP_ACTIONS = {"open-policy-agent/setup-opa": "open-policy-agent/opa"}
+# pip, pip3 or pip3.12, by itself or as <venv>/bin/pip, python -m pip or uv pip.
+PIP = re.compile(r"^pip(\d+(\.\d+)*)?$")
+NO_HASHES = "does not install with --require-hashes -r FILE, so pip takes whatever the package index serves"
 
 
 @dataclass
@@ -418,6 +424,134 @@ def workflow_pins(root: Path) -> list[Pin]:
                         pin.problem = "takes whatever release is newest instead of a fixed version"
                     pins.append(pin)
     return pins
+
+
+@dataclass
+class PipInstall:
+    file: str  # the workflow or Dockerfile, from the repository root
+    line: int
+    command: str  # as written, one command of the run
+    requirements: list[str]  # each -r FILE, as written
+    problem: str = ""  # why it is not a hashed install; empty when it is
+
+
+def _pieces(run: str):
+    """Each command of a shell run, with a needle from its first line to find it in the file by."""
+    for line in run.replace("\\\n", "  ").splitlines():
+        for piece in re.split(r"&&|\|\||;", line):
+            if piece.strip():
+                yield piece.strip(), re.split(r"\s{2,}", piece.strip())[0]
+
+
+def _pip_args(words: list[str]) -> list[str] | None:
+    """The words after `install` when `words` runs pip install, or None when they do not."""
+    for i, w in enumerate(words[:-1]):
+        if PIP.match(os.path.basename(w)) and words[i + 1] == "install":
+            return words[i + 2:]
+    return None
+
+
+def _requirement_files(args: list[str]) -> list[str]:
+    out = []
+    for i, a in enumerate(args):
+        if a in ("-r", "--requirement") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--requirement="):
+            out.append(a.split("=", 1)[1])
+        elif a.startswith("-r") and len(a) > 2 and not a.startswith("--"):
+            out.append(a[2:])
+    return out
+
+
+def _unhashed(path: Path) -> tuple[int, str] | None:
+    """The first requirement line of a requirements file with no --hash=sha256:, as (line number, requirement)."""
+    for n, line in _instructions(path.read_text(encoding="utf-8")):
+        line = re.sub(r"(^|\s)#.*$", "", line).strip()
+        # Options such as --index-url are not requirements; an editable install is one, and it cannot carry a hash.
+        if not line or (line.startswith("-") and not line.startswith(("-e", "--editable"))):
+            continue
+        if "--hash=sha256:" not in line:
+            return n, line.split()[0] if not line.startswith("-") else line
+    return None
+
+
+def _pip_install(root: Path, rel: str, line: int, command: str, args: list[str], locate) -> PipInstall:
+    """`locate(FILE)` gives the tracked path FILE is read from, or the reason there is none."""
+    reqs = _requirement_files(args)
+    found = PipInstall(rel, line, command, reqs)
+    if "--require-hashes" not in args or not reqs:
+        found.problem = NO_HASHES
+        return found
+    tracked_files = set(tracked.files(root))
+    for req in reqs:
+        if "$" in req:
+            found.problem = f"reads {req}, set by a variable, so nothing can check its hashes"
+            return found
+        where = locate(req)
+        if where.startswith("!"):
+            found.problem = f"reads {req}, {where[1:]}, so nothing can check its hashes"
+            return found
+        if where not in tracked_files:
+            found.problem = f"reads {req}, which git does not track, so nothing can check its hashes"
+            return found
+        bad = _unhashed(root / where)
+        if bad:
+            found.problem = f"reads {req}, whose line {bad[0]} ({bad[1]}) has no --hash=sha256:"
+            return found
+    return found
+
+
+def _normal(path: str) -> str:
+    return os.path.normpath(path).replace(os.sep, "/")
+
+
+def _copied_from(rel: str, folder: str, insts: list[tuple[int, str]], dest: str) -> str:
+    """The tracked path a COPY in a Dockerfile puts at `dest`, read from the build folder."""
+    for _, inst in insts:
+        words = inst.split()
+        if not words or words[0].upper() != "COPY":
+            continue
+        rest = [w for w in words[1:] if not w.startswith("--")]
+        if len(rest) < 2:
+            continue
+        to = rest[-1]
+        for src in rest[:-1]:
+            if to == dest or (to.endswith("/") and to + os.path.basename(src) == dest):
+                return _normal(os.path.join(folder, src)) if folder != "." else _normal(src)
+    return f"!which no COPY in {rel} puts there"
+
+
+def pip_installs(root: Path = ROOT) -> list[PipInstall]:
+    """Every pip install in a workflow run and a Dockerfile RUN, with why it is not a hashed install."""
+    out = []
+    for path in [root / n for n in tracked.matching(root, ".github/workflows/*.y*ml")]:
+        text = path.read_text(encoding="utf-8")
+        doc = yaml.safe_load(text) or {}
+        rel = str(path.relative_to(root))
+        at = 0
+        for job in (doc.get("jobs") or {}).values():
+            job = job or {}
+            for step in job.get("steps") or []:
+                env = {**(doc.get("env") or {}), **(job.get("env") or {}), **(step.get("env") or {})}
+                wd = str(step.get("working-directory") or ((job.get("defaults") or {}).get("run") or {}).get("working-directory") or ".")
+                for command, needle in _pieces(str(step.get("run") or "")):
+                    args = _pip_args(_words(_fill(command, env)))
+                    if args is None:
+                        continue
+                    at = _line_of(text, needle, at)
+                    out.append(_pip_install(root, rel, at, command, args, lambda req, wd=wd: _normal(os.path.join(wd, req))))
+    for folder, rel in build_files(root):
+        insts = list(_instructions((root / rel).read_text(encoding="utf-8")))
+        for n, inst in insts:
+            words = inst.split(None, 1)
+            if len(words) < 2 or words[0].upper() != "RUN":
+                continue
+            for command, _ in _pieces(words[1]):
+                args = _pip_args(_words(command))
+                if args is not None:
+                    out.append(_pip_install(root, rel, n, command, args,
+                                            lambda req, rel=rel, folder=folder, insts=insts: _copied_from(rel, folder, insts, req)))
+    return out
 
 
 def discover(root: Path = ROOT) -> list[Pin]:

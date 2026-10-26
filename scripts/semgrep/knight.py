@@ -1,0 +1,83 @@
+# Planted cases for scripts/semgrep/knight.yml. Never imported or run: `semgrep --test` reads it, and the scan of
+# the tree and ruff leave it out. Each case sits under a comment that names its rule, after the word ruleid for a
+# line the rule must catch and after the word ok for a line it must leave alone.
+import asyncio
+import os
+import pickle
+import shutil
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+
+import requests
+import yaml
+
+argv = ["nmap", "-sV", "192.0.2.10"]
+text = "a: 1"
+
+# ruleid: knight.subprocess-shell
+subprocess.run("nmap -sV 192.0.2.10", shell=True, timeout=60, check=False)
+# ruleid: knight.subprocess-shell
+asyncio.create_subprocess_shell("nmap -sV 192.0.2.10")
+# ok: knight.subprocess-shell
+subprocess.run(argv, shell=False, timeout=60, check=False)
+
+# ruleid: knight.os-shell
+os.system("nmap -sV 192.0.2.10")
+# ok: knight.os-shell
+os.getcwd()
+
+# ruleid: knight.eval-exec
+eval(text)
+# ruleid: knight.eval-exec
+exec(text)
+# ok: knight.eval-exec
+ast_value = __import__("ast").literal_eval("[1, 2]")
+
+# ruleid: knight.unsafe-load
+pickle.loads(b"")
+# ruleid: knight.unsafe-load
+yaml.load(text, Loader=yaml.Loader)
+# ruleid: knight.unsafe-load
+yaml.unsafe_load(text)
+# ok: knight.unsafe-load
+yaml.safe_load(text)
+# ok: knight.unsafe-load
+yaml.load(text, Loader=yaml.SafeLoader)
+
+with tarfile.open("tool.tar") as tar:
+    # ruleid: knight.archive-extract
+    tar.extractall("out")
+    # ok: knight.archive-extract
+    tar.extractall("out", filter="data")
+with zipfile.ZipFile("tool.zip") as archive:
+    # ruleid: knight.archive-extract
+    archive.extractall("out")
+# ruleid: knight.archive-extract
+shutil.unpack_archive("tool.tar", "out")
+
+# ruleid: knight.tls-unverified
+requests.get("https://example.com", verify=False, timeout=10)
+context = ssl.create_default_context()
+# ruleid: knight.tls-unverified
+context.check_hostname = False
+# ruleid: knight.tls-unverified
+context.verify_mode = ssl.CERT_NONE
+# ruleid: knight.tls-unverified
+ssl._create_unverified_context()
+# ok: knight.tls-unverified
+requests.get("https://example.com", timeout=10)
+
+# ruleid: knight.tempfile-mktemp
+tempfile.mktemp()
+# ok: knight.tempfile-mktemp
+tempfile.mkstemp()
+
+# ruleid: knight.subprocess-timeout
+subprocess.run(argv, check=False)
+# ruleid: knight.subprocess-timeout
+subprocess.check_output(argv)
+# ok: knight.subprocess-timeout
+subprocess.run(argv, timeout=60, check=False)

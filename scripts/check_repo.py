@@ -713,10 +713,13 @@ def check_quality_gates(errors: list[str]) -> None:
 
 def check_pins(errors: list[str]) -> None:
     """Every image a profile, a Dockerfile, a compose file or a workflow names is pinned by tag and digest,
-    every release binary a workflow downloads is checked by SHA-256, and every build folder is one
-    Dependabot watches (scripts/pins.py finds them all)."""
+    every release binary a workflow downloads is checked by SHA-256, every pip install in a workflow or a
+    Dockerfile is hashed, and every build folder is one Dependabot watches (scripts/pins.py finds them all)."""
     for pin in pins.unpinned(pins.discover(ROOT)):
         errors.append(f"{pin.file}:{pin.line}: {pin.ref} is {pin.problem}; pin it so the tool freshness check and the lab test what runs")
+    for install in pins.pip_installs(ROOT):
+        if install.problem:
+            errors.append(f"{install.file}:{install.line}: {install.command} {install.problem}")
     errors.extend(pins.dependabot_gaps(ROOT))
 
 

@@ -1,0 +1,114 @@
+# Knight's own Semgrep rules. The policy job runs them over the tree, and `semgrep --test` checks each against
+# its planted cases in knight.py, a `# ruleid:` line it must catch and an `# ok:` line it must leave alone.
+# A new rule comes with both cases; tests/test_semgrep.py fails on a rule that has none.
+rules:
+  - id: knight.subprocess-shell
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A subprocess started through a shell runs whatever the string turns into after the shell expands it.
+      Pass an argument list with shell=False.
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$FN(..., shell=$SHELL, ...)
+          - pattern: asyncio.create_subprocess_shell(...)
+          - pattern: $LOOP.subprocess_shell(...)
+      - pattern-not: subprocess.$FN(..., shell=False, ...)
+
+  - id: knight.os-shell
+    languages: [python]
+    severity: ERROR
+    message: >-
+      os.system and os.popen run their argument through a shell. Use subprocess.run with an argument list and a timeout.
+    pattern-either:
+      - pattern: os.system(...)
+      - pattern: os.popen(...)
+
+  - id: knight.eval-exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      eval and exec run a string as Python code. Parse the data instead, for example with json or ast.literal_eval.
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+
+  - id: knight.unsafe-load
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This loader can run code that the data names. Use json, or yaml.safe_load.
+    patterns:
+      - pattern-either:
+          - pattern: pickle.$FN(...)
+          - pattern: marshal.load(...)
+          - pattern: marshal.loads(...)
+          - pattern: shelve.open(...)
+          - pattern: yaml.load(...)
+          - pattern: yaml.load_all(...)
+          - pattern: yaml.unsafe_load(...)
+          - pattern: yaml.unsafe_load_all(...)
+          - pattern: yaml.full_load(...)
+          - pattern: yaml.full_load_all(...)
+      - pattern-not: pickle.dump(...)
+      - pattern-not: pickle.dumps(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+      - pattern-not: yaml.load_all(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load_all(..., Loader=yaml.CSafeLoader, ...)
+
+  - id: knight.archive-extract
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Extracting an archive without the data filter lets a member write outside the target folder, through
+      an absolute path, a .. part or a link. Use a tar archive's extract or extractall with filter="data".
+    patterns:
+      - pattern-either:
+          - pattern: $ARCHIVE.extractall(...)
+          - pattern: $ARCHIVE.extract(...)
+          - pattern: shutil.unpack_archive(...)
+      - pattern-not: $ARCHIVE.extractall(..., filter="data", ...)
+      - pattern-not: $ARCHIVE.extract(..., filter="data", ...)
+      - pattern-not: shutil.unpack_archive(..., filter="data", ...)
+
+  - id: knight.tls-unverified
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This turns off the check of the server's certificate, so anyone on the path can stand in for the server.
+    paths:
+      include:
+        - /src/
+        - /scripts/
+    pattern-either:
+      - pattern: $FN(..., verify=False, ...)
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: $CONTEXT.check_hostname = False
+      - pattern: $CONTEXT.verify_mode = ssl.CERT_NONE
+      - pattern: $FN(..., cert_reqs=ssl.CERT_NONE, ...)
+
+  - id: knight.tempfile-mktemp
+    languages: [python]
+    severity: ERROR
+    message: >-
+      tempfile.mktemp returns a name that another process can take before this one opens it.
+      Use tempfile.mkstemp, NamedTemporaryFile or mkdtemp.
+    pattern: tempfile.mktemp(...)
+
+  - id: knight.subprocess-timeout
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A subprocess with no timeout waits forever on a hung daemon or tool. Pass timeout= and handle
+      subprocess.TimeoutExpired with the module's own error.
+    paths:
+      include:
+        - /src/knight/
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.run(...)
+          - pattern: subprocess.call(...)
+          - pattern: subprocess.check_call(...)
+          - pattern: subprocess.check_output(...)
+      - pattern-not: subprocess.$FN(..., timeout=$SECONDS, ...)

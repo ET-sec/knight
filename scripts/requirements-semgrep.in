@@ -1,0 +1,3 @@
+# Semgrep, for the policy job's scan with Knight's own rules (scripts/semgrep/knight.yml). It installs into an
+# environment of its own, because it pulls in packages the test environment should not carry.
+semgrep==1.181.0

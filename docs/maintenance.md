@@ -116,19 +116,31 @@ Every job below is in `.github/workflows/ci.yml`, except the daily tool freshnes
 |------|-------|-----|
 | Every pull request | Policy tests against the real catalog and the example scope | `policy` |
 | Every pull request | Every line of the gate covered by a test (`--coverage --threshold 100`) | `policy` |
+| Every pull request | Ruff lint over the rules `pyproject.toml` names, and mypy strict typing of the modules it lists ([Quality gates](#quality-gates)) | `policy` |
+| Every pull request | Knight's own Semgrep rules catch their planted cases, then find nothing in the tree ([Quality gates](#quality-gates)) | `policy` |
 | Every pull request | Python unit tests (`python -m pytest -q`) | `policy` |
 | Every pull request | Live tests against the bundled lab, including the M1 exit test (`KNIGHT_LAB_TESTS=1`). Each live test runs under an engagement id of its own, since a halt or a lane stop kills every container of its engagement on the whole Docker host; a session that runs them holds an exclusive lock at `/tmp/knight-lab-tests-<uid>.lock`, one fixed path whatever `TMPDIR` says, so two sessions on one machine take turns; and the test that takes the lab down runs last and skips while another run's tools are attached (`tests/livelab.py`) | `lab` |
-| Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA; it reads only files git tracks (`scripts/tracked.py`) | `repo-checks` (`scripts/check_repo.py`) |
+| Every pull request | Writing rules, compliance claims in docs and diagram text, broken links outside code blocks, catalog fields, lane names, test counts, scope schema, stale renders, Actions pinned by commit SHA, images and release binaries pinned, every `pip install` in a workflow or Dockerfile hashed; it reads only files git tracks (`scripts/tracked.py`) | `repo-checks` (`scripts/check_repo.py`) |
 | Every pull request | Secrets in the full git history | `secrets` (gitleaks) |
 | Every pull request | Workflow security audit | `workflow-audit` (zizmor) |
 | Weekly | Tools and bundled authorization data past their review date, and example scopes whose window has ended, fail the build and need a review commit | `repo-checks` on the schedule, with `--strict-freshness` |
-| Weekly | Update pull requests, each after a 7<!--fact:dependabot_cooldown_days--> day cooldown and never merged automatically, for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt`, `crawler/requirements.txt` and `requirements-dev.txt`, the Node packages in `package.json`, the base images in the Dockerfiles of `crawler/`, `guard/`, `lab/lure/`, `osint/` and `zap/`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
+| Weekly | Update pull requests, each after a 7<!--fact:dependabot_cooldown_days--> day cooldown and never merged automatically, for the pinned GitHub Actions, the Python packages in `scripts/requirements.txt`, `scripts/requirements-semgrep.txt`, `crawler/requirements.txt` and `requirements-dev.txt`, the Node packages in `package.json`, the Go modules in `naabu/go.sum`, the base images in the Dockerfiles of `crawler/`, `guard/`, `lab/lure/`, `naabu/`, `nmap/`, `osint/` and `zap/`, and the Juice Shop image in `lab/compose.yaml` | Dependabot (`.github/dependabot.yml`) |
 | Daily | Every pinned image and release binary compared with upstream (versions behind and days behind), and each image Knight builds, plus each pinned image that runs as it is, scanned with Grype for fixable Critical and High vulnerabilities, in one issue titled "Tool freshness" that the workflow opens, updates and closes ([tool-freshness.md](tool-freshness.md)) | `tool-freshness` workflow |
 | By hand | The upstream image pins in `profiles/` (nmap, naabu), which Dependabot cannot read: the freshness issue says when they are behind, and a maintainer opens the pull request | Maintainer |
 | By hand | The owner's proof and the lookup of target names off the lab against public DNS: `KNIGHT_LIVE_DNS=1 python -m pytest tests/test_doh_live.py`, after changing the resolvers, refreshing the root trust anchors or updating dnspython | Maintainer |
 | Each release | METRICS.md regenerated from the lab golden run, per model | Release workflow (Release milestone) |
 
 The diagram render check warns instead of failing until `docs/diagrams/.rendered.json` is first recorded. The example scope's window warns 60<!--fact:window_warn_days--> days before it ends.
+
+## Quality gates
+
+The `policy` job checks Knight's own Python code with three tools before the unit tests run. Each reads what it checks from a file in the repository, so a change to a gate is a reviewed change like any other.
+
+- **Ruff** (`ruff check .`) checks the rules `[tool.ruff.lint] select` in `pyproject.toml` names, at the version `requirements-dev.txt` pins. `scripts/check_repo.py` fails when `select` is missing.
+- **mypy** holds the modules `[tool.mypy] files` lists to strict typing. Each security module in `scripts/check_repo.py` `SECURITY_MODULES` joins that list in the commit that adds it, and the repo check fails while one that exists is left out, or when `strict` or `follow_imports = "silent"` is dropped.
+- **Semgrep** runs Knight's own rules, `scripts/semgrep/knight.yml`, over the tree: no subprocess through a shell, no `os.system` or `os.popen`, no `eval` or `exec`, no loader that can run code (pickle, marshal, shelve, an unsafe YAML load), no archive extracted without the data filter, no `tempfile.mktemp`, no unverified Transport Layer Security (TLS) in `src/` and `scripts/`, and a timeout on every subprocess in `src/knight/`. Each rule has a planted case it must catch and one it must leave alone in `scripts/semgrep/knight.py`; `semgrep --test` checks them, the scan leaves that folder out, and `tests/test_semgrep.py` fails on a rule without both. Semgrep installs into an environment of its own from `scripts/requirements-semgrep.txt`, pinned by version and hash and compiled with the command in its header. Its scan test in `tests/test_semgrep.py` runs the Semgrep that `KNIGHT_SEMGREP` names, or the one on the path; without either it skips, and under CI it fails.
+
+Every `pip install` in a workflow `run:` or a Dockerfile `RUN` installs with `--require-hashes -r FILE`, and every requirement line in that file carries a `--hash=sha256:`. `scripts/pins.py` `pip_installs` finds each one, and `scripts/check_repo.py` fails on one that does not.
 
 ## Reviewing a tool
 

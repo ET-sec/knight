@@ -34,12 +34,15 @@ opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null &&
 python3 scripts/check_repo.py
 ruff check .
 mypy
+semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --error --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 
 `ruff check .` checks the rules `[tool.ruff.lint]` in `pyproject.toml` names, with the ruff version `requirements-dev.txt` pins, as the `policy` job does.
 
 `mypy` holds the modules `[tool.mypy] files` lists to strict typing. Each security module that `scripts/check_repo.py` `SECURITY_MODULES` names joins that list in the commit that adds it, and the repo check fails while one is left out.
+
+Semgrep checks the tree against Knight's own rules in `scripts/semgrep/knight.yml`, each with a planted case in `scripts/semgrep/knight.py`; a new rule needs a case it catches and one it leaves alone. Install it into an environment of its own with `pip install --require-hashes --only-binary=:all: -r scripts/requirements-semgrep.txt`, and set `KNIGHT_SEMGREP` to its `semgrep` so `tests/test_semgrep.py` runs its scan test instead of skipping it.
 
 The repo checks read only the files git tracks, so a build copy or an editor's leftovers are never checked. `git add` a new doc or diagram source before you run `scripts/check_repo.py` or `scripts/check_repo.py --record-renders`; until then neither sees it.
 
