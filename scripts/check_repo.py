@@ -817,6 +817,29 @@ def _runs_docker(node: ast.AST) -> bool:
     return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
 
 
+def check_container_logs(errors: list[str]) -> None:
+    """Every container Knight starts keeps no Docker log, so tool output never lands under the daemon's data root (06-build-review).
+
+    Docker's default log driver writes what a container prints to a file under its data root, a copy of the evidence
+    outside the folders records.py writes and the audit chain vouches for. This finds every `.argv("run", ...)` call
+    in a tracked src/knight module whose literal arguments lack "--log-driver" followed by "none".
+    """
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        for line in sorted({node.lineno for node in ast.walk(tree) if _starts_with_a_log(node)}):
+            errors.append(f"{name}:{line}: starts a container without --log-driver none; Docker would keep its output under the "
+                          "daemon's data root, outside the folders records.py writes (docs/research/06-build-review.md)")
+
+
+def _starts_with_a_log(node: ast.AST) -> bool:
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "argv" and node.args):
+        return False
+    words = [a.value if isinstance(a, ast.Constant) else None for a in node.args]
+    if words[0] != "run":
+        return False
+    return not any(words[i:i + 2] == ["--log-driver", "none"] for i in range(len(words) - 1))
+
+
 # The folders under $KNIGHT_HOME that hold records and evidence; only src/knight/records.py names them.
 EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw"})
 RECORDS_MODULE = "src/knight/records.py"
@@ -1041,6 +1064,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_docker_calls(errors)
+    check_container_logs(errors)
     check_evidence_paths(errors)
     check_quality_gates(errors)
     check_pins(errors)

@@ -43,7 +43,7 @@ def scan(root: Path, tmp_path: Path) -> subprocess.CompletedProcess:
 def test_every_knight_semgrep_rule_has_a_planted_case():
     # Failed before its fix: there was no rules file.
     ids = rule_ids()
-    assert len(ids) == len(set(ids)) == 8
+    assert len(ids) == len(set(ids)) == 9
     text = PLANTED.read_text(encoding="utf-8")
     for rid in ids:
         assert re.search(rf"#\s*ruleid:\s*{re.escape(rid)}\s*$", text, re.M), f"{rid} has no # ruleid: case"

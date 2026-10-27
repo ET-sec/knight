@@ -83,6 +83,18 @@ def test_guard_runs_with_only_the_capabilities_it_needs(fake):
     assert cmd[-2:] == ["knight-guard:test", "172.18.0.2"]
 
 
+def test_every_guard_keeps_no_container_log(fake):
+    # Failed before its fix: a guard's container log held what its script printed, under Docker's data
+    # root. A tool guard and a name lookup's guard both start with --log-driver none right after --rm.
+    f = fake()
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
+    guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "r", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes())
+    runs = [dockerargv.args(c) for c in f.calls if dockerargv.sub(c) == "run"]
+    assert len(runs) == 2
+    for args in runs:
+        assert args[:5] == ["run", "-d", "--rm", "--log-driver", "none"], args
+
+
 def test_guard_that_never_reports_ready_is_removed(fake):
     f = fake(ready=False)
     with pytest.raises(guard.GuardError, match="did not report ready"):
@@ -402,6 +414,25 @@ def test_a_resolve_guard_reports_ready_the_same_way(fake):
     subs = [dockerargv.sub(c) for c in f.calls]
     assert subs[subs.index("run"):] == ["run", "exec"]
     assert dockerargv.args(f.calls[-1]) == ["exec", "g", "/bin/sh", "/usr/local/bin/guard.sh", "ready"]
+
+
+@live
+def test_real_guard_comes_up_with_container_logs_off():
+    # For CI's lab job: a real daemon records the none log driver for the guard, refuses docker
+    # logs for it, and the guard still comes up ready through its exec probe, so readiness never needed a log.
+    guard.ensure_image(daemon=daemons.lanes())
+    guard.ensure_egress_network(daemon=daemons.lanes())
+    eng = livelab.engagement("guard-logs")
+    name = guard.start("192.0.2.10", guard.EGRESS_NETWORK, f"knight-test-logs-guard-{eng}", "g", eng, daemon=daemons.lanes())
+    try:
+        driver = livelab.docker("inspect", "--format", "{{.HostConfig.LogConfig.Type}}", name)
+        assert driver.returncode == 0 and driver.stdout.strip() == "none", driver.stdout + driver.stderr
+        logs = livelab.docker("logs", name)
+        assert logs.returncode != 0 and logs.stdout == "", logs.stdout
+        ready = livelab.docker("exec", name, "/bin/sh", "/usr/local/bin/guard.sh", "ready")
+        assert ready.returncode == 0, ready.stderr
+    finally:
+        guard.stop(name, daemon=daemons.lanes())
 
 
 def test_guard_sh_ready_answers_from_the_file_alone(tmp_path):

@@ -277,6 +277,11 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     assert tool_cmd[tool_cmd.index("--memory") + 1] == "512m"
     assert tool_cmd[tool_cmd.index("--pids-limit") + 1] == "128"
     assert tool_cmd[tool_cmd.index("--cpus") + 1] == "1"
+    # Failed before its fix: Docker keeps no log of the name lookup or the tool, so their output lives
+    # only in the folders records.py writes under $KNIGHT_HOME.
+    for cmd in (resolve_cmd, tool_cmd):
+        rm = cmd.index("--rm")
+        assert cmd[rm + 1:rm + 3] == ["--log-driver", "none"], cmd
     assert docker.guards[0][:2] == ("172.18.0.2", "knight-lab")
     assert tool_cmd[tool_cmd.index("--network") + 1] == f"container:{docker.guards[0][2]}"
     assert docker.guards[-1][0] == "stopped"

@@ -462,6 +462,18 @@ def test_crtsh_lookup_end_to_end(signed, box):
 
 
 @needs_opa
+def test_the_fetcher_runs_with_no_container_log(signed, box):
+    # Failed before its fix: Docker's log driver kept the fetcher's reply under its data root, a copy of
+    # the evidence outside $KNIGHT_HOME. The fetcher's container starts with --log-driver none right after --rm.
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done", result.reasons
+    cmd = box.cmds[0]
+    rm = cmd.index("--rm")
+    assert cmd[rm + 1:rm + 3] == ["--log-driver", "none"], cmd
+
+
+@needs_opa
 def test_found_names_never_become_targets_or_graph_nodes(signed, box):
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     go(box, call(), verified(signed))

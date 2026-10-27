@@ -8,7 +8,8 @@ the call may reach there when it has one: for a one-port profile (catalog
 drop everything except loopback and that address, or that address and
 port, writes its ready file, and waits. The harness learns the guard is
 ready from the exit code of `guard.sh ready`, which it runs in the guard
-with docker exec, and reads no guard output at all. The tool then runs inside the guard's network namespace
+with docker exec, and reads no guard output at all; the guard starts with
+`--log-driver none`, so Docker keeps no log of it either. The tool then runs inside the guard's network namespace
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
 
@@ -116,7 +117,7 @@ def start(
     if resolve:
         _internal(network, daemon=daemon)
     argv = daemon.argv(
-        "run", "-d", "--rm", "--name", name,
+        "run", "-d", "--rm", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
         "--label", "knight.role=guard",

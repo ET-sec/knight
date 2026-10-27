@@ -121,3 +121,15 @@ rules:
               - pattern: subprocess.$FN(...)
               - pattern-not: subprocess.$FN(..., timeout=$SECONDS, ...)
           - pattern: subprocess.$FN(..., timeout=None, ...)
+
+  - id: knight.no-container-logs
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Every container Knight starts runs with --log-driver none, so docker logs has nothing to read, and a container
+      log would be a copy of tool output outside the folders records.py writes. Read an exit code instead, as the
+      guard's readiness probe does with docker exec.
+    paths:
+      include:
+        - /src/knight/
+    pattern: $D.argv("logs", ...)

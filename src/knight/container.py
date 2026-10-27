@@ -251,8 +251,10 @@ def container_argv(
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
         raise RunError(f"no image was made ready for {prof.data.get('id')!r}; the backend makes it ready before the call is claimed")
+    # --log-driver none: Docker keeps no copy of the tool's output under its data root, so the output lives only in
+    # the folders records.py writes under $KNIGHT_HOME (06-build-review).
     cmd = daemon.argv(
-        "run", "--rm", "--name", name,
+        "run", "--rm", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
         "--label", f"knight.lane={lane}",

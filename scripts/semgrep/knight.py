@@ -15,6 +15,8 @@ from subprocess import Popen, run
 import requests
 import yaml
 
+from knight import daemons
+
 argv = ["nmap", "-sV", "192.0.2.10"]
 text = "a: 1"
 
@@ -103,3 +105,9 @@ run(argv, timeout=None, check=False)
 subprocess.run(argv, timeout=60, check=False)
 # ok: knight.subprocess-timeout
 run(argv, timeout=60, check=False)
+
+daemon = daemons.lanes()
+# ruleid: knight.no-container-logs
+daemon.argv("logs", "knight-guard")
+# ok: knight.no-container-logs
+daemon.argv("exec", "knight-guard", "/bin/sh", "/usr/local/bin/guard.sh", "ready")

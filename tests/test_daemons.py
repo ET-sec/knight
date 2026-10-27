@@ -201,6 +201,18 @@ def test_docker_host_and_docker_context_never_reach_a_docker_command(verified, m
         assert env["DOCKER_CONFIG"] == str(tmp_path / "docker-config"), cmd
 
 
+@needs_opa
+def test_every_container_knight_starts_keeps_no_log(verified, monkeypatch, real_identity, real_stop_containers, real_drop_all):
+    # Failed before its fix: every tool, name lookup, fetcher and guard container kept a Docker log of its
+    # output under the daemon's data root. Each docker run in the full drive now has --log-driver none after --rm.
+    fake = drive(monkeypatch, verified)
+    runs = [dockerargv.args(cmd) for cmd, _ in fake.calls if dockerargv.sub(cmd) == "run"]
+    assert any("-d" in args for args in runs) and any("-d" not in args for args in runs)
+    for args in runs:
+        rm = args.index("--rm")
+        assert args[rm + 1:rm + 3] == ["--log-driver", "none"], args
+
+
 # --- the lanes daemon, from the operator's knight.toml ------------------------------------
 
 

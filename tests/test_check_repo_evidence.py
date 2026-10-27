@@ -7,6 +7,10 @@ assets` came to glob runs/<run_id>/ and list any file there. The check finds
 a `/` with one of the folder names on either side, and a `joinpath` or
 `os.path.join` given one of them; a call that joins other names, such as
 confine.py writing a config.json, is left alone.
+
+The same slice keeps tool output out of Docker's data root: every
+`.argv("run", ...)` under src/knight must carry the literal pair
+`"--log-driver", "none"`, or check_container_logs names the line.
 """
 
 import importlib.util
@@ -17,6 +21,8 @@ import gitrepo
 REPO = Path(__file__).resolve().parents[1]
 WHY = ("names an evidence folder outside src/knight/records.py; read and write records and evidence through records.py "
        "so only what the audit chain vouches for is read (docs/research/06-build-review.md)")
+LOGS = ("starts a container without --log-driver none; Docker would keep its output under the daemon's data root, "
+        "outside the folders records.py writes (docs/research/06-build-review.md)")
 
 
 def load():
@@ -26,8 +32,8 @@ def load():
     return mod
 
 
-def checked(root: Path, files: dict[str, str], untracked: dict[str, str] | None = None) -> list[str]:
-    """check_evidence_paths over a git tree holding `files`, staged, and `untracked`, written but never staged."""
+def checked(root: Path, files: dict[str, str], untracked: dict[str, str] | None = None, check: str = "check_evidence_paths") -> list[str]:
+    """`check` (check_evidence_paths unless named) over a git tree holding `files`, staged, and `untracked`, written but never staged."""
     mod = load()
     mod.ROOT = root
     gitrepo.init(root)
@@ -37,7 +43,7 @@ def checked(root: Path, files: dict[str, str], untracked: dict[str, str] | None 
         (root / name).write_text(text)
     gitrepo.stage(root, ".gitignore", *files)
     errors: list[str] = []
-    mod.check_evidence_paths(errors)
+    getattr(mod, check)(errors)
     return errors
 
 
@@ -80,4 +86,34 @@ def test_the_repository_names_evidence_folders_only_in_records():
     mod = load()
     errors: list[str] = []
     mod.check_evidence_paths(errors)
+    assert errors == []
+
+
+def test_a_container_started_with_a_log_is_an_error(tmp_path):
+    # Failed before its fix: the check did not exist, and container.py and guard.py started containers with Docker's
+    # default log driver. A docker run is an error unless "--log-driver", "none" sit side by side as literals.
+    body = (
+        "def start(daemon, name, kind):\n"
+        "    a = daemon.argv('run', '--rm', '--name', name)\n"
+        "    b = daemon.argv('run', '-d', '--rm', '--log-driver', 'json-file', '--name', name)\n"
+        "    c = daemon.argv('run', '--rm', '--log-driver', kind, 'none')\n"
+        "    d = self.daemon.argv(\n"
+        "        'run', '--rm', name,\n"
+        "    )\n"
+    )
+    fine = (
+        "def start(daemon, name):\n"
+        "    a = daemon.argv('run', '--rm', '--log-driver', 'none', '--name', name)\n"
+        "    b = daemon.argv('run', '-d', '--rm', '--log-driver', 'none', '--name', name)\n"
+        "    c = daemon.argv('exec', name, 'run')\n"
+        "    d = daemon.argv('logs', name)\n"
+        "    e = ['run', '--rm']\n"
+    )
+    errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/fine.py": fine},
+                     {"src/knight/loose.py": body}, check="check_container_logs")
+    assert errors == [f"src/knight/stray.py:{line}: {LOGS}" for line in (2, 3, 4, 5)]
+    # The same rule on the tree itself: every container Knight starts keeps no log.
+    mod = load()
+    errors = []
+    mod.check_container_logs(errors)
     assert errors == []
