@@ -2,7 +2,7 @@
 
 ## Who decides
 
-Knight has one maintainer today, listed in the [README](README.md) and in [.github/CODEOWNERS](.github/CODEOWNERS). The maintainer reviews and merges pull requests, sets the roadmap, and makes the final call when contributors disagree.
+Knight has one maintainer today, listed in the [README](README.md) and in [.github/CODEOWNERS](.github/CODEOWNERS). The maintainer reviews and merges pull requests, sets the roadmap, and makes the final call when contributors disagree. The maintainer's own commits carry no Developer Certificate of Origin sign-off, as [CONTRIBUTING.md](CONTRIBUTING.md#developer-certificate-of-origin) says.
 
 ## How decisions are made
 

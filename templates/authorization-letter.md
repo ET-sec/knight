@@ -26,6 +26,20 @@ The person signing for the Client confirms that:
 3. Any other party with control over a listed system or the premises it sits in (for example a landlord, a parent company, a hosting provider, a managed service provider, or a public body that controls a building) has been told about the test or has consented, as recorded here: [party, how informed, date, reference].
 4. The signer has disclosed any conflict of interest: [none, or describe].
 
+### Phone callback
+
+Before testing starts, the Tester confirms the signer's authority by calling the Client back on a number published by the Client, never one taken from this letter or from the person who sent it, and records the call here.
+
+| Field | Entry |
+|-------|-------|
+| Who confirmed (name and title at the Client) | [name], [title] |
+| Who called (name, for the Tester) | [name] |
+| Number called | [number] |
+| Where the number was published (never this letter) | [for example the Client's website contact page or a public register, with its address or reference] |
+| When | [date and time with time zone offset] |
+| Channel | [for example a voice call to a landline] |
+| Outcome | [authority confirmed / not confirmed] |
+
 ## 3. What is authorized
 
 The Client authorizes the Tester to perform security testing of the systems in schedule A, using the techniques and under the conditions in the rules of engagement for engagement [engagement id], during the window below.
