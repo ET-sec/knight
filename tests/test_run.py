@@ -356,19 +356,30 @@ def test_knight_assets_refuses_a_record_changed_after_the_call(home, capsys):
     assert "does not match the hash in the audit chain" in captured.err and "4444" not in captured.out
 
 
-def test_knight_assets_refuses_a_record_whose_evidence_is_gone(home, capsys):
-    vouched_call("lab-001", "r1", assets=[port(3000)])
+def listed(kind, number, address="172.18.0.2"):
+    """One item of the `kind` list a record holds: an open port for assets, a crawled page for pages."""
+    return port(number, address) if kind == "assets" else {"target": "juice-shop.lab.test", "path": f"/{number}", "status": 200}
+
+
+def numbers(kind, items):
+    return [item["port"] if kind == "assets" else int(item["path"].lstrip("/")) for item in items]
+
+
+@pytest.mark.parametrize("kind", ["assets", "pages"])
+def test_knight_assets_refuses_a_record_whose_evidence_is_gone(home, capsys, kind):
+    vouched_call("lab-001", "r1", **{kind: [listed(kind, 3000)]})
     for kept in (home / "evidence").glob("*"):
         kept.unlink()
-    assert cli.main(["assets", "lab-001", "r1"]) == 2
+    assert cli.main([kind, "lab-001", "r1"]) == 2
     assert "is missing" in capsys.readouterr().err
 
 
-def test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets(home):
-    vouched_call("lab-001", "r1", assets=[port(3000)])
-    vouched_call("lab-002", "r1", output=NMAP_XML + b" ", assets=[port(8080, "172.18.0.3")])
-    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
-    assert [a["port"] for a in run.assets("lab-002", "r1")] == [8080]
+@pytest.mark.parametrize("kind", ["assets", "pages"])
+def test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets(home, kind):
+    vouched_call("lab-001", "r1", **{kind: [listed(kind, 3000)]})
+    vouched_call("lab-002", "r1", output=NMAP_XML + b" ", **{kind: [listed(kind, 8080, "172.18.0.3")]})
+    assert numbers(kind, getattr(run, kind)("lab-001", "r1")) == [3000]
+    assert numbers(kind, getattr(run, kind)("lab-002", "r1")) == [8080]
 
 
 def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
@@ -421,11 +432,12 @@ def test_a_run_with_no_finished_call_is_refused_with_its_engagement_named(home):
     assert str(caught.value) == "no records of finished calls for run 'r2' in the audit chain for 'lab-001'; check the run id with knight audit attempts"
 
 
+@pytest.mark.parametrize("kind", ["assets", "pages"])
 @pytest.mark.parametrize("held", [{"port": 3000}, [3000], [[port(3000)]]])
-def test_assets_that_are_not_a_list_of_records_are_refused(home, held):
-    vouched_call("lab-001", "r1", assets=held)
-    with pytest.raises(run.RunError, match="not a list of records"):
-        run.assets("lab-001", "r1")
+def test_assets_that_are_not_a_list_of_records_are_refused(home, held, kind):
+    vouched_call("lab-001", "r1", **{kind: held})
+    with pytest.raises(run.RunError, match=f"holds {kind} that are not a list of records"):
+        getattr(run, kind)("lab-001", "r1")
 
 
 @pytest.mark.parametrize("ids", [("../lab-001", "r1"), ("lab-001", "../r1"), ("lab-001", "")])
