@@ -101,6 +101,8 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 ### Run loop, approvals and state (M1)
 
+**R6. Two listings read any file in a run folder.** `knight pages` and `knight assets` globbed `runs/<run_id>/*-done.json` and printed whatever they found, so a planted or edited file showed up as a finding and a malformed one crashed the command. The run folder is shared by every engagement that uses the same run id, so `knight assets r1` also mixed engagements. Both now take `<engagement> <run_id>` and read only the records that engagement's audit chain names, through `src/knight/records.py`, checking each record's hash and its evidence as the graph does; `scripts/check_repo.py` fails on an evidence folder path built anywhere else under `src/knight`. Lesson: every reader of evidence goes through the one reader the chain indexes, and a repository check keeps it that way. Tests: `test_a_planted_done_record_never_appears_in_knight_assets`, `test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets`, `test_the_repository_names_evidence_folders_only_in_records`.
+
 **R5. Approvals lived too long (2026-10-13).** Approvals defaulted to 15 minutes with a 24 hour cap, far longer than the gap between signing and the job claim. They now default to 10 minutes, 30 at most; signing refuses a longer lifetime and verify refuses a longer expiry even with a valid signature. Test: `test_expiry_past_the_cap_is_refused_even_when_signed`. Principle P10.
 
 **R4. Two runs could spend one approval (2026-10-13).** Two runs starting at once could both use the same one-time approval. Now exactly one runs and the other is refused and recorded. Test: `test_two_runs_racing_on_one_approval_run_once`.

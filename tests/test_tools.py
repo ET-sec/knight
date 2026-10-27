@@ -304,7 +304,7 @@ def test_a_crawl_runs_on_the_built_image_and_records_pages(verified, home, docke
     assert any("-sL" in c for c in docker.calls)
     assert [p["path"] for p in result.pages] == ["/", "/ftp"] and result.assets is None
     assert json.loads(result.record.read_text())["image"] == "knight-crawler:test"
-    assert [p["path"] for p in run.pages("w1")] == ["/", "/ftp"]
+    assert [p["path"] for p in run.pages("lab-001", "w1")] == ["/", "/ftp"]
 
 
 @needs_opa
@@ -312,17 +312,19 @@ def test_knight_pages_lists_what_a_run_found(verified, home, docker, monkeypatch
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = jsonl(page(forms=[{"action": "/login", "method": "post", "inputs": ["email"]}]))
     run.execute(dict(CRAWL), verified[0], verified[2])
-    assert cli.main(["pages", "w1"]) == 0
+    assert cli.main(["pages", "lab-001", "w1"]) == 0
     assert "200  juice-shop.lab.test/  text/html  Home  forms 1" in capsys.readouterr().out
-    assert cli.main(["pages", "w1", "--json"]) == 0
+    assert cli.main(["pages", "lab-001", "w1", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["forms"][0]["action"] == "/login"
     with pytest.raises(run.RunError, match="no records"):
-        run.pages("nope")
+        run.pages("lab-001", "nope")
 
 
 def test_knight_pages_with_nothing_found(home, capsys):
-    (home / "runs" / "empty").mkdir(parents=True)
-    assert cli.main(["pages", "empty"]) == 1
+    # A finished call the chain vouches for that kept no pages, such as a scan, lists none.
+    call = dict(CRAWL, run_id="empty", lane="scout", tool="nmap", profile=None, inputs={"port_profile": "top100"})
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(b"<nmaprun/>"), assets=[]), {})
+    assert cli.main(["pages", "lab-001", "empty"]) == 1
     assert "no pages recorded" in capsys.readouterr().out
 
 

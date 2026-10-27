@@ -68,7 +68,7 @@ def test_m1_exit(engagement, capsys):
     good = tmp / "good.json"
     good.write_text(json.dumps({"engagement": eng, "run_id": "exit", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}))
     assert cli.main([*base, str(good)]) == 0
-    inventory = run.assets("exit")
+    inventory = run.assets(eng, "exit")
     assert any(a["port"] == 3000 and a["state"] == "open" and a["basis"]["state"] == "observed" for a in inventory)
     assert all({"address", "port", "protocol", "state", "basis", "target"} <= set(a) for a in inventory)
 

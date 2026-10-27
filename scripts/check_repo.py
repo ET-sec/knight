@@ -817,6 +817,42 @@ def _runs_docker(node: ast.AST) -> bool:
     return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
 
 
+# The folders under $KNIGHT_HOME that hold records and evidence; only src/knight/records.py names them.
+EVIDENCE_FOLDERS = frozenset({"evidence", "runs", "osint", "records", "raw"})
+RECORDS_MODULE = "src/knight/records.py"
+
+
+def check_evidence_paths(errors: list[str]) -> None:
+    """Only src/knight/records.py builds a path into an evidence folder, so every reader goes through the audit chain (06-build-review).
+
+    A path built elsewhere can read a file the chain does not vouch for, as knight pages and knight assets once
+    globbed runs/<run_id>/. This finds a `/` with a folder name from EVIDENCE_FOLDERS on either side, and a
+    `joinpath` or `os.path.join` given one of them as an argument; a join of other names is left alone.
+    """
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        if name == RECORDS_MODULE:
+            continue
+        path = ROOT / name
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
+        for line in sorted({node.lineno for node in ast.walk(tree) if _names_evidence_folder(node)}):
+            errors.append(f"{name}:{line}: names an evidence folder outside {RECORDS_MODULE}; read and write records and evidence "
+                          "through records.py so only what the audit chain vouches for is read (docs/research/06-build-review.md)")
+
+
+def _names_evidence_folder(node: ast.AST) -> bool:
+    def folder(value: ast.AST) -> bool:
+        return isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value in EVIDENCE_FOLDERS
+
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return folder(node.left) or folder(node.right)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        func = node.func
+        joins = func.attr == "joinpath" or (func.attr == "join" and isinstance(func.value, ast.Attribute) and func.value.attr == "path"
+                                            and isinstance(func.value.value, ast.Name) and func.value.value.id == "os")
+        return joins and any(folder(arg) for arg in node.args)
+    return False
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -1005,6 +1041,7 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_docker_calls(errors)
+    check_evidence_paths(errors)
     check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:

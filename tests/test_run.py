@@ -294,7 +294,7 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     # nmap resolves its own target, so its one image serves the list scan and the scan.
     assert "knight-nmap:test" in resolve_cmd and "knight-nmap:test" in tool_cmd
     assert record["assets"][0]["target"] == "juice-shop.lab.test"
-    assert run.assets("r1")[0]["port"] == 3000
+    assert run.assets("lab-001", "r1")[0]["port"] == 3000
 
 
 @needs_opa
@@ -306,18 +306,103 @@ def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
     assert result.assets is None
 
 
-def test_assets_for_an_unknown_run(home):
-    with pytest.raises(run.RunError, match="no records"):
-        run.assets("nope")
+def test_assets_for_an_unknown_engagement(home):
+    with pytest.raises(run.RunError, match="no audit chain for 'nope'"):
+        run.assets("nope", "r1")
 
 
 @needs_opa
 def test_cli_assets(verified, home, docker, capsys):
     run.execute(dict(SCAN), verified[0], verified[2])
-    assert cli.main(["assets", "r1"]) == 0
+    assert cli.main(["assets", "lab-001", "r1"]) == 0
     assert "3000/tcp" in capsys.readouterr().out
-    assert cli.main(["assets", "r1", "--json"]) == 0
+    assert cli.main(["assets", "lab-001", "r1", "--json"]) == 0
     assert '"port": 3000' in capsys.readouterr().out
+
+
+def vouched_call(engagement, run_id, output=NMAP_XML, **fields):
+    """A finished call written as run.execute writes one: its evidence kept, its record written and named in the chain."""
+    call = dict(SCAN, engagement=engagement, run_id=run_id)
+    result = run.Result("done", call, evidence_sha256=run.store_evidence(output), **fields)
+    return run.write_record(result, {})
+
+
+def port(number, address="172.18.0.2"):
+    return {"target": "juice-shop.lab.test", "address": address, "protocol": "tcp", "port": number, "state": "open"}
+
+
+# Each test below failed before its fix: knight assets globbed runs/<run_id>/*-done.json, so it listed any file
+# there, never checked a record or its evidence, and mixed every engagement that shared the run id.
+
+
+def test_a_planted_done_record_never_appears_in_knight_assets(home, capsys):
+    vouched_call("lab-001", "r1", assets=[port(3000)])
+    (home / "runs" / "r1" / "20990101T000000000000Z-nmap-done.json").write_text(json.dumps({"assets": [port(4444)]}))
+    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    assert cli.main(["assets", "lab-001", "r1"]) == 0
+    assert "4444" not in capsys.readouterr().out
+
+
+def test_knight_assets_refuses_a_record_changed_after_the_call(home, capsys):
+    path = vouched_call("lab-001", "r1", assets=[port(3000)])
+    path.write_text(path.read_text().replace("3000", "4444"))
+    assert cli.main(["assets", "lab-001", "r1"]) == 2
+    captured = capsys.readouterr()
+    assert "does not match the hash in the audit chain" in captured.err and "4444" not in captured.out
+
+
+def test_knight_assets_refuses_a_record_whose_evidence_is_gone(home, capsys):
+    vouched_call("lab-001", "r1", assets=[port(3000)])
+    for kept in (home / "evidence").glob("*"):
+        kept.unlink()
+    assert cli.main(["assets", "lab-001", "r1"]) == 2
+    assert "is missing" in capsys.readouterr().err
+
+
+def test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets(home):
+    vouched_call("lab-001", "r1", assets=[port(3000)])
+    vouched_call("lab-002", "r1", output=NMAP_XML + b" ", assets=[port(8080, "172.18.0.3")])
+    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    assert [a["port"] for a in run.assets("lab-002", "r1")] == [8080]
+
+
+def test_pages_and_assets_never_list_a_folder(home, monkeypatch):
+    vouched_call("lab-001", "r1", assets=[port(3000)], pages=[{"target": "juice-shop.lab.test", "path": "/", "status": 200}])
+
+    # The audit module lists its own folder to refuse an id that differs only by case; no record folder is listed.
+    folders = (home / "runs", home / "evidence")
+
+    def guarded(real):
+        def listing(self, *args, **kwargs):
+            if any(self == f or f in self.parents for f in folders):
+                raise AssertionError(f"listed {self}")
+            return real(self, *args, **kwargs)
+        return listing
+
+    monkeypatch.setattr(Path, "glob", guarded(Path.glob))
+    monkeypatch.setattr(Path, "iterdir", guarded(Path.iterdir))
+    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    assert [p["path"] for p in run.pages("lab-001", "r1")] == ["/"]
+
+
+def test_a_run_with_no_finished_call_is_refused_with_its_engagement_named(home):
+    vouched_call("lab-001", "r1", assets=[port(3000)])
+    with pytest.raises(run.RunError) as caught:
+        run.assets("lab-001", "r2")
+    assert str(caught.value) == "no records of finished calls for run 'r2' in the audit chain for 'lab-001'; check the run id with knight audit attempts"
+
+
+@pytest.mark.parametrize("held", [{"port": 3000}, [3000], [[port(3000)]]])
+def test_assets_that_are_not_a_list_of_records_are_refused(home, held):
+    vouched_call("lab-001", "r1", assets=held)
+    with pytest.raises(run.RunError, match="not a list of records"):
+        run.assets("lab-001", "r1")
+
+
+@pytest.mark.parametrize("ids", [("../lab-001", "r1"), ("lab-001", "../r1"), ("lab-001", "")])
+def test_assets_refuse_an_id_that_cannot_name_a_folder(home, ids):
+    with pytest.raises(run.RunError, match="cannot name"):
+        run.assets(*ids)
 
 
 @needs_opa
@@ -898,7 +983,7 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
 
 def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker, capsys):
     run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
-    assert cli.main(["assets", "r1"]) == 0
+    assert cli.main(["assets", "lab-001", "r1"]) == 0
     out = capsys.readouterr().out
     assert "3000/tcp" in out and "open" in out and "[service not identified yet]" in out
 
@@ -906,9 +991,9 @@ def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker,
 def test_assets_keep_what_nmap_identified_when_a_later_sweep_finds_the_port_again(verified, home, docker, capsys):
     run.execute(dict(SCAN), verified[0], verified[2])
     run.execute(dict(SCAN, tool="naabu", inputs={"port_profile": "top1000"}), verified[0], verified[2])
-    (asset,) = run.assets("r1")
+    (asset,) = run.assets("lab-001", "r1")
     assert asset["service"] == "ppp" and asset["basis"]["service"] == "inferred" and asset["state"] == "open"
-    assert cli.main(["assets", "r1"]) == 0
+    assert cli.main(["assets", "lab-001", "r1"]) == 0
     assert "ppp" in capsys.readouterr().out
 
 

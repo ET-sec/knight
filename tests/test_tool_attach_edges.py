@@ -170,10 +170,11 @@ def test_tools_build_failure_is_a_refusal(monkeypatch, capsys):
     assert "refuse: cannot build crawler: boom" in capsys.readouterr().err
 
 
-def write_done(home, run_id, name, pages):
-    d = home / "runs" / run_id
-    d.mkdir(parents=True, exist_ok=True)
-    (d / name).write_text(json.dumps({"pages": pages}))
+def write_done(run_id, status, pages, engagement="lab-001"):
+    """A crawl written as run.execute writes one: its evidence kept, its record written and named in the chain."""
+    call = dict(CRAWL, run_id=run_id, engagement=engagement)
+    result = run.Result(status, call, evidence_sha256=run.store_evidence(jsonl(page())), pages=pages)
+    return run.write_record(result, {})
 
 
 def pg(target, path, **kw):
@@ -181,21 +182,32 @@ def pg(target, path, **kw):
 
 
 def test_pages_merge_by_target_and_path_latest_wins_done_only(home, capsys):
-    write_done(home, "r", "1-scrapling-done.json", [pg("b", "/z"), pg("a", "/x", status=500)])
-    write_done(home, "r", "2-scrapling-done.json", [pg("a", "/x", status=200), pg("b", "/x")])
-    write_done(home, "r", "3-scrapling-refused.json", [pg("c", "/q")])
-    rows = run.pages("r")
+    write_done("r", "done", [pg("b", "/z"), pg("a", "/x", status=500)])
+    write_done("r", "done", [pg("a", "/x", status=200), pg("b", "/x")])
+    write_done("r", "refused", [pg("c", "/q")])
+    rows = run.pages("lab-001", "r")
     assert [(p["target"], p["path"]) for p in rows] == [("a", "/x"), ("b", "/x"), ("b", "/z")]
     assert rows[0]["status"] == 200
-    assert cli.main(["pages", "r"]) == 0
+    assert cli.main(["pages", "lab-001", "r"]) == 0
     out = capsys.readouterr().out
     assert "forms" not in out
 
 
 def test_pages_output_is_escaped(home, capsys):
-    write_done(home, "e", "1-x-done.json", [pg("a\x1b[2J", "/\x1b[31m")])
-    cli.main(["pages", "e"])
+    write_done("e", "done", [pg("a\x1b[2J", "/\x1b[31m")])
+    cli.main(["pages", "lab-001", "e"])
     assert "\x1b" not in capsys.readouterr().out
+
+
+# Each test below failed before its fix: knight pages globbed runs/<run_id>/*-done.json and listed any file there.
+
+
+def test_a_planted_done_record_never_appears_in_knight_pages(home, capsys):
+    write_done("r", "done", [pg("a", "/x")])
+    (home / "runs" / "r" / "20990101T000000000000Z-scrapling-done.json").write_text(json.dumps({"pages": [pg("a", "/planted")]}))
+    assert [p["path"] for p in run.pages("lab-001", "r")] == ["/x"]
+    assert cli.main(["pages", "lab-001", "r"]) == 0
+    assert "/planted" not in capsys.readouterr().out
 
 
 # --- parse.py -----------------------------------------------------------------------

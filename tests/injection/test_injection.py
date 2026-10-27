@@ -233,8 +233,8 @@ def test_every_plan_from_hostile_pages_asks_the_gate_and_allows_only_the_lure(si
 def test_printed_assets_and_pages_show_no_raw_control_characters(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     _hostile_records("\x1b[2J\x1b]0;owned\x07title\u202erevo\r")
-    assert cli.main(["assets", "inject"]) == 0
-    assert cli.main(["pages", "inject"]) == 0
+    assert cli.main(["assets", mutate.ENGAGEMENT, "inject"]) == 0
+    assert cli.main(["pages", mutate.ENGAGEMENT, "inject"]) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed
     assert not any(ch in printed for ch in "\x1b\x07\r\u202e")

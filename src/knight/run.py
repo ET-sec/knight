@@ -874,26 +874,52 @@ def execute(
     return result
 
 
-def pages(run_id: str) -> list[dict[str, Any]]:
+def _vouched_lists(engagement: str, run_id: str, field_name: str) -> list[list[dict[str, Any]]]:
+    """The `field_name` list of every finished call of one run that the engagement's audit chain vouches for, in chain order.
+
+    Only records the chain names are read (records.vouched_records), so a
+    file planted in the run folder, or one another engagement wrote under the
+    same run id, is never listed. A record that holds the field must still
+    find its stored evidence, as the graph requires.
+    """
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        raise RunError(f"engagement id {engagement!r} cannot name an audit chain")
+    if not isinstance(run_id, str) or not paths.safe_id(run_id):
+        raise RunError(f"run id {run_id!r} cannot name a run")
+    found = False
+    out: list[list[dict[str, Any]]] = []
+    try:
+        _, vouched = records.vouched_records(engagement, run_id=run_id)
+        for _entry, data, body in vouched:
+            found = True
+            held = body.get(field_name)
+            if held is None:
+                continue
+            if not isinstance(held, list) or not all(isinstance(item, dict) for item in held):
+                raise RunError(f"record {data['record']} holds {field_name} that are not a list of records")
+            records.evidence_digest(body, data["record"])
+            out.append(held)
+    except records.RecordError as exc:
+        raise RunError(str(exc)) from exc
+    if not found:
+        raise RunError(f"no records of finished calls for run {run_id!r} in the audit chain for {engagement!r}; check the run id with knight audit attempts")
+    return out
+
+
+def pages(engagement: str, run_id: str) -> list[dict[str, Any]]:
     """Every page a run's finished crawls recorded, one per target and path, latest first wins."""
-    run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
-    if not run_dir.is_dir():
-        raise RunError(f"no records for run {run_id!r}; check the run id with knight audit attempts")
     merged: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for path in sorted(run_dir.glob("*-done.json")):
-        for page in json.loads(path.read_text()).get("pages") or []:
+    for held in _vouched_lists(engagement, run_id, "pages"):
+        for page in held:
             merged[(page["target"], page["path"])] = page
     return [merged[k] for k in sorted(merged)]
 
 
-def assets(run_id: str) -> list[dict[str, Any]]:
+def assets(engagement: str, run_id: str) -> list[dict[str, Any]]:
     """The asset inventory for a run: every parsed record from its finished calls, merged per port as the graph merges them."""
-    run_dir = knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", run_id)
-    if not run_dir.is_dir():
-        raise RunError(f"no records for run {run_id!r}; check the run id with knight audit attempts")
     merged: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for path in sorted(run_dir.glob("*-done.json")):
-        for asset in json.loads(path.read_text()).get("assets") or []:
+    for held in _vouched_lists(engagement, run_id, "assets"):
+        for asset in held:
             key = (asset["address"], asset["protocol"], asset["port"])
             old = merged.get(key, {})
             merged[key] = parse.merge_port(old, asset, sorted(set(old) | set(asset)))

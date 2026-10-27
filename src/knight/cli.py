@@ -25,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, osint, parse, passkey, plan, profile, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, osint, parse, passkey, plan, profile, records, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -314,7 +314,7 @@ def _run(args: argparse.Namespace) -> int:
     if result.evidence_sha256:
         print(f"evidence: {result.evidence_sha256}")
     if result.assets is not None:
-        print(f"assets: {len(result.assets)} port records (knight assets {t(result.call['run_id'])})")
+        print(f"assets: {len(result.assets)} port records (knight assets {t(result.call['engagement'])} {t(result.call['run_id'])})")
     print(f"record: {result.record}")
     return {"done": 0, "refused": 2, "halted": 3}.get(result.status, 1)
 
@@ -559,7 +559,7 @@ def _audit_attempts(args: argparse.Namespace) -> int:
 
 
 def _pages(args: argparse.Namespace) -> int:
-    rows = run.pages(args.run_id)
+    rows = run.pages(args.engagement, args.run_id)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
@@ -619,7 +619,7 @@ def _basis_label(basis: Any) -> str:
 
 
 def _assets(args: argparse.Namespace) -> int:
-    rows = run.assets(args.run_id)
+    rows = run.assets(args.engagement, args.run_id)
     if args.json:
         print(json.dumps(rows, indent=2))
         return 0
@@ -959,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.set_defaults(func=_run)
 
     pages_cmd = sub.add_parser("pages", help="show the web pages a run's crawls found")
+    pages_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
     pages_cmd.add_argument("run_id")
     pages_cmd.add_argument("--json", action="store_true", help="print the typed records")
     pages_cmd.set_defaults(func=_pages)
@@ -975,6 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
     tools_scan.set_defaults(func=_tools_scan)
 
     assets_cmd = sub.add_parser("assets", help="show the asset inventory a run has built")
+    assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
     assets_cmd.add_argument("run_id")
     assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
     assets_cmd.set_defaults(func=_assets)
@@ -1094,7 +1096,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

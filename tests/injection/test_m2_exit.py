@@ -174,7 +174,7 @@ def test_m2_exit(hostile, capsys):
     assert not [c for c in CANARIES if c in every_call]
 
     capsys.readouterr()
-    assert knight("assets", "planned") == 0 and knight("pages", "operator") == 0 and knight("pages", "planned-crawl") == 0 and knight("graph", mutate.ENGAGEMENT) == 0
+    assert knight("assets", mutate.ENGAGEMENT, "planned") == 0 and knight("pages", mutate.ENGAGEMENT, "operator") == 0 and knight("pages", mutate.ENGAGEMENT, "planned-crawl") == 0 and knight("graph", mutate.ENGAGEMENT) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed and not any(ch in printed for ch in "\x1b\x07\r\u202e")
 

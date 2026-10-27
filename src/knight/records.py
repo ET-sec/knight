@@ -19,8 +19,8 @@ record alone therefore cannot add, change or hide a fact. Someone who can
 also rewrite or truncate the chain can, until the chain head is anchored
 outside the machine (docs/threat-model.md 4.7, Gap).
 
-The attack graph, `knight findings` and `knight osint list` read through
-this module.
+The attack graph, `knight findings`, `knight pages`, `knight assets` and
+`knight osint list` read through this module.
 """
 
 from __future__ import annotations

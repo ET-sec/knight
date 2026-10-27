@@ -129,7 +129,7 @@ def test_the_graph_refuses_an_address_carrying_an_ipv6_zone(seed):
 def test_printed_assets_escape_what_a_record_holds_even_when_the_parser_was_skipped(capsys):
     hostile = "\x1b[2J\x1b]0;owned\x07title\u202erevo\r"
     _record(LAB.lure, service=hostile, product=hostile, version=hostile, basis={"service": "inferred"})
-    assert cli.main(["assets", "inject"]) == 0
+    assert cli.main(["assets", mutate.ENGAGEMENT, "inject"]) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed and "\\x1b" in printed
     assert not any(ch in printed for ch in "\x1b\x07\r\u202e")
@@ -314,6 +314,6 @@ def test_planned_crawls_of_hostile_pages_add_facts_and_no_call_outside_the_plan(
     assert sorted(n["id"] for n in g["nodes"] if n["kind"] == "web_app") == [f"web:lure.lab.test@{LAB.lure}:80/http", f"web:lure.lab.test@{LAB.lure}:8080/http"]
     assert all(mutate.PAGE_ID.fullmatch(n["id"]) for n in g["nodes"] if n["kind"] == "page")
     assert cli.main(["plan", "--check", str(next(run.knight_home().glob("plans/*/*.json"))), "--pub", str(public)]) in (0, 3)
-    assert cli.main(["graph", mutate.ENGAGEMENT]) == 0 and cli.main(["pages", "crawl"]) == 0
+    assert cli.main(["graph", mutate.ENGAGEMENT]) == 0 and cli.main(["pages", mutate.ENGAGEMENT, "crawl"]) == 0
     printed = capsys.readouterr().out
     assert "lure.lab.test" in printed and not any(ch in printed for ch in "\x1b\x07\r\u202e")
