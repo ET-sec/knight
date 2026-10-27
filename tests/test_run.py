@@ -382,6 +382,26 @@ def test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets(
     assert numbers(kind, getattr(run, kind)("lab-002", "r1")) == [8080]
 
 
+@pytest.mark.parametrize("damage", ["changed", "record gone", "evidence gone"])
+def test_a_bad_record_in_another_run_never_stops_the_run_named(home, damage):
+    # The run is matched on the chain entry before any record is read, so a record of run r2 that no longer
+    # matches its hash, that is gone, or whose evidence is gone, stops a listing of r2 and leaves a listing of r1 alone.
+    page = {"target": "juice-shop.lab.test", "path": "/", "status": 200}
+    vouched_call("lab-001", "r1", assets=[port(3000)], pages=[page])
+    other = vouched_call("lab-001", "r2", output=NMAP_XML + b" ", assets=[port(8080)], pages=[dict(page, path="/other")])
+    if damage == "changed":
+        other.write_text(other.read_text().replace("8080", "4444"))
+    elif damage == "record gone":
+        other.unlink()
+    else:
+        records.evidence_path(json.loads(other.read_text())["evidence_sha256"]).unlink()
+    assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
+    assert [p["path"] for p in run.pages("lab-001", "r1")] == ["/"]
+    for kind in ("assets", "pages"):
+        with pytest.raises(run.RunError, match="does not match the hash" if damage == "changed" else "is missing"):
+            getattr(run, kind)("lab-001", "r2")
+
+
 def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
     vouched_call("lab-001", "r1", assets=[port(3000)], pages=[{"target": "juice-shop.lab.test", "path": "/", "status": 200}])
     raw = json.dumps({"engagement": "lab-001", "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
