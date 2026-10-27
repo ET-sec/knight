@@ -65,11 +65,9 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl
 
-from knight import audit, parse, paths, run
+from knight import parse, records
 
 VANTAGE = "vantage"
-RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
-SHA256 = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[a-z0-9_-]{1,64}")
 PROTOCOLS = ("tcp", "udp", "sctp")
 SERVICE_FIELDS = ("state", "reason", "service", "service_method", "product", "version", "conf", "fingerprint_unmatched", "basis")
@@ -109,13 +107,13 @@ def canonical_target(target: str) -> str:
     """The gate's spelling of a target: lower case, one trailing dot removed, IP addresses canonical.
 
     Names must be ASCII. Python and the gate lower-case some non-ASCII letters
-    differently, so a non-ASCII name could make two nodes for one host.
+    differently, so a non-ASCII name could make two nodes for one host. The
+    rule is records.canonical_target's; a refusal is a GraphError here.
     """
-    if not target.isascii():
-        raise GraphError(f"target {target!r} is not ASCII; refused")
-    name = target.lower()
-    name = name[:-1] if name.endswith(".") else name
-    return _ip(name) or name
+    try:
+        return records.canonical_target(target)
+    except records.RecordError as exc:
+        raise GraphError(str(exc)) from exc
 
 
 def _address(value: Any, name: str) -> str:
@@ -123,46 +121,6 @@ def _address(value: Any, name: str) -> str:
     if ip is None:
         raise GraphError(f"record {name} holds an address that is not an IP address")
     return ip
-
-
-def _record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
-    name = data.get("record")
-    if not isinstance(name, str) or not RECORD_NAME.fullmatch(name):
-        raise GraphError(f"audit chain names a record that is not a plain file name: {name!r}")
-    run_id = data.get("run_id")
-    if not isinstance(run_id, str) or not paths.safe_id(run_id):
-        raise GraphError(f"audit chain names a run id that cannot name a directory: {run_id!r}")
-    path = run.knight_home() / "runs" / run_id / name
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise GraphError(f"record {name} named in the audit chain is missing") from exc
-    if hashlib.sha256(raw).hexdigest() != data.get("record_sha256"):
-        raise GraphError(f"record {name} does not match the hash in the audit chain; it was changed after the call")
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError) as exc:
-        raise GraphError(f"record {name} is not a JSON document") from exc
-    call = body.get("call") if isinstance(body, dict) else None
-    if not isinstance(call, dict) or not isinstance(call.get("target"), str):
-        raise GraphError(f"record {name} has no call with a target")
-    if call.get("engagement") != engagement or call.get("run_id") != run_id:
-        raise GraphError(f"record {name} belongs to another engagement or run")
-    if call["target"] != data.get("target") or body.get("evidence_sha256") != data.get("evidence_sha256"):
-        raise GraphError(f"record {name} does not match its audit chain entry")
-    return body
-
-
-def _evidence(digest: Any, name: str) -> str:
-    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
-        raise GraphError(f"record {name} has assets but no evidence hash")
-    try:
-        data = (run.knight_home() / "evidence" / digest).read_bytes()
-    except OSError as exc:
-        raise GraphError(f"evidence {digest} cited by record {name} is missing") from exc
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise GraphError(f"evidence {digest} cited by record {name} no longer matches its hash")
-    return digest
 
 
 def _asset(asset: Any, name: str) -> tuple[str, int, str]:
@@ -280,21 +238,14 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
     plan was made. `chain_head` names the last entry counted.
     """
     try:
-        text = audit.read_text(engagement)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise GraphError(f"audit chain for {engagement!r} cannot be read: {exc}") from exc
-    if text is None:
-        raise GraphError(f"no audit chain for {engagement!r}")
-    try:
-        entries = audit.verified_entries(text)
-    except audit.AuditError as exc:
-        raise GraphError(f"audit chain for {engagement!r} is broken: {exc}") from exc
-    if upto is not None:
-        if type(upto) is not int or not 0 <= upto < len(entries):
-            raise GraphError(f"audit chain for {engagement!r} has no entry {upto!r}")
-        entries = entries[: upto + 1]
-    head = {"seq": entries[-1]["seq"], "hash": entries[-1]["hash"]} if entries else None
+        return _build(engagement, upto)
+    except records.RecordError as exc:
+        raise GraphError(str(exc)) from exc
 
+
+def _build(engagement: str, upto: int | None) -> dict[str, Any]:
+    """build's work: records and evidence come through records.py, whose RecordError build turns into a GraphError."""
+    head, entries = records.counted(engagement, upto)
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
     apps: dict[str, dict[str, Any]] = {}
@@ -308,7 +259,7 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
             # A crawl that failed: the job, how often and why, so the selector can stop proposing an origin that keeps
             # failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
             # exits, Knight's output cap, a kill at Knight's timeout and a harness error do not.
-            body = _record(engagement, data)
+            body = records.read_record(engagement, data)
             cause = body.get("failure")
             if cause not in COUNTED_FAILURES:
                 continue
@@ -319,7 +270,7 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
             continue
         if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue
-        body = _record(engagement, data)
+        body = records.read_record(engagement, data)
         name = data["record"]
         job = _done_job(body["call"], name)
         done[_hash(job)] = job
@@ -334,7 +285,7 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
             raise GraphError(f"record {name} holds assets that are not a list")
         if not assets:
             continue
-        evidence = _evidence(body.get("evidence_sha256"), name)
+        evidence = records.evidence_digest(body, name)
         sources.append(data["record_sha256"])
         target = canonical_target(body["call"]["target"])
         approved = body["call"].get("resolved_address")
@@ -418,7 +369,7 @@ def _web(body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, 
     where = origin(job["inputs"])
     if where is None:
         raise GraphError(f"record {name} is a crawl whose inputs name no scheme from {list(SCHEMES)} and port")
-    evidence = _evidence(body.get("evidence_sha256"), name)
+    evidence = records.evidence_digest(body, name)
     approved = body["call"].get("resolved_address")
     address = _ip(approved) if isinstance(approved, str) else None
     if address is None:

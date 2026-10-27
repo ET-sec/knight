@@ -553,6 +553,14 @@ def test_keep_raw_stores_the_reply_encrypted(signed, box):
     assert oct((osint.engagement_dir("lab-001") / "raw.key").stat().st_mode & 0o777) == "0o600"
 
 
+def test_read_raw_refuses_a_digest_that_is_not_a_sha256():
+    body = b"a raw reply"
+    osint.keep_raw("lab-001", hashlib.sha256(body).hexdigest(), body)
+    osint.token_key("lab-001")
+    with pytest.raises(osint.OsintError, match="not a SHA-256"):
+        osint.read_raw("lab-001", "../token.key")
+
+
 @needs_opa
 def test_rdap_domain_goes_to_the_registry_the_bootstrap_names(signed, box):
     box.outputs = [envelope("domain example.com", fixture("rdap_domain_example.json"))]
@@ -686,6 +694,47 @@ def test_list_reads_only_records_the_chain_vouches_for(signed, box):
     result.record.write_text(result.record.read_text().replace("mail.example.com", "evil.example.net"))
     with pytest.raises(osint.OsintError, match="does not match the hash"):
         osint.summary("lab-001")
+
+
+def plant_osint(record, raw: bytes | None = None, name: str = "20990101T000000000000Z-crtsh.json", **entry) -> None:
+    """Write an OSINT facts record and a chain entry that vouches for it, as someone holding $KNIGHT_HOME could."""
+    raw = json.dumps(record).encode() if raw is None else raw
+    folder = osint.engagement_dir("lab-001") / "records"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_bytes(raw)
+    digest = run.store_evidence(raw)
+    audit.append("lab-001", osint.FACTS, {
+        "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "record": name,
+        "record_sha256": digest, "evidence_sha256": digest, "facts": 0, "candidates": 0, "people": 0, **entry,
+    })
+
+
+def osint_record(**changes) -> dict:
+    return {"engagement": "lab-001", "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+            "facts": [{"kind": "name", "value": "planted.example.com", "candidate": True, "provenance": {"source": "crtsh"}}],
+            "people": {"people_by_category": {}}, **changes}
+
+
+def test_an_osint_record_from_another_engagement_is_refused():
+    plant_osint(osint_record(engagement="other-engagement"))
+    with pytest.raises(osint.OsintError, match="belongs to another engagement"):
+        osint.records("lab-001")
+
+
+def test_an_osint_record_that_is_not_json_is_refused_and_never_crashes(capsys):
+    plant_osint({}, raw=b"\xff not json")
+    with pytest.raises(osint.OsintError, match="is not a JSON document"):
+        osint.records("lab-001")
+    assert cli.main(["osint", "list", "lab-001"]) == 2
+    assert "is not a JSON document" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field, value", [("run_id", "r2"), ("source", "rdap")])
+def test_an_osint_record_whose_run_or_source_disagrees_with_its_chain_entry_is_refused(field, value):
+    plant_osint(osint_record(**{field: value}))
+    with pytest.raises(osint.OsintError, match="does not match its audit chain entry"):
+        osint.records("lab-001")
+    assert cli.main(["osint", "list", "lab-001"]) == 2
 
 
 @needs_opa

@@ -73,6 +73,8 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from knight import audit, authorize, container, daemons, gate, guard, images, osint_parse, parse, paths, profile, run, tools
+# Imported under another name: `records` below is this module's own public reader.
+from knight import records as record_store
 
 LANE = "osint"
 # The one TCP port the fetcher connects to (osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
@@ -87,7 +89,7 @@ MAX_SUBJECT = 253
 MAX_LINES = 64
 MAX_QUESTION = 300
 ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
-QUERY, FACTS, STOPPED = "osint_query", "osint_facts", "osint_source_stopped"
+QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_stopped"
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
 HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 ASN = re.compile(r"AS[0-9]{1,10}")
@@ -124,9 +126,11 @@ class Result:
 
 
 def engagement_dir(engagement: str) -> Path:
-    if not paths.safe_id(engagement):
-        raise OsintError(f"engagement id {engagement!r} cannot name a folder")
-    return paths.private_dir(run.knight_home() / "osint" / engagement)
+    """The engagement's OSINT folder (records.osint_dir), made owner-only on first use."""
+    try:
+        return paths.private_dir(record_store.osint_dir(engagement))
+    except record_store.RecordError as exc:
+        raise OsintError(str(exc)) from exc
 
 
 def _key(engagement: str, name: str) -> bytes:
@@ -147,19 +151,24 @@ def token_key(engagement: str) -> bytes:
 
 
 def keep_raw(engagement: str, digest: str, data: bytes) -> str:
-    """Store one raw reply encrypted (AES-256-GCM) under the engagement's raw key; returns the file name."""
-    folder = paths.private_dir(engagement_dir(engagement) / "raw")
-    path = folder / digest
-    if not path.exists():
-        nonce = secrets.token_bytes(12)
-        sealed = AESGCM(_key(engagement, "raw.key")).encrypt(nonce, data, f"{engagement}:{digest}".encode())
-        paths.write_private(path, nonce + sealed)
-    return path.name
+    """Store one raw reply encrypted (AES-256-GCM) under the engagement's raw key; returns the file name.
+
+    records.keep_sealed writes it, and keeps a reply already kept as it was.
+    """
+    nonce = secrets.token_bytes(12)
+    sealed = AESGCM(_key(engagement, "raw.key")).encrypt(nonce, data, f"{engagement}:{digest}".encode())
+    try:
+        return record_store.keep_sealed(engagement, digest, nonce + sealed).name
+    except record_store.RecordError as exc:
+        raise OsintError(str(exc)) from exc
 
 
 def read_raw(engagement: str, digest: str) -> bytes:
-    """A kept raw reply, decrypted and checked against its hash."""
-    blob = (engagement_dir(engagement) / "raw" / digest).read_bytes()
+    """A kept raw reply, decrypted and checked against its hash. Only a SHA-256 names one (records.sealed)."""
+    try:
+        blob = record_store.sealed(engagement, digest)
+    except record_store.RecordError as exc:
+        raise OsintError(str(exc)) from exc
     data = AESGCM(_key(engagement, "raw.key")).decrypt(blob[:12], blob[12:], f"{engagement}:{digest}".encode())
     if hashlib.sha256(data).hexdigest() != digest:
         raise OsintError(f"raw reply {digest} does not match its hash")
@@ -812,14 +821,12 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "people": people,
     }
     raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
-    folder = paths.private_dir(engagement_dir(engagement) / "records")
-    path = folder / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json"
-    paths.write_private(path, raw)
-    evidence = run.store_evidence(raw)
+    path, record_sha256 = record_store.write_osint_record(engagement, f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json", raw)
+    evidence = record_store.store_evidence(raw)
     candidates = sum(f["candidate"] for f in facts)
     audit.append(engagement, FACTS, {
         "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
-        "record": path.name, "record_sha256": hashlib.sha256(raw).hexdigest(), "evidence_sha256": evidence,
+        "record": path.name, "record_sha256": record_sha256, "evidence_sha256": evidence,
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
     })
     failed = [e for e in envs if e["status"] != 200 or e["error"]]
@@ -841,27 +848,11 @@ def _redirect_base(location: str | None) -> str | None:
 
 
 def records(engagement: str) -> list[dict[str, Any]]:
-    """Every facts record the audit chain vouches for, checked against the hash the chain holds."""
-    text = audit.read_text(engagement)
-    if text is None:
-        raise OsintError(f"no audit chain for {engagement!r}")
-    out = []
-    for e in audit.verified_entries(text):
-        if e.get("kind") != FACTS:
-            continue
-        d = e["data"]
-        name = d.get("record")
-        if not isinstance(name, str) or not re.fullmatch(r"[0-9TZ]+-[a-z0-9_-]+\.json", name):
-            raise OsintError(f"audit entry {e['seq']} names no usable record")
-        path = engagement_dir(engagement) / "records" / name
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise OsintError(f"record {name} named by audit entry {e['seq']} cannot be read: {exc}") from exc
-        if hashlib.sha256(raw).hexdigest() != d.get("record_sha256"):
-            raise OsintError(f"record {name} does not match the hash audit entry {e['seq']} holds; it was changed after it was written")
-        out.append({"seq": e["seq"], **json.loads(raw)})
-    return out
+    """Every facts record the audit chain vouches for, read and checked by records.vouched_osint."""
+    try:
+        return record_store.vouched_osint(engagement)
+    except record_store.RecordError as exc:
+        raise OsintError(str(exc)) from exc
 
 
 def summary(engagement: str) -> dict[str, Any]:
@@ -884,8 +875,9 @@ def summary(engagement: str) -> dict[str, Any]:
 
 
 def queries(engagement: str) -> list[dict[str, Any]]:
-    text = audit.read_text(engagement)
-    if text is None:
-        raise OsintError(f"no audit chain for {engagement!r}")
-    return [{"seq": e["seq"], "time": e["time"], **e["data"]} for e in audit.verified_entries(text) if e.get("kind") == QUERY]
-
+    """Every query the engagement's audit chain records, read through records.chain."""
+    try:
+        entries = record_store.chain(engagement)
+    except record_store.RecordError as exc:
+        raise OsintError(str(exc)) from exc
+    return [{"seq": e["seq"], "time": e["time"], **e["data"]} for e in entries if e.get("kind") == QUERY]

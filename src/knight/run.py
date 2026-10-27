@@ -89,7 +89,6 @@ command of one call goes to the one daemon its backend names with `--host`
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import secrets
@@ -103,7 +102,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile, tools
+from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -143,29 +142,23 @@ class Result:
 
 
 def knight_home() -> Path:
-    return approval.default_ledger().parent
+    return records.home()
 
 
 def store_evidence(data: bytes) -> str:
-    """Keep tool output under its SHA-256. Identical output is stored once."""
-    digest = hashlib.sha256(data).hexdigest()
-    path = paths.private_dir(knight_home() / "evidence") / digest
-    if not path.exists():
-        paths.write_private(path, data)
-    return digest
+    """Keep tool output under its SHA-256. Identical output is stored once (records.store_evidence)."""
+    return records.store_evidence(data)
 
 
 def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | None = None) -> Path:
-    """Write the call's run record, then its `call` entry in the audit chain.
+    """Write the call's run record through records.py, then its `call` entry in the audit chain, with the hash of the bytes written.
 
     A chain that refuses the entry (its tail does not verify) raises AuditError naming the record, which stays on
     disk with its evidence. When the call is `unstopped`, the refusal also names the containers in `may_run` and the
     daemon they may still run on, and the `knight halt` command that reaches them: Knight halts nothing by itself,
     and the call's open start still leads the next halt to that daemon.
     """
-    run_dir = paths.private_dir(knight_home() / "runs" / re.sub(r"[^A-Za-z0-9_.-]", "_", result.call["run_id"]))
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    path = run_dir / f"{stamp}-{result.call['tool']}-{result.status}.json"
     call = {k: v for k, v in result.call.items() if k != "approval"}
     body = {
         "time": stamp,
@@ -185,9 +178,9 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "start_entry": None,
         **extra,
     }
-    paths.write_private(path, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    path, record_sha256 = records.write_run_record(result.call["run_id"], f"{stamp}-{result.call['tool']}-{result.status}.json", (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
     try:
-        _record_call(result, extra, path)
+        _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:
         raise audit.AuditError(unrecorded(result.call["engagement"], extra, path, exc, may_run)) from exc
     return path
@@ -234,7 +227,7 @@ def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.
     )
 
 
-def _record_call(result: Result, extra: dict[str, Any], path: Path) -> None:
+def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha256: str) -> None:
     audit.append(
         result.call["engagement"],
         "call",
@@ -250,7 +243,7 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path) -> None:
             "reasons": result.reasons,
             "evidence_sha256": result.evidence_sha256,
             "record": path.name,
-            "record_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "record_sha256": record_sha256,
             "rootful_override": extra.get("rootful_override", False),
             "plan": extra.get("plan"),
             "claim_refused": extra.get("claim_refused", False),
