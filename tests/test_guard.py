@@ -35,7 +35,11 @@ class Fake:
         self.calls.append(cmd)
         sub = dockerargv.sub(cmd)
         if sub == "logs":
-            return subprocess.CompletedProcess(cmd, 0, "ready\n" if self.ready else "", "iptables failed")
+            # Slice 1.4: Knight starts no container with a log, so nothing it does may read one.
+            pytest.fail(f"a guard read a container log: {cmd!r}")
+        if sub == "exec" and dockerargv.args(cmd)[2:] == ["/bin/sh", "/usr/local/bin/guard.sh", "ready"]:
+            # guard.sh ready exits 0 once the guard's firewall is in place, and 1 before; it prints nothing.
+            return subprocess.CompletedProcess(cmd, 0 if self.ready else 1, "", "")
         if dockerargv.args(cmd) == ["network", "inspect", "knight-lab", "--format", "{{.Internal}}"]:
             # What docker prints for a network's Internal field: true or false, or an error for a network it lacks.
             return subprocess.CompletedProcess(cmd, 0 if self.inspect_ok else 1, f"{self.internal}\n" if self.inspect_ok else "", "" if self.inspect_ok else "Error response from daemon: network knight-lab not found\n")
@@ -58,6 +62,7 @@ def fake(monkeypatch):
         monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(f))
         monkeypatch.setattr(guard, "ensure_image", lambda **_: "knight-guard:test")
         monkeypatch.setattr(guard, "READY_SECONDS", 0.3)
+        monkeypatch.setattr(guard, "READY_PROBE_SECONDS", 0.3)
         return f
     return install
 
@@ -324,18 +329,27 @@ def _script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+def _ready_file(tmp_path: Path) -> Path:
+    """Where _guard_sh points guard.sh's ready file, through KNIGHT_GUARD_READY, in place of the guard's /run/knight-ready."""
+    return tmp_path / "knight-ready"
+
+
 def _guard_sh(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run guard/guard.sh with iptables, ip6tables and sleep standing in as scripts that log what they were told.
 
-    No container, daemon or firewall is touched: the script's own choices of rules are what is read.
+    No container, daemon or firewall is touched: the script's own choices of rules are what is read. Its ready file
+    is _ready_file(tmp_path), and the iptables and ip6tables stand-ins exit 9 once that file exists, so a rule set
+    after the guard said it was ready fails the run.
     """
     log = tmp_path / "rules.log"
+    ready = _ready_file(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name in ("iptables", "ip6tables"):
-        _script(bin_dir / name, f'echo "{name} $*" >> "{log}"\n')
+        _script(bin_dir / name, f'if [ -e "{ready}" ]; then echo "{name} $* after the ready file" >&2; exit 9; fi\necho "{name} $*" >> "{log}"\n')
     _script(bin_dir / "sleep", "exit 0\n")
-    proc = subprocess.run(["/bin/sh", str(GUARD_SH), *args], env={"PATH": str(bin_dir)}, capture_output=True, text=True, timeout=30, check=False)
+    env = {"PATH": str(bin_dir), "KNIGHT_GUARD_READY": str(ready)}
+    proc = subprocess.run(["/bin/sh", str(GUARD_SH), *args], env=env, capture_output=True, text=True, timeout=30, check=False)
     return proc, log.read_text().splitlines() if log.exists() else []
 
 
@@ -366,6 +380,53 @@ def test_guard_sh_refuses_a_resolve_guard_with_a_port_or_another_resolver_before
     assert rules == []
 
 
+# --- Guard readiness reads an exit code, never the container log --------------------------
+# Each test below failed before its fix.
+
+
+def test_guard_readiness_never_reads_container_logs(fake):
+    # Readiness was the word `ready` read back through docker logs, so every guard had to keep a container log, and
+    # the error for a guard that exited early replayed that log. The start now asks guard.sh ready inside the guard
+    # and reads only its exit code; the Fake fails the test on any docker logs.
+    f = fake()
+    assert guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes()) == "g"
+    probes = [dockerargv.args(c) for c in f.calls if dockerargv.sub(c) == "exec"]
+    assert probes == [["exec", "g", "/bin/sh", "/usr/local/bin/guard.sh", "ready"]]
+    assert not any(dockerargv.sub(c) == "logs" for c in f.calls)
+
+
+def test_a_resolve_guard_reports_ready_the_same_way(fake):
+    # A name lookup's guard comes up through the same probe as a tool's, after the network check and the docker run.
+    f = fake()
+    assert guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "g", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes()) == "g"
+    subs = [dockerargv.sub(c) for c in f.calls]
+    assert subs[subs.index("run"):] == ["run", "exec"]
+    assert dockerargv.args(f.calls[-1]) == ["exec", "g", "/bin/sh", "/usr/local/bin/guard.sh", "ready"]
+
+
+def test_guard_sh_ready_answers_from_the_file_alone(tmp_path):
+    # `ready` is a mode of its own: before the guard's run it exits 1 and sets no rule, and after an address-mode run
+    # it exits 0, printing nothing either way.
+    proc, rules = _guard_sh(tmp_path, "ready")
+    assert (proc.returncode, proc.stdout, rules) == (1, "", []), proc.stderr
+    assert not _ready_file(tmp_path).exists()
+    started, set_up = _guard_sh(tmp_path, "172.18.0.2")
+    assert started.returncode == 0 and started.stdout == "ready\n", started.stderr
+    proc, rules = _guard_sh(tmp_path, "ready")
+    assert (proc.returncode, proc.stdout, proc.stderr) == (0, "", "")
+    assert rules == set_up
+
+
+@pytest.mark.parametrize("args", [("172.18.0.2",), ("172.18.0.2", "3000"), ("resolve", "127.0.0.11")], ids=["address", "address-and-port", "resolve"])
+def test_guard_sh_writes_its_ready_file_only_after_every_rule(tmp_path, args):
+    # The stand-ins for iptables and ip6tables exit 9 once the ready file exists, so a rule set after it fails the run;
+    # in all three modes the file is there at the end and every rule went in before it.
+    proc, rules = _guard_sh(tmp_path, *args)
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    assert _ready_file(tmp_path).is_file()
+    assert any(" -A " in r for r in rules)
+
+
 # --- Every docker command a guard runs has a time limit ------------------------------
 # Each test below failed before its fix.
 
@@ -384,11 +445,11 @@ def hangs_on(f, wanted):
 
 
 @pytest.mark.parametrize(("wanted", "network", "why"), [
-    (lambda a: a[0] == "logs", "knight-lab", "egress guard did not report ready: docker logs did not finish in 0.3 seconds"),
+    (lambda a: a[0] == "exec", "knight-lab", "egress guard did not report ready: docker exec did not finish in 0.3 seconds"),
     (lambda a: a[0] == "inspect", "knight-lab", "egress guard did not report ready: docker inspect did not finish in 0.3 seconds"),
     (lambda a: a[:2] == ["network", "inspect"], "knight-egress", "cannot tell whether 'knight-egress' exists: docker network inspect did not finish in 60 seconds"),
     (lambda a: a[:2] == ["network", "create"], "knight-egress", "cannot create 'knight-egress': docker network create did not finish in 60 seconds"),
-], ids=["logs", "inspect", "network-inspect", "network-create"])
+], ids=["exec", "inspect", "network-inspect", "network-create"])
 def test_a_daemon_that_hangs_once_a_guard_has_started_is_a_guard_error(fake, monkeypatch, wanted, network, why):
     # The guard's docker run was bounded first, but its readiness checks and the egress network's inspect and create
     # still ran with no time limit. Every lab name call starts a guard through that loop after its claim and its start,
@@ -404,8 +465,8 @@ def test_a_guard_that_hangs_on_its_readiness_is_still_told_to_go(fake, monkeypat
     # A guard whose daemon stopped answering mid start may stand open to its address with no tool behind it, so the
     # start asks the daemon to remove it, within a time limit, before it gives up.
     f = fake()
-    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[0] == "logs"))
-    with pytest.raises(guard.GuardError, match="docker logs did not finish"):
+    monkeypatch.setattr(guard.subprocess, "run", hangs_on(f, lambda a: a[0] == "exec"))
+    with pytest.raises(guard.GuardError, match="docker exec did not finish"):
         guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes())
     assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
 

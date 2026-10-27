@@ -38,7 +38,7 @@ REAL_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
 REAL_WHICH = shutil.which
 # Every kind of docker command Knight sends, so a path that stopped reaching the fake would show as a missing one.
-SUBCOMMANDS = {"build", "compose", "exec", "image", "info", "inspect", "kill", "logs", "network", "ps", "rm", "run"}
+SUBCOMMANDS = {"build", "compose", "exec", "image", "info", "inspect", "kill", "network", "ps", "rm", "run"}
 SCAN = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
 ADDRESS = b'<address addr="172.18.0.2" addrtype="ipv4"/>'
 NMAP_XML = b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000"><state state="open"/><service name="ppp" method="table" conf="3"/></port></ports></host></nmaprun>'
@@ -73,7 +73,7 @@ class FakeDaemon:
 
     def __init__(self) -> None:
         self.calls: list[tuple[list[str], dict | None]] = []
-        self.logs_asked: set[str] = set()
+        self.probed: set[str] = set()
 
     def run(self, cmd, **kwargs):
         if Path(str(cmd[0])).name != "docker":
@@ -90,10 +90,11 @@ class FakeDaemon:
         elif args[0] == "info":
             # doctor's two checks read the same reply a call's identity does.
             out = INFO.decode()
-        elif args[0] == "logs":
-            # A guard reports ready on the second look, so the start loop also asks whether it is still there.
-            out = "ready\n" if args[-1] in self.logs_asked else ""
-            self.logs_asked.add(args[-1])
+        elif args[0] == "exec" and args[2:] == ["/bin/sh", "/usr/local/bin/guard.sh", "ready"]:
+            # A guard's ready probe exits 1 on the first look and 0 on the second, so the start loop also asks whether
+            # it is still there.
+            code = 0 if args[1] in self.probed else 1
+            self.probed.add(args[1])
         elif args[0] == "ps":
             # One container, its id shaped as docker ps -q prints it, so the kill and the guard drop both follow.
             out = "0123456789ab\n"

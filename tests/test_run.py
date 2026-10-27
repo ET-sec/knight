@@ -1482,11 +1482,12 @@ def test_a_lab_address_needs_no_lookup_and_runs_on_any_engine(verified, home, do
 def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record_of_its_start(verified, home, docker, monkeypatch):
     # The resolve guard's readiness polled docker logs with no time limit, after the claim and the call's start. A
     # Docker Desktop VM that froze right after the guard's docker run left the call with no `call` entry, its start
-    # open and the batch waiting for good; the call now refuses with a record that names its start.
+    # open and the batch waiting for good; the call now refuses with a record that names its start. The
+    # readiness probe is a docker exec of guard.sh ready, so that is the command that hangs here.
     def frozen(cmd, **kwargs):
         if cmd[0] == "/usr/bin/docker":
             args = dockerargv.args(cmd)
-            if args[0] == "logs":
+            if args[0] == "exec":
                 if kwargs.get("timeout") is None:
                     pytest.fail(f"the guard ran {cmd!r} with no time limit")
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
@@ -1499,7 +1500,7 @@ def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record_of_it
     monkeypatch.setattr(run.subprocess, "run", frozen)
     monkeypatch.setattr(run.guard, "start", REAL_GUARD_START)
     result = run.execute(dict(SCAN), verified[0], verified[2])
-    assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker logs did not finish in {run.guard.READY_SECONDS} seconds"]
+    assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker exec did not finish in {run.guard.READY_PROBE_SECONDS} seconds"]
     entries = audit.read("lab-001")
     assert [e["kind"] for e in entries[-2:]] == ["call_started", "call"]
     assert json.loads(result.record.read_text())["start_entry"] == entries[-2]["seq"] == entries[-1]["data"]["start_entry"]

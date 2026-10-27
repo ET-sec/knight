@@ -3,8 +3,21 @@
 # only TCP to and from PORT on ADDRESS when PORT is given; drop the rest.
 # guard.sh resolve 127.0.0.11: a name lookup's guard on the internal lab
 # network; allow loopback, where Docker's resolver listens, and nothing else.
-# Then wait. `guard.sh` is run once per call; `drop` is exec'd on halt.
+# Then write the ready file, print `ready`, and wait. `guard.sh` is run once
+# per call; `drop` is exec'd on halt.
+# guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
+# the ready file exists, so every rule is in place, and 1 before. Knight reads
+# only that exit code, never the guard's output or its container log. The
+# file sits on the guard's own /run tmpfs, which the tool, sharing
+# only the guard's network namespace, cannot reach. Knight never sets
+# KNIGHT_GUARD_READY; only the repository's tests point it elsewhere.
 set -eu
+READY="${KNIGHT_GUARD_READY:-/run/knight-ready}"
+if [ "${1:-}" = "ready" ]; then
+  # Written out so that the exit status is the test's alone, whatever set -e does.
+  if [ -f "$READY" ]; then exit 0; fi
+  exit 1
+fi
 if [ "${1:-}" = "drop" ]; then
   for t in iptables ip6tables; do
     $t -P OUTPUT DROP; $t -P INPUT DROP; $t -F
@@ -65,5 +78,7 @@ if [ "$mode" = address ]; then
     $t -A INPUT -s "$addr" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
   fi
 fi
+# After the last rule in every mode, so the probe says ready only once the firewall is whole.
+: > "$READY"
 echo ready
 exec sleep 2147483647

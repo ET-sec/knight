@@ -6,7 +6,9 @@ the call may reach there when it has one: for a one-port profile (catalog
 `single_port`) the port its typed input names, and for an osint source
 443, the only port Knight's fetcher dials. The guard sets its firewall to
 drop everything except loopback and that address, or that address and
-port, prints `ready`, and waits. The tool then runs inside the guard's network namespace
+port, writes its ready file, and waits. The harness learns the guard is
+ready from the exit code of `guard.sh ready`, which it runs in the guard
+with docker exec, and reads no guard output at all. The tool then runs inside the guard's network namespace
 (`--network container:<guard>`) with no capabilities, so it cannot change
 the rules, and every packet it sends to any other address is dropped.
 
@@ -42,9 +44,11 @@ from knight import daemons, images, parse
 LAB_NETWORK = "knight-lab"
 EGRESS_NETWORK = "knight-egress"
 READY_SECONDS = 15
+# How long one `guard.sh ready` probe may take inside a starting guard; the docker inspect beside it takes READY_SECONDS.
+READY_PROBE_SECONDS = 5
 # How long one docker command of a guard's start or removal may take on the daemon, unless _docker is given another
 # limit: the docker run, the network check before a resolve guard, the egress network's inspect and create, and the
-# `rm -f`. The readiness checks take READY_SECONDS.
+# `rm -f`. The readiness checks take READY_PROBE_SECONDS and READY_SECONDS.
 START_SECONDS = 60
 # Docker's resolver inside every container on a user-defined network, and the port a lookup asks it on.
 EMBEDDED_RESOLVER = "127.0.0.11"
@@ -139,18 +143,20 @@ def start(
 
 
 def _ready(name: str, *, daemon: daemons.Daemon, env: dict[str, str]) -> None:
-    """Wait for the guard to print `ready`; a GuardError when it exits first, stays silent, or its daemon stops answering.
+    """Wait until `guard.sh ready` exits 0 in the guard; a GuardError when it exits first, never gets there, or its daemon stops answering.
 
-    Each docker command here is bounded too: READY_SECONDS bounds only the loop between them, and the call has its
-    claim and its start by now, so a daemon that hangs on one must end the call with a record, not hold it.
+    Only exit codes are read: the probe's, and the docker inspect that tells a guard still starting from one that is
+    gone. No guard output is read, so no guard needs a container log. Each docker command here is bounded too:
+    READY_SECONDS bounds only the loop between them, and the call has its claim and its start by now, so a daemon
+    that hangs on one must end the call with a record, not hold it.
     """
+    probe = daemon.argv("exec", name, "/bin/sh", "/usr/local/bin/guard.sh", "ready")
     deadline = time.monotonic() + READY_SECONDS
     while time.monotonic() < deadline:
-        logs = _docker(daemon.argv("logs", name), env, "egress guard did not report ready", "docker logs", READY_SECONDS)
-        if "ready" in logs.stdout:
+        if _docker(probe, env, "egress guard did not report ready", "docker exec", READY_PROBE_SECONDS).returncode == 0:
             return
         if _docker(daemon.argv("inspect", name), env, "egress guard did not report ready", "docker inspect", READY_SECONDS).returncode != 0:
-            raise GuardError(f"egress guard exited before its firewall was ready: {logs.stderr.strip()[-300:]}")
+            raise GuardError("egress guard exited before its firewall was ready; container logs are off, so docs/maintenance.md says how to run the guard by hand")
         time.sleep(0.1)
     raise GuardError("egress guard did not report ready")
 
