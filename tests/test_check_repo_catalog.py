@@ -196,6 +196,13 @@ def test_a_profile_may_not_add_a_network_or_admin_capability(check, capabilities
     assert message in _profile_errors(check, edit)
 
 
+@pytest.mark.parametrize("allowed", ["NET_ADMIN", [1]], ids=["a_string", "a_number"])
+def test_capabilities_allowed_must_be_a_list_of_names(check, allowed):
+    # Read as a list, a string would be checked one character at a time and each message would name a letter.
+    errors = _profile_errors(check, lambda t: t["nmap"].update(capabilities_allowed=allowed))
+    assert errors == ["catalog: nmap capabilities_allowed must be a list of capability names"]
+
+
 def test_a_capability_the_catalog_allows_passes_under_any_spelling(check):
     _nmap_capabilities(check, "[cap_chown]")
     assert _profile_errors(check, lambda t: t["nmap"].update(capabilities_allowed=["CHOWN"])) == []
