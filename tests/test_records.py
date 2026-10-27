@@ -88,3 +88,56 @@ def test_a_record_that_is_a_json_list_is_refused_as_having_no_call(body):
              "target": "192.0.2.10"}
     with pytest.raises(records.RecordError, match=r"^record record\.json has no call with a target$"):
         records.read_record("agent-0123456789ab", entry)
+
+
+def files_under(home: Path) -> set[Path]:
+    return {p for p in home.rglob("*") if p.is_file()} if home.exists() else set()
+
+
+@pytest.mark.parametrize("digest", ["../token.key", "A" * 64, "a" * 63, "a" * 65, "", "a" * 63 + "/"])
+def test_keep_sealed_and_sealed_refuse_a_digest_that_is_not_a_sha256_and_write_nothing(digest):
+    home = records.home()
+    (home / "token.key").parent.mkdir(parents=True, exist_ok=True)
+    (home / "token.key").write_bytes(b"secret")
+    before = files_under(home)
+    with pytest.raises(records.RecordError, match="is not a SHA-256 in lower-case hexadecimal"):
+        records.keep_sealed(ENGAGEMENT, digest, b"sealed bytes")
+    with pytest.raises(records.RecordError, match="is not a SHA-256 in lower-case hexadecimal"):
+        records.sealed(ENGAGEMENT, digest)
+    assert files_under(home) == before
+    assert not (records.osint_dir(ENGAGEMENT) / "raw").exists()
+
+
+def test_keep_sealed_keeps_a_reply_under_raw_and_sealed_reads_it_back():
+    digest = hashlib.sha256(b"plain").hexdigest()
+    path = records.keep_sealed(ENGAGEMENT, digest, b"first")
+    assert path == records.osint_dir(ENGAGEMENT) / "raw" / digest
+    # One already kept stays as it is.
+    assert records.keep_sealed(ENGAGEMENT, digest, b"second") == path
+    assert records.sealed(ENGAGEMENT, digest) == b"first"
+
+
+def test_write_run_record_returns_the_sha256_of_the_file_it_wrote():
+    raw = b'{"call": {}}\n'
+    path, digest = records.write_run_record("r1", "20990101T000000000000Z-nmap-done.json", raw)
+    assert path == records.run_dir("r1") / "20990101T000000000000Z-nmap-done.json"
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_write_osint_record_returns_the_sha256_of_the_file_it_wrote():
+    path, digest = records.write_osint_record(ENGAGEMENT, "20990101T000000000000Z-crtsh.json", b"{}")
+    assert path == records.osint_dir(ENGAGEMENT) / "records" / "20990101T000000000000Z-crtsh.json"
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_path_helpers_name_folders_under_knight_home_and_refuse_ids_that_cannot_name_one():
+    home, digest = records.home(), hashlib.sha256(b"x").hexdigest()
+    assert records.evidence_path(digest) == home / "evidence" / digest
+    assert records.run_dir("r1") == home / "runs" / "r1"
+    assert records.osint_dir(ENGAGEMENT) == home / "osint" / ENGAGEMENT
+    with pytest.raises(records.RecordError, match="is not a SHA-256"):
+        records.evidence_path("../token.key")
+    with pytest.raises(records.RecordError, match="cannot name"):
+        records.run_dir("../r1")
+    with pytest.raises(records.RecordError, match="cannot name"):
+        records.osint_dir("../" + ENGAGEMENT)
