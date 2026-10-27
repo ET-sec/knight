@@ -3,6 +3,7 @@ catalog profile, a profile file's class and build folder agreeing with the catal
 tool in lane re must clear, and the capabilities a profile may add."""
 
 import importlib.util
+import re
 import shutil
 from pathlib import Path
 
@@ -124,6 +125,29 @@ def test_a_grandfathered_tool_must_stay_runnable(check):
     assert any(e.startswith("catalog: metasploit is grandfathered but has status proposed") for e in errors)
     errors = check(lambda t: t["metasploit"].update(grandfathered="M9"))
     assert any(e.startswith("catalog: metasploit is grandfathered until M9, which is not a milestone") for e in errors)
+
+
+def _roadmap_milestones():
+    """The milestone ids in the first column of the table under docs/roadmap.md's Milestones heading."""
+    lines = (REPO / "docs" / "roadmap.md").read_text().splitlines()
+    start = lines.index("## Milestones") + 1
+    section = []
+    for line in lines[start:]:
+        if line.startswith("## "):
+            break
+        section.append(line)
+    ids = set()
+    for line in section:
+        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("|") else []
+        if cells and re.fullmatch(r"M\d+[a-z]?", cells[0]):
+            ids.add(cells[0])
+    return frozenset(ids)
+
+
+def test_the_milestones_a_grandfathered_tool_may_name_are_the_roadmaps(check):
+    milestones = _roadmap_milestones()
+    assert "M3b" in milestones
+    assert check.mod.MILESTONES == milestones
 
 
 def test_the_grandfather_ceiling_only_shrinks(check):
