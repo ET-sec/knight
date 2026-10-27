@@ -13,7 +13,7 @@ import dockerinfo
 import fakebackend
 import livelab
 from fakedns import R1, R2, World
-from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, guard, profile, run, scope
+from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, guard, osint, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -371,23 +371,47 @@ def test_a_run_id_two_engagements_share_shows_only_the_named_engagements_assets(
     assert [a["port"] for a in run.assets("lab-002", "r1")] == [8080]
 
 
-def test_pages_and_assets_never_list_a_folder(home, monkeypatch):
+def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
     vouched_call("lab-001", "r1", assets=[port(3000)], pages=[{"target": "juice-shop.lab.test", "path": "/", "status": 200}])
+    raw = json.dumps({"engagement": "lab-001", "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+                      "facts": [{"kind": "name", "value": "listed.example.com", "basis": "derived", "found_in": "certificate",
+                                 "candidate": True, "provenance": {"source": "crtsh"}}],
+                      "people": {"people_by_category": {}}}).encode()
+    name = "20990101T000000000000Z-crtsh.json"
+    _, digest = records.write_osint_record("lab-001", name, raw)
+    assert records.store_evidence(raw) == digest
+    audit.append("lab-001", osint.FACTS, {"run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
+                                          "record": name, "record_sha256": digest, "evidence_sha256": digest, "facts": 1,
+                                          "candidates": 1, "people": 0})
 
-    # The audit module lists its own folder to refuse an id that differs only by case; no record folder is listed.
-    folders = (home / "runs", home / "evidence")
+    # The audit module lists its own folder to refuse an id that differs only by case; no record folder is listed,
+    # by any route: Path.glob, Path.iterdir and glob.glob on Python 3.12 reach os.scandir or os.listdir, and
+    # os.walk reaches os.scandir.
+    folders = (home / "runs", home / "evidence", home / "osint")
+
+    def watched(path) -> None:
+        if isinstance(path, int):
+            return
+        where = Path(os.fspath(path)).absolute()
+        if any(where == f or f in where.parents for f in folders):
+            raise AssertionError(f"listed {where}")
 
     def guarded(real):
-        def listing(self, *args, **kwargs):
-            if any(self == f or f in self.parents for f in folders):
-                raise AssertionError(f"listed {self}")
-            return real(self, *args, **kwargs)
+        def listing(path=".", *args, **kwargs):
+            watched(path)
+            return real(path, *args, **kwargs)
         return listing
 
-    monkeypatch.setattr(Path, "glob", guarded(Path.glob))
-    monkeypatch.setattr(Path, "iterdir", guarded(Path.iterdir))
+    for owner, attr in ((Path, "glob"), (Path, "rglob"), (Path, "iterdir"), (Path, "walk"),
+                        (os, "scandir"), (os, "listdir"), (os, "walk")):
+        monkeypatch.setattr(owner, attr, guarded(getattr(owner, attr)))
+    with pytest.raises(AssertionError, match="listed"):
+        os.listdir(home / "osint")
     assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
     assert [p["path"] for p in run.pages("lab-001", "r1")] == ["/"]
+    assert [f["value"] for f in osint.records("lab-001")[0]["facts"]] == ["listed.example.com"]
+    assert cli.main(["osint", "list", "lab-001"]) == 0
+    assert "listed.example.com" in capsys.readouterr().out
 
 
 def test_a_run_with_no_finished_call_is_refused_with_its_engagement_named(home):
