@@ -741,6 +741,32 @@ def test_an_osint_record_that_is_not_json_is_refused_and_never_crashes(capsys):
     assert "is not a JSON document" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("raw", [b"[]", b'"text"', b"null"])
+def test_an_osint_record_that_is_json_but_not_a_mapping_is_refused_and_never_crashes(capsys, raw):
+    plant_osint({}, raw=raw)
+    with pytest.raises(osint.OsintError, match="is not a JSON mapping"):
+        osint.records("lab-001")
+    assert cli.main(["osint", "list", "lab-001"]) == 2
+    assert "is not a JSON mapping" in capsys.readouterr().err
+
+
+def test_an_osint_chain_entry_naming_a_record_outside_the_records_folder_is_refused_before_any_read(monkeypatch):
+    plant_osint(osint_record(), name="../escape.json")
+    assert (osint.engagement_dir("lab-001") / "escape.json").exists()
+    read = Path.read_bytes
+    outside = []
+
+    def watched(path):
+        if path.name == "escape.json":
+            outside.append(path)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", watched)
+    with pytest.raises(osint.OsintError, match="names no usable record"):
+        osint.records("lab-001")
+    assert outside == []
+
+
 @pytest.mark.parametrize("field, value", [("run_id", "r2"), ("source", "rdap")])
 def test_an_osint_record_whose_run_or_source_disagrees_with_its_chain_entry_is_refused(field, value):
     plant_osint(osint_record(**{field: value}))
