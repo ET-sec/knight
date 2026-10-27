@@ -86,6 +86,43 @@ def test_a_lab_marker_under_another_name_is_still_found(lab_list):
     assert lab_list(lambda line: line + " tests/test_new_lab.py") == []
 
 
+def test_a_ci_file_git_does_not_track_is_reported(tmp_path):
+    # The file is on disk but not staged, so the check must not read it.
+    mod = _module(tmp_path)
+    _copy(tmp_path, [CI, *_tests()])
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, "tests")
+    errors: list[str] = []
+    mod.check_lab_list(errors)
+    assert errors == [f"{CI}: missing or not tracked; its lab job runs the live tests"]
+
+
+def _edit_lab_steps(root, edit):
+    path = root / CI
+    doc = yaml.safe_load(path.read_text())
+    edit(doc["jobs"]["lab"]["steps"])
+    path.write_text(yaml.safe_dump(doc))
+
+
+def _live_step(steps):
+    return next(s for s in steps if (s.get("env") or {}).get("KNIGHT_LAB_TESTS") == "1")
+
+
+def test_a_lab_job_with_no_live_test_step_is_reported(lab_list):
+    # A live module would then skip the lab with no error, so the check must not pass on an empty list.
+    _edit_lab_steps(lab_list.root, lambda steps: _live_step(steps)["env"].pop("KNIGHT_LAB_TESTS"))
+    assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 0']
+
+
+def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
+    def twice(steps):
+        step = _live_step(steps)
+        steps.insert(steps.index(step) + 1, dict(step, name="A second live step"))
+
+    _edit_lab_steps(lab_list.root, twice)
+    assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 2']
+
+
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])
 def test_the_injection_scope_window_is_checked_like_the_example_scope(tmp_path, strict):
     # The injection suite asks the gate on the real clock, so once its window ends every policy job fails with no
@@ -104,3 +141,15 @@ def test_the_injection_scope_window_is_checked_like_the_example_scope(tmp_path, 
     assert len(ended) == 1
     assert not any(m.startswith(INJECTION_SCOPE) for m in (warnings if strict else errors))
 
+
+def test_an_injection_scope_git_does_not_track_is_reported(tmp_path):
+    # The file is on disk but not staged, so its window would go unchecked unless the check says so.
+    mod = _module(tmp_path)
+    _copy(tmp_path, ["schemas/scope.schema.json", INJECTION_SCOPE, *tracked.matching(REPO, "examples/scope/*.yaml")])
+    gitrepo.init(tmp_path)
+    gitrepo.stage(tmp_path, "schemas", "examples")
+    errors: list[str] = []
+    mod.check_scopes(errors, [], True)
+    message = f"{INJECTION_SCOPE}: missing or not tracked; the injection suite reads it and its window is checked here"
+    assert errors.count(message) == 1
+    assert not any(m.startswith(INJECTION_SCOPE) and m != message for m in errors)
