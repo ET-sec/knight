@@ -150,6 +150,22 @@ def store_evidence(data: bytes) -> str:
     return records.store_evidence(data)
 
 
+# The longest run record file name write_record makes.
+RECORD_NAME_MAX = 200
+
+
+def record_name(stamp: str, tool: Any, status: str) -> str:
+    """The run record's file name: the tool part made a plain file name and cut so the whole name fits RECORD_NAME_MAX.
+
+    A refused call can name a tool the profile loader refuses, such as one
+    with a space or a slash, and its refusal must still be recorded. The
+    record body and the chain entry keep the tool as the call named it.
+    """
+    suffix = f"-{status}.json"
+    room = RECORD_NAME_MAX - len(stamp) - 1 - len(suffix)
+    return f"{stamp}-{re.sub(r'[^A-Za-z0-9_.-]', '_', str(tool))[:room]}{suffix}"
+
+
 def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | None = None) -> Path:
     """Write the call's run record through records.py, then its `call` entry in the audit chain, with the hash of the bytes written.
 
@@ -178,7 +194,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "start_entry": None,
         **extra,
     }
-    path, record_sha256 = records.write_run_record(result.call["run_id"], f"{stamp}-{result.call['tool']}-{result.status}.json", (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    path, record_sha256 = records.write_run_record(result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
     try:
         _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:

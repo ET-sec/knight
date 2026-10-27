@@ -545,6 +545,20 @@ def test_a_tool_without_a_profile_is_refused_and_recorded(verified, home, docker
     assert result.record.exists()
 
 
+@pytest.mark.parametrize("tool", ["Bad Tool", "../escape", "a" * 300])
+def test_a_refused_call_whose_tool_is_not_a_plain_file_name_is_still_recorded_and_audited(verified, home, docker, tool):
+    # The profile loader refuses the name, and the refusal still gets a run record in its run folder and a chain entry.
+    result = run.execute(dict(SCAN, tool=tool), verified[0], verified[2])
+    assert result.status == "refused"
+    assert result.record.parent == records.run_dir("r1")
+    assert records.RECORD_NAME.fullmatch(result.record.name)
+    assert json.loads(result.record.read_text())["call"]["tool"] == tool
+    entry = records.chain("lab-001")[-1]
+    assert entry["kind"] == "call" and entry["data"]["status"] == "refused"
+    assert entry["data"]["tool"] == tool
+    assert entry["data"]["record"] == result.record.name
+
+
 # The marks that keep a refusal out of the run credential's count (credential.py); a grandfathered tool carries none.
 UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
 
