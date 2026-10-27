@@ -204,14 +204,24 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert rows["crtsh"]["builds"] == ["osint"] and rows["crtsh"]["runnable"] == ["osint/crtsh"]
 
 
-def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys):
+def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeypatch):
+    # Milestones chosen here, so a catalog change to a real milestone never decides this test.
+    real = tools.catalog
+
+    def chosen(root=None):
+        t = real(root)
+        t["metasploit"]["grandfathered"] = "M7"
+        t["playwright"]["grandfathered"] = "M4"
+        return t
+
+    monkeypatch.setattr(tools, "catalog", chosen)
     assert cli.main(["tools", "list"]) == 0
     lines = capsys.readouterr().out.splitlines()
     at = next(i for i, line in enumerate(lines) if line.startswith("metasploit "))
-    assert lines[at + 1].split() == ["runs", "as:", "grandfathered", "until", "M6;", "knight", "run", "refuses", "it"]
+    assert lines[at + 1].split() == ["runs", "as:", "grandfathered", "until", "M7;", "knight", "run", "refuses", "it"]
     assert cli.main(["tools", "list", "--json"]) == 0
     rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
-    assert rows["playwright"]["grandfathered"] == "M3b" and rows["nmap"]["grandfathered"] is None
+    assert rows["playwright"]["grandfathered"] == "M4" and rows["nmap"]["grandfathered"] is None
 
 
 def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
