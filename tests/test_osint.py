@@ -744,9 +744,19 @@ def test_an_osint_record_that_is_not_json_is_refused_and_never_crashes(capsys):
 @pytest.mark.parametrize("field, value", [("run_id", "r2"), ("source", "rdap")])
 def test_an_osint_record_whose_run_or_source_disagrees_with_its_chain_entry_is_refused(field, value):
     plant_osint(osint_record(**{field: value}))
-    with pytest.raises(osint.OsintError, match="does not match its audit chain entry"):
+    with pytest.raises(osint.OsintError, match="its run or source differs"):
         osint.records("lab-001")
     assert cli.main(["osint", "list", "lab-001"]) == 2
+
+
+def test_an_osint_record_whose_chain_entry_names_other_evidence_is_refused(capsys):
+    # The record's hash matches, but the entry names another evidence hash, so the chain vouches for evidence
+    # that is not this record.
+    plant_osint(osint_record(), evidence_sha256="0" * 64)
+    with pytest.raises(osint.OsintError, match="names evidence that is not the record"):
+        osint.records("lab-001")
+    assert cli.main(["osint", "list", "lab-001"]) == 2
+    assert "names evidence that is not the record" in capsys.readouterr().err
 
 
 @needs_opa
