@@ -96,9 +96,12 @@ def test_each_runnable_profile_needs_its_file(check):
     assert check.mod._no_profile("scrapling", "web") in check(two)
 
 
-# The nine tools that ran without a profile when the list was made. A tool leaves the list when its milestone builds
-# its lane; none ever joins it, so this copy may only lose names.
+# The tools that ran without a profile when the list was made: nine then. A tool leaves the list when its milestone
+# builds its lane and none ever joins it, so this copy and CEILING_SIZE exist only to be edited downward, in the same
+# commit that takes a name off GRANDFATHER_CEILING. The catalog from before the list cannot stand in for them: it has
+# no grandfathered key, and the policy job's shallow clone does not hold that commit.
 GRANDFATHERED = frozenset({"playwright", "garak", "pyrit", "mcp-scan", "jwt_tool", "nuclei", "metasploit", "tshark", "zeek"})
+CEILING_SIZE = 9
 
 
 def test_a_tool_cannot_join_the_grandfather_list(check):
@@ -124,6 +127,9 @@ def test_a_grandfathered_tool_must_stay_runnable(check):
 
 
 def test_the_grandfather_ceiling_only_shrinks(check):
+    # A name added to the ceiling and to this copy keeps the subset true, so the size is held to CEILING_SIZE as well.
+    assert len(GRANDFATHERED) <= CEILING_SIZE
+    assert len(check.mod.GRANDFATHER_CEILING) <= CEILING_SIZE
     assert check.mod.GRANDFATHER_CEILING <= GRANDFATHERED
     listed = {name for name, t in yaml.safe_load((REPO / "catalog" / "tools.yaml").read_text())["catalog"]["tools"].items() if "grandfathered" in t}
     assert listed <= check.mod.GRANDFATHER_CEILING
