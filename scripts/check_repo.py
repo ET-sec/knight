@@ -822,7 +822,9 @@ def check_container_logs(errors: list[str]) -> None:
 
     Docker's default log driver writes what a container prints to a file under its data root, a copy of the evidence
     outside the folders records.py writes and the audit chain vouches for. This finds every `.argv("run", ...)` call
-    in a tracked src/knight module whose literal arguments lack "--log-driver" followed by "none".
+    in a tracked src/knight module whose literal arguments lack "--log-driver" followed by "none", or the one word
+    "--log-driver=none". A call whose first argument is not a literal, such as `.argv(*head, ...)` or `.argv(verb, ...)`,
+    counts as a start when a later literal is "--rm" or "-d", so a start built that way is read the same way.
     """
     for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
         tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
@@ -835,9 +837,9 @@ def _starts_with_a_log(node: ast.AST) -> bool:
     if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "argv" and node.args):
         return False
     words = [a.value if isinstance(a, ast.Constant) else None for a in node.args]
-    if words[0] != "run":
+    if words[0] != "run" and (isinstance(words[0], str) or not {"--rm", "-d"} & {w for w in words[1:] if isinstance(w, str)}):
         return False
-    return not any(words[i:i + 2] == ["--log-driver", "none"] for i in range(len(words) - 1))
+    return "--log-driver=none" not in words and not any(words[i:i + 2] == ["--log-driver", "none"] for i in range(len(words) - 1))
 
 
 # The folders under $KNIGHT_HOME that hold records and evidence; only src/knight/records.py names them.

@@ -10,7 +10,9 @@ confine.py writing a config.json, is left alone.
 
 The same slice keeps tool output out of Docker's data root: every
 `.argv("run", ...)` under src/knight must carry the literal pair
-`"--log-driver", "none"`, or check_container_logs names the line.
+`"--log-driver", "none"` or the one word `"--log-driver=none"`, or
+check_container_logs names the line. A call whose verb is not a literal
+counts as a start when a later literal is `"--rm"` or `"-d"`.
 """
 
 import importlib.util
@@ -117,3 +119,26 @@ def test_a_container_started_with_a_log_is_an_error(tmp_path):
     errors = []
     mod.check_container_logs(errors)
     assert errors == []
+
+
+def test_a_container_start_whose_verb_is_not_a_literal_is_still_read(tmp_path):
+    # Failed before its fix: the check read only a literal "run" first and the two-word pair, so the one-word
+    # "--log-driver=none" was an error and a start built from a variable or a starred head was never seen. A call
+    # whose first argument is not a literal is a start when a later literal is "--rm" or "-d".
+    body = (
+        "def start(daemon, name, head, verb):\n"
+        "    a = daemon.argv(*head, '--rm', '--name', name)\n"
+        "    b = daemon.argv(verb, '-d', '--name', name)\n"
+        "    c = daemon.argv(verb, '--rm', '--log-driver=json-file', name)\n"
+    )
+    fine = (
+        "def start(daemon, name, head, verb, args):\n"
+        "    a = daemon.argv('run', '--rm', '--log-driver=none', '--name', name)\n"
+        "    b = daemon.argv(*head, '--rm', '--log-driver', 'none', name)\n"
+        "    c = daemon.argv(verb, '-d', '--log-driver=none', name)\n"
+        "    d = daemon.argv(*args)\n"
+        "    e = prof.argv({}, {'x': '--rm'})\n"
+        "    f = daemon.argv(verb, name, '--format', '{{json .}}')\n"
+    )
+    errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/fine.py": fine}, check="check_container_logs")
+    assert errors == [f"src/knight/stray.py:{line}: {LOGS}" for line in (2, 3, 4)]
