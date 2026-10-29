@@ -770,9 +770,13 @@ def test_a_run_of_429_answers_still_stops_at_the_deadline_and_prints_its_summary
     site = {ORIGIN + "/": {"title": "Home", "links": [f"/busy{i}" for i in range(60)]}}
     site.update({ORIGIN + f"/busy{i}": {"status": 429} for i in range(60)})
     assert crawl(site, max_pages=70) == 0
-    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    captured = capsys.readouterr()
+    recs = [json.loads(line) for line in captured.out.splitlines()]
     assert recs[-1]["kind"] == "summary" and recs[-1]["pages"] == len(recs) - 1
-    assert World.paused == 1 and len(World.fetched) < 30  # each read of the clock moves it 30 seconds, never all 64
+    assert "stopping: deadline reached" in captured.err
+    # The deadline is the 29th read of the clock: one sets it, each seed reads it twice (is_blocked and parse) and
+    # each 429 once, so the crawl pauses after the 4 seeds and 20 of the 60 pages.
+    assert World.paused == 1 and len(World.fetched) == 24
     assert parse.scrapling_crawl_v1(("\n".join(json.dumps(r) for r in recs) + "\n").encode())
 
 
