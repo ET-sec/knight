@@ -2,7 +2,7 @@
 
 Each file records one decision: the context, what was decided, the alternatives considered and why they lost, and the consequences. A decision is changed by adding a new record that supersedes the old one, never by editing history. A factual correction that leaves the decision unchanged is added as a dated note in the record's Notes section.
 
-Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS), Domain Name System (DNS), Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH), Internet Protocol version 4 (IPv4).
+Acronyms: architecture decision record (ADR), open source intelligence (OSINT), Open Policy Agent (OPA), software development kit (SDK), Transport Layer Security (TLS), Domain Name System (DNS), Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH), Internet Protocol version 4 (IPv4), continuous integration (CI).
 
 | # | Decision | Status |
 |---|----------|--------|
