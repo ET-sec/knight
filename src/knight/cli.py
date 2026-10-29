@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -1243,8 +1245,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# The signals that end a call as Ctrl+C does: a supervisor's stop and a closed terminal.
+UNWINDING = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _interrupt(signum: int, frame: object) -> None:
+    """Raise the KeyboardInterrupt Ctrl+C raises, naming the signal, so every `finally` on the way out runs."""
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def _unwind_on_signals() -> dict[int, Any]:
+    """Make a termination or hangup signal unwind the command as Ctrl+C does; return the handlers it replaced.
+
+    A call's guard is then removed on the way out, and the dispatcher sets the run stop (dispatch.py). Only the main
+    thread can take a handler, so a command run on another thread changes none. No process group is made for the
+    docker commands Knight runs.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return {}
+    return {sig: signal.signal(sig, _interrupt) for sig in UNWINDING}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    previous = _unwind_on_signals()
     try:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
@@ -1252,6 +1276,11 @@ def main(argv: list[str] | None = None) -> int:
     except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
+    finally:
+        # The handlers the command found come back once it returns; one not set from Python cannot be put back.
+        for sig, handler in previous.items():
+            if handler is not None:
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":

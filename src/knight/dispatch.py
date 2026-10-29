@@ -65,6 +65,20 @@ A call that raises out of its lane is refused, and when it names an
 engagement and a run id it is recorded as a refused `call` or
 `osint_query` entry of class `infra_fatal`, which no run credential counts.
 
+A termination signal, a hangup or Ctrl+C stops the run. The command line turns
+SIGTERM and SIGHUP into the KeyboardInterrupt Ctrl+C raises (cli.main), and it
+reaches the dispatcher's main thread while it waits on its workers, which are
+daemon threads the interrupt never reaches. The dispatcher sets the run stop,
+which each call asks before its guard and before its tool and which refuses
+every call still queued, waits for each worker to finish its call, guard
+removal and outcome included, and raises the interrupt again. A call already
+in its tool runs to its end or its timeout first; a second signal ends the
+wait, and knight reconcile settles what the process leaves. A single `knight
+run --call` runs on the main thread, so the interrupt unwinds the call itself:
+its guard is removed, its lease goes with the process, and knight reconcile
+closes its start. Knight makes no process group of its own for the docker
+commands it runs, so a signal sent to Knight alone never reaches a tool.
+
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
 (architecture.md, scaling).
@@ -87,6 +101,8 @@ DEFAULT_PER_TARGET = 1
 # Gate refusals in one run before the run pauses as likely injection (docs/decisions/0016-injection-suite.md).
 PAUSE_AFTER_REFUSALS = 3
 PAUSED = "run paused as likely injection"
+# The run stop a termination signal, a hangup or Ctrl+C sets (cli.main turns the first two into KeyboardInterrupt).
+INTERRUPTED = "run stopped: Knight was interrupted"
 MAX_RANK = 1_000_000
 UNRANKED = MAX_RANK + 1
 
@@ -141,6 +157,8 @@ def execute_many(
     stopped: dict[str, str] = {}
     refusals: list[dict[str, Any]] = []
     paused: list[str] = []
+    # The run stop an interrupt set, once: held in memory alone, so the run id is not paused for the next run.
+    interrupted: list[str] = []
     engagement = str(verified_scope.get("engagement", ""))
     run_ids = {str(c.get("run_id")) for c in calls}
     prover = prover or authorize.Prover()
@@ -155,8 +173,8 @@ def execute_many(
 
     def run_stopped() -> str | None:
         with guard:
-            if paused:
-                return paused[0]
+            if interrupted or paused:
+                return (interrupted or paused)[0]
         return cred.stopped() if cred is not None else None
 
     def lane_stopped(lane: str) -> Callable[[], str | None]:
@@ -281,12 +299,14 @@ def execute_many(
     # Why a worker died, which stops every worker (named apart from the failure module).
     died: list[str] = []
 
-    def worker() -> None:
+    def worker(finished: threading.Event) -> None:
         try:
             pull()
         except Exception as exc:  # noqa: BLE001 - fail closed: every worker stops and the rest are refused
             with guard:
                 died.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            finished.set()
 
     def pull() -> None:
         while True:
@@ -295,8 +315,9 @@ def execute_many(
                     return
                 _, n = heapq.heappop(queue)
                 lane = str(calls[n].get("lane", ""))
-                why = paused[0] if paused else stopped.get(lane)
-                mark = "run_stopped" if paused else "lane_stopped"
+                stop = interrupted or paused
+                why = stop[0] if stop else stopped.get(lane)
+                mark = "run_stopped" if stop else "lane_stopped"
             if why is not None:
                 results[n] = refused(calls[n], why, **{mark: True})
                 continue
@@ -307,11 +328,23 @@ def execute_many(
             pause_if_due(n, result)
 
     def drain() -> None:
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(workers, len(calls)))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+        # Each worker says when it is done. Thread.join is not used: an interrupt that lands in a join marks the
+        # joined thread finished while it still runs, so a second join would not wait for it.
+        finished = [threading.Event() for _ in range(min(workers, len(calls)))]
+        for done in finished:
+            threading.Thread(target=worker, args=(done,), daemon=True).start()
+        try:
+            for done in finished:
+                done.wait()
+        except KeyboardInterrupt as exc:
+            # The interrupt reaches the main thread alone, waiting here; the workers are daemon threads, which the
+            # process's end would stop with no `finally` run. So it sets the run stop, waits for every worker to
+            # finish its call, guard removal and outcome included, and goes on. A second interrupt ends the wait.
+            with guard:
+                interrupted.append(f"{INTERRUPTED} by {exc}" if str(exc) else INTERRUPTED)
+            for done in finished:
+                done.wait()
+            raise
 
     if cred is None:
         drain()

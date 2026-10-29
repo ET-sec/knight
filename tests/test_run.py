@@ -3,9 +3,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
+import time
 import warnings
 from datetime import timedelta
 from pathlib import Path
@@ -2292,6 +2294,121 @@ def test_the_hard_deadline_never_passes_the_window_end(verified, home, monkeypat
     assert tool.isolation.until == min(hard + timedelta(seconds=120), end)
     assert lookup.isolation.until == min(now + timedelta(seconds=180 + 60 + 120), end)
     assert tool.timeout == min(timeout, left)
+
+
+# --- A termination or hangup signal unwinds a call as Ctrl+C does ------------------------------
+# Each test below failed before its fix.
+
+
+def _signalled(fake, fn, out):
+    """Run `fn` in a child process whose termination and hangup signals have their default actions, as a fresh
+    `knight` command's do, and return how the child ended: its exit code, the interrupt's words or None, and each
+    container's role and state on the fake daemon, which the child writes to `out` as it leaves."""
+    with warnings.catch_warnings():
+        # The child runs only Knight's own code and leaves by os._exit, so a thread of the parent's is never waited on.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code, said = 3, None
+        try:
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_DFL)
+            code = fn()
+        except KeyboardInterrupt as exc:
+            code, said = 130, str(exc)
+        finally:
+            out.write_text(json.dumps({"said": said, "boxes": [[b.role, b.state] for b in fake.boxes]}))
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    left = json.loads(out.read_text()) if out.exists() else {"said": None, "boxes": None}
+    return os.waitstatus_to_exitcode(status), left["said"], left["boxes"]
+
+
+@needs_opa
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP], ids=["SIGTERM", "SIGHUP"])
+def test_sigterm_unwinds_a_call_and_removes_the_guard(verified, home, monkeypatch, tmp_path, sig):
+    # A termination or hangup signal ended `knight run` where it stood: no `finally` ran, so a call's guard stayed up
+    # and its outcome was never written. The command line now turns either into the KeyboardInterrupt Ctrl+C raises.
+    # It reaches the dispatcher's main thread while it waits on its workers, which sets the run stop: the call stops
+    # at its next stop check, removes its guard and records its outcome, the queued call never starts, and the
+    # interrupt goes on once every worker is done.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    calls = tmp_path / "calls.jsonl"
+    calls.write_text((json.dumps(SCAN) + "\n") * 2)
+    real = run.execute
+    asks = []
+
+    def execute(*args, **kwargs):
+        asks.append(kwargs["run_stopped"])
+        return real(*args, **kwargs)
+
+    def signal_then_wait(r):
+        # The signal lands once the tool's guard is up; the worker waits, as a slow guard start would, until the
+        # dispatcher's run stop shows, or 30 seconds pass.
+        if r.resolving:
+            return
+        os.kill(os.getpid(), sig)
+        end = time.monotonic() + 30
+        while asks[-1]() is None and time.monotonic() < end:
+            time.sleep(0.01)
+
+    def child():
+        monkeypatch.setattr(run, "execute", execute)
+        fake.on_guard_start = signal_then_wait
+        return cli.main(["run", "--scope", str(verified[3]), "--pub", str(verified[2]), "--calls", str(calls), "--workers", "1"])
+
+    code, said, boxes = _signalled(fake, child, tmp_path / "left.json")
+    assert (code, said) == (130, sig.name)
+    # The lookup's guard and the tool's, both removed; no tool started, and the queued call took no container.
+    assert [state for role, state in boxes if role == "guard"] == ["removed", "removed"]
+    assert "tool" not in [role for role, _ in boxes]
+    (entry,) = _calls()
+    # Stopped before its commit, so it is refused as following the run stop, and it wrote no start.
+    assert entry["status"] == "refused" and entry["run_stopped"] is True
+    assert entry["reasons"] == [f"run stopped: Knight was interrupted by {sig.name}"]
+    assert _starts() == [] and _open_starts() == []
+
+
+@needs_opa
+def test_a_termination_signal_in_a_single_calls_tool_removes_its_guard_and_frees_its_lease(verified, home, monkeypatch, tmp_path, capsys):
+    # `knight run --call` runs its call on the main thread, so the interrupt unwinds the call itself: the `finally`
+    # around the tool removes its guard and the call's lease goes with the process. The start stays open with no
+    # outcome, since nothing confirmed the tool stopped, and knight reconcile, finding the lease free, closes it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+
+    def signal_in_the_tool(r):
+        if not r.resolving:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(30)
+
+    fake.on_tool = signal_in_the_tool
+    code, said, boxes = _signalled(fake, lambda: _cli_run(verified, tmp_path), tmp_path / "left.json")
+    assert (code, said) == (130, "SIGTERM")
+    assert [state for role, state in boxes if role == "guard"] == ["removed", "removed"]
+    assert _calls() == [] and _open_starts() == [_starts()[-1]["seq"]]
+    assert cli.main(["reconcile", "lab-001"]) == 0
+    capsys.readouterr()
+    last = _calls()[-1]
+    assert last["status"] == "abandoned" and last["start_entry"] == _starts()[-1]["seq"] and _open_starts() == []
+
+
+def test_the_command_line_puts_back_the_signal_handlers_it_found(home, monkeypatch, capsys):
+    # The handlers belong to the command alone: a program that calls cli.main gets its own back once it returns.
+    def mine(signum, frame):
+        pass
+
+    seen = []
+    monkeypatch.setattr(cli, "_reconcile", lambda args: seen.append([signal.getsignal(sig) for sig in cli.UNWINDING]) or 0)
+    before = {sig: signal.signal(sig, mine) for sig in cli.UNWINDING}
+    try:
+        assert cli.main(["reconcile", "lab-001"]) == 0
+        assert seen == [[cli._interrupt, cli._interrupt]]
+        assert [signal.getsignal(sig) for sig in cli.UNWINDING] == [mine, mine]
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
 
 
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
