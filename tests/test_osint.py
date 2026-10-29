@@ -535,6 +535,40 @@ def test_a_public_suffix_is_never_a_subject(signed, box):
     assert result.status == "refused" and "public suffix" in result.reasons[0]
 
 
+# --- Bundled files Knight cannot read (NEW-1.6-4, GA-295) ----------------------------------
+# Each test below failed before its fix: the error escaped execute and no query was recorded.
+
+
+def _refused_as_infra_fatal(result, s, text: str) -> None:
+    # A refused query of Knight's own making: recorded, classed infra_fatal, and never counted at renewal.
+    assert result.status == "refused" and result.failure_class == osint.failure.INFRA_FATAL
+    assert len(result.reasons) == 1 and text in result.reasons[0]
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "refused" and q["failure_class"] == "infra_fatal" and q["reasons"] == result.reasons and q["sent"] is False
+    assert credential.RunCredential("lab-001", {"r1"}, lambda: s, s)._refused_since_renewal() == 0
+
+
+def test_an_unreadable_suffix_list_is_recorded_as_a_refused_query(signed, box, monkeypatch, tmp_path):
+    # authorize.suffixes() was called before the try in execute, so its AuthorizationError escaped the lane.
+    s = verified(signed)
+    monkeypatch.setattr(osint.authorize, "_SUFFIXES", None)
+    monkeypatch.setattr(osint.authorize, "data_dir", lambda: tmp_path)
+    result = go(box, call(), s)
+    _refused_as_infra_fatal(result, s, "public_suffix_list.dat")
+    assert box.cmds == [] and box.guards == []
+
+
+def test_a_missing_bootstrap_file_is_recorded_as_a_refused_query(signed, box, monkeypatch, tmp_path):
+    # The RDAP bootstrap file's FileNotFoundError, an OSError, passed the except around destination() and escaped.
+    s = verified(signed)
+    shutil.copy(osint.authorize.data_dir() / "public_suffix_list.dat", tmp_path / "public_suffix_list.dat")
+    monkeypatch.setattr(osint.authorize, "_SUFFIXES", None)
+    monkeypatch.setattr(osint.authorize, "data_dir", lambda: tmp_path)
+    result = go(box, call(tool="rdap"), s)
+    _refused_as_infra_fatal(result, s, "rdap-dns.json")
+    assert box.cmds == [] and box.guards == []
+
+
 @needs_opa
 def test_429_stops_the_source_for_the_rest_of_the_run(signed, box):
     box.outputs = [envelope("certificates for %.example.com", b"", status=429), envelope("certificates for %.example.com", b"[]")]

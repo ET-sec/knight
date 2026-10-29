@@ -663,9 +663,13 @@ def execute(
         return refuse([str(exc)], "failed", cls=exc.failure_class)
     if halted_status is not None:
         return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
-    if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
-        return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"], cls=failure.POLICY)
+    # The bundled Public Suffix List and RDAP bootstrap files are Knight's own: one it cannot read refuses the query as
+    # infra_fatal, recorded and never counted at renewal, where an older Knight let it escape the lane unrecorded.
+    suffixes_read = False
     try:
+        if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
+            return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"], cls=failure.POLICY)
+        suffixes_read = True
         if not _is_source(call["tool"]):
             raise OsintError("the call names no osint source in the catalog")
         src = source(call["tool"])
@@ -676,8 +680,10 @@ def execute(
         call |= profile.egress_fields(LANE, call["tool"], None, {})
         if call.get("egress_port") != EGRESS_PORT:
             raise OsintError(f"the catalog gives {call['tool']} no egress_port of {EGRESS_PORT}, the one port the osint guard opens")
+    except OSError as exc:
+        return refuse([f"cannot read a file Knight bundles: {exc}"], cls=failure.INFRA_FATAL)
     except (OsintError, authorize.AuthorizationError, ValueError) as exc:
-        return refuse([str(exc)], cls=failure.POLICY)
+        return refuse([str(exc)], cls=failure.POLICY if suffixes_read else failure.INFRA_FATAL)
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
         return refuse_gate(verdict)
