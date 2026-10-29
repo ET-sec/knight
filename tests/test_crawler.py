@@ -51,7 +51,7 @@ class Response:
         if sel == "title::text":
             return Sel([s["title"]] if "title" in s else [])
         if sel == "form":
-            return Sel(Node(f, [Node({"name": n}) for n in f.get("inputs", [])]) for f in s.get("forms", []))
+            return Sel(Node(f, [Node({"name": n} if n else {}) for n in f.get("inputs", [])]) for f in s.get("forms", []))
         if sel == "script::attr(src)":
             return Sel(s.get("scripts", []))
         if sel == "a::attr(href), link::attr(href)":
@@ -778,6 +778,17 @@ def test_a_run_of_429_answers_still_stops_at_the_deadline_and_prints_its_summary
     # each 429 once, so the crawl pauses after the 4 seeds and 20 of the 60 pages.
     assert World.paused == 1 and len(World.fetched) == 24
     assert parse.scrapling_crawl_v1(("\n".join(json.dumps(r) for r in recs) + "\n").encode())
+
+
+def test_a_page_that_parses_records_its_forms_and_scripts_and_the_script_is_fetched(crawl, capsys):
+    # Every field read from a body sits in one try, and its except records the page as one with no body, so a slip
+    # in the crawler's own reading would pass as an empty page. A form with no action and no method sends a GET to
+    # the page itself, and an input without a name sends nothing.
+    site = {ORIGIN + "/": {"title": "Home", "forms": [{"inputs": ["user", ""]}], "scripts": ["/app.js"]}}
+    assert crawl(site) == 0
+    pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
+    assert pages["/"]["title"] == "Home" and pages["/"]["forms"] == [{"action": "", "method": "get", "inputs": ["user"]}]
+    assert pages["/"]["scripts"] == ["/app.js"] and ORIGIN + "/app.js" in World.fetched
 
 
 # --- a body the parser cannot read: the page is still recorded, and the summary still counts it ------------
