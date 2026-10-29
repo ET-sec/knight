@@ -153,7 +153,6 @@ def test_an_untracked_rule_file_in_the_catalog_folder_never_changes_the_decision
     assert gate.ask(call, verified, root=root) == before
 
 
-@needs_opa
 def test_a_rule_file_git_does_not_track_is_refused_by_name(lab, keys, tmp_path):
     scope.sign(lab, keys[0])
     root = gate_tree(tmp_path / "repo", tracked=("policy/gate.rego", "scripts/tracked.py"))
@@ -163,7 +162,6 @@ def test_a_rule_file_git_does_not_track_is_refused_by_name(lab, keys, tmp_path):
     assert "not a file git tracks" in decision.reasons[0]
 
 
-@needs_opa
 def test_a_gate_root_git_cannot_list_is_refused(lab, keys, tmp_path):
     scope.sign(lab, keys[0])
     root = gate_tree(tmp_path / "plain", git=False)
