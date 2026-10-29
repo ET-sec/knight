@@ -61,6 +61,12 @@ FIELDS: dict[str, dict[str, int]] = {
 KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]"})
 # The kind a KIND_ONLY field names for a value no detector finds in that field's own text.
 OTHER_KIND = "secret"
+# What a KIND_ONLY field must still be once scrubbed, as its reader checks it: a path stays one absolute path (the finding
+# schema and graph._page), a crawl page's link stays one on its origin (parse._local, graph._link).
+VALID: dict[str, Callable[[str], bool]] = {
+    "path": lambda text: parse.PATH.fullmatch(text) is not None,
+    **{link: (lambda text: parse._local(text) == text) for link in ("location", "forms[].action", "scripts[]")},
+}
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
 MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
@@ -258,12 +264,22 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         kind, h = handles[m.group(0)]
         return f"{{loot:{kind}:{h}}}"
 
-    def kind_only(text: str) -> str:
+    def kind_only(field: str, text: str) -> str:
         # The kind comes from the detectors run on this field's own text, never from another field or row of the batch,
         # so the placeholder, and the finding id that hashes it, holds whatever else the scan saw. A value the field holds
         # only because another field showed it gets the fixed kind `secret`.
         own = {value: kind for kind, value in detect(text)}
-        return secrets_found.sub(lambda m: f"{{loot:{own.get(m.group(0), OTHER_KIND)}}}", text)
+        out = secrets_found.sub(lambda m: f"{{loot:{own.get(m.group(0), OTHER_KIND)}}}", text)
+        valid = VALID.get(field)
+        if valid is None or valid(out):
+            return out
+        # A value another field showed can be the target's choice, a cookie equal to a page path for one; replaced at the
+        # start of this path it would break the path. The values the field's own detectors find sit after a `=` or a
+        # `:`, so replacing those alone keeps it valid.
+        if not own:
+            return text
+        mine = re.compile("|".join(re.escape(s) for s in sorted(own, key=len, reverse=True)))
+        return mine.sub(lambda m: f"{{loot:{own[m.group(0)]}}}", text)
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -273,6 +289,6 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         new = copy.deepcopy(row)
         for field in fields:
             for container, key, text in _texts(new, field):
-                container[key] = _cap(fields[field], kind_only(text) if field in KIND_ONLY else secrets_found.sub(full, text))
+                container[key] = _cap(fields[field], kind_only(field, text) if field in KIND_ONLY else secrets_found.sub(full, text))
         out.append(new)
     return out, len(found)

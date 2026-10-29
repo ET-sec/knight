@@ -347,3 +347,22 @@ def test_a_value_a_field_holds_only_because_another_field_showed_it_gets_a_fixed
     rows = [{"evidence": f"Authorization: Bearer {sid}", "path": "/", "param": sid}]
     (out,), _ = loot.scrub(ENGAGEMENT, "r2", "zap", rows, loot.FIELDS["zap_json_v1"])
     assert out["param"] == "{loot:secret}"
+
+
+def test_a_cookie_value_that_equals_a_path_leaves_every_path_valid():
+    """The target picks its cookies: a value equal to a page path must not turn another alert's path or a crawl page's path into one the schema refuses."""
+    cookie = parse.zap_json_v1(cookie_report("Set-Cookie: returnTo=/account/settings; Path=/"))
+    page = parse.zap_json_v1(report("http://juice-shop.lab.test:3000/account/settings?tab=1", "", param="tab"))
+    ((_, path),) = _ids_of_plugin(cookie + page, 3, "v1")
+    assert path == "/account/settings?tab=1"
+    # The path's own session value still goes when the value another field showed has to stay.
+    page = parse.zap_json_v1(report("http://juice-shop.lab.test:3000/account/settings?sid=KNIGHTCANARYSESSION0017", "", param="sid"))
+    ((_, path),) = _ids_of_plugin(cookie + page, 3, "v2")
+    assert path == "/account/settings?sid={loot:url_secret}"
+    pages = [crawl_page(path="/account/settings", title="Cookie: returnTo=/account/settings", location="/account/settings", scripts=["/account/settings"])]
+    (out,), count = loot.scrub(ENGAGEMENT, "c1", "scrapling", pages, loot.FIELDS["scrapling_crawl_v1"])
+    assert count == 1 and out["path"] == "/account/settings"
+    read = graph._page(out, "juice-shop.lab.test", "rec.json")
+    assert read["path"] == "/account/settings"
+    # A link only has to stay one on this origin, which a placeholder in its place does, so the graph reads it too.
+    assert out["location"] == "{loot:secret}" and read["location"] == out["location"] and read["scripts"] == ["{loot:secret}"]
