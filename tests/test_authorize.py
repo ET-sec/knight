@@ -1791,6 +1791,57 @@ def test_own_networks_that_cannot_be_read_refuse_the_call(monkeypatch):
         authorize.host_networks()
 
 
+@pytest.mark.parametrize("error", [authorize.AuthorizationError("cannot read this machine's own addresses: ifconfig exited with 1"),
+                                   daemons.DaemonError("docker network inspect knight-egress exited with 1")])
+def test_a_failed_read_of_knights_own_networks_is_infrastructure(error):
+    # Knight's own networks are read from Docker and this machine, which no target steers, so a read that fails refuses
+    # the call as infra_transient and the run credential never counts it. A refusal of the screen's own still counts.
+    def unreadable():
+        raise error
+
+    found = lookup(named("203.0.113.7"))
+    why, stop = screened(found, own=unreadable)
+    assert why.startswith(f"cannot check {NAME!r} against Knight's own networks: ") and stop is False
+    assert getattr(found, "failure_class", None) == "infra_transient"
+    found = lookup(named("203.0.113.7"))
+    assert screened(found, own=lambda: [own("203.0.113.7/32", "address")])[0] is not None
+    assert getattr(found, "failure_class", None) is None
+
+
+def _bogus_a(query, resp):
+    if query.question[0].rdtype == dns.rdatatype.A:
+        resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+    return resp
+
+
+def _unreachable(world: World, *urls: str):
+    def fetch(url, body, headers):
+        if url in urls:
+            raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
+        return world.web(url, body, headers)
+
+    return fetch
+
+
+def test_a_lookup_is_infrastructure_only_when_every_failure_was_transport():
+    # The budget and a resolver Knight could not reach are transport; a DNSSEC failure beside a transport one is the
+    # zone's, so the refusal counts; a stop keeps its own handling and carries no lookup class.
+    world = named("203.0.113.7")
+    prover = authorize.Prover(fetch=_unreachable(world, R1, R2), now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    found = prover.target_address(NAME)
+    assert found.address is None and found.failure_class == "infra_transient"
+    assert found.record["answers"][R1] == {"error": f"cannot reach {R1}: [Errno 61] Connection refused"}
+    world = named("203.0.113.7", world=World(tampers=(_bogus_a, None)))
+    prover = authorize.Prover(fetch=_unreachable(world, R2), now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    assert prover.target_address(NAME).failure_class is None
+    ticks = iter(range(0, 10_000, 25))
+    found = lookup(named("203.0.113.7"), monotonic=lambda: next(ticks))
+    assert found.reason == f"the lookup of {NAME!r} ran past its 60 second budget" and found.failure_class == "infra_transient"
+    found = named("203.0.113.7").prover().target_address(NAME, stopped=lambda: "the run was stopped")
+    assert found.reason == "the run was stopped" and found.failure_class is None
+    assert lookup(named("203.0.113.7")).failure_class is None
+
+
 def test_a_lookup_stopped_before_the_aaaa_walk_finishes_refuses_with_ipv6_not_asked():
     # Decision 0023 item 13 and owner decision 3: the AAAA answers carry decoy tripwires, so a call never goes ahead
     # without them. The stop lands after the second resolver's A answer, before its AAAA question.

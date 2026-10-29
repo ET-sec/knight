@@ -28,7 +28,9 @@ name's A or AAAA records, decision 0023) answer one of three ways:
 each hop validated in its own zone and read from its own query, and the
 weakest hop decides the verdict. Anything else raises `DnsError`: a broken
 or missing signature, a missing proof, a wildcard answer or alias, a DNAME,
-a CNAME beside other data, a loop, or a resolver that fails. A record set
+a CNAME beside other data, a loop, or a resolver that fails. A resolver
+that cannot be reached, misses the request deadline or answers an HTTP
+error status raises its subclass `DnsTransportError`. A record set
 past `MAX_SIGNATURES`, keys past `MAX_KEYS_PER_TAG` and a validator past
 `MAX_VERIFICATIONS` are refused before dnspython checks them, and an RSA key
 over `MAX_RSA_BITS` is never tried. A delegation past `MAX_DS` usable DS
@@ -109,6 +111,14 @@ class DnsError(Exception):
     """A lookup failed or its answer cannot be trusted."""
 
 
+class DnsTransportError(DnsError):
+    """Knight could not ask: the resolver was unreachable, missed the request deadline or answered an HTTP error status.
+
+    No zone's answer causes one, so a lookup refused only by these never counts against the run (decision 0023 item
+    13). A DNS response code such as SERVFAIL is an answer, and stays a plain DnsError.
+    """
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - urllib's signature
         return None
@@ -147,7 +157,7 @@ def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, 
     except urllib.error.HTTPError as exc:
         return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, b""
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
-        raise DnsError(f"cannot reach {url}: {exc}") from exc
+        raise DnsTransportError(f"cannot reach {url}: {exc}") from exc
     if len(data) > limit:
         raise DnsError(f"{url} sent more than {limit} bytes")
     return status, got, data
@@ -174,7 +184,7 @@ def https(url: str, body: bytes | None = None, headers: dict[str, str] | None = 
             # Wakes the worker out of a blocked read; it then ends on its own.
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-        raise DnsError(f"{url} did not answer within {DEADLINE_SECONDS} seconds")
+        raise DnsTransportError(f"{url} did not answer within {DEADLINE_SECONDS} seconds")
     if "error" in holder:
         raise holder["error"]
     return holder["result"]
@@ -191,7 +201,7 @@ def ask(fetch: Fetch, resolver: str, name: dns.name.Name, rdtype: dns.rdatatype.
     status, _, body = fetch(resolver, query.to_wire(), {"content-type": "application/dns-message", "accept": "application/dns-message"})
     shown = f"{name.to_text()} {dns.rdatatype.to_text(rdtype)}"
     if status != 200:
-        raise DnsError(f"{resolver} answered HTTP {status} for {shown}")
+        raise DnsTransportError(f"{resolver} answered HTTP {status} for {shown}")
     try:
         answer = dns.message.from_wire(body)
     except dns.exception.DNSException as exc:

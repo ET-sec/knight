@@ -1,6 +1,6 @@
 # 0039: Every refusal names its failure class, and the run credential and the injection pause count only by it
 
-Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end.
+Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end. Commit 3 adds the name lookup's row under `infra_transient`.
 
 Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), open source intelligence (OSINT), Domain Name System (DNS), DNS over HTTPS (DoH).
 
@@ -22,10 +22,10 @@ The system design names nine failure classes (section 14.1) and says which reade
    | The gate refused, for a reason a target could steer | `target_caused` |
    | The gate refused with `stop_lane`, or a refusal follows a lane stop | `decoy` |
    | The gate refused as `run_wide`; a halt, a run stop or a pause; an approval, a batch, a nonce, a plan claim, a profile, a grandfathered tool or the rootless rule | `policy` |
-   | The backend, its daemon or the daemon's identity did not answer; a guard or a container the daemon could not confirm; docker run's own exits 125 to 127; a gate that cannot answer at all (item 4) | `infra_transient` |
+   | The backend, its daemon or the daemon's identity did not answer; a guard or a container the daemon could not confirm; docker run's own exits 125 to 127; a gate that cannot answer at all (item 4); a name lookup refused only because Knight could not ask a resolver (unreachable, its deadline, an HTTP error status) or ran past its budget, or a screen that could not read Knight's own networks ([decision 0023](0023-network-modes.md) items 6 and 13) | `infra_transient` |
    | An image or a guard image that cannot be built; a lab name Knight will not look up; a call that raised out of its lane | `infra_fatal` |
    | The tool's own exit, its timeout or its output cap; a source that answered 403 or 429 earlier in the run | `tool` |
-   | A name lookup, its screen or an address that refused the call; output the parser refused or that names another host | `target_caused` |
+   | Any other name lookup, screen or address that refused the call; output the parser refused or that names another host | `target_caused` |
 
    The OSINT lane follows the same table: a withheld subject is `target_caused`, a destination name that cannot be resolved is `infra_transient`, a fetch cut off at its timeout is `tool`. No code writes `operator` yet.
 3. **One function counts.** `failure.counted(data)` is the only reader of a refusal for the run credential (`credential.refused_since`). It counts a refusal whose class is `target_caused` or `policy` and that carries none of the seven marks. Those two classes keep the marks, because a plan claim, a run stop and an untested family are policy refusals a renewal has never counted. Every other class is never counted. An entry with no class, which is every entry written before slice 1.6, is read by its marks alone, as before. A class the module does not name is counted, so an unexpected value never leaves a refusal out. Each mark has a class (`failure.MARKS`), and `credential.UNCOUNTED` keeps its seven names.

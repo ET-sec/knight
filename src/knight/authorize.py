@@ -65,7 +65,13 @@ returned, every IPv4 address an AAAA answer carries and every alias against
 the scope's exclusions and decoys, whether or not the call's family has a
 pick, and refuses agreed addresses no target off the lab can be, inside
 Knight's own networks, or private or special-use with no scope range
-covering them. Address facts come from addresses.py.
+covering them. Address facts come from addresses.py. A lookup refused
+only because Knight could not ask (a resolver that cannot be reached, the
+request deadline, an HTTP error status, the lookup's budget) or because the
+screen could not read Knight's own networks carries the failure class
+`infra_transient`, and the run credential never counts it; a DNSSEC
+failure, resolvers that disagree, a response code such as SERVFAIL and a
+refusal of the screen's own still count.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH),
@@ -106,7 +112,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, container, daemons, doh, guard, lab
+from knight import addresses, audit, container, daemons, doh, failure, guard, lab
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -583,6 +589,8 @@ class Prover:
             return name_problem(alias.to_text(omit_final_dot=True))
 
         reason = None
+        # Whether the refusal can be Knight's own: the budget ran out, or resolvers failed (not a stop, not a raise).
+        unasked = False
         try:
             qname = dns.name.from_text(name)
             validators = self._validators(self._now(), lookups, before=check, follow_aliases=True)
@@ -597,8 +605,11 @@ class Prover:
                 return got
 
             self._ask_every(validators, read, answers)
-        except (_Stopped, _OverBudget) as exc:
+        except _Stopped as exc:
             reason = str(exc)
+        except _OverBudget as exc:
+            reason = str(exc)
+            unasked = True
         except (AuthorizationError, doh.DnsError) as exc:
             reason = f"cannot look up {target!r}: {exc}"
         except Exception as exc:  # noqa: BLE001 - fail closed: the zone belongs to the target, so anything it causes refuses
@@ -606,6 +617,11 @@ class Prover:
         errors = {u: a for u, a in answers.items() if isinstance(a, str)}
         if reason is None and errors:
             reason = f"cannot look up {target!r}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items())
+            unasked = True
+        # Knight's own failure only when it could not ask: the budget, or resolver failures that were all transport.
+        # A stop keeps its own handling, and a zone's failure beside a transport one still counts.
+        if unasked and all(isinstance(a, Failed) and a.transport for a in errors.values()):
+            found.failure_class = failure.INFRA_TRANSIENT
         if sent and not errors:
             found.families = _families(target, answers, record["resolvers"])
         found.answered = reason is None and bool(found.families)
@@ -663,7 +679,8 @@ class Prover:
     def _ask_every(self, validators: dict[str, doh.Validator], read: Callable[[str, doh.Validator], Any], answers: dict[str, Any] | None = None) -> dict[str, Any]:
         """Each resolver's answer through `read(url, validator)`, asked one after another in config order.
 
-        A resolver that fails gets `error: <why>` as its answer. A stop or the budget before a request ends the loop
+        A resolver that fails gets `error: <why>` as its answer, a Failed that keeps whether Knight could not ask
+        (doh.DnsTransportError). A stop or the budget before a request ends the loop
         where it is: the resolvers not yet asked get no answer, and `answers`, when the caller passes it, keeps what
         was gathered.
         """
@@ -672,7 +689,7 @@ class Prover:
             try:
                 answers[url] = read(url, validator)
             except doh.DnsError as exc:
-                answers[url] = f"error: {exc}"
+                answers[url] = Failed(exc)
         return answers
 
     def _agreeing_txt(self, name: str, validators: dict[str, doh.Validator]) -> doh.Answer:
@@ -869,6 +886,17 @@ class _OverBudget(Exception):
     """A lookup reached RESOLVE_SECONDS before a request; never one resolver's failure."""
 
 
+class Failed(str):
+    """One resolver's failed answer, `error: <why>`, with `transport` true when Knight could not ask it."""
+
+    transport: bool
+
+    def __new__(cls, exc: doh.DnsError) -> Failed:
+        out = super().__new__(cls, f"error: {exc}")
+        out.transport = isinstance(exc, doh.DnsTransportError)
+        return out
+
+
 @dataclass
 class Family:
     """What every resolver's answers say about one address family of a target name.
@@ -902,7 +930,9 @@ class TargetAddress:
     the run record's `resolve` field less `network`; it is None exactly when no request left the harness. `family` is
     the family the call connects over, always 4 until slice 3.7. `embedded` holds the IPv4 addresses every AAAA answer
     carries, exactly or possibly, and `aliases` every CNAME target any resolver led to. `family_untested` marks a name
-    with only an IPv6 pick, which the run credential does not count. `answered` says every resolver answered both
+    with only an IPv6 pick, which the run credential does not count. `failure_class` is `infra_transient` when only
+    Knight's side failed: every resolver failure was transport, the lookup ran past its budget, or the screen could
+    not read Knight's own networks; otherwise None, and the run decides the class. `answered` says every resolver answered both
     types, with no stop, budget or error ending the lookup: a refusal then is the agreement's, and the screen still
     reads every answer.
     """
@@ -915,6 +945,7 @@ class TargetAddress:
     embedded: dict[str, list[str]] = field(default_factory=lambda: {"exact": [], "possible": []})
     aliases: list[str] = field(default_factory=list)
     family_untested: bool = False
+    failure_class: str | None = None
     name: str = ""
     answered: bool = False
 
@@ -1057,7 +1088,7 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
     4. Knight's own networks (`own`, normally own_networks): an agreed address equal to one of this machine's own
        refuses in either family; one inside a Knight Docker network, or inside a prefix this machine is on with no
        scope target entry inside the prefix covering it, refuses in the call's family and is recorded as
-       `own_network` in the other. Networks that cannot be read refuse the call.
+       `own_network` in the other. Networks that cannot be read refuse the call as `infra_transient`.
     5. Private and special-use answers: an agreed address in a row of the gate's special_ranges needs a scope target
        entry that lies inside that row and covers it; refused in the call's family, recorded as `needs_scope` in the
        other.
@@ -1069,6 +1100,7 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
     def refused(why: str, stop: bool = False) -> tuple[str, bool]:
         # The screen's own refusal, never the untested one of a name with only an IPv6 pick, which goes uncounted.
         found.family_untested = False
+        found.failure_class = None
         return why, stop
 
     call, other = found.family, 6 if found.family == 4 else 4
@@ -1104,7 +1136,10 @@ def screen(found: TargetAddress, scope: dict[str, Any], own: Callable[[], list[O
     try:
         nets = own()
     except Exception as exc:  # noqa: BLE001 - fail closed: without them an answer inside the operator's network reads as public
-        return refused(f"cannot check {name!r} against Knight's own networks: {exc}")
+        why, _ = refused(f"cannot check {name!r} against Knight's own networks: {exc}")
+        # Docker and this machine failed to answer, which no target steers, so the run credential never counts it.
+        found.failure_class = failure.INFRA_TRANSIENT
+        return why, False
     for f, address in agreed:
         net = _inside_own(ipaddress.ip_address(address), nets, scoped)
         if net is None:

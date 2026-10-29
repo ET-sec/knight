@@ -953,6 +953,38 @@ def test_a_slow_server_is_cut_off_at_the_deadline(raw_tls, monkeypatch, mode, re
         doh.https(url)
 
 
+def test_transport_failures_have_their_own_kind(raw_tls, monkeypatch, real_https):
+    # An unreachable resolver, the request deadline and an HTTP status say Knight could not ask, so the run credential
+    # never counts them (decision 0023 item 13). A response code such as SERVFAIL is the zone's answer and stays a plain
+    # DnsError, counted as before (owner decision 2 of 2026-10-29), and so does an answer that fails validation.
+    import socket as sk
+
+    with sk.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = f"https://127.0.0.1:{s.getsockname()[1]}/dns-query"
+    with pytest.raises(doh.DnsTransportError, match="cannot reach"):
+        doh.https(closed)
+    url, cert, state = raw_tls
+    state["mode"] = "silent"
+    trust(monkeypatch, cert)
+    monkeypatch.setattr(doh, "DEADLINE_SECONDS", 1)
+    monkeypatch.setattr(doh, "TIMEOUT_SECONDS", 2)
+    with pytest.raises(doh.DnsTransportError, match="did not answer within 1 seconds"):
+        doh.https(url)
+    with pytest.raises(doh.DnsTransportError, match="answered HTTP 503"):
+        doh.ask(lambda u, b, h: (503, {}, b""), URL, REC, dns.rdatatype.TXT)
+
+    def servfail(url, body, headers):
+        resp = dns.message.make_response(dns.message.from_wire(body))
+        resp.set_rcode(dns.rcode.SERVFAIL)
+        return 200, {}, resp.to_wire()
+
+    for fetch in (servfail, lambda u, b, h: (200, {}, b"\x00\x01")):
+        with pytest.raises(doh.DnsError) as caught:
+            doh.ask(fetch, URL, REC, dns.rdatatype.TXT)
+        assert not isinstance(caught.value, getattr(doh, "DnsTransportError", ()))
+
+
 # --- empty non-terminals, delegated record names, a record name at a zone apex ---
 
 

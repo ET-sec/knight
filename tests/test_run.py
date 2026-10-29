@@ -3,9 +3,14 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import threading
 from pathlib import Path
 
+import dns.message
+import dns.rcode
+import dns.rdatatype
 import pytest
 import yaml
 from opabin import needs_opa
@@ -2164,18 +2169,70 @@ def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     assert cred._refused_since_renewal() == 0 and docker.calls == []
 
 
+def _strip_a_signatures(query, resp):
+    if query.question[0].rdtype == dns.rdatatype.A:
+        resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+    return resp
+
+
+def _servfail(query, resp):
+    resp = dns.message.make_response(query)
+    resp.set_rcode(dns.rcode.SERVFAIL)
+    return resp
+
+
 @needs_opa
-def test_a_refused_lookup_off_the_lab_counts_toward_the_run_credential(home, docker, quiet_host):
+@pytest.mark.parametrize("cause", ["disagree", "dnssec", "servfail"])
+def test_resolvers_that_disagree_and_a_dnssec_failure_still_count(home, docker, quiet_host, cause):
     # A failed lookup is a refused call (decision 0023, consequences): a lookup the zone or the resolvers made fail is a
     # refusal the run credential counts, as a failed list scan was, so one revokes a batch at its next renewal; 10a
-    # marked every name off the lab as Knight's own limit, uncounted.
+    # marked every name off the lab as Knight's own limit, uncounted. A resolver's SERVFAIL answer stays counted too,
+    # since a target's broken zone can cause it (owner decision 2 of 2026-10-29).
     cred = credential.RunCredential("lab-001", {"r1"}, off_lab_scope, off_lab_scope())
-    world = World(second={})
-    world.address(NAME, "203.0.113.7", resolver=R1)
-    world.address(NAME, "203.0.113.8", resolver=R2)
+    if cause == "disagree":
+        world = World(second={})
+        world.address(NAME, "203.0.113.7", resolver=R1)
+        world.address(NAME, "203.0.113.8", resolver=R2)
+    else:
+        world = World(tampers=(None, _strip_a_signatures if cause == "dnssec" else _servfail))
+        world.address(NAME, "203.0.113.7")
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "refused" and "lookup_refused" not in _calls()[-1]
+    assert _calls()[-1]["failure_class"] == "target_caused"
     assert cred._refused_since_renewal() == 1
+
+
+@needs_opa
+@pytest.mark.parametrize("cause", ["unreachable", "deadline", "http 503"])
+def test_a_resolver_that_cannot_be_reached_refuses_the_call_uncounted(home, docker, quiet_host, monkeypatch, real_https, cause):
+    # The second resolver fails at one of the three transport sites of doh.py while the first answers: Knight could not
+    # ask, and no target caused that, so the refusal is infra_transient and the run credential never counts it.
+    world = world_of("203.0.113.7")
+    if cause == "deadline":
+        held = threading.Event()
+        monkeypatch.setattr(run.authorize.doh, "_request", lambda *a: held.wait(5))
+        monkeypatch.setattr(run.authorize.doh, "DEADLINE_SECONDS", 0.1)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        closed = f"https://127.0.0.1:{s.getsockname()[1]}/dns-query"
+
+    def fetch(url, body, headers):
+        if url != R2:
+            return world.web(url, body, headers)
+        if cause == "http 503":
+            return 503, {}, b""
+        return run.authorize.doh.https(closed, body, headers)
+
+    prover = authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    cred = credential.RunCredential("lab-001", {"r1"}, off_lab_scope, off_lab_scope())
+    try:
+        result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=prover)
+    finally:
+        if cause == "deadline":
+            held.set()
+    assert result.status == "refused" and f"{R2} gave error: " in result.reasons[0]
+    assert cred._refused_since_renewal() == 0 and docker.calls == []
+    assert _calls()[-1]["failure_class"] == "infra_transient"
 
 
 # --- Every answer meets the tripwires, a stop after the lookup, a screen that raises ---

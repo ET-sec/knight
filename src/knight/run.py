@@ -35,7 +35,11 @@ Order matters, and every step fails closed:
    returned and every alias is matched against the scope's exclusions and
    decoys, and every address every resolver agreed on is screened against
    the addresses no target can be, Knight's own networks and private ranges
-   no scope range covers. The call connects over IPv4 alone until slice
+   no scope range covers. A lookup refused only because a resolver could
+   not be reached, missed its deadline or answered an HTTP error, because
+   the lookup ran past its budget, or because Knight's own networks could
+   not be read is `infra_transient`, which a run credential never counts.
+   The call connects over IPv4 alone until slice
    3.7, so an IPv6 address, or a name with only IPv6 addresses, is refused
    here as untested in that family, which a run credential does not count
    either, once the IPv4 addresses the address carries, or the name's
@@ -750,6 +754,9 @@ def execute(
                     cls = failure.DECOY
                 elif stop_said:
                     cls = stop_class()
+                elif found.failure_class:
+                    # Knight could not ask a resolver or read its own networks; no target caused it (decision 0023).
+                    cls = found.failure_class
                 else:
                     cls = failure.POLICY if found.family_untested else failure.TARGET_CAUSED
                 return refuse([refused_answer], cls, stop_lane=decoy)
