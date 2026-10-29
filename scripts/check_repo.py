@@ -937,6 +937,7 @@ def _names_evidence_folder(node: ast.AST) -> bool:
 SECURITY_MODULES = (
     "src/knight/records.py",
     "src/knight/addresses.py",
+    "src/knight/failure.py",
     "src/knight/evidence.py",
     "src/knight/keystore.py",
     "src/knight/parsers",

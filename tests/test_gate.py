@@ -1,9 +1,14 @@
-"""Which OPA the gate runs and which rule files it reads (src/knight/gate.py).
+"""Which OPA the gate runs, which rule files it reads, and its answer when OPA fails (src/knight/gate.py).
 
 The gate runs only the OPA Knight installed and checked by hash
 (src/knight/opa.py), never one found on PATH. In a source checkout it reads
 the checkout's own tracked policy and catalog, even when a stale bundle from
 an old `pip install` sits in `src/knight/_resources`, which .gitignore hides.
+
+When OPA fails a question the refusal is infrastructure only when the fixed
+health question fails too. The fake `opa` in these tests is a
+shell script handed to the gate through opa.argv, the one place the gate
+takes its command from; PATH is never read.
 """
 
 import os
@@ -11,11 +16,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from opabin import needs_opa
 
-from knight import gate, scope
+from knight import audit, credential, gate, opa, run, scope
+from test_run import SCAN, home, verified  # noqa: F401 - fixtures
 
 REPO = Path(__file__).resolve().parents[1]
 CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+# A fake opa that never answers: the tests shorten the gate's limit so it is cut off at once.
+HANGS = "exec /bin/sleep 60\n"
+# A fake opa that fails every question, the fixed health question included.
+EXITS_1 = "echo 'opa: cannot load the policy' >&2\nexit 1\n"
 
 
 def layout(root, git=True, policy=True, bundle=True):
@@ -32,6 +43,30 @@ def layout(root, git=True, policy=True, bundle=True):
         (module.parent / "_resources" / "policy").mkdir(parents=True)
         (module.parent / "_resources" / "policy" / "gate.rego").write_text("package knight.gate\n# stale\n")
     return module
+
+
+def fake_opa(monkeypatch, tmp_path: Path, body: str) -> Path:
+    """A shell script that stands in for the checked OPA: opa.argv hands the gate its path, and PATH is never read."""
+    folder = tmp_path / "fake-opa"
+    folder.mkdir(exist_ok=True)
+    script = folder / "opa"
+    script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    script.chmod(0o755)
+    monkeypatch.setattr(opa, "argv", lambda *args: [str(script), *args])
+    return script
+
+
+def fails_but_answers_health(real_opa: str) -> str:
+    """A fake opa that fails every question but the fixed health question, which it hands to the real opa."""
+    return (
+        'prev=""\n'
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = "-i" ] && /usr/bin/grep -q \'"knight-health"\' "$a"; then exec ' + real_opa + ' "$@"; fi\n'
+        '  prev="$a"\n'
+        "done\n"
+        "echo 'opa: this call broke the evaluator' >&2\n"
+        "exit 1\n"
+    )
 
 
 # Each test below failed before its fix.
@@ -116,3 +151,58 @@ def test_the_gate_reads_the_tracked_policy_and_catalog():
     loadable = {name for name in tracked
                 if name.endswith((".rego", ".json", ".yaml", ".yml")) and not name.endswith("_test.rego")}
     assert loadable == set(gate.RULE_FILES)
+
+
+# Slice 1.6: the gate's answer when OPA fails.
+
+
+@needs_opa
+def test_the_pinned_health_question_gets_its_pinned_answer():
+    # The pin drifts if the gate's rules change what this one question answers; then this test fails, and the pin
+    # in gate.py is updated with the rules, so a gate that answers is never read as one that cannot.
+    assert gate.healthy(opa.argv(), gate.repo_root())
+
+
+@needs_opa
+def test_a_gate_timeout_is_an_infrastructure_answer(verified, home, monkeypatch, tmp_path):  # noqa: F811 - fixtures
+    # A gate that did not answer in time raised TimeoutExpired out of run.execute: no chain entry, a traceback.
+    fake_opa(monkeypatch, tmp_path, HANGS)
+    monkeypatch.setattr(gate, "ASK_SECONDS", 0.5, raising=False)
+    decision = gate.ask(dict(SCAN), verified[0])
+    assert not decision.allow and decision.failure_class == "infra_transient"
+    assert "did not answer within" in decision.reasons[0]
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == "infra_transient"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["status"] == "refused" and entry["failure_class"] == "infra_transient"
+    assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
+
+
+@needs_opa
+def test_a_gate_error_that_a_healthy_gate_confirms_still_counts(verified_opa, verified, home, monkeypatch, tmp_path):  # noqa: F811 - fixtures
+    # Pin: an opa error the health question does not share belongs to the call, which may have been steered into it,
+    # so it stays an ordinary gate refusal, counted at renewal and toward the pause.
+    fake_opa(monkeypatch, tmp_path, fails_but_answers_health(str(verified_opa)))
+    decision = gate.ask(dict(SCAN), verified[0])
+    assert not decision.allow and decision.reasons == ["gate error: opa: this call broke the evaluator"]
+    assert getattr(decision, "failure_class", None) is None
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.gate_refused
+    assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 1
+
+
+@needs_opa
+def test_an_opa_that_exits_1_is_an_infrastructure_answer(verified, monkeypatch, tmp_path):  # noqa: F811 - fixtures
+    fake_opa(monkeypatch, tmp_path, EXITS_1)
+    decision = gate.ask(dict(SCAN), verified[0])
+    assert not decision.allow and decision.failure_class == "infra_transient"
+    assert decision.reasons[0].startswith("gate error: opa: cannot load the policy")
+
+
+def test_a_missing_installed_opa_still_raises_before_any_question(tmp_path, monkeypatch):
+    # The health question is asked only after a question failed; with no checked OPA there is no command to ask it
+    # with, so gate.ask raises opa.OpaError as before and runs nothing.
+    monkeypatch.setattr(opa, "path", lambda: tmp_path / "bin" / f"opa-{opa.VERSION}")
+    opa.forget()
+    with pytest.raises(opa.OpaError, match="run knight opa install"):
+        gate.ask(dict(SCAN), {})

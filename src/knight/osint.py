@@ -62,6 +62,7 @@ import os
 import re
 import secrets
 import socket
+import subprocess
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -72,7 +73,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, container, daemons, gate, guard, images, osint_parse, parse, paths, profile, run, tools
+from knight import audit, authorize, container, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -120,6 +121,8 @@ class Result:
     # Refused before the gate because the signed scope does not list the subject; it counts toward the injection pause
     # as a gate refusal does (decision 0016).
     withheld: bool = False
+    # Why the lookup did not run or did not finish (failure.py), as run.Result carries it; written into its query entry.
+    failure_class: str | None = None
 
 
 # --- where things live ----------------------------------------------------------
@@ -516,20 +519,23 @@ def _check_call(call: Any) -> dict[str, Any]:
     return dict(call)
 
 
-def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons: list[str], **marks: bool) -> Result:
+def record_refusal(call: dict[str, Any], verified_scope: dict[str, Any], reasons: list[str], failure_class: str | None = None, **marks: bool) -> Result:
     """Record a lookup the batch dispatcher refused before it reached this lane, and return it as refused.
 
     Every query is recorded, refused ones included (decision 0018 item 9), so a lookup refused because its lane
     stopped, its run paused or its run credential is gone still writes an `osint_query` entry, marked with the stop
     it follows (`lane_stopped` or `run_stopped`) so a renewal leaves it uncounted. The call is checked as execute
     checks it and raises OsintError, recording nothing, when its shape is wrong. A subject the signed scope does not
-    list is recorded as withheld; the reasons are the dispatcher's own words, never built from this call.
+    list is recorded as withheld; the reasons are the dispatcher's own words, never built from this call. The query
+    carries `failure_class` when given, and otherwise the class of the stop it follows (failure.MARKS).
     """
     call = _check_call(call)
     kind = call["subject_kind"]
     call["subject"] = canonical_subject(kind, call["subject"]) if recordable(verified_scope, kind, call["subject"]) else WITHHELD
-    _query(call, status="refused", reasons=reasons, **{k: True for k, v in marks.items() if v})
-    return Result("refused", call, reasons=reasons, queries=1)
+    set_marks = {k: True for k, v in marks.items() if v}
+    cls = failure_class or failure.of(set_marks)
+    _query(call, status="refused", reasons=reasons, **set_marks, **({"failure_class": cls} if cls else {}))
+    return Result("refused", call, reasons=reasons, queries=1, failure_class=cls)
 
 
 def execute(
@@ -568,14 +574,23 @@ def execute(
     kind = call["subject_kind"]
     result = Result("refused", call)
 
-    def refuse(reasons: list[str], status: str = "refused", *, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, **marks: bool) -> Result:
+    def refuse(reasons: list[str], status: str = "refused", *, cls: str, by_gate: bool = False, run_wide: bool = False, stop_lane: bool = False, **marks: bool) -> Result:
         # A refusal that only follows a run, lane or source stop is marked as one (run_stopped, lane_stopped or
         # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
-        # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape.
-        _query(call, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v})
+        # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
+        # failure class is written on every refused, failed or halted query.
+        _query(call, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, failure_class=cls)
         result.status, result.reasons, result.queries = status, reasons, 1
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
+        result.failure_class = cls
         return result
+
+    def refuse_gate(verdict: gate.Decision) -> Result:
+        # As run.execute reads the gate: a gate that could not answer at all is infrastructure, never its refusal.
+        if verdict.failure_class:
+            return refuse(verdict.reasons, cls=verdict.failure_class)
+        cls = failure.DECOY if verdict.stop_lane else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
+        return refuse(verdict.reasons, cls=cls, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
 
     def run_or_lane() -> tuple[str, str] | None:
         # Why the run or the osint lane stopped, and the mark its refusal carries: the run first, as run.execute asks.
@@ -592,17 +607,17 @@ def execute(
     # withheld nor at renewal.
     held = run.pause_refusal(call["engagement"], call["run_id"], public_key)
     if held is not None:
-        return refuse([held[0]], run_stopped=held[1])
+        return refuse([held[0]], cls=failure.POLICY, run_stopped=held[1])
     if not listed:
         # Refused before the gate: the gate would refuse it too.
         result.withheld = True
-        return refuse([WITHHELD_REASON])
+        return refuse([WITHHELD_REASON], cls=failure.TARGET_CAUSED)
     verified_scope = audit.apply_halt(verified_scope)
     halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
     if halted_status is not None:
-        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], source_stopped=True)
+        return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
     if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
-        return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"])
+        return refuse([f"subject {call['subject']!r} is a public suffix, which no single organization holds"], cls=failure.POLICY)
     try:
         if not _is_source(call["tool"]):
             raise OsintError("the call names no osint source in the catalog")
@@ -615,22 +630,22 @@ def execute(
         if call.get("egress_port") != EGRESS_PORT:
             raise OsintError(f"the catalog gives {call['tool']} no egress_port of {EGRESS_PORT}, the one port the osint guard opens")
     except (OsintError, authorize.AuthorizationError, ValueError) as exc:
-        return refuse([str(exc)])
+        return refuse([str(exc)], cls=failure.POLICY)
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
-        return refuse(verdict.reasons, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
+        return refuse_gate(verdict)
     # A run paused or a lane stopped since this call was handed over: nothing resolved, no wait, nothing sent.
     stop = run_or_lane()
     if stop:
-        return refuse([stop[0]], **{stop[1]: True})
+        return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
     try:
         call["destination_address"] = resolver(call["destination"])
     except OsintError as exc:
-        return refuse([str(exc)], "failed")
+        return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
     verdict = gate.ask(call, verified_scope)
     if not verdict.allow:
         # A destination address the gate refuses is the kind of refusal a poisoned answer causes, so the dispatcher counts it.
-        return refuse(verdict.reasons, by_gate=True, run_wide=verdict.run_wide, stop_lane=verdict.stop_lane)
+        return refuse_gate(verdict)
     interval = interval_seconds(src)
     selectors = dkim_selectors(verified_scope, call["subject"]) if call["tool"] == "mail_posture" else []
     try:
@@ -650,14 +665,16 @@ def execute(
         # After the images and before the rate wait, as run.execute asks it before its claim: a daemon that is not
         # there costs no wait, and every query from here on names the one that runs the fetcher.
         ident = box.identity()
-    except (profile.ProfileError, images.ImageError, guard.GuardError, daemons.DaemonError) as exc:
-        return refuse([str(exc)], "failed")
+    except daemons.DaemonError as exc:
+        return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
+    except (profile.ProfileError, images.ImageError, guard.GuardError) as exc:
+        return refuse([str(exc)], "failed", cls=failure.INFRA_FATAL)
     call["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
     # Decision 0007 as run.execute applies it, with no override for a lookup: every source is recon class today
     # (catalog, check_repo and gate), so this refuses nothing yet, and confined_vm is never an osint basis.
     refused, _ = run.rootless_refusal(prof, ident, allow_rootful=False)
     if refused:
-        return refuse([refused])
+        return refuse([refused], cls=failure.POLICY)
 
     marks: dict[str, bool] = {}
 
@@ -677,7 +694,7 @@ def execute(
         entries = chain(call["engagement"])
         halted_status = stopped_by(entries, call["run_id"], call["tool"])
         if halted_status is not None:
-            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], source_stopped=True)
+            return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
         # The longer of two waits: from this engagement's last query, and from the last send by any engagement.
         at = now()
         wait = wait_needed(entries, call["tool"], interval, at)
@@ -690,7 +707,7 @@ def execute(
         # that time reaches no container, and the lock stamps no send.
         stop = run_or_lane()
         if stop:
-            return refuse([stop[0]], **{stop[1]: True})
+            return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
         # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
         # this engagement's work, the fetcher's included, even when the process running this lookup dies.
         started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"]})
@@ -701,24 +718,27 @@ def execute(
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
             outcome = box.run(prof, argv, image, isolation, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
         except (guard.GuardError, daemons.DaemonError) as exc:
-            return refuse([str(exc)], "failed")
+            return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
             # did not confirm keeps its start open (audit.open_starts).
             said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
-            _query(call, sent=True, status="failed", reasons=[said], **({"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}))
-            result.status, result.reasons, result.queries = "failed", [str(exc)], 1
+            # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
+            cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
+            _query(call, sent=True, status="failed", reasons=[said], **({"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}), failure_class=cls)
+            result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
         if outcome.stopped:
             # A run or lane stop is followed and refused, as run.execute refuses it; only the kill switch reads as halted.
-            return refuse([outcome.stopped], "refused" if marks else "halted", **marks, **({"unstopped": True} if outcome.unstopped else {}))
+            cls = failure.DECOY if marks.get("lane_stopped") and not marks.get("run_stopped") else failure.POLICY
+            return refuse([outcome.stopped], "refused" if marks else "halted", cls=cls, **marks, **({"unstopped": True} if outcome.unstopped else {}))
         recorded = _record(call, verified_scope, outcome.proc, result)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
     killed = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or killed:
-        result.status = "halted"
+        result.status, result.failure_class = "halted", failure.DECOY if killed else failure.POLICY
         result.reasons = [f"{killed}; this call's container was killed" if killed else "the engagement was halted while the fetch ran; its container was killed"]
         return result
     if recorded is None:
@@ -728,7 +748,7 @@ def execute(
     if call["tool"] == "rdap" and first["status"] in REDIRECTS and redirects > 0:
         nxt = _redirect_base(first["location"])
         if nxt is None:
-            result.status, result.reasons = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"]
+            result.status, result.reasons, result.failure_class = "failed", [f"the registry redirected to {parse.clean(first['location'] or 'nowhere')}, which no bundled bootstrap file names"], failure.TOOL
             return result
         again = {k: call[k] for k in CALL_FIELDS}
         # The next hop is a call of its own, checked like the first, and it follows the same run and lane stops.
@@ -743,13 +763,13 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
     try:
         envs = envelopes(proc.stdout[: container.MAX_OUTPUT])
     except parse.ParseError as exc:
-        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"])
-        result.status, result.reasons, result.queries = "failed", [str(exc)], 1
+        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"], failure_class=failure.TOOL)
+        result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, failure.TOOL
         return None
     if not envs:
         why = f"the fetcher exited with {proc.returncode} and asked nothing"
-        _query(call, status="failed", reasons=[why])
-        result.status, result.reasons, result.queries = "failed", [why], 1
+        _query(call, status="failed", reasons=[why], failure_class=failure.TOOL)
+        result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
     hashes: dict[str, dict[str, Any]] = {}
     stop = None

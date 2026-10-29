@@ -74,7 +74,10 @@ Order matters, and every step fails closed:
    time limits. The container pipeline in container.py does this step for
    this lane and the osint lane alike.
 7. Store the output under its SHA-256 and write a run record. Refusals are
-   recorded too, with the gate's reasons. A call whose daemon did not
+   recorded too, with the gate's reasons. Every refused, failed or halted
+   call's chain entry names its failure class (failure.py, decision 0039),
+   so a Docker daemon that does not answer or a gate that cannot answer
+   never counts against the run. A call whose daemon did not
    confirm the kill at its timeout or its guard's removal is marked
    `unstopped`, and its start stays open for the next halt. A chain whose
    tail does not verify refuses the call's entry: the record and evidence
@@ -102,7 +105,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, failure, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -133,6 +136,8 @@ class Result:
     gate_refused: bool = False
     # The gate said the refusal is one the whole run shares (scope, halt, window, owner's proof).
     run_wide: bool = False
+    # Why the call did not run or did not finish (failure.py): set on every refusal and every failed or halted call.
+    failure_class: str | None = None
     evidence_sha256: str | None = None
     exit_code: int | None = None
     record: Path | None = None
@@ -276,6 +281,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"unstopped": True} if extra.get("unstopped") else {}),
             # Only a call refused as untested in a family Knight does not connect over yet carries it (IPv6 until slice 3.7).
             **({"family_untested": True} if extra.get("family_untested") else {}),
+            # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
+            **({"failure_class": result.failure_class} if result.failure_class else {}),
         },
     )
 
@@ -489,7 +496,7 @@ def execute(
     # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
     # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
     if call["tool"] in tools.grandfathered():
-        result = Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"])
+        result = Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"], failure_class=failure.POLICY)
         if not dry_run:
             result.record = write_record(result, {"plan": ref})
         return result
@@ -510,7 +517,7 @@ def execute(
         egress_port = prof.egress_port(inputs)
         values = prof.values(inputs)
     except profile.ProfileError as exc:
-        result = Result("refused", call, reasons=[str(exc)])
+        result = Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
         if not dry_run:
             result.record = write_record(result, {"plan": ref})
         return result
@@ -539,21 +546,43 @@ def execute(
     # The containers of the lookup or the tool last started, named here so a call that may still run can name them.
     may_run: list[str] = []
 
-    def refuse(reasons: list[str], stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
-        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide)
+    def refuse(reasons: list[str], cls: str, stop_lane: bool = False, by_gate: bool = False, run_wide: bool = False) -> Result:
+        result = Result("refused", call, reasons=reasons, argv=template, stop_lane=stop_lane, gate_refused=by_gate, run_wide=run_wide, failure_class=cls)
         result.record = write_record(result, extra, may_run)
         return result
 
+    def refuse_gate(verdict: gate.Decision) -> Result:
+        # A gate that could not answer at all is infrastructure, never the gate's refusal (gate.ask); otherwise the
+        # gate refused, at a decoy, for the whole run, or for a reason a target could steer.
+        if verdict.failure_class:
+            return refuse(verdict.reasons, verdict.failure_class)
+        cls = failure.DECOY if verdict.stop_lane else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
+        return refuse(verdict.reasons, cls, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+
     def failed_run(exc: RunError, argv: list[str]) -> Result:
-        result = Result("failed", call, reasons=[str(exc)], argv=argv)
         # Knight killed the container at the profile's timeout, or could not run it: neither is the target's doing.
-        extra["failure"] = "knight_timeout" if isinstance(exc.__cause__, subprocess.TimeoutExpired) else "harness"
+        timed_out = isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        result = Result("failed", call, reasons=[str(exc)], argv=argv, failure_class=failure.TOOL if timed_out else failure.INFRA_TRANSIENT)
+        extra["failure"] = "knight_timeout" if timed_out else "harness"
         result.record = write_record(result, extra, may_run)
         return result
+
+    # Whether a halt, a run stop or a lane stop answered one of the stop questions below for this call.
+    stop_said: list[str] = []
+
+    def stop_class() -> str:
+        # A refusal that follows a stop: a lane stop a decoy caused, or the run's own stop or the halt.
+        return failure.DECOY if extra.get("lane_stopped") and not extra.get("run_stopped") else failure.POLICY
 
     # Built from the call, its record's extra fields and the two stop callbacks alone, so the name lookup and the
     # tool ask the same questions, each before its guard starts and again once the guard is up.
     def stopped(guard_up: bool) -> str | None:
+        why = _stopped(guard_up)
+        if why:
+            stop_said.append(why)
+        return why
+
+    def _stopped(guard_up: bool) -> str | None:
         if not guard_up:
             if audit.halted(call["engagement"]):
                 return "engagement halted by kill switch before the tool started"
@@ -584,7 +613,7 @@ def execute(
         # A pause was counted once, when it was written; a call refused by it only follows it.
         if held[1]:
             extra["run_stopped"] = True
-        return refuse([held[0]])
+        return refuse([held[0]], failure.POLICY)
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
@@ -594,14 +623,14 @@ def execute(
             try:
                 call["approval"] = approval.verify(approval_doc, call, verified_scope.get("operator"), public_key, verified_scope)
             except approval.ApprovalError as exc:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
             spend = approval_doc
         elif batch_doc is not None and ref is not None:
             # A batch speaks only for its plan's calls; an off-plan call in the same file runs on its own terms.
             try:
                 call["approval"] = batch.expand(batch_doc, call, ref, verified_scope.get("operator"), public_key, verified_scope)
             except batch.BatchError as exc:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
             spend = call["approval"]
             from_batch = True
         if spend is not None:
@@ -610,11 +639,11 @@ def execute(
             try:
                 spent = approval.spent_at(audit.entries(call["engagement"]), spend["nonce"])
             except (audit.AuditError, UnicodeDecodeError) as exc:
-                return refuse([f"the audit chain does not verify, so approval nonce {spend['nonce']} cannot be checked: {exc}"])
+                return refuse([f"the audit chain does not verify, so approval nonce {spend['nonce']} cannot be checked: {exc}"], failure.POLICY)
             if spent is not None:
-                return refuse([already_spent(spend["nonce"], spent)])
+                return refuse([already_spent(spend["nonce"], spent)], failure.POLICY)
             if ledger.is_spent(spend["nonce"]):
-                return refuse([f"approval nonce {spend['nonce']} was already used"])
+                return refuse([f"approval nonce {spend['nonce']} was already used"], failure.POLICY)
         if ref is not None:
             # Set here and nowhere else; the claim below refuses a call its plan did not choose.
             call["planned"] = True
@@ -624,17 +653,17 @@ def execute(
                 waiting = decision.awaiting_signature(call, ref, verified_scope)
                 if waiting:
                     extra["claim_refused"] = True
-                    return refuse([waiting])
+                    return refuse([waiting], failure.POLICY)
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+            return refuse_gate(verdict)
         try:
             # One spelling from here on, after the gate judged the call as given: an IPv4-mapped address is its IPv4
             # address in the record, the guard and the tool's {resolved_ip}, and a trailing dot leaves an address an
             # address. A zone is free text and refuses.
             target = addresses.canonical(gate_canonical(call["target"]))
         except addresses.AddressError as exc:
-            return refuse([str(exc)])
+            return refuse([str(exc)], failure.TARGET_CAUSED)
         # The backend names its daemon first, once for the whole call: every image, lookup, guard and tool
         # container of this call goes to that one daemon. The network comes before the images, since only a lab
         # name needs the list scan's image; it asks the daemon nothing but a lab address's subnets.
@@ -642,7 +671,8 @@ def execute(
             box = container.backend()
             network = network_for(target, box)
         except (RunError, daemons.DaemonError) as exc:
-            return refuse([str(exc)])
+            # The backend or its daemon could not be reached or named: Knight's own, so no run credential counts it.
+            return refuse([str(exc)], failure.INFRA_TRANSIENT)
         # Images next: after the gate says yes by name, so a refused call never builds anything, and before
         # any claim or spend, so a build that fails costs nothing. A build can take minutes; the halt and
         # lane stop are checked again after the guard is up.
@@ -656,8 +686,11 @@ def execute(
                 lookup_prof = resolver(prof)
                 resolve_image = image if lookup_prof is prof else box.image(lookup_prof, call["engagement"])
             guard_image = box.guard_image(call["engagement"])
-        except (images.ImageError, guard.GuardError, profile.ProfileError, daemons.DaemonError) as exc:
-            return refuse([str(exc)])
+        except daemons.DaemonError as exc:
+            return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
+            # An image that cannot be built fails the same way on the next try.
+            return refuse([str(exc)], failure.INFRA_FATAL)
         extra["image"] = image
         if resolve_image:
             extra["resolve_image"] = resolve_image
@@ -666,19 +699,19 @@ def execute(
             # record, the chain and the claim name is the one the call's containers then run on.
             ident = box.identity()
         except daemons.DaemonError as exc:
-            return refuse([str(exc)])
+            return refuse([str(exc)], failure.INFRA_TRANSIENT)
         extra["daemon"] = {k: ident[k] for k in ("name", "host", "id")}
         # Decided by the target, its network and the daemon alone, so before the run stop, the claim and the start:
         # a call refused here spends no plan rank, and no target caused it, so a run credential does not count it.
         refused_lookup = lookup_refusal(target, network, ident)
         if refused_lookup:
             extra["lookup_refused"] = True
-            return refuse([refused_lookup])
+            return refuse([refused_lookup], failure.INFRA_FATAL)
         # A run paused or stopped while this call was checked or its image built: no claim, no approval spent.
         halted_why = run_stopped() if run_stopped else None
         if halted_why:
             extra["run_stopped"] = True
-            return refuse([halted_why])
+            return refuse([halted_why], failure.POLICY)
         found: authorize.TargetAddress | None = None
         if network != lab.NETWORK and gate.is_ip_literal(target):
             refused_literal, untested = literal_refusal(call["target"], target)
@@ -687,11 +720,11 @@ def execute(
                 # decoys and exclusions, and a match is the target's refusal, not an untested one.
                 carried, decoy = authorize.carried_tripwire(target, verified_scope)
                 if carried:
-                    return refuse([carried], stop_lane=decoy)
+                    return refuse([carried], failure.DECOY if decoy else failure.TARGET_CAUSED, stop_lane=decoy)
             if refused_literal:
                 if untested:
                     extra["family_untested"] = True
-                return refuse([refused_literal])
+                return refuse([refused_literal], failure.POLICY if untested else failure.TARGET_CAUSED)
         elif network != lab.NETWORK:
             # Looked up here, before the claim, so a resolver outage or a hostile answer spends no planned job and
             # starts nothing (decision 0023). The call's stops are asked before every request, and stopped(False)
@@ -712,12 +745,18 @@ def execute(
             if refused_answer:
                 if found.family_untested:
                     extra["family_untested"] = True
-                return refuse([refused_answer], stop_lane=decoy)
+                if decoy:
+                    cls = failure.DECOY
+                elif stop_said:
+                    cls = stop_class()
+                else:
+                    cls = failure.POLICY if found.family_untested else failure.TARGET_CAUSED
+                return refuse([refused_answer], cls, stop_lane=decoy)
             # The last request, its validation and the screen's reads of Docker and this machine can take a while; a
             # halt, a run stop or a lane stop that came meanwhile refuses here, before the claim and the spend.
             stopped_why = stopped(False)
             if stopped_why:
-                return refuse([stopped_why])
+                return refuse([stopped_why], stop_class())
         if ref is not None:
             try:
                 # After the approval and the first gate check, so a call they refuse spends no claim;
@@ -727,12 +766,12 @@ def execute(
             except decision.DecisionError as exc:
                 # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                 extra["claim_refused"] = True
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
             # The plan record the claim was checked against, so the attempt log ties the call to it.
             extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}
         refused, overridden = rootless_refusal(prof, ident, allow_rootful)
         if refused:
-            return refuse([refused])
+            return refuse([refused], failure.POLICY)
         if overridden:
             extra["rootful_override"] = True
         # Before the first container, the lab lookup's included: a halt reads the open starts to find every daemon
@@ -758,11 +797,11 @@ def execute(
             # an unmarked refusal a run credential would count against the whole run.
             stopped_why = lane_stopped() if lane_stopped else None
             if not (audit.halted(call["engagement"]) or stopped_why):
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.TARGET_CAUSED)
             if stopped_why:
                 extra["lane_stopped"] = True
             why = f"{stopped_why}; this call's name lookup was killed" if stopped_why else "the engagement was halted while the name lookup ran; its container was killed"
-            result = Result("halted", call, reasons=[why], argv=template)
+            result = Result("halted", call, reasons=[why], argv=template, failure_class=failure.DECOY if stopped_why else failure.POLICY)
             result.record = write_record(result, extra)
             return result
         except container.UnstoppedError as exc:
@@ -770,16 +809,17 @@ def execute(
             # daemon. A lookup stopped before it started is still refused; one that ran fails as a tool run does.
             extra["unstopped"] = True
             if not exc.ran:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.INFRA_TRANSIENT)
             return failed_run(exc, template)
         except (RunError, guard.GuardError, daemons.DaemonError) as exc:
-            return refuse([str(exc)])
+            # A stop the lookup asked about refuses as that stop; anything else is the guard or the daemon failing.
+            return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
         verified_scope = prover.attach_address(verified_scope, address)
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
-            return refuse(verdict.reasons, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
+            return refuse_gate(verdict)
         # What let the call through, so the attempt log lists work that ran without a signature for it.
         extra["approval_basis"] = verdict.approval_basis
         if verdict.approval_basis == "signed" and from_batch:
@@ -793,7 +833,7 @@ def execute(
                 # Before the spend: a settings file that cannot be read refuses the call and leaves the approval unspent.
                 passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
             except (passkey.PasskeyError, audit.AuditError) as exc:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
             warning = passkey.note_counter(signer)
             if warning:
@@ -809,13 +849,13 @@ def execute(
                 # approval exactly one writes it, and a chain that does not verify spends nothing.
                 audit.append(call["engagement"], "approval_spent", {"nonce": nonce, "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer}, check=unspent)
             except audit.AuditError as exc:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
             try:
                 # The second witness, after the chain: a failure here still refuses, and the chain entry stands, so a
                 # crash between the two writes leaves the nonce spent.
                 ledger.spend(spend)
             except approval.ApprovalError as exc:
-                return refuse([str(exc)])
+                return refuse([str(exc)], failure.POLICY)
     finally:
         ledger.close()
 
@@ -827,7 +867,7 @@ def execute(
     try:
         outcome = box.run(prof, argv, image, isolation, name=tool_name, stopped=stopped)
     except (guard.GuardError, daemons.DaemonError) as exc:
-        return refuse([str(exc)])
+        return refuse([str(exc)], failure.INFRA_TRANSIENT)
     except RunError as exc:
         extra["egress"] = egress
         if isinstance(exc, container.UnstoppedError):
@@ -839,19 +879,19 @@ def execute(
     if outcome.guarded:
         extra["egress"] = egress
     if outcome.stopped:
-        return refuse([outcome.stopped])
+        return refuse([outcome.stopped], stop_class())
     proc = outcome.proc
     extra["seconds"] = outcome.seconds
     stopped_why = lane_stopped() if lane_stopped else None
     if audit.halted(call["engagement"]) or stopped_why:
         why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
-        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode)
+        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode, failure_class=failure.DECOY if stopped_why else failure.POLICY)
         if proc.stdout:
             result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
         result.record = write_record(result, extra)
         return result
     if len(proc.stdout) > container.MAX_OUTPUT:
-        result = Result("failed", call, reasons=[f"output larger than {container.MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode)
+        result = Result("failed", call, reasons=[f"output larger than {container.MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"
         result.record = write_record(result, extra)
         return result
@@ -864,6 +904,8 @@ def execute(
         hint = " (killed: usually its memory limit, or output over the cap)" if proc.returncode == 137 else ""
         result.reasons = [f"tool exited with {proc.returncode}{hint}"]
         extra["failure"] = "docker" if proc.returncode in DOCKER_EXITS else "tool_exit"
+        # docker run's own exits are the daemon failing, never the tool.
+        result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
     elif prof.data.get("parser"):
         try:
             records = parse.parse(prof.data["parser"], proc.stdout)
@@ -876,11 +918,14 @@ def execute(
             result.status = "failed"
             result.reasons = [f"parser refused the output: {exc}"]
             extra["failure"] = "parser"
+            result.failure_class = failure.TARGET_CAUSED
         except loot.LootError as exc:
             # Without the store the secret would stay in the record, so the call fails and nothing parsed is kept.
             result.status = "failed"
             result.reasons = [f"the loot store refused a secret the output carried: {exc}"]
             extra["failure"] = "harness"
+            # Knight's own store failed, not the target, so nothing counts it (decision 0039).
+            result.failure_class = failure.INFRA_TRANSIENT
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
@@ -895,6 +940,7 @@ def execute(
                     # An alert about another host or port speaks for a place this call never reached, so the report is the target's word alone.
                     result.status = "failed"
                     extra["failure"] = "parser"
+                    result.failure_class = failure.TARGET_CAUSED
                     result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
                 else:
                     result.alerts = named
@@ -902,6 +948,7 @@ def execute(
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"
                 extra["failure"] = "parser"
+                result.failure_class = failure.TARGET_CAUSED
                 result.reasons = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
             else:
                 result.assets = named

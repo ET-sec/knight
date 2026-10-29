@@ -26,9 +26,11 @@ gave, is refused before the gate as plan bookkeeping and never reaches it. When 
 reason a target caused, the dispatcher treats it as likely injection: it
 revokes the run credential at once, writes `injection_suspected` with every
 refusal to the audit chain, and refuses the rest of the queue with that
-reason. Uncounted: a decoy stop and the calls that only follow it, a
+reason. Only a gate refusal of class `target_caused` counts (failure.py,
+decision 0039). Uncounted: a decoy stop and the calls that only follow it, a
 refusal the gate reports as `run_wide` (the scope, the halt, the window or
-the owner's proof), and anything after the credential was already revoked.
+the owner's proof), a gate that could not answer at all (`infra_transient`),
+and anything after the credential was already revoked.
 Calls already past their checks are stopped too: each call asks
 `run_stopped` just before its guard starts and again just before its tool
 starts, and that check also answers for a credential revoked by a renewal
@@ -52,6 +54,10 @@ run or lane stop, since that lane records every query, refused ones
 included. A single `knight osint run` has no run credential, as a single
 `knight run --call` has none.
 
+A call that raises out of its lane is refused, and when it names an
+engagement and a run id it is recorded as a refused `call` or
+`osint_query` entry of class `infra_fatal`, which no run credential counts.
+
 This is the solo form of the team mode design, where runners on many
 machines pull jobs from one Postgres queue ordered by priority
 (architecture.md, scaling).
@@ -66,7 +72,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import audit, authorize, credential, osint, run
+from knight import audit, authorize, credential, failure, osint, run
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -157,7 +163,21 @@ def execute_many(
             except osint.OsintError:
                 # A call of the wrong shape is recorded nowhere, as osint.execute records none; it is still refused.
                 pass
-        return run.Result("refused", dict(call), reasons=[why])
+        return run.Result("refused", dict(call), reasons=[why], failure_class=failure.of(marks))
+
+    def raised(call: dict[str, Any], exc: Exception) -> run.Result | osint.Result:
+        """A call that raised out of its lane: refused, and recorded as infra_fatal when it names an engagement and a run id."""
+        why = f"{type(exc).__name__}: {exc}"
+        if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
+            try:
+                if call.get("lane") == osint.LANE:
+                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=failure.INFRA_FATAL)
+                result = run.Result("refused", dict(call), reasons=[why], failure_class=failure.INFRA_FATAL)
+                result.record = run.write_record(result, {"plan": None})
+                return result
+            except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
+                pass
+        return run.Result("refused", dict(call), reasons=[why], failure_class=failure.INFRA_FATAL)
 
     def one(call: dict[str, Any]) -> run.Result | osint.Result:
         with guard:
@@ -179,9 +199,9 @@ def execute_many(
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
                     return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
-                    return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
+                    return raised(call, exc)
             if batch_doc is not None and approval_doc is not None:
-                return run.Result("refused", dict(call), reasons=["the call carries its own approval and the run has a batch approval; give one"])
+                return run.Result("refused", dict(call), reasons=["the call carries its own approval and the run has a batch approval; give one"], failure_class=failure.POLICY)
             try:
                 return run.execute(
                     call,
@@ -196,7 +216,7 @@ def execute_many(
                     run_stopped=run_stopped,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
-                return run.Result("refused", dict(call), reasons=[f"{type(exc).__name__}: {exc}"])
+                return raised(call, exc)
 
     queue = [(_rank(c), n) for n, c in enumerate(calls)]
     heapq.heapify(queue)
@@ -220,9 +240,13 @@ def execute_many(
         audit.append(engagement, "lane_stopped", {"lane": lane, "call": n, "run_id": result.call.get("run_id"), "target": result.call.get("target"), "reasons": result.reasons, "containers_killed": list(killed), "kill_error": kill_error})
 
     def pause_if_due(n: int, result: run.Result | osint.Result) -> None:
-        """Count a gate refusal or a withheld lookup; at the threshold, revoke the run credential and record why, once."""
+        """Count a target_caused gate refusal or a withheld lookup; at the threshold, revoke the run credential and record why, once."""
         withheld = isinstance(result, osint.Result) and result.withheld
-        if result.status != "refused" or not (result.gate_refused or withheld) or result.stop_lane or result.run_wide:
+        # Only a target_caused refusal counts. Every refusal the lanes return carries its class; one with none (a
+        # stand-in in a test) is read by its flags, as every refusal was before failure classes.
+        if result.status != "refused" or result.failure_class not in (None, failure.TARGET_CAUSED):
+            return
+        if not (result.gate_refused or withheld) or result.stop_lane or result.run_wide:
             return
         if cred is not None and cred.revoked_reason is not None:
             # The run already stopped for another reason; what follows is not a target's doing.
@@ -239,19 +263,20 @@ def execute_many(
         if engagement:
             audit.append(engagement, "injection_suspected", {"run_ids": sorted(run_ids), "threshold": PAUSE_AFTER_REFUSALS, "refusals": seen})
 
-    failure: list[str] = []
+    # Why a worker died, which stops every worker (named apart from the failure module).
+    died: list[str] = []
 
     def worker() -> None:
         try:
             pull()
         except Exception as exc:  # noqa: BLE001 - fail closed: every worker stops and the rest are refused
             with guard:
-                failure.append(f"{type(exc).__name__}: {exc}")
+                died.append(f"{type(exc).__name__}: {exc}")
 
     def pull() -> None:
         while True:
             with guard:
-                if not queue or failure:
+                if not queue or died:
                     return
                 _, n = heapq.heappop(queue)
                 lane = str(calls[n].get("lane", ""))
@@ -279,7 +304,7 @@ def execute_many(
         with credential.Renewer(cred):
             drain()
     # A call no worker answered is refused with the reason, never dropped.
-    why = f"not run: the dispatcher stopped ({failure[0]})" if failure else "not run: the dispatcher stopped"
-    done = Results(r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why]) for n, r in enumerate(results))
+    why = f"not run: the dispatcher stopped ({died[0]})" if died else "not run: the dispatcher stopped"
+    done = Results(r if r is not None else run.Result("refused", dict(calls[n]), reasons=[why], failure_class=failure.INFRA_FATAL) for n, r in enumerate(results))
     done.paused = paused[0] if paused else None
     return done

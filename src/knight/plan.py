@@ -779,6 +779,8 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     An advisor candidate the gate refuses is different: with `refused_advisor`
     given, its proposal number, key and the gate's reasons are added there
     and the rest are still asked, so the caller can drop it and plan again.
+    A gate that could not answer at all (an answer with a failure class,
+    gate.ask) refused nothing, so it stops planning for every candidate alike.
 
     A refusal the gate reports as `needs_signature` is the one exception: every
     check the gate makes before the address is resolved passed except the
@@ -808,6 +810,9 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
                 refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": [f"the gate could not be asked: {exc}"]})
                 continue
             raise PlanError(f"the gate could not be asked about {c['key']}: {exc}") from exc
+        if decision.failure_class:
+            # The gate could not answer at all, so it judged nothing: no candidate is dropped, an advisor's included.
+            raise PlanError(f"the gate could not be asked about {c['key']}: {'; '.join(decision.reasons)}")
         if decision.needs_signature:
             needs.append(c["rank"])
         elif not decision.allow:

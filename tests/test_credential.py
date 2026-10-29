@@ -152,6 +152,43 @@ def test_the_uncounted_refusal_marks_are_one_list(home):
     assert c.renew()
 
 
+def test_a_refusal_counts_by_its_class_and_an_old_entry_by_its_marks(home):
+    # A stopped Docker daemon, an opa that cannot answer and a tool's own failure are no target's doing, so
+    # a refusal of those classes never counts. An entry written before failure classes has none and is read by its
+    # marks, as before; an unknown class is counted, so nothing reads as uncounted by mistake.
+    def entry(seq, **data):
+        return {"seq": seq, "kind": "call", "data": {"run_id": "r1", "status": "refused", **data}}
+
+    counted = [entry(1), entry(2, failure_class="target_caused"), entry(3, failure_class="policy"), entry(4, failure_class="not-a-class")]
+    uncounted = [entry(10 + n, failure_class=c) for n, c in enumerate(("infra_transient", "infra_fatal", "infra_disruption", "tool", "operator", "unknown_outcome", "decoy"))]
+    uncounted += [entry(20, claim_refused=True), entry(21, failure_class="policy", run_stopped=True), entry(22, failure_class="target_caused", decoy=True)]
+    assert credential.refused_since(counted + uncounted, {"r1"}, 0) == len(counted)
+    from knight import failure
+
+    assert [failure.counted(e["data"]) for e in counted] == [True] * len(counted)
+    assert [failure.counted(e["data"]) for e in uncounted] == [False] * len(uncounted)
+    # Only a refusal counts, whatever its class.
+    assert not failure.counted({"run_id": "r1", "status": "failed", "failure_class": "target_caused"})
+
+
+def test_every_uncounted_mark_has_a_class(home):
+    from knight import failure
+
+    assert failure.NAMES == ("target_caused", "decoy", "policy", "infra_transient", "infra_fatal", "infra_disruption", "tool", "operator", "unknown_outcome")
+    # Two are reserved: no code writes them until slices 1.7 and later.
+    assert failure.WRITTEN == tuple(n for n in failure.NAMES if n not in ("infra_disruption", "unknown_outcome"))
+    assert tuple(failure.MARKS) == credential.UNCOUNTED
+    assert all(cls in failure.WRITTEN for cls in failure.MARKS.values())
+    assert failure.MARKS == {
+        "claim_refused": "policy", "decoy": "decoy", "lane_stopped": "decoy", "run_stopped": "policy",
+        "source_stopped": "tool", "lookup_refused": "infra_fatal", "family_untested": "policy",
+    }
+    # An old entry's class is read from its marks.
+    assert failure.of({"status": "refused", "lookup_refused": True}) == "infra_fatal"
+    assert failure.of({"status": "refused"}) is None
+    assert failure.of({"status": "refused", "failure_class": "tool", "decoy": True}) == "tool"
+
+
 def test_a_revocation_the_chain_cannot_take_still_holds(home):
     # A revocation raised when the chain refused its entry, so a renewal that failed on a broken chain left the
     # credential live. It holds in memory now, written or not.

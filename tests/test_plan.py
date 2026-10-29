@@ -1244,6 +1244,22 @@ def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkey
 
 
 @needs_opa
+def test_an_infrastructure_gate_answer_stops_planning_and_drops_no_advisor_candidate(home, tmp_path, keys, monkeypatch):
+    # Slice 1.6: an opa that cannot answer at all said "refuse" for an advisor's candidate, so the planner dropped a
+    # candidate the gate never judged and planned on without it. It stops planning now, for every candidate alike.
+    from test_gate import EXITS_1, fake_opa
+
+    path = signed(tmp_path, keys)
+    doc = plan.make("lab-001", path, keys[1])
+    for n, c in enumerate(doc["candidates"]):
+        c["origin"], c["proposal"] = "advisor", n + 1
+    fake_opa(monkeypatch, tmp_path, EXITS_1)
+    dropped: list = []
+    with pytest.raises(plan.PlanError, match="the gate could not be asked about"):
+        plan.preflight(doc, scope.verify(path, keys[1]), refused_advisor=dropped)
+    assert dropped == []
+
+
 def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, monkeypatch):
     from knight import gate
 

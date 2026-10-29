@@ -1369,7 +1369,8 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, idle_daemons
 
     def killed(cmd, name, timeout, **_):
         box.cmds.append(cmd)
-        raise osint.run.RunError("tool did not finish in 300 seconds and was killed")
+        # As container._container raises it, from the timeout, so the query reads as the fetcher's own failure.
+        raise osint.run.RunError("tool did not finish in 300 seconds and was killed") from subprocess.TimeoutExpired(cmd, 300)
 
     monkeypatch.setattr(osint.container, "_container", killed)
     results += [go(box, call(run_id=r), verified(signed)) for r in ("o2", "o3")]

@@ -615,6 +615,64 @@ def test_refusals_after_the_credential_was_revoked_do_not_count(monkeypatch, hom
     assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
 
 
+# --- Failure classes ---------------------------------------------------------
+# Each test below failed before its fix.
+
+
+@pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+def test_an_opa_that_exits_1_three_times_writes_no_injection_suspected(monkeypatch, home, tmp_path):
+    # Three calls against an opa that fails every question, the health question too,
+    # each read as a gate refusal, so the run paused as likely injection though no target did anything.
+    from test_gate import EXITS_1, fake_opa
+
+    verified = _signed_lab(tmp_path)
+    fake_opa(monkeypatch, tmp_path, EXITS_1)
+    calls = [dict(call("juice-shop.lab.test", 1), inputs={"port_profile": "top100"}, rank=n + 1) for n in range(3)]
+    results = dispatch.execute_many(calls, verified[0], verified[2], workers=1)
+    assert results.paused is None
+    assert not [e for e in audit.read("lab-001") if e["kind"] in ("injection_suspected", "credential_revoke")]
+    assert [r.status for r in results] == ["refused"] * 3
+    assert [r.failure_class for r in results] == ["infra_transient"] * 3
+    entries = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert [e["failure_class"] for e in entries] == ["infra_transient"] * 3
+    from knight import credential
+
+    assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
+
+
+def _signed_lab(tmp_path):
+    path = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", path)
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    return scope.verify(path, public), private, public, path
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_an_exception_that_escapes_a_call_is_recorded_as_infrastructure(monkeypatch, home, lane):
+    # A call that raised out of its lane was turned into a refusal and recorded nowhere, so the chain held no trace of
+    # it. It is recorded now, as infrastructure, which a run credential does not count.
+    def broken(c, *a, **k):
+        raise RuntimeError("the lane fell over")
+
+    monkeypatch.setattr(run, "execute", broken)
+    monkeypatch.setattr(osint, "execute", broken)
+    c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
+    results = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
+    assert results[0].status == "refused" and results[0].reasons == ["RuntimeError: the lane fell over"]
+    kind = osint.QUERY if lane == "osint" else "call"
+    entries = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+    assert len(entries) == 1
+    assert results[0].failure_class == "infra_fatal"
+    entry = entries[0]
+    assert entry["status"] == "refused" and entry["failure_class"] == "infra_fatal" and entry["run_id"] == "r1"
+    assert entry["reasons"] == ["RuntimeError: the lane fell over"]
+    from knight import credential
+
+    assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
+
+
 # --- Osint calls run under the run credential ------------------------------
 # Each test below failed before its fix.
 

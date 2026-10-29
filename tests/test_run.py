@@ -1325,6 +1325,21 @@ def test_a_call_whose_daemon_cannot_be_named_is_refused_with_a_record(verified, 
     assert docker.calls == [] and docker.guards == []
 
 
+@needs_opa
+def test_a_stopped_docker_daemon_refuses_the_call_as_infrastructure_and_the_run_keeps_its_credential(verified, home, monkeypatch):
+    # Failed before: a daemon that does not answer refused the call with no mark, so the next renewal
+    # counted it and revoked the whole run's credential, as if a target had steered the call.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(down="connection refused"))
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified[0], verified[0])
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and "did not answer: connection refused" in result.reasons[0]
+    assert cred._refused_since_renewal() == 0
+    assert result.failure_class == "infra_transient"
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert entry["failure_class"] == "infra_transient" and not fake.runs
+    assert cred.renew()
+
+
 # --- Each call reads its daemon's identity, records it, and judges rootless on it ------
 # Each test below failed before its fix.
 

@@ -1,0 +1,78 @@
+"""Failure classes: why a call did not run or did not finish, named once, for every reader that counts.
+
+Every refusal and every failed or halted call this version writes carries one class in its chain entry
+(`failure_class`), and each consumer reads only the classes that concern it (decision 0039):
+
+- `target_caused`: a refusal a target could steer, such as a gate refusal of an address in no attested range.
+- `decoy`: a refusal at a flagged decoy, or one that only follows the lane stop it caused.
+- `policy`: the scope, the window, the halt, an approval, a plan claim, a pause or a run-wide gate refusal.
+- `infra_transient`: a Docker daemon that does not answer, or an `opa` that cannot answer even a fixed question.
+- `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane.
+- `infra_disruption`: reserved for slice 1.7 and later (a container disrupted after the commit point).
+- `tool`: the tool's own exit, its timeout or its output cap, or a source that stopped answering.
+- `operator`: a pause or cancel by the operator.
+- `unknown_outcome`: reserved for slice 1.7 and later (a lost runner after the commit point).
+
+The run credential counts a refusal only when its class is `target_caused` or `policy` and it carries none of
+the seven uncounted marks (credential.UNCOUNTED). Those two classes keep the marks because a plan claim, a run
+stop and an untested family are policy refusals a renewal has never counted. An older Knight's entry has no
+class and is read by its marks alone, as it always was. A class this module does not name is counted,
+so a value nobody expects never leaves a refusal out. The injection pause counts only `target_caused` gate
+refusals and withheld lookups (dispatch.py).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+TARGET_CAUSED = "target_caused"
+DECOY = "decoy"
+POLICY = "policy"
+INFRA_TRANSIENT = "infra_transient"
+INFRA_FATAL = "infra_fatal"
+INFRA_DISRUPTION = "infra_disruption"
+TOOL = "tool"
+OPERATOR = "operator"
+UNKNOWN_OUTCOME = "unknown_outcome"
+
+# The nine classes of system-design section 14.1, in its order.
+NAMES = (TARGET_CAUSED, DECOY, POLICY, INFRA_TRANSIENT, INFRA_FATAL, INFRA_DISRUPTION, TOOL, OPERATOR, UNKNOWN_OUTCOME)
+# Reserved: no code writes these until the slices that need them (1.7 and later).
+RESERVED = (INFRA_DISRUPTION, UNKNOWN_OUTCOME)
+WRITTEN = tuple(name for name in NAMES if name not in RESERVED)
+# The classes a run credential may count, unless an uncounted mark says otherwise.
+COUNTED = (TARGET_CAUSED, POLICY)
+# The classes Knight itself caused, which the run's summary reports apart.
+INFRASTRUCTURE = (INFRA_TRANSIENT, INFRA_FATAL, INFRA_DISRUPTION)
+# Each uncounted mark of credential.UNCOUNTED, in its order, and the class a refusal carrying it belongs to.
+MARKS: dict[str, str] = {
+    "claim_refused": POLICY,
+    "decoy": DECOY,
+    "lane_stopped": DECOY,
+    "run_stopped": POLICY,
+    "source_stopped": TOOL,
+    "lookup_refused": INFRA_FATAL,
+    "family_untested": POLICY,
+}
+
+
+def of(data: Mapping[str, Any]) -> str | None:
+    """The class of one `call` or `osint_query` entry's data: its own, else the class of its first mark, else None."""
+    cls = data.get("failure_class")
+    if isinstance(cls, str):
+        return cls
+    for mark, mark_cls in MARKS.items():
+        if data.get(mark):
+            return mark_cls
+    return None
+
+
+def counted(data: Mapping[str, Any]) -> bool:
+    """True when a run credential counts this entry's data: a refusal of a counted class, or of none, with no uncounted mark."""
+    if data.get("status") != "refused":
+        return False
+    cls = data.get("failure_class")
+    if cls in NAMES and cls not in COUNTED:
+        return False
+    return not any(data.get(mark) for mark in MARKS)

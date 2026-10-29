@@ -25,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -234,7 +234,8 @@ def _check(args: argparse.Namespace) -> int:
     if decision.allow:
         print("allow")
         return 0
-    print("refuse")
+    # A gate that could not answer at all judged nothing, so it is never printed as the gate's refusal.
+    print("the gate could not answer" if decision.failure_class else "refuse")
     for reason in decision.reasons:
         print(f"  - {t(reason)}")
     return 2
@@ -280,6 +281,10 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{n:>3}  {r.status:<8} {t(r.call.get('tool', '?'))} {t(r.call.get('target', '?'))}  {t('; '.join(r.reasons))}")
         counts = {s: sum(r.status == s for r in results) for s in ("done", "refused", "failed", "halted")}
         print(", ".join(f"{v} {k}" for k, v in counts.items()))
+        infra = sum(r.status == "refused" and r.failure_class in failure.INFRASTRUCTURE for r in results)
+        if infra:
+            # Knight's own failures: neither the run credential nor the injection pause counted them.
+            print(f"{infra} of the refused calls were refused as infrastructure and not counted against the run")
         if results.paused:
             # No prompt: the run stopped itself, and the operator decides what happens next.
             print(f"ALERT: {dispatch.PAUSED}. The gate refused {dispatch.PAUSE_AFTER_REFUSALS} or more calls or withheld lookups, which planted content steering the run would cause. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
@@ -552,7 +557,10 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         basis = d.get("approval_basis")
         # Work that ran without a signature for it is named, so nothing auto-approved hides.
         how = f"  approved: {t(basis)}" if basis in ("signed", "batch", "standing", "autonomous") else ""
-        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
+        # Why it did not run or finish (failure.py); an entry from before failure classes is read by its marks.
+        cls = failure.of(d) if d.get("status") != "done" else None
+        why = f"[{t(cls)}] " if cls else ""
+        print(f"{e['seq']:>4}  {t(e['time'])}  {t(d.get('status')):<8} {why}{t(d.get('lane'))}/{t(d.get('tool'))} {t(d.get('target'))}  run {t(d.get('run_id'))}  {_plan_ref(d)}{how}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
     return 0

@@ -12,7 +12,10 @@ look up on a Docker Engine too old for a guarded lookup, nor a target
 refused as untested in a family Knight does not connect over yet (an IPv6
 address, or a name with only IPv6 addresses, until slice 3.7): the marks in
 UNCOUNTED. A name off the lab refused at its lookup or its screen is
-counted, unless a decoy among its answers stopped the lane.
+counted, unless a decoy among its answers stopped the lane. A refusal also
+carries its failure class, and one Knight's own
+infrastructure caused, a Docker daemon that does not answer or a gate that
+cannot answer, is never counted (failure.counted, decision 0039).
 
 The refusals are counted from the verified audit chain, by sequence number:
 the `credential_renew` entry is written with a check that reads the whole
@@ -38,14 +41,14 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from knight import audit
+from knight import audit, failure
 
 LIFETIME = timedelta(minutes=15)
 RENEW_EVERY = timedelta(minutes=1)
 # Refusals no target caused here, left uncounted at renewal: a plan's bookkeeping refused it, a decoy stopped its lane,
 # it only follows a stopped lane, run or source (a 403 or 429 from the source itself), Knight would not look its lab
-# name up, or Knight does not connect over its address family yet.
-UNCOUNTED = ("claim_refused", "decoy", "lane_stopped", "run_stopped", "source_stopped", "lookup_refused", "family_untested")
+# name up, or Knight does not connect over its address family yet. Each mark's failure class is in failure.MARKS.
+UNCOUNTED = tuple(failure.MARKS)
 
 
 class CredentialError(Exception):
@@ -174,10 +177,11 @@ class RunCredential:
 
 
 def refused_since(entries: list[dict[str, Any]], run_ids: set[str], seq: int) -> int:
-    """The refused calls and lookups of these run ids after chain entry `seq`, leaving out the marks in UNCOUNTED.
+    """The refused calls and lookups of these run ids after chain entry `seq` that failure.counted counts.
 
-    `entries` must come from a verified read of the chain. A lookup runs under the run credential too (dispatch.py),
-    and its refusal is an `osint_query` entry.
+    That leaves out the marks in UNCOUNTED and every class but target_caused and policy. `entries` must come from a
+    verified read of the chain. A lookup runs under the run credential too (dispatch.py), and its refusal is an
+    `osint_query` entry.
     """
     return sum(
         1
@@ -186,8 +190,7 @@ def refused_since(entries: list[dict[str, Any]], run_ids: set[str], seq: int) ->
         and e["kind"] in ("call", "osint_query")
         and isinstance(e.get("data"), dict)
         and e["data"].get("run_id") in run_ids
-        and e["data"].get("status") == "refused"
-        and not any(e["data"].get(k) for k in UNCOUNTED)
+        and failure.counted(e["data"])
     )
 
 
