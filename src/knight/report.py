@@ -17,11 +17,32 @@ entry it counted, and a count of none rests on the head itself. The scope
 claim names no entry, since signing a scope writes none (GA-281); it names
 the SHA-256 of the signed fields, which `report_rendered` also records.
 
+Sections 1 to 11 follow templates/findings-report.md: summary, scope and
+authorization, methodology, findings, detection results, attempts that did
+not produce a finding, not tested and why, stops and incidents, cleanup, the
+machine-only appendix, and the tester of record.
+
 Section 4 lists only findings `findings.collect` gives as `verified` at the
 head and no `finding_rejected` entry names; a candidate never reaches it. A
 proof of ownership reads "verified by Knight" only when the proof held and
 Knight checked it itself, by a DNS record or a served file; an attested proof
 reads "attested by the operator" (GA-212).
+
+Section 6 lists every finding that is not in section 4: a dropped one with
+the verifier's or the tester's reason, and a candidate with its latest
+inconclusive verdict, its replay with no verdict, or what the verifier would
+do with it (`verify.web.replayable`) and the SHA-256 of the criteria table.
+Section 7 lists every scope target no call finished on, the refused, failed
+and stopped calls and OSINT queries grouped by target, lane, tool and
+reason with their failure class (`failure.of`; an entry written before
+classes reads "unclassified"), what the latest plan skipped, the tester's
+own rows from the notes, and what Knight does not test by design. The
+by-design rows come from the constant `BY_DESIGN`, rest on no entry and so
+carry no claim; its SHA-256 is printed and recorded in `report_rendered`.
+Section 8 lists every halt, resume, lane stop, injection pause, pause
+acknowledgement, credential revocation, revoked authorization, failed
+credential renewal, stopped OSINT source and chain repair, one line each,
+and the calls a stop's cause or a lost runner ended.
 
 Every line goes through knight.output: values a target or a record could
 have written as code spans (`markdown_code`, `markdown_cell` in the index),
@@ -34,13 +55,14 @@ so a sanitized tier can be rendered from the same model.
 `write` keeps the rendered bytes owner-only under the engagement's reports
 folder (records.write_report), copies them to an output folder when asked,
 and then appends a `report_rendered` entry naming the tier, the head, the
-file's SHA-256, the renderer, and the SHA-256 of the notes file and of the
-scope. That entry changes no fact a plan rests on (decision.NO_FACT).
+file's SHA-256, the renderer, and the SHA-256 of the notes file, of the
+scope and of the by-design table. That entry changes no fact a plan rests on (decision.NO_FACT).
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 from collections.abc import Iterable
@@ -50,8 +72,10 @@ from typing import Any
 
 import yaml
 
-from knight import audit, decision, findings, paths, records, schema, tools
+from knight import audit, decision, failure, findings, osint, paths, records, run, schema, tools
 from knight.gate import repo_root
+from knight.verify import VerifyError
+from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
 
 RENDERER = "knight.report/1"
@@ -208,10 +232,12 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         life = findings.lifecycle(engagement, seq)
         read_at, vouched = records.vouched_records(engagement, seq)
         calls = list(vouched)
+        failed_at, unfinished = records.vouched_records(engagement, seq, statuses=("failed",))
+        failed = list(unfinished)
         osint = records.vouched_osint(engagement, seq)
     except records.RecordError as exc:
         raise ReportError(str(exc)) from exc
-    if read_at != head:
+    if read_at != head or failed_at != head:
         raise ReportError(f"the audit chain for {engagement!r} changed under the report at entry {head['seq']}")
     chain = _Chain(entries)
     scope_sha = decision.scope_sha256(verified_scope)
@@ -224,6 +250,9 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _methodology(chain, calls),
         _findings(chain, verified, life, notes),
         Section(5, "Detection results", (_text("Detection scoring comes in milestone M4; this report holds no detection results."),)),
+        _not_verified(chain, found, life),
+        _not_tested(chain, verified_scope, calls, failed, notes),
+        _stops(chain),
         _cleanup(chain, calls),
         _machine_only(chain, calls, candidates, osint),
         _tester(notes),
@@ -491,6 +520,255 @@ def _tester(notes: Notes) -> Section:
     return Section(11, "Tester of record", lines)
 
 
+# --- sections 6, 7 and 8: what did not produce a finding, what was not tested, and the stops --------------------
+
+
+Ran = tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
+# The outcomes of a call or an OSINT query that did not finish, as the run loop and the OSINT lane write them, and
+# `abandoned`, a call whose runner was lost after the commit point, which reads as "outcome unknown".
+UNFINISHED = ("refused", "failed", "halted")
+ABANDONED = "abandoned"
+OSINT_QUERY = "osint_query"
+UNCLASSIFIED = "unclassified, written before failure classes"
+# What Knight does not test by design, in every report. Each row is fixed text that rests on no chain entry, so it
+# carries no claim; the table's SHA-256 is in the report and in its `report_rendered` entry.
+BY_DESIGN: tuple[tuple[str, str], ...] = (
+    ("Denial of service", "No Knight profile floods or exhausts a target."),
+    ("Social engineering, including phishing", "Knight has no lane for phishing or any other social engineering."),
+    ("Exploit class web work", "ZAP's active scan, out of band callbacks, the two account replayer and the browser crawl come in milestone M3b; "
+                               "this version runs ZAP's passive baseline only."),
+    ("Authenticated testing", "This version of Knight holds no account on a target; every web call ran without logging in."),
+    ("Mobile applications", "Knight has no lane for mobile applications."),
+)
+BY_DESIGN_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _class(data: dict[str, Any]) -> list[Part]:
+    """The failure class of a call or query entry, through failure.of; an entry written before classes reads unclassified."""
+    cls = failure.of(data)
+    return ["class ", _v(cls, "name")] if cls is not None else [f"class {UNCLASSIFIED}"]
+
+
+def _reasons(data: dict[str, Any]) -> str:
+    said = data.get("reasons")
+    return "; ".join(str(r) for r in said) if isinstance(said, list) and said else "no reason recorded"
+
+
+def _where(data: dict[str, Any]) -> list[Part]:
+    return ["target ", _v(data.get("target"), "host"), ", lane ", _v(data.get("lane"), "name"), ", tool ", _v(data.get("tool"), "name"), ", profile ",
+            _v(data.get("profile"), "name")]
+
+
+def _covers(entry: str, target: str) -> bool:
+    """True when a call to `target` covers the scope target `entry`: the same name or address, or an address in its range."""
+    try:
+        if records.canonical_target(entry) == records.canonical_target(target):
+            return True
+    except records.RecordError:
+        return False
+    try:
+        return ipaddress.ip_address(target) in ipaddress.ip_network(entry, strict=False)
+    except ValueError:
+        return False
+
+
+def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]]) -> Section:
+    """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019)."""
+    lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
+                               "record of what was tried; it says nothing about whether the weakness is there.")]
+    rows = [f for f in found if f["status"] != "verified" or _rejection(f["id"], chain.entries)]
+    if not rows:
+        lines.append(_text(f"Every finding was verified as of audit chain entry {chain.head['seq']}."))
+    try:
+        table = verify_web.table().sha256
+    except VerifyError as exc:
+        raise ReportError(f"the verifier's criteria table cannot be read: {exc}") from exc
+    for f in rows:
+        named = life.get(f["id"], [])
+        seqs = _finding_seqs([f])
+        head: list[Part] = [" finding ", _v(f["id"], "id"), ", ", _v(f["title"], "text"), " at ", _v(f["location"]["url"], "url"), ": "]
+        rejected = _rejection(f["id"], chain.entries)
+        ver = f.get("verification")
+        if f["status"] == "dropped" and ver:
+            said: list[Part] = ["Dropped:", *head, "result ", _v(ver["result"], "name"), " by ", _v(ver["by"]["name"], "name"),
+                                f" at audit chain entry {ver['chain_seq']}: ", _v(ver["reason"], "text"), "."]
+            seqs.append(ver["chain_seq"])
+        elif rejected is not None:
+            said = ["Dropped:", *head, f"rejected by the tester at audit chain entry {rejected['seq']}: ", _v(rejected["data"].get("reason"), "text"), "."]
+            seqs.append(rejected["seq"])
+        else:
+            said, more = _why_candidate(chain, f, named, table)
+            said = ["Not verified:", *head, *said]
+            seqs += more
+        lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
+    return Section(6, "Attempts that did not produce a finding", tuple(lines))
+
+
+def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    named = [e for e in entries if e.get("kind") == REJECTED and isinstance(e.get("data"), dict) and e["data"].get("finding") == fid]
+    return named[-1] if named else None
+
+
+def _why_candidate(chain: _Chain, f: dict[str, Any], named: list[dict[str, Any]], table: str) -> tuple[list[Part], list[int]]:
+    """Why a candidate is still one: its latest verdict that moved nothing, a replay with no verdict, or what the verifier would do."""
+    verdicts = [e for e in named if e.get("kind") in findings.VERDICTS]
+    replays = [e for e in named if e.get("kind") == "call"]
+    if verdicts:
+        last = verdicts[-1]
+        d = last.get("data") or {}
+        cited = [last["seq"], *([d["replay_entry"]] if type(d.get("replay_entry")) is int else [])]
+        if last["kind"] == "finding_replay_inconclusive":
+            return [f"the verifier could not decide at audit chain entry {last['seq']}: ", _v(d.get("reason"), "text"), "."], cited
+        return [f"the verdict at audit chain entry {last['seq']} moved nothing, since its replay was older than a source the finding had."], cited
+    if replays:
+        last = replays[-1]
+        return [f"replayed at audit chain entry {last['seq']}, and no verdict was recorded as of audit chain entry {chain.head['seq']}."], [last["seq"]]
+    try:
+        why = verify_web.replayable(f)
+    except VerifyError as exc:
+        raise ReportError(f"the verifier's criteria table cannot be read: {exc}") from exc
+    if why is None:
+        return [f"not replayed by the verifier as of audit chain entry {chain.head['seq']}; criteria table ", _v(table, "hash"), " can judge it."], []
+    return ["the verifier cannot replay it: ", _v(why, "text"), "; criteria table ", _v(table, "hash"), "."], []
+
+
+def _not_tested(chain: _Chain, sc: dict[str, Any], calls: list[Ran], failed: list[Ran], notes: Notes) -> Section:
+    """Section 7: every scope target no call finished on, every call and OSINT query that did not finish, what the planner
+    skipped, the tester's own rows, and what Knight does not test by design."""
+    lines: list[Line] = [_text("What the scope covered that was not tested, and why, from the audit chain at this head.")]
+    calls_at = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict)]
+    key: tuple[str, ...]
+    for entry in sc.get("targets") or []:
+        if not isinstance(entry, str) or any(_covers(entry, str(c[1].get("target"))) for c in calls):
+            continue
+        tried = [e for e in calls_at if _covers(entry, str(e["data"].get("target")))]
+        lines.append(_fact(chain.claim("call", [e["seq"] for e in tried], [e["data"].get("record_sha256") for e in tried]),
+                           "Target ", _v(entry, "host"), ": no call ran to completion."))
+    for status, word in (("refused", "Refused"), ("halted", "Cut short by a stop")):
+        groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+        for e in calls_at:
+            d = e["data"]
+            if d.get("status") == status:
+                key = (str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), _reasons(d), str(failure.of(d)))
+                groups.setdefault(key, []).append(e)
+        for group in groups.values():
+            d = group[0]["data"]
+            lines.append(_fact(chain.claim("call", [e["seq"] for e in group], [e["data"].get("record_sha256") for e in group]),
+                               f"{word}: ", *_where(d), f", {_plural(len(group), 'call', 'calls')}: ", _v(_reasons(d), "text"), "; ", *_class(d), "."))
+    failures: dict[tuple[str, ...], list[Ran]] = {}
+    for c in failed:
+        d, body = c[1], c[2]
+        word = str(body.get("failure")) if body.get("failure") in run.FAILURES else "not named"
+        failures.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile")), str(word), str(failure.of(d))), []).append(c)
+    for key, fgroup in failures.items():
+        d = fgroup[0][1]
+        lines.append(_fact(chain.claim("call", _done(fgroup), _call_hashes(fgroup)), "Failed: ", *_where(d), f", {_plural(len(fgroup), 'call', 'calls')}: failure ",
+                           _v(key[4], "name"), "; ", *_class(d), "."))
+    lost = [e for e in calls_at if e["data"].get("status") == ABANDONED]
+    for egroup in _by_place(lost).values():
+        lines.append(_fact(chain.claim("call", [e["seq"] for e in egroup], [e["data"].get("record_sha256") for e in egroup]), "Outcome unknown: ",
+                           *_where(egroup[0]["data"]), f", {_plural(len(egroup), 'call', 'calls')}: the call was abandoned after it may have reached the target; ",
+                           *_class(egroup[0]["data"]), "."))
+    queries: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for e in chain.entries:
+        d = e.get("data")
+        if e.get("kind") == OSINT_QUERY and isinstance(d, dict) and d.get("status") in UNFINISHED:
+            key = (str(d.get("status")), str(d.get("source")), str(d.get("subject_kind")), str(d.get("subject")), _reasons(d), str(failure.of(d)))
+            queries.setdefault(key, []).append(e)
+    for key, qgroup in queries.items():
+        d = qgroup[0]["data"]
+        lines.append(_fact(chain.claim("call", [e["seq"] for e in qgroup]), f"OSINT query {key[0]}: source ", _v(d.get("source"), "name"), ", subject ",
+                           _v(d.get("subject_kind"), "name"), " ", _v(d.get("subject"), "host"), f", {_plural(len(qgroup), 'query', 'queries')}: ",
+                           _v(_reasons(d), "text"), "; ", *_class(d), "."))
+    plans = [e for e in chain.entries if e.get("kind") == decision.PLAN and isinstance(e.get("data"), dict)]
+    if plans:
+        last = plans[-1]
+        for note in last["data"].get("skipped") or []:
+            if isinstance(note, dict):
+                lines.append(_fact(chain.claim("plan", [last["seq"]]), f"Skipped by the planner at audit chain entry {last['seq']}: ", _v(note.get("entry"), "host"),
+                                   ": ", _v(note.get("why"), "text"), "."))
+    for row in notes.data.get("not_tested") or []:
+        lines.append(_prose(f"Area: {row['area']}\nReason: {row['reason']}"))
+    lines.append(_text("Not tested by design, from Knight's fixed table with SHA-256 ", _v(BY_DESIGN_SHA256, "hash"),
+                       ". These rows rest on no audit chain entry, so they carry no claim."))
+    for area, reason in BY_DESIGN:
+        lines.append(_text(f"By design: {area}: {reason}"))
+    return Section(7, "Not tested and why", tuple(lines))
+
+
+def _by_place(entries: list[dict[str, Any]]) -> dict[tuple[str, ...], list[dict[str, Any]]]:
+    out: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for e in entries:
+        d = e["data"]
+        out.setdefault((str(d.get("target")), str(d.get("lane")), str(d.get("tool")), str(d.get("profile"))), []).append(e)
+    return out
+
+
+# The kinds section 8 lists, each entry on its own line.
+STOP_KINDS = ("halt", "resume", "lane_stopped", "injection_suspected", "pause_acknowledged", "credential_revoke", "authorization_revoked",
+              "credential_renew_failed", audit.REPAIRED, osint.STOPPED)
+
+
+def _stop_parts(kind: str, d: dict[str, Any]) -> list[Part]:
+    """What one stop or incident entry says, in Knight's words around the values it holds."""
+    if kind == "halt":
+        return ["halt by ", _v(d.get("by"), "name"), ": ", _v(d.get("reason"), "text"), "."]
+    if kind == "resume":
+        return ["resume by ", _v(d.get("operator"), "name"), ", lifting the halt at entry ", _v(d.get("halt_entry"), "text"), "."]
+    if kind == "lane_stopped":
+        return ["lane ", _v(d.get("lane"), "name"), " stopped after a call to ", _v(d.get("target"), "host"), ": ", _v(_reasons(d), "text"), "."]
+    if kind == "injection_suspected":
+        seen = d.get("refusals")
+        n = len(seen) if isinstance(seen, list) else 0
+        return [f"the run paused as a suspected injection after {_plural(n, 'refusal', 'refusals')}, threshold ", _v(d.get("threshold"), "text"),
+                ", runs ", _v(", ".join(str(r) for r in d.get("run_ids") or []), "id"), "."]
+    if kind == "pause_acknowledged":
+        return ["the pause at entry ", _v(d.get("pause_entry"), "text"), " of run ", _v(d.get("run_id"), "id"), " was acknowledged by ", _v(d.get("operator"), "name"), "."]
+    if kind == "credential_revoke":
+        out: list[Part] = ["the run credential of run ", _v(d.get("run_id"), "id"), " was revoked: ", _v(d.get("reason"), "text")]
+    elif kind == "authorization_revoked":
+        out = ["the owner's proof for ", _v(d.get("entry"), "host"), " stopped holding: ", _v(d.get("reason"), "text")]
+    elif kind == "credential_renew_failed":
+        return ["renewing the run credential of run ", _v(d.get("run_id"), "id"), " failed on attempt ", _v(d.get("attempt"), "text"), ": ",
+                _v(d.get("reason"), "text"), "; ", *_class(d), "."]
+    elif kind == osint.STOPPED:
+        return ["OSINT source ", _v(d.get("source"), "name"), " stopped answering in run ", _v(d.get("run_id"), "id"), ", HTTP status ",
+                _v(d.get("http_status"), "text"), "."]
+    else:
+        head: dict[str, Any] = d["head"] if isinstance(d.get("head"), dict) else {}
+        return ["the audit chain was repaired by ", _v(d.get("operator"), "name"), ": a torn tail of ", _v(d.get("length"), "text"), " bytes after entry ",
+                _v(head.get("seq"), "text"), " was cut."]
+    if d.get("cause"):
+        out += ["; cause ", _v(d.get("cause"), "name")]
+    return [*out, "."]
+
+
+def _stops(chain: _Chain) -> Section:
+    """Section 8: every halt, resume, lane stop, pause, revocation and chain repair, and the calls a stop's cause or a lost runner ended."""
+    lines: list[Line] = []
+    for e in chain.entries:
+        if e.get("kind") in STOP_KINDS and isinstance(e.get("data"), dict):
+            lines.append(_fact(chain.claim("stop", [e["seq"]]), f"At audit chain entry {e['seq']}, written ", _v(e.get("time"), "time"), ": ",
+                               *_stop_parts(str(e["kind"]), e["data"])))
+    caused: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    key: tuple[str, ...]
+    for e in chain.entries:
+        d = e.get("data")
+        if e.get("kind") in ("call", OSINT_QUERY) and isinstance(d, dict) and d.get("cause"):
+            key = (str(d.get("cause")), str(e["kind"]), str(d.get("target", d.get("subject"))), str(d.get("lane", "osint")), str(d.get("tool", d.get("source"))))
+            caused.setdefault(key, []).append(e)
+    for key, group in caused.items():
+        lines.append(_fact(chain.claim("stop", [e["seq"] for e in group]), "Stopped by cause ", _v(key[0], "name"), ": target ", _v(key[2], "host"), ", lane ",
+                           _v(key[3], "name"), ", tool ", _v(key[4], "name"), f", {_plural(len(group), 'call', 'calls')}."))
+    lost = [e for e in chain.entries if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("status") == ABANDONED]
+    for group in _by_place(lost).values():
+        lines.append(_fact(chain.claim("stop", [e["seq"] for e in group]), "Outcome unknown: ", *_where(group[0]["data"]),
+                           f", {_plural(len(group), 'call', 'calls')} abandoned after the commit point."))
+    if not lines:
+        lines.append(_text(f"No stop or incident was recorded as of audit chain entry {chain.head['seq']}."))
+    return Section(8, "Stops and incidents", tuple(lines))
+
+
 # --- rendering --------------------------------------------------------------------
 
 
@@ -587,5 +865,6 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "renderer": RENDERER,
         "notes_sha256": model.notes_sha256,
         "scope_sha256": model.scope_sha256,
+        "by_design_sha256": BY_DESIGN_SHA256,
     })
     return kept, entry

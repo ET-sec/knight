@@ -19,8 +19,9 @@ from markdown_it import MarkdownIt
 from opabin import needs_opa
 
 from knight import audit, cli, decision, findings, parse, records, run, scope
-from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, replay, scan, verdict
-from test_run import home  # noqa: F401 - fixture
+from knight.verify import web as verify_web
+from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, verdict
+from test_run import docker, home  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -288,3 +289,172 @@ def test_an_attested_proof_is_never_written_as_verified(home, signed):
     for attested in ("198.51.100.0/24", "203.0.113.0/24"):
         assert "attested by the operator" in rows[attested] and "verified by Knight" not in rows[attested]
     assert "not proven" in rows["www.example.com"] and "verified by Knight" not in rows["www.example.com"]
+
+
+# --- not tested and why, attempts without a finding, stops ------------------------------------------------
+
+
+def fact_lines(raw: bytes, n: int) -> list[tuple[str, str]]:
+    """Section `n`'s fact lines: what a reader sees on each, and its claim id."""
+    out = []
+    for line in section(raw, n).splitlines():
+        m = CLAIM.search(line)
+        if line.startswith("- ") and m:
+            out.append((text_of(line.encode()).strip(), m[1]))
+    return out
+
+
+def rows_with(raw: bytes, n: int, words: str) -> list[tuple[str, str]]:
+    return [(shown, cid) for shown, cid in fact_lines(raw, n) if words in shown]
+
+
+def seqs_of(raw: bytes, cid: str) -> set[int]:
+    return {int(s) for s in re.findall(r"[0-9]+", index_rows(raw)[cid][2])}
+
+
+def refused_call(target="juice-shop.lab.test", reasons=("refused for the test",), failure_class=None, run_id="rx", lane="web", tool="zap", profile="baseline"):
+    """A refused call's record and chain entry, as the run loop writes them; its entry."""
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": target}
+    run.write_record(run.Result("refused", call, reasons=list(reasons), failure_class=failure_class), {})
+    return last_call()
+
+
+@needs_opa
+def test_an_out_of_scope_refusal_is_listed_with_its_reason(home, signed, docker, monkeypatch):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    result = run.execute({**SCAN, "run_id": "off", "target": "offscope.lab.test"}, scope.verify(*signed), signed[1])
+    assert result.status == "refused"
+    entry = last_call()
+    reasons = entry["data"]["reasons"]
+    assert any("offscope.lab.test" in r for r in reasons)
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "offscope.lab.test")
+    shown, cid = row
+    assert shown.startswith("Refused: target offscope.lab.test, lane web, tool zap, profile baseline, 1 call:")
+    assert "; ".join(reasons) in shown and f"class {entry['data']['failure_class']}" in shown
+    assert seqs_of(raw, cid) == {entry["seq"]}
+    assert entry["data"]["record_sha256"] in index_rows(raw)[cid][4]
+
+
+def test_a_target_with_no_done_call_is_listed(home, signed):
+    refused = refused_call()
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, "no call ran")
+    assert row[0] == "Target juice-shop.lab.test: no call ran to completion."
+    # The row rests on the calls made to that target that did not finish.
+    assert seqs_of(raw, row[1]) == {refused["seq"]}
+    scan()
+    assert rows_with(rendered(signed), 7, "no call ran") == []
+
+
+@needs_opa
+def test_a_crawl_the_planner_gave_up_on_is_listed(home, signed, idle_daemons):
+    from test_plan import scan as nmap_scan
+    from test_plan_web import failed_crawl, nmap, service
+
+    # Port 80 leaves the rules a crawl to plan; port 3000's crawl failed twice, so the planner gives it up.
+    nmap_scan("top1000", output=nmap(service(80), service(3000)))
+    failed_crawl()
+    failed_crawl(run_id="rf2")
+    path, pub = signed
+    assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
+    plan_entry = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "plan"][-1]
+    why = "the crawl of http port 3000 failed 2 times (the crawler exited with an error), so no rule plans it again; run it by hand to retry"
+    assert {"entry": "juice-shop.lab.test", "why": why} in plan_entry["data"]["skipped"]
+    raw = rendered(signed)
+    (row,) = rows_with(raw, 7, why)
+    assert row[0] == f"Skipped by the planner at audit chain entry {plan_entry['seq']}: juice-shop.lab.test: {why}."
+    assert seqs_of(raw, row[1]) == {plan_entry["seq"]}
+    # Both failed crawls are listed by the word the run loop gave their failure.
+    (failed,) = rows_with(raw, 7, "Failed:")
+    assert failed[0] == "Failed: target juice-shop.lab.test, lane web, tool scrapling, profile fetch, 2 calls: failure tool_exit; class unclassified, written before failure classes."
+    assert seqs_of(raw, failed[1]) == {e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed"}
+
+
+def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemons):
+    scan()
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    halt = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "halt"][-1]
+    lane = audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": "decoy.lab.test",
+                                                     "reasons": ["the target is a flagged decoy"], "containers_killed": [], "kill_error": None})
+    revoke = audit.append(ENGAGEMENT, "credential_revoke", {"run_id": "z1", "token_id": "0a1b2c3d", "reason": "the owner's proof went stale", "kills": True, "cause": "proof_stale"})
+    repair = audit.append(ENGAGEMENT, "chain_repair", {"operator": "op", "head": {"seq": halt["seq"], "hash": halt["hash"]}, "length": 17, "sha256": "0" * 64,
+                                                       "statement": "{}", "signature": "00", "signer": {"kind": "ed25519"}})
+    raw = rendered(signed)
+    rows = fact_lines(raw, 8)
+    shown = [r[0] for r in rows]
+    assert shown == [
+        f"At audit chain entry {halt['seq']}, written {halt['time']}: halt by tester: drill.",
+        f"At audit chain entry {lane['seq']}, written {lane['time']}: lane web stopped after a call to decoy.lab.test: the target is a flagged decoy.",
+        f"At audit chain entry {revoke['seq']}, written {revoke['time']}: the run credential of run z1 was revoked: the owner's proof went stale; cause proof_stale.",
+        f"At audit chain entry {repair['seq']}, written {repair['time']}: the audit chain was repaired by op: a torn tail of 17 bytes after entry {halt['seq']} was cut.",
+    ]
+    assert [seqs_of(raw, cid) for _shown, cid in rows] == [{halt["seq"]}, {lane["seq"]}, {revoke["seq"]}, {repair["seq"]}]
+    assert {index_rows(raw)[cid][1] for _s, cid in rows} == {"`stop`"}
+
+
+def test_a_refusal_shows_its_failure_class_and_an_old_entry_reads_unclassified(home, signed):
+    scan()
+    classed = refused_call(reasons=("not approved",), failure_class="policy", run_id="r1")
+    # An entry written before failure classes, with none of the marks a class can be read from.
+    old = refused_call(reasons=("not approved",), run_id="r2")
+    assert "failure_class" not in old["data"]
+    raw = rendered(signed)
+    rows = rows_with(raw, 7, "Refused:")
+    assert [r[0] for r in rows] == [
+        "Refused: target juice-shop.lab.test, lane web, tool zap, profile baseline, 1 call: not approved; class policy.",
+        "Refused: target juice-shop.lab.test, lane web, tool zap, profile baseline, 1 call: not approved; class unclassified, written before failure classes.",
+    ]
+    assert [seqs_of(raw, cid) for _s, cid in rows] == [{classed["seq"]}, {old["seq"]}]
+
+
+def test_by_design_rows_carry_no_claim_and_their_table_hash_is_recorded(home, signed):
+    report = importlib.import_module("knight.report")
+    scan()
+    model = report.build(ENGAGEMENT, scope.verify(*signed), None, report.load_notes(NOTES))
+    raw = report.render(model, "full")
+    seven = section(raw, 7)
+    table = hashlib.sha256(json.dumps(report.BY_DESIGN, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert report.BY_DESIGN_SHA256 == table and table in seven
+    areas = [area for area, _reason in report.BY_DESIGN]
+    assert {"Denial of service", "Social engineering, including phishing", "Authenticated testing"} <= set(areas)
+    for area, reason in report.BY_DESIGN:
+        (line,) = [x for x in seven.splitlines() if f"By design: {area}: {reason}" in text_of(x.encode())]
+        assert "<!--claim:" not in line and not line.startswith("- ")
+    # The tester's own not tested rows come from the notes, inside tester-prose blocks.
+    extra = yaml.safe_load(NOTES.read_text())["not_tested"][0]
+    assert re.search(rf"^(`{{3,}})tester-prose\nArea: {extra['area']}\nReason: {extra['reason']}\n\1$", seven, re.M)
+    _kept, entry = report.write(model, "full", raw)
+    assert entry["data"]["by_design_sha256"] == table
+
+
+def test_a_candidate_the_verifier_could_not_decide_is_listed_with_its_reason(home, signed):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "mixed.jsonl")
+    v = verdict("finding_replay_inconclusive", f, rep)
+    # A second finding the verifier dropped, and one it never replayed.
+    (ftp,) = [g for g in findings.collect(ENGAGEMENT) if g["standards"]["zap_plugin_id"] == 10038 and g["location"]["path"] == "/ftp"]
+    drop_rep = replay(ftp, "10038-negative.jsonl", run_id="v2")
+    drop = verdict("finding_dropped", ftp, drop_rep)
+    raw = rendered(signed)
+    table = verify_web.table().sha256
+    (row,) = rows_with(raw, 6, f["id"])
+    assert row[0] == (f"Not verified: finding {f['id']}, {f['title']} at {f['location']['url']}: the verifier could not decide at audit chain entry "
+                      f"{v['seq']}: {v['data']['reason']}.")
+    assert {v["seq"], rep["seq"], f["sources"][0]["chain_seq"]} <= seqs_of(raw, row[1])
+    (dropped,) = rows_with(raw, 6, ftp["id"])
+    assert dropped[0] == (f"Dropped: finding {ftp['id']}, {ftp['title']} at {ftp['location']['url']}: result not_reproduced by knight verify at audit chain entry "
+                          f"{drop['seq']}: {drop['data']['reason']}.")
+    assert drop["seq"] in seqs_of(raw, dropped[1])
+    others = [g for g in findings.collect(ENGAGEMENT) if g["id"] not in (f["id"], ftp["id"])]
+    assert others
+    for g in others:
+        (other,) = rows_with(raw, 6, g["id"])
+        why = verify_web.replayable(g)
+        if why is None:
+            assert other[0].endswith(f": not replayed by the verifier as of audit chain entry {audit.entries(ENGAGEMENT)[-1]['seq']}; criteria table {table} can judge it.")
+        else:
+            assert other[0].endswith(f": the verifier cannot replay it: {why}; criteria table {table}.")
+    # None of them reaches section 4.
+    assert "F-" not in section(raw, 4)
