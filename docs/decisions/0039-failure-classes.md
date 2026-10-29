@@ -1,6 +1,6 @@
 # 0039: Every refusal names its failure class, and the run credential and the injection pause count only by it
 
-Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end. Commit 3 adds the name lookup's row under `infra_transient`. Commit 4 adds the owner's proof that could not be checked under `infra_transient`; a call killed when that proof went stale is a halt after a run stop, `policy`, with the cause `proof_stale`.
+Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end. Commit 3 adds the name lookup's row under `infra_transient`. Commit 4 adds the owner's proof that could not be checked under `infra_transient`; a call killed when that proof went stale is a halt after a run stop, `policy`, with the cause `proof_stale`. Commit 5 records a renewal that failed on Knight's own infrastructure as `credential_renew_failed`, `infra_transient`, and retries it before it revokes.
 
 Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), open source intelligence (OSINT), Domain Name System (DNS), DNS over HTTPS (DoH).
 

@@ -21,11 +21,11 @@ record. The claim is refused when:
   profile, target or inputs (compared as JSON);
 - the scope the call runs under is not the scope the plan was made from;
 - the plan is stale: after the plan's head, an entry landed whose kind is
-  not in `NO_FACT` (plan records, advisor calls, credential issues and
-  renewals, passkey bookkeeping, the owner's proof checks, acknowledged
-  pauses) and that is not this plan record's own work (its claims, the call
-  starts, calls and approval spends that name it, and refused calls that
-  name the plan). `moved` is that one definition; plan check and the
+  not in `NO_FACT` (plan records, advisor calls, credential issues,
+  renewals and failed renewals, passkey bookkeeping, the owner's proof
+  checks, acknowledged pauses) and that is not this plan record's own
+  work (its claims, the call starts, calls and approval spends that name
+  it, and refused calls that name the plan). `moved` is that one definition; plan check and the
   estimate count with it too, without the own work exemption. Another
   run's work, a halt, a resume, a revoked credential or a stopped lane
   makes the plan stale;
@@ -58,7 +58,7 @@ MAX_RANK = 1_000_000
 # plan stale; a revocation does count. A waiver for a flagged tool image (images.WAIVER) is applied while a call's
 # image is made ready, before its claim, and says nothing about the targets; so is the note that a call ran on a stale
 # clean scan record (images.STALE). Acknowledging a pause only lets a run id's calls start again.
-NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown")
+NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown", "credential_renew_failed")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 

@@ -323,3 +323,167 @@ def test_an_untested_family_refusal_is_not_counted(home):
     c = cred()
     audit.append("lab-001", "call", {"run_id": "r1", "status": "refused", "family_untested": True})
     assert c.renew(), c.revoked_reason
+
+
+# A renewal that fails on Knight's own infrastructure: a chain write or a scope read that raised OSError, or a chain
+# lock that stayed held (audit.LockTimeout). It is recorded and retried after 1, 5 and 15 seconds, then revoked.
+
+
+def flaky(failures):
+    """A recheck that raises OSError for its first `failures` calls, then returns SCOPE."""
+    calls = []
+
+    def recheck():
+        calls.append(1)
+        if len(calls) <= failures:
+            raise OSError("disk read failed")
+        return SCOPE
+
+    return recheck
+
+
+def waits_of(c, monkeypatch):
+    """Record every pause between retries instead of sleeping through it."""
+    waits = []
+
+    def wait(seconds):
+        waits.append(seconds)
+        return False
+
+    monkeypatch.setattr(c, "wait", wait)
+    return waits
+
+
+def renew_failures():
+    return [e["data"] for e in audit.read("lab-001") if e["kind"] == "credential_renew_failed"]
+
+
+def test_a_renewal_that_fails_once_recovers(home, monkeypatch):
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(1), SCOPE)
+    waits = waits_of(c, monkeypatch)
+    assert c.renew()
+    assert waits == [1]
+    assert c.revoked_reason is None
+    [failed] = renew_failures()
+    assert failed["run_id"] == "r1" and failed["attempt"] == 1 and failed["failure_class"] == "infra_transient"
+    assert "disk read failed" in failed["reason"]
+    assert kinds()[-2:] == ["credential_renew_failed", "credential_renew"]
+    c.check()
+
+
+def test_the_renewer_keeps_renewing_after_a_failed_renewal(home, monkeypatch):
+    # The renewer's thread ended after one renewal that raised, and the credential died silently at its expiry.
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(1), SCOPE)
+    waits_of(c, monkeypatch)
+    import time
+
+    with credential.Renewer(c, every=timedelta(seconds=0.05)) as r:
+        time.sleep(0.3)
+        assert r._thread.is_alive()
+    assert kinds().count("credential_renew") >= 2
+    assert c.revoked_reason is None
+
+
+def chain_lock_held(monkeypatch):
+    """Every renewal entry finds the chain lock held; every other entry is written."""
+    real = audit.append
+
+    def append(engagement, kind, data, check=None, **kw):
+        if kind == "credential_renew":
+            raise audit.LockTimeout("the audit chain of 'lab-001' was still locked by another writer after 60 seconds")
+        return real(engagement, kind, data, check, **kw)
+
+    monkeypatch.setattr(audit, "append", append)
+
+
+@pytest.mark.parametrize("cause", ["scope_read", "chain_lock"])
+def test_a_renewal_that_fails_three_times_revokes_with_its_reason(home, monkeypatch, cause):
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(99) if cause == "scope_read" else (lambda: SCOPE), SCOPE)
+    waits = waits_of(c, monkeypatch)
+    if cause == "chain_lock":
+        chain_lock_held(monkeypatch)
+    assert not c.renew()
+    assert waits == [1, 5, 15]
+    failed = renew_failures()
+    assert [f["attempt"] for f in failed] == [1, 2, 3, 4]
+    assert {f["failure_class"] for f in failed} == {"infra_transient"}
+    shown = "disk read failed" if cause == "scope_read" else "still locked by another writer"
+    assert shown in failed[-1]["reason"] and shown in c.revoked_reason
+    assert kinds()[-1] == "credential_revoke"
+    with pytest.raises(credential.CredentialError, match="revoked"):
+        c.check()
+
+
+def test_a_renewal_failure_the_chain_cannot_record_is_still_retried_and_revoked(home, monkeypatch):
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(99), SCOPE)
+    waits = waits_of(c, monkeypatch)
+
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(audit, "append", full)
+    assert not c.renew()
+    assert waits == [1, 5, 15]
+    assert "disk read failed" in c.revoked_reason
+
+
+def test_a_renewal_waiting_to_retry_stops_when_the_run_ends(home):
+    # The pause is the credential's own wait, which end() wakes: an ended run neither retries nor revokes.
+    c = credential.RunCredential("lab-001", {"r1"}, flaky(99), SCOPE)
+    c.end()
+    assert not c.renew()
+    assert c.revoked_reason is None
+    assert [f["attempt"] for f in renew_failures()] == [1]
+
+
+def test_a_counted_refusal_is_never_retried(home, monkeypatch):
+    c = cred()
+    waits = waits_of(c, monkeypatch)
+    audit.append("lab-001", "call", {"run_id": "r1", "status": "refused"})
+    assert not c.renew()
+    assert waits == []
+    assert renew_failures() == []
+    assert "1 refused calls" in c.revoked_reason
+
+
+def broken_chain():
+    path = audit.chain_path("lab-001")
+    path.write_text(path.read_text().replace('"credential_issue"', '"credential_issuE"'))
+
+
+def bad_signature():
+    raise ValueError("signature on lab.yaml does not match its contents")
+
+
+@pytest.mark.parametrize("case", ["halt", "window", "signature", "chain"])
+def test_a_failed_check_revokes_at_once_without_retrying(home, monkeypatch, case):
+    closed = dict(SCOPE, window={"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T00:00:00Z"})
+    recheck = {"window": lambda: closed, "signature": bad_signature}.get(case, lambda: SCOPE)
+    c = credential.RunCredential("lab-001", {"r1"}, recheck, SCOPE)
+    waits = waits_of(c, monkeypatch)
+    if case == "halt":
+        audit.halt_path("lab-001").parent.mkdir(parents=True, exist_ok=True)
+        audit.halt_path("lab-001").write_text("{}")
+    if case == "chain":
+        broken_chain()
+    assert not c.renew()
+    assert waits == []
+    assert c.revoked_reason
+    if case != "chain":
+        assert renew_failures() == []
+
+
+def test_a_renewal_that_raises_out_of_the_renewer_revokes(home, monkeypatch):
+    # Anything renew lets escape ended the renewer's thread in silence; now it revokes, so the run stops starting calls.
+    c = cred()
+
+    def boom():
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(c, "renew", boom)
+    import time
+
+    with credential.Renewer(c, every=timedelta(seconds=0.02)) as r:
+        time.sleep(0.2)
+        assert not r._thread.is_alive()
+    assert "unexpected" in c.revoked_reason

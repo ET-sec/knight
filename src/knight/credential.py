@@ -35,6 +35,12 @@ revokes with `kills` and the cause `proof_stale` (authorize.py): the
 engagement's running containers are killed, and a call whose tool that kill
 ended asks `killed` once and is recorded halted with the cause.
 
+A renewal that fails on Knight's own infrastructure, a chain write or a scope
+read that raised OSError or a chain lock that stayed held (audit.LockTimeout),
+is recorded as `credential_renew_failed` and tried again after 1, 5 and 15
+seconds (RENEW_RETRY_SECONDS); a failure after the last pause revokes with its
+reason. Every other failed check revokes at once.
+
 Lanes never renew their own credentials; only this harness does.
 """
 
@@ -54,10 +60,30 @@ RENEW_EVERY = timedelta(minutes=1)
 # it only follows a stopped lane, run or source (a 403 or 429 from the source itself), Knight would not look its lab
 # name up, or Knight does not connect over its address family yet. Each mark's failure class is in failure.MARKS.
 UNCOUNTED = tuple(failure.MARKS)
+# The pauses before each retry of a renewal that failed on Knight's own infrastructure (TRANSIENT). The failure after
+# the last pause revokes the credential with its reason.
+RENEW_RETRY_SECONDS = (1, 5, 15)
+# What a renewal retries: OSError from a chain write or a scope read, and a chain lock that stayed held. The owner's
+# proof needs no entry here: Prover.check turns authorize.ProofUnknown into an unknown answer, which Prover.recheck
+# asks again itself within decision 0014's bound, so it never reaches renew.
+TRANSIENT = (OSError, audit.LockTimeout)
 
 
 class CredentialError(Exception):
     """The run credential has expired or been revoked."""
+
+
+class _Transient(Exception):
+    """One renewal attempt failed on Knight's own infrastructure; renew records it and tries again."""
+
+    def __init__(self, reason: str, failure_class: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.failure_class = failure_class
+
+
+def _transient(what: str, exc: BaseException) -> _Transient:
+    return _Transient(f"{what}: {exc}", failure.of_error(exc, failure.INFRA_TRANSIENT))
 
 
 def _now() -> datetime:
@@ -169,13 +195,43 @@ class RunCredential:
         return refused_since(audit.entries(self.engagement), self.run_ids, self.issued_seq)
 
     def renew(self) -> bool:
-        """Run every check; issue a fresh credential if they pass, revoke if any fails."""
+        """Run every check; issue a fresh credential if they pass, revoke if any fails.
+
+        A check that fails on Knight's own infrastructure (TRANSIENT) is recorded as `credential_renew_failed`, best
+        effort, and the renewal is tried again after each pause in RENEW_RETRY_SECONDS. The pauses hold no lock and
+        are the credential's own wait, so end() cuts one short, and an ended run is neither retried nor revoked. A
+        failure after the last pause revokes with its reason. A halt, a closed window, a scope that no longer
+        verifies, a counted refusal and a chain that does not verify revoke at once.
+        """
+        for attempt, pause in enumerate((*RENEW_RETRY_SECONDS, None), start=1):
+            try:
+                return self._renew_once()
+            except _Transient as exc:
+                self._renew_failed(attempt, exc)
+                if pause is None:
+                    self.revoke(f"the run credential could not be renewed after {attempt} tries: {exc.reason}")
+                    return False
+                if self.wait(pause):
+                    return False
+        return False
+
+    def _renew_failed(self, attempt: int, exc: _Transient) -> None:
+        """Record one failed attempt. Best effort: a chain that cannot take the entry delays no retry and no revocation."""
+        try:
+            audit.append(self.engagement, "credential_renew_failed", {"run_id": self.run_id, "token_id": self.token[:8], "attempt": attempt, "reason": exc.reason, "failure_class": exc.failure_class})
+        except Exception:  # noqa: BLE001, S110 - the retry and the revocation never depend on this entry
+            pass
+
+    def _renew_once(self) -> bool:
+        """One renewal attempt: True when renewed, False when revoked; raises _Transient for a failure renew retries."""
         with self._lock:
             if self.revoked_reason is not None:
                 return False
         try:
             scope = self._recheck()
-        except Exception as exc:  # noqa: BLE001 - any failure to re-verify is a failed check
+        except TRANSIENT as exc:
+            raise _transient("the scope could not be checked again", exc) from exc
+        except Exception as exc:  # noqa: BLE001 - any other failure to re-verify is a failed check
             self.revoke(f"scope no longer verifies: {exc}")
             return False
         now = _now()
@@ -203,11 +259,12 @@ class RunCredential:
                     return False
                 self._issue("renew", unrefused)
                 self.scope = scope
+        except TRANSIENT as exc:
+            raise _transient("the renewal could not be written to the audit chain", exc) from exc
         except audit.AuditError as exc:
             self.revoke(counted[0] if counted else f"the audit chain does not verify, so the run credential cannot be renewed: {exc}")
             return False
         return True
-
 
 def refused_since(entries: list[dict[str, Any]], run_ids: set[str], seq: int) -> int:
     """The refused calls and lookups of these run ids after chain entry `seq` that failure.counted counts.
@@ -238,7 +295,12 @@ class Renewer:
 
     def _loop(self) -> None:
         while not self._stop.wait(self.every.total_seconds()):
-            if not self.credential.renew():
+            try:
+                renewed = self.credential.renew()
+            except Exception as exc:  # noqa: BLE001 - renew retries what it can; nothing may end renewal in silence
+                self.credential.revoke(f"the renewal failed: {type(exc).__name__}: {exc}")
+                return
+            if not renewed:
                 return
 
     def __enter__(self) -> Renewer:
