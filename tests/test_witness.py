@@ -234,6 +234,16 @@ def test_a_call_start_and_its_call_entry_pair_by_run_id_into_one_window():
     assert (w.run_id, w.start_ns, w.end_ns, w.address) == ("r1", (T0 + 5) * NS, (T0 + 20) * NS, JUICE)
 
 
+def test_a_refused_call_closes_its_window_with_no_approved_address():
+    # run.execute records call_started, resolves the lab name into resolved_address and only then asks the gate again,
+    # so a refusal there leaves a `call` entry with status refused and an address the gate never approved. The window
+    # closes with no approved address, and any packet inside it is a violation.
+    [w] = witness.calls_from_chain([started(1, "r1", 5), call(2, "r1", 8, LURE, 1, "refused")])
+    assert (w.run_id, w.start_ns, w.end_ns, w.address) == ("r1", (T0 + 5) * NS, (T0 + 8) * NS, None)
+    [reason] = witness.judge(packets_of([at(6, eth(ipv4(KNIGHT, LURE)))]), [w], SERVICES, GATEWAYS)
+    assert f"sent to {LURE} but the running call was approved for no address" in reason
+
+
 def test_a_start_with_no_call_entry_stays_open_ended():
     [w] = witness.calls_from_chain([started(1, "r1", 5), call(2, "other", 7, LURE, None, "refused")])
     assert (w.run_id, w.start_ns, w.end_ns, w.address) == ("r1", (T0 + 5) * NS, None, None)

@@ -245,7 +245,9 @@ def chain_ns(text: str) -> int:
 
 def calls_from_chain(entries: Iterable[Mapping[str, object]]) -> list[Call]:
     """Each `call_started` entry paired with the `call` entry of the same run id into one window. A start whose call
-    never arrived stays open ended, with no approved address."""
+    never arrived stays open ended, with no approved address. A `call` entry with status refused closes its window
+    with no approved address too: the run loop resolves the lab name before it asks the gate a second time, so a
+    refused entry can carry a `resolved_address` the gate never approved."""
     calls: list[Call] = []
     open_by_run: dict[str, int] = {}
     for entry in entries:
@@ -259,7 +261,7 @@ def calls_from_chain(entries: Iterable[Mapping[str, object]]) -> list[Call]:
             calls.append(Call(run_id, chain_ns(str(entry["time"])), None, None))
         elif kind == "call" and run_id in open_by_run:
             at = open_by_run.pop(run_id)
-            address = data.get("resolved_address")
+            address = data.get("resolved_address") if data.get("status") != "refused" else None
             calls[at] = Call(run_id, calls[at].start_ns, chain_ns(str(entry["time"])), str(address) if address else None)
     return calls
 
