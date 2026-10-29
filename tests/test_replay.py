@@ -26,6 +26,7 @@ import yaml
 from opabin import needs_opa
 
 from knight import findings, profile
+from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
 from test_run import FakeDocker, docker, home, only_docker, verified, zap_findings  # noqa: F401 - fixtures
 
@@ -284,7 +285,7 @@ def test_the_replay_profile_is_one_port_verify_class_and_built_from_replay():
     finding = "F-" + "0" * 24
     argv = prof.argv({"finding": finding, "scheme": "https", "port": 8443}, {"target": "juice-shop.lab.test"})
     assert argv[:2] == ["replay", "--address"]
-    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--port") + 1] == "8443" and argv[argv.index("--sends") + 1] == "3"
+    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--port") + 1] == "8443" and argv[argv.index("--sends") + 1] == str(web.SENDS)
     # The method, path and Host header are slots only the harness fills, from the finding the call names.
     assert [argv[argv.index(f) + 1] for f in ("--host-header", "--method", "--path")] == ["{replay.host_header}", "{replay.method}", "{replay.path}"]
     assert prof.egress_port({"finding": finding, "scheme": "http", "port": 3000}) == 3000
