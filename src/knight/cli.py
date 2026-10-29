@@ -25,7 +25,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, osint, parse, passkey, plan, profile, records, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools
 from knight.output import terminal as t
 
 
@@ -879,6 +879,12 @@ def _doctor(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _opa_install(args: argparse.Namespace) -> int:
+    found = opa.install(Path(args.source) if args.source else None)
+    print(f"installed OPA {t(found.version)} at {t(found.path)}: {t(found.platform)} release asset {t(found.asset)}, SHA-256 {t(found.sha256)}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -1086,6 +1092,12 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--role", choices=doctor.ROLES, default="all",
                      help="the rows this session needs: lanes (the Docker daemon, the lab and the resolvers), re (knight-re) or all; the machine rows run in every role, and a row outside it reads not checked")
     doc.set_defaults(func=_doctor)
+
+    opa_cmd = sub.add_parser("opa", help="install the Open Policy Agent release the gate runs, checked by its SHA-256")
+    opa_sub = opa_cmd.add_subparsers(dest="action", required=True)
+    opa_install = opa_sub.add_parser("install", help=f"download OPA {opa.VERSION} for this machine from its GitHub release, or copy it from a file, into $KNIGHT_HOME/bin once its SHA-256 and version check")
+    opa_install.add_argument("--from", dest="source", help="a release binary already on this machine, instead of the download")
+    opa_install.set_defaults(func=_opa_install)
 
     lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")
     lab_sub = lab_cmd.add_subparsers(dest="action", required=True)

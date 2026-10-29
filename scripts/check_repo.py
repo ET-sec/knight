@@ -817,6 +817,61 @@ def _runs_docker(node: ast.AST) -> bool:
     return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and docker(node.elts[0])
 
 
+OPA_MODULE = "src/knight/opa.py"
+
+
+def check_opa_calls(errors: list[str]) -> None:
+    """Only src/knight/opa.py names the opa binary, so every OPA run is the installed, checked one (plan 1.2/3).
+
+    An argv built elsewhere, or a PATH lookup, would run whatever `opa` the shell finds, a build no hash vouches for.
+    This finds `which("opa")` and a list or tuple that starts with "opa" in every tracked src/knight module but opa.py;
+    the other modules build their commands with opa.argv.
+    """
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        if name == OPA_MODULE:
+            continue
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        for line in sorted({node.lineno for node in ast.walk(tree) if _runs_opa(node)}):
+            errors.append(f"{name}:{line}: runs the opa binary outside {OPA_MODULE}; build the command with opa.argv so only the installed, checked OPA runs")
+
+
+def _runs_opa(node: ast.AST) -> bool:
+    def opa(value: ast.AST) -> bool:
+        return isinstance(value, ast.Constant) and value.value == "opa"
+
+    if isinstance(node, ast.Call) and node.args and opa(node.args[0]):
+        func = node.func
+        return (isinstance(func, ast.Attribute) and func.attr == "which") or (isinstance(func, ast.Name) and func.id == "which")
+    return isinstance(node, (ast.List, ast.Tuple)) and bool(node.elts) and opa(node.elts[0])
+
+
+SETUP_OPA = "open-policy-agent/setup-opa@"
+
+
+def check_opa_versions(errors: list[str]) -> None:
+    """Every setup-opa step in a workflow installs the OPA version src/knight/opa.py pins (plan 1.2/3).
+
+    CI's tests run the OPA a workflow installs, so another version there tests a gate Knight never runs. VERSION is
+    read with facts.py's AST reader, since this job installs neither cryptography nor Knight, which opa.py imports.
+    """
+    try:
+        want = str(facts.python_constant(OPA_MODULE, "VERSION", ROOT))
+    except (OSError, facts.FactError) as exc:
+        errors.append(f"{OPA_MODULE}: cannot read VERSION: {exc}")
+        return
+    for path in under(ROOT / ".github/workflows", "*.y*ml"):
+        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        for job_name, job in (doc.get("jobs") or {}).items():
+            for step in (job or {}).get("steps") or []:
+                if not (isinstance(step, dict) and str(step.get("uses", "")).startswith(SETUP_OPA)):
+                    continue
+                got = (step.get("with") or {}).get("version")
+                if got is None:
+                    errors.append(f"{rel(path)}: job {job_name} installs OPA with setup-opa and no version, and {OPA_MODULE} VERSION is {want}")
+                elif str(got) != want:
+                    errors.append(f"{rel(path)}: job {job_name} installs OPA {got} with setup-opa, and {OPA_MODULE} VERSION is {want}")
+
+
 def check_container_logs(errors: list[str]) -> None:
     """Every container Knight starts keeps no Docker log, so tool output never lands under the daemon's data root (06-build-review).
 
@@ -1066,6 +1121,8 @@ def run(args: argparse.Namespace) -> int:
     check_workflows(errors)
     check_lab_list(errors)
     check_docker_calls(errors)
+    check_opa_calls(errors)
+    check_opa_versions(errors)
     check_container_logs(errors)
     check_evidence_paths(errors)
     check_quality_gates(errors)

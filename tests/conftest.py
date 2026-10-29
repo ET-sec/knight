@@ -39,6 +39,18 @@ skipif marker opts in with `KNIGHT_LAB_TESTS=1` or `KNIGHT_RE_TESTS=1`, as
 every live test's does. The CI lab job runs whole files in a live session,
 and their unit tests keep the test daemon and the halt stubs there too.
 
+Knight runs only the OPA it installed and checked by hash (src/knight/opa.py),
+so the tests do too. Once per session `_session_opa` looks at
+`KNIGHT_TEST_OPA` alone when it is set, or else at
+`~/.knight/bin/opa-<VERSION>` and then the `opa` on PATH, the only place the
+tests read PATH for OPA. The first whose SHA-256 is a release asset in
+opa.py's table and whose `version` matches is copied owner-only into a
+session folder, and `_installed_opa` points every test's `opa.path` at the
+copy, so opa.verified runs unchanged on it, whoever owns the original. A
+test that needs the binary is marked with tests/opabin.py `needs_opa`: it
+skips when none was found, and fails under `CI`. A test of where the binary
+lives asks for `real_opa_path`.
+
 Knight's DNS over HTTPS client, `knight.doh.https`, fails every test the
 same way, so no unit test sends a name, real or fake, to a public resolver:
 a test that needs answers passes a fakedns World's fetch, and a test of the
@@ -48,13 +60,16 @@ KNIGHT_LIVE_DNS=1, reach the real client, each through its own skipif
 marker.
 """
 
+import hashlib
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from knight import audit, container, daemons, doh, guard, mode, providers
+from knight import audit, container, daemons, doh, guard, mode, opa, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -66,6 +81,7 @@ REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_IDENTITY = container.Docker.identity
 REAL_HTTPS = doh.https
+REAL_OPA_PATH = opa.path
 TEST_DAEMON = daemons.Daemon("test", "unix:///knight-test/docker.sock")
 # What the test daemon says about itself: rootful, as Docker Desktop is, so exploit and capture class work is refused on it.
 TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test-daemon", "rootless": False, "version": "28.5.1"}
@@ -144,6 +160,71 @@ def _no_resolver_reached(request, monkeypatch):
 def unbuilt_editions_allowed(monkeypatch):
     """Lets a test read team or enterprise from a settings file. The edition rules keep their tests while the editions have no code (MODE-01)."""
     monkeypatch.setattr(mode, "BUILT", mode.MODES)
+
+
+def _opa_candidates() -> list[tuple[str, Path]]:
+    """Where a test session may take its OPA from, in order. `KNIGHT_TEST_OPA`, when set, is the only one."""
+    named = os.environ.get("KNIGHT_TEST_OPA")
+    if named:
+        return [("KNIGHT_TEST_OPA", Path(named))]
+    found = [("~/.knight/bin", Path.home() / ".knight" / "bin" / f"opa-{opa.VERSION}")]
+    on_path = shutil.which("opa")
+    if on_path:
+        found.append(("PATH", Path(on_path)))
+    return found
+
+
+@pytest.fixture(scope="session")
+def _session_opa(tmp_path_factory) -> tuple[Path | None, str]:
+    """An owner-only copy of the first release binary of opa.VERSION found, or None and why none was."""
+    why = []
+    for where, candidate in _opa_candidates():
+        try:
+            data = candidate.read_bytes()
+        except OSError as exc:
+            why.append(f"{where} {candidate}: {exc.strerror or exc}")
+            continue
+        sha = hashlib.sha256(data).hexdigest()
+        if opa.asset_for(sha) is None:
+            why.append(f"{where} {candidate}: SHA-256 {sha} is no OPA {opa.VERSION} release asset for {opa.platform_name()}")
+            continue
+        folder = tmp_path_factory.mktemp("opa-bin")
+        folder.chmod(0o700)
+        copy = folder / f"opa-{opa.VERSION}"
+        copy.write_bytes(data)
+        copy.chmod(0o700)
+        proc = subprocess.run([str(copy), "version"], capture_output=True, text=True, timeout=opa.VERSION_SECONDS, check=False, env={})
+        if f"Version: {opa.VERSION}" not in proc.stdout.splitlines():
+            why.append(f"{where} {candidate}: does not report Version: {opa.VERSION}")
+            continue
+        return copy, ""
+    return None, "; ".join(why) or "none found"
+
+
+@pytest.fixture(autouse=True)
+def _installed_opa(monkeypatch, _session_opa):
+    """Every test's installed OPA is the session's checked copy; with none, opa.path stays in the test's private home."""
+    copy, _ = _session_opa
+    if copy is not None:
+        monkeypatch.setattr(opa, "path", lambda: copy)
+
+
+@pytest.fixture
+def verified_opa(_session_opa) -> Path:
+    """The session's checked OPA, for a test marked tests/opabin.py `needs_opa`; skip without one, and fail under CI."""
+    copy, why = _session_opa
+    if copy is None:
+        message = f"no OPA {opa.VERSION} release binary for this session ({why}); set KNIGHT_TEST_OPA to one, or run knight opa install"
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
+    return copy
+
+
+@pytest.fixture
+def real_opa_path(monkeypatch):
+    """The real opa.path, under the test's private KNIGHT_HOME, for a test of where Knight installs and finds its OPA."""
+    monkeypatch.setattr(opa, "path", REAL_OPA_PATH)
 
 
 def _identity(rootless):

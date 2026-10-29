@@ -63,17 +63,18 @@ Read [how Knight decides](docs/how-knight-decides.md) for which choices are code
 
 ## Install
 
-Knight is not on the Python Package Index yet; it will be published there as `knightsec`, because `knight` is taken. From a clone, with Python 3.11<!--fact:python_min--> or later and Open Policy Agent on your path:
+Knight is not on the Python Package Index yet; it will be published there as `knightsec`, because `knight` is taken. From a clone, with Python 3.11<!--fact:python_min--> or later:
 
 ```sh
 pip install -e .
+knight opa install
 cp examples/scope/lab.yaml /tmp/lab.yaml
 knight scope keygen --private /tmp/operator.key --public /tmp/operator.pub
 knight scope sign /tmp/lab.yaml --key /tmp/operator.key
 knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/ok.json
 ```
 
-The last command prints `allow` (`/tmp/ok.json` is the call from the gate demo above). Change any value in `/tmp/lab.yaml` and it refuses, because the signature no longer matches. `knight` sets `signature_verified` only after the signature checks out, and ignores any value written in the file. Running a tool takes `knight run`, shown below.
+`knight opa install` downloads the Open Policy Agent (OPA) release the gate runs, 1.21.2<!--fact:opa_version-->, from its GitHub release, and keeps it owner-only in `~/.knight/bin` once its SHA-256 matches the one Knight pins for your platform; `--from FILE` installs a copy you already have, under the same check. Knight never runs an `opa` from your path, and every gate call checks the installed binary again first. The last command prints `allow` (`/tmp/ok.json` is the call from the gate demo above). Change any value in `/tmp/lab.yaml` and it refuses, because the signature no longer matches. `knight` sets `signature_verified` only after the signature checks out, and ignores any value written in the file. Running a tool takes `knight run`, shown below.
 
 An exploit class call also needs an approval for that exact call. With `/tmp/exploit.json` holding a Metasploit `check` call from the `infra` lane against `juice-shop.lab.test`, with its `args_sha256`:
 

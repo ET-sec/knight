@@ -17,7 +17,7 @@ The ground rules of [CONTRIBUTING.md](CONTRIBUTING.md#ground-rules-for-changes),
 
 ## Setup
 
-You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins. In a clone of your own, with a virtual environment of its own active, run from the repository root (a worktree skips these lines; see **Worktrees** below):
+You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins, for the policy checks below. Knight itself never runs an `opa` from your path: it runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by SHA-256 and version (`src/knight/opa.py`). The unit tests check a release binary the same way, from `KNIGHT_TEST_OPA`, then `~/.knight/bin`, then your path, so an agent puts `KNIGHT_TEST_OPA=<a release binary>` on every test command line and the tests never read `~/.knight`; a build from source, such as Homebrew's, matches no release hash. In a clone of your own, with a virtual environment of its own active, run from the repository root (a worktree skips these lines; see **Worktrees** below):
 
 ```sh
 pip install --require-hashes -r requirements-dev.txt
@@ -56,7 +56,7 @@ The unit test line runs on every core, so `-n auto` needs the dev extra installe
 
 ### Unit tests and live tests
 
-Unit tests reach no model, no Docker daemon and no resolver. [tests/conftest.py](tests/conftest.py) gives every test its own `KNIGHT_HOME` and replaces `providers.send`, `audit.sweep`, `audit.stop_containers`, `guard.drop_all` and `doh.https` with functions that fail the test. Fakes for the container backend and for name lookups are in `tests/fakebackend.py` and `tests/fakedns.py`.
+Unit tests reach no model, no Docker daemon and no resolver. [tests/conftest.py](tests/conftest.py) gives every test its own `KNIGHT_HOME` and replaces `providers.send`, `audit.sweep`, `audit.stop_containers`, `guard.drop_all` and `doh.https` with functions that fail the test. It also points `opa.path` at a checked, owner-only copy of the session's OPA release binary; a test that needs one is marked `needs_opa` from `tests/opabin.py`, which skips without one and fails under CI. Fakes for the container backend and for name lookups are in `tests/fakebackend.py` and `tests/fakedns.py`.
 
 Live tests skip unless their switch is set. A lab test opts in through its file's `live` marker, or a module `pytestmark`, whose reason contains the literal text `KNIGHT_LAB_TESTS=1` (`KNIGHT_RE_TESTS=1` for knight-re), as every existing marker does. `tests/conftest.py` `live_test` reads that text and lifts the daemon guards for that test alone, so a unit test in the same file keeps every guard, even in a live session. The `runsc` and browser tests skip through their own markers and keep every guard.
 

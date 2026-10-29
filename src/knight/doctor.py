@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -25,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from knight import approval, authorize, confine, daemons, doh, images, lab, passkey, tools
+from knight import opa as installed_opa
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -80,21 +80,27 @@ def python() -> Check:
 
 
 def opa() -> Check:
-    path = shutil.which("opa")
-    if path is None:
-        return Check("opa", FAIL, "Open Policy Agent (`opa`) is not on PATH; the gate cannot run")
-    proc = _run([path, "version"])
-    first = proc.stdout.splitlines()[0] if proc and proc.stdout else "version unknown"
-    return Check("opa", OK, first.replace("Version: ", "v"))
+    """The OPA binary the gate runs: the one `knight opa install` put under the Knight home, checked by hash and version.
+
+    Doctor reads it and runs its `version` once, as every gate call's own check does; it never installs one, never
+    runs an `opa` from PATH, and writes nothing.
+    """
+    try:
+        found = installed_opa.verified()
+    except installed_opa.OpaError as exc:
+        return Check("opa", FAIL, f"{exc}; the gate cannot run")
+    return Check("opa", OK, f"v{found.version} at {found.path}, {found.platform} release asset {found.asset}, "
+                            f"SHA-256 {found.sha256}; the gate reads {repo_root()}")
 
 
 def gate_tests(root: Path | None = None) -> Check:
-    """Run the gate's own tests against the real catalog, so a broken policy is caught here."""
-    path = shutil.which("opa")
-    if path is None:
-        return Check("gate tests", FAIL, "skipped: no opa")
+    """Run the gate's own tests against the real catalog with the installed OPA, so a broken policy is caught here."""
     root = root or repo_root()
-    proc = _run([path, "test", str(root / "policy"), str(root / "catalog"), str(root / "examples" / "scope")], 120)
+    try:
+        argv = installed_opa.argv("test", str(root / "policy"), str(root / "catalog"), str(root / "examples" / "scope"))
+    except installed_opa.OpaError as exc:
+        return Check("gate tests", FAIL, f"skipped: {exc}")
+    proc = _run(argv, 120, env={})
     if proc is None:
         return Check("gate tests", FAIL, "opa test did not finish")
     last = (proc.stdout.strip().splitlines() or ["no output"])[-1]

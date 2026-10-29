@@ -271,8 +271,11 @@ facts:
     format: version
     source: {file: lab/compose.yaml, regex: 'juice-shop:v(\S+)@'}
   opa_version:
+    # The OPA release Knight installs and runs (src/knight/opa.py); CI's setup-opa steps install the same one.
     format: version
-    source: {file: .github/workflows/ci.yml, regex: '^\s+version: (\d+\.\d+\.\d+)$'}
+    source: {python: src/knight/opa.py, name: VERSION}
+    copies:
+      - {file: .github/workflows/ci.yml, regex: '^\s+version: (\d+\.\d+\.\d+)$'}
   gitleaks_version:
     format: version
     source: {file: .github/workflows/ci.yml, regex: '^\s+VERSION: (\S+)$'}

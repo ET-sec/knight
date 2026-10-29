@@ -31,12 +31,16 @@ Before you push, run what CI runs:
 
 ```sh
 opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null && opa test policy catalog examples/scope
+opa check --strict policy catalog examples/scope tests/property/gate_batch.rego
+PYTHONPATH=src python -m pytest -q
 python3 scripts/check_repo.py
 ruff check .
 mypy
 semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --error --disable-nosem --config scripts/semgrep/knight.yml --exclude scripts/semgrep .
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
+
+The `opa` lines run the Open Policy Agent (OPA) on your path, release 1.21.2<!--fact:opa_version--> as CI installs it. Knight itself runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by its SHA-256 and version before every run (`src/knight/opa.py`). The unit tests run that same check on a copy of the first release binary they find through `KNIGHT_TEST_OPA`, `~/.knight/bin` or your path; a source build, such as Homebrew's, matches no release hash, so set `KNIGHT_TEST_OPA` to a downloaded release or run `knight opa install`. Without one, the tests that run the gate skip, and in CI they fail.
 
 `ruff check .` checks the rules `[tool.ruff.lint]` in `pyproject.toml` names, with the ruff version `requirements-dev.txt` pins, as the `policy` job does.
 

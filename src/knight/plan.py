@@ -50,7 +50,7 @@ from typing import Any, Callable
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import addresses, audit, authorize, decision, gate, graph, paths, profile, run, scope
+from knight import addresses, audit, authorize, decision, gate, graph, opa, paths, profile, run, scope
 from knight.gate import repo_root
 
 FORMAT = "knight-plan/1"
@@ -788,6 +788,7 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
     instead of producing a plan whose jobs the gate would refuse. In `letter`
     mode the harness checks each target's owner proof first, as the run loop
     will, so a target whose owner has not agreed stops planning with that reason.
+    The record also names the OPA binary that answered (opa.identity).
     """
     prover = prover or authorize.Prover()
     needs: list[int] = []
@@ -811,7 +812,12 @@ def preflight(doc: dict[str, Any], verified: dict[str, Any], prover: authorize.P
                 refused_advisor.append({"n": c["proposal"], "key": c["key"], "reasons": list(decision.reasons)})
                 continue
             raise PlanError(f"the gate refuses candidate {c['key']}, so the planner and the gate disagree and no plan is made: {'; '.join(decision.reasons)}")
-    return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"]) - len(needs), "needs_signature": needs}
+    try:
+        # The OPA binary that ran the gate, by version, platform and SHA-256, beside the policy it ran.
+        binary = opa.identity()
+    except opa.OpaError as exc:
+        raise PlanError(f"the gate's OPA cannot be named: {exc}") from exc
+    return {"policy_sha256": policy_sha256(), "candidates_allowed": len(doc["candidates"]) - len(needs), "needs_signature": needs, "opa": binary}
 
 
 def write(doc: dict[str, Any]) -> Path:

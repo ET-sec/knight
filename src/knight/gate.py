@@ -2,6 +2,8 @@
 
 The gate is the OPA policy in `policy/`. This module hands it the verified
 scope and the call, and returns its answer. It never decides anything itself.
+OPA itself is the binary Knight installed and checked by hash (opa.py),
+never one found on PATH.
 """
 
 from __future__ import annotations
@@ -9,14 +11,13 @@ from __future__ import annotations
 import importlib.util
 import ipaddress
 import json
-import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from knight.scope import ScopeError
+from knight import opa
 
 # The only files the gate loads, relative to its root. Loading a whole folder would let one planted rule file in the
 # gate's package change every decision, so each file is named here and must be one git tracks.
@@ -46,12 +47,34 @@ def is_ip_literal(value: str) -> bool:
     return True
 
 
-def repo_root() -> Path:
-    """Where the gate, catalog, profiles, guard and lab live: bundled in an installed package, or the source tree."""
-    bundled = Path(__file__).resolve().parent / "_resources"
+def _root_for(module: Path) -> Path:
+    """Where the gate, catalog, profiles, guard and lab live for the module at `module`.
+
+    A source checkout wins: its top holds `.git` (a file in a worktree, so it is only checked to exist) and
+    policy/gate.rego. A bundle an old build left in src/knight/_resources, which .gitignore hides, would otherwise
+    hand the checkout a stale gate. Outside a checkout an installed package reads its bundle, built by setup.py.
+    """
+    source = module.resolve().parents[2]
+    if (source / ".git").exists() and (source / "policy" / "gate.rego").exists():
+        return source
+    bundled = module.resolve().parent / "_resources"
     if bundled.is_dir():
         return bundled
-    return Path(__file__).resolve().parents[2]
+    return source
+
+
+def repo_root() -> Path:
+    """Where the gate, catalog, profiles, guard and lab live: the source checkout, or an installed package's bundle."""
+    return _root_for(Path(__file__))
+
+
+def _installed_bundle(root: Path) -> bool:
+    """Whether `root` is this installed package's own bundle, the one root the tracked check cannot run on.
+
+    Only a bundle that repo_root() itself picks counts, so a stale one inside a checkout is checked like any other.
+    """
+    bundled = Path(__file__).resolve().parent / "_resources"
+    return root.resolve() == bundled and not bundled.is_symlink() and repo_root() == bundled
 
 
 def _untracked(root: Path) -> str | None:
@@ -78,14 +101,14 @@ def _untracked(root: Path) -> str | None:
 
 
 def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None) -> Decision:
-    """Run the gate for one call. Any failure to get an answer is a refusal."""
-    opa = shutil.which("opa")
-    if opa is None:
-        raise ScopeError("Open Policy Agent (`opa`) is not on PATH")
+    """Run the gate for one call. Any failure to get an answer is a refusal.
+
+    With no checked OPA installed this raises opa.OpaError, a ScopeError, as every caller already handles.
+    """
     root = root or repo_root()
     # An installed package's bundle, built by setup.py, has no git, so only the named-file loading guards it there.
     # Every other root, a temporary one a test passes included, must pass the tracked check or the call is refused.
-    if root.resolve() != Path(__file__).resolve().parent / "_resources":
+    if not _installed_bundle(root):
         refusal = _untracked(root)
         if refusal is not None:
             return Decision(False, [refusal])
@@ -96,13 +119,13 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
         input_file.write_text(json.dumps(call), encoding="utf-8")
         loads = [arg for rel in RULE_FILES for arg in ("-d", str(root / rel))]
         proc = subprocess.run(
-            [
-                opa, "eval", "--format", "json",
+            opa.argv(
+                "eval", "--format", "json",
                 *loads,
                 "-d", str(data_file),
                 "-i", str(input_file),
                 "data.knight.gate",
-            ],
+            ),
             capture_output=True,
             text=True,
             timeout=30,

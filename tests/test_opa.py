@@ -1,0 +1,316 @@
+"""Knight runs only the OPA it installed under $KNIGHT_HOME/bin and checked by hash (src/knight/opa.py).
+
+The binaries here are small shell scripts that answer `version` like OPA
+does. Each test pins its script's SHA-256 in a patched table, so the checks
+run unchanged without the real release; the last tests run the real binary
+tests/conftest.py checked and copied for the session. No test reaches the
+network: the download path runs on a patched fetch.
+"""
+
+import hashlib
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+import opabin
+import pytest
+
+from knight import cli, opa
+
+
+@pytest.fixture(autouse=True)
+def _fresh_checks():
+    # Every test starts with no binary checked, so one test's cached result never answers another's.
+    opa.forget()
+    yield
+    opa.forget()
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch, real_opa_path):
+    home = tmp_path / "home"
+    monkeypatch.setenv("KNIGHT_HOME", str(home))
+    return home
+
+
+def script(version="1.21.2", log=None):
+    """A stand-in binary: it answers `version` as OPA does, and with `log` notes each run in that file."""
+    note = f"echo run >> '{log}'\n" if log else ""
+    return f"#!/bin/sh\n{note}if [ \"$1\" = version ]; then echo 'Version: {version}'; echo 'Go Version: go1.25'; fi\n".encode()
+
+
+def pin(monkeypatch, *datas):
+    """Put each stand-in's SHA-256 in the table for this machine, as a release asset."""
+    table = {f"opa_test_{i}": hashlib.sha256(d).hexdigest() for i, d in enumerate(datas)}
+    monkeypatch.setattr(opa, "SHA256", {opa.platform_key(): table})
+
+
+def installed(home, data, mode=0o700, folder_mode=0o700):
+    """Write `data` where Knight looks for its OPA, owner-only unless told otherwise."""
+    folder = home / "bin"
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(folder_mode)
+    path = folder / f"opa-{opa.VERSION}"
+    path.write_bytes(data)
+    path.chmod(mode)
+    return path
+
+
+# Each test below failed before its fix: knight.opa did not exist, so no check, no install and no download existed.
+
+
+def test_the_installed_binary_lives_under_knight_home(home):
+    assert opa.path() == home / "bin" / f"opa-{opa.VERSION}"
+
+
+def test_a_checked_binary_is_the_one_every_opa_command_runs(home, monkeypatch):
+    data = script()
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    found = opa.verified()
+    assert (found.path, found.version, found.asset, found.sha256) == (path, opa.VERSION, "opa_test_0", hashlib.sha256(data).hexdigest())
+    assert found.platform == "_".join(opa.platform_key())
+    assert opa.argv("eval", "x") == [str(path), "eval", "x"]
+    assert opa.identity() == {"version": opa.VERSION, "platform": found.platform, "sha256": found.sha256}
+
+
+def test_no_installed_binary_is_a_refusal_that_names_the_install(home):
+    with pytest.raises(opa.OpaError, match="knight opa install"):
+        opa.argv("eval")
+    assert not (home / "bin").exists()  # checking never creates anything
+
+
+def test_a_binary_whose_hash_is_not_in_the_table_is_refused(home, monkeypatch):
+    pin(monkeypatch, b"another binary")
+    installed(home, script())
+    with pytest.raises(opa.OpaError, match="SHA-256"):
+        opa.verified()
+
+
+def test_a_binary_that_reports_another_version_is_refused(home, monkeypatch):
+    data = script(version="1.20.0")
+    pin(monkeypatch, data)
+    installed(home, data)
+    with pytest.raises(opa.OpaError, match="Version: 1.21.2"):
+        opa.verified()
+
+
+@pytest.mark.parametrize("mode", [0o720, 0o702, 0o722])
+def test_a_binary_others_can_write_is_refused(home, monkeypatch, mode):
+    data = script()
+    pin(monkeypatch, data)
+    installed(home, data, mode=mode)
+    with pytest.raises(opa.OpaError, match="writable"):
+        opa.verified()
+
+
+def test_a_symlinked_binary_is_refused(home, monkeypatch, tmp_path):
+    data = script()
+    pin(monkeypatch, data)
+    real = installed(tmp_path / "elsewhere", data)
+    (home / "bin").mkdir(parents=True, mode=0o700)
+    opa.path().symlink_to(real)
+    with pytest.raises(opa.OpaError, match="symbolic link"):
+        opa.verified()
+
+
+def test_a_binary_that_is_not_a_regular_file_is_refused(home, monkeypatch):
+    pin(monkeypatch, script())
+    (home / "bin").mkdir(parents=True, mode=0o700)
+    opa.path().mkdir(mode=0o700)
+    with pytest.raises(opa.OpaError, match="regular file"):
+        opa.verified()
+
+
+def test_a_symlinked_bin_folder_is_refused(home, monkeypatch, tmp_path):
+    data = script()
+    pin(monkeypatch, data)
+    real = installed(tmp_path / "elsewhere", data).parent
+    home.mkdir(mode=0o700)
+    (home / "bin").symlink_to(real)
+    with pytest.raises(opa.OpaError, match="symbolic link"):
+        opa.verified()
+
+
+@pytest.mark.parametrize("folder_mode", [0o770, 0o707, 0o730])
+def test_a_bin_folder_others_can_write_is_refused(home, monkeypatch, folder_mode):
+    data = script()
+    pin(monkeypatch, data)
+    installed(home, data, folder_mode=folder_mode)
+    with pytest.raises(opa.OpaError, match="writable"):
+        opa.verified()
+
+
+def test_a_bin_path_that_is_not_a_folder_is_refused(home, monkeypatch):
+    pin(monkeypatch, script())
+    home.mkdir(mode=0o700)
+    (home / "bin").write_text("not a folder")
+    with pytest.raises(opa.OpaError, match="not a folder"):
+        opa.verified()
+
+
+def test_the_binary_is_checked_again_after_it_changes(home, monkeypatch, tmp_path):
+    log = tmp_path / "runs.log"
+    data = script(log=log)
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    opa.verified()
+    opa.argv("eval")
+    assert log.read_text().splitlines() == ["run"]  # checked once, then the stat matches the cached check
+    path.chmod(0o700)
+    path.write_bytes(data + b"# changed\n")
+    with pytest.raises(opa.OpaError, match="SHA-256"):
+        opa.argv("eval")
+    path.write_bytes(data)  # the same bytes again, at a new change time: checked again from the start
+    opa.argv("eval")
+    assert log.read_text().splitlines() == ["run", "run"]
+
+
+def test_every_version_run_has_an_empty_environment_and_a_timeout(home, monkeypatch):
+    data = script()
+    pin(monkeypatch, data)
+    installed(home, data)
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append(kwargs)
+        return subprocess.CompletedProcess(argv, 0, "Version: 1.21.2\n", "")
+
+    monkeypatch.setattr(opa.subprocess, "run", run)
+    opa.verified()
+    assert seen and all(k["env"] == {} and k["timeout"] > 0 and k.get("shell") is not True for k in seen)
+
+
+@pytest.mark.parametrize(("machine", "name"), [("x86_64", "amd64"), ("AMD64", "amd64"), ("aarch64", "arm64"), ("arm64", "arm64")])
+def test_the_machine_name_is_the_release_name(monkeypatch, machine, name):
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    assert opa.platform_key() == (sys.platform, name)
+
+
+def test_a_platform_with_no_release_in_the_table_is_refused(home, monkeypatch):
+    monkeypatch.setattr(platform, "machine", lambda: "riscv64")
+    with pytest.raises(opa.OpaError, match="riscv64"):
+        opa.install()
+
+
+def test_the_table_holds_every_release_asset_of_the_pinned_version():
+    assets = {asset for table in opa.SHA256.values() for asset in table}
+    assert assets == {f"opa_{name}" for name in ("darwin_amd64", "darwin_arm64", "darwin_arm64_static", "linux_amd64",
+                                                 "linux_amd64_static", "linux_arm64", "linux_arm64_static")}
+    assert all(len(h) == 64 and int(h, 16) >= 0 for table in opa.SHA256.values() for h in table.values())
+
+
+def test_install_copies_a_release_binary_owner_only(home, monkeypatch, tmp_path):
+    data = script()
+    pin(monkeypatch, data)
+    source = tmp_path / "opa"
+    source.write_bytes(data)
+    source.chmod(0o777)
+    found = opa.install(source)
+    path = opa.path()
+    assert found.path == path and path.read_bytes() == data
+    assert (path.stat().st_mode & 0o777) in (0o500, 0o700)
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert opa.verified() == found
+
+
+def test_install_replaces_an_older_install(home, monkeypatch, tmp_path):
+    old, new = script(log=tmp_path / "old.log"), script()
+    pin(monkeypatch, old, new)
+    installed(home, old, mode=0o500)
+    source = tmp_path / "opa"
+    source.write_bytes(new)
+    assert opa.install(source).sha256 == hashlib.sha256(new).hexdigest()
+    assert opa.path().read_bytes() == new
+
+
+@pytest.mark.parametrize(("data", "pinned", "why"), [
+    (script(), b"the real release", "SHA-256"),
+    (script(version="1.20.0"), None, "Version: 1.21.2"),
+])
+def test_install_refuses_a_binary_that_fails_the_hash_or_the_version(home, monkeypatch, tmp_path, data, pinned, why):
+    pin(monkeypatch, pinned if pinned is not None else data)
+    source = tmp_path / "opa"
+    source.write_bytes(data)
+    with pytest.raises(opa.OpaError, match=why):
+        opa.install(source)
+    assert not (home / "bin").exists() or list((home / "bin").iterdir()) == []  # no copy and no temporary file left
+
+
+def test_install_refuses_a_loose_bin_folder_and_writes_nothing(home, monkeypatch, tmp_path):
+    data = script()
+    pin(monkeypatch, data)
+    (home / "bin").mkdir(parents=True)
+    (home / "bin").chmod(0o777)
+    source = tmp_path / "opa"
+    source.write_bytes(data)
+    with pytest.raises(opa.OpaError, match="writable"):
+        opa.install(source)
+    assert list((home / "bin").iterdir()) == []
+
+
+def test_install_downloads_the_release_asset_and_checks_it_before_writing(home, monkeypatch):
+    data = script()
+    asset = opa.download_asset()
+    monkeypatch.setattr(opa, "SHA256", {opa.platform_key(): {asset: hashlib.sha256(data).hexdigest()}})
+    fetched = []
+    monkeypatch.setattr(opa, "_fetch", lambda url: fetched.append(url) or data)
+    found = opa.install()
+    assert fetched == [f"https://github.com/open-policy-agent/opa/releases/download/v{opa.VERSION}/{asset}"]
+    assert found.asset == asset and opa.path().read_bytes() == data
+
+
+def test_a_download_that_fails_the_hash_writes_nothing(home, monkeypatch):
+    asset = opa.download_asset()
+    monkeypatch.setattr(opa, "SHA256", {opa.platform_key(): {asset: hashlib.sha256(b"the release").hexdigest()}})
+    monkeypatch.setattr(opa, "_fetch", lambda url: b"something else")
+    with pytest.raises(opa.OpaError, match="SHA-256"):
+        opa.install()
+    assert not opa.path().exists()
+
+
+def test_the_download_verifies_tls_and_has_a_timeout(monkeypatch):
+    seen = {}
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, n):
+            return b"bytes"
+
+    def urlopen(url, timeout=None, context=None):
+        seen.update(url=url, timeout=timeout, context=context)
+        return Reply()
+
+    monkeypatch.setattr(opa.urllib.request, "urlopen", urlopen)
+    assert opa._fetch("https://github.com/open-policy-agent/opa/releases/download/v1.21.2/opa_linux_amd64") == b"bytes"
+    assert seen["timeout"] and seen["timeout"] > 0
+    assert seen["context"].verify_mode == opa.ssl.CERT_REQUIRED and seen["context"].check_hostname is True
+
+
+def test_knight_opa_install_from_a_file(home, monkeypatch, tmp_path, capsys):
+    data = script()
+    pin(monkeypatch, data)
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    good.write_bytes(data)
+    bad.write_bytes(b"not opa")
+    assert cli.main(["opa", "install", "--from", str(bad)]) == 2
+    assert "SHA-256" in capsys.readouterr().err and not opa.path().exists()
+    assert cli.main(["opa", "install", "--from", str(good)]) == 0
+    out = capsys.readouterr().out
+    assert str(opa.path()) in out and hashlib.sha256(data).hexdigest() in out
+
+
+@opabin.needs_opa
+def test_the_session_binary_is_a_release_binary_of_the_pinned_version():
+    found = opa.verified()
+    assert found.version == opa.VERSION
+    assert opa.SHA256[opa.platform_key()][found.asset] == found.sha256
+    assert os.stat(found.path).st_mode & 0o022 == 0
+    assert Path(opa.argv("version")[0]) == found.path

@@ -1,12 +1,14 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from opabin import needs_opa
 
-from knight import approval, authorize, cli, doctor, lab
+from knight import approval, authorize, cli, doctor, gate, lab, opa
 
 
 def proc(stdout="", returncode=0):
@@ -19,29 +21,58 @@ def home(tmp_path, monkeypatch):
     return tmp_path / "home"
 
 
-def test_missing_opa_fails(monkeypatch):
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
-    assert doctor.opa().status == doctor.FAIL
+# --- the OPA doctor reports: the installed, checked binary, never one on PATH -------------------
+# Each test below failed before its fix: doctor ran the `opa` on PATH and reported only its version.
+
+
+def test_doctor_never_runs_an_opa_on_path_and_installs_nothing(tmp_path, monkeypatch, real_opa_path, home):
+    marker = tmp_path / "ran"
+    fake = tmp_path / "path" / "opa"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\ntouch '{marker}'\necho 'Version: 1.21.2'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    check = doctor.opa()
+    assert check.status == doctor.FAIL and "knight opa install" in check.detail
     assert doctor.gate_tests().status == doctor.FAIL
+    assert not marker.exists()
+    assert not home.exists()  # doctor is read-only: it neither installs OPA nor makes the folder for it
 
 
-def test_gate_tests_report_the_summary(monkeypatch):
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/opa")
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("PASS: 121/121\n"))
+@needs_opa
+def test_doctor_reports_the_installed_opa_and_the_root_the_gate_reads():
+    found = opa.verified()
+    check = doctor.opa()
+    assert check.status == doctor.OK
+    for part in (str(found.path), f"v{opa.VERSION}", found.platform, found.asset, found.sha256, str(gate.repo_root())):
+        assert part in check.detail
+
+
+def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch):
+    runs = []
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+
+    def run(argv, timeout=30, env=None):
+        runs.append((argv, env))
+        return proc("PASS: 121/121\n")
+
+    monkeypatch.setattr(doctor, "_run", run)
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.OK, "PASS: 121/121")
+    root = gate.repo_root()
+    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy"), str(root / "catalog"), str(root / "examples" / "scope")], {})]
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("FAIL: 1/121\n", 1))
     assert doctor.gate_tests().status == doctor.FAIL
 
 
 def test_docker_daemon_down_fails(monkeypatch):
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("", 1))
     assert doctor.docker().status == doctor.FAIL
     assert doctor.rootless().status == doctor.FAIL
 
 
 def test_docker_missing_fails(monkeypatch):
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: None)
+    monkeypatch.setattr(shutil, "which", lambda name: None)
     assert doctor.docker().status == doctor.FAIL
     assert doctor.rootless().status == doctor.FAIL
 
@@ -58,7 +89,7 @@ def test_docker_missing_fails(monkeypatch):
 def test_rootless_detection(monkeypatch, options, status):
     # Doctor reads the whole docker info reply, as each call's identity does, through the one parser both share.
     asked = []
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: asked.append(argv) or proc(json.dumps({"ID": "x", "SecurityOptions": options})))
     assert doctor.rootless().status == status
     assert asked == [["/bin/docker", "--host", "unix:///knight-test/docker.sock", "info", "--format", "{{json .}}"]]
@@ -66,7 +97,7 @@ def test_rootless_detection(monkeypatch, options, status):
 
 def test_a_docker_info_reply_that_is_not_json_fails_the_rootless_row(monkeypatch):
     # json.loads raised out of doctor, so one garbled reply ended the whole report with a traceback.
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("Client: Docker Engine"))
     assert doctor.rootless() == doctor.Check("rootless runtime", doctor.FAIL, "the Docker daemon's reply to docker info is not JSON")
 
@@ -84,7 +115,7 @@ def test_a_lanes_daemon_older_than_moby_26_fails(monkeypatch, version, status):
     # The lab's internal network keeps a tool from forwarding DNS out through the daemon only since the
     # CVE-2024-29018 fix, so an older engine fails; a version doctor cannot read fails too. A newer one only warns
     # here because no [docker] table pins it.
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", info(version))
     check = doctor.docker()
     assert check.status == status, check
@@ -96,7 +127,7 @@ def test_without_a_docker_table_doctor_warns_and_names_the_daemon_calls_use(monk
     # A first run needs no settings file (decision 0006 wants a report in about 15 minutes), so calls still run on
     # the docker command line's current context, pinned once per call; doctor says which daemon that is and how to
     # pin it, so every shell reaches the same one.
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", info("28.5.1"))
     check = doctor.docker()
     assert check.status == doctor.WARN
@@ -115,7 +146,7 @@ def test_podman_is_not_failed_as_an_old_docker_engine(monkeypatch, home):
     # Podman, decision 0007's rootless default, answers docker info with its own version, so the Moby floor read 5.2.2
     # as Docker Engine 5 and failed doctor with "needs Docker Engine 26", which no upgrade of Podman can satisfy.
     # Calls by address run there; only lab names are refused, so doctor warns and says why in those words.
-    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/docker")
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/docker")
     monkeypatch.setattr(doctor, "_run", info("5.2.2"))
     home.mkdir(parents=True, exist_ok=True)
     (home / "knight.toml").write_text('[docker]\ncontext = "test"\n')

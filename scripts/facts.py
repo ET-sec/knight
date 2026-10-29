@@ -108,8 +108,9 @@ def _literal(node: ast.AST, file: str, name: str):
     raise FactError(f"{file}: {name} is not a constant facts.py can read")
 
 
-def python_constant(file: str, name: str):
-    tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
+def python_constant(file: str, name: str, root: Path | None = None):
+    """The module-level constant `name` in `file`, relative to `root` (default this repository), read without importing it."""
+    tree = ast.parse(((root or ROOT) / file).read_text(encoding="utf-8"))
     found = []
     for node in tree.body:
         targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []

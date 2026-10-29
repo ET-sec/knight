@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -180,7 +179,8 @@ def test_opa_runs_with_an_empty_environment(tmp_path, monkeypatch):
     fake.parent.mkdir()
     fake.write_text(f"#!/bin/sh\n/usr/bin/env > '{seen}'\nexit 1\n")
     fake.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    # The gate runs only the installed OPA, so the stand-in takes its place there (src/knight/opa.py).
+    monkeypatch.setattr(gate.opa, "argv", lambda *a: [str(fake), *a])
     monkeypatch.setenv("KNIGHT_TEST_MARKER", "planted-value")
     decision = gate.ask(ALLOWED, {})
     assert not decision.allow
