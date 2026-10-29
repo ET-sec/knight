@@ -1006,9 +1006,13 @@ def test_the_property_suite_reads_the_tracked_gate() -> None:
     assert gate.repo_root() == ROOT
     git = shutil.which("git")
     assert git is not None
+    # Only rule and data files count: a .DS_Store or an editor's swap file, which neither git nor the gate reads,
+    # does not make the suite read anything other than the tracked gate.
+    rule_or_data = (".rego", ".json", ".yaml", ".yml")
     for folder in ("policy", "catalog"):
         listed = subprocess.run([git, "ls-files", "-z", folder], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-        tracked = {f for f in listed.split("\0") if f}
-        on_disk = {p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob("*") if p.is_file()}
-        assert on_disk == tracked, f"{folder}/ holds files git does not track: {sorted(on_disk - tracked)}"
+        tracked = {f for f in listed.split("\0") if f.endswith(rule_or_data)}
+        on_disk = {p.relative_to(ROOT).as_posix() for p in (ROOT / folder).rglob("*")
+                   if p.is_file() and p.name.endswith(rule_or_data)}
+        assert on_disk == tracked, f"{folder}/ holds rule or data files git does not track: {sorted(on_disk - tracked)}"
     assert (ROOT / "policy" / "gate.rego") == GATE
