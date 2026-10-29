@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from knight import approval, authorize, confine, daemons, doh, images, lab, passkey, tools
+from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, tools
 from knight import opa as installed_opa
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
@@ -101,6 +101,11 @@ def gate_tests(root: Path | None = None) -> Check:
     refusal = colon_refusal(root)
     if refusal is not None:
         return Check("gate tests", FAIL, refusal)
+    # The same tracked check gate.ask runs, so doctor never reports ok for a root where every call is refused.
+    if not gate._installed_bundle(root):
+        refusal = gate._untracked(root)
+        if refusal is not None:
+            return Check("gate tests", FAIL, refusal)
     # The tests live in policy/. The catalog goes in by its named file from gate.RULE_FILES, so a file planted
     # beside it, a test included, never runs here.
     catalog = [str(root / rel) for rel in RULE_FILES if rel.startswith("catalog/")]

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import gitrepo
 import pytest
 from opabin import needs_opa
 
@@ -65,18 +66,46 @@ def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch)
     assert doctor.gate_tests().status == doctor.FAIL
 
 
+REPO = Path(__file__).resolve().parents[1]
+GIT_ENV = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+
+
+def gate_root(root, git=True):
+    """A copy of the tracked policy, catalog, example scope and scripts/tracked.py under `root`; with `git`, all staged."""
+    listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", "policy", "catalog", "examples/scope",
+                             "scripts/tracked.py"], capture_output=True, text=True, timeout=60, check=True, env=GIT_ENV)
+    names = [n for n in listed.stdout.split("\0") if n]
+    for rel in names:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, root / rel)
+    if git:
+        gitrepo.init(root)
+        gitrepo.stage(root, *names)
+    return root
+
+
 def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatch):
     # doctor passed the whole catalog folder to opa test, so a planted catalog/zz_test.rego ran on every doctor run.
-    (tmp_path / "catalog").mkdir()
-    (tmp_path / "catalog" / "tools.yaml").write_text("tools: {}\n")
-    (tmp_path / "catalog" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if true\n")
+    root = gate_root(tmp_path / "repo")
+    (root / "catalog" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if true\n")
     runs = []
     monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None, cwd=None: runs.append(argv) or proc("PASS: 1/1\n"))
-    doctor.gate_tests(tmp_path)
-    assert runs and str(tmp_path / "catalog") not in runs[0]
-    assert str(tmp_path / "catalog" / "tools.yaml") in runs[0]
+    doctor.gate_tests(root)
+    assert runs and str(root / "catalog") not in runs[0]
+    assert str(root / "catalog" / "tools.yaml") in runs[0]
     assert not any("zz_test" in arg for arg in runs[0])
+
+
+def test_gate_tests_fail_on_a_root_the_gate_refuses_as_untracked(tmp_path, monkeypatch):
+    # doctor ran the gate tests on a root git cannot list, and reported ok where every gate.ask call is refused.
+    root = gate_root(tmp_path / "plain", git=False)
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: pytest.fail(f"OPA ran on a root the gate refuses: {argv!r}"))
+    check = doctor.gate_tests(root)
+    assert check.status == doctor.FAIL
+    assert check.detail == gate._untracked(root)
+    assert "cannot check" in check.detail and str(root) in check.detail
 
 
 def test_gate_tests_refuse_a_root_with_a_colon_and_run_opa_in_a_private_folder(tmp_path, monkeypatch):
