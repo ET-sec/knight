@@ -436,17 +436,22 @@ def test_an_unknown_role_is_refused(capsys):
     assert "invalid choice: 'web'" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("verdict", "status", "phrase"), [
-    (True, doctor.OK, "is encrypted"),
-    (False, doctor.WARN, "is not encrypted"),
-    (None, doctor.WARN, "cannot tell whether"),
+@pytest.mark.parametrize(("platform", "verdict", "status", "phrase"), [
+    ("linux", True, doctor.OK, "is encrypted"),
+    # A false verdict states only what the probe ruled out: LUKS on Linux, FileVault on macOS. A home on ext4 with fscrypt
+    # is encrypted at the file level and leaves the block device plain, so the row never says "is not encrypted".
+    ("linux", False, doctor.WARN, "no LUKS volume under /:"),
+    ("darwin", False, doctor.WARN, "FileVault is off on /:"),
+    ("linux", None, doctor.WARN, "cannot tell whether"),
 ])
-def test_doctor_warns_without_disk_encryption(home, monkeypatch, verdict, status, phrase):
+def test_doctor_warns_without_disk_encryption(home, monkeypatch, platform, verdict, status, phrase):
     """DATA-06: evidence under KNIGHT_HOME is plaintext, so the row reads ok only when the volume holding it is confirmed encrypted."""
+    monkeypatch.setattr(doctor.sys, "platform", platform)
     monkeypatch.setattr(doctor, "volume_encryption", lambda path: (Path("/"), verdict))
     row = doctor.disk_encryption()
     assert row.name == "disk encryption" and row.status == status, row
     assert phrase in row.detail and str(home) in row.detail, row
+    assert "is not encrypted" not in row.detail, row
     if verdict is not True:
         assert "plaintext at rest until slice 2.1" in row.detail and "encrypted disk" in row.detail, row
     # The row sits in the machine group, so every role runs it.

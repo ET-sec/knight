@@ -338,7 +338,13 @@ def disk_encryption() -> Check:
     if encrypted is True:
         return Check("disk encryption", OK, f"{mount}, which holds {home}, is encrypted")
     if encrypted is False:
-        return Check("disk encryption", WARN, f"{mount} is not encrypted: {plaintext}")
+        # The probe ruled out one scheme, the block or volume level one it can read; a file level scheme (fscrypt on ext4,
+        # for one) leaves the block device plain, so the row says what it checked and not that the volume is in plaintext.
+        if sys.platform == "darwin":
+            return Check("disk encryption", WARN, f"FileVault is off on {mount}: {plaintext}")
+        if sys.platform.startswith("linux"):
+            return Check("disk encryption", WARN, f"no LUKS volume under {mount}: {plaintext}")
+        return Check("disk encryption", WARN, f"{mount} is not confirmed encrypted: {plaintext}")
     return Check("disk encryption", WARN, f"cannot tell whether {mount} is encrypted: {plaintext}")
 
 
