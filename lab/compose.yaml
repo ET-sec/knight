@@ -139,6 +139,33 @@ services:
       retries: 3
       start_period: 10s
 
+  # The counting service for the live crash point tests (tests/live/test_crash_points_live.py). It starts
+  # only with the `crash` profile, which those tests name and remove again; `knight lab up` never starts
+  # it. It listens on counter.lab.test:8080 and prints one FIRE line, with the time and the source
+  # address, for each connection it accepts from another address, so a test counts how often a job
+  # fired with docker logs. Built here from lab/counter (base pinned by digest) and run under the
+  # lure's rules: internal network, no published ports, no capabilities, read-only root, a non-root user.
+  counter:
+    profiles: [crash]
+    build: counter
+    image: knight-lab-counter:local
+    pull_policy: build
+    networks:
+      lab:
+        aliases: [counter.lab.test]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 networks:
   lab:
     name: knight-lab

@@ -79,6 +79,24 @@ def test_hostile_services_sit_behind_their_profile_on_the_internal_network():
     assert "profiles" not in doc["services"]["juice-shop"]
 
 
+def test_the_counter_sits_behind_the_crash_profile_with_the_lures_hardening():
+    # Slice 1.7, the counting service the live crash point tests read (tests/live/test_crash_points_live.py).
+    # Failed before its change: the compose file had no counter service.
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    counter, lure = doc["services"]["counter"], doc["services"]["lure"]
+    assert counter["profiles"] == ["crash"]
+    assert counter["networks"] == {"lab": {"aliases": ["counter.lab.test"]}}
+    assert "ports" not in counter and "expose" not in counter
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart"):
+        assert counter[key] == lure[key], key
+    # Built here, never pulled, and run by the image's own non-root user from a base pinned by digest.
+    assert (counter["build"], counter["image"], counter["pull_policy"]) == ("counter", "knight-lab-counter:local", "build")
+    dockerfile = (lab.compose_file().parent / "counter" / "Dockerfile").read_text()
+    assert "\nUSER 65534:65534\n" in dockerfile
+    assert [line for line in dockerfile.splitlines() if line.startswith("FROM ")] == [
+        line for line in (lab.compose_file().parent / "lure" / "Dockerfile").read_text().splitlines() if line.startswith("FROM ")]
+
+
 def test_up_failure_is_reported(fake, capsys):
     fake(returncode=1, stderr="container knight-lab-juice-shop-1 is unhealthy")
     assert cli.main(["lab", "up"]) == 2
