@@ -123,6 +123,18 @@ def test_a_header_value_too_long_to_keep_is_inconclusive_never_a_miss():
     assert web.judge(f, three).result == "inconclusive"
 
 
+def test_an_empty_header_value_is_a_value_and_can_miss():
+    # An empty Server or Access-Control-Allow-Origin is a value the pattern can be run on, not a value left out.
+    for plugin, name in ((10036, "Server"), (10098, "Access-Control-Allow-Origin")):
+        f = row_finding(plugin)
+        lines = [json.loads(line) for line in (FIXTURES / f"{plugin}-negative.jsonl").read_text().splitlines()]
+        data = "".join(json.dumps({**d, "headers": [[name, ""], ["Content-Type", "text/html"]]}) + "\n" for d in lines).encode()
+        responses = parse.replay_v1(data)
+        assert [name.lower(), ""] in responses[0]["headers"]
+        got = web.judge(f, responses)
+        assert (got.result, got.met) == ("not_reproduced", [False, False, False]), (plugin, got)
+
+
 def test_a_rule_with_no_row_is_not_replayable_and_says_why():
     for plugin in (10109, 10010, 10020):
         why = web.replayable(finding(plugin))

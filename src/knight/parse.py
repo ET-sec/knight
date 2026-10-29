@@ -496,10 +496,11 @@ def _kept_value(value: str) -> str | None:
 
     A value is never cut: ZAP matched the whole value, and a cut one could
     miss a pattern the whole one meets, so the judge reads None as a value it
-    cannot judge and the reply cannot count as a miss.
+    cannot judge and the reply cannot count as a miss. An empty value stays
+    an empty string, a value the criteria can be run on.
     """
     text = CONTROL.sub("", value).strip()
-    return (text or None) if len(text) <= MAX_FIELD else None
+    return text if len(text) <= MAX_FIELD else None
 
 
 def _replay_line(doc: Any, n: int) -> dict[str, Any]:
