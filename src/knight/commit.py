@@ -11,12 +11,21 @@ spends is written before it.
 
 `check` reads the verified chain under the chain's write lock (audit.append
 with `check=`) and says why the commit must not be written, in this order:
-an approval nonce the chain already names in either shape (approval.spends),
-then the plan claim (decision.claim_check). It never appends to the chain
-and never calls anything that does: the check runs under the chain's own
-lock, so an append from inside it would wait on that lock for ever. That is
-why the stop check, which can revoke the run credential and write that,
-is asked before the commit and never inside it.
+a halt file; a halt the chain records that landed after the call began,
+lifted or not (the call's stop generation: the count of `halt` entries the
+pause check read at its start, `halts`); an engagement window that has
+ended; an approval whose `expires` has passed; an approval nonce the chain
+already names in either shape (approval.spends); then the plan claim
+(decision.claim_check). The caller reads the halt file and the clocks under
+the same lock and hands them in, so `check` itself stays a function of what
+it is given. It never appends to the chain and never calls anything that
+does: the check runs under the chain's own lock, so an append from inside
+it would wait on that lock for ever. That is why the stop check, which can
+revoke the run credential and write that, is asked before the commit and
+never inside it, and asked once more after it, just before the tool
+(container.Docker.run), so a stop that lands while the commit is written
+still keeps the tool from starting. Lane stops are only in the process
+that runs the call, so they stay with that stop check.
 
 `entry_data` builds the entry: the fields a start always held (`run_id`,
 `lane`, `tool`, `plan`, `daemon`), the call's `target` and the `address`
@@ -28,9 +37,10 @@ approval.spends), so an older chain keeps its meaning.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
-from knight import approval, decision
+from knight import approval, credential, decision
 
 
 @dataclass
@@ -50,6 +60,49 @@ def already_spent(nonce: str, seq: int) -> str:
     return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
 
 
+def halts(entries: list[dict[str, Any]]) -> int:
+    """The stop generation of a verified chain: how many `halt` entries it holds. A halt and its resume both leave one."""
+    return sum(1 for e in entries if e.get("kind") == "halt")
+
+
+def last_moment(
+    entries: list[dict[str, Any]],
+    call: dict[str, Any],
+    *,
+    verified_scope: dict[str, Any],
+    halted: bool,
+    halts_seen: int | None,
+    window_now: datetime | None,
+    approval_now: datetime | None,
+) -> str | None:
+    """Why a call that passed its checks while it prepared must not commit now, or None.
+
+    `halted` says a halt file stands; `halts_seen` is the count of `halt` entries (`halts`) the call read when it began,
+    or None to skip that test; `window_now` and `approval_now` are the clocks the window and the approval are read
+    by (credential._now and approval._now), or None to skip each. Only a window that has ended refuses here: one that
+    ends while the tool runs cuts the tool's timeout instead (container.capped).
+    """
+    if halted:
+        return "engagement halted by kill switch before the call's commit"
+    if halts_seen is not None:
+        landed = [e for e in entries if e.get("kind") == "halt"][halts_seen:]
+        if landed:
+            return f"a halt landed at audit chain entry {landed[0]['seq']} after this call began, so it does not start; run it again"
+    if window_now is not None:
+        end = credential.window_end(verified_scope)
+        if end is not None and window_now >= end:
+            return f"the engagement window ended at {verified_scope['window']['end']} before the call's commit"
+    signed = call.get("approval")
+    if approval_now is not None and isinstance(signed, dict):
+        try:
+            expires = datetime.strptime(str(signed.get("expires")), approval.STAMP).replace(tzinfo=UTC)
+        except ValueError:
+            return "approval expiry is not a UTC timestamp"
+        if approval_now > expires:
+            return f"approval expired at {signed['expires']} before the call's commit; its nonce is unspent"
+    return None
+
+
 def check(
     entries: list[dict[str, Any]],
     call: dict[str, Any],
@@ -58,12 +111,21 @@ def check(
     ref: dict[str, Any] | None,
     verified_scope: dict[str, Any],
     expect_entry: int | None,
+    halted: bool = False,
+    halts_seen: int | None = None,
+    window_now: datetime | None = None,
+    approval_now: datetime | None = None,
 ) -> Verdict:
-    """Whether a call may commit in this verified chain. Pure: it reads `entries` and writes nothing.
+    """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
     `nonce` is the approval the call spends, or None; `ref` the plan and rank it claims, or None; `expect_entry`
-    the plan record a batch approval was signed against, or None.
+    the plan record a batch approval was signed against, or None. `halted`, `halts_seen`, `window_now` and
+    `approval_now` are read by the caller under the chain's lock (`last_moment`); left out, as the read-only check
+    before the call's first container leaves them, they refuse nothing.
     """
+    late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
+    if late is not None:
+        return Verdict(late)
     if nonce is not None:
         spent = approval.spent_at(entries, nonce)
         if spent is not None:

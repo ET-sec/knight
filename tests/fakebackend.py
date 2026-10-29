@@ -3,8 +3,9 @@
 FakeBackend implements container.Backend in container.Docker's order: the
 spec check (container.check_isolation, so a spec Docker refuses is refused
 here in the same words), the stop check, the guard, the stop check again,
-the window check, the call's `commit`, the tool, `ran`, and the guard's
-removal in a `finally`, whatever came of the tool. A lab name lookup runs behind its own guard in that same order,
+the window check, the call's `commit`, the stop check once more after a
+commit that went through, the tool, `ran`, and the guard's removal in a
+`finally`, whatever came of the tool. A lab name lookup runs behind its own guard in that same order,
 and a list scan on any other network fails the test, since a name off the
 lab is looked up by the harness over DNS over HTTPS and never in a
 container. It answers a lookup from a table and a tool run from a function
@@ -233,8 +234,10 @@ class FakeBackend:
                 else:
                     window_cut, run.timeout = cut < run.timeout, cut
             if not why and commit is not None:
-                # As Docker.run: the call's commit, after the last stop check and before the tool.
+                # As Docker.run: the call's commit, after the stop check, then the stop asked once more before the tool.
                 why = commit()
+                if not why:
+                    why = ask(True)
             if not why:
                 started = time.monotonic()
                 try:

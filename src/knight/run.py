@@ -241,12 +241,22 @@ def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tupl
     read; the third is the refusal's class, `policy` unless the chain's lock stayed held (`infra_transient`). Both lanes ask this before anything else reads the chain: run.execute and osint.execute. Without the
     operator's key no acknowledgement counts, so a paused run id stays refused (audit.paused).
     """
+    return pause_check(engagement, run_id, public_key)[0]
+
+
+def pause_check(engagement: str, run_id: str, public_key: Path | None) -> tuple[tuple[str, bool, str] | None, int]:
+    """pause_refusal's answer, and the call's stop generation: the `halt` entries in the chain it read (commit.halts).
+
+    run.execute hands the count to its commit, which refuses when a halt landed after it, lifted or not. The count is
+    0 when the chain could not be read, and then the call is refused anyway.
+    """
     try:
-        pause = audit.paused(audit.entries(engagement), run_id, public_key)
+        chain = audit.entries(engagement)
+        pause = audit.paused(chain, run_id, public_key)
     except (audit.AuditError, UnicodeDecodeError) as exc:
-        return f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False, failure.of_error(exc, failure.POLICY)
+        return (f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False, failure.of_error(exc, failure.POLICY)), 0
     if pause is None:
-        return None
+        return None, commit.halts(chain)
     return (
         f"run {run_id} is paused: audit chain entry {pause['seq']} ({pause['kind']}) stopped it and no operator has "
         f"acknowledged it; read the reasons with knight audit attempts {engagement}, then run "
@@ -254,7 +264,7 @@ def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tupl
         f"--pub <operator public key>, or start a new run",
         True,
         failure.POLICY,
-    )
+    ), commit.halts(chain)
 
 
 def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.AuditError, may_run: list[str] | None) -> str:
@@ -559,8 +569,10 @@ def execute(
     credential revoked or expired), or None. `run_stopped` is asked before the run's claim, and both are asked
     before every DNS over HTTPS request that looks a name off the lab up and once more when that lookup and its
     screen pass, before the claim, and before each guard starts and again once it is up, the lab lookup's and the
-    tool's, so a call that passed its checks before the stop never starts its tool. A lane stop that comes after the
-    claim spends it.
+    tool's, and once more after the tool's commit, so a call that passed its checks before the stop never starts its
+    tool. A stop after the commit leaves the claim and the approval spent, and the call's outcome closes the commit.
+    The commit itself refuses a halt file, a halt the chain gained since this call's pause check, lifted or not, an
+    ended window and an expired approval (commit.check).
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     `run_killed`, when given, is asked once after the tool returns, unless a halt or a lane stop answers first: a
     cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
@@ -714,8 +726,9 @@ def execute(
             return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
         return None
 
-    # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it.
-    held = pause_refusal(call["engagement"], call["run_id"], public_key)
+    # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it. The same
+    # read counts the chain's halts, so the commit can tell a halt that came and went while the call prepared.
+    held, halts_seen = pause_check(call["engagement"], call["run_id"], public_key)
     if held is not None:
         # A pause was counted once, when it was written; a call refused by it only follows it.
         if held[1]:
@@ -966,8 +979,12 @@ def execute(
 
             def checked(entries: list[dict[str, Any]]) -> str | None:
                 # Under the chain's write lock: it reads and never appends (commit.py), so of two runs racing on one
-                # approval or one plan rank exactly one commits, and a chain that does not verify commits nothing.
-                verdict = commit.check(entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry)
+                # approval or one plan rank exactly one commits, and a chain that does not verify commits nothing. The
+                # halt file and the clocks are read here too, at the last moment before the tool.
+                verdict = commit.check(
+                    entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
+                    halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
+                )
                 if verdict.reason is not None:
                     if verdict.claim_refused:
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.

@@ -1185,9 +1185,9 @@ def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docke
 
 @needs_opa
 def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
-    # Asked around the name lookup's guard, then before the tool's guard starts, after it is up, and after the tool
-    # ran; the stop lands while the tool runs.
-    answers = iter([None, None, None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
+    # Asked around the name lookup's guard, then before the tool's guard starts, after it is up, after the
+    # commit, and after the tool ran; the stop lands while the tool runs.
+    answers = iter([None, None, None, None, None, "lane scout stopped: call 3 reached a flagged decoy (lure.lab.test)"])
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: next(answers))
     assert result.status == "halted"
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
@@ -1986,6 +1986,118 @@ def test_every_entry_of_an_attempt_names_its_call_id(verified, home, docker):
     other = _calls()[-1]
     assert CALL_ID.fullmatch(other["call_id"]) and other["call_id"] != call_id and other["start_entry"] is None
     assert json.loads(refused.record.read_text())["call_id"] == other["call_id"]
+
+
+# --- The commit refuses at the last moment, and a stop after it keeps the tool from starting ---------
+# Each test below failed before its fix, except the pin marked as one.
+
+
+def _when_the_tool_guard_starts(monkeypatch, then):
+    """Call `then` once the tool's guard has started, after the address gate and before the commit; the lookup's guard is left alone."""
+    real = run.guard.start
+
+    def start(*args, **kwargs):
+        name = real(*args, **kwargs)
+        if not kwargs.get("resolve"):
+            then()
+        return name
+
+    monkeypatch.setattr(run.guard, "start", start)
+
+
+def _tools_run(docker):
+    """The tool containers the fake docker ran, the lab lookup's list scan left out."""
+    return [c for c in docker.calls if "-sL" not in c]
+
+
+def test_an_approval_that_expires_while_the_call_prepares_is_refused_at_the_commit(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+    # The approval's expiry was read once, when it was verified, before the lookup, the images and the guard: one
+    # that ran out meanwhile was spent and its tool ran. The commit reads it again under the chain's lock.
+    from datetime import UTC, datetime
+
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+    expired = datetime.strptime(signed["expires"], approval.STAMP).replace(tzinfo=UTC) + timedelta(seconds=1)
+    _when_the_tool_guard_starts(monkeypatch, lambda: monkeypatch.setattr(approval, "_now", lambda: expired))
+    result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused", result.reasons
+    assert result.reasons == [f"approval expired at {signed['expires']} before the call's commit; its nonce is unspent"]
+    assert _spends() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    assert _tools_run(docker) == [] and docker.guards[-1][0] == "stopped"
+    ledger = approval.Ledger(approval.default_ledger())
+    assert not ledger.is_spent(signed["nonce"])
+    ledger.close()
+    entry = _calls()[-1]
+    assert entry["status"] == "refused" and entry["start_entry"] is None and entry["failure_class"] == "policy"
+
+
+@needs_opa
+def test_a_halt_then_resume_between_the_address_gate_and_the_tool_is_refused_at_the_commit(verified, home, docker, idle_daemons, monkeypatch):
+    # A halt that was lifted before the tool's guard came up left no halt file, so the call that passed its checks
+    # before the halt ran as if nothing had happened. The commit compares the halts in the chain with the count the
+    # pause check read when the call began.
+    def halt_and_resume():
+        if not [e for e in audit.read("lab-001") if e["kind"] == "halt"]:
+            audit.halt("lab-001", "drill", "tester")
+            audit.resume("lab-001", verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
+
+    _when_the_tool_guard_starts(monkeypatch, halt_and_resume)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert not audit.halted("lab-001")
+    assert result.status == "refused", result.reasons
+    (halt,) = [e for e in audit.read("lab-001") if e["kind"] == "halt"]
+    assert result.reasons == [f"a halt landed at audit chain entry {halt['seq']} after this call began, so it does not start; run it again"]
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and _tools_run(docker) == []
+    assert _calls()[-1]["failure_class"] == "policy"
+    # The next call began after that halt, so it runs.
+    again = run.execute(dict(SCAN), verified[0], verified[2])
+    assert again.status == "done", again.reasons
+
+
+@needs_opa
+def test_a_window_that_ends_during_prepare_is_refused_at_the_commit(verified, home, docker, monkeypatch):
+    # The window was read at the gate and once more when the guard came up; a commit that waited on the chain's
+    # lock past the window end was still written and its tool started. The commit reads the window under the lock.
+    from datetime import datetime
+
+    end = datetime.fromisoformat(str(verified[0]["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(hours=1)]
+    monkeypatch.setattr(credential, "_now", lambda: clock[0])
+    real = audit.append
+
+    def slow_lock(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED:
+            # The commit waits on the chain's lock, and the window ends meanwhile.
+            clock[0] = end + timedelta(seconds=1)
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", slow_lock)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    assert result.reasons == [f"the engagement window ended at {verified[0]['window']['end']} before the call's commit"]
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")] and _tools_run(docker) == []
+    assert _calls()[-1]["failure_class"] == "policy"
+
+
+@needs_opa
+def test_a_halt_after_the_commit_stops_the_tool_and_closes_the_start(verified, home, docker, idle_daemons, monkeypatch):
+    # Pin from the map, which reasoned that the stop check after the start held this. Since the commit moved after
+    # that stop check, nothing asked again between the commit and the tool, so a halt there let the tool start.
+    real = audit.append
+
+    def halt_after(engagement, kind, data, *a, **k):
+        entry = real(engagement, kind, data, *a, **k)
+        if kind == audit.CALL_STARTED:
+            audit.halt("lab-001", "drill", "tester")
+        return entry
+
+    monkeypatch.setattr(audit, "append", halt_after)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    assert result.reasons == ["engagement halted by kill switch before the tool started"]
+    assert _tools_run(docker) == [] and docker.guards[-1][0] == "stopped"
+    (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert _calls()[-1]["start_entry"] == start["seq"] and _open_starts() == []
 
 
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------

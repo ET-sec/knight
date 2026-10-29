@@ -5,12 +5,14 @@ For one call it asks the caller's `stopped()` whether a halt or a stop has
 come, starts an egress guard open to the one address the gate approved,
 asks `stopped()` again once the guard is up, then calls the caller's
 `commit()`, which writes the call's one start entry, its claim and its
-spend, under the audit chain's lock (commit.py, run.py), builds the tool
-container's command and runs it inside the guard's network with Knight's
-hardening flags, and removes the guard in a `finally`, whatever came of the
-run. A commit that refuses ends the call there, stopped, with no tool
-started. The commit is asked after the stop check because the check can
-write to the chain, which inside the commit's lock would wait for ever.
+spend, under the audit chain's lock (commit.py, run.py), asks `stopped()`
+once more after a commit that went through, builds the tool container's
+command and runs it inside the guard's network with Knight's hardening
+flags, and removes the guard in a `finally`, whatever came of the run. A
+commit that refuses ends the call there, stopped, with no tool started, and
+so does a stop the last ask finds. The commit is asked after a stop check
+and never around one, because the check can write to the chain, which
+inside the commit's lock would wait for ever.
 
 The work goes through a Backend, which offers images made ready (built or
 found), the lab network's subnets, who its daemon is, a run under an
@@ -283,7 +285,8 @@ class Backend(Protocol):
         starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
         the stop asked again and the window found open, just before the tool starts, and never after a stop: it
         writes the call's commit (run.py) and returns None, or why the call may not start, which stops it as a stop
-        does, its guard removed.
+        does, its guard removed. After a commit that returns None the stop is asked once more, and a stop then
+        keeps the tool from starting as any stop does.
         """
         ...
 
@@ -563,8 +566,13 @@ class Docker:
                 else:
                     window_cut, timeout = cut < timeout, cut
             if not why and commit is not None:
-                # The call's commit, after the last stop check: nothing it spends is written for a call stopped here.
+                # The call's commit, after the stop check: nothing it spends is written for a call stopped here.
                 why = commit()
+                if not why and stopped:
+                    # Asked once more now the commit is written, outside the chain's lock, so a halt or a stop that
+                    # landed while the commit was written still keeps the tool from starting; the call's outcome then
+                    # names the commit and closes it.
+                    why = stopped(True)
             if not why:
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,

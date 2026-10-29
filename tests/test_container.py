@@ -151,7 +151,8 @@ def test_the_fake_and_docker_call_commit_between_the_second_stop_check_and_the_t
     deadline = datetime(2000, 1, 1, tzinfo=UTC) if case == "closed" else None
     outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), deadline=deadline, commit=commit)
     guard_name = f"{NAME}-guard"
-    full = [("asked", False), ("start", guard_name), ("asked", True), ("commit",), ("start", NAME), ("ran",), ("remove", guard_name)]
+    # Since the commit refuses at the last moment, a commit that goes through is followed by one more stop ask.
+    full = [("asked", False), ("start", guard_name), ("asked", True), ("commit",), ("asked", True), ("start", NAME), ("ran",), ("remove", guard_name)]
     if case == "commits":
         assert log == full
         assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
@@ -161,6 +162,37 @@ def test_the_fake_and_docker_call_commit_between_the_second_stop_check_and_the_t
     else:
         assert log == [*full[:3], full[-1]]
         assert outcome.guarded and outcome.proc is None and outcome.closed is (case == "closed")
+
+
+# --- A stop after the commit keeps the tool from starting ---------------------
+# The test below failed before its fix: nothing asked the stop again between the commit and the tool.
+
+
+@pytest.mark.parametrize("stop_after", [False, True])
+def test_both_backends_ask_the_stop_once_more_after_the_commit(backend, stop_after):
+    # A halt that lands while the commit waits on the chain's lock or once it is written must still keep the tool from
+    # starting, so both backends ask the stop again right after a commit that went through, and never without one.
+    box, log, _ = backend
+    commits = []
+
+    def stopped(guard_up):
+        log.append(("asked", guard_up))
+        return "drill stop" if stop_after and commits else None
+
+    def commit():
+        log.append(("commit",))
+        commits.append(True)
+        return None
+
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), commit=commit)
+    guard_name = f"{NAME}-guard"
+    full = [("asked", False), ("start", guard_name), ("asked", True), ("commit",), ("asked", True), ("start", NAME), ("ran",), ("remove", guard_name)]
+    if stop_after:
+        assert log == [*full[:5], full[-1]]
+        assert outcome.stopped == "drill stop" and outcome.guarded and outcome.proc is None and not outcome.closed
+    else:
+        assert log == full
+        assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
 
 
 def test_both_backends_turn_a_hung_tool_into_a_knight_timeout(backend):
