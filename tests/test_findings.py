@@ -90,7 +90,7 @@ def verdict(kind, finding, rep, **change):
         "met": got.met,
         "result": got.result,
         "reason": got.reason,
-        "table_sha256": web.TABLE_SHA256,
+        "table_sha256": web.table().sha256,
         "by": dict(VERIFIER),
     }
     return audit.append(ENGAGEMENT, kind, {**entry, **change})
@@ -150,7 +150,7 @@ def verdict_data(f, rep):
     d = rep["data"]
     return {"finding": f["id"], "replay_entry": rep["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
             "evidence_sha256": d["evidence_sha256"], "request": request_of(f), "criteria": [], "met": [], "reason": "x",
-            "table_sha256": web.TABLE_SHA256, "by": dict(VERIFIER)}
+            "table_sha256": web.table().sha256, "by": dict(VERIFIER)}
 
 
 @pytest.mark.parametrize("case", ["no such entry", "the scan itself", "a failed call", "another request", "another record"])

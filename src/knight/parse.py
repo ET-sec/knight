@@ -27,7 +27,7 @@ import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
 
 from knight import output
-from knight.verify import web
+from knight.verify import VerifyError, web
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
@@ -482,11 +482,6 @@ REPLAY_SENDS = 3  # lines in one replay's output, one per send
 REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
 REPLAY_HEADERS_MAX = 200  # headers in one reply
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
-# The response headers whose values a replay record keeps: the names a criterion in catalog/verification.yaml reads.
-# Every other header keeps its name only, so a Set-Cookie or an Authorization echo never reaches the record.
-REPLAY_HEADERS = web.HEADERS
-# The table's fixed body markers; a replay record lists the ones its body holds.
-REPLAY_MARKERS = web.MARKERS
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP token (RFC 9110)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -503,7 +498,7 @@ def _kept_value(value: str) -> str | None:
     return text if len(text) <= MAX_FIELD else None
 
 
-def _replay_line(doc: Any, n: int) -> dict[str, Any]:
+def _replay_line(doc: Any, n: int, criteria: web.Table) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ParseError(f"replay line {n} is not a mapping")
     if doc.get("send") != n or type(doc.get("send")) is not int:
@@ -524,7 +519,9 @@ def _replay_line(doc: Any, n: int) -> dict[str, Any]:
         if not HEADER_NAME.fullmatch(h[0]) or len(h[1]) > REPLAY_RAW_VALUE:
             raise ParseError(f"replay line {n}: a header name is not a token, or its value is longer than {REPLAY_RAW_VALUE}")
         name = h[0].lower()
-        kept.append([name, _kept_value(h[1]) if name in REPLAY_HEADERS else None])
+        # Only the names a criterion in catalog/verification.yaml reads keep a value, so a Set-Cookie or an
+        # Authorization echo never reaches the record.
+        kept.append([name, _kept_value(h[1]) if name in criteria.headers else None])
     body_b64, truncated = doc.get("body_b64"), doc.get("body_truncated")
     if not isinstance(body_b64, str) or len(body_b64) > 4 * (REPLAY_BODY // 3 + 1) or type(truncated) is not bool:
         raise ParseError(f"replay line {n}: body_b64 or body_truncated is missing or too long")
@@ -549,7 +546,7 @@ def _replay_line(doc: Any, n: int) -> dict[str, Any]:
         "body_bytes": len(body),
         "body_truncated": truncated,
         # The table's fixed body markers found in the body; the body itself is never kept.
-        "markers": [m for m in REPLAY_MARKERS if m.encode() in body],
+        "markers": [m for m in criteria.markers if m.encode() in body],
         "started": clean(started),
         # The tool's own words, or None; a send with an error is a reply that did not arrive whole.
         "error": clean(error) if error else None,
@@ -563,8 +560,8 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     The output repeats what the target sent, so every field is taken by name,
     typed and capped, and anything else is refused, as are more than three
     lines and output that is not UTF-8. Header names are lowercased. A value is
-    kept, cleaned, only for the names in REPLAY_HEADERS, the ones the criteria
-    table reads, and only when it is at most 256 characters; a longer one, and
+    kept, cleaned, only for the header names the criteria table reads
+    (verify.web.table, read when the parser runs), and only when it is at most 256 characters; a longer one, and
     every other header, keeps its name and no value. The body itself is never
     kept: the record holds its
     SHA-256, its length and which of the table's fixed markers it holds, and
@@ -578,13 +575,18 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
         raise ParseError("replay output is not UTF-8") from exc
     if len(lines) > REPLAY_SENDS:
         raise ParseError(f"replay output holds more than {REPLAY_SENDS} lines")
+    try:
+        criteria = web.table()
+    except VerifyError as exc:
+        # The run loop fails the call as a parser failure, so a broken table moves no finding and stops nothing else.
+        raise ParseError(f"replay output cannot be read without its criteria table: {exc}") from exc
     records = []
     for n, raw in enumerate(lines, 1):
         try:
             doc = json.loads(raw)
         except (ValueError, RecursionError) as exc:
             raise ParseError(f"replay line {n} is not JSON") from exc
-        records.append(_replay_line(doc, n))
+        records.append(_replay_line(doc, n, criteria))
     return records
 
 

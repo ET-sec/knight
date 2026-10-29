@@ -3,12 +3,17 @@ positive fixture and never on its negative, replies that disagree or fail are in
 case and values by the table's fixed pattern, and a rule with no row is not replayable, with the reason."""
 
 import json
+import os
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 from knight import parse
 from knight.verify import web
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures" / "replay"
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests" / "fixtures" / "replay"
 ROWS = {10038, 10098, 10021, 10035, 10036, 10037}
 
 
@@ -31,18 +36,18 @@ def replies(name):
 
 
 def row_finding(plugin):
-    row = web.ROWS[plugin]
+    row = web.table().rows[plugin]
     return finding(plugin, ref=row["alert_refs"][0], scheme=row.get("schemes", ["http"])[0])
 
 
 def test_each_row_reproduces_on_its_positive_fixture_and_never_on_its_negative():
-    assert set(web.ROWS) == ROWS
+    assert set(web.table().rows) == ROWS
     for plugin in sorted(ROWS):
         f = row_finding(plugin)
         assert web.replayable(f) is None, plugin
         positive = web.judge(f, replies(f"{plugin}-positive.jsonl"))
         assert (positive.result, positive.met) == ("reproduced", [True, True, True]), (plugin, positive)
-        assert positive.criteria == web.ROWS[plugin]["criteria"]
+        assert positive.criteria == web.table().rows[plugin]["criteria"]
         negative = web.judge(f, replies(f"{plugin}-negative.jsonl"))
         assert (negative.result, negative.met) == ("not_reproduced", [False, False, False]), (plugin, negative)
     # The fixture check the repository checker runs finds nothing wrong with the real judge.
@@ -53,7 +58,7 @@ def test_each_row_reproduces_on_its_positive_fixture_and_never_on_its_negative()
 
 def test_a_judge_that_always_confirms_is_caught(monkeypatch):
     def confirms(f, responses):
-        return web.Verdict("reproduced", web.ROWS[f["standards"]["zap_plugin_id"]]["criteria"], [True] * len(responses), "always")
+        return web.Verdict("reproduced", web.table().rows[f["standards"]["zap_plugin_id"]]["criteria"], [True] * len(responses), "always")
 
     monkeypatch.setattr(web, "judge", confirms)
     problems = web.fixture_problems(FIXTURES)
@@ -91,7 +96,7 @@ def test_header_names_match_without_case_and_values_by_a_fixed_pattern():
     assert web.judge(f, with_origin("Access-Control-Allow-Origin", "*.evil")).result == "not_reproduced"
     assert web.judge(f, with_origin("Access-Control-Allow-Origin", " *")).result == "not_reproduced"
     # The parser keeps a value only for the names the table reads, so every name a criterion matches keeps its value.
-    assert {c["name"] for row in web.ROWS.values() for c in row["criteria"] if c["kind"].startswith("header_")} <= parse.REPLAY_HEADERS
+    assert {c["name"] for row in web.table().rows.values() for c in row["criteria"] if c["kind"].startswith("header_")} <= web.table().headers
     # A value the record does not keep cannot be judged, so the reply is inconclusive rather than a miss.
     assert web.judge(f, with_origin("Access-Control-Allow-Origin", None)).result == "inconclusive"
     # A hostile reply: control and format characters are stripped before the pattern sees the value, a long value is
@@ -154,7 +159,37 @@ def test_a_rule_with_no_row_is_not_replayable_and_says_why():
 
 
 def test_the_table_is_hashed_and_one_key_holds_it():
-    doc = web.TABLE
+    doc = web.table().doc
     assert list(doc) == ["verification"] and doc["verification"]["version"] == 1
-    assert len(web.TABLE_SHA256) == 64 and web.TABLE_SHA256 == web.table_sha256(doc)
-    assert web.table_problems(doc, web.SCHEMA_KINDS) == []
+    assert len(web.table().sha256) == 64 and web.table().sha256 == web.table_sha256(doc)
+    assert web.table_problems(doc, web.table().kinds) == []
+
+
+def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
+    # A checkout whose table has an unknown kind: importing the command line must not fail, or knight halt and knight
+    # doctor would stop before main runs. The table is read, and refused, when the verifier or the replay parser needs it.
+    shutil.copytree(ROOT / "src" / "knight", tmp_path / "src" / "knight", ignore=shutil.ignore_patterns("__pycache__", "_resources"))
+    for name in ("policy/gate.rego", "schemas/finding.schema.json"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / name, tmp_path / name)
+    (tmp_path / ".git").write_text("gitdir: elsewhere\n")
+    table = (ROOT / web.TABLE_PATH).read_text(encoding="utf-8").replace("kind: header_absent", "kind: status_between", 1)
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / web.TABLE_PATH).write_text(table, encoding="utf-8")
+    code = "\n".join([
+        "import knight.cli",
+        "from knight import parse",
+        "from knight.verify import VerifyError, web",
+        "for read in (web.table, lambda: parse.replay_v1(b'')):",
+        "    try:",
+        "        read()",
+        "    except (VerifyError, parse.ParseError) as exc:",
+        "        print('refused:', type(exc).__name__, exc)",
+    ])
+    env = {**os.environ, "PYTHONPATH": str(tmp_path / "src")}
+    got = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False)
+    assert got.returncode == 0, got.stderr
+    lines = got.stdout.splitlines()
+    assert len(lines) == 2 and all("status_between" in line for line in lines), got.stdout
+    # The replay parser turns the table's problem into a parse failure, so the run loop fails the call and moves nothing.
+    assert lines[0].startswith("refused: VerifyError") and lines[1].startswith("refused: ParseError"), got.stdout

@@ -13,6 +13,7 @@ import subprocess
 from opabin import needs_opa
 
 from knight import audit, cli, decision, findings, gate, run, verifier
+from knight.verify import web
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
 ENGAGEMENT = "lab-001"
@@ -191,6 +192,26 @@ def test_a_scan_that_lands_between_a_replay_and_its_verdict_writes_no_verdict(ve
     after = findings.collect(ENGAGEMENT)
     assert {f["status"] for f in after} == {"candidate"} and {len(f["sources"]) for f in after} == {2}
     assert findings.lifecycle(ENGAGEMENT) and cli.main(["findings", ENGAGEMENT]) == 0
+
+
+@needs_opa
+def test_a_criteria_table_that_does_not_load_stops_the_verifier_and_not_the_kill_switch(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    monkeypatch.setattr(web, "TABLE_PATH", "catalog/no-such-table.yaml")
+    web.table.cache_clear()
+    try:
+        before = audit.entries(ENGAGEMENT)
+        capsys.readouterr()
+        # knight verify refuses with the table's problem, as a refusal and not a traceback, and makes no call.
+        assert verify(verified) == 2
+        assert "refuse: cannot read catalog/no-such-table.yaml" in capsys.readouterr().err
+        assert sent == [] and audit.entries(ENGAGEMENT) == before
+        # The kill switch still runs.
+        assert cli.main(["halt", ENGAGEMENT, "--reason", "drill"]) == 0
+        assert audit.entries(ENGAGEMENT)[-1]["kind"] == "halt"
+    finally:
+        web.table.cache_clear()
 
 
 @needs_opa

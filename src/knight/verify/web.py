@@ -1,10 +1,12 @@
 """The web judge: whether three replay replies reproduce a ZAP baseline finding.
 
 The criteria live in catalog/verification.yaml, one row per ZAP plugin id,
-loaded and checked once when this module is imported; a table that is
-missing or malformed raises VerifyError, so no replay is judged by a rule
-that was not written down. TABLE_SHA256 is the SHA-256 of the table's
-canonical JSON, and every verdict carries it.
+loaded and checked on first use (`table()`), never when this module is
+imported, so a broken table stops only what judges or parses a replay and
+never the kill switch. A table that is missing or malformed raises
+VerifyError, so no replay is judged by a rule that was not written down.
+`table().sha256` is the SHA-256 of the table's canonical JSON, and every
+verdict carries it.
 
 `replayable(finding)` says why a finding cannot be judged (no row for its
 rule, a variant or scheme the row does not judge, another source or method,
@@ -30,6 +32,7 @@ wrote.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -54,6 +57,18 @@ ROW_KEYS = {"alert_refs", "criteria", "markers"}
 ROW_OPTIONAL = {"schemes", "only_without_evidence"}
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-z-]{1,256}$")  # an HTTP token (RFC 9110), lowercase
 STATUS = re.compile(r"^[1-5][0-9x][0-9x]$")
+
+
+class Table(NamedTuple):
+    """The criteria table as loaded and checked."""
+
+    doc: dict[str, Any]
+    kinds: tuple[str, ...]  # the finding schema's criteria kinds it was checked against
+    sha256: str  # of its canonical JSON, carried by every verdict
+    version: int
+    rows: dict[int, dict[str, Any]]  # by ZAP plugin id
+    headers: frozenset[str]  # the header names whose values a replay record keeps (parse.replay_v1)
+    markers: tuple[str, ...]  # the fixed body strings a replay record looks for
 
 
 class Verdict(NamedTuple):
@@ -208,13 +223,16 @@ MISSES = {
     "body_contains": "a body without the marker {value}",
 }
 
-TABLE, SCHEMA_KINDS = load(repo_root())
-TABLE_SHA256 = table_sha256(TABLE)
-VERSION: int = TABLE["verification"]["version"]
-ROWS: dict[int, dict[str, Any]] = TABLE["verification"]["web"]["zap_baseline"]
-# The header names whose values a replay record keeps (parse.REPLAY_HEADERS), and the body markers it looks for.
-HEADERS = frozenset(c["name"] for row in ROWS.values() for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
-MARKERS = tuple(sorted({m for row in ROWS.values() for m in row["markers"]}))
+
+
+@functools.cache
+def table() -> Table:
+    """The table under the repository root, loaded and checked on first use; VerifyError says what is wrong, and is not cached."""
+    doc, kinds = load(repo_root())
+    rows: dict[int, dict[str, Any]] = doc["verification"]["web"]["zap_baseline"]
+    headers = frozenset(c["name"] for row in rows.values() for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
+    markers = tuple(sorted({m for row in rows.values() for m in row["markers"]}))
+    return Table(doc, kinds, table_sha256(doc), doc["verification"]["version"], rows, headers, markers)
 
 
 def replayable(finding: Mapping[str, Any]) -> str | None:
@@ -226,9 +244,10 @@ def replayable(finding: Mapping[str, Any]) -> str | None:
     if (by.get("tool"), by.get("profile")) != SOURCE:
         return f"found by {by.get('tool')}/{by.get('profile')}, and {TABLE_PATH} judges only alerts from ZAP's baseline"
     plugin, ref = std.get("zap_plugin_id"), std.get("zap_alert_ref")
-    row = ROWS.get(plugin) if type(plugin) is int else None
+    t = table()
+    row = t.rows.get(plugin) if type(plugin) is int else None
     if row is None:
-        return f"ZAP rule {plugin} has no row in {TABLE_PATH} version {VERSION}, so no replay can judge it"
+        return f"ZAP rule {plugin} has no row in {TABLE_PATH} version {t.version}, so no replay can judge it"
     if ref not in row["alert_refs"]:
         return f"alert {ref} is a variant of ZAP rule {plugin} that {TABLE_PATH} does not judge"
     if loc["scheme"] not in row.get("schemes", SCHEMES):
@@ -268,7 +287,7 @@ def _misses(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> 
 def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
     """The verdict three replay replies give on a finding, by its row of the table."""
     why = replayable(finding)
-    row = ROWS.get(finding["standards"].get("zap_plugin_id")) if why is None else None
+    row = table().rows.get(finding["standards"].get("zap_plugin_id")) if why is None else None
     if row is None:
         return Verdict("inconclusive", [], [], why or "no row")
     criteria = [dict(c) for c in row["criteria"]]
@@ -299,7 +318,7 @@ def fixture_problems(folder: Path) -> list[str]:
     from knight import parse
 
     problems = []
-    for plugin, row in sorted(ROWS.items()):
+    for plugin, row in sorted(table().rows.items()):
         finding = {
             "found_by": {"lane": "web", "tool": SOURCE[0], "profile": SOURCE[1]},
             "standards": {"zap_plugin_id": plugin, "zap_alert_ref": row["alert_refs"][0]},

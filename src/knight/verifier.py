@@ -227,7 +227,7 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         "met": verdict.met,
         "result": verdict.result,
         "reason": verdict.reason,
-        "table_sha256": web.TABLE_SHA256,
+        "table_sha256": web.table().sha256,
         "by": dict(findings.VERIFIER),
         **extra,
     }

@@ -368,12 +368,9 @@ def check_verification(errors: list[str]) -> None:
     except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
         errors.append(f"catalog/verification.yaml: cannot read it or the finding schema: {exc}")
         return
-    try:
-        # The judge's own table loads when the module does, and a malformed one stops it there.
-        from knight.verify import web
-    except VerifyError as exc:
-        errors.append(f"catalog/verification.yaml: {exc}")
-        return
+    # The judge reads its table on first use, so importing it never fails on a malformed one; this check reads it here.
+    from knight.verify import web
+
     try:
         kinds = web.schema_kinds(schema)
     except VerifyError as exc:
