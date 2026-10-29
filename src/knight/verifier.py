@@ -24,8 +24,9 @@ The steps, in order:
    refuses a verdict for a finding a verdict already moved, one whose replay
    entry is not in the chain or is a replay of another request, and one
    judged on a finished replay that a later scan call on the finding's target
-   overtook (findings.reported_after), which the reader would not accept;
-   that finding is reported unrecorded and stays a candidate.
+   overtook (findings.reported_after), which the reader would not accept,
+   and one that would leave the finding breaking its schema, which would stop
+   the listing; that finding is reported unrecorded and stays a candidate.
 
 A call that comes back refused, failed or halted gives each finding of its
 group an inconclusive verdict naming the call's reasons and its `failure`
@@ -213,7 +214,8 @@ def _failure_class(data: dict[str, Any], result: Any) -> str | None:
 
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: web.Verdict, extra: dict[str, Any]) -> Outcome:
     """Append one verdict entry, under a check that no verdict moved the finding first, that its replay entry is in the chain
-    and replays this finding's request, and that no scan reported the finding again after a finished replay."""
+    and replays this finding's request, that no scan reported the finding again after a finished replay, and that the
+    finding as the verdict would move it still fits its schema."""
     loc, fid = f["location"], f["id"]
     header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
     _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
@@ -255,10 +257,29 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
         if later is not None:
             return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {ref}, so no verdict is written "
                     "on that replay; it stays a candidate for the next knight verify")
-        return None
+        return _moved_problem(f, data, ref, entries)
 
     try:
         written = audit.append(engagement, KINDS[verdict.result], data, check=check)
     except audit.AuditError as exc:
         return Outcome(fid, "unrecorded", str(exc))
     return Outcome(fid, verdict.result, verdict.reason, written)
+
+
+def _moved_problem(f: dict[str, Any], data: dict[str, Any], ref: int, entries: list[dict[str, Any]]) -> str | None:
+    """Why the finding, as a verdict that moves it would leave it, breaks the schema; None when it fits or nothing moves.
+
+    findings.collect fills the same blocks when it reads the verdict, and stops the listing on a finding that breaks
+    the schema, so a verdict that fails here would leave the engagement's findings unreadable for good.
+    """
+    kind = KINDS[data["result"]]
+    to = [row[2] for row in findings.TRANSITIONS if row[:2] == (f["status"], kind)]
+    if not to:
+        return None
+    seq = entries[-1]["seq"] + 1 if entries else 0
+    reproduce, verification = findings.blocks(data["request"], data["criteria"], data["run_id"], ref, data["evidence_sha256"], data["result"],
+                                              data["reason"], audit._now(), seq)
+    wrong = findings.problems({**f, "status": to[0], "reproduce": reproduce, "verification": verification})
+    if wrong:
+        return f"finding {f['id']} would break {web.FINDING_SCHEMA} with this verdict ({wrong[0]}), so no verdict is written"
+    return None

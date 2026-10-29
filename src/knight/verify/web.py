@@ -50,6 +50,7 @@ FINDING_SCHEMA = "schemas/finding.schema.json"
 SENDS = 3  # replies one replay call gets back, and the number a verdict needs
 CRITERIA_MAX = 8  # schemas/finding.schema.json reproduce.criteria maxItems
 VALUE_MAX = 256  # schemas/finding.schema.json criteria value maxLength
+REASON_MAX = 512  # schemas/finding.schema.json verification.reason maxLength
 SOURCE = ("zap", "baseline")  # the work whose findings the table judges in M3
 METHODS = ("GET", "HEAD")
 SCHEMES = ("http", "https")
@@ -138,8 +139,14 @@ def _row_problems(plugin: Any, row: Any, kinds: Sequence[str]) -> list[str]:
     if not isinstance(criteria, list) or not 1 <= len(criteria) <= CRITERIA_MAX:
         problems.append(f"{at}: criteria lists 1 to {CRITERIA_MAX} checks")
         criteria = []
-    for n, c in enumerate(criteria, 1):
-        problems += _criterion_problems(f"{at} criterion {n}", c, kinds, markers)
+    wrong = [p for n, c in enumerate(criteria, 1) for p in _criterion_problems(f"{at} criterion {n}", c, kinds, markers)]
+    problems += wrong
+    if criteria and not wrong:
+        # The longest drop reason the row can give: every criterion missed on every send, with a three digit status.
+        worst = _dropped([", ".join(MISSES[c["kind"]].format(status="000", **c) for c in criteria)] * SENDS)
+        if len(worst) > REASON_MAX:
+            problems.append(f"{at}: a reply that misses every criterion on all {SENDS} sends gives a reason of {len(worst)} characters, "
+                            f"and a verdict's reason holds at most {REASON_MAX} characters")
     schemes = row.get("schemes", list(SCHEMES))
     if not isinstance(schemes, list) or not schemes or not set(schemes) <= set(SCHEMES):
         problems.append(f"{at}: schemes lists http, https or both")
@@ -280,6 +287,11 @@ def _meets(criteria: Sequence[Mapping[str, Any]], reply: Any) -> bool | None:
     return None if None in results else True
 
 
+def _dropped(seen: Sequence[str]) -> str:
+    """The reason of a not_reproduced verdict, from what each send showed in the table's words."""
+    return f"all {SENDS} replies arrived and none met the criteria ({'; '.join(f'send {n}: {m}' for n, m in enumerate(seen, 1))})"
+
+
 def _misses(criteria: Sequence[Mapping[str, Any]], reply: Mapping[str, Any]) -> str:
     return ", ".join(MISSES[c["kind"]].format(status=reply["status"], **c) for c in criteria if CHECKS[c["kind"]](c, reply) is False)
 
@@ -303,8 +315,7 @@ def judge(finding: Mapping[str, Any], responses: Sequence[Any]) -> Verdict:
     if hits == SENDS:
         return Verdict("reproduced", criteria, met, f"all {SENDS} replies met every criterion")
     if hits == 0:
-        seen = "; ".join(f"send {n}: {_misses(criteria, r)}" for n, r in enumerate(responses, 1))
-        return Verdict("not_reproduced", criteria, met, f"all {SENDS} replies arrived and none met the criteria ({seen})")
+        return Verdict("not_reproduced", criteria, met, _dropped([_misses(criteria, r) for r in responses]))
     return Verdict("inconclusive", criteria, met, f"the replies disagree: {hits} of {SENDS} met the criteria")
 
 

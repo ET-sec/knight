@@ -400,9 +400,15 @@ def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, t
     got = web.judge(f, responses)
     if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
         raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.table().sha256[:12]}) the replies give {got.result}")
-    reproduce = {"lane": REPLAY_CALL[0], "tool": REPLAY_CALL[1], "profile": REPLAY_CALL[2], "request": want, "criteria": got.criteria,
-                 "run_id": cdata["run_id"], "chain_seq": ref, "evidence_sha256": evidence}
-    verification = {"result": got.result, "by": dict(VERIFIER), "time": entry["time"], "chain_seq": seq, "evidence_sha256": evidence, "reason": got.reason}
+    return blocks(want, got.criteria, cdata["run_id"], ref, evidence, got.result, got.reason, entry["time"], seq)
+
+
+def blocks(request: dict[str, Any], criteria: list[dict[str, Any]], run_id: Any, ref: int, evidence: Any, result: str, reason: str,
+           time: str, seq: int) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The reproduce and verification blocks a verdict at entry `seq`, judged on replay entry `ref`, fills in a finding."""
+    reproduce = {"lane": REPLAY_CALL[0], "tool": REPLAY_CALL[1], "profile": REPLAY_CALL[2], "request": request, "criteria": criteria,
+                 "run_id": run_id, "chain_seq": ref, "evidence_sha256": evidence}
+    verification = {"result": result, "by": dict(VERIFIER), "time": time, "chain_seq": seq, "evidence_sha256": evidence, "reason": reason}
     return reproduce, verification
 
 

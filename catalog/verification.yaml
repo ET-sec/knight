@@ -39,8 +39,10 @@
 # release zap/harden.py pins, and a positive and a negative fixture in
 # tests/fixtures/replay (<plugin id>-positive.jsonl and -negative.jsonl);
 # scripts/check_repo.py fails the file without them, and fails a kind outside
-# the schema, a plugin id that is not an integer or a pattern that does not
-# compile.
+# the schema, a plugin id that is not an integer, a pattern that does not
+# compile, and a row whose not_reproduced reason, which names every missed
+# criterion for each of the three sends, could run past the 512 characters a
+# verification reason may hold.
 #
 # Left out, so not replayable: the cookie flag rules 10010, 10011 and 10054
 # (judging them needs the Set-Cookie value the replay record never keeps),

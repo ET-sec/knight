@@ -338,3 +338,30 @@ def test_a_halt_between_two_replay_calls_exits_as_halted(verified, home, docker,
     calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
     assert calls[0]["data"]["status"] == "done" and "halted" not in {e["data"]["status"] for e in calls}
     assert "finding_replayed" in {e["kind"] for e in verdicts()}
+
+
+def held_back(verified, monkeypatch, *extra):
+    """Run knight verify with its verdict step held back: what each group's call left for the judge, one tuple per group."""
+    held = []
+    monkeypatch.setattr(verifier, "_judge_group", lambda *args: held.append(args) or [])
+    assert verify(verified, *extra) == 0
+    return held
+
+
+@needs_opa
+def test_a_verdict_the_reader_would_refuse_for_its_schema_is_never_written(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, CLOSED)
+    ((engagement, group, result, by_record, bodies),) = held_back(verified, monkeypatch, "--finding", root["id"])
+    entry = by_record[result.record.name]
+    judged = web.judge(root, bodies[entry["data"]["record"]]["responses"])
+    assert judged.result == "not_reproduced"
+    before = audit.entries(ENGAGEMENT)
+    long = judged._replace(reason="x" * 600)
+    got = verifier._append(engagement, root, entry, long, {})
+    assert got.result == "unrecorded"
+    assert got.reason.startswith(f"finding {root['id']} would break schemas/finding.schema.json with this verdict")
+    assert "longer than 512 characters" in got.reason
+    assert audit.entries(ENGAGEMENT) == before
+    assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"

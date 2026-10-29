@@ -2,6 +2,7 @@
 positive fixture and never on its negative, replies that disagree or fail are inconclusive, header names match without
 case and values by the table's fixed pattern, and a rule with no row is not replayable, with the reason."""
 
+import copy
 import json
 import os
 import shutil
@@ -214,3 +215,18 @@ def test_a_table_that_does_not_load_leaves_every_module_importable(tmp_path):
     assert len(lines) == 2 and all("status_between" in line for line in lines), got.stdout
     # The replay parser turns the table's problem into a parse failure, so the run loop fails the call and moves nothing.
     assert lines[0].startswith("refused: VerifyError") and lines[1].startswith("refused: ParseError"), got.stdout
+
+
+def test_a_row_whose_drop_reason_could_outgrow_the_schema_is_refused():
+    # A not_reproduced reason names every missed criterion for every send, in the table's words. A row whose reason could
+    # run past the 512 characters schemas/finding.schema.json allows a verification reason would write a verdict the
+    # reader then refuses for good, so the table check refuses the row first.
+    kinds = web.table().kinds
+    doc = copy.deepcopy(web.table().doc)
+    row = doc["verification"]["web"]["zap_baseline"][10098]
+    row["criteria"] = [{"kind": "header_matches", "name": "access-control-allow-origin", "value": "^" + "a" * 200 + "$"}]
+    problems = web.table_problems(doc, kinds)
+    assert len(problems) == 1 and "web.zap_baseline.10098" in problems[0] and f"{web.REASON_MAX} characters" in problems[0], problems
+    # The same pattern, short enough, passes.
+    row["criteria"][0]["value"] = "^" + "a" * 20 + "$"
+    assert web.table_problems(doc, kinds) == []
