@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import findings, loot, parse, records
+from knight import findings, graph, loot, parse, records
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -47,7 +47,7 @@ DETECTED = [
 
 
 def scrubbed(text, field="evidence", engagement=ENGAGEMENT, run_id="r1"):
-    out, count = loot.scrub(engagement, run_id, "zap", [{field: text, "path": "/"}], (field, "path"))
+    out, count = loot.scrub(engagement, run_id, "zap", [{field: text, "path": "/"}], {field: parse.MAX_FIELD, "path": parse.MAX_URL})
     return out[0][field], count
 
 
@@ -187,4 +187,28 @@ def test_the_key_file_is_the_hmac_key_and_a_short_one_is_refused():
 
 def test_an_engagement_id_that_cannot_name_a_folder_is_refused():
     with pytest.raises(loot.LootError, match="cannot name"):
-        loot.scrub("../x", "r1", "zap", [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}], ("evidence",))
+        loot.scrub("../x", "r1", "zap", [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}], {"evidence": parse.MAX_FIELD})
+
+
+def crawl_page(**page):
+    """A crawl page as parse.scrapling_crawl_v1 writes it and run.execute names its target, so graph._page can read it."""
+    base = {"target": "juice-shop.lab.test", "path": "/", "status": 200, "content_type": "text/html", "server": None, "powered_by": None,
+            "location": None, "title": None, "forms": [], "scripts": [], "truncated": False, "basis": {"status": "observed", "title": "observed"}}
+    return {**base, **page}
+
+
+def test_a_scrubbed_crawl_path_stays_within_the_crawl_cap_and_the_graph_reads_it():
+    """A page path the parser capped at MAX_FIELD grows when a short session value becomes a placeholder; the cap is the parser's, not the ZAP URL cap."""
+    tail = ";jsessionid=CANARY01"
+    path = "/" + "a" * (parse.MAX_FIELD - 1 - len(tail)) + tail
+    assert len(path) == parse.MAX_FIELD and parse.PATH.fullmatch(path)
+    (out,), count = loot.scrub(ENGAGEMENT, "c1", "scrapling", [crawl_page(path=path)], loot.FIELDS["scrapling_crawl_v1"])
+    assert count == 1 and "CANARY01" not in out["path"]
+    assert len(out["path"]) <= parse.MAX_FIELD, len(out["path"])
+    assert parse.PATH.fullmatch(out["path"])
+    assert not re.search(r"\{loot:[^}]*$", out["path"])
+    # graph._page is what knight graph and knight plan read the record through; it refuses a path over the crawl cap.
+    read = graph._page(out, "juice-shop.lab.test", "rec.json")
+    assert read["path"].startswith("/" + "a" * 10)
+    # The ZAP path keeps the URL cap the ZAP parser gives it.
+    assert loot.FIELDS["zap_json_v1"]["path"] == parse.MAX_URL and loot.FIELDS["scrapling_crawl_v1"]["path"] == parse.MAX_FIELD

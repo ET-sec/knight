@@ -36,14 +36,19 @@ import hmac
 import json
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from knight import parse, paths, records
 
 KEY_FILE = "handle.key"
-# The fields of each parser's records that repeat the target's text, in the order the finding reads them.
-FIELDS: dict[str, tuple[str, ...]] = {"zap_json_v1": ("evidence", "attack", "param", "path"), "scrapling_crawl_v1": ("path", "title")}
+# The fields of each parser's records that repeat the target's text, in the order the finding reads them, each with the
+# cap that parser puts on it: the ZAP parser keeps a path up to MAX_URL, the crawl parser caps every field at MAX_FIELD and
+# graph._page refuses a page path over it, so a scrubbed field is cut back to its own parser's cap, never to another's.
+FIELDS: dict[str, dict[str, int]] = {
+    "zap_json_v1": {"evidence": parse.MAX_FIELD, "attack": parse.MAX_FIELD, "param": parse.MAX_FIELD, "path": parse.MAX_URL},
+    "scrapling_crawl_v1": {"path": parse.MAX_FIELD, "title": parse.MAX_FIELD},
+}
 # The fields findings.finding_id hashes: they get the kind alone, so the id holds across session values.
 ID_FIELDS = frozenset({"path", "param"})
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
@@ -165,16 +170,15 @@ def _keep(engagement: str, run_id: str, tool: str, key: bytes, kind: str, value:
     return h
 
 
-def _cap(field: str, text: str) -> str:
-    limit = parse.MAX_URL if field == "path" else parse.MAX_FIELD
+def _cap(limit: int, text: str) -> str:
     if len(text) <= limit:
         return text
     # A handle cut in the middle would read as text; drop the tail instead.
     return CUT_HANDLE.sub("", text[:limit])
 
 
-def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: tuple[str, ...]) -> tuple[list[dict[str, Any]], int]:
-    """The parsed records with every secret in `fields` moved to the loot store, and how many distinct secrets moved.
+def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:
+    """The parsed records with every secret in `fields` (field name to its parser's cap, as FIELDS lists them) moved to the loot store, and how many distinct secrets moved.
 
     Two passes: the detectors find the values in every record of the batch, then
     every occurrence of each value is replaced in every record's text fields, so
@@ -209,6 +213,6 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
                 if secret in text:
                     kind, h = handles[secret]
                     text = text.replace(secret, f"{{loot:{kind}}}" if field in ID_FIELDS else f"{{loot:{kind}:{h}}}")
-            new[field] = _cap(field, text)
+            new[field] = _cap(fields[field], text)
         out.append(new)
     return out, len(found)
