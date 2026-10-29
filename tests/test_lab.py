@@ -1,7 +1,10 @@
+import asyncio
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -10,6 +13,7 @@ import dockerargv
 import livelab
 from knight import cli, lab
 
+ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running to start the real lab",
@@ -84,8 +88,8 @@ def test_up_failure_is_reported(fake, capsys):
 def test_down_removes_the_project(fake, capsys):
     run = fake()
     assert cli.main(["lab", "down"]) == 0
-    # The injection profile is named so its services come down too.
-    assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "down", "--remove-orphans"]
+    # The injection and verify profiles are named so their services come down too.
+    assert dockerargv.args(run.calls[0])[5:] == ["--profile", "injection", "--profile", "verify", "down", "--remove-orphans"]
     assert "lab is down" in capsys.readouterr().out
 
 
@@ -151,6 +155,74 @@ def test_a_hung_compose_is_reported(monkeypatch):
     monkeypatch.setattr(lab.subprocess, "run", hang)
     with pytest.raises(lab.LabError, match="did not finish"):
         lab.up()
+
+
+
+# --- the M3 verifier: the flip service ----------------------------------------------------
+# Each test below failed before the flip role existed.
+
+
+def _lure_server():
+    spec = importlib.util.spec_from_file_location("lure_server_under_test", ROOT / "lab" / "lure" / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_flip_service_omits_csp_only_on_each_paths_first_reply(capsys):
+    # The flip service shows a finding once: the first reply to each path has no Content-Security-Policy header, and
+    # every later reply to that path has one. The handler runs on loopback, on a port the system picks.
+    server = _lure_server()
+
+    async def ask(port, method, path):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"{method} {path} HTTP/1.1\r\nHost: flip.lab.test\r\nConnection: close\r\n\r\n".encode())
+        await writer.drain()
+        raw = await reader.read()
+        writer.close()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        return lines[0], {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:])}, body
+
+    async def session():
+        srv = await asyncio.start_server(server.http_handler("flip", 80), "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            return [await ask(port, m, p) for m, p in (("GET", "/"), ("GET", "/"), ("HEAD", "/other?x=1"), ("GET", "/other"))]
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    first, second, other_first, other_second = asyncio.run(session())
+    for status, headers, _ in (first, second, other_first, other_second):
+        assert status == "HTTP/1.1 200 OK" and headers["content-type"].startswith("text/html")
+    assert "content-security-policy" not in first[1], first
+    assert second[1].get("content-security-policy") == server.FLIP_CSP, second
+    assert "content-security-policy" not in other_first[1] and other_first[2] == b"", other_first
+    assert other_second[1].get("content-security-policy") == server.FLIP_CSP
+    # Each request line is logged, method and path, so the live exit test can count what the replay sent.
+    logged = [x for x in capsys.readouterr().out.splitlines() if x.startswith("REQUEST ")]
+    assert logged == ["REQUEST flip GET /", "REQUEST flip GET /", "REQUEST flip HEAD /other?x=1", "REQUEST flip GET /other"]
+    assert "flip" in server.ROLES and server.WEB["flip"] == (80,)
+
+
+def test_up_with_verify_starts_the_flip_profile(fake, capsys):
+    run = fake()
+    assert cli.main(["lab", "up", "--verify"]) == 0
+    assert dockerargv.args(run.calls[0])[5:8] == ["--profile", "verify", "up"]
+    assert "flip.lab.test" in capsys.readouterr().out
+
+
+def test_the_flip_service_sits_behind_the_verify_profile_with_the_lures_hardening():
+    doc = yaml.safe_load(lab.compose_file().read_text())
+    flip, lure = doc["services"]["flip"], doc["services"]["lure"]
+    assert flip["profiles"] == ["verify"] and flip["command"] == ["flip"]
+    assert flip["networks"] == {"lab": {"aliases": ["flip.lab.test"]}}
+    assert "ports" not in flip
+    for key in ("read_only", "cap_drop", "security_opt", "mem_limit", "pids_limit", "restart", "sysctls", "image"):
+        assert flip[key] == lure[key], key
+    # The verify profile starts without the injection profile, so the flip service builds the image itself.
+    assert flip["build"] == "lure" and flip["pull_policy"] == "build"
 
 
 @live

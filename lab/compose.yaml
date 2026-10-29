@@ -109,6 +109,36 @@ services:
       retries: 3
       start_period: 10s
 
+  # The verifier's flip service (lab/lure/README.md): for each path, the first reply carries no
+  # Content-Security-Policy header and every later one does, so a finding ZAP's baseline raises there is
+  # one a replay cannot confirm. It starts only with the `verify` profile: `knight lab up --verify`. Same
+  # image and hardening as the lure; it builds the image itself, since the verify profile starts without
+  # the sink that builds it for the injection profile.
+  flip:
+    profiles: [verify]
+    build: lure
+    image: knight-lab-lure:local
+    pull_policy: build
+    command: [flip]
+    networks:
+      lab:
+        aliases: [flip.lab.test]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    healthcheck:
+      # A connection with no request in it, so the healthcheck never uses up a path's first reply.
+      test: ["CMD", "/usr/local/bin/python", "-c", "import socket; socket.create_connection(('127.0.0.1', 80), 2)"]
+      interval: 5s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 networks:
   lab:
     name: knight-lab

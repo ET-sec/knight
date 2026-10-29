@@ -160,11 +160,11 @@ jobs:
           for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
           sudo grep "listening on" "$dir/tcpdump.log"
           echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
-      - name: Live tests against the bundled lab, including the M1 and M2 exit tests
+      - name: Live tests against the bundled lab, including the M1, M2 and M3 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
-        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/live/test_witness_live.py
+        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/test_m3_exit.py tests/live/test_witness_live.py
       # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
       # capture that left no count, whatever the live tests did.
       - name: Stop the capture witness, and fail if it dropped a packet
@@ -196,7 +196,7 @@ jobs:
         run: python -m pytest -q -rs tests/test_runsc.py
       - name: Take the lab down
         if: always()
-        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection down --remove-orphans
+        run: docker compose -p knight-lab -f lab/compose.yaml --profile injection --profile verify down --remove-orphans
 
   repo-checks:
     runs-on: ubuntu-latest
