@@ -36,7 +36,9 @@ for one call, failing closed at every step:
    ones too. A 403 or 429 stops the source for the rest of the run. A halt or
    a lane stop while the fetch runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
-   stop lets a fetch already under way finish.
+   stop lets a fetch already under way finish. The fetcher's timeout is cut
+   to the seconds left before the engagement window ends, and a fetch
+   killed there reads as halted with the cause `window_closed`.
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
    is written. A raw reply is kept only when the scope sets `keep_raw`, and
@@ -74,7 +76,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, container, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, run, tools
+from knight import audit, authorize, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -767,19 +769,28 @@ def execute(
         call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
         isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
+        # No fetch runs past the window, as run.execute caps a tool: the profile's timeout, or the seconds left.
+        timeout, at_window_end = credential.tool_timeout(prof.timeout_seconds, verified_scope, now())
         try:
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
-            outcome = box.run(prof, argv, image, isolation, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
+            outcome = box.run(prof, argv, image, isolation, timeout=timeout, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
         except container.RunError as exc:
             # The container ran, so questions may have gone out: recorded as sent, so the rate holds for the next call.
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
             # did not confirm keeps its start open (audit.open_starts).
+            unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
+            if at_window_end and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                # The fetch ran into the window end and was killed there: the window stopped it, as a halt would.
+                said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
+                _query(call, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, failure_class=failure.POLICY)
+                result.status, result.reasons, result.queries, result.failure_class = "halted", [said], 1, failure.POLICY
+                return result
             said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
             # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
-            _query(call, sent=True, status="failed", reasons=[said], **({"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}), failure_class=cls)
+            _query(call, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
         if outcome.stopped:

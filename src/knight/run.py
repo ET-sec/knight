@@ -83,7 +83,10 @@ Order matters, and every step fails closed:
    so a Docker daemon that does not answer, a gate that cannot answer or
    an owner's proof Knight could not check never counts against the run. A
    tool the run's own stop killed (an owner's proof that went stale, as
-   `run_killed` says) is recorded halted with that cause. A call whose
+   `run_killed` says) is recorded halted with that cause. A tool's timeout
+   is cut to the seconds left before the engagement window ends, on the
+   wall clock, and a tool killed there is recorded halted with the cause
+   `window_closed`. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
    `unstopped`, and its start stays open for the next halt. A chain whose
    tail does not verify refuses the call's entry: the record and evidence
@@ -111,7 +114,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, failure, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, container, credential, daemons, decision, failure, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -885,15 +888,33 @@ def execute(
     isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
     tool_name = f"knight-{secrets.token_hex(6)}"
     may_run[:] = [tool_name, f"{tool_name}-guard"]
+
+    def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:
+        # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
+        # wrote is stored, never parsed.
+        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
+        if proc is not None and proc.stdout:
+            result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
+        result.record = write_record(result, extra)
+        return result
+
+    # No tool runs past the window: its timeout is the profile's, or the seconds left before the window ends.
+    timeout, at_window_end = credential.tool_timeout(prof.timeout_seconds, verified_scope)
     try:
-        outcome = box.run(prof, argv, image, isolation, name=tool_name, stopped=stopped)
+        outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=timeout, stopped=stopped)
     except (guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)], failure.INFRA_TRANSIENT)
     except RunError as exc:
         extra["egress"] = egress
-        if isinstance(exc, container.UnstoppedError):
+        unstopped = isinstance(exc, container.UnstoppedError)
+        if unstopped:
             # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
             extra["unstopped"] = True
+        if at_window_end and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            # The tool ran into the window end and was killed there: the window stopped it, as a halt would.
+            extra["cause"] = credential.WINDOW_CLOSED
+            ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
+            return halt(f"{ended}: {exc}" if unstopped else f"{ended}; this call's container was killed", failure.POLICY, None)
         return failed_run(exc, argv)
     if outcome.unstopped:
         extra["unstopped"] = True
@@ -912,11 +933,7 @@ def execute(
         if killed:
             extra["cause"] = killed[0]
             why = f"{killed[1]}; this call's container was killed"
-        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode, failure_class=failure.DECOY if stopped_why else failure.POLICY)
-        if proc.stdout:
-            result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
-        result.record = write_record(result, extra)
-        return result
+        return halt(why, failure.DECOY if stopped_why else failure.POLICY, proc)
     if len(proc.stdout) > container.MAX_OUTPUT:
         result = Result("failed", call, reasons=[f"output larger than {container.MAX_OUTPUT} bytes was discarded"], argv=argv, exit_code=proc.returncode, failure_class=failure.TOOL)
         extra["failure"] = "output_cap"

@@ -1277,7 +1277,8 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     assert result.status == "done", result.reasons
     assert box.runs == [
         ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve"), 60),
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), None),
+        # The tool's timeout is passed as run.execute sets it: the profile's, far from the window end.
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
 
@@ -2113,7 +2114,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     monkeypatch.setattr(container, "backend", lambda daemon=None: box)
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
-    assert box.runs == [("nmap", "img-nmap", container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img"), None)]
+    assert box.runs == [("nmap", "img-nmap", container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img"), profile.load("scout", "nmap").timeout_seconds)]
 
 
 @needs_opa
@@ -2289,6 +2290,72 @@ def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home
     entry = [e["data"] for e in audit.read("eng-1") if e["kind"] == "call"][-1]
     assert entry["status"] == "halted" and entry["cause"] == "proof_stale" and entry["failure_class"] == "policy"
     assert fake.tools[0].tool_box.state == "killed"
+
+
+# --- A tool is capped at the window end, and a kill there is a halt with cause window_closed ---
+
+
+def _seconds_before_the_window_end(monkeypatch, sc, seconds):
+    """Put the credential's clock, the one the run loop measures the window by, `seconds` before the window ends."""
+    from datetime import datetime
+
+    end = datetime.fromisoformat(str(sc["window"]["end"]).replace("Z", "+00:00"))
+    monkeypatch.setattr(credential, "_now", lambda: end - timedelta(seconds=seconds))
+
+
+@needs_opa
+def test_a_tool_is_capped_at_the_window_end(verified, home, monkeypatch):
+    # A tool started 90 seconds before the window ended got its profile's 1800 seconds and ran on past the end.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _seconds_before_the_window_end(monkeypatch, verified[0], 90)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (tool,) = fake.tools
+    assert 0 < tool.timeout <= 90 < profile.load("scout", "nmap").timeout_seconds
+
+
+@needs_opa
+def test_a_tool_far_from_the_window_end_keeps_its_profiles_timeout(verified, home, monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _seconds_before_the_window_end(monkeypatch, verified[0], 7200)
+    assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
+    (tool,) = fake.tools
+    assert tool.timeout == profile.load("scout", "nmap").timeout_seconds
+
+
+@needs_opa
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_tool_killed_at_the_window_end_is_halted_window_closed(verified, home, monkeypatch, confirmed):
+    # The kill at the capped timeout read as the tool's own timeout, failed with knight_timeout, though the window
+    # ending stopped it. It is a halt with the cause window_closed, policy, and keeps unstopped when the kill is in doubt.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.hang = lambda r: not r.resolving
+    if not confirmed:
+        fake.kill_fails = STALLED
+    _seconds_before_the_window_end(monkeypatch, verified[0], 90)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "halted", (result.status, result.reasons)
+    assert result.reasons[0].startswith(f"the engagement window ended at {verified[0]['window']['end']} while the tool ran")
+    # A kill the daemon did not confirm says the container may still run; only a confirmed kill says it was killed.
+    assert result.reasons[0].endswith("; this call's container was killed" if confirmed else "may still run")
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
+    assert "failure" not in json.loads(result.record.read_text())
+    assert entry.get("unstopped", False) is (not confirmed)
+    (tool,) = fake.tools
+    assert tool.tool_box.state == ("killed" if confirmed else "running")
+
+
+@needs_opa
+def test_a_tool_whose_own_timeout_fires_before_the_window_end_is_still_a_tool_timeout(verified, home, monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.hang = lambda r: not r.resolving
+    _seconds_before_the_window_end(monkeypatch, verified[0], 7200)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and _failure(result) == "knight_timeout"
+    assert _calls()[-1]["failure_class"] == "tool" and "cause" not in _calls()[-1]
 
 
 # --- Every answer meets the tripwires, a stop after the lookup, a screen that raises ---

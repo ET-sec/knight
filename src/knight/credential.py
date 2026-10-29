@@ -41,6 +41,10 @@ is recorded as `credential_renew_failed` and tried again after 1, 5 and 15
 seconds (RENEW_RETRY_SECONDS); a failure after the last pause revokes with its
 reason. Every other failed check revokes at once.
 
+A tool's timeout is cut to the seconds left before the window ends
+(tool_timeout), so no tool runs past the window, and a tool killed there is
+recorded halted with the cause `window_closed`.
+
 Lanes never renew their own credentials; only this harness does.
 """
 
@@ -56,6 +60,8 @@ from knight import audit, failure
 
 LIFETIME = timedelta(minutes=15)
 RENEW_EVERY = timedelta(minutes=1)
+# The cause on a call whose tool ran into the window end and was killed there (tool_timeout).
+WINDOW_CLOSED = "window_closed"
 # Refusals no target caused here, left uncounted at renewal: a plan's bookkeeping refused it, a decoy stopped its lane,
 # it only follows a stopped lane, run or source (a 403 or 429 from the source itself), Knight would not look its lab
 # name up, or Knight does not connect over its address family yet. Each mark's failure class is in failure.MARKS.
@@ -90,13 +96,40 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _stamp(value: object) -> datetime:
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
 def _in_window(scope: dict[str, Any], now: datetime) -> bool:
     try:
-        start = datetime.fromisoformat(str(scope["window"]["start"]).replace("Z", "+00:00"))
-        end = datetime.fromisoformat(str(scope["window"]["end"]).replace("Z", "+00:00"))
+        start = _stamp(scope["window"]["start"])
+        end = _stamp(scope["window"]["end"])
     except (KeyError, TypeError, ValueError):
         return False
     return start <= now <= end
+
+
+def window_end(scope: dict[str, Any]) -> datetime | None:
+    """When the scope's engagement window ends, or None when it has no end Knight can read."""
+    try:
+        return _stamp(scope["window"]["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def tool_timeout(timeout: int, scope: dict[str, Any], now: datetime | None = None) -> tuple[int, bool]:
+    """A tool's timeout cut to the whole seconds left before the window ends, and whether the window end set it.
+
+    The window end is measured on the wall clock at `now`, so a sleep and wake of the machine can shift it. A tool
+    started with less than a second left gets one second; the gate refuses a call once the window has ended.
+    """
+    end = window_end(scope)
+    if end is None:
+        return timeout, False
+    left = (end - (now or _now())).total_seconds()
+    if left >= timeout:
+        return timeout, False
+    return max(1, int(left)), True
 
 
 class RunCredential:

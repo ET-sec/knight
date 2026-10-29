@@ -1172,6 +1172,57 @@ def test_a_cut_off_fetch_is_recorded_as_sent_and_the_rate_still_holds(signed, bo
     assert len(box.sleeps) == 1 and box.sleeps[0] > 11
 
 
+def seconds_before_the_window_end(doc, seconds):
+    """The lookup's clock, `seconds` before the scope's window ends."""
+    from datetime import datetime, timedelta
+
+    end = datetime.fromisoformat(str(doc["window"]["end"]).replace("Z", "+00:00"))
+    return lambda: end - timedelta(seconds=seconds)
+
+
+@needs_opa
+def test_an_osint_fetch_is_capped_at_the_window_end(signed, box, monkeypatch):
+    # A fetch started 90 seconds before the window ended got its profile's 300 seconds.
+    timeouts = []
+    monkeypatch.setattr(osint.container, "_container", lambda cmd, name, timeout, **k: timeouts.append(timeout) or box.container(cmd, name, timeout, **k))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    doc = verified(signed)
+    assert go(box, call(), doc, now=seconds_before_the_window_end(doc, 90)).status == "done"
+    assert 0 < timeouts[-1] <= 90 < profile.load("osint", "crtsh").timeout_seconds
+
+
+@needs_opa
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_an_osint_fetch_killed_at_the_window_end_is_halted_window_closed(signed, box, monkeypatch, confirmed):
+    # The kill at the capped timeout read as the fetcher's own timeout, failed with class tool, though the window ending stopped it.
+    def killed(cmd, name, timeout, **_):
+        box.cmds.append(cmd)
+        cut = subprocess.TimeoutExpired(cmd, timeout)
+        if confirmed:
+            raise osint.run.RunError(f"tool did not finish in {timeout} seconds and was killed") from cut
+        raise osint.container.UnstoppedError(f"tool did not finish in {timeout} seconds and Knight could not confirm its kill: stalled; its container {name} may still run") from cut
+
+    monkeypatch.setattr(osint.container, "_container", killed)
+    doc = verified(signed)
+    result = go(box, call(), doc, now=seconds_before_the_window_end(doc, 90))
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "halted" and result.failure_class == "policy", (result.status, result.reasons)
+    assert q["status"] == "halted" and q["cause"] == "window_closed" and q["failure_class"] == "policy" and q["sent"] is True
+    assert q.get("unstopped", False) is (not confirmed)
+
+
+@needs_opa
+def test_an_osint_fetch_whose_own_timeout_fires_before_the_window_end_is_still_the_fetchers_failure(signed, box, monkeypatch):
+    def killed(cmd, name, timeout, **_):
+        raise osint.run.RunError(f"tool did not finish in {timeout} seconds and was killed") from subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(osint.container, "_container", killed)
+    doc = verified(signed)
+    result = go(box, call(), doc, now=seconds_before_the_window_end(doc, 7200))
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "failed" and q["failure_class"] == "tool" and "cause" not in q
+
+
 @needs_opa
 def test_a_reply_cut_off_at_its_deadline_keeps_its_status_and_what_arrived(signed, box):
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"), error="the reply took longer than 60 seconds and was cut off")]
