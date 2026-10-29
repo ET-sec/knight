@@ -269,7 +269,7 @@ Retention, transfer, model provider use, legal hold, destruction and incident ha
    gitleaks git . --redact --no-banner --config .gitleaks.toml
    ```
 
-   Each control row above names the test that proves it. The unit tests run the gate only on a release binary whose SHA-256 matches the one Knight pins (`src/knight/opa.py`), found through `KNIGHT_TEST_OPA`, `~/.knight/bin` or your path; a build from source matches none, and the tests that need it skip locally and fail in CI. `KNIGHT_LAB_TESTS=1 python -m pytest -q tests/test_lab.py` also starts the real lab and checks that its network is internal.
+   Each control row above names the test that proves it. The unit tests run the gate only on a release binary whose SHA-256 matches the one Knight pins (`src/knight/opa.py`): the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first found in `~/.knight/bin` or on your path. A build from source matches none, and the tests that need it skip locally and fail in CI. `KNIGHT_LAB_TESTS=1 python -m pytest -q tests/test_lab.py` also starts the real lab and checks that its network is internal.
 3. **Read CI.** Every pull request shows the five<!--fact:required_checks--> required checks, and the workflow file shows what each job runs.
 4. **Read the ruleset and CODEOWNERS.** The `protect-main` ruleset and [.github/CODEOWNERS](../.github/CODEOWNERS) show what protects `main` and who reviews policy changes.
 5. **Check the history.** Decision records change only through superseding records or dated notes, and `main` has linear history.

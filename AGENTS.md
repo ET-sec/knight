@@ -17,7 +17,7 @@ The ground rules of [CONTRIBUTING.md](CONTRIBUTING.md#ground-rules-for-changes),
 
 ## Setup
 
-You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins, for the policy checks below. Knight itself never runs an `opa` from your path: it runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by SHA-256 and version (`src/knight/opa.py`). The unit tests check a release binary the same way, from `KNIGHT_TEST_OPA`, then `~/.knight/bin`, then your path, so an agent puts `KNIGHT_TEST_OPA=<a release binary>` on every test command line and the tests never read `~/.knight`; a build from source, such as Homebrew's, matches no release hash. In a clone of your own, with a virtual environment of its own active, run from the repository root (a worktree skips these lines; see **Worktrees** below):
+You need Python 3.11<!--fact:python_min--> or later, and on your path OPA 1.21.2<!--fact:opa_version--> and gitleaks 8.30.1<!--fact:gitleaks_version-->, the versions CI pins, for the policy checks below. Knight itself never runs an `opa` from your path: it runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by its Secure Hash Algorithm 256 (SHA-256) hash and version (`src/knight/opa.py`). The unit tests check a release binary the same way: the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first of `~/.knight/bin` and your path. An agent puts `KNIGHT_TEST_OPA=<a release binary>` on every test command line, so the tests never read `~/.knight`; a build from source, such as Homebrew's, matches no release hash. In a clone of your own, with a virtual environment of its own active, run from the repository root (a worktree skips these lines; see **Worktrees** below):
 
 ```sh
 pip install --require-hashes -r requirements-dev.txt
@@ -43,7 +43,7 @@ Run these from the repository root, or from the worktree root. CI runs each of t
 ```sh
 opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null && opa test policy catalog examples/scope
 opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.knight.gate_test.example_allows_lab_call; x == true'
-PYTHONPATH=src python -m pytest -q -n auto
+KNIGHT_TEST_OPA=<a release binary> PYTHONPATH=src python -m pytest -q -n auto
 python scripts/check_repo.py
 python scripts/facts.py --check
 gitleaks git . --redact --no-banner --config .gitleaks.toml
