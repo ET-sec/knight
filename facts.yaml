@@ -250,6 +250,8 @@ facts:
     untagged:
       - '\b(\w+) replies that all'
       - 'resends? [^.|]{0,80}?\b(two|three|four|five|\d+) times'
+      - '\b(two|three|four|five|\d+) replays\b'
+      - '\b(two|three|four|five|\d+) GET or HEAD requests\b'
   replay_body_cap_mib:
     source: {python: replay/replay.py, name: MAX_BODY, divide_by: 1048576}
     copies:
