@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import conftest
 import opabin
 import pytest
 
@@ -350,3 +351,16 @@ def test_the_session_binary_is_a_release_binary_of_the_pinned_version():
     assert opa.SHA256[opa.platform_key()][found.asset] == found.sha256
     assert os.stat(found.path).st_mode & 0o022 == 0
     assert Path(opa.argv("version")[0]) == found.path
+
+
+# --- the session's OPA (tests/conftest.py) ---------------------------------------------------------
+# Each test below failed before its fix.
+
+
+def test_an_empty_knight_test_opa_names_no_candidate(monkeypatch):
+    # `if named:` let a set but empty KNIGHT_TEST_OPA fall through to ~/.knight/bin and PATH, which an agent's
+    # session must never read. Set, empty included, it alone is the candidate list.
+    monkeypatch.setenv("KNIGHT_TEST_OPA", "")
+    assert conftest._opa_candidates() == []
+    monkeypatch.setenv("KNIGHT_TEST_OPA", "/nowhere/opa")
+    assert conftest._opa_candidates() == [("KNIGHT_TEST_OPA", Path("/nowhere/opa"))]

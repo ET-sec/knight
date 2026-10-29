@@ -163,10 +163,14 @@ def unbuilt_editions_allowed(monkeypatch):
 
 
 def _opa_candidates() -> list[tuple[str, Path]]:
-    """Where a test session may take its OPA from, in order. `KNIGHT_TEST_OPA`, when set, is the only one."""
+    """Where a test session may take its OPA from, in order.
+
+    `KNIGHT_TEST_OPA`, when set, is the only one, and set but empty it names none, so a session that set it never
+    falls back to ~/.knight/bin or PATH.
+    """
     named = os.environ.get("KNIGHT_TEST_OPA")
-    if named:
-        return [("KNIGHT_TEST_OPA", Path(named))]
+    if named is not None:
+        return [("KNIGHT_TEST_OPA", Path(named))] if named else []
     found = [("~/.knight/bin", Path.home() / ".knight" / "bin" / f"opa-{opa.VERSION}")]
     on_path = shutil.which("opa")
     if on_path:
