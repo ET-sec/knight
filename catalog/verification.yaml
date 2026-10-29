@@ -22,9 +22,11 @@
 #                 header_absent   no header of that name
 #                 header_present  a header of that name
 #                 header_matches  a header of that name whose value, as the
-#                                 replay record holds it (control characters
-#                                 stripped, cut at 256), matches the fixed
-#                                 regular expression in full
+#                                 replay record holds it, matches the fixed
+#                                 regular expression in full (control
+#                                 characters stripped; a value longer than 256
+#                                 characters is kept as no value, and the reply
+#                                 cannot be judged on it)
 #                 body_contains   name `body`; the value is one of the row's
 #                                 markers, found in the body
 #               Header names are lowercase and match a reply's names without
