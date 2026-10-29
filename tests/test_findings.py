@@ -182,6 +182,19 @@ def unvouched(case, f):
     if case == "replies to another request":
         verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", reply_sha256="d" * 64), criteria=[], met=[], reason="x")
         return "holds no replies to this finding's request"
+    # The judge's own result with one other field changed: the reader compares each, so each is caught.
+    if case == "a reason the judge did not give":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), reason="all 3 replies met every criterion, trust me")
+        return "judged again"
+    if case == "a met list the judge did not give":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), met=[True, True, None])
+        return "judged again"
+    if case == "criteria the judge did not give":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), criteria=[])
+        return "judged again"
+    if case == "a drop that states reproduced":
+        verdict("finding_dropped", f, replay(f, "10038-positive.jsonl"))
+        return "states result 'reproduced', and that kind states not_reproduced"
     raise AssertionError(case)
 
 
@@ -195,7 +208,8 @@ def verdict_data(f, rep):
 @pytest.mark.parametrize("case", ["no such entry", "the scan itself", "a failed call", "another request", "another record", "written by a tester",
                                   "an unknown finding", "another scheme", "another source", "a record that names another replay",
                                   "a verdict naming another request", "an inconclusive verdict on a failed replay of another request",
-                                  "replies to another request"])
+                                  "replies to another request", "a reason the judge did not give", "a met list the judge did not give",
+                                  "criteria the judge did not give", "a drop that states reproduced"])
 def test_a_verdict_whose_replay_the_chain_does_not_vouch_for_stops_the_listing(home, case):
     scan()
     f = csp_at_root()
