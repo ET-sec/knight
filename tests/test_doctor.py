@@ -52,7 +52,7 @@ def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch)
     runs = []
     monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
 
-    def run(argv, timeout=30, env=None):
+    def run(argv, timeout=30, env=None, cwd=None):
         runs.append((argv, env))
         return proc("PASS: 121/121\n")
 
@@ -72,11 +72,32 @@ def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatc
     (tmp_path / "catalog" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if true\n")
     runs = []
     monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
-    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None: runs.append(argv) or proc("PASS: 1/1\n"))
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None, cwd=None: runs.append(argv) or proc("PASS: 1/1\n"))
     doctor.gate_tests(tmp_path)
     assert runs and str(tmp_path / "catalog") not in runs[0]
     assert str(tmp_path / "catalog" / "tools.yaml") in runs[0]
     assert not any("zz_test" in arg for arg in runs[0])
+
+
+def test_gate_tests_refuse_a_root_with_a_colon_and_run_opa_in_a_private_folder(tmp_path, monkeypatch):
+    # OPA reads `a:b` as a data prefix and a path, so doctor ran tests from a folder relative to its working directory.
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    runs = []
+    real_run = subprocess.run
+
+    def run(argv, **kw):
+        runs.append((argv, kw))
+        return proc("PASS: 1/1\n") if argv[0] == "/installed/opa-1.21.2" else real_run(argv, **kw)
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)
+    root = tmp_path / "k:evil"
+    check = doctor.gate_tests(root)
+    assert check.status == doctor.FAIL and str(root) in check.detail and '":"' in check.detail
+    assert not any(argv[0] == "/installed/opa-1.21.2" for argv, _ in runs)
+    monkeypatch.chdir(tmp_path)
+    doctor.gate_tests(gate.repo_root())
+    cwd = next(kw.get("cwd") for argv, kw in runs if argv[0] == "/installed/opa-1.21.2")
+    assert cwd is not None and Path(cwd) != tmp_path and not Path(cwd).exists()
 
 
 def test_docker_daemon_down_fails(monkeypatch):

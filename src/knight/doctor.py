@@ -18,6 +18,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -25,7 +26,7 @@ from pathlib import Path
 
 from knight import approval, authorize, confine, daemons, doh, images, lab, passkey, tools
 from knight import opa as installed_opa
-from knight.gate import RULE_FILES, repo_root
+from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 # A row that looked at nothing: outside the session's role, or about a host this machine is not. Printed as "not checked".
@@ -66,9 +67,10 @@ class Check:
     detail: str
 
 
-def _run(argv: list[str], timeout: int = 30, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str] | None:
+def _run(argv: list[str], timeout: int = 30, env: dict[str, str] | None = None,
+         cwd: str | None = None) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False, env=env, cwd=cwd)
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -96,6 +98,9 @@ def opa() -> Check:
 def gate_tests(root: Path | None = None) -> Check:
     """Run the gate's own tests against the real catalog with the installed OPA, so a broken policy is caught here."""
     root = root or repo_root()
+    refusal = colon_refusal(root)
+    if refusal is not None:
+        return Check("gate tests", FAIL, refusal)
     # The tests live in policy/. The catalog goes in by its named file from gate.RULE_FILES, so a file planted
     # beside it, a test included, never runs here.
     catalog = [str(root / rel) for rel in RULE_FILES if rel.startswith("catalog/")]
@@ -103,7 +108,9 @@ def gate_tests(root: Path | None = None) -> Check:
         argv = installed_opa.argv("test", str(root / "policy"), *catalog, str(root / "examples" / "scope"))
     except installed_opa.OpaError as exc:
         return Check("gate tests", FAIL, f"skipped: {exc}")
-    proc = _run(argv, 120, env={})
+    # OPA runs in an empty private folder, removed after, so no path it reads resolves against doctor's own.
+    with tempfile.TemporaryDirectory() as tmp:
+        proc = _run(argv, 120, env={}, cwd=tmp)
     if proc is None:
         return Check("gate tests", FAIL, "opa test did not finish")
     last = (proc.stdout.strip().splitlines() or ["no output"])[-1]

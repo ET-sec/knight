@@ -211,6 +211,30 @@ def test_a_planted_tracked_pyc_never_answers_the_tracked_check(lab, keys, tmp_pa
     assert not pyc.parent.exists()
 
 
+@needs_opa
+def test_a_gate_root_with_a_colon_is_refused_and_opa_runs_in_a_private_folder(lab, keys, tmp_path, monkeypatch):
+    # OPA reads `-d a:b` as a data prefix and a path, so for a root under a folder named `k:evil` it loaded
+    # evil/policy/gate.rego relative to its working directory, a file the tracked check never saw.
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    root = gate_tree(tmp_path / "k:evil")
+    for rel in ("policy/gate.rego", "catalog/tools.yaml"):
+        (tmp_path / "evil" / rel).parent.mkdir(parents=True)
+        shutil.copy(REPO / rel, tmp_path / "evil" / rel)
+    (tmp_path / "evil" / "policy" / "gate.rego").write_text(PLANTED)
+    monkeypatch.chdir(tmp_path)
+    decision = gate.ask(REFUSED, verified, root=root)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and str(root) in decision.reasons[0] and '":"' in decision.reasons[0]
+    # A root OPA can name runs, with its working directory a private temporary folder of its own.
+    cwds = []
+    real_run = subprocess.run
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **kw: cwds.append(kw.get("cwd")) or real_run(*a, **kw))
+    assert gate.ask(ALLOWED, verified, root=gate_tree(tmp_path / "plain")).allow
+    opa_cwds = cwds[-1:]
+    assert opa_cwds and opa_cwds[0] is not None and Path(opa_cwds[0]) != tmp_path and not Path(opa_cwds[0]).exists()
+
+
 def test_opa_runs_with_an_empty_environment(tmp_path, monkeypatch):
     # OPA inherited the whole process environment, which a policy can read through opa.runtime().
     seen = tmp_path / "seen.txt"

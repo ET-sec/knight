@@ -122,12 +122,28 @@ def _untracked(root: Path) -> str | None:
     return None
 
 
+def colon_refusal(root: Path) -> str | None:
+    """Why OPA cannot be pointed at `root`, or None when it can.
+
+    OPA reads `-d a:b` as a data prefix `a` and a path `b`, so for a root whose path holds ":" it would load a file
+    relative to its working directory in place of the one the tracked check passed. On macOS a "/" typed in a Finder
+    folder name is stored as ":".
+    """
+    if ":" in str(root):
+        return (f'gate error: the gate root {root} holds ":", which OPA reads as a data prefix, so it would load '
+                "another file than the one checked; move it to a path without one")
+    return None
+
+
 def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None) -> Decision:
     """Run the gate for one call. Any failure to get an answer is a refusal.
 
     With no checked OPA installed this raises opa.OpaError, a ScopeError, as every caller already handles.
     """
     root = root or repo_root()
+    refusal = colon_refusal(root)
+    if refusal is not None:
+        return Decision(False, [refusal])
     # An installed package's bundle, built by setup.py, has no git, so only the named-file loading guards it there.
     # Every other root, a temporary one a test passes included, must pass the tracked check or the call is refused.
     if not _installed_bundle(root):
@@ -154,6 +170,9 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
             check=False,
             # A policy can read OPA's environment through opa.runtime(), so OPA gets none of Knight's.
             env={},
+            # OPA runs in the private folder that holds the scope and the call, so no path it reads can resolve
+            # against Knight's own working directory.
+            cwd=tmp,
         )
     if proc.returncode != 0:
         return Decision(False, [f"gate error: {proc.stderr.strip() or 'no output'}"])
