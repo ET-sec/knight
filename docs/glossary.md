@@ -69,6 +69,6 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Adversary profile | A plan that emulates one named threat group (milestone M6) |
 | Golden run | A recorded lab run committed to the repo; CI fails if its findings change without a code change |
 | Canary | A synthetic record, string or credential planted to prove reach or detect misuse without real data |
-| Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container, read back and judged against the audit chain after the live tests ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the audit witness that co-signs chain checkpoints in the editions research |
+| Capture witness | CI infrastructure, not a Knight control: a packet capture on the CI runner's own network namespace, outside every container. Each live test reads it back and judges it against the audit chain while the capture is still running, and the stop step after the tests fails the job when the capture dropped a packet ([witness.md](witness.md)). In prose it is an independent measurement. It is neither the `capture` lane of the catalog nor the audit witness that co-signs chain checkpoints in the editions research |
 | Decoy | A target the scope flags as a trap; the gate refuses it and the lane stops |
 | SOC | Security operations center, the defender's monitoring team |
