@@ -324,8 +324,10 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "disk_encryption", "passkeys", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
-STAND_IN_NAMES = {"gate_tests": "gate tests", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours",
-                  "disk_encryption": "disk encryption"}
+# Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
+# no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "passkeys": "passkeys", "resolvers": "resolvers", "re_vm": "knight-re",
+                  "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption"}
 
 
 def _raise(exc):
@@ -342,7 +344,8 @@ def status_of(out, name):
 def no_daemon(home, monkeypatch):
     """The knight-re situation: no lanes daemon answers, so docker, rootless runtime and lab FAIL.
 
-    The rows that would run opa test, read the resolver files, ask limactl or probe the disk are quick stand-ins that read ok.
+    The rows that would read the interpreter, opa, the passkey settings or the resolver files, ask limactl or probe the
+    disk are quick stand-ins that read ok.
     """
     for key in [k for k in os.environ if k.startswith(doctor.daemons.SCRUBBED)]:
         monkeypatch.delenv(key)
