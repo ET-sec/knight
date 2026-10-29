@@ -189,6 +189,20 @@ def test_cli_exit_code_follows_failures(monkeypatch, capsys):
     assert cli.main(["doctor"]) == 1
 
 
+def test_doctor_fails_an_unbuilt_edition_with_the_refusal(home, monkeypatch, capsys):
+    """MODE-01: the passkeys row names the edition, FAILs with the refusal under an unbuilt one, and doctor itself still runs so it can show the row."""
+    assert "solo" in doctor.passkeys().detail
+    home.mkdir()
+    (home / "knight.toml").write_text('mode = "team"\n')
+    row = doctor.passkeys()
+    assert row.status == doctor.FAIL
+    assert f"{home / 'knight.toml'}: mode 'team' is not built" in row.detail
+    monkeypatch.setattr(doctor, "run_all", lambda key=None: [row])
+    assert cli.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert "not built" in out and "refuse:" not in out
+
+
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
     for name in ("python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))

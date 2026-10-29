@@ -250,7 +250,7 @@ def passkeys() -> Check:
         return Check("passkeys", OK, f"{len(pins)} engagement(s) pin passkey approvers ({current.mode} mode)")
     if current.required:
         return Check("passkeys", WARN, f"{current.mode} mode requires a passkey on every scope; add one with knight approver add")
-    return Check("passkeys", OK, "none enrolled; optional, knight approver add sets one up, Knight works fully without it, and nothing about you leaves this machine")
+    return Check("passkeys", OK, f"none enrolled ({current.mode} mode); optional, knight approver add sets one up, Knight works fully without it, and nothing about you leaves this machine")
 
 
 def _re_instance() -> tuple[dict | None, Check | None]:

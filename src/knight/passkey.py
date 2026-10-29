@@ -53,6 +53,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
+from knight import mode as editions
+from knight.mode import MODES
+
 # Signer kinds a scope may name in `approval_signers`.
 WEBAUTHN, ED25519 = "webauthn", "ed25519"
 # COSE algorithm numbers: ES256, RS256, and EdDSA under its old (-8) and new (-19) number.
@@ -62,7 +65,6 @@ ALGORITHMS = (ES256, RS256, EDDSA, ED25519_ALG)
 UP, UV, BE, BS, AT, ED = 0x01, 0x04, 0x08, 0x10, 0x40, 0x80
 RP_ID = "localhost"
 ORIGIN = re.compile(r"http://localhost(:[1-9][0-9]{0,4})?")
-MODES = ("solo", "team", "enterprise")
 # A COSE key nests two levels; anything deeper is not one.
 MAX_DEPTH = 8
 MAX_CBOR = 64 * 1024
@@ -613,10 +615,19 @@ def _read_toml(path: Path) -> dict[str, Any] | None:
         raise PasskeyError(f"cannot read {path}: {exc}") from exc
 
 
-def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str, Any]]:
+def _mode(path: Path, doc: dict[str, Any]) -> str:
+    """The `mode` line of one settings file, refused when it is unknown or names an edition that has no code (MODE-01)."""
     mode = doc.get("mode", "solo")
     if mode not in MODES:
         raise PasskeyError(f"{path}: mode {mode!r} is not solo, team or enterprise")
+    why = editions.refusal(mode, path)
+    if why:
+        raise PasskeyError(why)
+    return str(mode)
+
+
+def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str, Any]]:
+    mode = _mode(path, doc)
     table = doc.get("passkeys", {})
     flags = {"required", "device_bound", "allow_synced", "allow_key_file"}
     if not isinstance(table, dict) or set(table) - flags - ({"approvers"} if admin else set()) or not all(isinstance(table[k], bool) for k in set(table) & flags):
@@ -672,6 +683,25 @@ def settings() -> Settings:
         required=enterprise or user_table.get("required", False),
         device_bound=enterprise or user_table.get("device_bound", False),
     )
+
+
+def edition() -> str:
+    """The edition in force, from the `mode` lines alone, so a command that never reads passkey settings can refuse an unbuilt one.
+
+    The administrator's file is read first, under the same ownership check as
+    `settings`, and names the edition when it exists; the operator's file is
+    still checked, so an unbuilt mode in either refuses. No file means solo.
+    """
+    path = admin_path()
+    admin_doc = _read_toml(path)
+    if admin_doc is not None:
+        why = _admin_secure(path)
+        if why:
+            raise PasskeyError(f"refusing the administrator's settings: {why}")
+    admin_mode = _mode(path, admin_doc) if admin_doc is not None else None
+    user_path = home() / "knight.toml"
+    user_mode = _mode(user_path, _read_toml(user_path) or {})
+    return admin_mode or user_mode
 
 
 def record_policy(engagement: str, current: Settings, force: bool = False) -> None:

@@ -11,6 +11,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from knight import passkey
 from softauth import SoftAuthenticator, cbor, certificate, client_data
 
+# The edition rules are tested here from settings files, and team and enterprise refuse to start until they have code (MODE-01).
+pytestmark = pytest.mark.usefixtures("unbuilt_editions_allowed")
+
 DOC = b'{"engagement":"lab-001"}'
 
 

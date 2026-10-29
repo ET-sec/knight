@@ -60,34 +60,36 @@ A synced passkey (iCloud Keychain, Google Password Manager) can copy itself to y
 
 | Mode | Default |
 |------|---------|
-| Solo, team | Optional. Synced is fine; `--device-bound` refuses a synced passkey. Enrollment offers a security key first and accepts Windows Hello too |
-| Enterprise | Required on every scope, device-bound only, and approvals need the passkey |
+| Solo | Optional. Synced is fine; `--device-bound` refuses a synced passkey. Enrollment offers a security key first and accepts Windows Hello too |
+| Team | Design only: the same defaults as solo are planned. Not built; `mode = "team"` refuses to start |
+| Enterprise | Design only: required on every scope, device-bound only, and approvals need the passkey. Not built; `mode = "enterprise"` refuses to start |
 
 ## Settings
 
 The operator's settings live in `$KNIGHT_HOME/knight.toml` ([decision 0011](decisions/0011-editions-one-package-three-modes.md)):
 
 ```toml
-mode = "team"          # solo (the default when the file is missing), team or enterprise
+mode = "solo"          # the default when the file is missing; the only edition built
 
 [passkeys]
 required = true        # every scope must list a passkey
 device_bound = true    # refuse synced passkeys
 ```
 
-The same file holds `[docker] context`, the Docker context the lanes run on ([architecture.md](architecture.md#24-container-privileges)). The operator can write that file, and so can anything running as the operator. Enterprise mode is therefore enforced from an administrator's file the operator cannot write: `/etc/knight/knight.toml` on Linux and macOS, which Knight reads only when it and its folder are owned by root and writable by no one else. On Windows the file is `%ProgramData%\Knight\knight.toml`, and Knight cannot check its ownership, so protecting it is left to the folder's access rules.
+Only solo is built. The `mode` line may also say `team` or `enterprise`, the editions [decision 0011](decisions/0011-editions-one-package-three-modes.md) designs, but since 2026-10-29 either value refuses to start: every command but `knight halt` and `knight doctor` stops with `refuse: <file>: mode 'team' is not built in this version of Knight`, every reader of the settings raises the same refusal, and doctor's passkeys row shows it as a failure (`src/knight/mode.py`). Before that date a team or enterprise line ran solo behavior while doctor said OK. `knight halt` never reads the settings, so a bad or unbuilt mode line cannot keep the kill switch from landing.
+
+The same file holds `[docker] context`, the Docker context the lanes run on ([architecture.md](architecture.md#24-container-privileges)). The operator can write that file, and so can anything running as the operator. An administrator's file the operator cannot write therefore exists as well: `/etc/knight/knight.toml` on Linux and macOS, which Knight reads only when it and its folder are owned by root and writable by no one else. On Windows the file is `%ProgramData%\Knight\knight.toml`, and Knight cannot check its ownership, so protecting it is left to the folder's access rules.
 
 ```toml
 # /etc/knight/knight.toml, owned by root
-mode = "enterprise"
+mode = "solo"
 
 [passkeys]
+required = true
 approvers = ["credential-id-1", "credential-id-2"]   # only these passkeys may approve or sign scopes
-# allow_synced = true      # accept synced passkeys
-# allow_key_file = true    # let approval_signers include ed25519
 ```
 
-When the administrator's file says enterprise, nothing in the operator's file changes that, and only the administrator's file may relax it or list approvers. A solo or team administrator's file sets the mode and a floor the operator may only tighten. Without an administrator's file, enterprise in the operator's file still applies its rules, and anyone who can write that file can switch it off; the change is then recorded, as below.
+In solo mode the administrator's file sets a floor the operator may only tighten: `required` and `device_bound` from either file apply, and `approvers` is read from the administrator's file alone. The enterprise rules (required on every scope, device-bound only, `allow_synced` and `allow_key_file` to relax them, and an administrator's file the operator's file cannot override) are designed and tested through the settings object, and apply to no install until enterprise is built.
 
 Every `knight scope verify` and every approval spend records the settings in force in the engagement's audit chain when passkeys are in play: `passkey_policy` the first time, and `passkey_policy_changed`, with the hash of the previous record, whenever they differ from the last one recorded.
 

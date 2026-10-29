@@ -54,7 +54,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, container, daemons, doh, guard, providers
+from knight import audit, container, daemons, doh, guard, mode, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -138,6 +138,12 @@ def _no_resolver_reached(request, monkeypatch):
     if live_dns_test(request.node):
         return
     monkeypatch.setattr(doh, "https", _unstubbed("doh", "https", what="a DNS over HTTPS resolver", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
+
+
+@pytest.fixture
+def unbuilt_editions_allowed(monkeypatch):
+    """Lets a test read team or enterprise from a settings file. The edition rules keep their tests while the editions have no code (MODE-01)."""
+    monkeypatch.setattr(mode, "BUILT", mode.MODES)
 
 
 def _identity(rootless):
