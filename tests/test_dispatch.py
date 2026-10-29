@@ -860,3 +860,19 @@ def test_a_malformed_lookup_the_dispatcher_refuses_is_still_refused_and_recorded
     results = dispatch.execute_many(calls, OSINT_SCOPE, Path("x"), workers=1)
     assert results[3].status == "refused" and results[3].reasons[0].startswith(dispatch.PAUSED)
     assert osint_queries() == []
+
+
+@pytest.mark.parametrize("lane", ["scout", "osint"])
+def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(monkeypatch, home, lane):
+    # The dispatcher's catch-all classed every escaped exception infra_fatal, a lock wait too.
+    def locked(c, *a, **k):
+        raise audit.LockTimeout("the audit chain of 'lab-001' was still locked by another writer after 60 seconds")
+
+    monkeypatch.setattr(run, "execute", locked)
+    monkeypatch.setattr(osint, "execute", locked)
+    c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
+    (result,) = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
+    assert result.status == "refused" and result.failure_class == "infra_transient"
+    kind = osint.QUERY if lane == "osint" else "call"
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
+    assert entry["failure_class"] == "infra_transient"

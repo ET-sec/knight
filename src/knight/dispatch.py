@@ -174,18 +174,20 @@ def execute_many(
         return run.Result("refused", dict(call), reasons=[why], failure_class=failure.of(marks))
 
     def raised(call: dict[str, Any], exc: Exception) -> run.Result | osint.Result:
-        """A call that raised out of its lane: refused, and recorded as infra_fatal when it names an engagement and a run id."""
+        """A call that raised out of its lane: refused, and recorded as infra_fatal (infra_transient for a chain lock wait) when it names an engagement and a run id."""
         why = f"{type(exc).__name__}: {exc}"
+        # A chain lock that stayed held carries infra_transient; anything else is infra_fatal.
+        cls = failure.of_error(exc, failure.INFRA_FATAL)
         if isinstance(call.get("engagement"), str) and isinstance(call.get("run_id"), str):
             try:
                 if call.get("lane") == osint.LANE:
-                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=failure.INFRA_FATAL)
-                result = run.Result("refused", dict(call), reasons=[why], failure_class=failure.INFRA_FATAL)
+                    return osint.record_refusal(_lookup(call), verified_scope, [why], failure_class=cls)
+                result = run.Result("refused", dict(call), reasons=[why], failure_class=cls)
                 result.record = run.write_record(result, {"plan": None})
                 return result
             except Exception:  # noqa: BLE001 - the record is best effort; the call is refused either way
                 pass
-        return run.Result("refused", dict(call), reasons=[why], failure_class=failure.INFRA_FATAL)
+        return run.Result("refused", dict(call), reasons=[why], failure_class=cls)
 
     def one(call: dict[str, Any]) -> run.Result | osint.Result:
         with guard:

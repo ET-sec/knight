@@ -811,7 +811,12 @@ def execute(
             extra["rootful_override"] = True
         # Before the first container, the lab lookup's included: a halt reads the open starts to find every daemon
         # that may run this engagement's work, even when the process running this call dies with its container up.
-        started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
+        try:
+            started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
+        except audit.AuditError as exc:
+            # The claim is spent and nothing started: refused here, with the plan it names, and a lock that stayed
+            # held carries its own class, infra_transient, which no run credential counts.
+            return refuse([f"the call's start could not be written: {exc}"], failure.of_error(exc, failure.INFRA_FATAL))
         extra["start_entry"] = started["seq"]
         if network == lab.NETWORK and not gate.is_ip_literal(target):
             # Where the name is looked up, written once the lookup is tried, so a lookup a stop or its guard ended

@@ -1368,6 +1368,32 @@ def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_count
     assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
 
 
+def test_a_chain_lock_timeout_at_the_start_entry_refuses_the_claimed_call_with_its_plan(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+    # A LockTimeout at the call_started append escaped run.execute after the plan's claim was
+    # spent, and the dispatcher recorded it infra_fatal with no plan. It is refused here, infra_transient, plan kept.
+    from knight import decision, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    sweep = dict(SCAN, tool="naabu")
+    signed = _approve(verified, sweep)
+    real = audit.append
+
+    def locked(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED:
+            raise audit.LockTimeout(f"the audit chain of {engagement!r} was still locked by another writer after 60 seconds")
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", locked)
+    result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed)
+    monkeypatch.setattr(audit, "append", real)
+    assert result.status == "refused" and result.failure_class == "infra_transient" and "still locked" in result.reasons[0]
+    entry = _calls()[-1]
+    assert entry["failure_class"] == "infra_transient"
+    assert json.loads(result.record.read_text())["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+
+
 # --- Each call reads its daemon's identity, records it, and judges rootless on it ------
 # Each test below failed before its fix.
 
