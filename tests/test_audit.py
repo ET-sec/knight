@@ -1325,6 +1325,85 @@ def test_a_created_container_the_daemon_will_not_remove_leaves_the_halt_incomple
     assert "INCOMPLETE: " in capsys.readouterr().err
 
 
+# --- Each daemon runs its own second sweep ------------------------------------------------
+# Each test below failed before its fix, except where it says it is a pin.
+
+
+def test_a_stalled_daemon_does_not_delay_another_daemons_second_sweep(home, real_stop_containers, monkeypatch):
+    # The halt ran its second sweep only once the first had joined every daemon, so one daemon that stalled held the
+    # second sweep on every other daemon until SWEEP_SECONDS. Each daemon's thread now runs its own second pass
+    # SECOND_SWEEP_SECONDS after its first.
+    desktop, re = two_daemons(monkeypatch)
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0.2)
+    monkeypatch.setattr(audit, "SWEEP_SECONDS", 3.0)
+    release = threading.Event()
+    monkeypatch.setattr(re, "kill", lambda engagement, lane=None: release.wait(10) and [])
+    kills, kill = [], desktop.kill
+    monkeypatch.setattr(desktop, "kill", lambda engagement, lane=None: kills.append(time.monotonic()) or kill(engagement, lane))
+    here = desktop.place("lab-001", "scout")
+    try:
+        doc = audit.halt("lab-001", "drill", "tester")
+    finally:
+        release.set()
+    assert here.state == "killed" and len(kills) == 2
+    gap = kills[1] - kills[0]
+    assert 0.2 <= gap < 1.5, f"the lanes daemon's second sweep came {gap:.1f} seconds after its first"
+    rows = {r["host"]: r for r in doc["daemons"]}
+    assert rows[DESKTOP]["reached"] is True and rows[RE]["reached"] is False
+    assert rows[RE]["error"] == f"the Docker daemon knight-re at {RE} did not finish its sweep in 3 seconds"
+
+
+def test_a_timed_out_identity_check_skips_that_daemons_second_pass(home, real_stop_containers, monkeypatch, capsys):
+    # A daemon that does not say who it is in time is slow or stalled, so its second
+    # pass is skipped. Its first pass still tries every step, its row is not reached, and the halt is incomplete and
+    # exits 1, even with no recorded work there, since what started on it after the first pass was never looked for.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+
+    def slow():
+        raise daemons.DaemonTimeout(f"the Docker daemon desktop-linux at {DESKTOP} did not answer: docker info did not finish in 5 seconds")
+
+    monkeypatch.setattr(desktop, "identity", slow)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert here.state == there.state == "killed"
+    assert [e[0] for e in desktop.events if e[0] != "start"] == ["drop_guards", "kill", "remove_created"]
+    assert [e[0] for e in re.events if e[0] != "start"] == ["kill", "remove_created"] * 2
+    halt, gap = audit.read("lab-001")[-2:]
+    rows = {r["host"]: r for r in halt["data"]["daemons"]}
+    assert rows[DESKTOP]["reached"] is False and rows[DESKTOP]["killed"] == [here.id] and "docker info did not finish" in rows[DESKTOP]["error"]
+    assert rows[RE]["reached"] is True
+    assert gap["kind"] == "halt_incomplete" and f"the Docker daemon desktop-linux at {DESKTOP} did not say who it is in time, so its second sweep was skipped" in gap["data"]["reason"]
+    assert "INCOMPLETE: " in capsys.readouterr().err
+
+
+def test_a_docker_info_past_its_time_limit_is_a_daemon_timeout(real_identity, monkeypatch):
+    # The timeout is its own kind, so the sweep can tell a daemon too slow to answer from one that answered wrong.
+    import dockerinfo
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker")
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kwargs: dockerinfo.Process(list(cmd), b"", b"", 0, True))
+    with pytest.raises(daemons.DaemonTimeout, match=r"did not answer: docker info did not finish in 5 seconds$"):
+        container.Docker(conftest.TEST_DAEMON).identity()
+
+
+def test_a_daemon_named_only_by_the_chain_reread_is_still_swept(home, real_stop_containers, monkeypatch):
+    # A pin: a call that passed the gate just before the halt file landed can write its start, on a daemon no earlier
+    # read named, while the first sweep runs. The halt reads the chain again and sweeps that daemon too.
+    desktop, re = two_daemons(monkeypatch, re_configured=False)
+    there = re.place("lab-001", "re")
+    kill = desktop.kill
+
+    def kill_and_start(engagement, lane=None):
+        if not [e for e in audit.read("lab-001") if e["kind"] == "call_started"]:
+            started("knight-re", RE, "re-1")
+        return kill(engagement, lane)
+
+    monkeypatch.setattr(desktop, "kill", kill_and_start)
+    doc = audit.halt("lab-001", "drill", "tester")
+    assert there.state == "killed" and doc["incomplete"] == []
+    assert [(r["host"], r["reached"]) for r in doc["daemons"]] == [(DESKTOP, True), (RE, True)]
+
+
 # --- the real thing -------------------------------------------------------------
 
 

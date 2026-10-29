@@ -195,7 +195,8 @@ class Backend(Protocol):
         """Who this backend's daemon is, asked now: `name` and `host` as Knight reaches it, the `id` it reports, `rootless`,
         and the Docker Engine `version` it reports, or None.
 
-        Raises daemons.DaemonError when the daemon does not answer or answers with something Knight cannot record.
+        Raises daemons.DaemonTimeout, a daemons.DaemonError, when the daemon does not answer within INFO_SECONDS, and
+        daemons.DaemonError when it does not answer otherwise or answers with something Knight cannot record.
         """
         ...
 
@@ -399,7 +400,7 @@ class Docker:
         try:
             proc = daemons.bounded(self.daemon.argv("info", "--format", "{{json .}}"), INFO_SECONDS, (MAX_INFO + 1, MAX_INFO), lambda p: p.kill(), self.daemon.env())
         except subprocess.TimeoutExpired as exc:
-            raise daemons.DaemonError(f"{where} did not answer: docker info did not finish in {INFO_SECONDS} seconds") from exc
+            raise daemons.DaemonTimeout(f"{where} did not answer: docker info did not finish in {INFO_SECONDS} seconds") from exc
         if len(proc.stdout) > MAX_INFO:
             raise daemons.DaemonError(f"{where} answered docker info with more than {MAX_INFO} bytes")
         try:

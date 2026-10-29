@@ -105,6 +105,10 @@ class DaemonError(Exception):
     """No usable Docker daemon is named for this work, or the docker command line is missing."""
 
 
+class DaemonTimeout(DaemonError):
+    """A daemon did not answer within Knight's time limit: slow or stalled, so a halt asks no more of it in that sweep."""
+
+
 class Listed(list):
     """The container ids one docker ps listed, and `more`: its reply ran past MAX_PS bytes, so the daemon may run others."""
 

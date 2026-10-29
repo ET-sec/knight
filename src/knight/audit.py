@@ -78,12 +78,14 @@ every daemon, each on a thread of its own so a hung socket costs no other
 daemon its time, the halt asks the daemon who it is, tells its guards to
 drop all traffic, then kills its containers by label and removes the ones
 docker run has made and not yet started (the created state, which docker ps
-lists only with -a); a second sweep a second later kills what started
-meanwhile. A halt file that cannot be written, as on a full disk, never
-stops the sweep: the halt says new calls are not refused and is incomplete.
-No guard runs on knight-re, so
-no drop is sent there: one would only run commands in containers the guest
-picked.
+lists only with -a); the same thread sweeps that daemon again a second
+after its first pass, so a stalled daemon delays no other daemon's second
+pass, and kills what started meanwhile. A daemon that does not say who it
+is in time gets no second pass, and the halt is then incomplete. A halt
+file that cannot be written, as on a full disk, never stops the sweep: the
+halt says new calls are not refused and is incomplete. No guard runs on
+knight-re, so no drop is sent there: one would only run commands in
+containers the guest picked.
 
 The `halt` entry lists every daemon swept, whether it answered and the id it
 reported; a daemon that listed, dropped and killed but did not say who it is
@@ -94,9 +96,10 @@ daemon at its socket now reports another id (knight-re is recreated behind
 the same socket). Then, or when no
 daemon answered at all, or when the chain did not verify, or when a daemon
 still lists a container after the kill (docker kill failed, or the second
-sweep lists an id the first one killed), a `halt_incomplete` entry says why
-and `knight halt` exits 1. A daemon whose sweep has not finished after
-SWEEP_SECONDS counts as not answering. A chain the halt cannot read, or
+sweep lists an id the first one killed), or when a daemon's second sweep
+was skipped, a `halt_incomplete` entry says why and `knight halt` exits 1.
+A daemon whose sweep has not finished after SWEEP_SECONDS counts as not
+answering. A chain the halt cannot read, or
 cannot write its entry to, never stops the kill. A daemon that
 does not answer and holds no recorded work does not make a halt incomplete,
 since Docker Desktop and knight-re never run together. Work whose daemon was
@@ -114,7 +117,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -122,8 +125,9 @@ from typing import Any
 from knight import approval, failure, paths
 
 GENESIS = "0" * 64
+# How long each daemon's thread waits after a halt's first pass on it before its second.
 SECOND_SWEEP_SECONDS = 1.0
-# The longest one daemon's sweep may hold a halt: past it the daemon's row reads as not reached and the halt goes on.
+# The longest one daemon's sweep, both passes, may hold a halt: past it the daemon's row reads as not reached and the halt goes on.
 SWEEP_SECONDS = 60.0
 CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
 # The longest a write or a read waits for the chain's lock. A checked append on a chain of 100,000 entries takes
@@ -522,7 +526,9 @@ def _recorded(entries: list[dict[str, Any]]) -> tuple[list[tuple[int, dict[str, 
         return [], f"{type(exc).__name__}: {exc}"
 
 
-def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]] | None = None, *, guards: bool = True) -> list[dict[str, Any]]:
+def sweep(
+    engagement: str, lane: str | None = None, entries: list[dict[str, Any]] | None = None, *, guards: bool = True, twice: bool = False, swept: Collection[str] = (),
+) -> list[dict[str, Any]]:
     """Kill this engagement's containers, or one lane's, on every daemon that may run them; one row per daemon. Never raises.
 
     The daemons are the lanes daemon, knight-re when its socket is there, and every daemon an open claim or an open
@@ -531,8 +537,13 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
     Each daemon gets a thread: asked who it is, its guards told to drop all traffic when `guards` is set, then its
     containers killed. A row says whether it answered all of that (`reached`), the id it reported, what it dropped
     and killed, and the first error, and, only when there are some, the ids it listed that Knight could not confirm
-    stopped (`unconfirmed`). A daemon whose thread has not finished after SWEEP_SECONDS is left to it and reported
-    as not reached, so one stalled daemon never holds the halt.
+    stopped (`unconfirmed`). With `twice` (a halt), each thread waits SECOND_SWEEP_SECONDS after its first pass and
+    runs a second, with no guard drop, and its row merges both (`_merge`), so a daemon that stalls delays no other
+    daemon's second pass. A daemon that did not say who it is within its time limit (daemons.DaemonTimeout) is slow
+    or stalled: its first pass still tries every step, its second is skipped, and its row says so
+    (`second_sweep_skipped`). A daemon whose thread has not finished after SWEEP_SECONDS is left to it and reported
+    as not reached, with what its first pass did when that finished, so one stalled daemon never holds the halt.
+    Sockets in `swept` are not swept again.
     """
     from knight import container, daemons
 
@@ -560,9 +571,13 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
         host, name = recorded["host"], recorded["name"]
         if host.startswith("unix:///") and name and host not in targets:
             targets[host] = daemons.Daemon(name, host)
+    for host in swept:
+        targets.pop(host, None)
 
-    def one(daemon: daemons.Daemon) -> dict[str, Any]:
+    def one(daemon: daemons.Daemon, guards: bool) -> tuple[dict[str, Any], bool]:
+        # One pass on one daemon: its row, and whether it did not say who it is within its time limit.
         row: dict[str, Any] = {"name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [], "error": None}
+        slow = False
         errors: list[str] = []
         # Kept apart from the rest: a daemon that listed, dropped and killed but did not say who it is still answered.
         unnamed: list[str] = []
@@ -584,9 +599,17 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
                 into.append(str(exc) or type(exc).__name__)
                 return default
 
+        def named() -> Any:
+            nonlocal slow
+            try:
+                return box.identity()["id"]
+            except daemons.DaemonTimeout:
+                slow = True
+                raise
+
         box = tried(lambda: container.backend(daemon), None)
         if box is not None:
-            row["id"] = tried(lambda: box.identity()["id"], None, failures=unnamed)
+            row["id"] = tried(named, None, failures=unnamed)
             # No guard runs on knight-re (the lanes never do), so a drop there would only run commands in containers
             # the guest picked; its containers are still killed below.
             if guards and not daemon.on_knight_re:
@@ -603,20 +626,40 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
             row["answered"] = True
         if unconfirmed:
             row["unconfirmed"] = unconfirmed
-        return row
+        return row, slow
+
+    first: dict[str, dict[str, Any]] = {}
+    done: dict[str, dict[str, Any]] = {}
+
+    def both(host: str, daemon: daemons.Daemon) -> None:
+        row, slow = one(daemon, guards)
+        if twice and slow:
+            # Asked who it is, it did not answer in time: a second pass would wait on it again, so it is skipped,
+            # and what started there after the first pass was never looked for.
+            row["second_sweep_skipped"] = True
+        first[host] = row
+        if not twice or slow:
+            done[host] = row
+            return
+        time.sleep(SECOND_SWEEP_SECONDS)
+        done[host] = _merge([row], [one(daemon, False)[0]])[0]
 
     # Daemon threads, joined against one deadline: a daemon that stalls keeps its thread, never the halt or the exit.
-    done: dict[str, dict[str, Any]] = {}
-    threads = [(host, daemon, threading.Thread(target=lambda h=host, d=daemon: done.__setitem__(h, one(d)), daemon=True)) for host, daemon in targets.items()]
+    threads = [(host, daemon, threading.Thread(target=both, args=(host, daemon), daemon=True)) for host, daemon in targets.items()]
     for _, _, thread in threads:
         thread.start()
     deadline = time.monotonic() + SWEEP_SECONDS
     for host, daemon, thread in threads:
         thread.join(max(0.0, deadline - time.monotonic()))
-        rows.append(done.get(host) or {
+        late = {
             "name": daemon.name, "host": daemon.host, "reached": False, "id": None, "guards_dropped": [], "killed": [],
             "error": f"the Docker daemon {daemon.name} at {daemon.host} did not finish its sweep in {SWEEP_SECONDS:g} seconds",
-        })
+        }
+        found = done.get(host)
+        if found is None:
+            # A first pass that finished still counts for what it dropped and killed; the second did not finish.
+            found = _merge([first[host]], [late])[0] if host in first else late
+        rows.append(found)
     return rows
 
 
@@ -683,6 +726,8 @@ def _gaps(entries: list[dict[str, Any]], rows: list[dict[str, Any]], broken: str
             g["why"] = row["error"] or f"the Docker daemon {g['name']} at {g['host']} did not answer"
         lines.append(g["why"])
     for r in rows:
+        if r.get("second_sweep_skipped"):
+            lines.append(f"the Docker daemon {r['name']} at {r['host']} did not say who it is in time, so its second sweep was skipped and what started there after its first sweep was never looked for")
         if r.get("unconfirmed"):
             # Listed running and not confirmed killed, whether or not the chain holds work there: it may still run.
             lines.append(f"the Docker daemon {r['name']} at {r['host']} still listed {', '.join(r['unconfirmed'])} after the halt's kill, so they may still run: {r['error']}")
@@ -741,13 +786,14 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
         unwritten = f"the halt file could not be written ({exc}); new calls are not refused"
     # Read only now: a call that writes its start after this finds the halt file before its tool starts.
     entries, broken = _sweep_entries(engagement)
-    # Guards drop every packet first, then the containers die, on each daemon.
-    rows = sweep(engagement, entries=entries)
-    # A call the gate allowed just before the halt file landed may start its container a moment later; a second
-    # sweep, over the chain as it stands then, catches it.
-    time.sleep(SECOND_SWEEP_SECONDS)
+    # Guards drop every packet first, then the containers die, on each daemon. A call the gate allowed just before
+    # the halt file landed may start its container a moment later, so each daemon's thread sweeps it a second time,
+    # SECOND_SWEEP_SECONDS after its first pass, whatever the other daemons are doing.
+    rows = sweep(engagement, entries=entries, twice=True)
+    # Such a call may also have written its start on a daemon no earlier read named: the chain as it stands now
+    # names it, and that daemon is swept too.
     entries, broken_again = _sweep_entries(engagement)
-    rows = _merge(rows, sweep(engagement, entries=entries, guards=False))
+    rows = _merge(rows, sweep(engagement, entries=entries, guards=False, swept={r["host"] for r in rows if r["host"]}))
     dropped = [cid for row in rows for cid in row["guards_dropped"]]
     killed = [cid for row in rows for cid in row["killed"]]
     gaps = _gaps(entries, rows, broken or broken_again)

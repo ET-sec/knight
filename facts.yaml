@@ -161,7 +161,7 @@ facts:
   second_sweep_seconds:
     source: {python: src/knight/audit.py, name: SECOND_SWEEP_SECONDS}
   halt_sweep_seconds:
-    # The longest one daemon's sweep may hold a halt before its row reads as not reached.
+    # The longest one daemon's sweep, both passes, may hold a halt before its row reads as not reached.
     source: {python: src/knight/audit.py, name: SWEEP_SECONDS}
     untagged:
       - 'not finished after (\d+) seconds'
