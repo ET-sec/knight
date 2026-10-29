@@ -191,6 +191,76 @@ def test_the_binary_is_checked_again_after_it_changes(home, monkeypatch, tmp_pat
     assert log.read_text().splitlines() == ["run", "run"]
 
 
+def test_same_size_bytes_under_the_old_mtime_are_checked_again(home, monkeypatch):
+    # The cache key held size and mtime, which a rewrite can keep: same size, and os.utime puts the mtime back. The
+    # change time, which no caller can set, is in the key too, so the rewrite is hashed again and refused.
+    data = script()
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    opa.argv("eval")
+    before = os.stat(path)
+    changed = data.replace(b"go1.25", b"go1.26")
+    assert len(changed) == len(data) and changed != data
+    path.write_bytes(changed)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    with pytest.raises(opa.OpaError, match="SHA-256"):
+        opa.argv("eval")
+
+
+def test_a_binary_swapped_for_a_symbolic_link_after_its_stat_cannot_be_opened(home, monkeypatch, tmp_path):
+    # The lstat saw a regular file; a link put in its place before the open must not be followed to another file.
+    data = script()
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.write_bytes(data)
+    real_check = opa._check_file
+    swapped = []
+
+    def check_then_swap(binary):
+        st = real_check(binary)
+        if not swapped:
+            binary.unlink()
+            binary.symlink_to(elsewhere)
+            swapped.append(binary)
+        return st
+
+    monkeypatch.setattr(opa, "_check_file", check_then_swap)
+    with pytest.raises(opa.OpaError, match="cannot open"):
+        opa.verified()
+    assert swapped == [path]
+
+
+def test_a_binary_changed_while_it_is_hashed_is_refused(home, monkeypatch):
+    # The descriptor's fstat must match the lstat taken before it, or the bytes hashed may not be the file checked.
+    data = script()
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    real_hash = opa._hash
+    monkeypatch.setattr(opa, "_hash", lambda binary: (path.write_bytes(data + b"# changed\n"), real_hash(binary))[1])
+    monkeypatch.setattr(opa, "_version_problem", lambda binary: pytest.fail("the version ran on a file that changed"))
+    with pytest.raises(opa.OpaError, match="changed while it was checked"):
+        opa.verified()
+
+
+def test_a_binary_changed_while_its_version_runs_is_refused(home, monkeypatch):
+    # The file is stat'ed again after the version run, so one swapped in after the hash is never cached as checked.
+    data = script()
+    pin(monkeypatch, data)
+    path = installed(home, data)
+    real_version = opa._version_problem
+
+    def version_then_change(binary):
+        problem = real_version(binary)
+        path.write_bytes(data + b"# changed\n")
+        return problem
+
+    monkeypatch.setattr(opa, "_version_problem", version_then_change)
+    with pytest.raises(opa.OpaError, match="changed while it was checked"):
+        opa.verified()
+
 def test_every_version_run_has_an_empty_environment_and_a_timeout(home, monkeypatch):
     data = script()
     pin(monkeypatch, data)
