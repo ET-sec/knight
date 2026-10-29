@@ -312,8 +312,11 @@ def test_stop_containers_can_filter_by_lane(real_stop_containers, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", dockercli.popen_from(container.subprocess.run))
     audit.stop_containers("lab-001", "scout")
     audit.stop_containers("lab-001")
-    assert seen[0][-4:] == ["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]
-    assert seen[1][-2:] == ["--filter", "label=knight.engagement=lab-001"]
+    # Each stop lists running containers, then created ones, with the same label filters.
+    listed = [argv for argv in seen if "ps" in argv]
+    assert [argv[-4:] for argv in listed[:2]] == [["--filter", "label=knight.engagement=lab-001", "--filter", "label=knight.lane=scout"]] * 2
+    assert [argv[-2:] for argv in listed[2:]] == [["--filter", "label=knight.engagement=lab-001"]] * 2
+    assert "status=created" in listed[1] and "status=created" in listed[3]
 
 
 def test_a_decoy_with_no_engagement_still_stops_the_lane(monkeypatch):

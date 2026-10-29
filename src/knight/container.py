@@ -239,6 +239,15 @@ class Backend(Protocol):
         """
         ...
 
+    def remove_created(self, engagement: str, lane: str | None = None) -> list[str]:
+        """Remove every container in the created state labelled with this engagement, or with this engagement and lane.
+
+        A halt calls it after the kill, for a container docker run had made and not yet started. Raises
+        daemons.DaemonError when no docker command line can be found or the daemon does not answer, and
+        daemons.UnconfirmedError when the daemon still lists a created container after its removal.
+        """
+        ...
+
 
 def backend(daemon: daemons.Daemon | None = None) -> Backend:
     """The backend for one call, on `daemon` or the lanes daemon, named once here so every command of the call reaches it."""
@@ -490,9 +499,7 @@ class Docker:
         return guard.drop_all(engagement, daemon=self.daemon)
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
-        filters = ["--filter", f"label=knight.engagement={engagement}"]
-        if lane is not None:
-            filters += ["--filter", f"label=knight.lane={lane}"]
+        filters = _labelled(engagement, lane)
         where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
         cut = f"listed more running containers than the {daemons.MAX_PS} bytes of docker ps Knight reads"
         listing = daemons.running(self.daemon, *filters)
@@ -553,6 +560,48 @@ class Docker:
             f"{where} {'; '.join(said)}, after {_count(lists, 'listing')} and {_count(rounds, 'round')} of kills",
             [cid for cid in killed if cid not in left], left[: daemons.MAX_IDS],
         )
+
+
+    def remove_created(self, engagement: str, lane: str | None = None) -> list[str]:
+        filters = _labelled(engagement, lane)
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        listing = daemons.created(self.daemon, *filters)
+        removed: list[str] = []
+        failures: dict[str, str] = {}
+        for start in range(0, len(listing), daemons.MAX_IDS):
+            batch = listing[start : start + daemons.MAX_IDS]
+            # -f removes a container that started meanwhile too; `--` ends the options, as for a kill.
+            failed = daemons.failure(self.daemon, "rm", "-f", "--", *batch)
+            if failed is None:
+                removed += batch
+            else:
+                failures.update(dict.fromkeys(batch, failed))
+        if not failures and not listing.more:
+            return removed
+        # docker rm fails as a whole when one id fails, and an id fails when its container went meanwhile, so what the
+        # daemon lists now decides: whatever it still lists as created may yet start.
+        said = [f"did not remove {daemons.named(list(failures))}: {next(iter(failures.values()))}"] if failures else []
+        try:
+            again = daemons.created(self.daemon, *filters)
+        except daemons.DaemonError as exc:
+            if listing.more:
+                said.append(f"listed more created containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+            raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}; listing them again: {exc}", removed, list(failures)[: daemons.MAX_IDS]) from exc
+        if not again and not again.more:
+            return removed
+        if again:
+            said.append(f"still listed {daemons.named(list(again))} as created after docker rm -f")
+        if again.more:
+            said.append(f"listed more created containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
+        raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}", [cid for cid in removed if cid not in again], list(again)[: daemons.MAX_IDS])
+
+
+def _labelled(engagement: str, lane: str | None) -> list[str]:
+    """The docker ps filters for an engagement's containers, or one lane's: every label must match."""
+    filters = ["--filter", f"label=knight.engagement={engagement}"]
+    if lane is not None:
+        filters += ["--filter", f"label=knight.lane={lane}"]
+    return filters
 
 
 def _count(n: int, word: str) -> str:

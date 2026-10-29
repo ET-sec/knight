@@ -159,8 +159,9 @@ def test_a_decoy_stop_does_not_count_toward_the_pause(box):
     assert results.paused is None and chain("injection_suspected") == []
     assert [e["lane"] for e in chain("lane_stopped")] == ["scout"]
     assert results[3].reasons[0].startswith("lane scout stopped")
-    # The lane stop asked the daemon to kill the scout lane's containers, found none running, and started nothing.
-    assert box.events == [("kill", mutate.ENGAGEMENT, "scout", [])]
+    # The lane stop asked the daemon to kill the scout lane's containers, found none running, removed no created
+    # one, and started nothing.
+    assert box.events == [("kill", mutate.ENGAGEMENT, "scout", []), ("remove_created", mutate.ENGAGEMENT, "scout", [])]
     assert chain("lane_stopped")[0]["containers_killed"] == []
 
 

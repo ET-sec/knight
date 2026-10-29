@@ -411,10 +411,13 @@ def _halt(args: argparse.Namespace) -> int:
     doc = audit.halt(args.engagement, args.reason, getpass.getuser())
     print(f"halted {args.engagement}; killed {len(doc['containers_killed'])} running containers")
     if doc["incomplete"]:
-        # The halt file stands and new calls are refused either way; exit 1 says Knight cannot vouch that everything stopped.
+        # Exit 1 says Knight cannot vouch that everything stopped, or, when the halt file could not be written, that new calls are refused.
         for why in doc["incomplete"]:
             print(f"INCOMPLETE: {t(why)}", file=sys.stderr)
-        print("New calls are refused, but Knight cannot say everything stopped; check those daemons by hand, then run knight halt again.", file=sys.stderr)
+        if doc.get("halt_file") is False:
+            print("New calls are NOT refused: the halt file could not be written. Free space where Knight keeps its halt files, then run knight halt again.", file=sys.stderr)
+        else:
+            print("New calls are refused, but Knight cannot say everything stopped; check those daemons by hand, then run knight halt again.", file=sys.stderr)
         return 1
     return 0
 

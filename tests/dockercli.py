@@ -10,8 +10,9 @@ process's own when none was given, as the real command line would.
 
 Each socket is an Engine that is up or down. An engine answers `info` with
 its id, `ps -q` with the ids of its running containers that match every
-label filter, `kill` and `exec` by id, and `context inspect` from the
-contexts the test names. A command that reaches a socket no engine listens
+label filter (with `-a` its created ones too, and `status=created` keeps
+those alone), `kill`, `exec` and `rm -f` by id, and `context inspect` from
+the contexts the test names. A command that reaches a socket no engine listens
 on, or an engine that is down, gets the docker command line's own failure.
 A docker command the fake does not know fails the test. Anything that is
 not a docker command runs for real. `install` routes subprocess.run and
@@ -57,13 +58,22 @@ class Engine:
         self.host, self.id, self.up = host, engine_id, up
         self.kill_fails, self.kill_still_kills, self.exec_fails, self.kill_lies = kill_fails, kill_still_kills, exec_fails, kill_lies
         self.running: dict[str, dict[str, str]] = {}
+        # Containers made by docker run or docker create and not yet started: docker ps lists them only with -a.
+        self.created: dict[str, dict[str, str]] = {}
         self.killed: list[str] = []
+        self.removed: list[str] = []
         self.dropped: list[str] = []
 
     def start(self, **labels: str) -> str:
         """Start a container labelled `knight.<key>=<value>` for each keyword, and return its 12 character id."""
         cid = f"{next(_ids):012x}"
         self.running[cid] = {f"knight.{k}": v for k, v in labels.items()}
+        return cid
+
+    def create(self, **labels: str) -> str:
+        """A container in the created state, labelled as `start` labels one, as docker run leaves it before it starts."""
+        cid = f"{next(_ids):012x}"
+        self.created[cid] = {f"knight.{k}": v for k, v in labels.items()}
         return cid
 
 
@@ -159,9 +169,14 @@ class DockerCLI:
         if sub == "info":
             return 0, json.dumps({"ID": engine.id, "ServerVersion": "28.5.1", "SecurityOptions": ["name=seccomp,profile=builtin"]}), ""
         if sub == "ps":
-            wanted = [rest[i + 1].removeprefix("label=") for i, a in enumerate(rest) if a == "--filter"]
+            filters = [rest[i + 1] for i, a in enumerate(rest) if a == "--filter"]
+            wanted = [f.removeprefix("label=") for f in filters if not f.startswith("status=")]
+            states = [f.removeprefix("status=") for f in filters if f.startswith("status=")]
+            pool = {**engine.running, **engine.created} if "-a" in rest else dict(engine.running)
+            if states:
+                pool = {cid: labels for cid, labels in pool.items() if ("created" if cid in engine.created else "running") in states}
             # A container matches when it carries every label the filters name, as docker ps reads repeated filters.
-            found = [cid for cid, labels in engine.running.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
+            found = [cid for cid, labels in pool.items() if all(w in {f"{k}={v}" for k, v in labels.items()} for w in wanted)]
             return 0, "".join(f"{cid}\n" for cid in found), ""
         if sub == "kill":
             named = [a for a in rest if a != "--"]
@@ -177,6 +192,15 @@ class DockerCLI:
             if missing:
                 return 1, "", "".join(f"Error response from daemon: No such container: {cid}\n" for cid in missing)
             return 0, "", ""
+        if sub == "rm" and rest[:1] == ["-f"]:
+            named = [a for a in rest[1:] if a != "--"]
+            missing = [cid for cid in named if cid not in engine.created and cid not in engine.running]
+            for cid in named:
+                if engine.created.pop(cid, None) is not None or engine.running.pop(cid, None) is not None:
+                    engine.removed.append(cid)
+            if missing:
+                return 1, "", "".join(f"Error response from daemon: No such container: {cid}\n" for cid in missing)
+            return 0, "".join(f"{cid}\n" for cid in named if cid not in missing), ""
         if sub == "exec":
             if engine.exec_fails is not None:
                 return 1, "", f"{engine.exec_fails}\n"

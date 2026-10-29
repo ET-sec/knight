@@ -246,7 +246,31 @@
    "--host",
    "unix:///knight-test/docker.sock",
    "ps",
+   "-a",
    "-q",
+   "--filter",
+   "status=created",
+   "--filter",
+   "label=knight.engagement=lab-001"
+  ],
+  [
+   "/usr/bin/docker",
+   "--host",
+   "unix:///knight-test/docker.sock",
+   "ps",
+   "-q",
+   "--filter",
+   "label=knight.engagement=lab-001"
+  ],
+  [
+   "/usr/bin/docker",
+   "--host",
+   "unix:///knight-test/docker.sock",
+   "ps",
+   "-a",
+   "-q",
+   "--filter",
+   "status=created",
    "--filter",
    "label=knight.engagement=lab-001"
   ]

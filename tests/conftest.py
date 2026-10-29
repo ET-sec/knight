@@ -270,6 +270,7 @@ def idle_daemons(monkeypatch, real_stop_containers):
     monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
     monkeypatch.setattr(container.Docker, "drop_guards", lambda self, engagement: [])
     monkeypatch.setattr(container.Docker, "kill", lambda self, engagement, lane=None: [])
+    monkeypatch.setattr(container.Docker, "remove_created", lambda self, engagement, lane=None: [])
 
 
 @pytest.fixture

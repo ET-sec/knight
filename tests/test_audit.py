@@ -385,7 +385,9 @@ def test_halt_kills_labelled_containers(home, real_stop_containers, monkeypatch)
     assert doc["containers_killed"][:2] == ["0123456789ab", "0123456789cd"] and doc["incomplete"] == []
     assert "label=knight.engagement=lab-001" in calls[0]
     assert dockerargv.args(calls[1]) == ["kill", "--", "0123456789ab", "0123456789cd"]
-    assert len([c for c in calls if "ps" in c]) == 2  # the second sweep
+    # The second sweep lists again; each sweep lists running containers, then created ones after its kill.
+    assert len([c for c in calls if "ps" in c and "-a" not in c]) == 2
+    assert len([c for c in calls if "ps" in c and "status=created" in c]) == 2
 
 
 def test_halt_without_docker_still_blocks_new_calls(home, real_stop_containers, monkeypatch):
@@ -1263,6 +1265,64 @@ def test_guards_whose_drop_stalls_never_hold_the_kill_back(home, real_stop_conta
     assert sorted(doc["guards_dropped"]) == sorted(guards[2:]) and engine.running == {} and sorted(engine.killed) == sorted(guards + tools)
     (row,) = doc["daemons"]
     assert row["reached"] is False and "did not answer the drop of 2 guards within 0.5 seconds" in row["error"]
+
+
+# --- A halt file that cannot be written, and created containers ------------------------
+# Each test below failed before its fix.
+
+
+def test_a_full_disk_does_not_stop_the_halt_sweeping(home, real_stop_containers, monkeypatch, capsys):
+    # A full disk failed the halt file write with OSError before any sweep, so `knight halt` ended in an error and
+    # every container ran on. The sweep runs anyway; the halt exits 1 and says new calls are not refused.
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+
+    def full(path, data):
+        raise OSError(errno.ENOSPC, "No space left on device", str(path))
+
+    monkeypatch.setattr(audit.paths, "replace_private", full)
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert here.state == there.state == "killed" and not audit.halted("lab-001")
+    err = capsys.readouterr().err
+    assert "INCOMPLETE: the halt file could not be written" in err and "No space left on device" in err and "new calls are not refused" in err
+    assert "New calls are refused" not in err
+    halt, gap = audit.read("lab-001")[-2:]
+    assert halt["kind"] == "halt" and halt["data"]["containers_killed"] and gap["kind"] == "halt_incomplete"
+    assert "the halt file could not be written" in gap["data"]["reason"] and "new calls are not refused" in gap["data"]["reason"]
+
+
+def test_a_halt_removes_created_containers(home, real_stop_containers, real_drop_all, real_identity, monkeypatch):
+    # docker ps -q lists running containers alone, so a container docker run had made and not yet started (the
+    # created state) was never found: it started after the halt and ran on. A halt now lists the created ones with
+    # -a and a status filter after its kill and removes them with docker rm -f; another engagement's stay.
+    engine = dockercli.Engine(TEST_HOST, "test-daemon")
+    docker = dockercli.DockerCLI(engine).install(monkeypatch)
+    running = engine.start(engagement="lab-001", lane="scout", run="r1")
+    made = engine.create(engagement="lab-001", lane="scout", run="r2")
+    other = engine.create(engagement="lab-002", lane="scout", run="r3")
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 0
+    assert engine.running == {} and list(engine.created) == [other] and engine.removed == [made]
+    removes = [dockerargv.args(c) for c in docker.argvs if dockerargv.sub(c) == "rm"]
+    assert removes == [["rm", "-f", "--", made]]
+    halt = audit.read("lab-001")[-1]
+    assert halt["kind"] == "halt" and halt["data"]["containers_killed"] == [running, made]
+    (row,) = halt["data"]["daemons"]
+    assert row["reached"] is True and row["killed"] == [running, made]
+
+
+def test_a_created_container_the_daemon_will_not_remove_leaves_the_halt_incomplete(home, real_stop_containers, monkeypatch, capsys):
+    # A created container whose removal failed may still start; the halt says so and exits 1.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    box = fake.place("lab-001", "scout", state="created")
+    fake.rm_fails = "Error response from daemon: permission denied"
+    assert cli.main(["halt", "lab-001", "--reason", "drill"]) == 1
+    assert box.state == "created"
+    halt, gap = audit.read("lab-001")[-2:]
+    (row,) = halt["data"]["daemons"]
+    assert row["reached"] is False and row["unconfirmed"] == [box.id] and "permission denied" in row["error"]
+    assert gap["kind"] == "halt_incomplete" and box.id in gap["data"]["reason"]
+    assert "INCOMPLETE: " in capsys.readouterr().err
 
 
 # --- the real thing -------------------------------------------------------------

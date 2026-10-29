@@ -76,8 +76,12 @@ start that landed meanwhile. A chain that does not verify still names
 daemons from its lines. On
 every daemon, each on a thread of its own so a hung socket costs no other
 daemon its time, the halt asks the daemon who it is, tells its guards to
-drop all traffic, then kills its containers by label; a second sweep a
-second later kills what started meanwhile. No guard runs on knight-re, so
+drop all traffic, then kills its containers by label and removes the ones
+docker run has made and not yet started (the created state, which docker ps
+lists only with -a); a second sweep a second later kills what started
+meanwhile. A halt file that cannot be written, as on a full disk, never
+stops the sweep: the halt says new calls are not refused and is incomplete.
+No guard runs on knight-re, so
 no drop is sent there: one would only run commands in containers the guest
 picked.
 
@@ -588,6 +592,9 @@ def sweep(engagement: str, lane: str | None = None, entries: list[dict[str, Any]
             if guards and not daemon.on_knight_re:
                 row["guards_dropped"] = tried(lambda: box.drop_guards(engagement), [])
             row["killed"] = tried(lambda: box.kill(engagement, lane), [], unconfirmed)
+            # Then the containers docker run made and has not started yet, which docker ps leaves out without -a: one
+            # left there would start after the kill. Each one removed counts with the killed.
+            row["killed"] = row["killed"] + tried(lambda: box.remove_created(engagement, lane), [], unconfirmed)
         said = unnamed + errors
         row["reached"], row["error"] = not errors and row["id"] is not None, (said[0] if said else None)
         if not errors and row["id"] is None:
@@ -718,14 +725,20 @@ def stop_containers(engagement: str, lane: str | None = None) -> Killed:
 def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     """Write the halt file first, so no new call starts, then sweep every daemon that may run the engagement's work.
 
-    Returns the halt document with what was dropped and killed, a row per daemon, and `incomplete`: the reasons the
-    halt could not confirm everything stopped, empty when it could.
+    Returns the halt document with what was dropped and killed, a row per daemon, `incomplete`: the reasons the
+    halt could not confirm everything stopped, empty when it could, and `halt_file`: whether the halt file was
+    written. A halt file that cannot be written (a full disk) never stops the sweep; the halt is then incomplete,
+    since nothing refuses new calls.
     """
     path = halt_path(engagement)
-    paths.private_dir(path.parent)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
-    # Flushed as a temp file, renamed, then its folder flushed: a power loss leaves the old state or the whole file.
-    paths.replace_private(path, json.dumps(doc).encode("utf-8"))
+    unwritten = None
+    try:
+        paths.private_dir(path.parent)
+        # Flushed as a temp file, renamed, then its folder flushed: a power loss leaves the old state or the whole file.
+        paths.replace_private(path, json.dumps(doc).encode("utf-8"))
+    except OSError as exc:
+        unwritten = f"the halt file could not be written ({exc}); new calls are not refused"
     # Read only now: a call that writes its start after this finds the halt file before its tool starts.
     entries, broken = _sweep_entries(engagement)
     # Guards drop every packet first, then the containers die, on each daemon.
@@ -738,6 +751,12 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     dropped = [cid for row in rows for cid in row["guards_dropped"]]
     killed = [cid for row in rows for cid in row["killed"]]
     gaps = _gaps(entries, rows, broken or broken_again)
+    if unwritten is not None:
+        # Said first and recorded with the rest: the chain must not read as a halt that refuses new calls.
+        if gaps is None:
+            gaps = {"reason": f"halt is incomplete: {unwritten}", "why": [unwritten], "daemons": [], "none_reached": False, "chain_verified": (broken or broken_again) is None}
+        else:
+            gaps = {**gaps, "reason": f"{unwritten}; {gaps['reason']}", "why": [unwritten, *gaps["why"]]}
     why: list[str] = gaps.pop("why") if gaps is not None else []
     try:
         # The only writer that goes on past a tail that does not verify: on a last line that parses, never on a torn one.
@@ -746,8 +765,8 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
             append(engagement, HALT_INCOMPLETE, {"halt_entry": entry["seq"], **gaps}, follow_broken_tail=True)
     except Exception as exc:  # noqa: BLE001 - the kill is done and the halt file stands; a chain Knight cannot write to is said, never a traceback
         said = str(exc) if isinstance(exc, AuditError) else f"{type(exc).__name__}: {exc}"
-        why.append(f"the halt could not be recorded in the audit chain: {said}; the halt file stands")
-    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why}
+        why.append(f"the halt could not be recorded in the audit chain: {said}" + ("; the halt file stands" if unwritten is None else ""))
+    return {**doc, "guards_dropped": dropped, "containers_killed": killed, "daemons": rows, "incomplete": why, "halt_file": unwritten is None}
 
 
 def _unlifted(chain: list[dict[str, Any]]) -> dict[str, Any] | None:

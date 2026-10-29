@@ -321,11 +321,25 @@ def running(daemon: Daemon, *filters: str) -> Listed:
     are read; past them the docker command line is stopped, the word the cut may have split is dropped, and the ids
     before it come back with `more` set, so a long reply is acted on in part and never in none.
     """
+    return _listed(daemon, ["ps", "-q", *filters])
+
+
+def created(daemon: Daemon, *filters: str) -> Listed:
+    """The ids of the containers on `daemon` in the created state that `filters` match, from one `docker ps -a -q`.
+
+    docker run makes a container, then starts it; between the two, and for a container whose start failed, docker ps
+    without -a leaves it out, so a halt that lists only running containers misses one that starts a moment later.
+    Read as `running` reads, with the same bounds, and raising DaemonError the same way.
+    """
+    return _listed(daemon, ["ps", "-a", "-q", "--filter", "status=created", *filters])
+
+
+def _listed(daemon: Daemon, args: list[str]) -> Listed:
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     # The cap bounds what Knight reads from the docker command line, not what that command line reads: docker ps
     # decodes the daemon's whole reply before it prints a line, for up to PS_SECONDS.
     try:
-        proc = bounded(daemon.argv("ps", "-q", *filters), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
+        proc = bounded(daemon.argv(*args), PS_SECONDS, (MAX_PS + 1, MAX_REPLY), lambda p: p.kill(), daemon.env())
     except subprocess.TimeoutExpired as exc:
         raise DaemonError(f"{where} did not answer: docker ps did not finish in {PS_SECONDS} seconds") from exc
     except OSError as exc:

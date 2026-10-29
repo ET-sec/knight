@@ -451,6 +451,36 @@ def test_a_sweep_reaches_knight_res_socket_as_knight_re_whatever_named_it_first(
     assert [d.name for d in seen if d.host == host] == ["knight-re"]
 
 
+def test_created_lists_with_all_and_a_status_filter(monkeypatch):
+    # Slice 1.6: a halt listed containers with docker ps -q alone, which leaves out one docker run has made and not
+    # yet started. daemons.created asks with -a and status=created, on the daemon's own socket, within PS_SECONDS,
+    # and keeps only words shaped like container ids.
+    import dockercli
+
+    seen = []
+
+    def fake(cmd, **kwargs):
+        seen.append((cmd, kwargs.get("env")))
+        return subprocess.CompletedProcess(cmd, 0, "0123456789ab\n--signal=0\nfedcba987654\n", "")
+
+    procs = []
+    popen = dockercli.popen_from(fake)
+
+    def kept(cmd, **kwargs):
+        procs.append(popen(cmd, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/usr/bin/docker" if name == "docker" else REAL_WHICH(name, *a, **k))
+    monkeypatch.setattr(subprocess, "Popen", kept)
+    daemon = daemons.Daemon("test", HOST)
+    found = daemons.created(daemon, "--filter", "label=knight.engagement=lab-001")
+    assert list(found) == ["0123456789ab", "fedcba987654"] and found.more is False
+    ((cmd, env),) = seen
+    assert cmd[1:3] == ["--host", HOST]
+    assert dockerargv.args(cmd) == ["ps", "-a", "-q", "--filter", "status=created", "--filter", "label=knight.engagement=lab-001"]
+    assert env == daemon.env() and [p.waited for p in procs] == [daemons.PS_SECONDS]
+
+
 # --- a daemon Knight cannot name refuses the work --------------------------------------------
 
 
