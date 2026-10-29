@@ -182,6 +182,19 @@ def unvouched(case, f):
     if case == "replies to another request":
         verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", reply_sha256="d" * 64), criteria=[], met=[], reason="x")
         return "holds no replies to this finding's request"
+    if case == "another port":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", inputs={"port": 3001}))
+        return "a replay of another request"
+    if case in ("other evidence", "another record hash", "another run"):
+        key, value = {"other evidence": ("evidence_sha256", "f" * 64), "another record hash": ("record_sha256", "f" * 64), "another run": ("run_id", "other")}[case]
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), **{key: value})
+        return f"names a {key} that does not match its replay entry"
+    if case == "a replay written after the verdict":
+        rep = replay(f, "10038-positive.jsonl")
+        v = verdict("finding_replayed", f, rep, replay_entry=rep["seq"] + 2)
+        later = replay(f, "10038-positive.jsonl", run_id="v2")
+        assert later["seq"] == v["seq"] + 1 == rep["seq"] + 2
+        return f"names replay entry {later['seq']}, which is not an entry before it"
     # The judge's own result with one other field changed: the reader compares each, so each is caught.
     if case == "a reason the judge did not give":
         verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), reason="all 3 replies met every criterion, trust me")
@@ -209,7 +222,8 @@ def verdict_data(f, rep):
                                   "an unknown finding", "another scheme", "another source", "a record that names another replay",
                                   "a verdict naming another request", "an inconclusive verdict on a failed replay of another request",
                                   "replies to another request", "a reason the judge did not give", "a met list the judge did not give",
-                                  "criteria the judge did not give", "a drop that states reproduced"])
+                                  "criteria the judge did not give", "a drop that states reproduced", "another port", "other evidence",
+                                  "another record hash", "another run", "a replay written after the verdict"])
 def test_a_verdict_whose_replay_the_chain_does_not_vouch_for_stops_the_listing(home, case):
     scan()
     f = csp_at_root()
@@ -263,6 +277,20 @@ def test_a_drop_the_judge_does_not_repeat_stops_the_listing(home):
     verdict("finding_dropped", f, rep, result="not_reproduced")
     with pytest.raises(findings.FindingError, match="judged again"):
         findings.collect(ENGAGEMENT)
+
+
+def test_the_first_verdict_that_moves_a_finding_is_the_one_it_keeps(home):
+    scan()
+    f = csp_at_root()
+    first = verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    # A later replay that misses gives a drop the judge repeats, and it still moves nothing: verified has no row for it.
+    second = verdict("finding_dropped", f, replay(f, "10038-negative.jsonl", run_id="v2"))
+    got = by_id(f["id"])
+    assert got["status"] == "verified"
+    assert got["verification"]["chain_seq"] == first["seq"] and got["verification"]["result"] == "reproduced"
+    assert got["reproduce"]["chain_seq"] == first["data"]["replay_entry"]
+    assert second["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+    assert findings.problems(got) == []
 
 
 def test_a_dropped_finding_seen_again_stays_dropped_with_one_more_source(home):
