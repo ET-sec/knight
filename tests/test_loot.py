@@ -247,3 +247,19 @@ def test_a_path_parameter_before_another_segment_keeps_the_segment_and_scrubs_th
     assert out["path"] == "/app;jsessionid={loot:url_secret}/index.jsp"
     assert out["evidence"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0012") + "}"
     assert out["param"] == "jsessionid"
+
+
+def test_a_planted_value_that_is_a_piece_of_a_handle_corrupts_no_other_handle():
+    """A target that sends a cookie equal to a piece of the handle text must not rewrite the handles the batch already carries."""
+    rows = [{"evidence": "Set-Cookie: sid=abcdefgh12345678; Path=/", "path": "/"}, {"evidence": "Set-Cookie: x=cookie:L; Path=/", "path": "/"}]
+    out, count = loot.scrub(ENGAGEMENT, "r1", "zap", rows, loot.FIELDS["zap_json_v1"])
+    h = loot.handle(ENGAGEMENT, "cookie", "abcdefgh12345678")
+    assert out[0]["evidence"] == "Set-Cookie: sid={loot:cookie:" + h + "}; Path=/", out[0]["evidence"]
+    assert HANDLE.findall(out[0]["evidence"]) == [("cookie", h)]
+    # Every handle written resolves to a file in the store.
+    for row in out:
+        for _, handle in HANDLE.findall(row["evidence"]):
+            assert (records.loot_dir(ENGAGEMENT) / f"{handle}.json").is_file(), handle
+    # A value that reads as a handle, a placeholder or a piece of one is never taken as a secret.
+    for text in ("Set-Cookie: sid=L-0123456789ab; Path=/", "Set-Cookie: sid=xxL-0123456789abxx; Path=/", "Set-Cookie: sid=zzloot:zz; Path=/", "/cart;jsessionid={loot:url_secret}"):
+        assert scrubbed(text) == (text, 0), text

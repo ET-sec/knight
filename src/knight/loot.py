@@ -53,8 +53,9 @@ FIELDS: dict[str, dict[str, int]] = {
 ID_FIELDS = frozenset({"path", "param"})
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
 MIN_LENGTH = 8
-# A handle or placeholder already in a record is never read as a secret, so a scrub is idempotent.
-HANDLE_TEXT = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
+# A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
+# scrub is idempotent and no value in the store is a fragment of the handle text.
+HANDLE_TEXT = re.compile(r"loot:|L-[0-9a-f]{12}")
 CUT_HANDLE = re.compile(r"\{loot:[^}]*$")
 
 # A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
@@ -82,7 +83,7 @@ class LootError(Exception):
 
 
 def _worth(value: str) -> bool:
-    return len(value) >= MIN_LENGTH and not value.isspace() and "{loot:" not in value
+    return len(value) >= MIN_LENGTH and not value.isspace() and not HANDLE_TEXT.search(value)
 
 
 def _cookies(text: str) -> Found:
@@ -209,8 +210,16 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         return list(rows), 0
     key = _key(engagement)
     handles = {secret: (kind, _keep(engagement, run_id, tool, key, kind, secret)) for secret, kind in found.items()}
-    # Longest first, so a value that contains another is replaced whole.
-    order = sorted(handles, key=len, reverse=True)
+    # One pass over the text, longest value first, so a value that contains another is replaced whole and no replacement
+    # is ever rescanned: a planted value equal to a piece of the handle text cannot rewrite a handle already written.
+    secrets_found = re.compile("|".join(re.escape(s) for s in sorted(handles, key=len, reverse=True)))
+
+    def placeholder(kind_only: bool) -> Callable[[re.Match[str]], str]:
+        def replace(m: re.Match[str]) -> str:
+            kind, h = handles[m.group(0)]
+            return f"{{loot:{kind}}}" if kind_only else f"{{loot:{kind}:{h}}}"
+        return replace
+
     out: list[dict[str, Any]] = []
     for row in rows:
         if not isinstance(row, dict):
@@ -221,10 +230,6 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
             text = new.get(field)
             if not isinstance(text, str):
                 continue
-            for secret in order:
-                if secret in text:
-                    kind, h = handles[secret]
-                    text = text.replace(secret, f"{{loot:{kind}}}" if field in ID_FIELDS else f"{{loot:{kind}:{h}}}")
-            new[field] = _cap(fields[field], text)
+            new[field] = _cap(fields[field], secrets_found.sub(placeholder(field in ID_FIELDS), text))
         out.append(new)
     return out, len(found)
