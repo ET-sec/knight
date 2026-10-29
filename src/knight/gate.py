@@ -94,9 +94,15 @@ def _untracked(root: Path) -> str | None:
         names = set(tracked.files(root))
     except Exception as exc:  # TrackedError, a missing scripts/tracked.py or any other failure: never load untracked files
         return f"gate error: cannot check {named} against the files git tracks in {root}: {exc}"
+    real_root = root.resolve()
     for rel in RULE_FILES:
         if rel not in names:
             return f"gate error: {rel} is not a file git tracks in {root}; the gate loads only tracked rule files"
+        # git lists index names, and the tracked check looks only at a file's own name, so a symlinked policy/ or
+        # catalog/ folder would pass it with content from outside the repository. The file must live where it is named.
+        if (root / rel).resolve() != real_root / rel:
+            return (f"gate error: {rel} in {root} is reached through a symbolic link; "
+                    "the gate loads only rule files that live where git tracks them")
     return None
 
 

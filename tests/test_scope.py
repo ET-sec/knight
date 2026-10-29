@@ -172,6 +172,22 @@ def test_a_gate_root_git_cannot_list_is_refused(lab, keys, tmp_path):
     assert "policy/gate.rego" in decision.reasons[0] and "catalog/tools.yaml" in decision.reasons[0]
 
 
+def test_a_rule_file_reached_through_a_symlinked_folder_is_refused_by_name(lab, keys, tmp_path, monkeypatch):
+    # git lists policy/gate.rego from its index and the tracked check looks only at the file's own name, so a
+    # symlinked policy/ folder passed it and the gate loaded a gate.rego from outside the repository.
+    scope.sign(lab, keys[0])
+    root = gate_tree(tmp_path / "repo")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "gate.rego").write_text(PLANTED)
+    shutil.rmtree(root / "policy")
+    (root / "policy").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(gate.opa, "argv", lambda *a: pytest.fail("OPA ran on a rule file from outside the repository"))
+    decision = gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and "policy/gate.rego" in decision.reasons[0]
+
+
 def test_opa_runs_with_an_empty_environment(tmp_path, monkeypatch):
     # OPA inherited the whole process environment, which a policy can read through opa.runtime().
     seen = tmp_path / "seen.txt"
