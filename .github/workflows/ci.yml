@@ -101,11 +101,89 @@ jobs:
           sudo /usr/bin/runsc install --download-sidecars=NEVER -- --platform=systrap
           sudo systemctl restart docker
           rm -f gvisor.tar.bz2
+      # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
+      # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so no lab address is
+      # the same twice; the capture below is told only that range. The runsc install step above edited daemon.json
+      # too, so the pool is merged into the file it left, and docker is restarted once more to read it.
+      - name: Give Docker an address range picked for this run
+        run: |
+          set -euo pipefail
+          # Whether a route on the runner already touches the range: every address or prefix on any route line counts.
+          taken() {
+          ip -4 route show | python -c '
+          import ipaddress, sys
+          want = ipaddress.ip_network(sys.argv[1])
+          seen = []
+          for line in sys.stdin:
+              for word in line.split():
+                  try:
+                      seen.append(ipaddress.ip_network(word))
+                  except ValueError:
+                      pass
+          sys.exit(0 if any(net.overlaps(want) for net in seen) else 1)
+          ' "$1"
+          }
+          for _ in $(seq 1 20); do
+            base="172.$((18 + RANDOM % 14)).$(( (RANDOM % 16) * 16 )).0/20"
+            if ! taken "$base"; then break; fi
+            echo "a route already covers ${base}; picking again"
+            base=""
+          done
+          test -n "$base" || { echo "no free /20 found in 172.18.0.0 to 172.31.240.0 after 20 picks"; exit 1; }
+          sudo jq --arg base "$base" '. + {"default-address-pools": [{"base": $base, "size": 24}]}' /etc/docker/daemon.json | sudo tee /etc/docker/daemon.json.new >/dev/null
+          sudo mv /etc/docker/daemon.json.new /etc/docker/daemon.json
+          sudo systemctl restart docker
+          docker info >/dev/null
+          echo "Docker address pool for this run: ${base}"
+          echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
+      # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
+      # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any sees each
+      # container's own interface and survives the lab going down and up; -s 128 keeps headers and little payload;
+      # -U --nano writes every packet at once with nanosecond stamps, so a test can read the growing file; -Z root
+      # keeps the file root's, readable by the test user and writable by no one else. The filter is the lab range
+      # alone. The versions below read at a glance when the runner image changes.
+      - name: Start the capture witness on the runner's own network namespace, outside every container
+        run: |
+          set -euo pipefail
+          dir=/var/lib/knight-witness
+          sudo install -d -m 0755 -o root -g root "$dir"
+          command -v tcpdump >/dev/null || { sudo apt-get update -qq && sudo apt-get install --yes --no-install-recommends tcpdump; }
+          . /etc/os-release && echo "runner: ${PRETTY_NAME} (image ${ImageOS:-unknown} ${ImageVersion:-unknown}); kernel $(uname -r)"
+          docker --version
+          tcpdump --version 2>&1 | head -3
+          sudo sh -c 'nohup tcpdump -i any -n -p -U -s 128 --nano -Z root -w "$1/lab.pcap" "net $2" >"$1/tcpdump.log" 2>&1 & echo $! >"$1/tcpdump.pid"' sh "$dir" "$KNIGHT_WITNESS_RANGE"
+          for _ in $(seq 1 50); do sudo grep -q "listening on" "$dir/tcpdump.log" && break; sleep 0.2; done
+          sudo grep "listening on" "$dir/tcpdump.log"
+          echo "KNIGHT_WITNESS_PCAP=${dir}/lab.pcap" >> "$GITHUB_ENV"
       - name: Live tests against the bundled lab, including the M1 and M2 exit tests
         env:
           PYTHONPATH: src
           KNIGHT_LAB_TESTS: "1"
-        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py
+        run: python -m pytest -q -rs tests/test_lab.py tests/test_guard.py tests/test_run.py tests/test_audit.py tests/test_dispatch.py tests/test_graph.py tests/test_plan.py tests/test_tools.py tests/test_zap.py tests/test_m1_exit.py tests/injection/test_m2_exit.py tests/live/test_witness_live.py
+      # A capture that dropped a packet cannot witness, so the stop step fails the job on any kernel drop, and on a
+      # capture that left no count, whatever the live tests did.
+      - name: Stop the capture witness, and fail if it dropped a packet
+        if: always()
+        run: |
+          dir=/var/lib/knight-witness
+          pid="$(sudo cat "$dir/tcpdump.pid" 2>/dev/null || true)"
+          if [ -z "$pid" ]; then echo "no capture was started, so there is no witness"; exit 1; fi
+          sudo kill -INT "$pid" || true
+          for _ in $(seq 1 50); do sudo kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+          sudo ls -l "$dir"
+          sudo cat "$dir/tcpdump.log"
+          if sudo grep -Eq '^[1-9][0-9]* packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture dropped packets, so it cannot witness"; exit 1; fi
+          if ! sudo grep -Eq '^0 packets dropped by kernel' "$dir/tcpdump.log"; then echo "the capture printed no drop count, so it cannot vouch for what it saw"; exit 1; fi
+      # The capture is kept only when the job failed, so a red run can be read packet by packet.
+      - name: Keep the capture when the job failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capture-witness
+          path: |
+            /var/lib/knight-witness/lab.pcap
+            /var/lib/knight-witness/tcpdump.log
+          if-no-files-found: ignore
       - name: gVisor runtime tests
         env:
           PYTHONPATH: src

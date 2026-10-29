@@ -3,6 +3,7 @@ CI lab job's list and the list names no other, and the injection suite's scope h
 example scopes."""
 
 import importlib.util
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -121,6 +122,23 @@ def test_a_lab_job_with_two_live_test_steps_is_reported(lab_list):
 
     _edit_lab_steps(lab_list.root, twice)
     assert lab_list() == [f'{CI}: the lab job needs exactly one step with KNIGHT_LAB_TESTS: "1" in its env, found 2']
+
+
+def test_the_lab_job_runs_the_capture_around_the_live_tests():
+    # Slice 1.8: the capture witness is a tcpdump the lab job starts on the runner host before the live tests and
+    # stops after them, whatever their result. A capture deleted, or moved after the tests, would leave the witness
+    # tests with nothing to read, so the order and the flags the witness reader relies on are pinned here.
+    steps = yaml.safe_load((REPO / CI).read_text())["jobs"]["lab"]["steps"]
+    starts = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Start the capture witness")]
+    stops = [i for i, s in enumerate(steps) if str(s.get("name", "")).startswith("Stop the capture witness")]
+    assert len(starts) == 1 and len(stops) == 1, "the lab job needs one capture start step and one capture stop step"
+    live = steps.index(_live_step(steps))
+    assert starts[0] < live < stops[0], "the capture must start before the live tests and stop after them"
+    assert steps[stops[0]].get("if") == "always()", "the stop step must run whatever the live tests did"
+    start = str(steps[starts[0]]["run"])
+    for flag in ("-i any", "-s 128", "--nano", "-w"):
+        assert f" {flag} " in start, f"the capture start step does not run tcpdump with {flag}"
+    assert "tests/live/test_witness_live.py" in shlex.split(str(steps[live]["run"]))
 
 
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "warning"])
