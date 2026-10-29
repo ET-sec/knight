@@ -27,6 +27,7 @@ Acronyms: architecture decision record (ADR), open source intelligence (OSINT), 
 | [0019](0019-finding-record.md) | One finding record with a stable id; a finding starts as a candidate from a scanner, only the verifier makes it verified after a second tool reproduces it, and the verifier or the signed tester of record drops it, with state read from the audit chain | Proposed, partly built |
 | [0020](0020-knight-re-confined-vm.md) | Artifact calls run only in knight-re, a Knight-only Lima VM confined from the Mac's side: a macOS sandbox profile around the whole limactl tree, two layers against guest listeners, doctor checks the live host agent, recreated never repaired | Proposed, slice 3.1 built |
 | [0023](0023-network-modes.md) | Network modes for tool containers: a guarded resolve open only to Docker's resolver on the lab, and names off the lab looked up by the harness over DNS over HTTPS through the configured resolvers, never in a container, in both address families and connected over IPv4 until slice 3.7 | Proposed, slice 3.2 built |
+| [0037](0037-capture-witness.md) | An independent packet capture witnesses the lab tests: a root tcpdump on the CI runner's own network namespace, outside every container and outside Knight's code, judged against the verified chain per call, with the halt timed from the capture, two controls and stated limits | Accepted, slice 1.8 built |
 
 ## Format
 
