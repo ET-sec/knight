@@ -365,3 +365,49 @@ def test_a_verdict_the_reader_would_refuse_for_its_schema_is_never_written(verif
     assert "longer than 512 characters" in got.reason
     assert audit.entries(ENGAGEMENT) == before
     assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
+
+
+@needs_opa
+def test_a_verdict_whose_replay_entry_is_missing_or_replays_another_request_is_never_written(verified, home, docker, monkeypatch):
+    # The reader would refuse either verdict for good, so the check under the append lock refuses it first.
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, OPEN)
+    held = held_back(verified, monkeypatch, "--workers", "1")
+    (_, first, result, by_record, bodies), (_, second, _, _, _) = held[:2]
+    assert first.key[3] != second.key[3]
+    entry = by_record[result.record.name]
+    f = second.findings[0]
+    before = audit.entries(ENGAGEMENT)
+    judged = web.judge(f, bodies[entry["data"]["record"]]["responses"])
+    # The first group's call, cited for a finding of the second group.
+    other = verifier._append(ENGAGEMENT, f, entry, judged, {})
+    assert (other.result, other.reason) == ("unrecorded", f"replay entry {entry['seq']} is a replay of another request than finding {f['id']}'s, so no verdict is written")
+    # A seq and record pair the chain does not hold.
+    f = first.findings[0]
+    for planted in ({**entry, "data": {**entry["data"], "record": "planted.json"}}, {**entry, "seq": entry["seq"] + 100}):
+        missing = verifier._append(ENGAGEMENT, f, planted, web.judge(f, bodies[entry["data"]["record"]]["responses"]), {})
+        assert (missing.result, missing.reason) == ("unrecorded", f"replay entry {planted['seq']} for finding {f['id']} is not in the audit chain, so no verdict is written")
+    assert audit.entries(ENGAGEMENT) == before
+    assert len(findings.collect(ENGAGEMENT)) == len(found)
+
+
+@needs_opa
+def test_a_get_and_a_head_at_one_path_are_two_requests(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    report = json.loads(ZAP_JUICE_SHOP.read_bytes())
+    (csp,) = [a for a in report["site"][0]["alerts"] if a["pluginid"] == "10038"]
+    csp["instances"].append({**csp["instances"][0], "method": "HEAD"})
+    docker.stdout = json.dumps(report).encode()
+    assert run.execute(dict(ZAP_SCAN), verified[0], verified[2]).status == "done"
+    at_root = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    assert sorted(f["location"]["method"] for f in at_root) == ["GET", "HEAD"]
+    groups, _skipped = verifier.plan(ENGAGEMENT)
+    keys = [g.key for g in groups if g.key[3] == "/"]
+    assert sorted(k[2] for k in keys) == ["GET", "HEAD"]
+    (head,) = [g for g in groups if g.key[2] == "HEAD"]
+    assert [f["location"]["method"] for f in head.findings] == ["HEAD"]
+    sent = answer(docker, monkeypatch, OPEN)
+    assert verify(verified, "--workers", "1") == 0
+    assert sorted(s for s in sent if s[1] == "/") == [("GET", "/", "juice-shop.lab.test:3000"), ("HEAD", "/", "juice-shop.lab.test:3000")]
+    ids = {f["id"] for f in at_root}
+    assert {f["status"] for f in findings.collect(ENGAGEMENT) if f["id"] in ids} == {"verified"}
