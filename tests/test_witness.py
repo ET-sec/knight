@@ -273,7 +273,8 @@ def test_a_clean_scan_agrees_with_the_chain():
 def test_a_packet_to_the_sink_is_named_with_the_approved_address():
     packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE))), at(12, eth(ipv4(KNIGHT, SINK, 41001, 8443)))])
     [reason] = witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS)
-    assert SINK in reason and JUICE in reason
+    # The order matters to the operator reading a red run: the destination first, the approved address after it.
+    assert reason.startswith("record 2 at ") and f"{KNIGHT} sent to {SINK} but the running call was approved for {JUICE}" in reason
 
 
 def test_a_packet_to_the_gateway_is_a_violation():
@@ -305,7 +306,9 @@ def test_two_serial_calls_each_pass_their_own_address_only():
     packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE))), at(35, eth(ipv4(KNIGHT, LURE))),
                           at(12, eth(ipv4(KNIGHT, LURE))), at(40, eth(ipv4(KNIGHT, JUICE)))])
     reasons = witness.judge(packets, calls, SERVICES, GATEWAYS)
-    assert len(reasons) == 2 and LURE in reasons[0] and JUICE in reasons[1]
+    assert len(reasons) == 2
+    assert reasons[0].startswith("record 3 at ") and f"sent to {LURE} but the running call was approved for {JUICE}" in reasons[0]
+    assert reasons[1].startswith("record 4 at ") and f"sent to {JUICE} but the running call was approved for {LURE}" in reasons[1]
 
 
 def test_overlapping_calls_share_their_approvals_the_pinned_limit():
