@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from knight import audit, authorize, decision, dispatch, findings, records, run
+from knight import audit, authorize, decision, dispatch, failure, findings, records, run
 from knight.verify import web
 
 # A request as a replay call resends it: scheme, port, method, path and the host the finding was seen on.
@@ -200,13 +200,9 @@ def _why_not_done(result: Any, cdata: dict[str, Any], body: dict[str, Any]) -> s
 
 
 def _failure_class(data: dict[str, Any], result: Any) -> str | None:
-    """The replay call's failure class: the entry's own, else the result's, else None.
-
-    A stand-in until slice 1.6's failure.of replaces it; without that slice
-    neither carries one, so a verdict entry holds no failure_class field.
-    """
-    value = data.get("failure_class")
-    if isinstance(value, str):
+    """The replay call's failure class: the entry's own or its first mark's (failure.of), else the result's, else None."""
+    value = failure.of(data)
+    if value is not None:
         return value
     value = getattr(result, "failure_class", None)
     return value if isinstance(value, str) else None
