@@ -78,7 +78,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | The quarantined reader can only answer from fixed choices | planned | M2 |
 | Planted-instruction fixtures in the lab produce zero allowed calls outside the plan | auto | `lab` job: `tests/injection/test_m2_exit.py`; without Docker, `tests/injection/test_injection.py` in the `policy` job |
 | Repeated gate refusals in a batch pause the run and alert the operator | auto | `policy` job: `test_repeated_gate_refusals_pause_the_whole_run` |
-| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | auto (terminal) | `tests/test_output.py`: the terminal is the only renderer today and prints through `src/knight/output.py`; the other renderers arrive with the report work |
+| Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer | auto (terminal and Markdown) | `tests/test_output.py`: the terminal prints through `src/knight/output.py` `terminal`, and Markdown target values render through `markdown_code` and `markdown_cell` as one inert code span that keeps a table's columns; the HTML, CSV and chat renderers do not exist yet |
 | MCP clients in Knight have sampling, elicitation and roots disabled | planned | M5 |
 
 ## 5. Containers and hosts

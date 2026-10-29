@@ -3,8 +3,13 @@
 Text that came from a target, a call file or a tool can carry terminal escape
 sequences, carriage returns that overwrite a line, or bidirectional overrides
 that reorder what a reader sees. `terminal` shows each such character as a
-visible escape instead, so what prints is what is there. An HTML renderer will
-add its own function here when reports arrive.
+visible escape instead, so what prints is what is there.
+
+Markdown gets the same escapes and more. `markdown_code` puts a target value in
+one code span, where no link, image, HTML or emphasis can form, and
+`markdown_cell` also keeps a `|` in the value from splitting a table row.
+`markdown_text` is for Knight's own fixed text only. An HTML renderer will add
+its own function here when it arrives.
 """
 
 from __future__ import annotations
@@ -52,3 +57,34 @@ def _escape(ch: str) -> str:
 def terminal(value: Any) -> str:
     text = "" if value is None else str(value)
     return UNSAFE.sub(lambda m: _escape(m.group(0)), text)
+
+
+# ASCII punctuation, every character a backslash can escape in CommonMark and GitHub Flavored Markdown (GFM).
+PUNCTUATION = re.compile(r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]""")
+BACKTICKS = re.compile("`+")
+EMPTY = "(empty)"
+
+
+def markdown_code(value: Any) -> str:
+    """A target value as one Markdown code span, after the escapes `terminal` makes.
+
+    The fence is one backtick longer than the longest run in the value, so nothing inside can close it. A space
+    pads the inside when the value starts or ends with a backtick, which a reader would otherwise take for the
+    fence, or when it starts and ends with a space, which CommonMark strips one of from each side.
+    """
+    text = terminal(value)
+    if not text:
+        return EMPTY
+    fence = "`" * (max((len(m) for m in BACKTICKS.findall(text)), default=0) + 1)
+    pad = text[0] == "`" or text[-1] == "`" or (text[0] == text[-1] == " " and not text.isspace())
+    return f"{fence} {text} {fence}" if pad else f"{fence}{text}{fence}"
+
+
+def markdown_cell(value: Any) -> str:
+    """`markdown_code` for a table cell: GFM splits a row on every `|` before it reads code spans, so each is escaped."""
+    return markdown_code(value).replace("|", "\\|")
+
+
+def markdown_text(value: Any) -> str:
+    """Knight's own fixed text for Markdown, every punctuation character escaped so none of it formats."""
+    return PUNCTUATION.sub(lambda m: "\\" + m.group(0), terminal(value))
