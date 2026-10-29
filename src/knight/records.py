@@ -7,7 +7,10 @@ records), `osint/<engagement>/` with its `records/` and `raw/` folders, and
 their handles). The writers (`store_evidence`, `write_run_record`,
 `write_osint_record`, `keep_sealed`, and loot.py through `loot_dir`) are the
 only code that puts files there, and the readers below are the only code
-that reads them.
+that reads them, with one exception: loot.py reads and writes its own files
+under `loot_dir`, the engagement's `handle.key` and one file per handle,
+itself, and `findings.collect` reaches them through `loot.scrub`. A change
+to how these folders are read, such as decryption, has to cover loot.py too.
 
 The engagement's audit chain is the index. It is read once and verified,
 and every finished call in it names its run record and that record's
