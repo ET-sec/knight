@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import socketserver
+import ssl
 import subprocess
 import sys
 import threading
@@ -193,6 +194,76 @@ def test_a_reply_over_the_body_cap_is_cut_and_marked(target, monkeypatch, capsys
     assert r.main(args(t.port, "/big", sends=1)) == 0
     (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
     assert base64.b64decode(line["body_b64"]) == b"y" * 10 and line["body_truncated"] is True and "error" not in line
+
+
+class TlsTarget:
+    """A loopback TLS server with a self-signed certificate made here; it keeps each request's raw bytes and the SNI it was sent."""
+
+    def __init__(self, folder: Path, reply: bytes) -> None:
+        import datetime as dt
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.x509.oid import NameOID
+
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "juice-shop.lab.test")])
+        now = dt.datetime.now(dt.UTC)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1)).sign(key, hashes.SHA256()))
+        cert_path, key_path = folder / "cert.pem", folder / "key.pem"
+        cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+        key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        self.requests: list[bytes] = []
+        self.sni: list[str | None] = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert_path, key_path)
+        context.sni_callback = lambda sock, server_name, ctx: self.sni.append(server_name)
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                raw = b""
+                while (line := self.rfile.readline(65537)) not in (b"", b"\r\n", b"\n"):
+                    raw += line
+                outer.requests.append(raw + line)
+                self.wfile.write(reply)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                return context.wrap_socket(sock, server_side=True), addr
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_https_sends_the_host_name_as_sni_and_reads_a_self_signed_reply(tmp_path, capsys, named):
+    r = replay_module()
+    t = TlsTarget(tmp_path, b"HTTP/1.1 200 OK\r\nServer: lab\r\nContent-Length: 2\r\n\r\nok")
+    try:
+        host = f"juice-shop.lab.test:{t.port}" if named else f"127.0.0.1:{t.port}"
+        argv = args(t.port, "/ftp", host=host, sends=1)
+        argv[argv.index("--scheme") + 1] = "https"
+        assert r.main(argv) == 0
+    finally:
+        t.close()
+    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    # The certificate is one no authority signed, and the tool reads the reply anyway.
+    assert "error" not in line and line["status"] == 200 and base64.b64decode(line["body_b64"]) == b"ok"
+    want, sha256 = findings.request_bytes("GET", "/ftp", host)
+    assert t.requests == [want] and line["request_sha256"] == sha256
+    # SNI is the Host header's name without its port, and an address in the Host header sends none.
+    assert t.sni == (["juice-shop.lab.test"] if named else [None])
 
 
 def test_a_send_that_cannot_connect_reports_its_error_and_the_next_send_still_runs(capsys):
