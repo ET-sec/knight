@@ -171,6 +171,8 @@ def test_a_gate_root_git_cannot_list_is_refused(lab, keys, tmp_path):
     assert not decision.allow
     assert len(decision.reasons) == 1 and decision.reasons[0].startswith("gate error: ")
     assert "policy/gate.rego" in decision.reasons[0] and "catalog/tools.yaml" in decision.reasons[0]
+    # The reason is the failed check itself, with git's own words, so the operator sees why git could not list it.
+    assert "cannot check" in decision.reasons[0] and "not a git repository" in decision.reasons[0]
 
 
 def test_a_rule_file_reached_through_a_symlinked_folder_is_refused_by_name(lab, keys, tmp_path, monkeypatch):
