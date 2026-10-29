@@ -2,6 +2,7 @@
 positive fixture and never on its negative, replies that disagree or fail are inconclusive, header names match without
 case and values by the table's fixed pattern, and a rule with no row is not replayable, with the reason."""
 
+import base64
 import copy
 import json
 import os
@@ -247,3 +248,31 @@ def test_a_status_outside_the_rows_range_misses_and_a_mixed_one_is_inconclusive(
         assert web.judge(f, [dict(r, status=status) for r in base]).met == [met] * 3, status
     split = web.judge(f, [dict(r, status=s) for r, s in zip(base, (200, 404, 200), strict=True)])
     assert (split.result, split.met) == ("inconclusive", [True, False, True])
+
+
+def test_a_body_marker_is_found_missed_or_left_unjudged_when_the_body_was_cut(monkeypatch):
+    # No row of the table reads the body yet, so a synthetic row does: the parser records the marker, the judge reads it,
+    # and a body cut at the cap that lacks the marker cannot say whether the marker came later.
+    real = web.table()
+    marker = "KNIGHT-TEST-MARKER"
+    row = {"alert_refs": ["90001"], "criteria": [{"kind": "body_contains", "name": "body", "value": marker}], "markers": [marker]}
+    synthetic = real._replace(rows={**real.rows, 90001: row}, markers=tuple(sorted({*real.markers, marker})))
+    monkeypatch.setattr(web, "table", lambda: synthetic)
+    f = finding(90001)
+    assert web.replayable(f) is None
+
+    def sent(body, truncated):
+        lines = [{"send": n, "status": 200, "headers": [["Content-Type", "text/html"]], "body_b64": base64.b64encode(body).decode(),
+                  "body_truncated": truncated, "started": "2026-10-29T10:00:00.000000Z"} for n in (1, 2, 3)]
+        return parse.replay_v1("".join(json.dumps(d) + "\n" for d in lines).encode())
+
+    found = sent(f"<p>{marker}</p>".encode(), False)
+    assert [r["markers"] for r in found] == [[marker]] * 3
+    assert (web.judge(f, found).result, web.judge(f, found).met) == ("reproduced", [True, True, True])
+    missed = web.judge(f, sent(b"<p>nothing here</p>", False))
+    assert (missed.result, missed.met) == ("not_reproduced", [False, False, False])
+    assert f"a body without the marker {marker}" in missed.reason
+    cut = web.judge(f, sent(b"<p>nothing here</p>", True))
+    assert (cut.result, cut.met) == ("inconclusive", [None, None, None])
+    # A marker inside a body that was cut is still found.
+    assert web.judge(f, sent(f"<p>{marker}</p>".encode(), True)).result == "reproduced"
