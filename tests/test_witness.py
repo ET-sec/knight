@@ -383,6 +383,14 @@ def test_target_replies_after_the_halt_do_not_count():
     packets = packets_of([at(99, eth(ipv4(KNIGHT, JUICE))), at(100.5, eth(ipv4(KNIGHT, JUICE))),
                           at(109, eth(ipv4(JUICE, KNIGHT, 3000, 41000))), at(110, eth(ipv4(GATEWAY, KNIGHT, 22, 41000)))])
     assert witness.halt_gap_seconds(packets, (T0 + 100) * NS, SERVICES, GATEWAYS) == pytest.approx(0.5)
+    # The last packet that left Knight's side is the one at 100.5, not the reply or the gateway's packet after it.
+    assert witness.last_leaving_ns(packets, SERVICES, GATEWAYS) == (T0 + 100) * NS + 500_000_000
+
+
+def test_a_capture_where_nothing_left_knights_side_has_no_last_leaving_packet():
+    packets = packets_of([at(99, eth(ipv4(JUICE, KNIGHT, 3000, 41000))), at(100, eth(ipv4(GATEWAY, KNIGHT, 22, 41000)))])
+    with pytest.raises(witness.CaptureError, match="left Knight"):
+        witness.last_leaving_ns(packets, SERVICES, GATEWAYS)
 
 
 def test_no_traffic_before_the_halt_raises():
