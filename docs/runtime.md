@@ -81,7 +81,9 @@ log stream --style compact --predicate 'sender == "Sandbox"' | grep -E 'Sandbox:
 
 ## 6. What doctor checks
 
-`knight doctor --role {all,lanes,re}` groups its rows. The machine rows run in every role: python, opa, gate tests, state, passkeys, vm neighbours, and signing key when `--key` names one. The lanes rows run under `lanes` and `all`: resolvers, docker, docker variables, rootless runtime, image scans and lab. The re rows run under `re` and `all`: knight-re and re runtimes. A row outside the chosen role prints "not checked" and never changes the exit code, which depends only on failed rows. Off macOS the re rows and vm neighbours read "not checked" too, since there is no knight-re to look at; they never read ok having checked nothing.
+`knight doctor --role {all,lanes,re}` groups its rows. The machine rows run in every role: python, opa, gate tests, state, disk encryption, passkeys, vm neighbours, and signing key when `--key` names one. The lanes rows run under `lanes` and `all`: resolvers, docker, docker variables, rootless runtime, image scans and lab. The re rows run under `re` and `all`: knight-re and re runtimes. A row outside the chosen role prints "not checked" and never changes the exit code, which depends only on failed rows. Off macOS the re rows and vm neighbours read "not checked" too, since there is no knight-re to look at; they never read ok having checked nothing.
+
+The disk encryption row looks at the volume holding Knight's home, since evidence and run records are plaintext files until slice 2.1 encrypts them: it reads ok only when that volume is confirmed encrypted (FileVault on the macOS boot volume group, LUKS on Linux) and otherwise warns, never fails, that the home belongs on an encrypted disk; a Windows host or any other macOS volume reads "cannot tell".
 
 The vm neighbours row fails in every role when knight-re is running and Docker Desktop's VM runs beside it, since the two do not fit in memory together; the knight-re row below repeats that check for a reverse engineering session, and adds FileVault.
 

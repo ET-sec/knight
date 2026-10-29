@@ -51,6 +51,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (LANES, "image scans", "image_scans"),
     (LANES, "lab", "lab_health"),
     (MACHINE, "state", "state_dir"),
+    (MACHINE, "disk encryption", "disk_encryption"),
     (MACHINE, "passkeys", "passkeys"),
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
@@ -259,6 +260,86 @@ def state_dir() -> Check:
     if loose:
         return Check("state", FAIL, f"readable by others: {', '.join(loose)}; run chmod go-rwx on each")
     return Check("state", OK, f"{home} is owner-only")
+
+
+# The macOS boot volume group: the system volume at / and the data volume at /System/Volumes/Data share one device
+# number through firmlinks, so a home under /Users walks up to /. FileVault covers both or neither.
+MACOS_BOOT_VOLUMES = (Path("/"), Path("/System/Volumes/Data"))
+SYS_BLOCK = Path("/sys/class/block")
+
+
+def _existing(path: Path) -> Path:
+    """`path`, or its nearest existing parent when the home has not been created yet."""
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
+def _mount_point(path: Path) -> Path:
+    """The mount point of the volume holding `path`."""
+    mount = _existing(path).resolve()
+    while not os.path.ismount(mount) and mount != mount.parent:
+        mount = mount.parent
+    return mount
+
+
+def _luks_on(path: Path) -> bool | None:
+    """Linux: whether the device under `path` is a LUKS (Linux Unified Key Setup) volume, read from sysfs.
+
+    findmnt names the source device; its device mapper uuid in sysfs starts `CRYPT-` for LUKS. A logical volume stacked
+    on LUKS carries an `LVM-` uuid, so the crypt device is looked for among its slaves too. A device sysfs does not list
+    from here, or no findmnt, is None: cannot tell.
+    """
+    proc = _run(["findmnt", "-no", "SOURCE", "--target", str(_existing(path))])
+    if proc is None or proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    source = proc.stdout.strip().splitlines()[0].split("[", 1)[0]
+    first = Path(os.path.realpath(source)).name
+    if not (SYS_BLOCK / first).exists():
+        return None
+    pending, seen = [first], set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        uuid = SYS_BLOCK / name / "dm" / "uuid"
+        if uuid.is_file() and uuid.read_text().startswith("CRYPT-"):
+            return True
+        slaves = SYS_BLOCK / name / "slaves"
+        if slaves.is_dir():
+            pending.extend(p.name for p in slaves.iterdir())
+    return False
+
+
+def volume_encryption(path: Path) -> tuple[Path, bool | None]:
+    """The mount point holding `path`, and whether that volume is confirmed encrypted (True), confirmed not (False) or
+    unknown (None).
+
+    macOS answers for the boot volume group only, through `fdesetup status` (FileVault, `confine.filevault_on`); another
+    volume cannot be told from here. Linux reads LUKS from sysfs (`_luks_on`). Windows cannot be told.
+    """
+    mount = _mount_point(path)
+    if sys.platform == "darwin":
+        return mount, confine.filevault_on() if mount in MACOS_BOOT_VOLUMES else None
+    if sys.platform.startswith("linux"):
+        return mount, _luks_on(path)
+    return mount, None
+
+
+def disk_encryption() -> Check:
+    """The volume holding Knight's home should be encrypted: evidence and run records are plaintext files until slice 2.1 (DATA-06).
+
+    OK only when the volume is confirmed encrypted; otherwise WARN, never FAIL, since the files are the operator's own.
+    """
+    home = approval.default_ledger().parent
+    mount, encrypted = volume_encryption(home)
+    plaintext = f"evidence under {home} is plaintext at rest until slice 2.1 encrypts it; keep KNIGHT_HOME on an encrypted disk"
+    if encrypted is True:
+        return Check("disk encryption", OK, f"{mount}, which holds {home}, is encrypted")
+    if encrypted is False:
+        return Check("disk encryption", WARN, f"{mount} is not encrypted: {plaintext}")
+    return Check("disk encryption", WARN, f"cannot tell whether {mount} is encrypted: {plaintext}")
 
 
 def signing_key(path: Path) -> Check:

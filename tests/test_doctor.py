@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -320,10 +321,11 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
 # Each test below failed before its fix.
 
-MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "passkeys", "vm_neighbours")
+MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "disk_encryption", "passkeys", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
-STAND_IN_NAMES = {"gate_tests": "gate tests", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours"}
+STAND_IN_NAMES = {"gate_tests": "gate tests", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours",
+                  "disk_encryption": "disk encryption"}
 
 
 def _raise(exc):
@@ -340,7 +342,7 @@ def status_of(out, name):
 def no_daemon(home, monkeypatch):
     """The knight-re situation: no lanes daemon answers, so docker, rootless runtime and lab FAIL.
 
-    The rows that would run opa test, read the resolver files or ask limactl are quick stand-ins that read ok.
+    The rows that would run opa test, read the resolver files, ask limactl or probe the disk are quick stand-ins that read ok.
     """
     for key in [k for k in os.environ if k.startswith(doctor.daemons.SCRUBBED)]:
         monkeypatch.delenv(key)
@@ -359,7 +361,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "state", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
+    for name in ("python", "opa", "gate tests", "state", "disk encryption", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert "0 failed, 0 warnings, 6 not checked" in out
@@ -383,7 +385,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
     assert names == ["python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
-                     "lab_health", "state_dir", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
+                     "lab_health", "state_dir", "disk_encryption", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -432,3 +434,70 @@ def test_an_unknown_role_is_refused(capsys):
         cli.main(["doctor", "--role", "web"])
     assert exc.value.code == 2
     assert "invalid choice: 'web'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("verdict", "status", "phrase"), [
+    (True, doctor.OK, "is encrypted"),
+    (False, doctor.WARN, "is not encrypted"),
+    (None, doctor.WARN, "cannot tell whether"),
+])
+def test_doctor_warns_without_disk_encryption(home, monkeypatch, verdict, status, phrase):
+    """DATA-06: evidence under KNIGHT_HOME is plaintext, so the row reads ok only when the volume holding it is confirmed encrypted."""
+    monkeypatch.setattr(doctor, "volume_encryption", lambda path: (Path("/"), verdict))
+    row = doctor.disk_encryption()
+    assert row.name == "disk encryption" and row.status == status, row
+    assert phrase in row.detail and str(home) in row.detail, row
+    if verdict is not True:
+        assert "plaintext at rest until slice 2.1" in row.detail and "encrypted disk" in row.detail, row
+    # The row sits in the machine group, so every role runs it.
+    for _, name, function in doctor.ROWS:
+        if function != "disk_encryption":
+            monkeypatch.setattr(doctor, function, lambda n=name: doctor.Check(n, doctor.OK, ""))
+    for role in doctor.ROLES:
+        rows = {c.name: c for c in doctor.run_all(role=role)}
+        assert rows["disk encryption"].status == status, (role, rows)
+
+
+def test_the_disk_encryption_probe_reads_filevault_on_the_boot_volume_and_luks_on_linux(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    # The mount point of a home not created yet is that of its nearest existing parent.
+    mount = doctor._mount_point(home / "deeper")
+    assert os.path.ismount(mount) and str(tmp_path.resolve()).startswith(str(mount).rstrip("/"))
+    # macOS: the boot volume group answers through fdesetup (confine.filevault_on); any other volume cannot be told.
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.confine, "filevault_on", lambda: True)
+    monkeypatch.setattr(doctor, "_mount_point", lambda path: Path("/"))
+    assert doctor.volume_encryption(home) == (Path("/"), True)
+    monkeypatch.setattr(doctor, "_mount_point", lambda path: Path("/System/Volumes/Data"))
+    monkeypatch.setattr(doctor.confine, "filevault_on", lambda: False)
+    assert doctor.volume_encryption(home) == (Path("/System/Volumes/Data"), False)
+    monkeypatch.setattr(doctor.confine, "filevault_on", lambda: True)
+    monkeypatch.setattr(doctor, "_mount_point", lambda path: Path("/Volumes/Other"))
+    assert doctor.volume_encryption(home) == (Path("/Volumes/Other"), None)
+    # Linux: findmnt names the source device; the device mapper uuid in sysfs starts CRYPT- for LUKS, on the device or a slave.
+    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_mount_point", lambda path: Path("/"))
+    sys_block = tmp_path / "block"
+    monkeypatch.setattr(doctor, "SYS_BLOCK", sys_block)
+    for name, uuid in (("dm-0", "CRYPT-LUKS2-0123-cryptroot"), ("dm-1", "LVM-abc")):
+        (sys_block / name / "dm").mkdir(parents=True)
+        (sys_block / name / "dm" / "uuid").write_text(uuid + "\n")
+    (sys_block / "dm-1" / "slaves" / "dm-0").mkdir(parents=True)
+    (sys_block / "sda2").mkdir()
+    nodes = {"/dev/mapper/cryptroot": "/dev/dm-0", "/dev/mapper/vg-root": "/dev/dm-1"}
+    monkeypatch.setattr(doctor.os.path, "realpath", lambda p, **k: nodes.get(p, p))
+    asked, source = [], ["/dev/mapper/cryptroot"]
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: asked.append(argv) or proc(source[0] + "\n"))
+    assert doctor.volume_encryption(home) == (Path("/"), True)
+    assert asked[-1][0] == "findmnt" and asked[-1][-1] == str(tmp_path)  # the nearest existing parent of the home
+    source[0] = "/dev/mapper/vg-root"  # a logical volume on LUKS: the crypt device is its slave
+    assert doctor.volume_encryption(home) == (Path("/"), True)
+    source[0] = "/dev/sda2[/@]"  # a plain partition (btrfs subvolume suffix stripped): confirmed not encrypted
+    assert doctor.volume_encryption(home) == (Path("/"), False)
+    source[0] = "/dev/nvme0n1p3"  # a device sysfs does not list from here: cannot tell
+    assert doctor.volume_encryption(home) == (Path("/"), None)
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: None)  # no findmnt
+    assert doctor.volume_encryption(home) == (Path("/"), None)
+    # Windows: cannot tell.
+    monkeypatch.setattr(doctor.sys, "platform", "win32")
+    assert doctor.volume_encryption(home)[1] is None

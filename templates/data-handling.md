@@ -26,8 +26,8 @@ Data protection roles under applicable law (for example controller and processor
 
 | Class | Examples | Where Knight keeps it |
 |-------|----------|----------------------|
-| Tool output | Scan results, HTTP exchanges, screenshots | Evidence store, under its SHA-256 hash, encrypted per engagement |
-| Traffic captures | Packet captures from segments the scope lists under `capture` | Evidence store, encrypted per engagement |
+| Tool output | Scan results, HTTP exchanges, screenshots | Evidence store, under its SHA-256 hash, as owner-only files (see the notice in section 3) |
+| Traffic captures | Packet captures from segments the scope lists under `capture` | Evidence store, as owner-only files (see the notice in section 3) |
 | Loot | Credentials, tokens, keys found during testing | Vault; agents and lanes hold handles, never values |
 | Audit records | Every gate decision, approval and call | Hash-chained audit log |
 | Reports | Full and sanitized reports | [location] |
@@ -39,12 +39,12 @@ Data the Tester must not collect beyond proof: [for example cardholder data, hea
 
 ## 3. Storage and access
 
-- Evidence is encrypted with a per-engagement key. Location: [local disk / object storage, region].
+- Evidence is kept as owner-only files on the Tester's machine; encryption with a key per engagement is planned. Location: [local disk / object storage, region].
 - Who may read evidence: [names or roles]. Who may read loot: [names or roles].
 - Access to evidence is logged.
 - Evidence never leaves [location] except as agreed in section 4.
 
-The evidence store, vault and audit chain are planned for milestone M1. Until then these controls are commitments of the people involved, not of the software.
+**Notice (2026-10-29):** evidence, run records, the loot store and the audit chain are plaintext files under the Knight home, readable by their owner only; `knight doctor` warns when the disk holding them is not confirmed encrypted. Encryption per engagement is planned and not built. Until it ships, keep the Knight home (`KNIGHT_HOME`) on an encrypted disk, and destruction means deleting the files and every backup of them. Access logging and the vault are planned too; until they ship, those controls are commitments of the people involved, not of the software.
 
 ## 4. Transfer
 
@@ -70,8 +70,8 @@ Set separate periods for the report and the raw evidence. Some regimes expect re
 |------|----------|---------------|------|
 | Full report | [period] | [report delivery] | [destroyed / returned] |
 | Sanitized report | [period] | [report delivery] | [destroyed / returned] |
-| Raw evidence | [period] | [engagement end] | Per-engagement key destroyed |
-| Traffic captures | [period, ideally short] | [engagement end] | Per-engagement key destroyed |
+| Raw evidence | [period] | [engagement end] | Files deleted, with every backup |
+| Traffic captures | [period, ideally short] | [engagement end] | Files deleted, with every backup |
 | Loot | [period, ideally until cleanup is attested] | [engagement end] | Destroyed; the client rotates every exposed credential |
 | Audit log | [period] | [engagement end] | [destroyed / handed to client] |
 
@@ -81,7 +81,7 @@ If either party receives notice of a dispute, investigation or legal process tha
 
 ## 8. Destruction
 
-- Method: destruction of the per-engagement encryption key, plus deletion of the encrypted files and any backups by [method].
+- Method: deletion of the files and every backup by [method]. Destroying an encryption key instead is planned for a later version, once evidence is encrypted with a key of its own for each engagement.
 - Copies outside Knight (reports, notes, exports): [method].
 - Certificate of destruction delivered to [recipient] within [period] of destruction.
 

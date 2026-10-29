@@ -117,7 +117,7 @@ Testing resumes only with written agreement from [role].
 
 ## 9. Data handling
 
-Evidence, captures and credentials are handled under the data handling terms for this engagement ([reference]). Summary: [storage location], encrypted per engagement, kept for [period], destroyed by [method]. Model providers that may see typed fields derived from target data: [local only / list providers].
+Evidence, captures and credentials are handled under the data handling terms for this engagement ([reference]). Summary: [storage location], owner-only files on an encrypted disk (encryption per engagement is planned), kept for [period], destroyed by [method]. Model providers that may see typed fields derived from target data: [local only / list providers].
 
 ## 10. Communication and reporting
 
