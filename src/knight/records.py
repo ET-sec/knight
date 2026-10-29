@@ -263,17 +263,20 @@ def vouched_records(engagement: str, upto: int | None = None, statuses: tuple[st
     return head, records()
 
 
-def vouched_osint(engagement: str) -> list[dict[str, Any]]:
+def vouched_osint(engagement: str, upto: int | None = None) -> list[dict[str, Any]]:
     """Every OSINT facts record the audit chain vouches for, as `{"seq", **record}`, in chain order.
 
     A record is read only when a facts entry names it, and is refused when
     its bytes no longer match the hash the entry holds, when it is not a JSON
     mapping, when its engagement, run or source disagrees with the entry, or
     when the entry's evidence hash is not the record's own. Fields are not
-    allowlisted: a record keeps every field osint._keep_facts writes.
+    allowlisted: a record keeps every field osint._keep_facts writes. With
+    `upto`, only entries up to and including that sequence number count, as
+    in `counted`.
     """
     out = []
-    for entry in chain(engagement):
+    _head, entries = counted(engagement, upto)
+    for entry in entries:
         if entry.get("kind") != OSINT_FACTS:
             continue
         seq, data = entry.get("seq"), entry.get("data")

@@ -25,7 +25,9 @@ longer matches its hash does, so nothing built on `collect` shows a state
 the chain does not prove.
 A dropped finding a later scan reports again stays dropped and gains the
 source. `lifecycle` lists the entries that named each finding, from the
-same read.
+same read. Both take `upto`, a chain sequence number: records and verdicts
+are then read only from entries up to and including it, so a finding's
+state at that head stays the same after later scans and verdicts.
 
 The engagement's audit chain is the index: findings come only from the run
 records it vouches for, read through records.py, so a planted record the
@@ -224,31 +226,37 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
     return origin["scheme"], origin["port"]
 
 
-def collect(engagement: str) -> list[dict[str, Any]]:
-    """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id."""
-    found, _life = _read(engagement)
+def collect(engagement: str, upto: int | None = None) -> list[dict[str, Any]]:
+    """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id.
+
+    With `upto`, only chain entries up to and including that sequence number
+    count, for records and verdicts alike, so a finding reads as it stood at
+    that entry.
+    """
+    found, _life = _read(engagement, upto)
     return [found[k] for k in sorted(found)]
 
 
-def lifecycle(engagement: str) -> dict[str, list[dict[str, Any]]]:
+def lifecycle(engagement: str, upto: int | None = None) -> dict[str, list[dict[str, Any]]]:
     """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
 
     Those are its verdict entries and the replay calls whose `replay_of`
     names it. A replay call covers every finding at its request but names
     one, so a verdict's `replay_entry` is how to reach the call it was judged
-    on. A finding nothing named has an empty list.
+    on. A finding nothing named has an empty list. `upto` stops the read at
+    that entry, as `collect` does.
     """
-    _found, life = _read(engagement)
+    _found, life = _read(engagement, upto)
     return {k: life[k] for k in sorted(life)}
 
 
-def _read(engagement: str) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+def _read(engagement: str, upto: int | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
     # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
     replays: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     try:
-        head, vouched = records.vouched_records(engagement)
+        head, vouched = records.vouched_records(engagement, upto)
         for entry, data, body in vouched:
             if (data.get("lane"), data.get("tool"), data.get("profile")) == REPLAY_CALL:
                 replays[entry["seq"]] = (data, body)

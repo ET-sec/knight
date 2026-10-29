@@ -732,7 +732,7 @@ def _graph(args: argparse.Namespace) -> int:
 
 
 def _findings(args: argparse.Namespace) -> int:
-    rows = findings.collect(args.engagement)
+    rows = findings.collect(args.engagement, args.at)
     if args.status:
         rows = [f for f in rows if f["status"] == args.status]
     if args.json:
@@ -1110,6 +1110,7 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("engagement")
     findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
+    findings_cmd.add_argument("--at", type=int, metavar="SEQ", help="read the chain only up to and including this entry (default: every entry)")
     findings_cmd.set_defaults(func=_findings)
 
     verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; "

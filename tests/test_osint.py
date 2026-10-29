@@ -842,6 +842,21 @@ def test_an_osint_record_whose_chain_entry_names_other_evidence_is_refused(capsy
     assert "names evidence that is not the record" in capsys.readouterr().err
 
 
+def test_osint_facts_at_a_head_ignore_later_records():
+    plant_osint(osint_record())
+    head, _ = records.counted("lab-001")
+    later = osint_record(facts=[{"kind": "name", "value": "later.example.com", "candidate": True, "provenance": {"source": "crtsh"}}])
+    plant_osint(later, name="20990102T000000000000Z-crtsh.json")
+    # A broken record after the head is never read at the head.
+    plant_osint(osint_record(), raw=b"\xff not json", name="20990103T000000000000Z-crtsh.json")
+    at = records.vouched_osint("lab-001", upto=head["seq"])
+    assert [r["seq"] for r in at] == [head["seq"]] and at[0]["facts"][0]["value"] == "planted.example.com"
+    with pytest.raises(records.RecordError, match="is not a JSON document"):
+        records.vouched_osint("lab-001")
+    with pytest.raises(records.RecordError, match="has no entry 9999"):
+        records.vouched_osint("lab-001", upto=9999)
+
+
 @needs_opa
 def test_cli_lists_candidates_and_queries(signed, box, capsys):
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]

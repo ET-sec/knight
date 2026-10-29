@@ -293,6 +293,22 @@ def test_the_first_verdict_that_moves_a_finding_is_the_one_it_keeps(home):
     assert findings.problems(got) == []
 
 
+def test_a_verdict_after_the_head_moves_nothing_at_the_head(home, capsys):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    assert by_id(f["id"])["status"] == "verified"
+    # At the replay call, before the verdict, the finding is still a candidate and its lifecycle ends there.
+    (at,) = [g for g in findings.collect(ENGAGEMENT, upto=rep["seq"]) if g["id"] == f["id"]]
+    assert at["status"] == "candidate" and at["reproduce"] == {} and at["verification"] is None
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT, upto=rep["seq"])[f["id"]]] == [rep["seq"]]
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT, upto=v["seq"])[f["id"]]] == [rep["seq"], v["seq"]]
+    assert cli.main(["findings", ENGAGEMENT, "--status", "verified", "--at", str(rep["seq"])]) == 1
+    assert cli.main(["findings", ENGAGEMENT, "--status", "verified", "--at", str(v["seq"])]) == 0
+    assert f["id"] in capsys.readouterr().out
+
+
 def test_a_dropped_finding_seen_again_stays_dropped_with_one_more_source(home):
     scan()
     f = csp_at_root()

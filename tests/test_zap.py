@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
-from knight import audit, cli, daemons, findings, gate, parse, profile, run
+from knight import audit, cli, daemons, findings, gate, parse, profile, records, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab
@@ -431,6 +431,22 @@ def test_a_baseline_runs_on_the_built_image_and_gives_candidate_findings(verifie
 
 
 @needs_opa
+def test_findings_at_a_head_ignore_a_later_scan(verified, home, docker, monkeypatch, capsys):
+    scan_through_the_loop(verified, docker, monkeypatch)
+    head, _ = records.counted("lab-001")
+    # A second scan of the same place adds a source to every finding, after the head.
+    scan_through_the_loop(verified, docker, monkeypatch, run_id="z2")
+    assert all(len(f["sources"]) == 2 for f in findings.collect("lab-001"))
+    at = findings.collect("lab-001", upto=head["seq"])
+    assert len(at) == 15 and all(len(f["sources"]) == 1 and f["sources"][0]["run_id"] == "z1" for f in at)
+    assert cli.main(["findings", "lab-001", "--json", "--at", str(head["seq"])]) == 0
+    assert json.loads(capsys.readouterr().out) == at
+    # An entry the chain does not hold is refused.
+    assert cli.main(["findings", "lab-001", "--at", "9999"]) == 2
+    assert "has no entry 9999" in capsys.readouterr().err
+
+
+@needs_opa
 def test_an_out_of_scope_scan_is_refused_and_gives_no_findings(verified, home, docker, monkeypatch):
     result = scan_through_the_loop(verified, docker, monkeypatch, target="offscope.lab.test")
     assert result.status == "refused" and any("not in scope" in r for r in result.reasons)
@@ -821,8 +837,6 @@ def test_the_replay_must_come_from_a_second_tool():
 
 
 def test_a_finding_merged_past_the_schema_stops_the_listing(home, monkeypatch):
-    from knight import records
-
     ev = run.store_evidence(FIXTURE.read_bytes())
     (alert,) = [a for a in parse.zap_json_v1(FIXTURE.read_bytes()) if a["path"] == "/" and a["plugin_id"] == 10038]
     body = {"call": {**SCAN, "resolved_address": "172.18.0.2"}, "alerts": [{"target": SCAN["target"], **alert}], "evidence_sha256": ev, "origin": {"scheme": "http", "port": 3000}}
