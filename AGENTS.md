@@ -43,7 +43,7 @@ Run these from the repository root, or from the worktree root. CI runs each of t
 ```sh
 opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null && opa test policy catalog examples/scope
 opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.knight.gate_test.example_allows_lab_call; x == true'
-PYTHONPATH=src python -m pytest -q
+PYTHONPATH=src python -m pytest -q -n auto
 python scripts/check_repo.py
 python scripts/facts.py --check
 gitleaks git . --redact --no-banner --config .gitleaks.toml
@@ -51,6 +51,8 @@ zizmor --offline .github/workflows   # when a workflow changes
 ```
 
 The first line fails when any line of the gate is not covered by a test. The second proves that the example scope loads at `data.scope` and allows a lab call once its signature is marked verified.
+
+The unit test line runs on every core, so `-n auto` needs the dev extra installed (`pytest-xdist`), and live tests stay serial because they hold one lab lock.
 
 ### Unit tests and live tests
 

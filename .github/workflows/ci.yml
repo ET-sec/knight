@@ -65,7 +65,7 @@ jobs:
         env:
           PYTHONPATH: src
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto
 
   # Every live test against the real lab on a clean runner: the lab, real
   # nmap scans behind the egress guard, the audit chain, parallel runs, a
