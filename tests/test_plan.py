@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import os
 import json
 import shutil
@@ -1307,18 +1308,21 @@ def test_outside_the_window_is_named_as_the_reason(home, tmp_path, keys):
         plan.make("lab-001", path, keys[1])
 
 
-def test_the_policy_hash_covers_nested_catalog_files(tmp_path, monkeypatch):
+def test_the_policy_hash_covers_only_the_rule_files_the_gate_loads(tmp_path, monkeypatch):
+    # The hash covered every json, yaml and rego file under catalog/, though the gate loads only gate.RULE_FILES,
+    # so a planted file changed the recorded hash of rules that never ran.
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog" / "more").mkdir(parents=True)
     (root / "policy" / "gate.rego").write_text("package a")
-    (root / "catalog" / "more" / "extra.json").write_text("{}")
+    (root / "catalog" / "tools.yaml").write_text("a: 1")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
     first = plan.policy_sha256()
-    (root / "catalog" / "more" / "extra.json").write_text('{"a": 1}')
-    second = plan.policy_sha256()
-    (root / "catalog" / "notes.txt").write_text("not loaded by opa")
-    assert first != second == plan.policy_sha256()
+    (root / "catalog" / "zz.rego").write_text("package knight.gate\n")
+    (root / "catalog" / "more" / "extra.json").write_text("{}")
+    assert plan.policy_sha256() == first
+    (root / "catalog" / "tools.yaml").write_text("a: 2")
+    assert plan.policy_sha256() != first
 
 
 @pytest.mark.parametrize("where", ["exists", "nofolder", "folder"])
@@ -1369,16 +1373,26 @@ def test_the_preflight_counts_every_candidate(home, tmp_path, keys):
     assert doc["recorded"]["gate_preflight"]["candidates_allowed"] == 3
 
 
-def test_renaming_a_catalog_file_changes_the_policy_hash(tmp_path, monkeypatch):
+def test_the_policy_hash_names_each_rule_file_with_its_bytes(tmp_path, monkeypatch):
+    # Each file goes in as its path, a zero byte, its bytes and a zero byte, sorted by path, so a moved or renamed
+    # rule file changes the hash and the value for an unchanged tree stays the one older plans recorded.
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
     (root / "catalog").mkdir()
     (root / "policy" / "gate.rego").write_text("package a")
-    (root / "catalog" / "a.yaml").write_text("x: 1")
+    (root / "catalog" / "tools.yaml").write_text("x: 1")
     monkeypatch.setattr(plan, "repo_root", lambda: root)
-    first = plan.policy_sha256()
-    (root / "catalog" / "a.yaml").rename(root / "catalog" / "b.yaml")
-    assert plan.policy_sha256() != first
+    expected = hashlib.sha256(b"catalog/tools.yaml\0x: 1\0policy/gate.rego\0package a\0").hexdigest()
+    assert plan.policy_sha256() == expected
+
+
+def test_a_missing_rule_file_is_a_plan_error_that_names_it(tmp_path, monkeypatch):
+    root = tmp_path / "root"
+    (root / "policy").mkdir(parents=True)
+    (root / "policy" / "gate.rego").write_text("package a")
+    monkeypatch.setattr(plan, "repo_root", lambda: root)
+    with pytest.raises(plan.PlanError, match="catalog/tools.yaml"):
+        plan.policy_sha256()
 
 
 @needs_opa

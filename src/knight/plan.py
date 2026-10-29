@@ -758,10 +758,13 @@ def policy_sha256() -> str:
     """The gate's policy and catalog as this machine has them, so a plan names the rules it was checked against."""
     root = repo_root()
     digest = hashlib.sha256()
-    # Everything `opa -d catalog` loads, at any depth, plus the gate itself.
-    catalog = [p for p in (root / "catalog").rglob("*") if p.is_file() and p.suffix in (".json", ".yml", ".yaml", ".rego")]
-    for part in sorted([root / "policy" / "gate.rego", *catalog]):
-        digest.update(part.relative_to(root).as_posix().encode() + b"\0" + part.read_bytes() + b"\0")
+    # Exactly the rule files the gate loads (gate.RULE_FILES), each as its path and its bytes, sorted by path.
+    for rel in sorted(gate.RULE_FILES):
+        try:
+            data = (root / rel).read_bytes()
+        except OSError as exc:
+            raise PlanError(f"cannot read the gate's rule file {rel} in {root}: {exc.strerror or exc}") from exc
+        digest.update(rel.encode() + b"\0" + data + b"\0")
     return digest.hexdigest()
 
 
