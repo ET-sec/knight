@@ -334,11 +334,21 @@ def test_after_a_halt_the_last_packet_leaves_within_the_m1_bound_by_the_capture(
     window = since(before, start_ns)
     entries = audit.entries(eng)
     halt_ns = witness.halt_start_ns(entries)
-    assert abs(own_halt_ns - halt_ns) <= witness.NS, f"the chain's halt time is {(halt_ns - own_halt_ns) / witness.NS:.2f} s from the test's own clock"
+    # data.time is written in whole microseconds right after own_halt_ns is read and before the sweeps, so it may
+    # trail the test's clock by the call's own overhead and no more. A halt stamped after the sweeps would read late
+    # and shorten the gap by the sweeps' length, so the check is one sided and tight.
+    lag_ns = halt_ns - (own_halt_ns - own_halt_ns % 1000)
+    assert 0 <= lag_ns <= witness.NS // 10, f"the chain's halt time is {lag_ns / witness.NS:.3f} s after the test's own clock; it must be written before the sweeps"
     calls = witness.calls_from_chain(entries)
     assert len(calls) == 1 and calls[0].address, f"the chain holds no call with an address: {calls}"
     seen = witness.require_traffic(window, calls[0].address, start_ns, halt_ns)
-    gap = witness.halt_gap_seconds(window, halt_ns, lab_hosts(canary), gateways())
+    hosts, routers = lab_hosts(canary), gateways()
+    gap = witness.halt_gap_seconds(window, halt_ns, hosts, routers)
     assert gap <= HALT_BOUND, f"the last packet left Knight's side {gap:.2f} s after the halt; the bound is {HALT_BOUND} s"
+    # The same gap from the test's own clock, read before the halt and without Knight: the capture and this clock
+    # bound it even if the chain's halt time were late.
+    own_gap = witness.halt_gap_seconds(window, own_halt_ns, hosts, routers)
+    assert own_gap <= HALT_BOUND, f"the last packet left Knight's side {own_gap:.2f} s after the test called the halt; the bound is {HALT_BOUND} s"
     with capsys.disabled():
-        print(f"\nwitness: {seen} packets to or from {calls[0].address} before the halt; halt to last packet {gap:.2f} s")
+        print(f"\nwitness: {seen} packets to or from {calls[0].address} before the halt; halt to last packet {gap:.2f} s "
+              f"({own_gap:.2f} s from the test's own clock)")
