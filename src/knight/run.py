@@ -212,17 +212,17 @@ def already_spent(nonce: str, seq: int) -> str:
     return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
 
 
-def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tuple[str, bool] | None:
+def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tuple[str, bool, str] | None:
     """Why a call of `run_id` is refused because a pause outlived the process that wrote it, or None when nothing holds it.
 
     The second value is True when the refusal only follows a pause, and False when the verified chain could not be
-    read. Both lanes ask this before anything else reads the chain: run.execute and osint.execute. Without the
+    read; the third is the refusal's class, `policy` unless the chain's lock stayed held (`infra_transient`). Both lanes ask this before anything else reads the chain: run.execute and osint.execute. Without the
     operator's key no acknowledgement counts, so a paused run id stays refused (audit.paused).
     """
     try:
         pause = audit.paused(audit.entries(engagement), run_id, public_key)
     except (audit.AuditError, UnicodeDecodeError) as exc:
-        return f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False
+        return f"the audit chain does not verify, so whether run {run_id} is paused cannot be checked: {exc}", False, failure.of_error(exc, failure.POLICY)
     if pause is None:
         return None
     return (
@@ -231,6 +231,7 @@ def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tupl
         f"knight audit acknowledge {engagement} --run-id {run_id} --scope <scope file> --key <operator private key> "
         f"--pub <operator public key>, or start a new run",
         True,
+        failure.POLICY,
     )
 
 
@@ -613,7 +614,7 @@ def execute(
         # A pause was counted once, when it was written; a call refused by it only follows it.
         if held[1]:
             extra["run_stopped"] = True
-        return refuse([held[0]], failure.POLICY)
+        return refuse([held[0]], held[2])
 
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
@@ -639,7 +640,7 @@ def execute(
             try:
                 spent = approval.spent_at(audit.entries(call["engagement"]), spend["nonce"])
             except (audit.AuditError, UnicodeDecodeError) as exc:
-                return refuse([f"the audit chain does not verify, so approval nonce {spend['nonce']} cannot be checked: {exc}"], failure.POLICY)
+                return refuse([f"the audit chain does not verify, so approval nonce {spend['nonce']} cannot be checked: {exc}"], failure.of_error(exc, failure.POLICY))
             if spent is not None:
                 return refuse([already_spent(spend["nonce"], spent)], failure.POLICY)
             if ledger.is_spent(spend["nonce"]):
@@ -766,7 +767,8 @@ def execute(
             except decision.DecisionError as exc:
                 # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                 extra["claim_refused"] = True
-                return refuse([str(exc)], failure.POLICY)
+                # A claim the chain's lock kept from being checked carries the lock's class.
+                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
             # The plan record the claim was checked against, so the attempt log ties the call to it.
             extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}
         refused, overridden = rootless_refusal(prof, ident, allow_rootful)
@@ -833,7 +835,7 @@ def execute(
                 # Before the spend: a settings file that cannot be read refuses the call and leaves the approval unspent.
                 passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
             except (passkey.PasskeyError, audit.AuditError) as exc:
-                return refuse([str(exc)], failure.POLICY)
+                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
             batch_nonce = spend["batch"]["nonce"] if from_batch else None
             warning = passkey.note_counter(signer)
             if warning:
@@ -849,7 +851,7 @@ def execute(
                 # approval exactly one writes it, and a chain that does not verify spends nothing.
                 audit.append(call["engagement"], "approval_spent", {"nonce": nonce, "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer}, check=unspent)
             except audit.AuditError as exc:
-                return refuse([str(exc)], failure.POLICY)
+                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
             try:
                 # The second witness, after the chain: a failure here still refuses, and the chain entry stands, so a
                 # crash between the two writes leaves the nonce spent.

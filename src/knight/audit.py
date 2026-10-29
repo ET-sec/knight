@@ -14,7 +14,11 @@ A chain whose tail does not verify takes no new entry but a halt's, which is
 written on top of a last line that parses and not at all on a torn one; the
 recovery is a new engagement id (LIMITATIONS.md). `entries` is the verified
 read. `read` is unverified, for display and tests, and so is the halt's own
-read (`_sweep_entries`), so a broken chain never stops a kill.
+read (`_sweep_entries`), so a broken chain never stops a kill. Every write
+and read waits at most LOCK_SECONDS for the chain's lock and then raises
+LockTimeout, class `infra_transient` (decision 0039), so a writer that hangs
+holding it stops no halt: the halt sweeps the daemons it knows and says it
+could neither read nor record the chain.
 
 Paused runs. An `injection_suspected` or `credential_revoke` entry pauses
 the run ids it names in every process (`paused`), until the operator signs
@@ -83,17 +87,43 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval, paths
+from knight import approval, failure, paths
 
 GENESIS = "0" * 64
 SECOND_SWEEP_SECONDS = 1.0
 # The longest one daemon's sweep may hold a halt: past it the daemon's row reads as not reached and the halt goes on.
 SWEEP_SECONDS = 60.0
 CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
+# The longest a write or a read waits for the chain's lock. A checked append on a chain of 100,000 entries takes
+# about two seconds, so a few dozen writers queued behind one another can wait close to a minute.
+LOCK_SECONDS = 60.0
 
 
 class AuditError(Exception):
     """The chain is broken, or a halt or resume could not be carried out."""
+
+
+class LockTimeout(AuditError):
+    """A lock was still held by another writer when its wait ran out: Knight's own infrastructure, never a refusal a run counts."""
+
+    failure_class = failure.INFRA_TRANSIENT
+
+
+def wait_lock(fd: int, operation: int, seconds: float, what: str) -> None:
+    """Take `flock` `operation` on `fd`, trying again until a monotonic deadline `seconds` away; then raise LockTimeout naming `what`."""
+    deadline = time.monotonic() + seconds
+    pause = 0.001
+    while True:
+        try:
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            pass
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise LockTimeout(f"{what} was still locked by another writer after {seconds:g} seconds; nothing was read or written, so try again once that writer finishes or is stopped")
+        time.sleep(min(pause, left))
+        pause = min(pause * 2, 0.05)
 
 
 def _home() -> Path:
@@ -233,7 +263,7 @@ def append(
     paths.private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+        wait_lock(fh.fileno(), fcntl.LOCK_EX, LOCK_SECONDS, f"the audit chain of {engagement!r}")
         fh.seek(0)
         text = fh.read()
         if check is not None:
@@ -298,7 +328,7 @@ def read_text(engagement: str, errors: str = "strict") -> str | None:
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
-        fcntl.flock(fh, fcntl.LOCK_SH)
+        wait_lock(fh.fileno(), fcntl.LOCK_SH, LOCK_SECONDS, f"the audit chain of {engagement!r}")
         return fh.read()
 
 

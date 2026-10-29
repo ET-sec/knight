@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import shutil
@@ -165,6 +166,81 @@ def test_entries_reads_only_a_chain_that_verifies(chain):
     chain.write_text("\n".join(lines) + "\n")
     with pytest.raises(audit.AuditError, match="entry 1 was changed"):
         audit.entries("lab-001")
+
+
+
+def in_thread(fn, wait: float = 5.0) -> tuple[bool, object, float]:
+    """Run fn on a daemon thread for at most `wait` seconds: whether it ended, what it returned or raised, and how long it took."""
+    out: dict[str, object] = {}
+
+    def body():
+        try:
+            out["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the test
+            out["value"] = exc
+
+    started = time.monotonic()
+    worker = threading.Thread(target=body, daemon=True)
+    worker.start()
+    worker.join(wait)
+    return not worker.is_alive(), out.get("value"), time.monotonic() - started
+
+
+def hold_chain_lock(engagement: str = "lab-001") -> int:
+    """Another writer holding the chain's lock: a second open of the file, locked exclusive, as another process would."""
+    path = audit.chain_path(engagement)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def let_go(fd: int) -> None:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+
+
+def test_an_append_waits_a_bounded_time_for_the_chain_lock(chain, monkeypatch):
+    # Slice 1.6: append and read_text took the chain lock with a blocking flock, so a writer that hung while holding
+    # it held every later call, renewal and read of the engagement for good. They now give up after LOCK_SECONDS.
+    real = getattr(audit, "LOCK_SECONDS", None)
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2, raising=False)
+    before = chain.read_bytes()
+    holder = hold_chain_lock()
+    try:
+        wrote = in_thread(lambda: audit.append("lab-001", "call", {"n": 4}))
+        read = in_thread(lambda: audit.read_text("lab-001"))
+    finally:
+        let_go(holder)
+    for ended, value, took in (wrote, read):
+        assert ended, "still waiting for the chain lock after 5 seconds"
+        assert isinstance(value, getattr(audit, "LockTimeout", ())) and isinstance(value, audit.AuditError)
+        assert value.failure_class == "infra_transient" and "lock" in str(value) and 0.2 <= took < 2
+    assert chain.read_bytes() == before
+    assert audit.append("lab-001", "call", {"n": 4})["seq"] == 4
+    assert real == 60
+
+
+def test_a_halt_still_kills_when_the_chain_lock_is_held(home, real_stop_containers, monkeypatch, capsys):
+    # Slice 1.6: a halt read the chain under a blocking flock before its first sweep, so a writer hung on the lock
+    # left every container running. The halt file stops new calls, the sweep kills on every daemon Knight knows,
+    # and the halt exits 1 saying the chain's lock kept it from reading and recording.
+    monkeypatch.setattr(audit, "LOCK_SECONDS", 0.2, raising=False)
+    desktop, re = two_daemons(monkeypatch)
+    here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
+    started("knight-re", RE, "re-1")
+    before = audit.chain_path("lab-001").read_bytes()
+    holder = hold_chain_lock()
+    try:
+        ended, value, _ = in_thread(lambda: cli.main(["halt", "lab-001", "--reason", "drill"]))
+    finally:
+        let_go(holder)
+    assert ended, "the halt was still waiting for the chain lock after 5 seconds"
+    assert value == 1
+    assert here.state == there.state == "killed" and audit.halted("lab-001")
+    err = capsys.readouterr().err
+    assert "INCOMPLETE: " in err and "the halt could not be recorded in the audit chain" in err and "lock" in err
+    assert audit.chain_path("lab-001").read_bytes() == before
 
 
 # --- halt ----------------------------------------------------------------------
@@ -1119,13 +1195,12 @@ def test_a_chain_line_that_is_not_an_entry_is_refused(line, expected):
 
 
 def test_read_text_takes_a_shared_lock(tmp_path, monkeypatch):
-    import fcntl
-
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
     audit.append("lab-001", "note", {})
     ops = []
     real = fcntl.flock
     monkeypatch.setattr(audit.fcntl, "flock", lambda fh, op: ops.append(op) or real(fh, op))
     assert audit.read_text("lab-001")
-    assert fcntl.LOCK_SH in ops
+    # Shared, and tried without blocking so the wait has a deadline.
+    assert fcntl.LOCK_SH | fcntl.LOCK_NB in ops and not any(op & fcntl.LOCK_EX for op in ops)
     assert audit.read_text("other") is None

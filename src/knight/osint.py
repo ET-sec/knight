@@ -63,6 +63,7 @@ import re
 import secrets
 import socket
 import subprocess
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -89,6 +90,12 @@ CALL_FIELDS = {"engagement", "run_id", "lane", "tool", "subject_kind", "subject"
 MAX_SUBJECT = 253
 MAX_LINES = 64
 MAX_QUESTION = 300
+# The source endpoint's name lookup through the system resolver: one query for IPv4 and, only when that finds none,
+# one for IPv6, each cut off after LOOKUP_QUERY_SECONDS and both together after LOOKUP_SECONDS.
+LOOKUP_QUERY_SECONDS = 5.0
+LOOKUP_SECONDS = 10.0
+# A lookup waits for its source's lock at most the source's rate wait plus this.
+SOURCE_LOCK_SLACK_SECONDS = 30.0
 ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
 QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_stopped"
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
@@ -272,17 +279,49 @@ def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: 
     return host, url
 
 
+def _ask_resolver(host: str, family: int, seconds: float) -> list[str]:
+    """One getaddrinfo query on a daemon thread, which the lookup leaves behind if it has not answered in `seconds`."""
+    answer: dict[str, Any] = {}
+
+    def ask() -> None:
+        try:
+            answer["infos"] = socket.getaddrinfo(host, 443, family=family, type=socket.SOCK_STREAM)
+        except BaseException as exc:  # noqa: BLE001 - handed back to the caller's thread, which raises it
+            answer["error"] = exc
+
+    worker = threading.Thread(target=ask, name="knight-osint-resolve", daemon=True)
+    worker.start()
+    worker.join(max(seconds, 0.0))
+    if worker.is_alive():
+        raise OsintError(f"cannot resolve {host}: the system resolver did not answer within {seconds:g} seconds")
+    if "error" in answer:
+        raise answer["error"]
+    return [i[4][0] for i in answer["infos"]]
+
+
 def resolve_host(host: str) -> str:
-    """The address the fetcher will connect to: the first IPv4 address the system resolver gives, else IPv6."""
-    try:
-        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise OsintError(f"cannot resolve {host}: {exc}") from exc
-    found = [i[4][0] for i in infos]
-    v4 = [a for a in found if ipaddress.ip_address(a).version == 4]
-    if not found:
-        raise OsintError(f"{host} has no address")
-    return (v4 or found)[0]
+    """The address the fetcher will connect to: the first IPv4 address the system resolver gives, else IPv6.
+
+    Each query is cut off after LOOKUP_QUERY_SECONDS and the lookup after LOOKUP_SECONDS; a query that is cut off
+    ends the lookup, since a resolver that hangs on one would hang on the next. osint.execute records the
+    OsintError as infra_transient.
+    """
+    deadline = time.monotonic() + LOOKUP_SECONDS
+    why: OSError | None = None
+    for family in (socket.AF_INET, socket.AF_INET6):
+        left = min(LOOKUP_QUERY_SECONDS, deadline - time.monotonic())
+        if left <= 0:
+            raise OsintError(f"cannot resolve {host}: the system resolver did not answer within {LOOKUP_SECONDS:g} seconds")
+        try:
+            found = _ask_resolver(host, family, left)
+        except OSError as exc:
+            why = exc
+            continue
+        if found:
+            return found[0]
+    if why is not None:
+        raise OsintError(f"cannot resolve {host}: {why}") from why
+    raise OsintError(f"{host} has no address")
 
 
 def dkim_selectors(scope: dict[str, Any], subject: str) -> list[str]:
@@ -430,11 +469,13 @@ def source_lock(tool: str) -> Iterator[SourceLock]:
 
     Without it two runs read the same last query, both decide no wait is due, and both ask at once. The lock
     file under KNIGHT_HOME also records the last send, so two engagements cannot ask one source back to back.
+    A waiter gives up with audit.LockTimeout after the source's rate wait plus SOURCE_LOCK_SLACK_SECONDS.
     """
+    bound = interval_seconds(source(tool)) + SOURCE_LOCK_SLACK_SECONDS
     folder = paths.private_dir(run.knight_home() / "osint-locks")
     fd = os.open(folder / f"{tool}.lock", os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        audit.wait_lock(fd, fcntl.LOCK_EX, bound, f"the lock of source {tool}")
         yield SourceLock(fd)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -607,13 +648,17 @@ def execute(
     # withheld nor at renewal.
     held = run.pause_refusal(call["engagement"], call["run_id"], public_key)
     if held is not None:
-        return refuse([held[0]], cls=failure.POLICY, run_stopped=held[1])
+        return refuse([held[0]], cls=held[2], run_stopped=held[1])
     if not listed:
         # Refused before the gate: the gate would refuse it too.
         result.withheld = True
         return refuse([WITHHELD_REASON], cls=failure.TARGET_CAUSED)
     verified_scope = audit.apply_halt(verified_scope)
-    halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
+    try:
+        halted_status = stopped_by(chain(call["engagement"]), call["run_id"], call["tool"])
+    except audit.LockTimeout as exc:
+        # Knight's own lock, so never counted; the query entry is written if the lock is free by then.
+        return refuse([str(exc)], "failed", cls=exc.failure_class)
     if halted_status is not None:
         return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)
     if kind in ("domain", "hostname") and authorize.suffixes().registrable(call["subject"]) is None:
@@ -690,8 +735,16 @@ def execute(
         return stop[0]
 
     # From reading the chain for the rate to recording the reply, one holder per source, across processes.
-    with source_lock(call["tool"]) as held:
-        entries = chain(call["engagement"])
+    with contextlib.ExitStack() as holding:
+        try:
+            held = holding.enter_context(source_lock(call["tool"]))
+        except audit.LockTimeout as exc:
+            # Nothing was read for the rate and nothing sent: Knight's own lock, so the refusal is never counted.
+            return refuse([str(exc)], "failed", cls=exc.failure_class)
+        try:
+            entries = chain(call["engagement"])
+        except audit.LockTimeout as exc:
+            return refuse([str(exc)], "failed", cls=exc.failure_class)
         halted_status = stopped_by(entries, call["run_id"], call["tool"])
         if halted_status is not None:
             return refuse([f"source {call['tool']} answered HTTP {halted_status} earlier in run {call['run_id']}, so it is stopped for the rest of the run"], cls=failure.TOOL, source_stopped=True)

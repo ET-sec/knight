@@ -9,13 +9,17 @@ crt.sh, a registry or a resolver fails instead of asking it.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -24,7 +28,7 @@ from opabin import needs_opa
 
 import dockerinfo
 import gitrepo
-from knight import audit, cli, credential, daemons, dispatch, doctor, gate, graph, osint, osint_parse, parse, profile, run, scope
+from knight import audit, cli, credential, daemons, dispatch, doctor, gate, graph, osint, osint_parse, parse, paths, profile, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1342,6 +1346,140 @@ def test_the_lock_file_records_the_last_send_and_a_garbled_one_waits_in_full(tmp
     with osint.source_lock("crtsh") as held:
         assert held.last_sent(100.0) == 100.0
     assert oct((tmp_path / "osint-locks" / "crtsh.lock").stat().st_mode & 0o777) == "0o600"
+
+
+def in_thread(fn, wait: float = 5.0) -> tuple[bool, object, float]:
+    """Run fn on a daemon thread for at most `wait` seconds: whether it ended, what it returned or raised, and how long it took."""
+    out: dict[str, object] = {}
+
+    def body():
+        try:
+            out["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the test
+            out["value"] = exc
+
+    started = time.monotonic()
+    worker = threading.Thread(target=body, daemon=True)
+    worker.start()
+    worker.join(wait)
+    return not worker.is_alive(), out.get("value"), time.monotonic() - started
+
+
+def test_a_name_lookup_that_hangs_is_cut_off(monkeypatch):
+    # Slice 1.6: osint.resolve_host called getaddrinfo with no limit, so a system resolver that never answered held
+    # the lookup, and its worker, for good. Each query now gets 5 seconds and the lookup 10 in all.
+    real = (getattr(osint, "LOOKUP_QUERY_SECONDS", None), getattr(osint, "LOOKUP_SECONDS", None))
+    release, asked = threading.Event(), []
+
+    def hangs(host, port, *args, **kwargs):
+        asked.append(host)
+        release.wait(30)
+        raise socket.gaierror("released by the test")
+
+    monkeypatch.setattr(socket, "getaddrinfo", hangs)
+    monkeypatch.setattr(osint, "LOOKUP_QUERY_SECONDS", 0.2, raising=False)
+    try:
+        ended, value, took = in_thread(lambda: osint.resolve_host("crt.sh"))
+    finally:
+        release.set()
+    assert ended, "the lookup was still waiting on the resolver after 5 seconds"
+    assert isinstance(value, osint.OsintError) and "did not answer within 0.2 seconds" in str(value)
+    # A resolver that hangs on one query is not asked a second one.
+    assert took < 2 and asked == ["crt.sh"]
+    assert real == (5, 10)
+
+
+def test_a_name_lookup_with_no_ipv4_address_asks_for_ipv6_within_the_total(monkeypatch):
+    families = []
+
+    def answers(host, port, family=0, *args, **kwargs):
+        families.append(family)
+        if family == socket.AF_INET:
+            time.sleep(0.2)
+            raise socket.gaierror("no IPv4 address")
+        return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (PUBLIC, port, 0, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", answers)
+    assert osint.resolve_host("crt.sh") == PUBLIC
+    assert families == [socket.AF_INET, socket.AF_INET6]
+    # The second query gets only what is left of the total: here 0.05 of a 0.25 second lookup.
+    monkeypatch.setattr(osint, "LOOKUP_SECONDS", 0.25)
+    families.clear()
+    release = threading.Event()
+
+    def v6_hangs(host, port, family=0, *args, **kwargs):
+        if family == socket.AF_INET6:
+            release.wait(30)
+        return answers(host, port, family)
+
+    monkeypatch.setattr(socket, "getaddrinfo", v6_hangs)
+    try:
+        ended, value, took = in_thread(lambda: osint.resolve_host("crt.sh"))
+    finally:
+        release.set()
+    assert ended and isinstance(value, osint.OsintError) and took < 1
+
+
+def test_the_source_lock_wait_is_bounded(tmp_path, monkeypatch):
+    # The source lock was a blocking flock, so a holder that hung held every later lookup of that source,
+    # in every process, for good. A waiter now gives up after the source's rate wait plus 30 seconds.
+    real = getattr(osint, "SOURCE_LOCK_SLACK_SECONDS", None)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path))
+    monkeypatch.setattr(osint, "SOURCE_LOCK_SLACK_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(osint, "interval_seconds", lambda src: 0.1)
+    folder = tmp_path / "osint-locks"
+    folder.mkdir(mode=0o700)
+    holder = os.open(folder / "crtsh.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+
+    def take():
+        with osint.source_lock("crtsh"):
+            return "held"
+
+    try:
+        ended, value, took = in_thread(take)
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert ended, "the lookup was still waiting for the source lock after 5 seconds"
+    assert isinstance(value, getattr(audit, "LockTimeout", ())) and value.failure_class == "infra_transient"
+    assert "lock" in str(value) and 0.3 <= took < 2
+    with osint.source_lock("crtsh") as held:
+        assert held.last_sent(100.0) is None
+    assert real == 30
+
+
+@needs_opa
+def test_a_source_lock_that_stays_held_fails_the_lookup_as_infrastructure(signed, box, monkeypatch):
+    monkeypatch.setattr(osint, "SOURCE_LOCK_SLACK_SECONDS", 0.2)
+    monkeypatch.setattr(osint, "interval_seconds", lambda src: 0.1)
+    folder = paths.private_dir(run.knight_home() / "osint-locks")
+    holder = os.open(folder / "crtsh.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        result = go(box, call(), verified(signed))
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert result.status == "failed" and result.failure_class == "infra_transient"
+    assert "the lock of source crtsh was still locked" in result.reasons[0]
+    assert box.cmds == [] and box.sleeps == []
+    (q,) = entries(osint.QUERY)
+    assert q["status"] == "failed" and q["failure_class"] == "infra_transient" and q["sent"] is False
+    assert audit.CALL_STARTED not in [e["kind"] for e in audit.read("lab-001")]
+
+
+def test_a_chain_lock_timeout_fails_the_lookup_as_infrastructure(signed, box, monkeypatch):
+    # Slice 1.6: a LockTimeout reading the chain for the source's stop escaped osint.execute, and the dispatcher
+    # recorded it as infra_fatal. The lookup now fails as infra_transient, recorded, with nothing sent.
+    def locked(engagement):
+        raise audit.LockTimeout(f"the audit chain of {engagement!r} was still locked by another writer after 60 seconds")
+
+    monkeypatch.setattr(osint, "chain", locked)
+    result = go(box, call(), verified(signed))
+    assert result.status == "failed" and result.failure_class == "infra_transient" and "still locked" in result.reasons[0]
+    (q,) = entries(osint.QUERY)
+    assert q["failure_class"] == "infra_transient" and q["sent"] is False and box.cmds == []
 
 
 def test_the_docs_describe_the_token_cap_as_the_code_counts_it():

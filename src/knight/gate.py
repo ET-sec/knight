@@ -36,8 +36,9 @@ from knight import failure, opa
 # gate's package change every decision, so each file is named here and must be one git tracks.
 RULE_FILES = ("policy/gate.rego", "catalog/tools.yaml")
 
-# How long `opa` gets to answer one question, the health question included.
-ASK_SECONDS = 30
+# How long `opa` gets to answer one question, the health question included, so a gate that hangs refuses a call
+# within twice this. One `opa eval` takes well under a second.
+ASK_SECONDS = 10
 
 
 @dataclass(frozen=True)

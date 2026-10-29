@@ -76,3 +76,16 @@ def counted(data: Mapping[str, Any]) -> bool:
     if cls in NAMES and cls not in COUNTED:
         return False
     return not any(data.get(mark) for mark in MARKS)
+
+
+def of_error(exc: BaseException, default: str) -> str:
+    """The class an exception carries, or the exception it was raised from carries, else `default`.
+
+    audit.LockTimeout carries `infra_transient`, so a refusal on a chain lock that stayed held is never counted,
+    wherever the code that caught it would otherwise call the refusal `policy`.
+    """
+    for err in (exc, exc.__cause__):
+        cls = getattr(err, "failure_class", None)
+        if cls in NAMES:
+            return str(cls)
+    return default

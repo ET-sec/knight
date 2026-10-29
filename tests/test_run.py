@@ -1340,6 +1340,26 @@ def test_a_stopped_docker_daemon_refuses_the_call_as_infrastructure_and_the_run_
     assert cred.renew()
 
 
+def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_counts(verified, home, monkeypatch):
+    # Slice 1.6: a chain read that ran out of time waiting for the lock was refused as `policy`, as if the chain did
+    # not verify, so the next renewal counted it. The refusal now carries the LockTimeout's own class.
+    real, failed = audit.entries, []
+
+    def locked_once(engagement):
+        if not failed:
+            failed.append(engagement)
+            raise audit.LockTimeout(f"the audit chain of {engagement!r} was still locked by another writer after 60 seconds")
+        return real(engagement)
+
+    monkeypatch.setattr(audit, "entries", locked_once)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    monkeypatch.setattr(audit, "entries", real)
+    assert failed == ["lab-001"] and result.status == "refused" and "still locked" in result.reasons[0]
+    entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
+    assert (result.failure_class, entry["failure_class"]) == ("infra_transient", "infra_transient")
+    assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
+
+
 # --- Each call reads its daemon's identity, records it, and judges rootless on it ------
 # Each test below failed before its fix.
 

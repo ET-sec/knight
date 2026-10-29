@@ -199,6 +199,22 @@ def test_an_opa_that_exits_1_is_an_infrastructure_answer(verified, monkeypatch, 
     assert decision.reasons[0].startswith("gate error: opa: cannot load the policy")
 
 
+def test_the_gate_is_asked_with_a_ten_second_limit(monkeypatch):
+    # Slice 1.6: a call waited up to 30 seconds for the gate, and as long again for the health question. Both now
+    # get ASK_SECONDS, ten, so a gate that hangs refuses the call within twenty.
+    limits = []
+
+    def fake_run(argv, **kwargs):
+        limits.append(kwargs.get("timeout"))
+        return gate.subprocess.CompletedProcess(argv, 1, "", "opa: cannot load the policy")
+
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/nonexistent/opa", *a])
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    decision = gate.ask(dict(SCAN), {})
+    assert not decision.allow and decision.failure_class == "infra_transient"
+    assert limits == [gate.ASK_SECONDS, gate.ASK_SECONDS] and gate.ASK_SECONDS == 10
+
+
 def test_a_missing_installed_opa_still_raises_before_any_question(tmp_path, monkeypatch):
     # The health question is asked only after a question failed; with no checked OPA there is no command to ask it
     # with, so gate.ask raises opa.OpaError as before and runs nothing.
