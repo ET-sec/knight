@@ -316,6 +316,19 @@ def test_overlapping_calls_share_their_approvals_the_pinned_limit():
     assert witness.judge(packets, calls, SERVICES, GATEWAYS) == []
 
 
+def test_require_traffic_counts_only_the_window_it_is_given():
+    # The live tests pass the chain's call window, and the halt test passes the halt time as the end: a count that
+    # ignored either bound would take replies after the halt, or packets outside the window, as proof of the scan.
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE))), at(30, eth(ipv4(KNIGHT, JUICE)))])
+    assert witness.require_traffic(packets, JUICE, (T0 + 5) * NS, (T0 + 20) * NS) == 1
+    assert witness.require_traffic(packets, JUICE, (T0 + 20) * NS, None) == 1
+    assert witness.require_traffic(packets, JUICE, None, (T0 + 20) * NS) == 1
+    with pytest.raises(witness.CaptureError, match=JUICE):
+        witness.require_traffic(packets, JUICE, (T0 + 40) * NS, None)
+    with pytest.raises(witness.CaptureError, match=JUICE):
+        witness.require_traffic(packets, JUICE, None, (T0 + 5) * NS)
+
+
 def test_a_dead_capture_fails_require_traffic():
     with pytest.raises(witness.CaptureError, match=JUICE):
         witness.require_traffic([], JUICE)
