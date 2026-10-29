@@ -64,8 +64,11 @@ UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f
 # The discovery files first: with one request at a time, the links they list are queued before the
 # home page's links can fill the request budget.
 SEEDS = ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/")
-# What curl_cffi leaves as it is when it percent-encodes a URL before sending it (requote_uri); it encodes the rest.
+# What curl_cffi's requote_uri leaves as it is, past letters, digits and -._~, when it percent-encodes a URL before
+# sending it; it encodes every other character.
 URL_SAFE = "!#$%&'()*+,/:;=?@[]~|"
+# What requote_uri decodes from an escape before it encodes: a letter, a digit or -._~.
+UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 
 
 def cap(value: object) -> str:
@@ -73,8 +76,26 @@ def cap(value: object) -> str:
     return UNSAFE.sub("", str(value or ""))[:MAX_FIELD]
 
 
+def requote(path: str) -> str:
+    """A path and query as curl_cffi 0.16.3's requote_uri sends them: an escaped letter, digit or -._~ decoded, then
+    every character outside URL_SAFE encoded. A % followed by two letters or digits that are not hex makes it encode
+    the path as given with % out of URL_SAFE instead, so every % becomes %25."""
+    parts = path.split("%")
+    for i in range(1, len(parts)):
+        h = parts[i][:2]
+        if len(h) == 2 and h.isalnum():
+            try:
+                c = chr(int(h, 16))
+            except ValueError:
+                return quote(path, safe=URL_SAFE.replace("%", ""))
+            parts[i] = c + parts[i][2:] if c in UNRESERVED else f"%{parts[i]}"
+        else:
+            parts[i] = f"%{parts[i]}"
+    return quote("".join(parts), safe=URL_SAFE)
+
+
 def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
-    """The path and query of a URL on this one origin, percent-encoded as curl sends them, or None for any other
+    """The path and query of a URL on this one origin, in the form curl sends them (requote), or None for any other
     place or a URL that does not parse."""
     try:
         parts = urlsplit(url)
@@ -90,10 +111,11 @@ def origin_path(url: str, scheme: str, address: str, port: int) -> str | None:
     if path.startswith("//") or "\\" in path:
         return None
     try:
-        # One form for seen, queued and every recorded path: printable ASCII, as on the wire. A page cut short is
-        # recorded from on_error, which has only the URL as queued, and a space or a letter outside ASCII there
-        # failed the parser's path rule and refused the whole output.
-        return quote(path + (f"?{parts.query}" if parts.query else ""), safe=URL_SAFE)
+        # One form for seen, queued and every recorded path: the one curl sends, so printable ASCII. A page cut short
+        # is recorded from on_error, which has only the URL as queued: a space or a letter outside ASCII there failed
+        # the parser's path rule and refused the whole output, and an escape curl decodes or encodes again recorded
+        # the page at another path than the server saw. The checks above run first, and requote never decodes a / or a backslash.
+        return requote(path + (f"?{parts.query}" if parts.query else ""))
     except UnicodeEncodeError:  # a lone surrogate, which curl could not send either
         return None
 

@@ -104,10 +104,23 @@ def charset(headers):
 
 
 def requote(url):
-    """The URL as curl_cffi 0.16.3 sends it and reports it back, from requote_uri: every character outside its safe
-    set percent-encoded, an escape already there kept. (requote_uri also decodes an escaped letter, digit or -._~,
-    which no test here holds.)"""
-    return quote(url, safe="!#$%&'()*+,/:;=?@[]~|")
+    """The URL as curl_cffi 0.16.3 sends it and reports it back, from requote_uri: an escaped letter, digit or -._~
+    decoded, then every character outside its safe set percent-encoded, an escape already there kept. A % followed
+    by two letters or digits that are not hex makes it quote the URL as given with % out of the safe set instead, so
+    every % becomes %25."""
+    unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    parts = url.split("%")
+    for i in range(1, len(parts)):
+        h = parts[i][0:2]
+        if len(h) == 2 and h.isalnum():
+            try:
+                c = chr(int(h, 16))
+            except ValueError:
+                return quote(url, safe="!#$&'()*+,/:;=?@[]~|")
+            parts[i] = c + parts[i][2:] if c in unreserved else f"%{parts[i]}"
+        else:
+            parts[i] = f"%{parts[i]}"
+    return quote("".join(parts), safe="!#$%&'()*+,/:;=?@[]~|")
 
 
 # What w3lib 2.5.0 leaves as it is in a canonical path, past letters, digits and -._~: RFC 3986's reserved characters
@@ -554,6 +567,13 @@ def test_the_crawler_loads_without_scrapling_and_leaves_no_bytecode(monkeypatch)
         (ORIGIN + "/\u200b/x", "/%E2%80%8B/x"),
         (ORIGIN + "/a%20b|c", "/a%20b|c"),
         (ORIGIN + "/a\ud800", None),
+        # curl_cffi decodes an escaped letter, digit or -._~ first, and quotes every % of a path with an escape that
+        # is not hex. It never decodes a / or a backslash, so an escaped one stays escaped.
+        (ORIGIN + "/%7Euser/big", "/~user/big"),
+        (ORIGIN + "/a%20b%zz", "/a%2520b%25zz"),
+        (ORIGIN + "/x/%2e%2e/y", "/x/../y"),
+        (ORIGIN + "/%2F%2Fevil", "/%2F%2Fevil"),
+        (ORIGIN + "/a%5Cb", "/a%5Cb"),
     ],
 )
 def test_origin_path_keeps_only_this_origin(crawler, url, path):
@@ -829,7 +849,11 @@ def test_a_page_whose_charset_lxml_does_not_know_is_still_recorded(crawl, capsys
 # --- a path curl percent-encodes: every record holds the path curl sent, so the output still parses -------------
 
 
-@pytest.mark.parametrize("path, sent", [("/a b", "/a%20b"), ("/über", "/%C3%BCber"), ("/\u200b/x", "/%E2%80%8B/x")], ids=["space", "non-ascii", "zero-width"])
+@pytest.mark.parametrize(
+    "path, sent",
+    [("/a b", "/a%20b"), ("/über", "/%C3%BCber"), ("/\u200b/x", "/%E2%80%8B/x"), ("/%7Euser/big", "/~user/big"), ("/a%20b%zz", "/a%2520b%25zz")],
+    ids=["space", "non-ascii", "zero-width", "unreserved-escape", "non-hex-escape"],
+)
 @pytest.mark.parametrize("via", ["link", "robots"])
 def test_a_page_cut_short_at_a_path_curl_encodes_is_recorded_as_curl_sent_it(crawl, capsys, path, sent, via):
     # curl_cffi percent-encodes a URL before it sends it, and a page that answers in full is recorded from the URL
@@ -861,3 +885,12 @@ def test_a_link_written_raw_and_percent_encoded_takes_one_request_of_the_budget(
     assert World.fetched[4:] == [ORIGIN + "/a b", ORIGIN + "/über", ORIGIN + "/c"]
     pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
     assert pages["/a%20b"]["title"] == "A" and pages["/%C3%BCber"]["title"] == "U" and pages["/c"]["title"] == "C"
+
+
+def test_a_link_with_an_escape_that_is_not_hex_and_its_encoded_form_are_fetched_once(crawl, capsys):
+    # curl_cffi sends both as /x%25zz. Scrapling's scheduler takes them for two URLs, so the crawler has to see one.
+    site = {ORIGIN + "/": {"title": "Home", "links": ["/x%zz", "/x%25zz", "/c"]}, ORIGIN + "/x%zz": {"title": "X"}, ORIGIN + "/c": {"title": "C"}}
+    assert crawl(site, max_pages=6) == 0
+    assert World.fetched[4:] == [ORIGIN + "/x%zz", ORIGIN + "/c"]
+    pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
+    assert pages["/x%25zz"]["title"] == "X" and pages["/c"]["title"] == "C"
