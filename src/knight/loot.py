@@ -76,12 +76,13 @@ CUT_HANDLE = re.compile(r"\{loot:[^}]*$")
 
 # A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
 SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
-COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\s*:\s*([^\r\n]*)")
+# A header ends at its line, so the space around the colon is a space or a tab and never a line break.
+COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)[ \t]*:[ \t]*([^\r\n]*)")
 # Neither a name nor a value runs into a quote or a bracket, so a URL quoted inside HTML evidence gives the bare value and
 # the markup after it stays. A path parameter (after `;`) applies to its own segment, so its value ends at a slash too;
 # a query value (after `?` or `&`) keeps a slash, which is part of it.
 URL_VALUE = re.compile(r"""(?:[?&]([^=;?&#\s/"'<>]+)=([^;?&#\s"'<>)]+)|;([^=;?&#\s/"'<>]+)=([^;?&#\s/"'<>)]+))""")
-AUTHORIZATION = re.compile(r"(?i)\bauthorization\s*:\s*(?:[a-z][a-z0-9-]*\s+)?([^\s,;]+)")
+AUTHORIZATION = re.compile(r"(?i)\bauthorization[ \t]*:[ \t]*(?:[a-z][a-z0-9-]*[ \t]+)?([^\s,;]+)")
 # The registered authentication schemes (RFC 9110 section 11, the HTTP Authentication Scheme Registry): a header that
 # carries one of these and nothing after it, as a challenge flow or a proxy sends it, holds no credential.
 AUTH_SCHEMES = frozenset({"basic", "bearer", "digest", "dpop", "gnap", "hoba", "mutual", "negotiate", "ntlm", "oauth", "privatetoken", "scram-sha-1", "scram-sha-256", "vapid"})

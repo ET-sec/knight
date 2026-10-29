@@ -82,6 +82,10 @@ def test_each_detector_finds_its_planted_value_and_leaves_a_handle(text, kind, v
     "Authorization: Bearer",
     "Authorization: SCRAM-SHA-256",
     "Authorization: negotiate, Basic",
+    # A header ends at its line: the next header's name is not the credential, and not a cookie either.
+    "Authorization: Bearer\r\nUser-Agent: Mozilla/5.0",
+    "Authorization:\r\nConnection: keep-alive",
+    "Cookie:\r\nX-Trace: id=KNIGHTCANARYTRACE01",
     "X-Frame-Options: SAMEORIGIN",
 ])
 def test_plain_text_and_a_handle_already_written_are_left_alone(text):
