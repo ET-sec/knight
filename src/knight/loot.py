@@ -65,6 +65,9 @@ COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\s*:\s*([^\r\n]*)")
 # a query value (after `?` or `&`) keeps a slash, which is part of it.
 URL_VALUE = re.compile(r"""(?:[?&]([^=;?&#\s/"'<>]+)=([^;?&#\s"'<>)]+)|;([^=;?&#\s/"'<>]+)=([^;?&#\s/"'<>)]+))""")
 AUTHORIZATION = re.compile(r"(?i)\bauthorization\s*:\s*(?:[a-z][a-z0-9-]*\s+)?([^\s,;]+)")
+# The registered authentication schemes (RFC 9110 section 11, the HTTP Authentication Scheme Registry): a header that
+# carries one of these and nothing after it, as a challenge flow or a proxy sends it, holds no credential.
+AUTH_SCHEMES = frozenset({"basic", "bearer", "digest", "dpop", "gnap", "hoba", "mutual", "negotiate", "ntlm", "oauth", "privatetoken", "scram-sha-1", "scram-sha-256", "vapid"})
 JWT = re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 AWS_ACCESS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
 GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b")
@@ -108,7 +111,8 @@ def _url_values(text: str) -> Found:
 
 
 def _authorization(text: str) -> Found:
-    return [("authorization", m.group(1)) for m in AUTHORIZATION.finditer(text) if _worth(m.group(1))]
+    """The credential of an `Authorization:` header; a scheme name standing alone is the header's challenge form, not a secret."""
+    return [("authorization", m.group(1)) for m in AUTHORIZATION.finditer(text) if m.group(1).lower() not in AUTH_SCHEMES and _worth(m.group(1))]
 
 
 def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:

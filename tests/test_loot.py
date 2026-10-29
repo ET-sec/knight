@@ -44,6 +44,8 @@ DETECTED = [
     ("/api?api_key=" + "KNIGHTCANARYAPIKEY0008", "url_secret", "KNIGHTCANARYAPIKEY0008"),
     ("/reset?password=" + "KNIGHTCANARYPASSWORD09", "url_secret", "KNIGHTCANARYPASSWORD09"),
     ("Authorization: Bearer KNIGHTCANARYBEARER0004", "authorization", "KNIGHTCANARYBEARER0004"),
+    ("Authorization: Negotiate KNIGHTCANARYNEGOTIATE01", "authorization", "KNIGHTCANARYNEGOTIATE01"),
+    ("Authorization: KNIGHTCANARYRAWTOKEN0013", "authorization", "KNIGHTCANARYRAWTOKEN0013"),
     (f"token {JWT} in the body", "jwt", JWT),
     (f"key id {AWS_KEY} seen", "aws_access_key_id", AWS_KEY),
     (f"remote {GITHUB_TOKEN}", "github_token", GITHUB_TOKEN),
@@ -75,6 +77,11 @@ def test_each_detector_finds_its_planted_value_and_leaves_a_handle(text, kind, v
     "/search?q=apples&page=2",
     "/cart;jsessionid=",
     "Set-Cookie: {loot:cookie:L-0123456789ab}; Path=/",
+    # A header with a scheme and no credential, as a challenge flow or a proxy sends it: the scheme word is not a secret.
+    "Authorization: Negotiate",
+    "Authorization: Bearer",
+    "Authorization: SCRAM-SHA-256",
+    "Authorization: negotiate, Basic",
     "X-Frame-Options: SAMEORIGIN",
 ])
 def test_plain_text_and_a_handle_already_written_are_left_alone(text):
