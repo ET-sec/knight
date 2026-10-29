@@ -324,3 +324,26 @@ def test_an_osint_source_needs_its_osint_map(check):
         del tools["mail_posture"]["osint"]
 
     assert "catalog: mail_posture is an osint source only when it lists lane osint alone and carries an osint map" in check(bare)
+
+
+def test_a_verification_row_with_an_unknown_kind_fails(tmp_path, monkeypatch):
+    check = _checker(tmp_path, monkeypatch, ("catalog", "schemas", "tests/fixtures/replay"))
+    path = check.root / "catalog" / "verification.yaml"
+    real = yaml.safe_load(path.read_text())
+
+    def errors(edit=None):
+        doc = yaml.safe_load(yaml.safe_dump(real))
+        if edit:
+            edit(doc["verification"]["web"]["zap_baseline"])
+        path.write_text(yaml.safe_dump(doc))
+        found: list[str] = []
+        check.mod.check_verification(found)
+        return found
+
+    assert errors() == []
+    unknown = errors(lambda rows: rows[10038]["criteria"][0].update(kind="status_between"))
+    assert any("10038" in e and "status_between" in e for e in unknown), unknown
+    assert any("not compile" in e for e in errors(lambda rows: rows[10098]["criteria"][0].update(value="^[*$")))
+    assert any("plugin id" in e for e in errors(lambda rows: rows.update({"10099": rows.pop(10037)})))
+    (check.root / "tests/fixtures/replay/10036-negative.jsonl").unlink()
+    assert any("10036-negative.jsonl" in e for e in errors())

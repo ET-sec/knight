@@ -356,6 +356,41 @@ def check_profiles(errors: list[str]) -> None:
                 errors.append(f"catalog: {at} adds {cap}, which is not in {name}'s capabilities_allowed")
 
 
+def check_verification(errors: list[str]) -> None:
+    """catalog/verification.yaml, the verifier's criteria table: one top-level key, integer ZAP plugin ids, criteria
+    only of the kinds schemas/finding.schema.json allows, patterns that compile, and for each row a positive and a
+    negative fixture in tests/fixtures/replay that the judge reproduces and does not reproduce."""
+    from knight.verify import VerifyError
+
+    try:
+        doc = yaml.safe_load((ROOT / "catalog/verification.yaml").read_text(encoding="utf-8"))
+        schema = json.loads((ROOT / "schemas/finding.schema.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+        errors.append(f"catalog/verification.yaml: cannot read it or the finding schema: {exc}")
+        return
+    try:
+        # The judge's own table loads when the module does, and a malformed one stops it there.
+        from knight.verify import web
+    except VerifyError as exc:
+        errors.append(f"catalog/verification.yaml: {exc}")
+        return
+    try:
+        kinds = web.schema_kinds(schema)
+    except VerifyError as exc:
+        errors.append(str(exc))
+        return
+    problems = web.table_problems(doc, kinds)
+    errors.extend(problems)
+    if problems:
+        return
+    folder = ROOT / "tests/fixtures/replay"
+    for plugin in doc["verification"]["web"]["zap_baseline"]:
+        for kind in ("positive", "negative"):
+            if not (folder / f"{plugin}-{kind}.jsonl").is_file():
+                errors.append(f"catalog/verification.yaml: row {plugin} needs the fixture tests/fixtures/replay/{plugin}-{kind}.jsonl")
+    errors.extend(f"tests/fixtures/replay/{p}" for p in web.fixture_problems(folder) if (folder / p.split(":")[0]).is_file())
+
+
 # The subject kinds the osint lane takes (decision 0018); none names a person.
 OSINT_KINDS = {"domain", "hostname", "organization", "asn", "ip_range", "code_org", "cloud_account"}
 OSINT_KEYS = {"subject_kinds", "endpoints", "offline", "rate", "sees"}
@@ -1114,6 +1149,7 @@ def run(args: argparse.Namespace) -> int:
     check_facts(errors)
     check_catalog(errors, warnings, args.strict_freshness)
     check_profiles(errors)
+    check_verification(errors)
     check_diagrams(errors, warnings)
     check_scopes(errors, warnings, args.strict_freshness)
     check_authorization_data(errors, warnings, args.strict_freshness)

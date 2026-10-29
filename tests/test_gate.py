@@ -150,7 +150,14 @@ def test_the_gate_reads_the_tracked_policy_and_catalog():
     # .DS_Store or an editor's swap file, which neither git nor the gate reads, does not count.
     loadable = {name for name in tracked
                 if name.endswith((".rego", ".json", ".yaml", ".yml")) and not name.endswith("_test.rego")}
-    assert loadable == set(gate.RULE_FILES)
+    # The verifier's criteria table sits in catalog/ under its own top-level key and is never a rule file, since the
+    # gate never reads criteria (src/knight/verify/web.py reads it). No rule may name its data, so CI's whole-folder
+    # load and the gate's named files still judge every call alike.
+    criteria = {"catalog/verification.yaml"}
+    assert criteria <= tracked
+    assert loadable - criteria == set(gate.RULE_FILES)
+    for name in sorted(n for n in tracked if n.endswith(".rego")):
+        assert "data.verification" not in (REPO / name).read_text(encoding="utf-8"), name
 
 
 # Slice 1.6: the gate's answer when OPA fails.

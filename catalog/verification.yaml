@@ -1,0 +1,111 @@
+# What a replay must show for Knight to call a scanner's finding reproduced.
+#
+# src/knight/verify/web.py reads this file and judges each replay against it:
+# a finding is `reproduced` when all three replies arrived and each meets every
+# criterion of its row, `not_reproduced` when all three arrived and none meets
+# them, and `inconclusive` otherwise. The SHA-256 of the file's canonical JSON
+# goes into every verdict, so a verdict names the rules it was judged by.
+# parse.py keeps a replay reply's header values only for the header names the
+# criteria below read, and records which of the body markers below a body
+# holds. The policy gate never reads this file (gate.RULE_FILES), and the one
+# top-level key keeps it apart from tools.yaml's `catalog` key wherever the
+# whole folder is loaded.
+#
+# Rows sit under the lane and the source that raised the finding, keyed by the
+# scanner's plugin id: web.zap_baseline.<ZAP plugin id>. Each row has:
+#   alert_refs  the ZAP alert references the row judges; any other variant of
+#               the rule stays a candidate.
+#   criteria    one to eight checks, all of which a reply must meet. Each uses
+#               one of the five kinds in schemas/finding.schema.json:
+#                 status_is       name `status`; value three characters, a
+#                                 digit or x each, such as 2xx or 200
+#                 header_absent   no header of that name
+#                 header_present  a header of that name
+#                 header_matches  a header of that name whose value, as the
+#                                 replay record holds it (control characters
+#                                 stripped, cut at 256), matches the fixed
+#                                 regular expression in full
+#                 body_contains   name `body`; the value is one of the row's
+#                                 markers, found in the body
+#               Header names are lowercase and match a reply's names without
+#               case. A pattern is written here, never taken from a finding.
+#   markers     fixed strings a body_contains criterion looks for.
+#   schemes     optional: the only schemes the row judges.
+#   only_without_evidence
+#               optional: the row judges only an alert ZAP raised with no
+#               evidence.
+#
+# A new row needs a check against the ZAP rule it names, at the pscanrules
+# release zap/harden.py pins, and a positive and a negative fixture in
+# tests/fixtures/replay (<plugin id>-positive.jsonl and -negative.jsonl);
+# scripts/check_repo.py fails the file without them, and fails a kind outside
+# the schema, a plugin id that is not an integer or a pattern that does not
+# compile.
+#
+# Left out, so not replayable: the cookie flag rules 10010, 10011 and 10054
+# (judging them needs the Set-Cookie value the replay record never keeps),
+# 10020 anti-clickjacking (it needs "a CSP header without frame-ancestors",
+# which the five kinds cannot say), 10109 and the other informational
+# heuristics, and every rule this file does not list. Each stays a candidate,
+# and verify.web.replayable says why.
+#
+# Each row was checked on 2026-10-29 against pscanrules release 76, the add-on
+# whose SHA-256 zap/harden.py pins: its help page for the rule and the rule's
+# compiled code (alert references, headers read, the test applied). Where ZAP
+# looks at more than the row does, the row's note says so.
+verification:
+  version: 1
+  web:
+    zap_baseline:
+      # Content Security Policy (CSP) Header Not Set. 10038-1 is the missing
+      # header; 10038-2 (an obsolete CSP header) and 10038-3 (report only)
+      # are not judged. ZAP looks only at HTML replies that are not redirects;
+      # the row asks for a 2xx status and does not read the content type.
+      10038:
+        alert_refs: ["10038-1"]
+        criteria:
+          - {kind: status_is, name: status, value: "2xx"}
+          - {kind: header_absent, name: content-security-policy, value: null}
+        markers: []
+      # Cross-Domain Misconfiguration. ZAP raises 10098 when the
+      # Access-Control-Allow-Origin value is exactly "*".
+      10098:
+        alert_refs: ["10098"]
+        criteria:
+          - {kind: header_matches, name: access-control-allow-origin, value: '^\*$'}
+        markers: []
+      # X-Content-Type-Options Header Missing. ZAP raises 10021 with no
+      # evidence when the header is missing, and with the value as evidence
+      # when no value holds "nosniff"; it skips empty bodies, and error and
+      # redirect replies at its default threshold. The row judges only the
+      # missing header, since a replay that finds a header with a wrong value
+      # would otherwise drop a real finding.
+      10021:
+        alert_refs: ["10021"]
+        only_without_evidence: true
+        criteria:
+          - {kind: header_absent, name: x-content-type-options, value: null}
+        markers: []
+      # Strict-Transport-Security Header Not Set, 10035-1, raised only on
+      # HTTPS replies; the other 10035 variants are not judged.
+      10035:
+        alert_refs: ["10035-1"]
+        schemes: [https]
+        criteria:
+          - {kind: header_absent, name: strict-transport-security, value: null}
+        markers: []
+      # Server Leaks Version Information via "Server". 10036-2 is raised when
+      # a Server value matches .*\d.* in full; 10036-1, a Server header with no
+      # version at ZAP's low threshold, is not judged.
+      10036:
+        alert_refs: ["10036-2"]
+        criteria:
+          - {kind: header_matches, name: server, value: '^.*[0-9].*$'}
+        markers: []
+      # Server Leaks Information via "X-Powered-By", raised when the header is
+      # present.
+      10037:
+        alert_refs: ["10037"]
+        criteria:
+          - {kind: header_present, name: x-powered-by, value: null}
+        markers: []

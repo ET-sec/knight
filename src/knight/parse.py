@@ -27,6 +27,7 @@ import defusedxml
 from defusedxml.ElementTree import DefusedXMLParser
 
 from knight import output
+from knight.verify import web
 
 MAX_INPUT = 16 * 1024 * 1024
 MAX_FIELD = 256
@@ -481,12 +482,11 @@ REPLAY_SENDS = 3  # lines in one replay's output, one per send
 REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
 REPLAY_HEADERS_MAX = 200  # headers in one reply
 REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
-# The response headers whose values a replay record keeps, for the verifier's criteria; every other header keeps its
-# name only, so a Set-Cookie or an Authorization echo never reaches the record.
-REPLAY_HEADERS = frozenset({
-    "content-security-policy", "access-control-allow-origin", "x-content-type-options", "strict-transport-security",
-    "server", "x-powered-by", "content-type", "location",
-})
+# The response headers whose values a replay record keeps: the names a criterion in catalog/verification.yaml reads.
+# Every other header keeps its name only, so a Set-Cookie or an Authorization echo never reaches the record.
+REPLAY_HEADERS = web.HEADERS
+# The table's fixed body markers; a replay record lists the ones its body holds.
+REPLAY_MARKERS = web.MARKERS
 HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP token (RFC 9110)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -536,8 +536,8 @@ def _replay_line(doc: Any, n: int) -> dict[str, Any]:
         "body_sha256": hashlib.sha256(body).hexdigest(),
         "body_bytes": len(body),
         "body_truncated": truncated,
-        # The table's fixed body markers found in the body; none are listed yet.
-        "markers": [],
+        # The table's fixed body markers found in the body; the body itself is never kept.
+        "markers": [m for m in REPLAY_MARKERS if m.encode() in body],
         "started": clean(started),
         # The tool's own words, or None; a send with an error is a reply that did not arrive whole.
         "error": clean(error) if error else None,
@@ -552,9 +552,10 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     typed and capped, and anything else is refused, as are more than three
     lines and output that is not UTF-8. Header names are lowercased. A value is
     kept, cleaned and cut at 256 characters, only for the names in
-    REPLAY_HEADERS; every other header keeps its name and no value. The body
-    itself is never kept: the record holds its SHA-256 and its length, and the
-    raw output stays in the evidence store.
+    REPLAY_HEADERS, the ones the criteria table reads; every other header keeps
+    its name and no value. The body itself is never kept: the record holds its
+    SHA-256, its length and which of the table's fixed markers it holds, and
+    the raw output stays in the evidence store.
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
