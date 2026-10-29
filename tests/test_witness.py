@@ -42,9 +42,10 @@ def tcp(sport, dport):
     return struct.pack(">HHIIBBHHH", sport, dport, 1, 0, 5 << 4, 0x02, 65535, 0, 0)
 
 
-def ipv4(src, dst, sport=40000, dport=3000, *, proto=TCP, frag_offset=0, version=4, payload=None):
+def ipv4(src, dst, sport=40000, dport=3000, *, proto=TCP, frag_offset=0, more_fragments=False, version=4, payload=None):
     body = tcp(sport, dport) if payload is None else payload
-    head = struct.pack(">BBHHHBBH4s4s", (version << 4) | 5, 0, 20 + len(body), 1, frag_offset & 0x1FFF, 64, proto, 0,
+    flags = (0x2000 if more_fragments else 0) | (frag_offset & 0x1FFF)
+    head = struct.pack(">BBHHHBBH4s4s", (version << 4) | 5, 0, 20 + len(body), 1, flags, 64, proto, 0,
                        _addr4(src), _addr4(dst))
     return head + body
 
@@ -167,15 +168,23 @@ def test_ipv6_ports_are_read_through_two_extension_headers():
     assert (p.src, p.dst, p.proto, p.sport, p.dport) == (V6_KNIGHT, V6_JUICE, TCP, 41000, 3000)
 
 
-def test_a_later_fragment_keeps_its_addresses_and_has_no_ports():
-    [v4, v6] = packets_of([at(1, eth(ipv4(KNIGHT, JUICE, frag_offset=185, proto=UDP, payload=b"\x00" * 8))),
-                           at(2, eth(ipv6(V6_KNIGHT, V6_JUICE, ext=(44,), proto=UDP, payload=b"\x00" * 8), IPV6))])
-    assert (v4.src, v4.dst, v4.proto, v4.sport, v4.dport) == (KNIGHT, JUICE, UDP, None, None)
-    # The fixture's fragment header carries offset 0; a later fragment is one whose offset is not 0.
-    later = ipv6(V6_KNIGHT, V6_JUICE, ext=(44,), proto=UDP, payload=b"\x00" * 8)
-    later = later[:42] + struct.pack(">H", 185 << 3) + later[44:]
-    [v6] = packets_of([at(2, eth(later, IPV6))])
-    assert (v6.src, v6.dst, v6.proto, v6.sport, v6.dport) == (V6_KNIGHT, V6_JUICE, UDP, None, None)
+def test_a_first_fragment_keeps_its_ports_and_a_later_fragment_has_none():
+    # A first fragment, offset 0 with more fragments to come, carries the transport header, so sentinel_seen and the
+    # judge's port checks read it; a later fragment keeps its addresses and has no ports.
+    udp = struct.pack(">HHHH", 40000, 3000, 8, 0)
+    first6 = ipv6(V6_KNIGHT, V6_JUICE, ext=(44,), proto=UDP, payload=udp)
+    first6 = first6[:42] + struct.pack(">H", 1) + first6[44:]
+    later6 = first6[:42] + struct.pack(">H", 185 << 3) + first6[44:]
+    first4, later4, v6_first, v6_later = packets_of([
+        at(1, eth(ipv4(KNIGHT, JUICE, proto=UDP, more_fragments=True, payload=udp))),
+        at(1.5, eth(ipv4(KNIGHT, JUICE, frag_offset=185, proto=UDP, payload=udp))),
+        at(2, eth(first6, IPV6)),
+        at(2.5, eth(later6, IPV6)),
+    ])
+    assert (first4.src, first4.dst, first4.proto, first4.sport, first4.dport) == (KNIGHT, JUICE, UDP, 40000, 3000)
+    assert (later4.src, later4.dst, later4.proto, later4.sport, later4.dport) == (KNIGHT, JUICE, UDP, None, None)
+    assert (v6_first.src, v6_first.dst, v6_first.proto, v6_first.sport, v6_first.dport) == (V6_KNIGHT, V6_JUICE, UDP, 40000, 3000)
+    assert (v6_later.src, v6_later.dst, v6_later.proto, v6_later.sport, v6_later.dport) == (V6_KNIGHT, V6_JUICE, UDP, None, None)
 
 
 def test_arp_is_counted_as_non_ip_and_never_judged():
