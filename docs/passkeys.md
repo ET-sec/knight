@@ -8,7 +8,7 @@ Acronyms used in this file: Web Authentication (WebAuthn), Fast Identity Online 
 
 Every scope, approval and plan batch is signed with the ed25519 key file `knight scope keygen` makes. Anything that runs as you, or anyone who copies that file, can sign with it. A passkey is a second signature from a key that never leaves its authenticator (a security key, Windows Hello's TPM, or a Mac's or phone's secure hardware) and needs a touch and your fingerprint, face or PIN for each signature.
 
-Once an engagement lists a passkey, a copied key file alone can no longer sign its scope or add its own passkey. It can no longer approve calls, lift a halt (`knight resume`) or lift the pause of a run id (`knight audit acknowledge`) either, with two exceptions you choose on purpose: a scope that sets `approval_signers: [webauthn, ed25519]`, and enterprise mode with the administrator's `allow_key_file`. In both, the key file alone still approves, resumes and acknowledges.
+Once an engagement lists a passkey, a copied key file alone can no longer sign its scope or add its own passkey. It can no longer approve calls, lift a halt (`knight resume`) or lift the pause of a run id (`knight audit acknowledge`) either, with one exception you choose on purpose: a scope that sets `approval_signers: [webauthn, ed25519]`, where the key file alone still approves, resumes and acknowledges. The enterprise design adds a second, the administrator's `allow_key_file`, which applies to no install until enterprise is built ([Settings](#settings)).
 
 A passkey changes what signs. How often you are asked stays where it was: the scope's autonomy level, plan batches that approve every planned call with one signature, and the never-auto effects the scope lifts by name ([scope.md](scope.md#autonomy-and-never-auto-effects)). One touch approves a whole plan.
 
@@ -38,7 +38,7 @@ The question is there because whoever answers the page first creates the passkey
 
 When the scope already lists approvers, the file is written out again to add one, which drops its YAML comments; the command says so when that happens.
 
-It is optional in solo and team mode, and Knight works fully without it: a scope with no `approvers` keeps the key file alone, exactly as before. `knight doctor` says whether any engagement uses one. Knight has no `knight init` yet, so the offer lives in these two places.
+It is optional in solo, the one edition that runs, and Knight works fully without it: a scope with no `approvers` keeps the key file alone, exactly as before. `knight doctor` says whether any engagement uses one. Knight has no `knight init` yet, so the offer lives in these two places.
 
 How Knight reaches the passkey (`--authenticator`, default `auto`):
 
@@ -116,11 +116,11 @@ The approver list is signed, but a copied key file could sign a scope that lists
 - a pinned credential ID can never take a different key: a real authenticator never changes the key behind an ID, so a scope that tries is refused and named as `REPLACES KEY`;
 - every move and drop of the pin is recorded in the engagement's audit chain.
 
-This stops an older scope put back by someone who can write the scope's folder but not `$KNIGHT_HOME`. Anyone who can also write `$KNIGHT_HOME` can put the old pin back with it, in enterprise mode with an administrator's approver list too; that is the local malware limit in decision 0013's consequences, and no file the operator can write closes it.
+This stops an older scope put back by someone who can write the scope's folder but not `$KNIGHT_HOME`. Anyone who can also write `$KNIGHT_HOME` can put the old pin back with it, in the enterprise design with an administrator's approver list too; that is the local malware limit in decision 0013's consequences, and no file the operator can write closes it.
 
 Engagement IDs are compared without case, because on macOS and Windows `LAB-001` and `lab-001` name the same files. An ID that differs from an existing engagement's only by case is refused.
 
-A new engagement ID starts with no pin. That is how you recover from losing every enrolled authenticator: there is no override ([decision 0008](decisions/0008-no-master-override.md)), so you start a new engagement ID with a new scope. It is also the way around a pin with a copied key file, so it is never silent: when other engagements on this machine are pinned and this one starts without a pin, whether through `knight scope verify` or `knight scope sign`, Knight records it once in the engagement's audit chain and warns once, when it records it. In enterprise mode with an administrator's approver list, a new engagement's scope must still be signed by a listed passkey. A damaged pin file is refused; Knight does not guess around it.
+A new engagement ID starts with no pin. That is how you recover from losing every enrolled authenticator: there is no override ([decision 0008](decisions/0008-no-master-override.md)), so you start a new engagement ID with a new scope. It is also the way around a pin with a copied key file, so it is never silent: when other engagements on this machine are pinned and this one starts without a pin, whether through `knight scope verify` or `knight scope sign`, Knight records it once in the engagement's audit chain and warns once, when it records it. In the enterprise design, with an administrator's approver list, a new engagement's scope must still be signed by a listed passkey. A damaged pin file is refused; Knight does not guess around it.
 
 ## What verify checks
 
@@ -144,5 +144,5 @@ The signature counter is checked when an approval is spent; scope verify does no
 ## What a passkey does not prove
 
 - User verification says the authenticator checked a fingerprint, face or PIN. It does not say who the person is, and it does not prove they read the summary. The summary in the terminal and on the page is the only defense against signing the wrong thing.
-- Malware running as you can change Knight's own code, delete the pin file, or rewrite `$KNIGHT_HOME/knight.toml`. Passkeys make each signature need a person at the authenticator; the integrity of the installed package is a separate problem, and only the administrator's file holds enterprise mode against it.
+- Malware running as you can change Knight's own code, delete the pin file, or rewrite `$KNIGHT_HOME/knight.toml`. Passkeys make each signature need a person at the authenticator; the integrity of the installed package is a separate problem, and in the enterprise design only the administrator's file holds the rules against it.
 - A browser extension can tamper with WebAuthn calls on the page. Knight checks the result against the document it computed, which limits that to blocking a signature.

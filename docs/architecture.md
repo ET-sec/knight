@@ -110,7 +110,7 @@ A per-call approval is a signature over `{engagement, run_id, lane, tool, profil
 |--------|---------|
 | Target attacks back through crafted responses | Disposable lane containers, read-only root, seccomp, no shared volumes, fuzzed parsers, size limits |
 | RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
-| Stolen operator session | Signed approvals (ed25519 key in solo mode, with a passkey signature too once the scope lists approvers, unless the scope or an enterprise administrator lets the key file approve alone; hardware key in team mode); scope changes need a new signed authorization |
+| Stolen operator session | Signed approvals (ed25519 key in solo mode, with a passkey signature too once the scope lists approvers, unless the scope lets the key file approve alone; in the enterprise design an administrator's file can do the same, and the team design uses a hardware key); scope changes need a new signed authorization |
 | Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
 | Supply chain | Images pinned by digest, or built from a repository folder that pins its base by digest and tagged by the hash of its files, with the full hash checked in an image label before reuse (the crawler also pins its packages by hash, naabu its Go modules and nmap its source tarball, and the guard, naabu and nmap pin Alpine packages by version); origin and upstream recorded for every catalog tool; cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
 | Loot leakage into logs or prompts | Loot only in vault; redaction before traces, trace exports and model calls |
