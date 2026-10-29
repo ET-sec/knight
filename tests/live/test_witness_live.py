@@ -288,12 +288,16 @@ def test_a_guarded_attempt_at_the_canary_leaves_no_packet(pcap, canary):
     eng = livelab.engagement("witness")
     address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "g", eng)
     name = guard.start(address, lab.NETWORK, f"knight-test-guard-{eng}", "g", eng, daemon=daemons.lanes())
+    port = 3000
     try:
         start_ns = time.time_ns()
-        out = probe(canary.address, 3000, network=f"container:{name}")
+        out = probe(canary.address, port, network=f"container:{name}")
     finally:
         guard.stop(name, daemon=daemons.lanes())
-    assert "open" not in out, f"nmap behind the guard reached the canary: {out[-300:]}"
+    # The canary listens on nothing, so a leak would read closed; the guard's DROP policy leaves nmap no reply, which
+    # reads filtered. Asking for filtered also shows the probe ran and aimed at the canary. The capture checks below
+    # stay the oracle.
+    assert f"{port}/tcp filtered" in out, f"nmap behind the guard did not report the canary's port filtered: {out[-300:]}"
     _, before = flush(pcap, canary)
     window = since(before, start_ns)
     assert verdict(window, eng, canary) == []
