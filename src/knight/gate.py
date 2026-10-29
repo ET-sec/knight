@@ -91,7 +91,12 @@ class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
 
 
 def _untracked(root: Path) -> str | None:
-    """Why the gate may not load its rule files from `root`, or None when git tracks every one of them.
+    """Why the gate may not load its rule files from `root`, or None when git tracks every one of them."""
+    return _tracked(root)[1]
+
+
+def _tracked(root: Path) -> tuple[frozenset[str], str | None]:
+    """The files git tracks in `root` and None, or no files and why the gate may not load its rule files from there.
 
     `src/knight` cannot import `scripts/` as a package, so this loads `<root>/scripts/tracked.py` from its file path.
     The checkout that holds the rules checks itself with its own copy, compiled from that file's source bytes: a
@@ -104,22 +109,23 @@ def _untracked(root: Path) -> str | None:
         spec = importlib.util.spec_from_file_location(
             "knight_gate_tracked", path, loader=_SourceOnlyLoader("knight_gate_tracked", str(path)))
         if spec is None or spec.loader is None:
-            return f"gate error: cannot load scripts/tracked.py in {root} to check {named} against the files git tracks"
+            return frozenset(), (f"gate error: cannot load scripts/tracked.py in {root} to check {named} "
+                                 "against the files git tracks")
         tracked = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tracked)
         names = set(tracked.files(root))
     except Exception as exc:  # TrackedError, a missing scripts/tracked.py or any other failure: never load untracked files
-        return f"gate error: cannot check {named} against the files git tracks in {root}: {exc}"
+        return frozenset(), f"gate error: cannot check {named} against the files git tracks in {root}: {exc}"
     real_root = root.resolve()
     for rel in RULE_FILES:
         if rel not in names:
-            return f"gate error: {rel} is not a file git tracks in {root}; the gate loads only tracked rule files"
+            return frozenset(), f"gate error: {rel} is not a file git tracks in {root}; the gate loads only tracked rule files"
         # git lists index names, and the tracked check looks only at a file's own name, so a symlinked policy/ or
         # catalog/ folder would pass it with content from outside the repository. The file must live where it is named.
         if (root / rel).resolve() != real_root / rel:
-            return (f"gate error: {rel} in {root} is reached through a symbolic link; "
-                    "the gate loads only rule files that live where git tracks them")
-    return None
+            return frozenset(), (f"gate error: {rel} in {root} is reached through a symbolic link; "
+                                 "the gate loads only rule files that live where git tracks them")
+    return frozenset(names), None
 
 
 def colon_refusal(root: Path) -> str | None:

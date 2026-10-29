@@ -22,7 +22,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, tools
 from knight import opa as installed_opa
@@ -95,6 +95,15 @@ def opa() -> Check:
                             f"SHA-256 {found.sha256}; the gate reads {repo_root()}")
 
 
+def _test_files(names: frozenset[str]) -> list[str]:
+    """What `opa test` loads, relative to the gate's root: the rule files, then of `names` the policy tests, each
+    `policy/*_test.rego`, and the example scope's data files directly under examples/scope."""
+    def under(folder: str, suffixes: tuple[str, ...]) -> list[str]:
+        return sorted(n for n in names if PurePosixPath(n).parent.as_posix() == folder and n.endswith(suffixes))
+
+    return [*RULE_FILES, *under("policy", ("_test.rego",)), *under("examples/scope", (".yaml", ".yml", ".json"))]
+
+
 def gate_tests(root: Path | None = None) -> Check:
     """Run the gate's own tests against the real catalog with the installed OPA, so a broken policy is caught here."""
     root = root or repo_root()
@@ -102,15 +111,18 @@ def gate_tests(root: Path | None = None) -> Check:
     if refusal is not None:
         return Check("gate tests", FAIL, refusal)
     # The same tracked check gate.ask runs, so doctor never reports ok for a root where every call is refused.
-    if not gate._installed_bundle(root):
-        refusal = gate._untracked(root)
+    if gate._installed_bundle(root):
+        # setup.py built the bundle and it has no git, so the files on disk are its listing.
+        names = frozenset(p.relative_to(root).as_posix() for folder in ("policy", "examples/scope")
+                          if (root / folder).is_dir() for p in (root / folder).iterdir() if p.is_file())
+    else:
+        names, refusal = gate._tracked(root)
         if refusal is not None:
             return Check("gate tests", FAIL, refusal)
-    # The tests live in policy/. The catalog goes in by its named file from gate.RULE_FILES, so a file planted
-    # beside it, a test included, never runs here.
-    catalog = [str(root / rel) for rel in RULE_FILES if rel.startswith("catalog/")]
+    # Every file goes in by name: the rule files from gate.RULE_FILES, the policy tests and the example scope the tests
+    # load at data.scope, each one git tracks. A file planted beside them, a test included, never runs here.
     try:
-        argv = installed_opa.argv("test", str(root / "policy"), *catalog, str(root / "examples" / "scope"))
+        argv = installed_opa.argv("test", *(str(root / rel) for rel in _test_files(names)))
     except installed_opa.OpaError as exc:
         return Check("gate tests", FAIL, f"skipped: {exc}")
     # OPA runs in an empty private folder, removed after, so no path it reads resolves against doctor's own.

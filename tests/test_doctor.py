@@ -60,8 +60,9 @@ def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch)
     monkeypatch.setattr(doctor, "_run", run)
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.OK, "PASS: 121/121")
     root = gate.repo_root()
-    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy"), str(root / "catalog" / "tools.yaml"),
-                     str(root / "examples" / "scope")], {})]
+    tests = sorted(str(p) for p in (root / "policy").glob("*_test.rego"))
+    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy" / "gate.rego"), str(root / "catalog" / "tools.yaml"),
+                     *tests, str(root / "examples" / "scope" / "lab.yaml")], {})]
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("FAIL: 1/121\n", 1))
     assert doctor.gate_tests().status == doctor.FAIL
 
@@ -95,6 +96,31 @@ def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatc
     assert runs and str(root / "catalog") not in runs[0]
     assert str(root / "catalog" / "tools.yaml") in runs[0]
     assert not any("zz_test" in arg for arg in runs[0])
+
+
+@needs_opa
+def test_an_untracked_test_file_in_the_policy_folder_never_runs(tmp_path):
+    # doctor passed the whole policy/ and examples/scope folders to opa test, so an untracked policy/zz_test.rego ran
+    # on every doctor run. It now passes only the files git tracks, each by name.
+    root = gate_root(tmp_path / "repo")
+    before = doctor.gate_tests(root)
+    assert before.status == doctor.OK
+    (root / "policy" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if false\n")
+    (root / "examples" / "scope" / "zz.yaml").write_text("scope: {}\n")
+    assert doctor.gate_tests(root) == before
+
+
+def test_an_installed_bundle_runs_its_policy_tests_by_name(tmp_path, monkeypatch):
+    # A bundle has no git, so its own files are the listing; each still goes in by name, never as a folder.
+    root = gate_root(tmp_path / "_resources", git=False)
+    (root / "policy" / "zz.rego").write_text("package knight.gate\n")
+    monkeypatch.setattr(gate, "_installed_bundle", lambda r: r == root)
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    runs = []
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None, cwd=None: runs.append(argv) or proc("PASS: 1/1\n"))
+    assert doctor.gate_tests(root).status == doctor.OK
+    assert str(root / "policy" / "gate_test.rego") in runs[0] and str(root / "examples" / "scope" / "lab.yaml") in runs[0]
+    assert not any(arg.endswith(("zz.rego", "/policy", "/scope", "tracked.py")) for arg in runs[0])
 
 
 def test_gate_tests_fail_on_a_root_the_gate_refuses_as_untracked(tmp_path, monkeypatch):
