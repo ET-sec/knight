@@ -65,6 +65,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -181,8 +182,13 @@ def _opa_candidates() -> list[tuple[str, Path]]:
 @pytest.fixture(scope="session")
 def _session_opa(tmp_path_factory) -> tuple[Path | None, str]:
     """An owner-only copy of the first release binary of opa.VERSION found, or None and why none was."""
+    return _first_release_opa(_opa_candidates(), lambda: tmp_path_factory.mktemp("opa-bin"))
+
+
+def _first_release_opa(candidates: list[tuple[str, Path]], folder: Callable[[], Path]) -> tuple[Path | None, str]:
+    """An owner-only copy, in a fresh `folder()`, of the first of `candidates` that is a release binary of opa.VERSION."""
     why = []
-    for where, candidate in _opa_candidates():
+    for where, candidate in candidates:
         try:
             data = candidate.read_bytes()
         except OSError as exc:
@@ -192,12 +198,18 @@ def _session_opa(tmp_path_factory) -> tuple[Path | None, str]:
         if opa.asset_for(sha) is None:
             why.append(f"{where} {candidate}: SHA-256 {sha} is no OPA {opa.VERSION} release asset for {opa.platform_name()}")
             continue
-        folder = tmp_path_factory.mktemp("opa-bin")
-        folder.chmod(0o700)
-        copy = folder / f"opa-{opa.VERSION}"
+        into = folder()
+        into.chmod(0o700)
+        copy = into / f"opa-{opa.VERSION}"
         copy.write_bytes(data)
         copy.chmod(0o700)
-        proc = subprocess.run([str(copy), "version"], capture_output=True, text=True, timeout=opa.VERSION_SECONDS, check=False, env={})
+        try:
+            proc = subprocess.run([str(copy), "version"], capture_output=True, text=True, timeout=opa.VERSION_SECONDS,
+                                  check=False, env={})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # As opa._version_problem does: a binary that cannot run is a reason, and the next candidate is tried.
+            why.append(f"{where} {candidate}: version did not run: {exc}")
+            continue
         if f"Version: {opa.VERSION}" not in proc.stdout.splitlines():
             why.append(f"{where} {candidate}: does not report Version: {opa.VERSION}")
             continue

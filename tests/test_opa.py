@@ -364,3 +364,29 @@ def test_an_empty_knight_test_opa_names_no_candidate(monkeypatch):
     assert conftest._opa_candidates() == []
     monkeypatch.setenv("KNIGHT_TEST_OPA", "/nowhere/opa")
     assert conftest._opa_candidates() == [("KNIGHT_TEST_OPA", Path("/nowhere/opa"))]
+
+
+def test_a_session_candidate_that_cannot_run_moves_on_to_the_next(monkeypatch, tmp_path):
+    # The version run caught neither OSError nor TimeoutExpired, so one hash-matching binary that could not run
+    # errored every test at setup. Each is now a recorded reason, and the next candidate is tried.
+    garbage = b"\x00\x01 not a program"
+    sleeper = b"#!/bin/sh\nexec sleep 5\n"
+    good = script()
+    pin(monkeypatch, garbage, sleeper, good)
+    monkeypatch.setattr(opa, "VERSION_SECONDS", 1)
+    paths = []
+    for name, data in (("garbage", garbage), ("sleeper", sleeper), ("good", good)):
+        (tmp_path / name).write_bytes(data)
+        paths.append(("test", tmp_path / name))
+    made = iter(range(10))
+
+    def folder():
+        new = tmp_path / f"copy-{next(made)}"
+        new.mkdir()
+        return new
+
+    copy, why = conftest._first_release_opa(paths[:2], folder)
+    assert copy is None
+    assert str(tmp_path / "garbage") in why and str(tmp_path / "sleeper") in why and "did not run" in why
+    copy, why = conftest._first_release_opa(paths, folder)
+    assert copy is not None and copy.read_bytes() == good and why == ""
