@@ -42,7 +42,6 @@ from typing import Any, NamedTuple
 
 import yaml
 
-from knight.gate import repo_root
 from knight.verify import VerifyError
 
 TABLE_PATH = "catalog/verification.yaml"
@@ -232,10 +231,23 @@ MISSES = {
 
 
 
+def _root() -> Path:
+    """Where catalog/verification.yaml lives: the gate's root, or this checkout when Knight's runtime is not installed.
+
+    scripts/check_repo.py imports this module on a runner that has only the scripts' own requirements, and knight.gate
+    pulls in the OPA and key modules behind it; there the table is the checkout's own, three folders above this file.
+    """
+    try:
+        from knight.gate import repo_root
+    except ImportError:
+        return Path(__file__).resolve().parents[3]
+    return repo_root()
+
+
 @functools.cache
 def table() -> Table:
     """The table under the repository root, loaded and checked on first use; VerifyError says what is wrong, and is not cached."""
-    doc, kinds = load(repo_root())
+    doc, kinds = load(_root())
     rows: dict[int, dict[str, Any]] = doc["verification"]["web"]["zap_baseline"]
     headers = frozenset(c["name"] for row in rows.values() for c in row["criteria"] if c["kind"] in ("header_absent", "header_present", "header_matches"))
     markers = tuple(sorted({m for row in rows.values() for m in row["markers"]}))
