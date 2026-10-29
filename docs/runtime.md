@@ -2,7 +2,7 @@
 
 Status: slice 3.1 of the build plan ([06-build-review.md](research/06-build-review.md#phase-3-one-pipeline-re-can-use)) is built on macOS: the template, the sandbox profiles, the wrapper, doctor's confinement checks and the live tests. [Decision 0020](decisions/0020-knight-re-confined-vm.md) records why it is shaped this way and what it does not cover.
 
-Acronyms: reverse engineering (RE), virtual machine (VM), Internet Protocol (IP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), Domain Name System (DNS), Secure Shell (SSH), central processing unit (CPU), random access memory (RAM), gibibyte (GiB), American Fuzzy Lop plus plus (AFL++), Advanced Encryption Standard (AES), Apple File System (APFS), continuous integration (CI), architecture decision record (ADR), Common Vulnerabilities and Exposures (CVE), Kernel-based Virtual Machine (KVM), cross-process communication on macOS (XPC).
+Acronyms: reverse engineering (RE), virtual machine (VM), Internet Protocol (IP), Transmission Control Protocol (TCP), User Datagram Protocol (UDP), Domain Name System (DNS), Secure Shell (SSH), central processing unit (CPU), random access memory (RAM), gibibyte (GiB), American Fuzzy Lop plus plus (AFL++), Advanced Encryption Standard (AES), Apple File System (APFS), continuous integration (CI), architecture decision record (ADR), Common Vulnerabilities and Exposures (CVE), Kernel-based Virtual Machine (KVM), cross-process communication on macOS (XPC), Linux Unified Key Setup (LUKS).
 
 ## 1. What runs where
 
