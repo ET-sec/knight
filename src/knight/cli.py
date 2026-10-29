@@ -1085,7 +1085,8 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
     findings_cmd.set_defaults(func=_findings)
 
-    verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; exit 1 when any is inconclusive, 3 when halted")
+    verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; "
+                                "exit 1 when any is inconclusive or no verdict could be recorded for it (unrecorded), 2 when refused before any call, 3 when halted")
     verify_cmd.add_argument("engagement")
     verify_cmd.add_argument("--scope", required=True)
     verify_cmd.add_argument("--pub", required=True, help="the operator's public key")

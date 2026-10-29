@@ -205,7 +205,7 @@ knight verify lab-001 --scope /tmp/lab.yaml --pub /tmp/operator.pub --run-id v1
 knight findings lab-001 --status verified
 ```
 
-`knight verify` refuses while the engagement is halted or claimed work from a plan is still running, exits 1 when any finding is inconclusive and 3 when the engagement was halted during the run. `knight lab up --verify` adds the lab's flip service, `flip.lab.test`, which leaves out the Content-Security-Policy header only on each path's first reply, so the live exit test (`tests/test_m3_exit.py`) can show a finding the target showed once being dropped.
+`knight verify` refuses while the engagement is halted or claimed work from a plan is still running. It exits 0 when every finding it replayed got a verdict that is not inconclusive; 1 when any finding is inconclusive or no verdict could be recorded for it (printed as `unrecorded`, with no chain entry, so `knight audit attempts` lists no verdict for it); 2 when it refused before any call; and 3 when the engagement was halted during the run. `knight lab up --verify` adds the lab's flip service, `flip.lab.test`, which leaves out the Content-Security-Policy header only on each path's first reply, so the live exit test (`tests/test_m3_exit.py`) can show a finding the target showed once being dropped.
 
 ### schemathesis
 
