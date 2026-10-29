@@ -167,6 +167,39 @@ def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_d
 
 
 @needs_opa
+def test_a_halt_inside_the_first_of_many_replays_leaves_every_finding_a_candidate(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    halted = []
+
+    def halt_once():
+        if not halted:
+            halted.append(True)
+            audit.halt(ENGAGEMENT, "drill", "tester")
+
+    sent = answer(docker, monkeypatch, CLOSED, before=halt_once)
+    assert verify(verified, "--workers", "1") == 3
+    # The first call ran and was halted; no later call reached Docker.
+    assert sent == [("GET", REQUESTS[0], "juice-shop.lab.test:3000")]
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
+    assert [e["data"]["status"] for e in calls] == ["halted"]
+    got = verdicts()
+    assert len(got) == 10 and {e["kind"] for e in got} == {"finding_replay_inconclusive"}
+    first = {f["id"] for f in found if f["location"]["path"] == REQUESTS[0] and f["standards"]["zap_plugin_id"] in (10038, 10098)}
+    for e in got:
+        d = e["data"]
+        assert d["result"] == "inconclusive" and d["met"] == []
+        # The groups after the halt made no call, so their verdicts cite no replay entry.
+        assert d["replay_entry"] == (calls[0]["seq"] if d["finding"] in first else None)
+    assert sum(e["data"]["replay_entry"] is None for e in got) == 10 - len(first) > 0
+    after = findings.collect(ENGAGEMENT)
+    assert len(after) == 15 and {f["status"] for f in after} == {"candidate"}
+    life = findings.lifecycle(ENGAGEMENT)
+    assert {e["seq"] for named in life.values() for e in named} >= {e["seq"] for e in got}
+    capsys.readouterr()
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+
+
+@needs_opa
 def test_a_scan_that_lands_between_a_replay_and_its_verdict_writes_no_verdict(verified, home, docker, monkeypatch, capsys):
     # A baseline that finishes in another shell after the replay calls and before their verdicts reports the findings
     # again. The reader refuses a verdict judged on a replay older than a report of its finding, so none is written,

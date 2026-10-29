@@ -302,3 +302,20 @@ def test_request_for_a_finding_on_the_approved_address_sends_that_address_as_hos
     assert (got["host_header"], got["url"]) == (f"{APPROVED}:3000", f"http://{APPROVED}:3000/")
     with pytest.raises(findings.FindingError, match="neither this call's target juice-shop.lab.test nor the address the gate approved"):
         findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, "http", 3000)
+
+
+def test_an_inconclusive_verdict_with_no_replay_entry_is_accepted_and_moves_nothing(home):
+    # knight verify writes this for a group whose call never reached the chain, a halt before it started for one.
+    scan()
+    f = csp_at_root()
+    loose = audit.append(ENGAGEMENT, "finding_replay_inconclusive", {
+        "finding": f["id"], "replay_entry": None, "run_id": None, "record": None, "record_sha256": None, "evidence_sha256": None,
+        "request": request_of(f), "criteria": web.judge(f, []).criteria, "met": [], "result": "inconclusive",
+        "reason": "the replay call was halted, so it gave no replies to judge: halted", "table_sha256": web.table().sha256, "by": dict(VERIFIER)})
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["verification"] is None and got["reproduce"] == {}
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [loose["seq"]]
+    # It holds the finding nowhere: a later replay's verdict still moves it.
+    rep = replay(f, "10038-positive.jsonl")
+    verdict("finding_replayed", f, rep)
+    assert by_id(f["id"])["status"] == "verified"
