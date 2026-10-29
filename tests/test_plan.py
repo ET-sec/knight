@@ -1253,6 +1253,18 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True}, True)]
 
 
+def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, monkeypatch):
+    # The preflight names the OPA that answered; when opa.identity cannot, no plan is made and the reason says why.
+    from knight import gate
+
+    def unnamed():
+        raise plan.opa.OpaError("no OPA 1.21.2 is installed; run knight opa install")
+
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: gate.Decision(True, []))
+    monkeypatch.setattr(plan.opa, "identity", unnamed)
+    with pytest.raises(plan.PlanError, match="the gate's OPA cannot be named: no OPA 1.21.2 is installed"):
+        plan.make("lab-001", signed(tmp_path, keys), keys[1])
+
 def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):
     root = tmp_path / "root"
     (root / "policy").mkdir(parents=True)
