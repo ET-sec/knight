@@ -72,7 +72,8 @@ MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
 # scrub is idempotent and no value in the store is a fragment of the handle text.
 HANDLE_TEXT = re.compile(r"loot:|L-[0-9a-f]{12}")
-CUT_HANDLE = re.compile(r"\{loot:[^}]*$")
+# A placeholder or a handle as scrub writes it.
+WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
 # A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
 SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
@@ -235,8 +236,11 @@ def _texts(row: dict[str, Any], field: str) -> Iterator[tuple[Any, Any, str]]:
 def _cap(limit: int, text: str) -> str:
     if len(text) <= limit:
         return text
-    # A handle cut in the middle would read as text; drop the tail instead.
-    return CUT_HANDLE.sub("", text[:limit])
+    # A placeholder cut anywhere, even after its first brace, would read as text; the cut moves back to its start.
+    for m in WRITTEN.finditer(text):
+        if m.start() < limit < m.end():
+            return text[: m.start()]
+    return text[:limit]
 
 
 def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: Mapping[str, int]) -> tuple[list[dict[str, Any]], int]:

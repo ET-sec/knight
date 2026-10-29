@@ -57,6 +57,12 @@ DETECTED = [
 ]
 
 
+def no_cut_placeholder(text):
+    """No tail of `text` is a piece of a placeholder's start: '{', '{l', ... '{loot:' and any '{loot:...' with no closing brace."""
+    assert not any(text.endswith("{loot:"[:i]) for i in range(1, 7)), text[-20:]
+    assert not re.search(r"\{loot:[^}]*$", text), text[-40:]
+
+
 def scrubbed(text, field="evidence", engagement=ENGAGEMENT, run_id="r1"):
     out, count = loot.scrub(engagement, run_id, "zap", [{field: text, "path": "/"}], {field: parse.MAX_FIELD, "path": parse.MAX_URL})
     return out[0][field], count
@@ -207,7 +213,7 @@ def test_a_scrubbed_field_stays_within_the_parser_cap_and_never_ends_in_a_cut_ha
     assert len(long) == parse.MAX_FIELD
     text, count = scrubbed(long)
     assert count == 1 and len(text) <= parse.MAX_FIELD and "KNIGHTCANARYBEARER0004" not in text
-    assert not re.search(r"\{loot:[^}]*$", text)
+    no_cut_placeholder(text)
     # With room for it, the handle stays whole.
     text, count = scrubbed(long[40:])
     assert count == 1 and HANDLE.search(text) and len(text) <= parse.MAX_FIELD
@@ -244,7 +250,7 @@ def test_a_scrubbed_crawl_path_stays_within_the_crawl_cap_and_the_graph_reads_it
     assert count == 1 and "CANARY01" not in out["path"]
     assert len(out["path"]) <= parse.MAX_FIELD, len(out["path"])
     assert parse.PATH.fullmatch(out["path"])
-    assert not re.search(r"\{loot:[^}]*$", out["path"])
+    no_cut_placeholder(out["path"])
     # graph._page is what knight graph and knight plan read the record through; it refuses a path over the crawl cap.
     read = graph._page(out, "juice-shop.lab.test", "rec.json")
     assert read["path"].startswith("/" + "a" * 10)
@@ -373,3 +379,20 @@ def test_a_cookie_value_that_equals_a_path_leaves_every_path_valid():
     assert read["path"] == "/account/settings"
     # A link only has to stay one on this origin, which a placeholder in its place does, so the graph reads it too.
     assert out["location"] == "{loot:secret}" and read["location"] == out["location"] and read["scripts"] == ["{loot:secret}"]
+
+
+@pytest.mark.parametrize("n", range(210, 221))
+def test_a_placeholder_an_earlier_one_pushes_across_the_cap_leaves_no_piece_of_itself(n):
+    """Each placeholder is longer than the value it stands for, so the first can push the second across the cap at any of its characters."""
+    path = ("/a;sid=CANARY01/" + "b" * n + ";jsessionid=CANARY02")[: parse.MAX_FIELD]
+    (out,), count = loot.scrub(ENGAGEMENT, "c1", "scrapling", [crawl_page(path=path)], loot.FIELDS["scrapling_crawl_v1"])
+    assert count == 2 and "CANARY0" not in out["path"] and len(out["path"]) <= parse.MAX_FIELD
+    no_cut_placeholder(out["path"])
+    assert out["path"].startswith("/a;sid={loot:url_secret}/bbb")
+    graph._page(out, "juice-shop.lab.test", "rec.json")
+    # The same in free text, where the placeholders carry the handle and so are longer: the second one straddles the cap.
+    evidence = "Cookie: sid=CANARY01; " + "b" * (n - 29) + " Authorization: Bearer CANARY02"
+    assert len(evidence) <= parse.MAX_FIELD
+    text, count = scrubbed(evidence)
+    assert count == 2 and "CANARY0" not in text and len(text) <= parse.MAX_FIELD
+    no_cut_placeholder(text)
