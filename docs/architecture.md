@@ -404,7 +404,7 @@ Every tool, and every profile of a tool, has a risk class in `catalog/tools.yaml
 
 | Class | Runs without an approval | What the gate needs |
 |-------|--------------------------|---------------------|
-| `recon`, `scan`, `analyze`, `verify` | Yes | A verified scope, an in-scope single host, the window, no halt |
+| `recon`, `scan`, `analyze`, `verify` | Yes | A verified scope, an in-scope single host, the window, no halt. A replay (`verify`) must also carry the harness's `replay_of` naming recon or scan work (`replay_ok`); a replay of anything above scan class waits for M3b |
 | `exploit` | No | All of the above plus one of: a signed approval (one call, or a plan batch); a matching standing approval at level `standing` or `autonomous`; level `autonomous`. Never-auto effects still need a signature unless the scope allows them by name |
 | `capture` | No | All of the above plus an approval, and the target must match a segment listed under `capture:` in the scope |
 
