@@ -1,6 +1,6 @@
 # The capture witness
 
-Acronyms used in this file: continuous integration (CI), packet capture (pcap), Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Internet Group Management Protocol (IGMP), architecture decision record (ADR), Transmission Control Protocol (TCP), Linux cooked capture (SLL).
+Acronyms used in this file: continuous integration (CI), packet capture (pcap), Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Internet Group Management Protocol (IGMP), architecture decision record (ADR), Transmission Control Protocol (TCP), Linux cooked capture (SLL), operating system (OS), process identifier (PID).
 
 The capture witness is an independent measurement of what crossed the lab's wire while the CI lab job ran the live tests. A packet capture recorded on the runner host, outside every container and outside Knight's code, is read back and judged against the audit chain, so the chain's claim about each call is checked against what actually left. It is CI infrastructure, built under [decision 0037](decisions/0037-capture-witness.md); it is not a runtime control, it changes no control of Knight's, and it halts nothing.
 
@@ -46,7 +46,7 @@ The witness has to be able to fail, and the guard has to be seen dropping from o
 
 ## How to read a failure
 
-- **The stop step failed.** Its log ends in `the capture dropped packets, so it cannot witness`, `the capture printed no drop count, so it cannot vouch for what it saw`, or `no capture was started, so there is no witness`. The first means the runner could not keep up; the second means `tcpdump` died or never started; the third means the start step never wrote the pid file, for example because installing `tcpdump` failed. The live tests' own verdicts in the same run are not trusted either way.
+- **The stop step failed.** Its log ends in `the capture dropped packets, so it cannot witness`, `the capture printed no drop count, so it cannot vouch for what it saw`, or `no capture was started, so there is no witness`. The first means the runner could not keep up; the second means `tcpdump` died or never started; the third means the start step never wrote the PID file, `tcpdump.pid`, for example because installing `tcpdump` failed. The live tests' own verdicts in the same run are not trusted either way.
 - **The module failed at collection** with `KNIGHT_WITNESS_PCAP is not set on CI: the capture steps did not run, so the witness cannot judge`. The start step did not run or did not export the path.
 - **The judge returned reasons.** Each reads `record N at HH:MM:SS.ffffffZ:` followed by one of: `<src> sent to <dst> but the running call was approved for <addresses>` (a leak during a call), `<src> sent to <dst> while no call was running` (traffic with no call in the chain; the expected verdict of control A), or `lab host <src> answered <dst> while it was not the approved address of a running call` (a lab service replying to something the chain does not know). The record number locates the packet in the pcap.
 - **`CaptureError` from `require_traffic`**: `the capture holds no packet to or from <address>; a silent capture proves nothing`. The filter missed the lab range, the capture died, or the scan never ran.
