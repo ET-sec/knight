@@ -584,8 +584,9 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         d = e["data"]
         if e["kind"] != "call":
             # Each part a known type and value only, so a forged entry prints as itself and nothing more.
-            failure = "".join(f"  {k} {t(d[k])}" for k in ("failure", "failure_class") if isinstance(d.get(k), str))
-            print(f"{e['seq']:>4}  {t(e['time'])}  verdict {t(d.get('result'))} {t(d.get('finding'))} replay entry {t(d.get('replay_entry'))}{failure}")
+            # Named why, not failure: that name is the failure module, which the call rows below read through.
+            why = "".join(f"  {k} {t(d[k])}" for k in ("failure", "failure_class") if isinstance(d.get(k), str))
+            print(f"{e['seq']:>4}  {t(e['time'])}  verdict {t(d.get('result'))} {t(d.get('finding'))} replay entry {t(d.get('replay_entry'))}{why}")
             if isinstance(d.get("reason"), str):
                 print(f"{'':>6}- {t(d['reason'])}")
             continue
