@@ -442,6 +442,69 @@ def test_a_path_holding_a_loot_placeholder_is_never_replayed(verified, home, doc
 
 
 @needs_opa
+def test_a_finding_on_the_approved_address_is_not_replayed_by_a_call_on_the_name(verified, home, docker, monkeypatch):
+    # The run loop builds the request before the gate approves an address, so only a finding on the call's own target is resent.
+    body = zap_report(("GET", "/")).replace(b"http://juice-shop.lab.test:3000", b"http://172.18.0.2:3000")
+    (f,) = zap_findings(verified, docker, monkeypatch, body)
+    assert (f["target"], f["location"]["host"]) == ("juice-shop.lab.test", "172.18.0.2")
+    before = len(docker.calls)
+    result = replay(verified, docker, f["id"])
+    assert result.status == "refused"
+    assert result.reasons == [f"finding {f['id']} is for 172.18.0.2, which is neither this call's target juice-shop.lab.test nor the address the gate approved, so it is not replayed"]
+    assert len(docker.calls) == before and "replay_of" not in result.call
+
+
+@needs_opa
+def test_a_finding_on_one_target_is_not_replayed_by_a_call_on_another(tmp_path, home, docker, monkeypatch):
+    path = tmp_path / "two.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"]["targets"] = ["juice-shop.lab.test", "keycloak.lab.test"]
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "two.key", tmp_path / "two.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    signed = scope.verify(path, public)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = zap_report(("GET", "/"))
+    assert run.execute(dict(ZAP_SCAN), signed, public).status == "done"
+    (f,) = findings.collect("lab-001")
+    before = len(docker.calls)
+    # Both targets are in scope and the port is the same; the request still goes only to the host the finding was seen on.
+    result = run.execute({**REPLAY, "target": "keycloak.lab.test", "inputs": {"finding": f["id"], "scheme": "http", "port": 3000}}, signed, public)
+    assert result.status == "refused"
+    assert result.reasons == [f"finding {f['id']} is for juice-shop.lab.test, which is neither this call's target keycloak.lab.test nor the address the gate approved, so it is not replayed"]
+    assert len(docker.calls) == before
+
+
+@needs_opa
+def test_a_finding_a_verdict_dropped_is_not_replayed_again(verified, home, docker, monkeypatch):
+    (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    _, sha256 = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
+    # Three replies that carry the header rule 10038 says is missing: the finding is dropped as not reproduced.
+    docker.stdout = replies(sha256).replace(b'[["Server", "lab"]]', b'[["Content-Security-Policy", "default-src \'self\'"]]')
+    assert cli.main(["verify", "lab-001", "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", "--finding", root["id"]]) == 0
+    (after,) = [f for f in findings.collect("lab-001") if f["id"] == root["id"]]
+    assert after["status"] == "dropped"
+    before = len(docker.calls)
+    result = replay(verified, docker, root["id"], run_id="v2")
+    assert result.status == "refused"
+    assert result.reasons == [f"finding {root['id']} is dropped, and only a candidate is replayed"]
+    assert len(docker.calls) == before
+
+
+@needs_opa
+def test_a_finding_whose_path_the_parser_cut_is_not_replayed(verified, home, docker, monkeypatch):
+    long = "/" + "a" * parse.MAX_URL
+    (f,) = zap_findings(verified, docker, monkeypatch, zap_report(("GET", long)))
+    assert f["location"]["path_truncated"] is True and len(f["location"]["path"]) == parse.MAX_URL
+    before = len(docker.calls)
+    result = replay(verified, docker, f["id"])
+    assert result.status == "refused"
+    assert result.reasons == [f"finding {f['id']} has a path the parser cut short, so the request the scanner sent is not known whole"]
+    assert len(docker.calls) == before
+
+
+@needs_opa
 def test_a_caller_cannot_set_replay_of(verified, home, docker, monkeypatch):
     (ftp, root) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] in ("/ftp", "/") and f["standards"]["zap_plugin_id"] == 10038]
     _, sha256 = findings.request_bytes("GET", ftp["location"]["path"], "juice-shop.lab.test:3000")

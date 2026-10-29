@@ -276,3 +276,29 @@ def test_verifier_entries_are_facts(home):
         assert kind not in decision.NO_FACT
     v = verdict("finding_replayed", f, rep)
     assert [e["seq"] for e in decision.moved(audit.entries(ENGAGEMENT), head)] == [v["seq"]]
+
+
+def test_request_resends_only_zap_baseline_work_and_takes_the_host_from_the_call(home):
+    # Work above scan class is not resent in M3: a finding whose first source is another ZAP profile is refused by name.
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    other = {**SCAN, "profile": "active", "resolved_address": APPROVED}
+    run.write_record(run.Result("done", other, evidence_sha256=run.store_evidence(raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    f = csp_at_root()
+    assert f["found_by"]["profile"] == "active"
+    with pytest.raises(findings.FindingError) as got:
+        findings.request(ENGAGEMENT, f["id"], SCAN["target"], APPROVED, "http", 3000)
+    assert str(got.value) == f"finding {f['id']} was found by zap/active; only a finding from ZAP's baseline is replayed"
+
+
+def test_request_for_a_finding_on_the_approved_address_sends_that_address_as_host(home):
+    raw = ZAP_JUICE_SHOP.read_bytes().replace(b"http://juice-shop.lab.test:3000", f"http://{APPROVED}:3000".encode())
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(raw), alerts=alerts),
+                     {"origin": {"scheme": "http", "port": 3000}})
+    f = csp_at_root()
+    assert f["location"]["host"] == APPROVED
+    got = findings.request(ENGAGEMENT, f["id"], SCAN["target"], APPROVED, "http", 3000)
+    assert (got["host_header"], got["url"]) == (f"{APPROVED}:3000", f"http://{APPROVED}:3000/")
+    with pytest.raises(findings.FindingError, match="neither this call's target juice-shop.lab.test nor the address the gate approved"):
+        findings.request(ENGAGEMENT, f["id"], SCAN["target"], None, "http", 3000)
