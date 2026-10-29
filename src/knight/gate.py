@@ -144,7 +144,8 @@ def colon_refusal(root: Path) -> str | None:
 def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None) -> Decision:
     """Run the gate for one call. Any failure to get an answer is a refusal.
 
-    With no checked OPA installed this raises opa.OpaError, a ScopeError, as every caller already handles.
+    With no checked OPA installed this raises opa.OpaError, a ScopeError. cli.main reports it as a refusal and runs
+    nothing; the run loops do not catch it.
     """
     root = root or repo_root()
     refusal = colon_refusal(root)

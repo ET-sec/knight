@@ -36,7 +36,7 @@ jobs:
         run: opa eval --fail --format raw -d policy -d catalog -d examples/scope 'x := data.knight.gate_test.example_allows_lab_call; x == true'
       - name: Every line of the gate is covered by a test
         run: opa test policy catalog examples/scope --coverage --threshold 100 > /dev/null
-      # Strict mode refuses unused imports and variables, duplicate rules and deprecated built-ins, in the gate and
+      # Strict mode refuses unused imports and variables and deprecated built-ins, in the gate and
       # in the batch rules the property tests load beside it.
       - name: The gate and the property tests' batch rules pass OPA's strict checks
         run: opa check --strict policy catalog examples/scope tests/property/gate_batch.rego

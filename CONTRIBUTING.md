@@ -40,7 +40,7 @@ semgrep --test --metrics=off scripts/semgrep/ && semgrep scan --metrics=off --er
 gitleaks git . --redact --no-banner --config .gitleaks.toml
 ```
 
-The `opa` lines run the Open Policy Agent (OPA) on your path, release 1.21.2<!--fact:opa_version--> as CI installs it. Knight itself runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by its Secure Hash Algorithm 256 (SHA-256) hash and version before every run (`src/knight/opa.py`). The unit tests run that same check on a copy of a release binary: the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first they find in `~/.knight/bin` or on your path. A source build, such as Homebrew's, matches no release hash, so set `KNIGHT_TEST_OPA` to a downloaded release or run `knight opa install`. Without one, the tests that run the gate skip, and in CI they fail.
+The `opa` lines run the Open Policy Agent (OPA) on your path, release 1.21.2<!--fact:opa_version--> as CI installs it. Knight itself runs only the release `knight opa install` keeps in `$KNIGHT_HOME/bin`, checked by its Secure Hash Algorithm 256 (SHA-256) hash and version, and checked again whenever the file changes (`src/knight/opa.py`). The unit tests run that same check on a copy of a release binary: the one `KNIGHT_TEST_OPA` names, alone, when it is set, and otherwise the first they find in `~/.knight/bin` or on your path. A source build, such as Homebrew's, matches no release hash, so set `KNIGHT_TEST_OPA` to a downloaded release or run `knight opa install`. Without one, the tests that run the gate skip, and in CI they fail.
 
 `ruff check .` checks the rules `[tool.ruff.lint]` in `pyproject.toml` names, with the ruff version `requirements-dev.txt` pins, as the `policy` job does.
 
