@@ -33,7 +33,7 @@ Every tool call has exactly one class, and the class always comes from [catalog/
 | recon | Discovers what exists; light or no touch on the target | No |
 | scan | Sends test traffic or reads configuration to find weaknesses | No |
 | analyze | Works on a local copy of an artifact; no traffic to a target | No |
-| verify | Replays one known finding to confirm it | No |
+| verify | Replays one known finding to confirm it; the gate allows it only for a finding recon or scan work found | No |
 | exploit | Changes state, runs code, logs in, or proves impact on a target | Yes: a signed approval for the exact call or a plan batch, or, for a planned call, a standing approval or level `autonomous` in the signed scope; never-auto effects need a signature unless the scope allows them by name |
 | capture | Records traffic on a network segment | Yes, and the target must also match a segment the scope lists under `capture:` |
 
@@ -57,6 +57,7 @@ Some tools have modes with different risk. Those tools carry a `profiles` map in
 | nuclei | `kev-verify` | exploit |
 | metasploit | `check` | exploit |
 | scrapling | `fetch` | recon |
+| replay | `request` | verify |
 
 Any other profile named on the lane pages is a proposal until it appears in this table and the catalog.
 

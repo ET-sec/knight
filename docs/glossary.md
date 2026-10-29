@@ -1,6 +1,6 @@
 # Glossary
 
-Terms used across Knight's docs, in plain English. Acronyms in this table: Domain Name System (DNS), virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC).
+Terms used across Knight's docs, in plain English. Acronyms in this table: Domain Name System (DNS), virtual machine (VM), YAML Ain't Markup Language (YAML), large language model (LLM), identifier (ID), continuous integration (CI), security operations center (SOC), Zed Attack Proxy (ZAP).
 
 | Term | Meaning |
 |------|---------|
@@ -58,8 +58,11 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Planner | Code that classifies and scores findings, builds the attack graph and selects the next job; it holds no tools |
 | Selector | The part of the planner that takes the top-ranked candidate job, with ties broken in a fixed order, so the same inputs always give the same plan |
 | Advisor | An optional model that proposes candidate jobs by reference and writes Skeptic and Defender notes. It never chooses which job runs |
-| Verifier | The component that reproduces each finding with a second tool against fixed criteria |
-| Attempt log | Every step tried, including failures and findings the verifier could not reproduce (today: `call` entries, shown by `knight audit attempts`) |
+| Verifier | The component that reproduces each finding with a second tool against fixed criteria. Today `knight verify` does this for ZAP baseline findings with Knight's replay tool and the criteria table in `catalog/verification.yaml` ([tools/web.md](tools/web.md#free-verification-replay)) |
+| Verified | A finding whose replay reproduced it: every reply met every criterion of its rule's row. Recorded as a `finding_replayed` entry in the audit chain |
+| Dropped | A finding whose replay did not reproduce it: every reply arrived and none met the criteria. Recorded as a `finding_dropped` entry with the reason and the replay evidence; it stays in the record for the tester of record |
+| Inconclusive | A replay that cannot decide: a reply missing or cut short, replies that disagree, or a call refused, failed or halted. Recorded as a `finding_replay_inconclusive` entry and leaves the finding where it was |
+| Attempt log | Every step tried, including failures and findings the verifier could not reproduce: the `call` entries and the verdict entries, shown by `knight audit attempts` |
 | Failure class | Why a call did not run or did not finish, written into its audit chain entry: `target_caused`, `decoy`, `policy`, `infra_transient`, `infra_fatal`, `tool` or `operator`. All nine are defined and seven may be written; no code path writes `operator` yet, and `infra_disruption` and `unknown_outcome` are reserved for slice 1.7 and later. The run credential counts only `target_caused` and `policy` refusals, and the injection pause only `target_caused` gate refusals, so a failure of Knight's own infrastructure never revokes a run ([decision 0039](decisions/0039-failure-classes.md)) |
 | Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |
 | Basis | How a field is known: observed, derived, inferred or unknown |

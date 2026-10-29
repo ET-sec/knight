@@ -86,6 +86,9 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `zap_tmp_mb` | 512 | `profiles/web/zap.baseline.yaml` `tmp_mb` |
 | `zap_alert_cap` | 5000 | `src/knight/parse.py` `MAX_ALERTS` |
 | `zap_path_cap` | 1024 | `src/knight/parse.py` `MAX_URL` |
+| `replay_sends` | three | `src/knight/verify/web.py` `SENDS` |
+| `replay_body_cap_mib` | 1 | `replay/replay.py` `MAX_BODY` |
+| `replay_send_seconds` | 20 | `replay/replay.py` `DEADLINE_SECONDS` |
 | `scrapling_version` | 0.4.15 | `crawler/requirements.in` |
 | `nmap_version` | 7.992 | `profiles/scout/nmap.yaml` `version` |
 | `naabu_version` | 2.6.1 | `profiles/scout/naabu.yaml` `version` |

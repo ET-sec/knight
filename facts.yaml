@@ -236,6 +236,29 @@ facts:
     source: {python: src/knight/parse.py, name: MAX_ALERTS}
   zap_path_cap:
     source: {python: src/knight/parse.py, name: MAX_URL}
+  # Replay (web lane verifier)
+  replay_sends:
+    # Replies one replay call gets back, and the number a verdict needs.
+    format: word
+    source: {python: src/knight/verify/web.py, name: SENDS}
+    copies:
+      - {python: replay/replay.py, name: MAX_SENDS}
+      - {python: src/knight/parse.py, name: REPLAY_SENDS}
+      - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.http}
+      - {yaml: profiles/web/replay.request.yaml, path: estimate.requests_at_least.https}
+    untagged:
+      - '\b(\w+) replies that all'
+      - 'resends? [^.|]{0,80}?\b(two|three|four|five|\d+) times'
+  replay_body_cap_mib:
+    source: {python: replay/replay.py, name: MAX_BODY, divide_by: 1048576}
+    copies:
+      - {python: src/knight/parse.py, name: REPLAY_BODY, divide_by: 1048576}
+    untagged:
+      - 'at most (\d+) (?:mebibytes? \(MiB\)|MiB) of the reply'
+  replay_send_seconds:
+    source: {python: replay/replay.py, name: DEADLINE_SECONDS}
+    untagged:
+      - 'send is cut at (\d+) seconds'
   scrapling_version:
     format: version
     source: {file: crawler/requirements.in, regex: '^scrapling\[fetchers\]==(\S+)$'}
