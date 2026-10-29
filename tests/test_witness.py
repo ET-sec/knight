@@ -1,8 +1,10 @@
 """The capture witness's reader and judge (tests/witness.py): a classic pcap built in code is read in every form the lab
 runner can write, and what crossed the wire is checked against the audit chain's call windows and halt time.
 
-Every fixture is built here, byte by byte, with the documentation-style lab range 172.20.0.0/24: Juice Shop .2, the
-lure .4, the sink .9, the gateway .1 and Knight's side .50. No capture tool runs on this machine."""
+Every fixture is built here, byte by byte, with 172.20.0.0/24, a private range shaped like the lab's Docker network and
+inside the 172.18 to 172.31 pool the CI step picks from: Juice Shop .2, the lure .4, the sink .9, the gateway .1 and
+Knight's side .50. It is not a documentation range; the IPv6 fixtures use 2001:db8::/32, which is one. No capture tool
+runs on this machine."""
 
 import struct
 from pathlib import Path
