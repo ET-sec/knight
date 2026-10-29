@@ -1,0 +1,263 @@
+"""The finding lifecycle read from the audit chain: verdict entries move a finding, `collect` fills `reproduce` and
+`verification` from the first verdict that moved it and judges every verdict again as it reads, an inconclusive entry
+moves nothing, and the attempt log lists the verdicts.
+
+The setup writes records and chain entries the way the run loop and `knight verify` do, with run.write_record and
+plain audit.append, so what each test exercises is the reader."""
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+from knight import audit, cli, decision, findings, parse, records, run
+from knight.verify import web
+from test_run import home  # noqa: F401 - fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+ZAP_JUICE_SHOP = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
+REPLIES = ROOT / "tests" / "fixtures" / "replay"
+ENGAGEMENT = "lab-001"
+APPROVED = "172.18.0.2"
+SCAN = {
+    "engagement": ENGAGEMENT,
+    "run_id": "z1",
+    "lane": "web",
+    "tool": "zap",
+    "profile": "baseline",
+    "target": "juice-shop.lab.test",
+    "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3},
+}
+VERIFIER = {"kind": "verifier", "name": "knight verify"}
+VERDICT_KINDS = ("finding_replayed", "finding_dropped", "finding_replay_inconclusive")
+
+
+def scan(run_id="z1"):
+    """A finished ZAP baseline of Juice Shop: its record written and its call entry appended, as the run loop does."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    ev = run.store_evidence(raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    return last_call()
+
+
+def last_call():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call"][-1]
+
+
+def csp_at_root():
+    """The candidate for ZAP rule 10038 (no Content-Security-Policy header) at /."""
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    return f
+
+
+def request_of(finding):
+    loc = finding["location"]
+    header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
+    _, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
+    return {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
+
+
+def replay(finding, fixture, run_id="v1", status="done", **replay_of):
+    """A replay call of the finding's request whose three replies are a fixture's, as the run loop records it; its chain entry."""
+    loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
+    out = b"".join(json.dumps({**json.loads(line), "request_sha256": sha256}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
+    ev = run.store_evidence(out)
+    named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **replay_of}
+    call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"]}, "resolved_address": APPROVED, "replay_of": named}
+    responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)] if status == "done" else None
+    run.write_record(run.Result(status, call, evidence_sha256=ev, responses=responses), {})
+    return last_call()
+
+
+def verdict(kind, finding, rep, **change):
+    """The verdict entry `knight verify` appends for a finding judged on a replay call's record."""
+    data = rep["data"]
+    body = records.read_record(ENGAGEMENT, data)
+    got = web.judge(finding, body.get("responses") or [])
+    entry = {
+        "finding": finding["id"],
+        "replay_entry": rep["seq"],
+        "run_id": data["run_id"],
+        "record": data["record"],
+        "record_sha256": data["record_sha256"],
+        "evidence_sha256": data["evidence_sha256"],
+        "request": request_of(finding),
+        "criteria": got.criteria,
+        "met": got.met,
+        "result": got.result,
+        "reason": got.reason,
+        "table_sha256": web.TABLE_SHA256,
+        "by": dict(VERIFIER),
+    }
+    return audit.append(ENGAGEMENT, kind, {**entry, **change})
+
+
+def by_id(fid):
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["id"] == fid]
+    return f
+
+
+def test_a_replay_verdict_moves_a_candidate_to_verified_and_fills_reproduce(home, capsys):
+    # Exit criterion, unit half: a ZAP baseline finding confirmed by an independent replay, its reproduce block from chain entries.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    got = by_id(f["id"])
+    assert got["status"] == "verified"
+    assert findings.problems(got) == []
+    r = got["reproduce"]
+    assert r["chain_seq"] == rep["seq"] and r["run_id"] == "v1" and r["evidence_sha256"] == rep["data"]["evidence_sha256"]
+    assert (r["lane"], r["tool"], r["profile"]) == ("web", "replay", "request")
+    assert r["request"] == request_of(f) and r["request"]["url"] == "http://juice-shop.lab.test:3000/"
+    assert r["criteria"] == web.judge(f, records.read_record(ENGAGEMENT, rep["data"])["responses"]).criteria
+    assert got["verification"] == {"result": "reproduced", "by": VERIFIER, "time": v["time"], "chain_seq": v["seq"],
+                                   "evidence_sha256": r["evidence_sha256"], "reason": v["data"]["reason"]}
+    # Every other finding stays a candidate.
+    assert {g["status"] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"]} == {"candidate"}
+    assert cli.main(["findings", ENGAGEMENT]) == 0
+    assert f"replay entry {rep['seq']}" in capsys.readouterr().out
+
+
+def unvouched(case, f):
+    """A verdict whose replay entry the chain does not vouch for, one way per case; returns what the message names."""
+    if case == "no such entry":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), replay_entry=999)
+        return "entry 999"
+    if case == "the scan itself":
+        rep = replay(f, "10038-positive.jsonl")
+        verdict("finding_replayed", f, rep, replay_entry=0)
+        return "not a done replay call"
+    if case == "a failed call":
+        rep = replay(f, "10038-positive.jsonl", status="failed")
+        audit.append(ENGAGEMENT, "finding_replayed", {**verdict_data(f, rep), "result": "reproduced"})
+        return "not a done replay call"
+    if case == "another request":
+        rep = replay(f, "10038-positive.jsonl", request_sha256="e" * 64)
+        verdict("finding_replayed", f, rep)
+        return "another request"
+    if case == "another record":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), record="planted.json")
+        return "does not match its replay entry"
+    raise AssertionError(case)
+
+
+def verdict_data(f, rep):
+    d = rep["data"]
+    return {"finding": f["id"], "replay_entry": rep["seq"], "run_id": d["run_id"], "record": d["record"], "record_sha256": d["record_sha256"],
+            "evidence_sha256": d["evidence_sha256"], "request": request_of(f), "criteria": [], "met": [], "reason": "x",
+            "table_sha256": web.TABLE_SHA256, "by": dict(VERIFIER)}
+
+
+@pytest.mark.parametrize("case", ["no such entry", "the scan itself", "a failed call", "another request", "another record"])
+def test_a_verdict_whose_replay_the_chain_does_not_vouch_for_stops_the_listing(home, case):
+    scan()
+    f = csp_at_root()
+    message = unvouched(case, f)
+    with pytest.raises(findings.FindingError, match=message):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_replay_older_than_the_finding_cannot_speak_for_it(home):
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    (alert,) = [a for a in parse.zap_json_v1(raw) if a["path"] == "/" and a["plugin_id"] == 10038]
+    source = {"run_id": "z1", "chain_seq": 1, "record": "x.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64, "resolved_address": APPROVED}
+    f = findings.candidate(ENGAGEMENT, {**SCAN, "resolved_address": APPROVED}, {"target": SCAN["target"], **alert}, source)
+    rep = replay(f, "10038-positive.jsonl")
+    scan()
+    assert csp_at_root()["id"] == f["id"]
+    verdict("finding_replayed", f, rep)
+    with pytest.raises(findings.FindingError, match="not later than"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_verdict_the_judge_does_not_repeat_stops_the_listing(home):
+    scan()
+    f = csp_at_root()
+    # Every reply carried the header, so the judge says not_reproduced; a verdict that says reproduced is forged or stale.
+    rep = replay(f, "10038-negative.jsonl")
+    verdict("finding_replayed", f, rep, result="reproduced", met=[True, True, True], reason="all 3 replies met every criterion")
+    with pytest.raises(findings.FindingError, match="judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_drop_the_judge_does_not_repeat_stops_the_listing(home):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    verdict("finding_dropped", f, rep, result="not_reproduced")
+    with pytest.raises(findings.FindingError, match="judged again"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_dropped_finding_seen_again_stays_dropped_with_one_more_source(home):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-negative.jsonl")
+    v = verdict("finding_dropped", f, rep)
+    scan("z2")
+    got = by_id(f["id"])
+    assert got["status"] == "dropped" and len(got["sources"]) == 2
+    assert got["verification"]["result"] == "not_reproduced" and got["verification"]["chain_seq"] == v["seq"]
+    assert "content-security-policy" in got["verification"]["reason"]
+    assert findings.problems(got) == []
+
+
+def test_an_inconclusive_entry_moves_nothing(home):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "mixed.jsonl")
+    # The entry also carries a failure class; without it the field is left out.
+    extra = {"failure_class": "target"} if importlib.util.find_spec("knight.failure") else {}
+    v = verdict("finding_replay_inconclusive", f, rep, **extra)
+    assert v["data"]["result"] == "inconclusive"
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["reproduce"] == {} and got["verification"] is None
+    life = findings.lifecycle(ENGAGEMENT)
+    assert [e["seq"] for e in life[f["id"]]] == [rep["seq"], v["seq"]]
+    assert ("failure_class" in life[f["id"]][-1]["data"]) is bool(extra)
+    # A finding nothing named has an empty list.
+    assert all(life[g["id"]] == [] for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"])
+
+
+def test_an_inconclusive_entry_for_a_failed_replay_moves_nothing(home):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "error.jsonl", status="failed")
+    audit.append(ENGAGEMENT, "finding_replay_inconclusive", {**verdict_data(f, rep), "result": "inconclusive", "failure": "tool"})
+    assert by_id(f["id"])["status"] == "candidate"
+
+
+def test_the_attempt_log_lists_verdicts(home, capsys):
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    (other,) = [g for g in findings.collect(ENGAGEMENT) if g["location"]["path"] == "/ftp" and g["standards"]["zap_plugin_id"] == 10038]
+    rep2 = replay(other, "mixed.jsonl", run_id="v2")
+    i = verdict("finding_replay_inconclusive", other, rep2)
+    assert cli.main(["audit", "attempts", ENGAGEMENT, "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert [e["kind"] for e in listed] == ["call", "call", "finding_replayed", "call", "finding_replay_inconclusive"]
+    assert [e["seq"] for e in listed] == sorted(e["seq"] for e in listed)
+    assert cli.main(["audit", "attempts", ENGAGEMENT]) == 0
+    out = capsys.readouterr().out
+    assert f"verdict reproduced {f['id']} replay entry {rep['seq']}" in out
+    assert f"verdict inconclusive {other['id']} replay entry {rep2['seq']}" in out
+    assert v["data"]["reason"] in out and i["data"]["reason"] in out
+
+
+def test_verifier_entries_are_facts(home):
+    # Pinned: a verdict changes what a plan was made from, so a plan made before it is stale (decision 0019, 06 section on findings).
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-positive.jsonl")
+    head = {"seq": rep["seq"], "hash": rep["hash"]}
+    for kind in VERDICT_KINDS:
+        assert kind not in decision.NO_FACT
+    v = verdict("finding_replayed", f, rep)
+    assert [e["seq"] for e in decision.moved(audit.entries(ENGAGEMENT), head)] == [v["seq"]]

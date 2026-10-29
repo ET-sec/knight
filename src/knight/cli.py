@@ -570,7 +570,8 @@ def _audit_decisions(args: argparse.Namespace) -> int:
 
 
 def _audit_attempts(args: argparse.Namespace) -> int:
-    calls = [e for e in _verified_chain(args.engagement) if e["kind"] == "call"]
+    # The calls and the verifier's verdicts on them, in chain order; each entry keeps its kind.
+    calls = [e for e in _verified_chain(args.engagement) if e["kind"] == "call" or e["kind"] in findings.VERDICTS]
     if args.json:
         print(json.dumps(calls, indent=2, sort_keys=True))
         return 0 if calls else 1
@@ -579,6 +580,13 @@ def _audit_attempts(args: argparse.Namespace) -> int:
         return 1
     for e in calls:
         d = e["data"]
+        if e["kind"] != "call":
+            # Each part a known type and value only, so a forged entry prints as itself and nothing more.
+            failure = "".join(f"  {k} {t(d[k])}" for k in ("failure", "failure_class") if isinstance(d.get(k), str))
+            print(f"{e['seq']:>4}  {t(e['time'])}  verdict {t(d.get('result'))} {t(d.get('finding'))} replay entry {t(d.get('replay_entry'))}{failure}")
+            if isinstance(d.get("reason"), str):
+                print(f"{'':>6}- {t(d['reason'])}")
+            continue
         basis = d.get("approval_basis")
         # Work that ran without a signature for it is named, so nothing auto-approved hides.
         how = f"  approved: {t(basis)}" if basis in ("signed", "batch", "standing", "autonomous") else ""
@@ -712,6 +720,9 @@ def _findings(args: argparse.Namespace) -> int:
         seen = len(f["sources"])
         print(f"{f['id']}  {f['status']:<9} {sev['risk']:<13} {sev['confidence']:<14} {t(f['title'])}")
         print(f"{'':<28}{loc['method']} {t(loc['url'])}{param}  {cwe}  {owasp}  zap {std['zap_alert_ref']}  seen in {seen} record{'' if seen == 1 else 's'}")
+        ver, rep = f["verification"], f["reproduce"]
+        if ver is not None and "chain_seq" in rep:
+            print(f"{'':<28}{ver['result']} by {t(ver['by']['name'])} in entry {ver['chain_seq']}, replay entry {rep['chain_seq']}: {t(ver['reason'] or '')}")
     return 0
 
 
@@ -1074,9 +1085,9 @@ def build_parser() -> argparse.ArgumentParser:
     adec.add_argument("engagement")
     adec.add_argument("--json", action="store_true", help="print the plan entries with each candidate's outcome")
     adec.set_defaults(func=_audit_decisions)
-    att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan")
+    att = audit_sub.add_parser("attempts", help="list every call tried, with its outcome, reasons and plan, and every replay verdict")
     att.add_argument("engagement")
-    att.add_argument("--json", action="store_true", help="print the call entries")
+    att.add_argument("--json", action="store_true", help="print the call and verdict entries")
     att.set_defaults(func=_audit_attempts)
     ack = audit_sub.add_parser("acknowledge", help="lift the pause of a run id that paused as likely injection or lost its run credential; needs the operator's key, and a passkey when the scope lists approvers")
     ack.add_argument("engagement")

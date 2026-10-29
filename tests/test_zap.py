@@ -566,7 +566,8 @@ REPRODUCE = {
 
 
 def verification(result, by="verifier", reason=None):
-    return {"result": result, "by": {"kind": by, "name": "knight-verifier"}, "time": "2026-10-16T07:00:00Z", "chain_seq": 9, "evidence_sha256": "d" * 64, "reason": reason}
+    # The verdict entry comes after the replay call it judged (REPRODUCE chain_seq 9) and cites the same evidence.
+    return {"result": result, "by": {"kind": by, "name": "knight-verifier"}, "time": "2026-10-16T07:00:00Z", "chain_seq": 10, "evidence_sha256": "d" * 64, "reason": reason}
 
 
 def test_a_candidate_fits_the_schema_and_its_id_is_stable():
@@ -606,6 +607,24 @@ def test_verified_and_dropped_records_fit_when_their_evidence_is_there():
     assert findings.problems({**f, "status": "verified", "reproduce": REPRODUCE, "verification": verification("reproduced")}) == []
     assert findings.problems({**f, "status": "dropped", "reproduce": REPRODUCE, "verification": verification("not_reproduced", reason="the header was present on replay")}) == []
     assert findings.problems({**f, "status": "dropped", "verification": verification("rejected", by="tester", reason="the page is a static error page")}) == []
+
+
+def test_a_verifier_drop_needs_its_replay_evidence():
+    # A drop by the verifier with an empty reproduce block fit the schema before (P2): nothing showed the replay it rests on.
+    f = a_candidate()
+    dropped = {**f, "status": "dropped", "verification": verification("not_reproduced", reason="the header was present on replay")}
+    assert findings.problems(dropped) == ["finding.reproduce: a not_reproduced verdict by the verifier needs the replay that gave it; missing lane, tool, profile, request, criteria, run_id, chain_seq, evidence_sha256"]
+    # A tester's rejection rests on the tester's reason, so it needs no replay.
+    assert findings.problems({**f, "status": "dropped", "verification": verification("rejected", by="tester", reason="a static error page")}) == []
+
+
+def test_reproduce_and_verification_must_agree():
+    # A verdict citing other evidence than its replay, or written before the replay, fit the schema before (P3).
+    f = a_candidate()
+    other = {**f, "status": "verified", "reproduce": REPRODUCE, "verification": {**verification("reproduced"), "chain_seq": 40, "evidence_sha256": "e" * 64}}
+    assert findings.problems(other) == ["finding.verification.evidence_sha256: " + "e" * 64 + " is not the replay's evidence " + "d" * 64]
+    early = {**f, "status": "verified", "reproduce": REPRODUCE, "verification": {**verification("reproduced"), "chain_seq": 9}}
+    assert findings.problems(early) == ["finding.verification.chain_seq: 9 is not after the replay's chain entry 9"]
 
 
 def test_owasp_categories_come_from_the_published_cwe_lists():

@@ -4,7 +4,24 @@ A finding starts as a `candidate` built from one parsed scanner alert. Only
 the verifier moves it to `verified`, after a second tool reproduces it, and
 the verifier or the tester of record moves it to `dropped`, each with the
 evidence decision 0019 asks for (docs/decisions/0019-finding-record.md).
-Nothing here sets either status yet: the verifier is the next step of M3.
+
+A finding's state is read from the chain, never stored. `knight verify`
+writes one verdict entry per finding it judged: `finding_replayed`
+(reproduced), `finding_dropped` (not_reproduced) or
+`finding_replay_inconclusive`, each naming the replay `call` entry it was
+judged on. `TRANSITIONS` is the one table of which entry kind moves a finding
+from which state to which, and who may write it; an inconclusive verdict has
+no row, so it moves nothing. `collect` fills `reproduce` and `verification`
+from the first verdict that moved a finding, and before it accepts any
+verdict it checks it: the replay entry is a finished replay call the chain
+vouches for, of this finding's request, later than every source the finding
+had when the verdict was written, and the replies in its record give the
+same verdict when the judge (verify/web.py) runs again. A verdict that fails
+any check stops the listing, as a record that no longer matches its hash
+does, so nothing built on `collect` shows a state the chain does not prove.
+A dropped finding a later scan reports again stays dropped and gains the
+source. `lifecycle` lists the entries that named each finding, from the
+same read.
 
 The engagement's audit chain is the index: findings come only from the run
 records it vouches for, read through records.py, so a planted record the
@@ -45,6 +62,7 @@ from typing import Any
 
 from knight import loot, records, schema
 from knight.gate import repo_root
+from knight.verify import web
 
 SCHEMA_ID = "knight.finding/1"
 STATUSES = ("candidate", "verified", "dropped")
@@ -56,6 +74,18 @@ REPLAY_SOURCES = {("zap", "baseline")}
 REPLAY_METHODS = ("GET", "HEAD")
 # The replay tool's fixed header list, in the order it writes them (replay/replay.py).
 REPLAY_USER_AGENT = "knight-replay (authorized security test)"
+# The moves a chain entry makes: (from state, entry kind, to state, who writes it), one row each. The verifier owns
+# these rows; the tester of record's rows join the same table.
+TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
+    ("candidate", "finding_replayed", "verified", "verifier"),
+    ("candidate", "finding_dropped", "dropped", "verifier"),
+)
+# The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
+VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
+VERIFIER = {"kind": "verifier", "name": "knight verify"}
+# The lane, tool and profile of a replay call, as a reproduce block names them.
+REPLAY_CALL = ("web", "replay", "request")
+REPRODUCE_FIELDS = ("lane", "tool", "profile", "request", "criteria", "run_id", "chain_seq", "evidence_sha256")
 
 # OWASP Top 10 2021: the CWE ids each category lists under "List of Mapped CWEs"
 # (https://owasp.org/Top10/, read 2026-10-16). CWE-259 is listed under both A02 and A07.
@@ -96,6 +126,24 @@ def problems(finding: Any) -> list[str]:
         rep, by = finding.get("reproduce"), finding.get("found_by")
         if isinstance(rep, dict) and isinstance(by, dict) and rep.get("tool") is not None and rep.get("tool") == by.get("tool"):
             out.append(f"finding.reproduce.tool: {rep['tool']!r} is the tool that reported the finding; the replay needs a second tool")
+        out += _verdict_problems(rep, finding.get("verification"))
+    return out
+
+
+def _verdict_problems(rep: Any, ver: Any) -> list[str]:
+    """A verifier's verdict rests on its replay: the full reproduce block, the same evidence, and a verdict entry after the replay's."""
+    if not isinstance(ver, dict) or ver.get("result") not in ("reproduced", "not_reproduced"):
+        return []
+    rep = rep if isinstance(rep, dict) else {}
+    missing = [k for k in REPRODUCE_FIELDS if k not in rep]
+    if missing:
+        return [f"finding.reproduce: a {ver['result']} verdict by the verifier needs the replay that gave it; missing {', '.join(missing)}"]
+    out = []
+    if ver.get("evidence_sha256") != rep["evidence_sha256"]:
+        out.append(f"finding.verification.evidence_sha256: {ver.get('evidence_sha256')} is not the replay's evidence {rep['evidence_sha256']}")
+    seq, replayed = ver.get("chain_seq"), rep["chain_seq"]
+    if type(seq) is not int or type(replayed) is not int or seq <= replayed:
+        out.append(f"finding.verification.chain_seq: {seq} is not after the replay's chain entry {replayed}")
     return out
 
 
@@ -173,11 +221,33 @@ def _origin(body: dict[str, Any], name: str) -> tuple[str, int]:
 
 
 def collect(engagement: str) -> list[dict[str, Any]]:
-    """Every candidate finding from the run records the engagement's audit chain vouches for, ordered by id."""
+    """Every finding from the run records the engagement's audit chain vouches for, in the state its verdicts give, ordered by id."""
+    found, _life = _read(engagement)
+    return [found[k] for k in sorted(found)]
+
+
+def lifecycle(engagement: str) -> dict[str, list[dict[str, Any]]]:
+    """For each finding `collect` lists, the chain entries that named it, in chain order, from the same read and checks.
+
+    Those are its verdict entries and the replay calls whose `replay_of`
+    names it. A replay call covers every finding at its request but names
+    one, so a verdict's `replay_entry` is how to reach the call it was judged
+    on. A finding nothing named has an empty list.
+    """
+    _found, life = _read(engagement)
+    return {k: life[k] for k in sorted(life)}
+
+
+def _read(engagement: str) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """The findings by id, each moved by the verdicts that hold, and the entries that named each, from one read of the chain."""
     found: dict[str, dict[str, Any]] = {}
+    # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
+    replays: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     try:
-        _head, vouched = records.vouched_records(engagement)
+        head, vouched = records.vouched_records(engagement)
         for entry, data, body in vouched:
+            if (data.get("lane"), data.get("tool"), data.get("profile")) == REPLAY_CALL:
+                replays[entry["seq"]] = (data, body)
             alerts = body.get("alerts")
             if alerts is None:
                 continue
@@ -218,6 +288,8 @@ def collect(engagement: str) -> list[dict[str, Any]]:
                         found[f["id"]]["sources"].append(source)
                     continue
                 found[f["id"]] = f
+        # Every source is merged in before a verdict is read, so a dropped finding seen again stays dropped with the source.
+        life = _verdicts(found, replays, _entries(engagement, head))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -225,7 +297,106 @@ def collect(engagement: str) -> list[dict[str, Any]]:
         wrong = problems(f)
         if wrong:
             raise FindingError(f"finding {f['id']} breaks the schema: {wrong[0]}")
-    return [found[k] for k in sorted(found)]
+    return found, life
+
+
+def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The chain entries up to the head the records were read at, and no further, so verdicts and records come from one chain."""
+    if head is None:
+        return []
+    _head, entries = records.counted(engagement, head["seq"])
+    if entries[-1]["hash"] != head["hash"]:
+        raise FindingError(f"the audit chain for {engagement!r} changed under the reader at entry {head['seq']}")
+    return entries
+
+
+def _verdicts(found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS."""
+    life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
+    rows = {(row[0], row[1]): row for row in TRANSITIONS}
+    by_seq = {e["seq"]: e for e in entries}
+    for entry in entries:
+        kind, data = entry.get("kind"), entry.get("data")
+        if not isinstance(data, dict):
+            continue
+        if kind == "call":
+            named = data.get("replay_of")
+            if isinstance(named, dict) and isinstance(named.get("finding"), str) and named["finding"] in life:
+                life[named["finding"]].append(entry)
+            continue
+        if kind not in VERDICTS:
+            continue
+        fid = data.get("finding")
+        f = found.get(fid) if isinstance(fid, str) else None
+        if f is None:
+            raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
+        life[f["id"]].append(entry)
+        held = _judged_again(f, entry, replays, by_seq)
+        row = rows.get((f["status"], kind))
+        if row is not None and held is not None and data["by"]["kind"] == row[3]:
+            f["status"] = row[2]
+            f["reproduce"], f["verification"] = held
+    return life
+
+
+def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The reproduce and verification blocks a verdict entry gives once it holds; FindingError says why it does not.
+
+    None for an inconclusive verdict on a call that did not finish, which
+    has no replies to judge again and moves nothing.
+    """
+    seq, kind, data = entry["seq"], entry["kind"], entry["data"]
+    where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
+    if data.get("by") != VERIFIER:
+        raise FindingError(f"{where} was not written by knight verify")
+    if data.get("result") != VERDICTS[kind]:
+        raise FindingError(f"{where} states result {data.get('result')!r}, and that kind states {VERDICTS[kind]}")
+    loc, by = f["location"], f["found_by"]
+    header = host_header(loc["host"], loc["scheme"], loc["port"])
+    _, sha256 = request_bytes(loc["method"], loc["path"], header)
+    ref = data.get("replay_entry")
+    if kind == "finding_replay_inconclusive" and ref is None:
+        # A replay refused before it had a chain entry; nothing to judge, and the verdict moves nothing.
+        return None
+    call = by_seq.get(ref) if type(ref) is int and 0 <= ref < seq else None
+    if call is None:
+        raise FindingError(f"{where} names replay entry {ref!r}, which is not an entry before it")
+    if ref not in replays:
+        cdata = call.get("data") or {}
+        named = cdata.get("replay_of")
+        # A replay that was refused, failed or halted leaves no replies, so its verdict can only be inconclusive.
+        if kind == "finding_replay_inconclusive" and call.get("kind") == "call" and cdata.get("tool") == REPLAY_CALL[1] and cdata.get("status") != "done":
+            if isinstance(named, dict) and named.get("request_sha256") != sha256:
+                raise FindingError(f"{where} cites replay entry {ref}, a replay of another request")
+            return None
+        raise FindingError(f"{where} cites entry {ref}, which is not a done replay call the audit chain vouches for")
+    cdata, body = replays[ref]
+    named, call_body = cdata.get("replay_of"), body["call"]
+    inputs = call_body.get("inputs") or {}
+    if (not isinstance(named, dict) or named.get("request_sha256") != sha256 or (named.get("tool"), named.get("profile")) != (by["tool"], by["profile"])
+            or call_body.get("replay_of") != named or (inputs.get("scheme"), inputs.get("port")) != (loc["scheme"], loc["port"])):
+        raise FindingError(f"{where} cites replay entry {ref}, a replay of another request")
+    want = {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
+    if data.get("request") != want:
+        raise FindingError(f"{where} names a request other than the one its finding was seen with")
+    for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
+        if data.get(key) != cdata.get(key):
+            raise FindingError(f"{where} names a {key} that does not match its replay entry {ref}")
+    evidence = records.evidence_digest(body, cdata["record"])
+    # Sources reported after the verdict are a later scan seeing the finding again; they do not unsettle the verdict.
+    earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
+    if earlier and ref <= max(earlier):
+        raise FindingError(f"{where} cites replay entry {ref}, which is not later than entry {max(earlier)} that reported the finding")
+    responses = body.get("responses")
+    if not isinstance(responses, list) or any(isinstance(r, dict) and r.get("request_sha256") not in (None, sha256) for r in responses):
+        raise FindingError(f"{where} cites replay entry {ref}, whose record holds no replies to this finding's request")
+    got = web.judge(f, responses)
+    if [got.result, got.criteria, got.met, got.reason] != [data.get(k) for k in ("result", "criteria", "met", "reason")]:
+        raise FindingError(f"{where} does not hold when its replay is judged again: by {web.TABLE_PATH} ({web.TABLE_SHA256[:12]}) the replies give {got.result}")
+    reproduce = {"lane": REPLAY_CALL[0], "tool": REPLAY_CALL[1], "profile": REPLAY_CALL[2], "request": want, "criteria": got.criteria,
+                 "run_id": cdata["run_id"], "chain_seq": ref, "evidence_sha256": evidence}
+    verification = {"result": got.result, "by": dict(VERIFIER), "time": entry["time"], "chain_seq": seq, "evidence_sha256": evidence, "reason": got.reason}
+    return reproduce, verification
 
 
 def host_header(host: str, scheme: str, port: int) -> str:
