@@ -83,6 +83,27 @@ def test_replies_that_disagree_or_fail_are_inconclusive_never_dropped():
     assert web.judge(f, no_status).result == "inconclusive"
 
 
+def test_a_send_error_on_a_reply_with_a_status_and_headers_is_inconclusive():
+    # The replay tool prints the status, the headers and an error when its watchdog cuts a dripping reply. The headers
+    # that arrived can miss the criteria, and the reply still counts as one that did not arrive whole.
+    f = row_finding(10038)
+    lines = [json.loads(line) for line in (FIXTURES / "10038-negative.jsonl").read_text().splitlines()]
+    cut = "the reply took longer than the 20 second deadline for one send and was cut off"
+
+    def judged(errored):
+        data = "".join(json.dumps({**d, "error": cut} if d["send"] in errored else d) + "\n" for d in lines).encode()
+        responses = parse.replay_v1(data)
+        assert all(r["status"] == 200 and r["headers"] for r in responses)
+        return web.judge(f, responses)
+
+    one = judged({2})
+    assert (one.result, one.met) == ("inconclusive", [False, None, False])
+    assert one.reason == "send 2 did not arrive whole, and a verdict needs all 3 replies"
+    every = judged({1, 2, 3})
+    assert (every.result, every.met) == ("inconclusive", [None, None, None])
+    assert every.reason == "send 1 did not arrive whole, and a verdict needs all 3 replies"
+
+
 def test_header_names_match_without_case_and_values_by_a_fixed_pattern():
     f = row_finding(10098)
     base = replies("10098-positive.jsonl")
