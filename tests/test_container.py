@@ -354,9 +354,13 @@ CALL_ID = "0123456789abcdef" * 2
     ({"call_id": CALL_ID, "attempt": 0}, "attempt 0 is not a whole number from 1"),
     ({"call_id": CALL_ID, "attempt": True}, "attempt True is not a whole number from 1"),
     ({"call_id": CALL_ID}, "attempt None is not a whole number from 1"),
-    ({"attempt": 1}, "an attempt or a deadline belongs to a call, and this spec names no call id"),
+    ({"attempt": 1}, "an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
     ({"call_id": CALL_ID, "attempt": 1, "deadline": datetime(2026, 10, 29, 12, 0)}, "deadline 2026-10-29 12:00:00 is not a time with its time zone"),
     ({"call_id": CALL_ID, "attempt": 1, "deadline": "2026-10-29T12:00:00Z"}, "deadline '2026-10-29T12:00:00Z' is not a time with its time zone"),
+    # When a guard drops all traffic is a call's too, and a time with its zone.
+    ({"until": datetime(2026, 10, 29, 12, 0, tzinfo=UTC)}, "an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id"),
+    ({"call_id": CALL_ID, "attempt": 1, "until": datetime(2026, 10, 29, 12, 0)}, "guard until 2026-10-29 12:00:00 is not a time with its time zone"),
+    ({"call_id": CALL_ID, "attempt": 1, "until": 1793277005}, "guard until 1793277005 is not a time with its time zone"),
 ])
 def test_both_backends_refuse_a_spec_whose_call_is_misshapen(backend, change, why):
     # Slice 1.7: the call id, the attempt and the deadline become names and labels a sweep finds containers by, so a

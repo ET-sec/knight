@@ -2,7 +2,8 @@
 
 FakeBackend implements container.Backend in container.Docker's order: the
 spec check (container.check_isolation, so a spec Docker refuses is refused
-here in the same words), the stop check, the guard, the stop check again,
+here in the same words), the stop check, the guard (its limit asked of the
+call's budget, `step`, as guard.start asks it), the stop check again,
 the window check, the call's `commit`, the stop check once more after a
 commit that went through, the tool, `ran`, and the guard's removal in a
 `finally`, whatever came of the tool. A lab name lookup runs behind its own guard in that same order,
@@ -78,6 +79,8 @@ class Run:
     name: str
     timeout: int
     asked: list[bool] = field(default_factory=list)
+    # What the call's budget allowed the guard's start, as guard.start asks it for its docker run (`step`).
+    guard_limits: list[float] = field(default_factory=list)
     guard_box: Box | None = None
     tool_box: Box | None = None
 
@@ -195,6 +198,7 @@ class FakeBackend:
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
+        step: Callable[[float], float] | None = None,
     ) -> container.Outcome:
         # Docker.run's own first step, so a spec it refuses never reaches the fake daemon either.
         container.check_isolation(isolation)
@@ -219,6 +223,9 @@ class FakeBackend:
         if port is not None and (type(port) is not int or not 1 <= port <= 65535):
             # guard.start's own check, so a port the real guard refuses is refused here too.
             raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
+        if step is not None:
+            # As guard.start asks the call's budget for its docker run's limit; a budget spent raises before any guard.
+            run.guard_limits.append(step(guard.START_SECONDS))
         run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
         if self.on_guard_start is not None:
             # Starting the real guard takes time; a test moves its clock here to show it.

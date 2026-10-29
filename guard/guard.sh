@@ -1,10 +1,18 @@
 #!/bin/sh
-# guard.sh ADDRESS [PORT]: allow loopback and traffic to and from ADDRESS, or
-# only TCP to and from PORT on ADDRESS when PORT is given; drop the rest.
-# guard.sh resolve 127.0.0.11: a name lookup's guard on the internal lab
-# network; allow loopback, where Docker's resolver listens, and nothing else.
-# Then write the ready file, print `ready`, and wait. `guard.sh` is run once
-# per call; `drop` is exec'd on halt.
+# guard.sh ADDRESS [PORT] [--until EPOCH]: allow loopback and traffic to and
+# from ADDRESS, or only TCP to and from PORT on ADDRESS when PORT is given;
+# drop the rest.
+# guard.sh resolve 127.0.0.11 [--until EPOCH]: a name lookup's guard on the
+# internal lab network; allow loopback, where Docker's resolver listens, and
+# nothing else.
+# Then write the ready file, print `ready`, and wait. Without --until the wait
+# has no end. With it the guard reads the clock every five seconds, and once
+# EPOCH (seconds since 1970, UTC) has come it drops all traffic as `drop`
+# does and exits 0, so a tool still running in its namespace keeps no path
+# out even when nothing removes the guard. The clock is read each time, so
+# the deadline holds across a sleep of the host; a date that fails ends the
+# wait early, never late. `guard.sh` is run once per call; `drop` is exec'd
+# on halt.
 # guard.sh ready: exec'd by the harness while the guard starts; exits 0 once
 # the ready file exists, so every rule is in place, and 1 before. Knight reads
 # only that exit code, never the guard's output or its container log. The
@@ -18,10 +26,13 @@ if [ "${1:-}" = "ready" ]; then
   if [ -f "$READY" ]; then exit 0; fi
   exit 1
 fi
-if [ "${1:-}" = "drop" ]; then
+drop_all() {
   for t in iptables ip6tables; do
     $t -P OUTPUT DROP; $t -P INPUT DROP; $t -F
   done
+}
+if [ "${1:-}" = "drop" ]; then
+  drop_all
   exit 0
 fi
 mode=address
@@ -30,7 +41,25 @@ if [ "${1:-}" = "resolve" ]; then
   shift
 fi
 addr="${1:-}"
-port="${2:-}"
+if [ "$#" -gt 0 ]; then shift; fi
+port=""
+if [ "$#" -gt 0 ] && [ "$1" != "--until" ]; then
+  port="$1"
+  shift
+fi
+until=""
+if [ "$#" -gt 0 ]; then
+  # Only --until and one whole number may follow, checked before any rule, so
+  # a deadline the guard misread never lets it come up.
+  case "$#:$1:${2:-}" in
+    2:--until:*[!0-9]* | 2:--until:) until="bad" ;;
+    2:--until:*) until="$2" ;;
+    *) until="bad" ;;
+  esac
+  if [ "$until" = bad ]; then
+    echo "after the address and port a guard takes only --until and a whole number of seconds since 1970" >&2; exit 2
+  fi
+fi
 if [ "$mode" = resolve ]; then
   # Checked before any rule, so a guard asked to open more than Docker's
   # resolver exits before it is ready and its lookup never starts.
@@ -81,4 +110,9 @@ fi
 # After the last rule in every mode, so the probe says ready only once the firewall is whole.
 : > "$READY"
 echo ready
-exec sleep 2147483647
+if [ -z "$until" ]; then
+  exec sleep 2147483647
+fi
+while [ "$(date +%s)" -lt "$until" ]; do sleep 5; done
+drop_all
+exit 0

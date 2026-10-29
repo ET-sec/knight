@@ -1409,7 +1409,8 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
     # real stop_containers against the fake, so the fixture pins them too.
     import parity
 
-    parity.freeze(monkeypatch, run, audit)
+    # The credential's clock too, which the window and the call's hard deadline are read by.
+    parity.freeze(monkeypatch, run, audit, credential)
     fake = run.subprocess.run
 
     def answer(cmd, **kwargs):
@@ -1451,11 +1452,14 @@ def test_one_call_makes_the_guard_image_ready_once_for_its_lookup_and_its_tool(v
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert ensured == ["image"]
-    # Both guards carry the call they guard: its id and attempt, and no deadline yet.
-    call = {"call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": None}
+    # Both guards carry the call they guard: its id, attempt and hard deadline, when each drops all traffic,
+    # and the call's budget to cut each docker command to.
+    call = {"call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": _hard()}
+    steps = [s.pop("step") for s in started]
+    assert callable(steps[0]) and steps[0] == steps[1]
     assert started == [
-        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": True, **call},
-        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, **call},
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": True, **call, "until": _lookup_until(_hard())},
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, **call, "until": _hard() + timedelta(seconds=120)},
     ]
 
 
@@ -1480,7 +1484,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None):
             self.runs.append((argv[0], image, isolation, timeout))
             # The name lookup and the tool alike are asked before their guard and once it is up.
             assert stopped(False) is None and stopped(True) is None
@@ -1500,10 +1504,17 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     assert result.status == "done", result.reasons
     # Both specs name the call they run for, as its run record does.
     call_id = json.loads(result.record.read_text())["call_id"]
+    hard = _hard()
     assert box.runs == [
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve", call_id=call_id, attempt=1), 60),
+        ("nmap", "img-nmap", container.Isolation(
+            "knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve", call_id=call_id, attempt=1,
+            deadline=hard, until=_lookup_until(hard),
+        ), 60),
         # The tool's timeout is passed as run.execute sets it: the profile's, far from the window end.
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1), profile.load("scout", "nmap").timeout_seconds),
+        ("nmap", "img-nmap", container.Isolation(
+            "knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1,
+            deadline=hard, until=hard + timedelta(seconds=120),
+        ), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
 
@@ -1751,7 +1762,12 @@ def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_gu
     assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"] == []
     assert [e["kind"] for e in seen["tool"]] == ["call_started"]
     call_id = json.loads(result.record.read_text())["call_id"]
-    assert seen["tool"][0]["data"] == {"call_id": call_id, "run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2"}
+    data = seen["tool"][0]["data"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["deadline"]), data
+    assert data == {
+        "call_id": call_id, "run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2",
+        "deadline": data["deadline"],
+    }
 
 
 @needs_opa
@@ -1930,7 +1946,7 @@ def test_container_names_and_labels_carry_the_call(verified, home, docker, monke
     # Names were random (knight-<12 hex>, knight-resolve-<8 hex>) and no label named the call, so nothing on the
     # daemon tied a container to the chain entry that committed it. Now the lookup, the tool and both guards carry
     # the call id: in their names, knight-<call id>-<attempt>, and in the knight.call and knight.attempt labels, with
-    # a knight.deadline label beside them.
+    # a knight.deadline label beside them, the hard deadline the commit records.
     real = run.guard.start
     guard_labels = []
 
@@ -1950,9 +1966,9 @@ def test_container_names_and_labels_carry_the_call(verified, home, docker, monke
     assert lookup[lookup.index("--name") + 1] == f"knight-{call_id}-1-resolve"
     assert tool[tool.index("--name") + 1] == f"knight-{call_id}-1"
     for cmd in (lookup, tool):
-        assert (_label(cmd, "knight.call"), _label(cmd, "knight.attempt"), _label(cmd, "knight.deadline")) == (call_id, "1", "")
+        assert (_label(cmd, "knight.call"), _label(cmd, "knight.attempt"), _label(cmd, "knight.deadline")) == (call_id, "1", _starts()[-1]["data"]["deadline"])
     assert [e[1] for e in docker.guard_events if e[0] == "start"] == [f"knight-{call_id}-1-resolve-guard", f"knight-{call_id}-1-guard"]
-    assert guard_labels == [{"call_id": call_id, "attempt": 1, "deadline": None}] * 2
+    assert guard_labels == [{"call_id": call_id, "attempt": 1, "deadline": _hard()}] * 2
 
 
 @needs_opa
@@ -2202,6 +2218,80 @@ def test_the_slot_frees_when_the_outcome_is_recorded(verified, home, monkeypatch
         assert result.status == "done", result.reasons
         assert _open_starts() == []
     assert len(fake.tools) == 3
+
+
+# --- A call has a 180 second budget before its commit, and a hard deadline after it ------------
+# Each test below failed before its fix.
+
+
+def _hard():
+    """The hard deadline the last commit recorded, as a time."""
+    from datetime import datetime
+
+    return datetime.fromisoformat(_starts()[-1]["data"]["deadline"].replace("Z", "+00:00"))
+
+
+def _lookup_until(hard):
+    """When a lab lookup's guard drops all traffic, far from the window end: its 60 seconds and 120 more past the
+    budget's end, which lies the nmap profile's timeout and 30 seconds before the call's hard deadline `hard`."""
+    return hard - timedelta(seconds=profile.load("scout", "nmap").timeout_seconds + 30) + timedelta(seconds=60 + 120)
+
+
+@needs_opa
+def test_each_step_gets_what_is_left_of_the_call_budget(verified, home, monkeypatch):
+    # Each step before the commit waited for its own limit alone, so a name lookup, a guard's start and its ready loop
+    # could hold a call for minutes before it committed. A call has 180 seconds from its images being ready to its
+    # commit; each step waits for the smaller of its own limit and what is left, and a call that spends the budget
+    # before its commit is refused as a transient fault, which no run credential counts, its tool never started.
+    from knight import commit
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    clock = [0.0]
+    monkeypatch.setattr(commit, "_monotonic", lambda: clock[0], raising=False)
+    # Reading the daemon takes 130 seconds of the budget, the lookup's guard 5 and its list scan 5; the tool's guard
+    # then gets the 40 left, and takes 41.
+    identity = fake.identity
+    monkeypatch.setattr(fake, "identity", lambda: clock.__setitem__(0, 130.0) or identity())
+    fake.on_guard_start = lambda r: clock.__setitem__(0, clock[0] + (5 if r.resolving else 41))
+    fake.on_tool = lambda r: r.resolving and clock.__setitem__(0, clock[0] + 5)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", (result.status, result.reasons)
+    assert result.reasons == ["the call spent its 180 second budget before its commit, so its tool did not start; it can be run again"]
+    assert fake.tools == [] and _starts() == []
+    entry = _calls()[-1]
+    assert entry["failure_class"] == "infra_transient" and entry["start_entry"] is None
+    lookup, tool = fake.runs
+    assert (lookup.timeout, lookup.guard_limits, tool.guard_limits) == (50, [50], [40])
+
+
+@needs_opa
+@pytest.mark.parametrize("left", [90, 7200], ids=["window-first", "timeout-first"])
+def test_the_hard_deadline_never_passes_the_window_end(verified, home, monkeypatch, left):
+    # A call recorded no deadline, and its containers carried an empty knight.deadline label, so nothing outside the
+    # run loop could tell when a call's tool and guards had to be gone. The commit records the hard deadline in UTC:
+    # the earlier of the latest moment the call can commit (the end of its 180 second budget) plus the profile's
+    # timeout plus 30 seconds, and the window end. Every container of the call carries it, the tool's guard drops all
+    # traffic 120 seconds after it and the lookup's 120 seconds after its 60 second limit, neither past the window end.
+    from datetime import datetime
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _seconds_before_the_window_end(monkeypatch, verified[0], left)
+    end = datetime.fromisoformat(str(verified[0]["window"]["end"]).replace("Z", "+00:00"))
+    now = end - timedelta(seconds=left)
+    timeout = profile.load("scout", "nmap").timeout_seconds
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (start,) = _starts()
+    recorded = start["data"]["deadline"]
+    hard = datetime.fromisoformat(recorded.replace("Z", "+00:00"))
+    assert hard == min(now + timedelta(seconds=180 + timeout + 30), end) <= end
+    assert {b.labels["knight.deadline"] for b in fake.boxes} == {recorded} and len(fake.boxes) == 4
+    lookup, tool = fake.runs
+    assert tool.isolation.until == min(hard + timedelta(seconds=120), end)
+    assert lookup.isolation.until == min(now + timedelta(seconds=180 + 60 + 120), end)
+    assert tool.timeout == min(timeout, left)
 
 
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
@@ -2820,7 +2910,11 @@ def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
     assert ensured == ["image"]
-    assert started == [{"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": None}]
+    assert callable(started[0].pop("step"))
+    assert started == [{
+        "port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1,
+        "deadline": _hard(), "until": _hard() + timedelta(seconds=120),
+    }]
 
 
 @needs_opa
@@ -2846,7 +2940,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None, step=None):
             self.runs.append((argv[0], image, isolation, timeout))
             assert stopped(False) is None and stopped(True) is None
             assert commit is not None and commit() is None
@@ -2860,7 +2954,11 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
     call_id = json.loads(result.record.read_text())["call_id"]
-    assert box.runs == [("nmap", "img-nmap", container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1), profile.load("scout", "nmap").timeout_seconds)]
+    hard = _hard()
+    isolation = container.Isolation(
+        "knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1, deadline=hard, until=hard + timedelta(seconds=120),
+    )
+    assert box.runs == [("nmap", "img-nmap", isolation, profile.load("scout", "nmap").timeout_seconds)]
 
 
 @needs_opa

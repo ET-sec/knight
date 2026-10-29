@@ -41,20 +41,105 @@ per target is keyed by the name a call gives (dispatch._key); this one is
 keyed by the address the call's guard opened, so two names for one address
 share it.
 
+The budget and the hard deadline. A call has CALL_BUDGET_SECONDS (180)
+from the moment its images are ready to its commit (`Deadline`, started by
+run.execute after the builds, which stay outside it). Each step before the
+commit waits for the smaller of its own limit and what is left (`step`):
+the lab name lookup's 60 seconds, and every docker command of a guard's
+start and its readiness loop (guard.start). A step that finds the budget
+spent raises BudgetSpent, and `check` refuses a commit whose budget is
+spent; both are class `infra_transient`, which no run credential counts,
+and the call can be run again. The commit therefore lands no later than
+the budget's end, so `hard_deadline` takes that end as the call's commit
+time: the hard deadline is the earlier of the budget's end plus the
+profile's timeout plus TOOL_GRACE_SECONDS (30), and the window end. It is
+known before the call's first container starts, so every container of the
+call, the lookup and both guards included, carries it as `knight.deadline`,
+and the commit records it in UTC as `deadline`. The tool's timeout is cut
+to the time left before it (container.capped, the cap at the window end).
+A tool's guard drops all traffic and exits GUARD_GRACE_SECONDS
+(120) after it, never past the window end (`guard_until`, guard.sh
+--until).
+
 `entry_data` builds the entry: the fields a start always held (`run_id`,
 `lane`, `tool`, `plan`, `daemon`), the call's `target` and the `address`
-its guard opened, a `claim` for a planned call and a `spend` for an
-approved one. Every reader reads both shapes for ever (decision.claims,
+its guard opened, the hard `deadline`, a `claim` for a planned call and a
+`spend` for an approved one. Every reader reads both shapes for ever (decision.claims,
 approval.spends), so an older chain keeps its meaning.
 """
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from knight import addresses, approval, audit, credential, decision, failure
+
+# The time from a call's images being ready to its commit, in seconds.
+CALL_BUDGET_SECONDS = 180
+# How long past the profile's timeout, counted from the budget's end, a call's hard deadline falls.
+TOOL_GRACE_SECONDS = 30
+# How long after its call's hard deadline a guard drops all traffic and exits.
+GUARD_GRACE_SECONDS = 120
+# The UTC form the hard deadline is recorded and labelled in (guard.call_labels writes the same).
+DEADLINE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+class BudgetSpent(Exception):
+    """The call spent its budget before its commit; Knight's own timing, so no run credential counts it."""
+
+    failure_class = failure.INFRA_TRANSIENT
+
+
+def budget_spent(seconds: float) -> str:
+    """Why a call that spent its `seconds` budget before its commit is refused."""
+    return f"the call spent its {seconds:g} second budget before its commit, so its tool did not start; it can be run again"
+
+
+class Deadline:
+    """A call's budget before its commit: CALL_BUDGET_SECONDS from when it is made, read on the monotonic clock.
+
+    `ends_at` is the same end on the wall clock (credential._now), the moment `hard_deadline` counts from.
+    """
+
+    def __init__(self) -> None:
+        self.seconds: float = CALL_BUDGET_SECONDS
+        self._ends = _monotonic() + self.seconds
+        self.ends_at = credential._now() + timedelta(seconds=self.seconds)
+
+    def left(self) -> float:
+        """The seconds left before the commit, never below 0."""
+        return max(0.0, self._ends - _monotonic())
+
+    def step(self, own: float) -> float:
+        """How long a step whose own limit is `own` may wait: the smaller of that and the time left. BudgetSpent once none is."""
+        left = self.left()
+        if left <= 0:
+            raise BudgetSpent(budget_spent(self.seconds))
+        return min(own, left)
+
+
+def _whole(moment: datetime) -> datetime:
+    """`moment` in UTC, cut to the second, the precision the label and the record carry."""
+    return moment.astimezone(UTC).replace(microsecond=0)
+
+
+def hard_deadline(budget: Deadline, timeout: int, window_end: datetime | None) -> datetime:
+    """The time by which the call's tool must be gone: the budget's end plus `timeout` and TOOL_GRACE_SECONDS, or the window end if earlier."""
+    hard = budget.ends_at + timedelta(seconds=timeout + TOOL_GRACE_SECONDS)
+    return _whole(hard if window_end is None else min(hard, window_end))
+
+
+def guard_until(latest: datetime, window_end: datetime | None) -> datetime:
+    """When a guard drops all traffic and exits: GUARD_GRACE_SECONDS after `latest`, or the window end if earlier."""
+    until = latest + timedelta(seconds=GUARD_GRACE_SECONDS)
+    return _whole(until if window_end is None else min(until, window_end))
 
 
 @dataclass
@@ -167,6 +252,7 @@ def check(
     approval_now: datetime | None = None,
     address: str | None = None,
     per_target: int = 1,
+    budget: Deadline | None = None,
 ) -> Verdict:
     """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
@@ -174,7 +260,8 @@ def check(
     the plan record a batch approval was signed against, or None. `halted`, `halts_seen`, `window_now` and
     `approval_now` are read by the caller under the chain's lock (`last_moment`); left out, as the read-only check
     before the call's first container leaves them, they refuse nothing. `address` is the address the call's guard
-    opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted.
+    opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted. `budget` is the
+    call's budget before its commit (`Deadline`), read last; one with nothing left refuses, as `infra_transient`.
     """
     late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
     if late is not None:
@@ -193,6 +280,10 @@ def check(
         if len(held_by) >= per_target:
             # Knight's own scheduling, never the target's doing, so no run credential counts it (failure.counted).
             return Verdict(busy(address, held_by, per_target), failure_class=failure.INFRA_TRANSIENT)
+    if budget is not None and budget.left() <= 0:
+        # Read last and under the lock, so a commit that waited on the lock past the budget's end is refused too, and
+        # the commit is never later than the moment the hard deadline counts from.
+        return Verdict(budget_spent(budget.seconds), failure_class=failure.INFRA_TRANSIENT)
     return Verdict(claim=claim)
 
 
@@ -205,12 +296,14 @@ def entry_data(
     claim: dict[str, Any] | None = None,
     spend: dict[str, Any] | None = None,
     call_id: str | None = None,
+    deadline: datetime | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
     `plan` is the plan reference with the plan record's entry, filled under the lock, or None for a call off any
     plan; `spend` is the approval's `nonce`, its `batch` nonce or None, and the `signer`. `call_id` is the id
     run.execute minted for this attempt, which its `call` entry, its run record and its containers' names carry too.
+    `deadline` is the call's hard deadline (`hard_deadline`), recorded in UTC as its containers' label carries it.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -222,6 +315,8 @@ def entry_data(
         "target": call["target"],
         "address": address,
     }
+    if deadline is not None:
+        data["deadline"] = deadline.astimezone(UTC).strftime(DEADLINE_FORMAT)
     if claim is not None:
         data["claim"] = claim
     if spend is not None:

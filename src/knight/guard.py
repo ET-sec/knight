@@ -29,6 +29,29 @@ the same `knight.call`, `knight.attempt` and `knight.deadline` labels as its
 container (call_labels), beside the run, engagement, lane and role labels,
 so every container of one call, guards included, is found by that call's id.
 
+A guard started for a call is also told when to give up (`until`, passed
+to guard.sh as `--until` and the epoch second): 120 seconds after the
+call's hard deadline for a tool's guard, never past the window end, and for
+a name lookup's guard 120 seconds after the latest its lookup can end. From
+ready until then the script reads the clock every five seconds; at that
+time it drops all traffic, as on a halt, and exits, and `--rm` removes it.
+A tool left running in its namespace by a harness that died, or by a kill
+its daemon did not confirm, so has no path out from that time on, whether
+or not anything removes it. That drop is the safety argument for releasing
+such a call's slot five minutes after its hard deadline
+while the in-image wrapper that would kill the tool itself is
+not built; tests/test_guard.py has the live test the release waits on. The
+deadline is read against the wall clock each time, so a sleep of the host
+does not stretch it, as it would one long relative sleep. A guard started
+for no call waits for good as before; an osint fetcher's guard is one until
+slice 1.7 commit 8 gives its call an id.
+
+Every docker command of a guard's start, the readiness loop included, waits
+for the smaller of its own limit and what is left of the call's budget
+before its commit, when the caller passes that budget's `step`
+(commit.Deadline). A budget that runs out while the guard comes up removes
+the guard before the error goes on.
+
 On a halt the harness tells every guard of the engagement, on every daemon
 the halt sweeps (audit.py) but knight-re, where no guard runs, to drop all
 traffic before it kills the containers, so packets stop even before the tool
@@ -46,6 +69,7 @@ import contextlib
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -120,6 +144,8 @@ def start(
     call_id: str | None = None,
     attempt: int | None = None,
     deadline: datetime | None = None,
+    until: datetime | None = None,
+    step: Callable[[float], float] | None = None,
 ) -> str:
     """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
 
@@ -128,8 +154,10 @@ def start(
     run on. With `resolve`, the guard is a name lookup's: `address` must be Docker's resolver, EMBEDDED_RESOLVER,
     with no port, and `network` an internal one, which the daemon is asked before the guard starts. `call_id`,
     `attempt` and `deadline` label the guard with the call it guards (call_labels); container.check_isolation has
-    checked their shape.
+    checked their shape. With `until` the guard drops all traffic and exits at that time (guard.sh --until), and
+    `step`, given a docker command's own limit, returns how long it may wait, raising once the call's budget is spent.
     """
+    limit = step or _own
     if resolve:
         if port is not None:
             raise GuardError("a resolve guard opens Docker's resolver alone and takes no port")
@@ -142,7 +170,7 @@ def start(
     if network == EGRESS_NETWORK and not network_ready:
         ensure_egress_network(daemon=daemon)
     if resolve:
-        _internal(network, daemon=daemon)
+        _internal(network, daemon=daemon, seconds=limit(START_SECONDS))
     argv = daemon.argv(
         "run", "-d", "--rm", "--log-driver", "none", "--name", name,
         "--label", f"knight.run={run_id}",
@@ -156,48 +184,57 @@ def start(
         "--read-only", "--tmpfs", "/run:rw,noexec,nosuid,size=1m",
         "--memory", "32m", "--pids-limit", "16",
         tag, *(["resolve"] if resolve else []), address, *([str(port)] if port is not None else []),
+        *(["--until", str(int(until.timestamp()))] if until is not None else []),
     )
+    seconds = limit(START_SECONDS)
     try:
-        proc = _docker(argv, env, "egress guard did not start", "docker run")
+        proc = _docker(argv, env, "egress guard did not start", "docker run", seconds)
         if proc.returncode != 0:
             raise GuardError(f"egress guard did not start: {proc.stderr.strip()}")
-        _ready(name, daemon=daemon, env=env)
-    except GuardError:
+        _ready(name, daemon=daemon, env=env, limit=limit)
+    except Exception:
         # A guard whose docker run timed out or failed may still have been created and started by the daemon, and
-        # one that never said ready may still run: either stands open to its address with no tool behind it.
+        # one that never said ready, or whose call's budget ran out while it came up, may still run: each stands open
+        # to its address with no tool behind it.
         with contextlib.suppress(GuardError, daemons.DaemonError):
             stop(name, daemon=daemon)
         raise
     return name
 
 
-def _ready(name: str, *, daemon: daemons.Daemon, env: dict[str, str]) -> None:
+def _own(seconds: float) -> float:
+    """A docker command's own limit, for a guard started with no call budget to take it from."""
+    return seconds
+
+
+def _ready(name: str, *, daemon: daemons.Daemon, env: dict[str, str], limit: Callable[[float], float] = _own) -> None:
     """Wait until `guard.sh ready` exits 0 in the guard; a GuardError when it exits first, never gets there, or its daemon stops answering.
 
     Only exit codes are read: the probe's, and the docker inspect that tells a guard still starting from one that is
     gone. No guard output is read, so no guard needs a container log. Each docker command here is bounded too:
     READY_SECONDS bounds only the loop between them, and the call has its claim and its start by now, so a daemon
-    that hangs on one must end the call with a record, not hold it.
+    that hangs on one must end the call with a record, not hold it. `limit` cuts the loop and each command to what is
+    left of the call's budget.
     """
     probe = daemon.argv("exec", name, "/bin/sh", "/usr/local/bin/guard.sh", "ready")
-    deadline = time.monotonic() + READY_SECONDS
+    deadline = time.monotonic() + limit(READY_SECONDS)
     while time.monotonic() < deadline:
-        if _docker(probe, env, "egress guard did not report ready", "docker exec", READY_PROBE_SECONDS).returncode == 0:
+        if _docker(probe, env, "egress guard did not report ready", "docker exec", limit(READY_PROBE_SECONDS)).returncode == 0:
             return
-        if _docker(daemon.argv("inspect", name), env, "egress guard did not report ready", "docker inspect", READY_SECONDS).returncode != 0:
+        if _docker(daemon.argv("inspect", name), env, "egress guard did not report ready", "docker inspect", limit(READY_SECONDS)).returncode != 0:
             raise GuardError("egress guard exited before its firewall was ready; container logs are off, so docs/maintenance.md says how to run the guard by hand")
         time.sleep(0.1)
     raise GuardError("egress guard did not report ready")
 
 
-def _internal(network: str, *, daemon: daemons.Daemon) -> None:
+def _internal(network: str, *, daemon: daemons.Daemon, seconds: float = START_SECONDS) -> None:
     """Refuse unless the daemon says `network` is internal, the one kind where its resolver forwards nothing from the host.
 
     Docker dials a server it read from the host's resolv.conf from its own namespace, past the guard, except on an
     internal network (Moby 25.0.5 and later, the CVE-2024-29018 fix). A forward to a server set with Docker's `dns`
     option leaves from the container's namespace even there, and the resolve guard's DROP policy stops it.
     """
-    proc = _docker(daemon.argv("network", "inspect", network, "--format", "{{.Internal}}"), daemon.env(), f"cannot tell whether {network!r} is an internal network", "docker network inspect")
+    proc = _docker(daemon.argv("network", "inspect", network, "--format", "{{.Internal}}"), daemon.env(), f"cannot tell whether {network!r} is an internal network", "docker network inspect", seconds)
     if proc.returncode != 0:
         lines = proc.stderr.strip().splitlines()
         raise GuardError(f"cannot tell whether {network!r} is an internal network: {parse.clean(lines[-1] if lines else '') or f'docker network inspect exited with {proc.returncode}'}")

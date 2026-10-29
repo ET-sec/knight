@@ -1,8 +1,10 @@
+import contextlib
 import os
 import re
 import shutil
 import subprocess
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -359,25 +361,44 @@ def _script(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+def _sleeps(tmp_path: Path) -> Path:
+    """Where _guard_sh's sleep stand-in writes each argument it was given, one line per sleep."""
+    return tmp_path / "sleeps.log"
+
+
 def _ready_file(tmp_path: Path) -> Path:
     """Where _guard_sh points guard.sh's ready file, through KNIGHT_GUARD_READY, in place of the guard's /run/knight-ready."""
     return tmp_path / "knight-ready"
 
 
-def _guard_sh(tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _guard_sh(tmp_path: Path, *args: str, clock: list[int] | None = None) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run guard/guard.sh with iptables, ip6tables and sleep standing in as scripts that log what they were told.
 
     No container, daemon or firewall is touched: the script's own choices of rules are what is read. Its ready file
     is _ready_file(tmp_path), and the iptables and ip6tables stand-ins exit 9 once that file exists, so a rule set
-    after the guard said it was ready fails the run.
+    after the guard said it was ready fails the run. Each sleep's argument goes to _sleeps(tmp_path).
+
+    With `clock`, a `date` stands in too and prints those values in turn, the last one from then on, for a guard
+    given --until; a rule set after the ready file is then logged with " after ready", as the drop at its deadline is.
     """
     log = tmp_path / "rules.log"
     ready = _ready_file(tmp_path)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
+    after = f'echo "$0 $* after ready" >> "{log}"; exit 0' if clock is not None else 'echo "$0 $* after the ready file" >&2; exit 9'
     for name in ("iptables", "ip6tables"):
-        _script(bin_dir / name, f'if [ -e "{ready}" ]; then echo "{name} $* after the ready file" >&2; exit 9; fi\necho "{name} $*" >> "{log}"\n')
-    _script(bin_dir / "sleep", "exit 0\n")
+        _script(bin_dir / name, f'if [ -e "{ready}" ]; then {after.replace("$0", name)}; fi\necho "{name} $*" >> "{log}"\n')
+    _script(bin_dir / "sleep", f'echo "$*" >> "{_sleeps(tmp_path)}"\nexit 0\n')
+    if clock is not None:
+        # Builtins only, as PATH holds nothing else: the count of earlier reads picks the value this one prints.
+        count = tmp_path / "date.count"
+        cases = "".join(f"  {i}) v={v} ;;\n" for i, v in enumerate(clock[:-1]))
+        _script(bin_dir / "date", (
+            f'if [ "$*" != "+%s" ]; then echo "date asked for $*" >&2; exit 3; fi\n'
+            f'n=0\nif [ -f "{count}" ]; then read -r n < "{count}"; fi\n'
+            f'case "$n" in\n{cases}  *) v={clock[-1]} ;;\nesac\n'
+            f'echo $((n + 1)) > "{count}"\necho "$v"\n'
+        ))
     env = {"PATH": str(bin_dir), "KNIGHT_GUARD_READY": str(ready)}
     proc = subprocess.run(["/bin/sh", str(GUARD_SH), *args], env=env, capture_output=True, text=True, timeout=30, check=False)
     return proc, log.read_text().splitlines() if log.exists() else []
@@ -474,6 +495,122 @@ def test_guard_sh_writes_its_ready_file_only_after_every_rule(tmp_path, args):
     assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
     assert _ready_file(tmp_path).is_file()
     assert any(" -A " in r for r in rules)
+
+
+# --- A guard given --until drops all traffic at its deadline and exits ----------------------
+# Each test below failed before its fix, except the pin marked as one.
+
+
+@pytest.mark.parametrize("args", [("172.18.0.2",), ("172.18.0.2", "3000"), ("resolve", "127.0.0.11")], ids=["address", "address-and-port", "resolve"])
+def test_guard_sh_drops_and_exits_at_its_deadline(tmp_path, args):
+    # After ready the guard slept for good, so a guard whose call had died kept its address open to whatever still ran
+    # in its namespace until something removed it. Given --until it reads the clock every five seconds, and once the
+    # deadline comes it drops all traffic as `drop` does and exits 0. A check against the clock keeps its time across
+    # a sleep of the Mac, which one long relative sleep does not.
+    proc, rules = _guard_sh(tmp_path, *args, "--until", "1000", clock=[990, 995, 1000])
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    dropped = [r.removesuffix(" after ready") for r in rules if r.endswith(" after ready")]
+    assert dropped == [f"{t} {rule}" for t in ("iptables", "ip6tables") for rule in ("-P OUTPUT DROP", "-P INPUT DROP", "-F")]
+    assert _sleeps(tmp_path).read_text().splitlines() == ["5", "5"]
+    assert _ready_file(tmp_path).is_file()
+
+
+@pytest.mark.parametrize("tail", [("--until",), ("--until", ""), ("--until", "soon"), ("--until", "-5"), ("--until", "1000", "more"), ("--later", "1000")])
+def test_guard_sh_refuses_a_deadline_it_cannot_read_before_any_rule(tmp_path, tail):
+    # A deadline the script cannot read, or a word after it, is refused before the first rule, so a guard told to
+    # drop at a time it misread never comes up for its tool.
+    proc, rules = _guard_sh(tmp_path, "172.18.0.2", "3000", *tail, clock=[990])
+    assert proc.returncode == 2 and "ready" not in proc.stdout
+    assert proc.stderr == "after the address and port a guard takes only --until and a whole number of seconds since 1970\n"
+    assert rules == []
+
+
+def test_guard_sh_without_a_deadline_still_waits_for_good(tmp_path):
+    # Pin: a guard given no --until, as an osint call once had none, waits as it did, and reads no clock.
+    proc, _ = _guard_sh(tmp_path, "172.18.0.2", "3000")
+    assert proc.returncode == 0 and proc.stdout == "ready\n", proc.stderr
+    assert _sleeps(tmp_path).read_text().splitlines() == ["2147483647"]
+
+
+def test_a_guard_given_a_deadline_passes_it_after_the_address_and_port(fake):
+    # guard.start had no way to tell the script when to drop. Given `until`, it passes --until and the epoch second,
+    # after the address and the port words, for a tool's guard and a name lookup's alike.
+    f = fake()
+    until = datetime(2026, 10, 29, 12, 30, 5, tzinfo=UTC)
+    call = {"call_id": "0123456789abcdef" * 2, "attempt": 1, "deadline": until}
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "web", port=3000, daemon=daemons.lanes(), until=until, **call)
+    guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "r", "r1", "lab-001", "web", resolve=True, daemon=daemons.lanes(), until=until, **call)
+    tool, lookup = [c for c in f.calls if dockerargv.sub(c) == "run"]
+    assert tool[-5:] == ["knight-guard:test", "172.18.0.2", "3000", "--until", "1793277005"]
+    assert lookup[-5:] == ["knight-guard:test", "resolve", "127.0.0.11", "--until", "1793277005"]
+
+
+def test_a_guards_docker_commands_wait_only_for_what_is_left_of_the_call_budget(fake, monkeypatch):
+    # Each docker command of a guard's start waited for its own limit, START_SECONDS or the readiness ones, however
+    # little of the call's budget was left. With `step` each waits for the smaller of its own limit and what is left,
+    # and a budget that runs out while the guard comes up removes the guard before the error goes on.
+    f = fake()
+    waited = []
+
+    def timed(cmd, **kwargs):
+        waited.append((dockerargv.sub(cmd), kwargs.get("timeout")))
+        return f(cmd, **kwargs)
+
+    monkeypatch.setattr(guard.subprocess, "run", timed)
+    guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "r", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes(), step=lambda own: min(own, 0.2))
+    assert waited == [("network", 0.2), ("run", 0.2), ("exec", 0.2)]
+
+    class Spent(Exception):
+        pass
+
+    asked = []
+
+    def step(own):
+        asked.append(own)
+        if len(asked) > 1:
+            raise Spent("the call's budget ran out")
+        return own
+
+    f.calls.clear()
+    with pytest.raises(Spent):
+        guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes(), step=step)
+    assert ["rm", "-f", "g"] in [dockerargv.args(c) for c in f.calls]
+
+
+@live
+def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut():
+    # Written for CI's lab job; the five minute release of a call whose kill was not confirmed waits on
+    # it (question 4). A tool behind a guard given --until a few seconds ahead reaches its address before the deadline
+    # and not after it, and the guard, its drop done, exits, leaving the tool's namespace with no rule but DROP. The
+    # tool here is the guard image's own busybox, which has the sleep and wget the test needs and nmap's image may not.
+    from knight import lab, run
+
+    lab.up()
+    eng = livelab.engagement("guard-until")
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", "knight-lab", "g", eng)
+    until = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=25)
+    name = guard.start(address, "knight-lab", f"knight-test-guard-until-{eng}", "g", eng, daemon=daemons.lanes(), until=until)
+    tool = f"knight-test-until-tool-{eng}"
+
+    def reach():
+        return livelab.docker("exec", tool, "wget", "-q", "-T", "5", "-O", "/dev/null", f"http://{address}:3000/").returncode
+
+    try:
+        held = livelab.docker(
+            "run", "-d", "--rm", "--name", tool, "--network", f"container:{name}", "--cap-drop", "ALL", "--user", "65534:65534",
+            "--read-only", "--entrypoint", "sleep", guard.image_tag(), "300",
+        )
+        assert held.returncode == 0, held.stderr
+        assert reach() == 0
+        while datetime.now(UTC) < until + timedelta(seconds=10):
+            time.sleep(1)
+        # The guard ran its drop and exited, and --rm took it away; the tool kept the namespace it shared.
+        assert livelab.ps("-q", "--filter", f"name=^{name}$") == []
+        assert reach() != 0
+    finally:
+        livelab.docker("rm", "-f", tool)
+        with contextlib.suppress(guard.GuardError):
+            guard.stop(name, daemon=daemons.lanes())
 
 
 # --- Every docker command a guard runs has a time limit ------------------------------

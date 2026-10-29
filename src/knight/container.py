@@ -131,6 +131,8 @@ class Isolation:
     `guard_image` is the guard image the call already made ready. `call_id` and `attempt` name the call the
     container belongs to and `deadline` the time its call must be over by, in the knight.call, knight.attempt and
     knight.deadline labels of the container and its guard (guard.call_labels); a spec with no call id carries none.
+    `until` is when the guard drops all traffic and exits (guard.sh --until): 120 seconds after the call's hard
+    deadline for a tool, or after the latest its name lookup can end, never past the window end (commit.guard_until).
     """
 
     network: str
@@ -144,6 +146,7 @@ class Isolation:
     call_id: str | None = None
     attempt: int | None = None
     deadline: datetime | None = None
+    until: datetime | None = None
 
 
 def check_isolation(isolation: Isolation) -> None:
@@ -152,12 +155,12 @@ def check_isolation(isolation: Isolation) -> None:
     A spec with no address would run its container on the open network. A resolve spec runs only on the lab
     network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is the one
     Knight looks names up on. It opens Docker's resolver and nothing else, with no port. A call id is 32 lowercase
-    hexadecimal digits with a whole attempt number from 1, and a deadline a time with its time zone; an attempt or a
-    deadline with no call id is refused, since every label of a call names the call.
+    hexadecimal digits with a whole attempt number from 1, and a deadline and a guard's `until` each a time with its
+    time zone; an attempt, a deadline or an `until` with no call id is refused, since every label of a call names the call.
     """
     if isolation.call_id is None:
-        if isolation.attempt is not None or isolation.deadline is not None:
-            raise RunError("an attempt or a deadline belongs to a call, and this spec names no call id")
+        if isolation.attempt is not None or isolation.deadline is not None or isolation.until is not None:
+            raise RunError("an attempt, a deadline or a guard's until belongs to a call, and this spec names no call id")
     else:
         if not isinstance(isolation.call_id, str) or not CALL_ID.fullmatch(isolation.call_id):
             raise RunError(f"call id {isolation.call_id!r} is not 32 lowercase hexadecimal digits")
@@ -169,6 +172,12 @@ def check_isolation(isolation: Isolation) -> None:
                 raise RunError(f"deadline {until} is not a time with its time zone")
         elif until is not None:
             raise RunError(f"deadline {until!r} is not a time with its time zone")
+        drop = isolation.until
+        if isinstance(drop, datetime):
+            if drop.utcoffset() is None:
+                raise RunError(f"guard until {drop} is not a time with its time zone")
+        elif drop is not None:
+            raise RunError(f"guard until {drop!r} is not a time with its time zone")
     if isolation.allowed is None:
         raise RunError("the isolation spec names no address for its guard, and Knight runs no container on an open network")
     if isolation.mode not in MODES:
@@ -269,6 +278,7 @@ class Backend(Protocol):
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
+        step: Callable[[float], float] | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own.
 
@@ -280,13 +290,16 @@ class Backend(Protocol):
         tool that finished returns its output, with `unstopped` set and `cleanup` naming why when its guard's removal
         was not confirmed. `ran`, when
         given, is called as soon as the tool container is done, whatever came of it, while the guard is still up.
-        `deadline`, the engagement window's end, cuts `timeout` to the seconds left on `clock` (the wall clock when
+        `deadline`, the time the tool must be gone by (run.execute passes the call's hard deadline, never past the
+        window end: commit.hard_deadline), cuts `timeout` to the seconds left on `clock` (the wall clock when
         None), measured once the guard is up and just before the tool starts; once it has passed the tool never
         starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
         the stop asked again and the window found open, just before the tool starts, and never after a stop: it
         writes the call's commit (run.py) and returns None, or why the call may not start, which stops it as a stop
         does, its guard removed. After a commit that returns None the stop is asked once more, and a stop then
-        keeps the tool from starting as any stop does.
+        keeps the tool from starting as any stop does. `step`, the call's budget before its commit (commit.Deadline.step),
+        cuts each docker command of the guard's start to what is left of it, and raises commit.BudgetSpent once
+        nothing is, the guard removed.
         """
         ...
 
@@ -537,6 +550,7 @@ class Docker:
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
         commit: Callable[[], str | None] | None = None,
+        step: Callable[[float], float] | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation)
@@ -548,7 +562,7 @@ class Docker:
         guard.start(
             isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
             port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
-            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
+            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline, until=isolation.until, step=step,
         )
         why: str | None = None
         closed = window_cut = False

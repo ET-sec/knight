@@ -117,7 +117,7 @@ import secrets
 import shlex
 import subprocess
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from collections.abc import Callable
 from typing import Any
@@ -136,6 +136,8 @@ GATED_CLASSES = {"exploit", "capture"}
 FAILURES = ("tool_exit", "parser", "docker", "output_cap", "knight_timeout", "harness")
 # docker run's own exit codes: the daemon failed (125), or the command could not be run (126) or found (127).
 DOCKER_EXITS = (125, 126, 127)
+# How long a lab name lookup's list scan may take, cut to what is left of the call's budget (commit.Deadline).
+LOOKUP_SECONDS = 60
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
 
 
@@ -505,6 +507,9 @@ def resolve(
     name: str | None = None,
     call_id: str | None = None,
     attempt: int | None = None,
+    budget: commit.Deadline | None = None,
+    deadline: datetime | None = None,
+    window_end: datetime | None = None,
 ) -> str:
     """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
@@ -515,7 +520,11 @@ def resolve(
     `call_id` and `attempt` name the call the lookup belongs to: its container is knight-<call id>-<attempt>-resolve
     unless `name` says otherwise, and both it and its guard carry them as labels. A stop raises RunError with its
     reason, or container.UnstoppedError with `ran` False when the guard may not have been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
-    with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError. A name off the lab raises RunError
+    with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError.
+    `budget` is the call's budget before its commit (commit.Deadline): the lookup waits for the smaller of its own
+    LOOKUP_SECONDS and what is left, its guard's start too, and commit.BudgetSpent is raised once nothing is left.
+    With a budget its guard drops all traffic and exits GUARD_GRACE_SECONDS after the latest the lookup can end, never
+    past `window_end` (commit.guard_until), and `deadline`, the call's hard deadline, labels both containers. A name off the lab raises RunError
     before any container: execute() looks such a name up over DNS over HTTPS before the claim
     (authorize.Prover.target_address), and no container ever does.
     """
@@ -530,10 +539,16 @@ def resolve(
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
     # one, the backend makes it ready on the daemon the lookup runs on.
     image = image or box.image(prof, engagement)
+    timeout, until = LOOKUP_SECONDS, None
+    if budget is not None:
+        # Whole seconds, at least one: what the budget leaves for the list scan, measured before its guard starts.
+        timeout = max(1, int(budget.step(LOOKUP_SECONDS)))
+        until = commit.guard_until(budget.ends_at + timedelta(seconds=timeout), window_end)
     isolation = container.Isolation(
         network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE, call_id=call_id, attempt=attempt,
+        deadline=deadline, until=until,
     )
-    outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=60, stopped=stopped)
+    outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=timeout, stopped=stopped, step=budget.step if budget is not None else None)
     if outcome.stopped and outcome.unstopped:
         raise container.UnstoppedError(outcome.stopped, ran=False)
     if outcome.stopped:
@@ -818,6 +833,14 @@ def execute(
         extra["image"] = image
         if resolve_image:
             extra["resolve_image"] = resolve_image
+        # The call's budget before its commit starts now, the builds done: every step from here to the commit waits
+        # for the smaller of its own limit and what is left (commit.Deadline). The hard deadline counts from the
+        # budget's end, the latest the commit can land, so it is known before the first container and labels them all.
+        budget = commit.Deadline()
+        window_end = credential.window_end(verified_scope)
+        hard = commit.hard_deadline(budget, prof.timeout_seconds, window_end)
+        # Whether the hard deadline is the window end, so a tool cut or never started there was stopped by the window.
+        window_bound = window_end is not None and hard >= window_end
         try:
             # Once per call, after a build that can take minutes and before any claim or spend, so the daemon the
             # record, the chain and the claim name is the one the call's containers then run on.
@@ -922,7 +945,7 @@ def execute(
                 may_run[:] = [lookup, f"{lookup}-guard"]
                 address = resolve(
                     prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image,
-                    stopped=stopped, name=lookup, call_id=call_id, attempt=attempt,
+                    stopped=stopped, name=lookup, call_id=call_id, attempt=attempt, budget=budget, deadline=hard, window_end=window_end,
                 )
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
@@ -944,8 +967,9 @@ def execute(
             if not exc.ran:
                 return refuse([str(exc)], failure.INFRA_TRANSIENT)
             return failed_run(exc, template)
-        except (RunError, guard.GuardError, daemons.DaemonError) as exc:
-            # A stop the lookup asked about refuses as that stop; anything else is the guard or the daemon failing.
+        except (RunError, guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
+            # A stop the lookup asked about refuses as that stop; anything else is the guard or the daemon failing, or
+            # the call's budget running out before its commit.
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
@@ -990,7 +1014,7 @@ def execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
-                    address=address, per_target=per_target,
+                    address=address, per_target=per_target, budget=budget,
                 )
                 if verdict.reason is not None:
                     if verdict.failure_class is not None:
@@ -1001,7 +1025,7 @@ def execute(
                     return verdict.reason
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
-                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id))
+                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard))
                 return None
 
             try:
@@ -1028,6 +1052,7 @@ def execute(
         egress = {"network": network, "allowed": address, "port": egress_port}
         isolation = container.Isolation(
             network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
+            deadline=hard, until=commit.guard_until(hard, window_end),
         )
         tool_name = f"knight-{call_id}-{attempt}"
         may_run[:] = [tool_name, f"{tool_name}-guard"]
@@ -1041,12 +1066,15 @@ def execute(
             result.record = write_record(result, extra)
             return result
 
-        # No tool runs past the window: box.run cuts the profile's timeout to the seconds left before the window ends,
-        # measured once the guard is up, and starts no tool once it has ended.
-        deadline = credential.window_end(verified_scope)
+        # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
+        # the seconds left before it, measured once the guard is up, and starts no tool once it has passed. The guard's
+        # docker commands wait only for what is left of the budget.
         try:
-            outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=deadline, clock=lambda: credential._now(), commit=commit_call)
-        except (guard.GuardError, daemons.DaemonError) as exc:
+            outcome = box.run(
+                prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=hard, clock=lambda: credential._now(),
+                commit=commit_call, step=budget.step,
+            )
+        except (guard.GuardError, daemons.DaemonError, commit.BudgetSpent) as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
         except RunError as exc:
             extra["egress"] = egress
@@ -1054,8 +1082,9 @@ def execute(
             if unstopped:
                 # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
                 extra["unstopped"] = True
-            if exc.window_cut:
-                # The tool ran into the window end and was killed there: the window stopped it, as a halt would.
+            if exc.window_cut and window_bound:
+                # The tool ran into the window end and was killed there: the window stopped it, as a halt would. A cut at
+                # a hard deadline before the window end is the tool's own timeout, as the profile's would be.
                 extra["cause"] = credential.WINDOW_CLOSED
                 ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
                 return halt(f"{ended}: {exc}" if unstopped else f"{ended}; this call's container was killed", failure.POLICY, None)
@@ -1069,6 +1098,10 @@ def execute(
         extra["cleanup"] = outcome.cleanup
     if outcome.guarded:
         extra["egress"] = egress
+    if outcome.closed and not window_bound:
+        # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
+        # of the host) can do: Knight's own timing, so the call can be run again.
+        return refuse([f"the call's hard deadline {hard.strftime(commit.DEADLINE_FORMAT)} passed before its tool started"], failure.INFRA_TRANSIENT)
     if outcome.closed:
         # The guard came up after the window ended, so the tool never started: the window stopped the call.
         extra["cause"] = credential.WINDOW_CLOSED

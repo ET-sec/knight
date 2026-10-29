@@ -1,5 +1,5 @@
 {
- "chain": "{\"data\": {\"address\": \"172.18.0.2\", \"call_id\": \"00000000000000000000000000000000\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"lane\": \"scout\", \"plan\": null, \"run_id\": \"p1\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"ae3659029e229e25a0393926f1737bc7a73decd34169726ce21d8110ba0c1a62\", \"kind\": \"call_started\", \"prev\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"seq\": 0, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000000\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": \"9161c4ef3a77bf3e11436e476c3a856d63d24a959e7cd3a98053fcc982ae3ca8\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [], \"record\": \"20261016T120000123456Z-nmap-done.json\", \"record_sha256\": \"621b67a9204a40c787828ea04d2f771261097394cc4abecddb19278c84e1cae2\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p1\", \"run_stopped\": false, \"start_entry\": 0, \"status\": \"done\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"5cda055d3cdd3cdadbab58fe37ea5ee60108a9c327088f074623203d44a4b361\", \"kind\": \"call\", \"prev\": \"ae3659029e229e25a0393926f1737bc7a73decd34169726ce21d8110ba0c1a62\", \"seq\": 1, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"address\": \"172.18.0.2\", \"call_id\": \"00000000000000000000000000000001\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"lane\": \"scout\", \"plan\": null, \"run_id\": \"p2\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"10b84ecef54463cc6cd6cbe5ce881b9a97edd190a681e000f5b6a4e3930b17d9\", \"kind\": \"call_started\", \"prev\": \"5cda055d3cdd3cdadbab58fe37ea5ee60108a9c327088f074623203d44a4b361\", \"seq\": 2, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000001\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": null, \"failure_class\": \"tool\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [\"tool did not finish in 1800 seconds and was killed\"], \"record\": \"20261016T120000123456Z-nmap-failed.json\", \"record_sha256\": \"9124999fa7ccd718ff639859867b478d01c7a5b7a6d9969708bc33345a7ec613\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p2\", \"run_stopped\": false, \"start_entry\": 2, \"status\": \"failed\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"3c33b78fb3448906bf934bbf49b42fe8d64571c7d0e82376c9e2ae2dea375c38\", \"kind\": \"call\", \"prev\": \"10b84ecef54463cc6cd6cbe5ce881b9a97edd190a681e000f5b6a4e3930b17d9\", \"seq\": 3, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"by\": \"tester\", \"containers_killed\": [], \"daemons\": [{\"error\": null, \"guards_dropped\": [], \"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"killed\": [], \"name\": \"test\", \"reached\": true}], \"engagement\": \"lab-001\", \"guards_dropped\": [], \"halted\": true, \"reason\": \"drill\", \"time\": \"2026-10-16T12:00:00.123456Z\"}, \"engagement\": \"lab-001\", \"hash\": \"7cd4eeb6222c32bce29660c6ca4d7f359f082c5ac07d7fd90e44cf35fcb6b4c5\", \"kind\": \"halt\", \"prev\": \"3c33b78fb3448906bf934bbf49b42fe8d64571c7d0e82376c9e2ae2dea375c38\", \"seq\": 4, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000002\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": null, \"failure_class\": \"policy\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [\"engagement halted by kill switch before the tool started\"], \"record\": \"20261016T120000123456Z-nmap-refused.json\", \"record_sha256\": \"cb09216ed5d0c7fa93536bbbc5d23095e74212cffff6d91682268ea2fe3e77ca\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p3\", \"run_stopped\": false, \"start_entry\": null, \"status\": \"refused\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"50ab5cd8a397f1b1df8a6d05843e8d836576d2ac3e2c30ea0c78237645e45266\", \"kind\": \"call\", \"prev\": \"7cd4eeb6222c32bce29660c6ca4d7f359f082c5ac07d7fd90e44cf35fcb6b4c5\", \"seq\": 5, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n",
+ "chain": "{\"data\": {\"address\": \"172.18.0.2\", \"call_id\": \"00000000000000000000000000000000\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"deadline\": \"2026-10-16T12:33:30Z\", \"lane\": \"scout\", \"plan\": null, \"run_id\": \"p1\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"0d54faa9eecf148cd279ee6d40b1d32882959cd49fb4ac16ff9c20265722fa3e\", \"kind\": \"call_started\", \"prev\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"seq\": 0, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000000\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": \"9161c4ef3a77bf3e11436e476c3a856d63d24a959e7cd3a98053fcc982ae3ca8\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [], \"record\": \"20261016T120000123456Z-nmap-done.json\", \"record_sha256\": \"621b67a9204a40c787828ea04d2f771261097394cc4abecddb19278c84e1cae2\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p1\", \"run_stopped\": false, \"start_entry\": 0, \"status\": \"done\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"0737fdb3e6f4f5c4e8f9d55c0bc00ac5ef1bb655959e74c24fca91c63b362079\", \"kind\": \"call\", \"prev\": \"0d54faa9eecf148cd279ee6d40b1d32882959cd49fb4ac16ff9c20265722fa3e\", \"seq\": 1, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"address\": \"172.18.0.2\", \"call_id\": \"00000000000000000000000000000001\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"deadline\": \"2026-10-16T12:33:30Z\", \"lane\": \"scout\", \"plan\": null, \"run_id\": \"p2\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"a5d8d7407f549b3f09ab4971d32cd574ab56c393da7d59023a6b0659f46e5eb2\", \"kind\": \"call_started\", \"prev\": \"0737fdb3e6f4f5c4e8f9d55c0bc00ac5ef1bb655959e74c24fca91c63b362079\", \"seq\": 2, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000001\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": null, \"failure_class\": \"tool\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [\"tool did not finish in 1800 seconds and was killed\"], \"record\": \"20261016T120000123456Z-nmap-failed.json\", \"record_sha256\": \"9124999fa7ccd718ff639859867b478d01c7a5b7a6d9969708bc33345a7ec613\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p2\", \"run_stopped\": false, \"start_entry\": 2, \"status\": \"failed\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"d2187f47bcd3b9fc95cfd1ae01ac8d494878ec8d333574db60e467af94f71c9c\", \"kind\": \"call\", \"prev\": \"a5d8d7407f549b3f09ab4971d32cd574ab56c393da7d59023a6b0659f46e5eb2\", \"seq\": 3, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"by\": \"tester\", \"containers_killed\": [], \"daemons\": [{\"error\": null, \"guards_dropped\": [], \"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"killed\": [], \"name\": \"test\", \"reached\": true}], \"engagement\": \"lab-001\", \"guards_dropped\": [], \"halted\": true, \"reason\": \"drill\", \"time\": \"2026-10-16T12:00:00.123456Z\"}, \"engagement\": \"lab-001\", \"hash\": \"057db2055d8825c820091b4dea4a1b83ab411ab58cc04e2c0d40cbe97572d6dd\", \"kind\": \"halt\", \"prev\": \"d2187f47bcd3b9fc95cfd1ae01ac8d494878ec8d333574db60e467af94f71c9c\", \"seq\": 4, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"approval_basis\": \"none\", \"args_sha256\": \"5bc8262866e399acffdb4f5db99e26ac39ad2fa1f4e6f13308000f9735ea2d31\", \"call_id\": \"00000000000000000000000000000002\", \"claim_refused\": false, \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"decoy\": false, \"evidence_sha256\": null, \"failure_class\": \"policy\", \"lane\": \"scout\", \"lane_stopped\": false, \"plan\": null, \"profile\": null, \"reasons\": [\"engagement halted by kill switch before the tool started\"], \"record\": \"20261016T120000123456Z-nmap-refused.json\", \"record_sha256\": \"cb09216ed5d0c7fa93536bbbc5d23095e74212cffff6d91682268ea2fe3e77ca\", \"resolved_address\": \"172.18.0.2\", \"rootful_override\": false, \"run_id\": \"p3\", \"run_stopped\": false, \"start_entry\": null, \"status\": \"refused\", \"target\": \"juice-shop.lab.test\", \"tool\": \"nmap\"}, \"engagement\": \"lab-001\", \"hash\": \"e4a1c785d274f52f3fe42198baa502df4cdb4e7f5e020ba96efc16a19f317e89\", \"kind\": \"call\", \"prev\": \"057db2055d8825c820091b4dea4a1b83ab411ab58cc04e2c0d40cbe97572d6dd\", \"seq\": 5, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n",
  "docker": [
   [
    "/usr/bin/docker",
@@ -22,7 +22,7 @@
    "--label",
    "knight.attempt=1",
    "--label",
-   "knight.deadline=",
+   "knight.deadline=2026-10-16T12:33:30Z",
    "--network",
    "container:knight-00000000000000000000000000000000-1-resolve-guard",
    "--cap-drop",
@@ -70,7 +70,7 @@
    "--label",
    "knight.attempt=1",
    "--label",
-   "knight.deadline=",
+   "knight.deadline=2026-10-16T12:33:30Z",
    "--network",
    "container:knight-00000000000000000000000000000000-1-guard",
    "--cap-drop",
@@ -125,7 +125,7 @@
    "--label",
    "knight.attempt=1",
    "--label",
-   "knight.deadline=",
+   "knight.deadline=2026-10-16T12:33:30Z",
    "--network",
    "container:knight-00000000000000000000000000000001-1-resolve-guard",
    "--cap-drop",
@@ -173,7 +173,7 @@
    "--label",
    "knight.attempt=1",
    "--label",
-   "knight.deadline=",
+   "knight.deadline=2026-10-16T12:33:30Z",
    "--network",
    "container:knight-00000000000000000000000000000001-1-guard",
    "--cap-drop",
@@ -235,7 +235,7 @@
    "--label",
    "knight.attempt=1",
    "--label",
-   "knight.deadline=",
+   "knight.deadline=2026-10-16T12:33:30Z",
    "--network",
    "container:knight-00000000000000000000000000000002-1-resolve-guard",
    "--cap-drop",
@@ -311,14 +311,15 @@
     "address": "127.0.0.11",
     "attempt": 1,
     "call_id": "00000000000000000000000000000000",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000000-1-resolve-guard",
     "network": "knight-lab",
     "port": null,
     "resolve": true,
-    "run_id": "p1"
+    "run_id": "p1",
+    "until": "2026-10-16T12:06:00+00:00"
    }
   },
   {
@@ -329,13 +330,14 @@
     "address": "172.18.0.2",
     "attempt": 1,
     "call_id": "00000000000000000000000000000000",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000000-1-guard",
     "network": "knight-lab",
     "port": null,
-    "run_id": "p1"
+    "run_id": "p1",
+    "until": "2026-10-16T12:35:30+00:00"
    }
   },
   {
@@ -346,14 +348,15 @@
     "address": "127.0.0.11",
     "attempt": 1,
     "call_id": "00000000000000000000000000000001",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000001-1-resolve-guard",
     "network": "knight-lab",
     "port": null,
     "resolve": true,
-    "run_id": "p2"
+    "run_id": "p2",
+    "until": "2026-10-16T12:06:00+00:00"
    }
   },
   {
@@ -364,13 +367,14 @@
     "address": "172.18.0.2",
     "attempt": 1,
     "call_id": "00000000000000000000000000000001",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000001-1-guard",
     "network": "knight-lab",
     "port": null,
-    "run_id": "p2"
+    "run_id": "p2",
+    "until": "2026-10-16T12:35:30+00:00"
    }
   },
   {
@@ -381,14 +385,15 @@
     "address": "127.0.0.11",
     "attempt": 1,
     "call_id": "00000000000000000000000000000002",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000002-1-resolve-guard",
     "network": "knight-lab",
     "port": null,
     "resolve": true,
-    "run_id": "p3"
+    "run_id": "p3",
+    "until": "2026-10-16T12:06:00+00:00"
    }
   },
   {
@@ -399,13 +404,14 @@
     "address": "172.18.0.2",
     "attempt": 1,
     "call_id": "00000000000000000000000000000002",
-    "deadline": null,
+    "deadline": "2026-10-16T12:33:30+00:00",
     "engagement": "lab-001",
     "lane": "scout",
     "name": "knight-00000000000000000000000000000002-1-guard",
     "network": "knight-lab",
     "port": null,
-    "run_id": "p3"
+    "run_id": "p3",
+    "until": "2026-10-16T12:35:30+00:00"
    }
   },
   {
