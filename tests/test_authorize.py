@@ -24,6 +24,7 @@ import dns.rdatatype
 import dns.rrset
 import pytest
 import yaml
+from opabin import needs_opa
 
 import fakebackend
 import fakedns as f
@@ -32,7 +33,6 @@ from fakedns import R1, R2, World
 from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, scope
 
 LABEL = "engagementlabel0123"
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 needs_ssh_keygen = pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
 
 

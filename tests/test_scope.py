@@ -6,11 +6,11 @@ from pathlib import Path
 import gitrepo
 import pytest
 import yaml
+from opabin import needs_opa
 
-from knight import cli, gate, scope
+from knight import cli, gate, opa, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 
 @pytest.fixture
@@ -130,9 +130,9 @@ def opa_the_old_way(root, call, verified):
     (root.parent / "scope.json").write_text(json.dumps({"scope": verified}))
     (root.parent / "input.json").write_text(json.dumps(call))
     proc = subprocess.run(
-        [shutil.which("opa"), "eval", "--format", "json", "-d", str(root / "policy" / "gate.rego"), "-d", str(root / "catalog"),
-         "-d", str(root.parent / "scope.json"), "-i", str(root.parent / "input.json"), "data.knight.gate"],
-        capture_output=True, text=True, timeout=30, check=True)
+        opa.argv("eval", "--format", "json", "-d", str(root / "policy" / "gate.rego"), "-d", str(root / "catalog"),
+                 "-d", str(root.parent / "scope.json"), "-i", str(root.parent / "input.json"), "data.knight.gate"),
+        capture_output=True, text=True, timeout=30, check=True, env={})
     return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
 
 

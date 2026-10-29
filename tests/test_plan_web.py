@@ -6,14 +6,13 @@ changes in the plan is that its origin is not crawled again.
 """
 
 import json
-import shutil
 
 import pytest
+from opabin import needs_opa
 
 from knight import audit, cli, decision, plan, profile, run
 from test_plan import CRAWL, TARGET, crawled, home, keys, listed, scan, signed, sweep  # noqa: F401 - fixtures
 
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 
 def service(port: int, name: str = "http", method: str = "probed", state: str = "open", extra: str = "") -> str:
@@ -35,6 +34,7 @@ def made(tmp_path, keys, **changes):
 # --- the rule ----------------------------------------------------------------------
 
 
+@needs_opa
 def test_the_lab_scan_plans_a_crawl_of_juice_shop(home, tmp_path, keys):
     scan("top100")
     doc = made(tmp_path, keys)
@@ -46,6 +46,7 @@ def test_the_lab_scan_plans_a_crawl_of_juice_shop(home, tmp_path, keys):
     assert c["priority"] == "0.333334" and c["cost"] == plan.load_weights()["cost"]["web/scrapling/http"] == 4
 
 
+@needs_opa
 def test_tls_names_plan_an_https_crawl(home, tmp_path, keys):
     scan("top1000", output=nmap(service(443, "http", extra=' tunnel="ssl"'), service(8443, "https-alt"), service(9443, "https")))
     assert crawls(made(tmp_path, keys)) == [
@@ -55,6 +56,7 @@ def test_tls_names_plan_an_https_crawl(home, tmp_path, keys):
     ]
 
 
+@needs_opa
 def test_every_http_name_nmap_uses_is_read_and_nothing_else(home, tmp_path, keys):
     ports = [service(80, "http"), service(8000, "http-alt"), service(3128, "http-proxy"), service(22, "ssh"), service(5432, "postgresql"), service(8081, "http-mgmt")]
     scan("top1000", output=nmap(*ports))
@@ -71,11 +73,13 @@ def test_every_http_name_nmap_uses_is_read_and_nothing_else(home, tmp_path, keys
         '<port protocol="tcp" portid="80"><state state="open"/></port>',  # no service at all
     ],
 )
+@needs_opa
 def test_a_guessed_closed_udp_or_unnamed_port_is_not_crawled(home, tmp_path, keys, port):
     scan("top1000", output=nmap(port))
     assert crawls(made(tmp_path, keys)) == []
 
 
+@needs_opa
 def test_a_finished_crawl_of_the_origin_is_not_planned_again(home, tmp_path, keys):
     scan("top1000")
     assert crawls(made(tmp_path, keys)) == [(CRAWL, {"scheme": "http", "port": 3000, "max_pages": 50})]
@@ -84,12 +88,14 @@ def test_a_finished_crawl_of_the_origin_is_not_planned_again(home, tmp_path, key
     assert made(tmp_path, keys)["candidates"] == []
 
 
+@needs_opa
 def test_a_crawl_with_the_profiles_defaults_counts_for_port_80(home, tmp_path, keys):
     scan("top1000", output=nmap(service(80), service(8080)))
     crawled(inputs={})
     assert [i["port"] for _, i in crawls(made(tmp_path, keys))] == [8080]
 
 
+@needs_opa
 def test_another_scheme_or_port_or_target_does_not_count_as_the_crawl(home, tmp_path, keys):
     scan("top1000")
     crawled(scheme="https", port=3000)
@@ -99,6 +105,7 @@ def test_another_scheme_or_port_or_target_does_not_count_as_the_crawl(home, tmp_
 
 
 @pytest.mark.parametrize("status", ["failed", "refused", "halted"])
+@needs_opa
 def test_a_crawl_that_did_not_finish_is_planned_again(home, tmp_path, keys, status):
     scan("top1000")
     call = {"engagement": "lab-001", "run_id": "rc", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 3000, "max_pages": 50}}
@@ -106,12 +113,14 @@ def test_a_crawl_that_did_not_finish_is_planned_again(home, tmp_path, keys, stat
     assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]
 
 
+@needs_opa
 def test_one_port_on_two_addresses_is_one_origin(home, tmp_path, keys):
     scan("top1000", output=nmap(service(80), address="172.18.0.2"))
     scan("top1000", output=nmap(service(80), address="172.18.0.3"), run_id="r2")
     assert [k for k, _ in crawls(made(tmp_path, keys))] == [f"web/scrapling/http/{TARGET}/80"]
 
 
+@needs_opa
 def test_crawls_rank_after_a_cheaper_sweep_then_by_key_text(home, tmp_path, keys):
     sweep("top100", ports=(80, 443, 8080))
     listed([80, 443, 8080], output=nmap(service(8080), service(80), service(443, "http", extra=' tunnel="ssl"')))
@@ -146,6 +155,7 @@ def test_the_rules_planned_crawl_is_what_the_fetch_profile_accepts():
     assert {f"web/scrapling/{s}" for s in p.data["inputs"]["scheme"]["values"]} <= set(plan.load_weights()["cost"])
 
 
+@needs_opa
 def test_page_text_never_changes_a_candidate(home, tmp_path, keys):
     scan("top1000", output=nmap(service(80), service(8080)))
     data = (
@@ -241,12 +251,14 @@ def failed_crawl(port: int = 3000, run_id: str = "rf", scheme: str = "http", fai
     run.write_record(run.Result(status="failed", call=call, reasons=["tool exited with 137"]), {"failure": failure})
 
 
+@needs_opa
 def test_a_crawl_that_failed_once_is_planned_again(home, tmp_path, keys):
     scan("top1000")
     failed_crawl()
     assert [k for k, _ in crawls(made(tmp_path, keys))] == [CRAWL]
 
 
+@needs_opa
 def test_a_crawl_that_failed_twice_is_not_planned_again_and_the_plan_says_why(home, tmp_path, keys):
     scan("top1000", output=nmap(service(80), service(3000)))
     failed_crawl()
@@ -262,6 +274,7 @@ def test_a_crawl_that_failed_twice_is_not_planned_again_and_the_plan_says_why(ho
     assert [k for k, _ in crawls(made(tmp_path, keys))] == [f"web/scrapling/http/{TARGET}/80"]
 
 
+@needs_opa
 def test_a_crawl_that_finishes_after_failing_is_done(home, tmp_path, keys):
     scan("top1000")
     failed_crawl()
@@ -271,6 +284,7 @@ def test_a_crawl_that_finishes_after_failing_is_done(home, tmp_path, keys):
     assert crawls(doc) == [] and not [s for s in doc["skipped"] if "failed" in s["why"]]
 
 
+@needs_opa
 def test_at_most_sixteen_crawls_of_one_target_per_plan_and_the_rest_wait(home, tmp_path, keys):
     scan("top1000", output=nmap(*[service(p) for p in range(8000, 8040)]))
     doc = made(tmp_path, keys)
@@ -283,6 +297,7 @@ def test_at_most_sixteen_crawls_of_one_target_per_plan_and_the_rest_wait(home, t
     assert [i["port"] for _, i in crawls(made(tmp_path, keys))] == list(range(8016, 8032))
 
 
+@needs_opa
 def test_failed_crawls_are_checked_against_the_chain(home, tmp_path, keys):
     scan("top1000")
     failed_crawl()
@@ -300,6 +315,7 @@ def test_failed_crawls_are_checked_against_the_chain(home, tmp_path, keys):
 
 
 
+@needs_opa
 def test_the_skipped_note_names_both_kinds_that_counted(home, tmp_path, keys):
     scan("top1000")
     failed_crawl(failure="parser")
@@ -308,6 +324,7 @@ def test_the_skipped_note_names_both_kinds_that_counted(home, tmp_path, keys):
     assert {"entry": TARGET, "why": why} in made(tmp_path, keys)["skipped"]
 
 
+@needs_opa
 def test_knights_own_failures_never_stop_an_origin(home, tmp_path, keys):
     scan("top1000")
     for n, failure in enumerate(["docker", "output_cap", "knight_timeout", "harness"]):

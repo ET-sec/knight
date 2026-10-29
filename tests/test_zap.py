@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
+from opabin import needs_opa
 
 from knight import audit, cli, daemons, findings, gate, parse, profile, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
@@ -24,7 +25,6 @@ FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 # A synthetic report whose session values are canaries (LOOT-01); no value in it is a real secret.
 SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
 CANARIES = ("KNIGHTCANARYSESSION0001", "KNIGHTCANARYSESSION0002", "KNIGHTCANARYSESSION0003", "KNIGHTCANARYBEARER0004", "KNIGHTCANARYSESSION0005", "KNIGHTCANARYSESSION0006")
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",

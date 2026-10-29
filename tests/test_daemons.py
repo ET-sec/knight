@@ -26,6 +26,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from opabin import needs_opa
 
 import dockerargv
 from knight import audit, cli, confine, container, daemons, doctor, images, lab, osint, run, scope, tools
@@ -33,7 +34,6 @@ from knight import audit, cli, confine, container, daemons, doctor, images, lab,
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 HOST = "unix:///knight-test/docker.sock"
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 REAL_RUN = subprocess.run
 REAL_POPEN = subprocess.Popen
 REAL_WHICH = shutil.which

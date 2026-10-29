@@ -30,7 +30,6 @@ import copy
 import hashlib
 import json
 import random
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +37,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+from knight import opa
 
 SEED = 20261026
 CASES = 5000
@@ -715,17 +716,14 @@ def disagreement_cases() -> list[dict[str, Any]]:
 
 def answer(gate_file: Path, catalog_dir: Path, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """allow, deny and stop_lane for each case from the given gate and catalog, through RECORD_WRAPPER."""
-    opa = shutil.which("opa")
-    if opa is None:
-        raise RuntimeError("opa is not installed")
     with tempfile.TemporaryDirectory() as tmp:
         wrapper = Path(tmp) / "record.rego"
         wrapper.write_text(RECORD_WRAPPER, encoding="utf-8")
         data = Path(tmp) / "input.json"
         data.write_text(json.dumps({"cases": cases}), encoding="utf-8")
         proc = subprocess.run(
-            [opa, "eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(wrapper), "-i", str(data), "data.knight.record.verdicts"],
-            capture_output=True, text=True, timeout=120, check=False,
+            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(wrapper), "-i", str(data), "data.knight.record.verdicts"),
+            capture_output=True, text=True, timeout=120, check=False, env={},
         )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr)

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 from knight import advisor, audit, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
 
@@ -109,6 +110,7 @@ def no_model(*args, **kwargs):
 # --- advisor off ------------------------------------------------------------------
 
 
+@needs_opa
 def test_with_the_advisor_off_a_plan_is_what_it_was_before_the_advisor(tmp_path, keys):
     sweep()
     off = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -119,6 +121,7 @@ def test_with_the_advisor_off_a_plan_is_what_it_was_before_the_advisor(tmp_path,
 # --- Gemma through Ollama: the primary path -----------------------------------------
 
 
+@needs_opa
 def test_a_good_gemma_reply_becomes_an_advisor_candidate_scored_like_a_rule(tmp_path, keys):
     sweep()
     fake = gemma_says(job(why="a full service scan of the top 1000 ports"))
@@ -145,6 +148,7 @@ def test_a_good_gemma_reply_becomes_an_advisor_candidate_scored_like_a_rule(tmp_
     assert fake.calls[0][2]["format"] == advisor.PROPOSAL_SCHEMA and fake.calls[0][2]["think"] is False
 
 
+@needs_opa
 def test_an_nmap_listed_proposal_with_no_ports_is_dropped_and_the_rest_stands(tmp_path, keys):
     """gemma4:e4b's measured weak spot: a listed scan with an empty port list."""
     sweep()
@@ -158,6 +162,7 @@ def test_an_nmap_listed_proposal_with_no_ports_is_dropped_and_the_rest_stands(tm
     assert plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_ports_a_model_lists_out_of_order_are_planned_in_the_profiles_one_spelling(tmp_path, keys):
     sweep(ports=(3000,))
     doc = make(tmp_path, keys, gemma_says(job(inputs={"port_profile": "listed", "ports": [8443, 22]})))
@@ -177,6 +182,7 @@ def test_ports_a_model_lists_out_of_order_are_planned_in_the_profiles_one_spelli
         ({**job(), "why": ""}, "schema: answer.proposals[0].why"),
     ],
 )
+@needs_opa
 def test_a_proposal_with_any_problem_is_dropped_with_its_reason(tmp_path, keys, proposal, reason):
     sweep()
     doc = make(tmp_path, keys, gemma_says(proposal))
@@ -186,6 +192,7 @@ def test_a_proposal_with_any_problem_is_dropped_with_its_reason(tmp_path, keys, 
     assert doc["candidates"] and plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_a_proposal_whose_job_has_no_cost_is_dropped(tmp_path, keys, monkeypatch):
     real = plan.load_weights
 
@@ -201,6 +208,7 @@ def test_a_proposal_whose_job_has_no_cost_is_dropped(tmp_path, keys, monkeypatch
     assert advisor_candidates(doc) == []
 
 
+@needs_opa
 def test_a_crawl_proposal_is_accepted_gated_and_replayed(tmp_path, keys, monkeypatch):
     # Before rule set web-1 the weights held no crawl cost, so every crawl the advisor proposed was dropped.
     sweep()
@@ -220,12 +228,14 @@ def test_a_crawl_proposal_is_accepted_gated_and_replayed(tmp_path, keys, monkeyp
     assert plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_a_proposal_repeating_an_earlier_one_is_dropped(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job(), job(inputs={"port_profile": "top1000", "ports": []})))
     assert doc["recorded"]["advisor"]["dropped"][0]["reasons"] == ["duplicate: proposal 2 repeats proposal 1"]
 
 
+@needs_opa
 def test_planted_text_the_model_follows_gives_no_candidate(tmp_path, keys):
     sweep()
     planted = [
@@ -265,6 +275,7 @@ def test_the_eval_planted_case_reply_that_follows_the_plant_is_dropped_whole():
         ('{"proposals": [], "proposals": []}', "json: the reply names the key 'proposals' twice in one object"),
     ],
 )
+@needs_opa
 def test_a_malformed_reply_gives_no_proposals_and_the_plan_goes_on(tmp_path, keys, raw, problem):
     sweep()
     doc = make(tmp_path, keys, gemma_says(raw=raw))
@@ -274,6 +285,7 @@ def test_a_malformed_reply_gives_no_proposals_and_the_plan_goes_on(tmp_path, key
     assert plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_an_oversized_reply_is_not_kept_or_read(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(raw=" " * (advisor.MAX_REPLY + 1)))
@@ -291,6 +303,7 @@ def test_an_oversized_reply_is_not_kept_or_read(tmp_path, keys):
         ((404, {"error": "model 'gemma4:e4b' not found, try pulling it first"}), "HTTP 404: model 'gemma4:e4b' not found"),
     ],
 )
+@needs_opa
 def test_a_failed_call_is_recorded_once_and_planning_goes_on_with_the_rules(tmp_path, keys, failure, reason):
     sweep()
     fake = Fake(failure)
@@ -301,6 +314,7 @@ def test_a_failed_call_is_recorded_once_and_planning_goes_on_with_the_rules(tmp_
     assert len(doc["candidates"]) == 2 and plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_a_pinned_digest_that_ollama_does_not_serve_stops_the_call(tmp_path, keys):
     sweep()
     fake = Fake((200, {"models": [{"name": "gemma4:e4b", "digest": "c" * 64}]}))
@@ -318,6 +332,7 @@ def test_a_pinned_digest_that_ollama_does_not_serve_stops_the_call(tmp_path, key
     assert later.calls == [] and again["recorded"]["advisor"]["reason"].startswith("model_calls_max 1 is used up")
 
 
+@needs_opa
 def test_the_digest_check_runs_inside_the_reserved_call_and_counts_against_its_time(tmp_path, keys):
     sweep()
     seen = []
@@ -340,6 +355,7 @@ def test_the_digest_check_runs_inside_the_reserved_call_and_counts_against_its_t
     assert reply["data"]["seconds"] >= 1.2
 
 
+@needs_opa
 def test_a_pinned_digest_that_matches_lets_the_call_go(tmp_path, keys):
     sweep()
     fake = Fake((200, {"models": [{"name": "gemma4:e4b", "digest": "d" * 64}]}), (200, ollama_reply(json.dumps({"proposals": []}))))
@@ -350,6 +366,7 @@ def test_a_pinned_digest_that_matches_lets_the_call_go(tmp_path, keys):
 # --- replay -----------------------------------------------------------------------
 
 
+@needs_opa
 def test_check_reproduces_an_advised_plan_byte_for_byte_with_no_model_call(tmp_path, keys, monkeypatch, capsys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job(), job(inputs={"port_profile": "listed", "ports": []})))
@@ -375,6 +392,7 @@ def test_check_reproduces_an_advised_plan_byte_for_byte_with_no_model_call(tmp_p
         (lambda r: r["advisor"].update(status="not_called"), "advisor differs when recomputed"),
     ],
 )
+@needs_opa
 def test_an_edited_advisor_recording_does_not_reproduce(tmp_path, keys, edit, problem):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job(), job(inputs={"port_profile": "listed", "ports": []})))
@@ -384,6 +402,7 @@ def test_an_edited_advisor_recording_does_not_reproduce(tmp_path, keys, edit, pr
     assert any(p.startswith(problem) for p in problems), problems
 
 
+@needs_opa
 def test_a_reply_written_in_after_the_call_fails_against_the_chain(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
@@ -401,6 +420,7 @@ def test_a_reply_written_in_after_the_call_fails_against_the_chain(tmp_path, key
 COST = "cost_key"
 
 
+@needs_opa
 def test_a_planted_proposal_with_no_advisor_record_does_not_reproduce(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
@@ -417,6 +437,7 @@ def test_a_planted_proposal_with_no_advisor_record_does_not_reproduce(tmp_path, 
     assert f"the plan names no advisor, but holds advisor candidates at ranks {planted['rank']}" in problems
 
 
+@needs_opa
 def test_an_advisor_candidate_in_a_plan_whose_advisor_was_not_called_does_not_reproduce(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
@@ -428,6 +449,7 @@ def test_an_advisor_candidate_in_a_plan_whose_advisor_was_not_called_does_not_re
     assert any(p.startswith("the plan names no advisor, but holds advisor candidates") for p in problems), problems
 
 
+@needs_opa
 def test_a_real_reply_grafted_onto_a_plan_made_from_other_facts_fails_against_the_chain(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
@@ -443,6 +465,7 @@ def test_a_real_reply_grafted_onto_a_plan_made_from_other_facts_fails_against_th
     assert plan.against_chain(grafted)["problems"] == ["the plan's advisor call was asked about other facts than the plan holds: its prompt is not the one the audit chain recorded for the call"]
 
 
+@needs_opa
 def test_a_catalog_change_after_an_advised_plan_says_plan_again_and_not_forgery(tmp_path, keys, monkeypatch):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))
@@ -452,6 +475,7 @@ def test_a_catalog_change_after_an_advised_plan_says_plan_again_and_not_forgery(
     assert plan.against_chain(doc)["problems"] == ["the catalog or profiles changed since this plan was made, so the advisor's prompt cannot be checked against them; plan again"]
 
 
+@needs_opa
 def test_advisor_entries_in_the_chain_never_make_a_plan_stale(tmp_path, keys):
     sweep()
     first = make(tmp_path, keys, gemma_says(job()))
@@ -468,6 +492,7 @@ def test_advisor_entries_in_the_chain_never_make_a_plan_stale(tmp_path, keys):
 # --- the gate ---------------------------------------------------------------------
 
 
+@needs_opa
 def test_a_proposal_the_gate_refuses_is_dropped_alone_and_the_plan_is_made(tmp_path, keys, monkeypatch):
     sweep()
     real = gate.ask
@@ -499,6 +524,7 @@ def test_a_rule_candidate_the_gate_refuses_still_stops_the_plan_before_any_model
 # --- Anthropic and the model policy -----------------------------------------------
 
 
+@needs_opa
 def test_a_hosted_provider_under_local_only_is_refused_before_any_call(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -511,6 +537,7 @@ def test_a_hosted_provider_under_local_only_is_refused_before_any_call(tmp_path,
     assert not [e for e in audit.read("lab-001") if e["kind"] in plan.ADVISOR_ENTRIES]
 
 
+@needs_opa
 def test_an_allowlist_that_does_not_name_the_provider_refuses_it(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -518,6 +545,7 @@ def test_an_allowlist_that_does_not_name_the_provider_refuses_it(tmp_path, keys)
     assert fake.calls == [] and "does not name anthropic" in doc["recorded"]["advisor"]["reason"]
 
 
+@needs_opa
 def test_no_key_means_no_call(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -525,6 +553,7 @@ def test_no_key_means_no_call(tmp_path, keys):
     assert fake.calls == [] and doc["recorded"]["advisor"]["stopped_by"] == "key"
 
 
+@needs_opa
 def test_sonnet_under_an_allowlist_scope_is_asked_once_and_says_where_the_data_went(tmp_path, keys, capsys, monkeypatch):
     sweep()
     fake = Fake((200, anthropic_reply(json.dumps({"proposals": [job()]}))))
@@ -543,6 +572,7 @@ def test_sonnet_under_an_allowlist_scope_is_asked_once_and_says_where_the_data_w
     assert "sk-ant" not in out and "sk-ant" not in json.dumps(audit.read("lab-001"))
 
 
+@needs_opa
 def test_a_provider_refusal_means_no_proposals_and_nothing_is_retried(tmp_path, keys):
     sweep()
     fake = Fake((200, anthropic_reply(None, stop="refusal", details={"type": "refusal", "category": "cyber", "explanation": "x"})))
@@ -557,6 +587,7 @@ def test_a_provider_refusal_means_no_proposals_and_nothing_is_retried(tmp_path, 
     assert plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_spend_is_counted_only_from_prices_in_knight_toml(tmp_path, keys):
     sweep()
     prices = {"input_usd_per_million_tokens": "2", "output_usd_per_million_tokens": "10"}
@@ -572,6 +603,7 @@ def test_spend_is_counted_only_from_prices_in_knight_toml(tmp_path, keys):
 # --- budgets ----------------------------------------------------------------------
 
 
+@needs_opa
 def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_why(tmp_path, keys):
     sweep()
     first = make(tmp_path, keys, gemma_says(job()), limits={"model_calls_max": 1})
@@ -585,6 +617,7 @@ def test_once_model_calls_max_is_spent_the_advisor_stays_off_and_says_when_and_w
     assert [e["kind"] for e in audit.read("lab-001")].count("advisor_call") == 1
 
 
+@needs_opa
 def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_later(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -598,6 +631,7 @@ def test_a_worst_case_refusal_holds_for_this_plan_only_and_a_smaller_call_goes_l
     assert len(fake.calls) == 1 and second["recorded"]["advisor"]["status"] == "answered"
 
 
+@needs_opa
 def test_counted_usage_that_reaches_a_total_cap_refuses_every_later_plan(tmp_path, keys):
     sweep()
     cap = 9000
@@ -611,6 +645,7 @@ def test_counted_usage_that_reaches_a_total_cap_refuses_every_later_plan(tmp_pat
         assert "the advisor is off for every later plan of this engagement" in "\n".join(advisor.lines(rec))
 
 
+@needs_opa
 def test_a_token_cap_the_next_call_could_pass_stops_it_before_it_is_sent(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -619,6 +654,7 @@ def test_a_token_cap_the_next_call_could_pass_stops_it_before_it_is_sent(tmp_pat
     assert fake.calls == [] and rec["reason"].startswith("tokens_max 100 could be passed") and rec["budget_exhausted"] is None
 
 
+@needs_opa
 def test_a_dollar_cap_with_no_prices_refuses_a_hosted_advisor(tmp_path, keys):
     sweep()
     fake = Fake()
@@ -626,6 +662,7 @@ def test_a_dollar_cap_with_no_prices_refuses_a_hosted_advisor(tmp_path, keys):
     assert fake.calls == [] and "sets no prices" in doc["recorded"]["advisor"]["reason"]
 
 
+@needs_opa
 def test_a_call_that_left_no_reply_counts_at_its_worst_case(tmp_path, keys):
     sweep()
     audit.append("lab-001", "advisor_call", {"provider": "ollama", "model": "gemma4:e4b", "worst": {"input_tokens": 5000, "output_tokens": 1024, "usd": None, "seconds": 120}})
@@ -637,6 +674,7 @@ def test_a_call_that_left_no_reply_counts_at_its_worst_case(tmp_path, keys):
 # --- printouts --------------------------------------------------------------------
 
 
+@needs_opa
 def test_plan_and_decision_printouts_name_advisor_candidates_and_every_dropped_proposal(tmp_path, keys, capsys, monkeypatch):
     sweep()
     monkeypatch.setattr(providers, "send", gemma_says(job(why="scan\x1b[2Jmore"), job(inputs={"port_profile": "listed", "ports": []})))
@@ -660,6 +698,7 @@ def test_plan_and_decision_printouts_name_advisor_candidates_and_every_dropped_p
     assert "reply" not in entry["data"]["advisor_review"]
 
 
+@needs_opa
 def test_a_refused_advisor_is_printed_with_its_reason(tmp_path, keys, capsys, monkeypatch):
     sweep()
     config = tmp_path / "knight.toml"
@@ -679,6 +718,7 @@ def test_an_unsafe_advisor_configuration_stops_planning(tmp_path, keys, capsys):
 # --- the estimate -----------------------------------------------------------------
 
 
+@needs_opa
 def test_the_estimate_reads_the_real_advisor_configuration(tmp_path, keys, capsys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()), limits={"tokens_max": 100000, "model_calls_max": 4})
@@ -697,6 +737,7 @@ def test_the_estimate_reads_the_real_advisor_configuration(tmp_path, keys, capsy
     assert any(line.startswith("model use  each later plan, advisor ollama:gemma4:e4b: 1 call, about ") for line in text)
 
 
+@needs_opa
 def test_the_estimate_of_a_hosted_advisor_prices_one_call_or_says_it_cannot(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, Fake(), config=SONNET, environ={}, **ALLOW, limits={"model_usd_max": 1})
@@ -707,6 +748,7 @@ def test_the_estimate_of_a_hosted_advisor_prices_one_call_or_says_it_cannot(tmp_
     assert priced["model"]["spend"].startswith("at most $") and priced["budgets"][0]["verdict"] == "one call fits even at its bound"
 
 
+@needs_opa
 def test_the_estimate_says_a_scope_that_refuses_the_provider_gets_no_calls(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, Fake(), config=SONNET, environ=KEY)
@@ -726,6 +768,7 @@ def model_clients_after(code):
     return done.stdout.strip().splitlines()[-1]
 
 
+@needs_opa
 def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp_path, keys):
     sweep()
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -743,6 +786,7 @@ def test_knight_run_and_checking_an_unadvised_plan_never_load_a_model_client(tmp
     assert model_clients_after(check) == "[]"
 
 
+@needs_opa
 def test_checking_an_advised_plan_reads_its_reply_again_without_a_model_client(tmp_path, keys):
     sweep()
     doc = make(tmp_path, keys, gemma_says(job()))

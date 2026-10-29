@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import dockerinfo
 import gitrepo
@@ -30,7 +31,6 @@ ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures" / "osint"
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 REAL_WHICH = shutil.which
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 KEY = b"k" * 32
 OTHER_KEY = b"o" * 32
 # Person data planted in the fixtures. None of it may survive a parser, a record, the chain or the evidence store.

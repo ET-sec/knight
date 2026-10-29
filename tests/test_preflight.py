@@ -3,11 +3,12 @@ import shutil
 
 import gitrepo
 import pytest
+from opabin import needs_opa
 
 from knight import cli, gate, plan, scope
 from test_plan import TARGET, home, keys, signed  # noqa: F401 - fixtures
 
-pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+pytestmark = needs_opa
 
 
 def with_candidate(doc, **fields):

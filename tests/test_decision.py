@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import dockerargv
 from knight import audit, cli, decision, gate, plan, run, scope
@@ -21,7 +22,7 @@ NMAP_XML = (
 )
 # What naabu prints for the same open port: one JSON line per port.
 NAABU_JSON = b'{"host":"172.18.0.2","ip":"172.18.0.2","port":3000,"protocol":"tcp","tls":false}\n'
-pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+pytestmark = needs_opa
 # The test daemon every call reaches in unit tests (tests/conftest.py), as a claim and a call name it.
 DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
 

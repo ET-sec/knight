@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import dockerargv
 import livelab
@@ -17,7 +18,6 @@ from knight import cli, daemons, images, parse, profile, run, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",

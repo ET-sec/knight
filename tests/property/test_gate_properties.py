@@ -31,15 +31,15 @@ from typing import Any
 
 import pytest
 import yaml
+from opabin import needs_opa
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from knight import addresses, gate, graph, plan
+from knight import addresses, gate, graph, opa, plan
 
 from . import gate_reference as ref
 from . import generator
 
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE = ROOT / "policy" / "gate.rego"
@@ -57,17 +57,16 @@ CATALOG = ROOT / "catalog"
 
 def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE, catalog_dir: Path = CATALOG) -> Any:
     """One `opa eval` of the batch wrapper over the given gate file and catalog."""
-    opa = shutil.which("opa")
-    assert opa is not None
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "input.json"
         data.write_text(json.dumps(payload), encoding="utf-8")
         proc = subprocess.run(
-            [opa, "eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(BATCH), "-i", str(data), query],
+            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(BATCH), "-i", str(data), query),
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
+            env={},
         )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
@@ -627,7 +626,7 @@ def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
 
 def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # CI checks out one commit, so the copy the recorded verdicts come from must not need git.
-    monkeypatch.setattr(generator.shutil, "which", lambda name: None if name == "git" else shutil.which(name))
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "git" else shutil.which(name))
     old = generator.old_gate(tmp_path)
     assert old is not None
     gate_file, catalog_dir = old

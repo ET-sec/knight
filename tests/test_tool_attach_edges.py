@@ -8,11 +8,12 @@ import subprocess
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import dockerargv
 from knight import approval, audit, cli, daemons, images, parse, profile, run, tools
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
-from test_tools import CRAWL, jsonl, needs_opa, page
+from test_tools import CRAWL, jsonl, page
 
 
 def scrapling_data():
@@ -471,6 +472,7 @@ def test_the_bounded_reader_times_out():
         run.container._capture([sys.executable, "-c", "import time; time.sleep(30)"], "knight-x", 1, kill=lambda name: None)
 
 
+@needs_opa
 def test_an_out_of_scope_call_never_builds_an_image(verified, home, docker, monkeypatch):
     built = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: built.append(folder) or "knight-crawler:x")
@@ -490,6 +492,7 @@ def test_a_halt_while_the_guard_starts_stops_the_tool(verified, home, docker, al
     assert stopped and all("-sL" in c for c in docker.calls)  # the guard came down and the tool never started
 
 
+@needs_opa
 def test_a_killed_tool_names_the_likely_cause(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: "knight-crawler:x")
     docker.returncode = 137

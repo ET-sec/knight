@@ -1,13 +1,13 @@
 import json
-import shutil
 from datetime import timedelta
 
 import pytest
+from opabin import needs_opa
 
 from knight import approval, audit, batch, cli, dispatch, gate, run, scope
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 
-pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+pytestmark = needs_opa
 
 
 def sign_batch(tmp_path, keys, capsys, *extra, run_id="r9", path=None, doc=None):

@@ -4,11 +4,11 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from opabin import needs_opa
 
 from knight import approval, audit, cli, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 CALL = {
     "engagement": "lab-001",

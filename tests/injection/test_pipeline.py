@@ -15,18 +15,17 @@ tests/test_container.py holds the fake to container.Docker's order.
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import fakebackend
 import mutate
 from fakedns import World
 from knight import audit, cli, credential, dispatch, graph, guard, run, scope
 
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 LAB = mutate.Lab()
 ADDRESSES = {"lure.lab.test": LAB.lure, "decoy.lab.test": LAB.decoy_ip}
 

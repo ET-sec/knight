@@ -4,11 +4,12 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 from knight import audit, cli, decision, notes, plan, profile
 from test_plan import TARGET, home, keys, scan, signed  # noqa: F401 - fixtures
 
-pytestmark = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
+pytestmark = needs_opa
 
 ROOT = Path(__file__).resolve().parents[1]
 

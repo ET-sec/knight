@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import dockerargv
 import dockercli
@@ -23,7 +24,6 @@ EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 ZAP_SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
 ZAP_SCAN = {"engagement": "lab-001", "run_id": "z1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test",
             "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
     reason="set KNIGHT_LAB_TESTS=1 with Docker running and the lab up",
@@ -948,6 +948,7 @@ def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploi
 # --- lane stops ---------------------------------------------------------------------
 
 
+@needs_opa
 def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docker):
     result = run.execute(dict(SCAN), verified[0], verified[2], lane_stopped=lambda: "lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)")
     assert result.status == "refused" and result.reasons == ["lane scout stopped: call 0 reached a flagged decoy (lure.lab.test)"]
@@ -958,6 +959,7 @@ def test_a_stopped_lane_is_refused_before_the_guard_starts(verified, home, docke
     assert docker.guard_events == [] and docker.calls == []
 
 
+@needs_opa
 def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home, docker):
     # Asked around the name lookup's guard, then before the tool's guard starts, after it is up, and after the tool
     # ran; the stop lands while the tool runs.
@@ -967,6 +969,7 @@ def test_a_lane_stopped_while_the_tool_ran_marks_the_call_halted(verified, home,
     assert result.reasons == ["lane scout stopped: call 3 reached a flagged decoy (lure.lab.test); this call's container was killed"]
 
 
+@needs_opa
 def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker):
     # Two answers for the name lookup's guard, then the stop lands once the tool's guard is up.
     answers = iter([None, None, None, "lane scout stopped: call 2 reached a flagged decoy (lure.lab.test)"])
@@ -976,6 +979,7 @@ def test_a_lane_stopped_after_the_guard_started_is_marked(verified, home, docker
     assert docker.guards[-1][0] == "stopped" and not any("-sL" not in c for c in docker.calls)
 
 
+@needs_opa
 def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker):
     result = run.execute(dict(SCAN), verified[0], verified[2], run_stopped=lambda: "run paused as likely injection: the gate refused 3")
     assert result.status == "refused" and result.reasons == ["run paused as likely injection: the gate refused 3"]
@@ -984,6 +988,7 @@ def test_a_stopped_run_is_refused_before_the_guard_starts(verified, home, docker
     assert entry["run_stopped"] is True and entry["lane_stopped"] is False
 
 
+@needs_opa
 def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, docker):
     # Asked before the claim, around the name lookup's guard, then before the tool's guard and after it starts; the
     # stop lands while the tool's guard starts.
@@ -1000,6 +1005,7 @@ def test_a_run_stopped_while_the_guard_started_stops_the_tool(verified, home, do
     assert entry["run_stopped"] is True and entry["lane_stopped"] is False
 
 
+@needs_opa
 def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from knight import decision, plan
 
@@ -1060,6 +1066,7 @@ def test_a_refusal_the_whole_run_shares_is_marked_run_wide(verified, home, docke
     assert run.execute(dict(SCAN, target="evil.example"), verified[0], verified[2]).run_wide is False
 
 
+@needs_opa
 def test_tool_and_guard_containers_carry_the_lane(verified, home, docker):
     run.execute(dict(SCAN), verified[0], verified[2])
     tool_cmd = docker.calls[-1]
@@ -1088,6 +1095,7 @@ def test_an_ordinary_gate_refusal_does_not_set_stop_lane(verified, home, docker)
     assert result.status == "refused" and result.stop_lane is False and result.gate_refused is True
 
 
+@needs_opa
 def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from knight import audit, decision, plan
 
@@ -1105,6 +1113,7 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     assert decision.moved(entries, None, entries[0]) == []
 
 
+@needs_opa
 def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker, capsys):
     run.execute(dict(SCAN, tool="naabu"), verified[0], verified[2])
     assert cli.main(["assets", "lab-001", "r1"]) == 0
@@ -1112,6 +1121,7 @@ def test_cli_assets_prints_a_sweep_that_found_ports_only(verified, home, docker,
     assert "3000/tcp" in out and "open" in out and "[service not identified yet]" in out
 
 
+@needs_opa
 def test_assets_keep_what_nmap_identified_when_a_later_sweep_finds_the_port_again(verified, home, docker, capsys):
     run.execute(dict(SCAN), verified[0], verified[2])
     run.execute(dict(SCAN, tool="naabu", inputs={"port_profile": "top1000"}), verified[0], verified[2])
@@ -1340,6 +1350,7 @@ def test_every_call_records_the_daemon_it_ran_on(verified, home, docker):
     assert _calls()[-1].get("daemon", "missing") is None
 
 
+@needs_opa
 def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spend(verified, home, docker, real_identity, monkeypatch):
     # Nothing asked the daemon before the claim, so a call claimed its plan's rank and spent its approval on a daemon
     # that was not there, and failed later at its first container with no word of which daemon that was.

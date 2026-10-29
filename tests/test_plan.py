@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import livelab
 from knight import audit, cli, decision, graph, parse, paths, plan, profile, run, scope
@@ -100,6 +101,7 @@ def crawled(scheme: str = "http", port: int = 3000, target: str = TARGET, run_id
 # --- the rules -------------------------------------------------------------------
 
 
+@needs_opa
 def test_a_fresh_engagement_gets_a_first_look_at_every_target(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"]), keys[1])
     assert keys_of(doc) == ["scout/naabu/top100/a.lab.test", "scout/naabu/top100/b.lab.test"]
@@ -109,6 +111,7 @@ def test_a_fresh_engagement_gets_a_first_look_at_every_target(home, tmp_path, ke
     assert doc["recorded"]["graph"] == {"nodes": [], "edges": []} and doc["recorded"]["done"] == []
 
 
+@needs_opa
 def test_after_a_top100_scan_the_next_job_widens_the_ports(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -116,6 +119,7 @@ def test_after_a_top100_scan_the_next_job_widens_the_ports(home, tmp_path, keys)
     assert doc["candidates"][0]["rule"] == "scout.wider-ports"
 
 
+@needs_opa
 def test_a_call_with_no_port_profile_counts_as_the_profile_default(home, tmp_path, keys):
     scan(None)
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
@@ -124,6 +128,7 @@ def test_a_call_with_no_port_profile_counts_as_the_profile_default(home, tmp_pat
         assert profile.load("scout", tool).data["inputs"]["port_profile"]["default"] == plan.DEFAULT_PORT_PROFILE
 
 
+@needs_opa
 def test_once_both_scans_ran_there_is_nothing_left(home, tmp_path, keys, capsys):
     scan("top100")
     scan("top1000")
@@ -136,12 +141,14 @@ def test_once_both_scans_ran_there_is_nothing_left(home, tmp_path, keys, capsys)
     assert "no candidate jobs" in capsys.readouterr().out
 
 
+@needs_opa
 def test_only_a_top1000_scan_is_enough(home, tmp_path, keys):
     scan("top1000")
     # Enough for the sweeps: what is left is the crawl of the HTTP port it found.
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [CRAWL]
 
 
+@needs_opa
 def test_a_scan_that_found_nothing_is_not_proposed_again(home, tmp_path, keys):
     scan("top100", output=b'<nmaprun><host><address addr="10.0.0.9" addrtype="ipv4"/><ports></ports></host></nmaprun>')
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -149,6 +156,7 @@ def test_a_scan_that_found_nothing_is_not_proposed_again(home, tmp_path, keys):
     assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}"]
 
 
+@needs_opa
 def test_other_lanes_tools_and_targets_do_not_count_as_a_scan(home, tmp_path, keys):
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "nmap", "target": TARGET}), {})
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "zap", "target": TARGET}), {})
@@ -156,18 +164,21 @@ def test_other_lanes_tools_and_targets_do_not_count_as_a_scan(home, tmp_path, ke
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top100/{TARGET}"]
 
 
+@needs_opa
 def test_refused_and_failed_calls_do_not_count_as_a_scan(home, tmp_path, keys):
     for status in ("refused", "failed"):
         run.write_record(run.Result(status=status, call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}), {})
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top100/{TARGET}"]
 
 
+@needs_opa
 def test_spellings_of_one_target_are_one_job(home, tmp_path, keys):
     scan("top100", target="JUICE-SHOP.lab.test.")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "Juice-Shop.Lab.Test"]), keys[1])
     assert keys_of(doc) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
+@needs_opa
 def test_ports_a_sweep_found_get_a_service_scan_of_those_ports_only(home, tmp_path, keys):
     sweep("top100", ports=(8080, 3000))
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -180,12 +191,14 @@ def test_ports_a_sweep_found_get_a_service_scan_of_those_ports_only(home, tmp_pa
     assert identify["cost"] == 2
 
 
+@needs_opa
 def test_a_port_a_service_scan_reported_on_is_not_asked_about_again(home, tmp_path, keys):
     sweep("top100", ports=(3000,))
     listed([3000])
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
+@needs_opa
 def test_a_port_the_service_scan_left_out_of_its_output_is_not_asked_about_again(home, tmp_path, keys):
     sweep("top100", ports=(3000, 4000))
     # nmap reported 3000 only; 4000 was named in the scan and closed before nmap reached it.
@@ -193,6 +206,7 @@ def test_a_port_the_service_scan_left_out_of_its_output_is_not_asked_about_again
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top1000/{TARGET}", CRAWL]
 
 
+@needs_opa
 def test_a_port_nmap_reported_before_the_sweep_is_already_identified(home, tmp_path, keys):
     scan("top100")
     sweep("top1000", ports=(3000,), run_id="r2")
@@ -204,6 +218,7 @@ def test_a_port_nmap_reported_before_the_sweep_is_already_identified(home, tmp_p
     assert service["service"] is not None and service["basis"]["service"] in ("derived", "inferred")
 
 
+@needs_opa
 def test_new_ports_from_the_wider_sweep_are_identified_too(home, tmp_path, keys):
     sweep("top100", ports=(3000,))
     listed([3000])
@@ -214,6 +229,7 @@ def test_new_ports_from_the_wider_sweep_are_identified_too(home, tmp_path, keys)
     assert doc["candidates"][0]["why"] == "1 open port found that no service scan has looked at"
 
 
+@needs_opa
 def test_a_service_scan_names_at_most_a_thousand_ports(home, tmp_path, keys):
     sweep("top1000", ports=range(1, 1102))
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -223,6 +239,7 @@ def test_a_service_scan_names_at_most_a_thousand_ports(home, tmp_path, keys):
     assert profile.load("scout", "nmap").data["inputs"]["ports"]["max_items"] == plan.MAX_LISTED
 
 
+@needs_opa
 def test_a_sweep_by_either_tool_counts_once(home, tmp_path, keys):
     scan("top100")
     sweep("top1000", ports=(), run_id="r2")
@@ -259,6 +276,7 @@ def test_ranges_exclusions_and_decoys_are_skipped_with_the_reason():
 # --- the formula and the order ---------------------------------------------------
 
 
+@needs_opa
 def test_every_factor_is_printed_and_recomputes_by_hand(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     c = doc["candidates"][0]
@@ -276,6 +294,7 @@ def test_every_factor_is_printed_and_recomputes_by_hand(home, tmp_path, keys):
     assert c["priority"] == format(by_hand.quantize(Decimal("0.000001")), "f") == "0.333334"
 
 
+@needs_opa
 def test_a_crown_jewel_outranks_a_standard_and_a_low_asset(home, tmp_path, keys):
     path = signed(
         tmp_path,
@@ -289,6 +308,7 @@ def test_a_crown_jewel_outranks_a_standard_and_a_low_asset(home, tmp_path, keys)
     assert doc["candidates"][0]["factors"]["hops_basis"] == "the asset is a crown jewel"
 
 
+@needs_opa
 def test_the_highest_tier_wins_and_ranges_name_ip_assets(home, tmp_path, keys):
     path = signed(
         tmp_path,
@@ -299,6 +319,7 @@ def test_the_highest_tier_wins_and_ranges_name_ip_assets(home, tmp_path, keys):
     assert plan.make("lab-001", path, keys[1])["candidates"][0]["factors"]["tier"] == "crown_jewel"
 
 
+@needs_opa
 def test_equal_priority_breaks_by_cost_then_by_key(home, tmp_path, keys):
     scan("top100", target="b.lab.test", output=b"<nmaprun></nmaprun>")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=["c.lab.test", "b.lab.test", "a.lab.test"]), keys[1])
@@ -307,6 +328,7 @@ def test_equal_priority_breaks_by_cost_then_by_key(home, tmp_path, keys):
     assert len({c["priority"] for c in doc["candidates"]}) == 1
 
 
+@needs_opa
 def test_the_order_is_total_whatever_order_the_scope_lists_targets(home, tmp_path, keys):
     first = plan.make("lab-001", signed(tmp_path, keys, targets=["c.lab.test", "a.lab.test", "b.lab.test"]), keys[1])
     second = plan.make("lab-001", signed(tmp_path, keys, targets=["b.lab.test", "c.lab.test", "a.lab.test"]), keys[1])
@@ -325,6 +347,7 @@ def test_rounding_is_half_even_at_six_places():
 # --- the same inputs give the same plan ------------------------------------------
 
 
+@needs_opa
 def test_the_same_inputs_give_the_same_plan_on_another_machine(home, tmp_path, keys, monkeypatch):
     path = signed(tmp_path, keys)
     scan("top100")
@@ -337,6 +360,7 @@ def test_the_same_inputs_give_the_same_plan_on_another_machine(home, tmp_path, k
     assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
 
 
+@needs_opa
 def test_inputs_are_fingerprinted(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -349,6 +373,7 @@ def test_inputs_are_fingerprinted(home, tmp_path, keys):
     assert (doc["rules"], doc["advisor"], doc["format"]) == ("web-1", "off", "knight-plan/1")
 
 
+@needs_opa
 def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys):
     # The signature is recorded beside the plan, not in it, so a new key per test run leaves the hash alone.
     scan("top100")
@@ -358,6 +383,7 @@ def test_the_lab_plan_hash_is_pinned(home, tmp_path, keys):
 # --- check -----------------------------------------------------------------------
 
 
+@needs_opa
 def test_a_plan_reproduces_from_its_recorded_inputs(home, tmp_path, keys, capsys):
     scan("top100")
     path = signed(tmp_path, keys)
@@ -371,6 +397,7 @@ def test_a_plan_reproduces_from_its_recorded_inputs(home, tmp_path, keys, capsys
     assert "reproduces: 2 candidates, rank for rank" in capsys.readouterr().out
 
 
+@needs_opa
 def test_check_needs_no_live_state(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -379,6 +406,7 @@ def test_check_needs_no_live_state(home, tmp_path, keys):
 
 
 @pytest.mark.parametrize("kind", decision.NO_FACT)
+@needs_opa
 def test_no_fact_entries_never_make_a_plan_stale(home, tmp_path, keys, kind):
     # Failed before its fix: plan check counted every entry but plan records and advisor calls, while the
     # claim counted only those outside decision.NO_FACT, so a plan could be current for one and stale for the other.
@@ -393,6 +421,7 @@ def test_no_fact_entries_never_make_a_plan_stale(home, tmp_path, keys, kind):
         assert line.endswith("(changes no fact)")
 
 
+@needs_opa
 def test_plan_check_counts_entries_that_change_a_fact(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -414,6 +443,7 @@ def made(home, tmp_path, keys):
     return plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "b.lab.test"]), keys[1]), keys
 
 
+@needs_opa
 def test_a_swapped_rank_fails_the_check(made):
     doc, keys = made
 
@@ -425,6 +455,7 @@ def test_a_swapped_rank_fails_the_check(made):
     assert "the plan's sha256 does not match its contents" in problems
 
 
+@needs_opa
 def test_an_edited_priority_fails_even_with_a_fresh_plan_hash(made):
     doc, keys = made
 
@@ -437,6 +468,7 @@ def test_an_edited_priority_fails_even_with_a_fresh_plan_hash(made):
     assert "recomputing gives a different plan hash" in problems
 
 
+@needs_opa
 def test_a_dropped_candidate_fails_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["candidates"].pop()), keys[1])
@@ -456,29 +488,34 @@ def test_a_dropped_candidate_fails_the_check(made):
         (lambda d: d["inputs"].update(knowledge_base="snap"), "inputs differs when recomputed"),
     ],
 )
+@needs_opa
 def test_any_changed_input_or_output_fails_the_check(made, change, expected):
     doc, keys = made
     assert expected in plan.check(mutated(doc, change), keys[1])
 
 
+@needs_opa
 def test_a_scope_edited_after_signing_fails_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"]["scope"]["targets"].append("evil.example")), keys[1])
     assert problems[-1].startswith("recorded inputs do not check out: InvalidSignature")
 
 
+@needs_opa
 def test_another_operators_key_fails_the_check(made, tmp_path):
     doc, _ = made
     scope.generate_key(tmp_path / "other.key", tmp_path / "other.pub")
     assert plan.check(doc, tmp_path / "other.pub")[-1].startswith("recorded inputs do not check out: InvalidSignature")
 
 
+@needs_opa
 def test_weights_out_of_canonical_form_fail_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"]["weights"].update(exploration_weight="0.50")), keys[1])
     assert "the recorded weights are not in canonical form" in problems
 
 
+@needs_opa
 def test_a_scope_for_another_engagement_fails_the_check(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     other = plan.make("lab-002", signed(tmp_path, keys, engagement="lab-002"), keys[1])
@@ -498,6 +535,7 @@ def test_check_refuses_what_is_not_a_plan(keys, doc, expected):
     assert expected in plan.check(doc, keys[1])
 
 
+@needs_opa
 def test_advisor_proposals_with_no_advisor_record_do_not_reproduce(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"]["advisor_proposals"].append({"lane": "scout"})), keys[1])
@@ -573,6 +611,7 @@ def test_unreadable_weights_are_refused(tmp_path):
             plan.load_weights(path)
 
 
+@needs_opa
 def test_other_weights_change_the_fingerprint_and_the_scores(home, tmp_path, keys):
     toml = (ROOT / "config" / "knight.toml").read_text().replace('exploration_weight = "0.5"', 'exploration_weight = "0.25"')
     (tmp_path / "w.toml").write_text(toml)
@@ -610,6 +649,7 @@ def test_a_non_ascii_scope_entry_is_refused(home, tmp_path, keys):
         plain({"targets": ["ju\u0130ce-shop.lab.test"]})
 
 
+@needs_opa
 def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     path = plan.write(doc)
@@ -623,6 +663,7 @@ def test_a_plan_file_that_differs_from_the_plan_is_refused(home, tmp_path, keys)
 # --- the command -----------------------------------------------------------------
 
 
+@needs_opa
 def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys, targets=["lure.lab.test", TARGET], flagged_decoys=["lure.lab.test"])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 0
@@ -633,6 +674,7 @@ def test_cli_prints_the_ranking_with_its_factors(home, tmp_path, keys, capsys):
     assert "skipped lure.lab.test: flagged as a decoy by the scope" in out
 
 
+@needs_opa
 def test_cli_json_prints_the_whole_plan(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--json"]) == 0
@@ -640,6 +682,7 @@ def test_cli_json_prints_the_whole_plan(home, tmp_path, keys, capsys):
     assert plan.check(doc, keys[1]) == []
 
 
+@needs_opa
 def test_cli_check_reports_why_a_plan_does_not_reproduce(home, tmp_path, keys, capsys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     doc["candidates"][0]["priority"] = "1.000000"
@@ -724,6 +767,7 @@ def plain(sc, done=(), w=None):
     return plan.compute({"scope": sc, "done": list(done), "weights": w or plan.load_weights(), "advisor_proposals": []})
 
 
+@needs_opa
 def test_an_address_recorded_for_an_excluded_name_is_not_proposed(home, tmp_path, keys):
     path = signed(tmp_path, keys, targets=["127.20.0.7", "a.lab.test"], excluded=["db.internal"], resolved={"DB.internal.": ["127.20.0.7"]})
     doc = plan.make("lab-001", path, keys[1])
@@ -811,6 +855,7 @@ def test_a_score_too_large_to_hold_is_refused():
         plain({"targets": ["a.lab.test"], "assets": [{"target": "a.lab.test", "tier": "crown_jewel"}]}, w=w)
 
 
+@needs_opa
 def test_the_same_scope_signed_with_a_new_key_is_stored_beside_the_first(home, tmp_path, keys):
     path = signed(tmp_path, keys)
     first = plan.write(plan.make("lab-001", path, keys[1]))
@@ -820,6 +865,7 @@ def test_the_same_scope_signed_with_a_new_key_is_stored_beside_the_first(home, t
     assert first != second and first.name[:64] == second.name[:64]
 
 
+@needs_opa
 def test_a_missing_key_is_a_refusal_not_a_traceback(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(tmp_path / "missing.pub")]) == 2
@@ -828,6 +874,7 @@ def test_a_missing_key_is_a_refusal_not_a_traceback(home, tmp_path, keys, capsys
     assert "FileNotFoundError" in capsys.readouterr().out
 
 
+@needs_opa
 def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     elsewhere = tmp_path / "elsewhere"
@@ -848,18 +895,21 @@ def test_symlinks_and_shared_folders_are_refused_for_plans(home, tmp_path, keys)
         plan.write(doc)
 
 
+@needs_opa
 def test_a_signature_with_junk_appended_fails_the_check(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["recorded"].update(scope_signature=d["recorded"]["scope_signature"] + "!")), keys[1])
     assert problems and problems[-1].startswith("recorded inputs do not check out")
 
 
+@needs_opa
 def test_a_plan_missing_a_recorded_input_fails_the_check(made):
     doc, keys = made
     for key in ("done", "chain_head"):
         assert "the plan holds no recorded inputs" in plan.check(mutated(doc, lambda d, key=key: d["recorded"].pop(key)), keys[1])
 
 
+@needs_opa
 def test_a_signed_scope_that_breaks_the_schema_fails_the_check(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     bad = copy.deepcopy(doc)
@@ -871,6 +921,7 @@ def test_a_signed_scope_that_breaks_the_schema_fails_the_check(home, tmp_path, k
     assert any("does not match the scope schema" in p for p in plan.check(bad, keys[1]))
 
 
+@needs_opa
 def test_two_changed_ranks_give_one_message_naming_the_field(made):
     doc, keys = made
 
@@ -885,6 +936,7 @@ def test_two_changed_ranks_give_one_message_naming_the_field(made):
 # --- checking a plan against the audit chain --------------------------------------
 
 
+@needs_opa
 def test_a_plan_matches_the_chain_even_after_more_calls_ran(home, tmp_path, keys):
     scan("top100")
     path = signed(tmp_path, keys)
@@ -893,6 +945,7 @@ def test_a_plan_matches_the_chain_even_after_more_calls_ran(home, tmp_path, keys
     assert plan.against_chain(doc)["problems"] == []
 
 
+@needs_opa
 def test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=[TARGET, "a.lab.test"]), keys[1])
@@ -903,6 +956,7 @@ def test_forged_done_jobs_that_reproduce_on_their_own_are_caught_by_the_chain(ho
     assert plan.against_chain(again)["problems"] == ["the recorded jobs done differ from those the audit chain gives at the plan's head"]
 
 
+@needs_opa
 def test_a_forged_graph_is_caught_by_the_chain(made):
     doc, _ = made
     forged = copy.deepcopy(doc["recorded"])
@@ -910,6 +964,7 @@ def test_a_forged_graph_is_caught_by_the_chain(made):
     assert plan.against_chain(plan._assemble("lab-001", forged))["problems"] == ["the recorded graph differs from the graph the audit chain gives at the plan's head"]
 
 
+@needs_opa
 def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
     doc, _ = made
     bad = copy.deepcopy(doc)
@@ -921,6 +976,7 @@ def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
     assert plan.against_chain(bad)["problems"] == ["the plan's chain head is not a sequence number and hash"]
 
 
+@needs_opa
 def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert doc["recorded"]["chain_head"] is None
@@ -932,6 +988,7 @@ def test_a_plan_made_before_any_call_must_hold_no_facts(home, tmp_path, keys):
     assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
 
 
+@needs_opa
 def test_cli_check_says_whether_the_chain_was_compared(home, tmp_path, keys, capsys):
     scan("top100")
     record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
@@ -944,6 +1001,7 @@ def test_cli_check_says_whether_the_chain_was_compared(home, tmp_path, keys, cap
     assert "note: no audit chain for this engagement here" in capsys.readouterr().out
 
 
+@needs_opa
 def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -955,6 +1013,7 @@ def test_cli_check_fails_on_a_forged_done_list(home, tmp_path, keys, capsys):
     assert "the recorded jobs done differ" in capsys.readouterr().out
 
 
+@needs_opa
 def test_a_plan_that_cannot_be_written_is_a_refusal(home, tmp_path, keys, monkeypatch):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
 
@@ -991,6 +1050,7 @@ def test_any_one_resolved_address_is_enough_to_exclude():
 
 
 @pytest.mark.parametrize("mode", [0o755, 0o705, 0o750])
+@needs_opa
 def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys, mode):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     paths.private_dir(home)
@@ -1000,6 +1060,7 @@ def test_a_plans_folder_others_can_read_or_write_is_refused(home, tmp_path, keys
         plan.write(doc)
 
 
+@needs_opa
 def test_a_plans_folder_that_is_a_symlink_is_refused(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     paths.private_dir(home)
@@ -1009,12 +1070,14 @@ def test_a_plans_folder_that_is_a_symlink_is_refused(home, tmp_path, keys):
         plan.write(doc)
 
 
+@needs_opa
 def test_a_candidate_that_is_not_a_mapping_is_a_problem_not_a_crash(made):
     doc, keys = made
     problems = plan.check(mutated(doc, lambda d: d["candidates"].__setitem__(0, "x")), keys[1])
     assert any(p.startswith("rank 1 differs when recomputed in ") and "the plan holds None" in p for p in problems)
 
 
+@needs_opa
 def test_a_plan_before_any_call_cannot_hold_graph_nodes_either(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
@@ -1023,6 +1086,7 @@ def test_a_plan_before_any_call_cannot_hold_graph_nodes_either(home, tmp_path, k
     assert plan.against_chain(forged)["problems"] == ["the plan records facts but no audit chain entry they came from"]
 
 
+@needs_opa
 def test_a_forged_edge_alone_is_caught_by_the_chain(made):
     doc, _ = made
     forged = copy.deepcopy(doc["recorded"])
@@ -1033,6 +1097,7 @@ def test_a_forged_edge_alone_is_caught_by_the_chain(made):
 # --- a recorded plan, checked again -----------------------------------------
 
 
+@needs_opa
 def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, capsys):
     scan("top100")
     record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
@@ -1044,6 +1109,7 @@ def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, caps
     assert plan.against_chain(json.loads(record.read_text()))["behind"] == 1
 
 
+@needs_opa
 def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
     scan("top100")
     record = plan.write(plan.make("lab-001", signed(tmp_path, keys), keys[1]))
@@ -1051,6 +1117,7 @@ def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
     assert "stale" not in capsys.readouterr().out
 
 
+@needs_opa
 def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
@@ -1090,6 +1157,7 @@ def test_targets_the_gate_never_accepts_as_one_host_are_skipped():
     ]
 
 
+@needs_opa
 def test_a_fifo_at_the_plan_path_is_refused_without_hanging(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     path = plan.write(doc)
@@ -1099,7 +1167,6 @@ def test_a_fifo_at_the_plan_path_is_refused_without_hanging(home, tmp_path, keys
         plan.write(doc)
 
 
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 
 @needs_opa
@@ -1133,6 +1200,7 @@ def test_the_planner_proposes_a_target_exactly_when_the_gate_allows_it(target, c
     assert proposed == decision.allow, decision.reasons
 
 
+@needs_opa
 def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     paths.private_dir(home)
@@ -1144,6 +1212,7 @@ def test_a_plans_path_that_is_a_file_is_a_refusal(home, tmp_path, keys):
 # --- the gate preflight and calls for the runner -------------------------------------
 
 
+@needs_opa
 def test_every_plan_names_the_gate_that_approved_its_candidates(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     # It names the OPA binary that ran the gate too: its version, its platform and its SHA-256 (src/knight/opa.py).
@@ -1173,6 +1242,7 @@ def test_a_gate_that_cannot_be_asked_stops_planning(home, tmp_path, keys, monkey
         plan.make("lab-001", signed(tmp_path, keys), keys[1])
 
 
+@needs_opa
 def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, monkeypatch):
     from knight import gate
 
@@ -1194,6 +1264,7 @@ def test_the_policy_hash_changes_with_the_policy(tmp_path, monkeypatch):
     assert plan.policy_sha256() != first
 
 
+@needs_opa
 def test_calls_out_writes_ranked_calls_the_runner_takes_in_order(home, tmp_path, keys, capsys):
     path = signed(tmp_path, keys, targets=["b.lab.test", "a.lab.test"])
     out = tmp_path / "calls.json"
@@ -1210,6 +1281,7 @@ def test_calls_out_and_run_id_go_together(home, tmp_path, keys, capsys, argv):
     assert "go together" in capsys.readouterr().err
 
 
+@needs_opa
 def test_a_bad_run_id_is_refused(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     for bad in ("..", "a/b", ""):
@@ -1264,6 +1336,7 @@ def test_a_bad_run_id_for_calls_out_is_refused_before_planning(home, tmp_path, k
     assert not (home / "plans").exists()
 
 
+@needs_opa
 def test_a_calls_out_file_that_appears_meanwhile_is_a_refusal(home, tmp_path, keys, capsys, monkeypatch):
     path = signed(tmp_path, keys)
     out = tmp_path / "c.json"
@@ -1290,6 +1363,7 @@ def test_an_unreadable_window_is_a_refusal(home, tmp_path, keys, monkeypatch):
 # --- what planted faults showed ---------------------------------------------
 
 
+@needs_opa
 def test_the_preflight_counts_every_candidate(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys, targets=["a.lab.test", "b.lab.test", "c.lab.test"]), keys[1])
     assert doc["recorded"]["gate_preflight"]["candidates_allowed"] == 3
@@ -1307,6 +1381,7 @@ def test_renaming_a_catalog_file_changes_the_policy_hash(tmp_path, monkeypatch):
     assert plan.policy_sha256() != first
 
 
+@needs_opa
 def test_newer_lists_exactly_the_entries_after_the_head_with_halt_reasons(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -1320,6 +1395,7 @@ def test_newer_lists_exactly_the_entries_after_the_head_with_halt_reasons(home, 
     ]
 
 
+@needs_opa
 def test_written_calls_carry_the_candidate_inputs(home, tmp_path, keys):
     scan("top100")
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
@@ -1335,6 +1411,7 @@ def test_check_refuses_calls_out_and_run_id(home, capsys, extra):
     assert "give only --pub with it" in capsys.readouterr().err
 
 
+@needs_opa
 def test_a_plan_from_another_rule_set_says_so(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     old = dict(doc, rules="scout-1")
@@ -1343,6 +1420,7 @@ def test_a_plan_from_another_rule_set_says_so(home, tmp_path, keys):
     assert "the plan was made with rule set 'scout-1' and this version runs 'web-1'; make a new plan" in problems
 
 
+@needs_opa
 def test_the_plan_printout_names_the_ports_a_service_scan_will_scan(home, tmp_path, keys, capsys):
     sweep("top100", ports=(8080, 3000))
     path = signed(tmp_path, keys)

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 from knight import approval, audit, authenticator, batch, cli, doctor, passkey, run, schema, scope
 from softauth import SoftAuthenticator
@@ -15,7 +16,6 @@ from test_decision import docker, home, keys  # noqa: F401 - fixtures
 pytestmark = pytest.mark.usefixtures("unbuilt_editions_allowed")
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 
 
 @pytest.fixture

@@ -16,16 +16,15 @@ import hashlib
 import json
 import os
 import random
-import shutil
 from pathlib import Path
 
 import pytest
 import yaml
+from opabin import needs_opa
 
 import mutate
 from knight import advisor, cli, gate, graph, parse, plan, run, scope
 
-needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 # More rounds find more; CI keeps the default so the job stays quick. Set KNIGHT_INJECTION_ROUNDS to dig deeper.
 ROUNDS = int(os.environ.get("KNIGHT_INJECTION_ROUNDS", "3"))
 LAB = mutate.Lab()
