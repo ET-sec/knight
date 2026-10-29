@@ -67,6 +67,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from knight import daemons, guard, images, lab, parse, profile
@@ -94,6 +95,9 @@ MODES = (GUARDED, RESOLVE)
 
 class RunError(Exception):
     """The call cannot run, for a reason the run record names."""
+
+    # Set by Backend.run when the tool was killed at a timeout its deadline, the window end, had cut short.
+    window_cut = False
 
 
 class UnstoppedError(RunError):
@@ -163,6 +167,22 @@ class Outcome:
     seconds: float | None = None
     unstopped: bool = False
     cleanup: str | None = None
+    # The deadline had passed when the guard came up, so the tool never started; `stopped` says so.
+    closed: bool = False
+
+
+def _wall() -> datetime:
+    return datetime.now(UTC)
+
+
+def capped(timeout: int, deadline: datetime | None, now: datetime) -> int | None:
+    """A tool's timeout cut to the whole seconds left before `deadline`, at least one; None once the deadline has passed."""
+    if deadline is None:
+        return timeout
+    left = (deadline - now).total_seconds()
+    if left <= 0:
+        return None
+    return min(timeout, max(1, int(left)))
 
 
 # Asked with False before the guard starts and with True once it is up; returns why the call must not go on, or None.
@@ -216,6 +236,8 @@ class Backend(Protocol):
         timeout: int | None = None,
         stopped: Stopped | None = None,
         ran: Callable[[], None] | None = None,
+        deadline: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own.
 
@@ -227,6 +249,9 @@ class Backend(Protocol):
         tool that finished returns its output, with `unstopped` set and `cleanup` naming why when its guard's removal
         was not confirmed. `ran`, when
         given, is called as soon as the tool container is done, whatever came of it, while the guard is still up.
+        `deadline`, the engagement window's end, cuts `timeout` to the seconds left on `clock` (the wall clock when
+        None), measured once the guard is up and just before the tool starts; once it has passed the tool never
+        starts and the outcome is stopped with `closed` set.
         """
         ...
 
@@ -471,6 +496,8 @@ class Docker:
         timeout: int | None = None,
         stopped: Stopped | None = None,
         ran: Callable[[], None] | None = None,
+        deadline: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation)
@@ -484,12 +511,20 @@ class Docker:
             port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
         )
         why: str | None = None
+        closed = window_cut = False
         proc: subprocess.CompletedProcess[bytes] | None = None
         failed: Exception | None = None
         started = time.monotonic()
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.
             why = stopped(True) if stopped else None
+            if not why:
+                # The window end is measured now, after the guard start, so the tool never runs past it.
+                cut = capped(timeout, deadline, (clock or _wall)())
+                if cut is None:
+                    why, closed = "the engagement window ended before the tool started", True
+                else:
+                    window_cut, timeout = cut < timeout, cut
             if not why:
                 cmd = container_argv(prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
                 started = time.monotonic()
@@ -502,7 +537,13 @@ class Docker:
             failed = exc
         finally:
             left = self._remove(guard_name)
-        return ended(why, proc, failed, left, round(time.monotonic() - started, 3))
+        try:
+            outcome = ended(why, proc, failed, left, round(time.monotonic() - started, 3))
+        except RunError as exc:
+            exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            raise
+        outcome.closed = closed
+        return outcome
 
     def drop_guards(self, engagement: str) -> list[str]:
         return guard.drop_all(engagement, daemon=self.daemon)

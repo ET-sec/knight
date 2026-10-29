@@ -37,7 +37,9 @@ for one call, failing closed at every step:
    a lane stop while the fetch runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
    stop lets a fetch already under way finish. The fetcher's timeout is cut
-   to the seconds left before the engagement window ends, and a fetch
+   to the seconds left before the engagement window ends, measured once its
+   guard is up, a fetch whose guard comes up after the end never starts
+   (halted, `window_closed`), and a fetch
    killed there reads as halted with the cause `window_closed`.
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
@@ -776,10 +778,11 @@ def execute(
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
         isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
         # No fetch runs past the window, as run.execute caps a tool: the profile's timeout, or the seconds left.
-        timeout, at_window_end = credential.tool_timeout(prof.timeout_seconds, verified_scope, now())
+        # box.run measures the seconds left once the guard is up, and starts no fetch once the window has ended.
+        deadline = credential.window_end(verified_scope)
         try:
             # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
-            outcome = box.run(prof, argv, image, isolation, timeout=timeout, stopped=stopped, ran=lambda: held.sent(now().timestamp()))
+            outcome = box.run(prof, argv, image, isolation, timeout=prof.timeout_seconds, stopped=stopped, ran=lambda: held.sent(now().timestamp()), deadline=deadline, clock=now)
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
         except container.RunError as exc:
@@ -787,7 +790,7 @@ def execute(
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
             # did not confirm keeps its start open (audit.open_starts).
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
-            if at_window_end and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+            if exc.window_cut:
                 # The fetch ran into the window end and was killed there: the window stopped it, as a halt would.
                 said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
                 _query(call, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, failure_class=failure.POLICY)
@@ -798,6 +801,12 @@ def execute(
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
             _query(call, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
+            return result
+        if outcome.closed:
+            # The guard came up after the window ended, so the fetch never started and nothing was sent.
+            said = f"the engagement window ended at {verified_scope['window']['end']} before the fetch started"
+            _query(call, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), failure_class=failure.POLICY)
+            result.status, result.reasons, result.failure_class = "halted", [said], failure.POLICY
             return result
         if outcome.stopped:
             # A run or lane stop is followed and refused, as run.execute refuses it; only the kill switch reads as halted.

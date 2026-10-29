@@ -43,6 +43,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -131,6 +132,8 @@ class FakeBackend:
         self.lab_down: str | None = None
         self.answers: dict[str, Answer] = {}
         self.on_tool: Callable[[Run], Any] | None = None
+        # Called with the run once its guard is up, before the tool starts.
+        self.on_guard_start: Callable[[Run], None] | None = None
         self.hang: Callable[[Run], bool] = lambda run: False
         self.kill_fails: str | None = None
         self.remove_fails: str | None = None
@@ -187,6 +190,8 @@ class FakeBackend:
         timeout: int | None = None,
         stopped: container.Stopped | None = None,
         ran: Callable[[], None] | None = None,
+        deadline: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> container.Outcome:
         # Docker.run's own first step, so a spec it refuses never reaches the fake daemon either.
         container.check_isolation(isolation)
@@ -212,9 +217,19 @@ class FakeBackend:
             # guard.start's own check, so a port the real guard refuses is refused here too.
             raise guard.GuardError(f"egress port {port!r} is not a whole number from 1 to 65535")
         run.guard_box = self._start(f"{run.name}-guard", "guard", isolation)
-        why, proc, failed, started = None, None, None, time.monotonic()
+        if self.on_guard_start is not None:
+            # Starting the real guard takes time; a test moves its clock here to show it.
+            self.on_guard_start(run)
+        why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         try:
             why = ask(True)
+            if not why:
+                # As Docker.run: the window end is measured once the guard is up, just before the tool starts.
+                cut = container.capped(run.timeout, deadline, (clock or container._wall)())
+                if cut is None:
+                    why, closed = "the engagement window ended before the tool started", True
+                else:
+                    window_cut, run.timeout = cut < run.timeout, cut
             if not why:
                 started = time.monotonic()
                 try:
@@ -226,7 +241,13 @@ class FakeBackend:
             failed = exc
         finally:
             left = self._remove(run.guard_box)
-        return container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
+        try:
+            outcome = container.ended(why, proc, failed, left, round(time.monotonic() - started, 3))
+        except container.RunError as exc:
+            exc.window_cut = window_cut and isinstance(exc.__cause__, subprocess.TimeoutExpired)
+            raise
+        outcome.closed = closed
+        return outcome
 
     def kill(self, engagement: str, lane: str | None = None) -> list[str]:
         """Kill the running containers, guards included, whose labels match, as Docker's ps and kill do."""

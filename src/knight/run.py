@@ -85,7 +85,8 @@ Order matters, and every step fails closed:
    tool the run's own stop killed (an owner's proof that went stale, as
    `run_killed` says) is recorded halted with that cause. A tool's timeout
    is cut to the seconds left before the engagement window ends, on the
-   wall clock, and a tool killed there is recorded halted with the cause
+   wall clock once its guard is up, a tool whose guard comes up after the
+   end never starts, and a tool killed there is recorded halted with the cause
    `window_closed`. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
    `unstopped`, and its start stays open for the next halt. A tool that
@@ -908,10 +909,11 @@ def execute(
         result.record = write_record(result, extra)
         return result
 
-    # No tool runs past the window: its timeout is the profile's, or the seconds left before the window ends.
-    timeout, at_window_end = credential.tool_timeout(prof.timeout_seconds, verified_scope)
+    # No tool runs past the window: box.run cuts the profile's timeout to the seconds left before the window ends,
+    # measured once the guard is up, and starts no tool once it has ended.
+    deadline = credential.window_end(verified_scope)
     try:
-        outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=timeout, stopped=stopped)
+        outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=deadline, clock=lambda: credential._now())
     except (guard.GuardError, daemons.DaemonError) as exc:
         return refuse([str(exc)], failure.INFRA_TRANSIENT)
     except RunError as exc:
@@ -920,7 +922,7 @@ def execute(
         if unstopped:
             # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
             extra["unstopped"] = True
-        if at_window_end and isinstance(exc.__cause__, subprocess.TimeoutExpired):
+        if exc.window_cut:
             # The tool ran into the window end and was killed there: the window stopped it, as a halt would.
             extra["cause"] = credential.WINDOW_CLOSED
             ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
@@ -933,6 +935,12 @@ def execute(
         extra["cleanup"] = outcome.cleanup
     if outcome.guarded:
         extra["egress"] = egress
+    if outcome.closed:
+        # The guard came up after the window ended, so the tool never started: the window stopped the call.
+        extra["cause"] = credential.WINDOW_CLOSED
+        said = f"the engagement window ended at {verified_scope['window']['end']} before the tool started"
+        # A guard whose removal was not confirmed is named, as a stopped call names it.
+        return halt(f"{said}: {outcome.stopped}" if outcome.unstopped else said, failure.POLICY, None)
     if outcome.stopped:
         return refuse([outcome.stopped], stop_class())
     proc = outcome.proc

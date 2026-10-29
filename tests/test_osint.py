@@ -1225,6 +1225,45 @@ def test_an_osint_fetch_is_capped_at_the_window_end(signed, box, monkeypatch):
     assert 0 < timeouts[-1] <= 90 < profile.load("osint", "crtsh").timeout_seconds
 
 
+def _slow_guard(monkeypatch, doc, left, guard_seconds):
+    """The lookup's clock, `left` seconds before the window ends, moved `guard_seconds` on by each guard start."""
+    from datetime import datetime, timedelta
+
+    end = datetime.fromisoformat(str(doc["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(seconds=left)]
+    start = osint.guard.start
+
+    def slow(*a, **k):
+        clock[0] += timedelta(seconds=guard_seconds)
+        return start(*a, **k)
+
+    monkeypatch.setattr(osint.guard, "start", slow)
+    return lambda: clock[0]
+
+
+@needs_opa
+def test_an_osint_fetch_is_capped_at_the_window_end_measured_after_its_guard_starts(signed, box, monkeypatch):
+    # The cap was measured before the guard started.
+    timeouts = []
+    monkeypatch.setattr(osint.container, "_container", lambda cmd, name, timeout, **k: timeouts.append(timeout) or box.container(cmd, name, timeout, **k))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    doc = verified(signed)
+    assert go(box, call(), doc, now=_slow_guard(monkeypatch, doc, 90, 40)).status == "done"
+    assert 0 < timeouts[-1] <= 50
+
+
+@needs_opa
+def test_an_osint_fetch_whose_guard_comes_up_after_the_window_end_never_starts(signed, box, monkeypatch):
+    timeouts = []
+    monkeypatch.setattr(osint.container, "_container", lambda cmd, name, timeout, **k: timeouts.append(timeout) or box.container(cmd, name, timeout, **k))
+    doc = verified(signed)
+    result = go(box, call(), doc, now=_slow_guard(monkeypatch, doc, 30, 40))
+    assert timeouts == []
+    q = entries(osint.QUERY)[-1]
+    assert result.status == "halted" and result.failure_class == "policy", (result.status, result.reasons)
+    assert q["status"] == "halted" and q["cause"] == "window_closed" and q["failure_class"] == "policy" and q["sent"] is False
+
+
 @needs_opa
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_an_osint_fetch_killed_at_the_window_end_is_halted_window_closed(signed, box, monkeypatch, confirmed):

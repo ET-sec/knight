@@ -1261,7 +1261,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None):
             self.runs.append((argv[0], image, isolation, timeout))
             # The name lookup and the tool alike are asked before their guard and once it is up.
             assert stopped(False) is None and stopped(True) is None
@@ -2149,7 +2149,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None):
             self.runs.append((argv[0], image, isolation, timeout))
             assert stopped(False) is None and stopped(True) is None
             return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b""), guarded=True, seconds=0.0)
@@ -2370,6 +2370,42 @@ def test_a_tool_far_from_the_window_end_keeps_its_profiles_timeout(verified, hom
     assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
     (tool,) = fake.tools
     assert tool.timeout == profile.load("scout", "nmap").timeout_seconds
+
+
+def _slow_guard(monkeypatch, fake, sc, left, guard_seconds):
+    """The window ends `left` seconds from now, and starting the tool's guard takes `guard_seconds` on that clock."""
+    from datetime import datetime
+
+    end = datetime.fromisoformat(str(sc["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(seconds=left)]
+    monkeypatch.setattr(credential, "_now", lambda: clock[0])
+    # The tool's guard only: the lab lookup before it runs behind a guard of its own.
+    fake.on_guard_start = lambda r: None if r.resolving else clock.__setitem__(0, clock[0] + timedelta(seconds=guard_seconds))
+
+
+@needs_opa
+def test_a_tool_is_capped_at_the_window_end_measured_after_its_guard_starts(verified, home, monkeypatch):
+    # The cap was measured before the guard started, so a guard that took 40 seconds let the
+    # tool run 40 seconds past the window end.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _slow_guard(monkeypatch, fake, verified[0], 90, 40)
+    assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
+    (tool,) = fake.tools
+    assert 0 < tool.timeout <= 50
+
+
+@needs_opa
+def test_a_tool_whose_guard_comes_up_after_the_window_end_never_starts(verified, home, monkeypatch):
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _slow_guard(monkeypatch, fake, verified[0], 30, 40)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert fake.tools == []
+    assert result.status == "halted", (result.status, result.reasons)
+    assert result.reasons[0].startswith(f"the engagement window ended at {verified[0]['window']['end']} before the tool started")
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
 
 
 @needs_opa
