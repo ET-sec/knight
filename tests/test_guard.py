@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -93,6 +94,23 @@ def test_every_guard_keeps_no_container_log(fake):
     assert len(runs) == 2
     for args in runs:
         assert args[:5] == ["run", "-d", "--rm", "--log-driver", "none"], args
+
+
+def test_a_guard_carries_the_call_labels(fake):
+    # Slice 1.7: a guard carried the run, engagement, lane and role labels and nothing that named its call, so no sweep
+    # could find the guard of one call. A guard started for a call now carries knight.call, knight.attempt and
+    # knight.deadline, as the call's other containers do; one started for no call carries none of them.
+    f = fake()
+    call_id = "0123456789abcdef" * 2
+    deadline = datetime(2026, 10, 29, 12, 30, 5, tzinfo=UTC)
+    guard.start("172.18.0.2", "knight-lab", "g", "r1", "lab-001", "scout", daemon=daemons.lanes(), call_id=call_id, attempt=1, deadline=deadline)
+    guard.start(guard.EMBEDDED_RESOLVER, "knight-lab", "r", "r1", "lab-001", "scout", resolve=True, daemon=daemons.lanes(), call_id=call_id, attempt=2)
+    guard.start("172.18.0.2", "knight-lab", "o", "r1", "lab-001", "scout", daemon=daemons.lanes())
+    tool, lookup, other = [dockerargv.args(c) for c in f.calls if dockerargv.sub(c) == "run"]
+    labels = [[a for i, a in enumerate(args[1:]) if args[i] == "--label"] for args in (tool, lookup, other)]
+    assert labels[0][-3:] == [f"knight.call={call_id}", "knight.attempt=1", "knight.deadline=2026-10-29T12:30:05Z"]
+    assert labels[1][-3:] == [f"knight.call={call_id}", "knight.attempt=2", "knight.deadline="]
+    assert not [a for a in labels[2] if a.startswith(("knight.call=", "knight.attempt=", "knight.deadline="))]
 
 
 def test_guard_that_never_reports_ready_is_removed(fake):

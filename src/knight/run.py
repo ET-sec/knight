@@ -271,11 +271,30 @@ def unrecorded(engagement: str, extra: dict[str, Any], record: Path, exc: audit.
     )
 
 
+def one_outcome(start: int) -> Callable[[list[dict[str, Any]]], str | None]:
+    """The check for a call's outcome: it refuses a second `call` entry that names the start at entry `start`.
+
+    Run under the chain's write lock over the verified chain, so one commit takes one outcome however many
+    writers race to record it.
+    """
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        for entry in entries:
+            data = entry.get("data")
+            if entry.get("kind") == "call" and isinstance(data, dict) and type(data.get("start_entry")) is int and data["start_entry"] == start:
+                return f"the call started at entry {start} already has its outcome at entry {entry['seq']}"
+        return None
+
+    return check
+
+
 def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha256: str) -> None:
+    start = extra.get("start_entry")
     audit.append(
         result.call["engagement"],
         "call",
         {
+            "call_id": extra.get("call_id"),
             "status": result.status,
             "run_id": result.call["run_id"],
             "lane": result.call["lane"],
@@ -313,6 +332,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
         },
+        # A call that committed takes one outcome: a second `call` entry naming its start is refused.
+        check=one_outcome(start) if type(start) is int else None,
     )
 
 
@@ -472,15 +493,18 @@ def resolve(
     guard_image: str | None = None,
     stopped: container.Stopped | None = None,
     name: str | None = None,
+    call_id: str | None = None,
+    attempt: int | None = None,
 ) -> str:
     """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
     A profile without its own resolve step resolves with the scout lane's nmap list scan. `image` is the
     resolver's image when the caller already built or found it, `backend` the one the call runs on, and
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
-    a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
-    a stop raises RunError with its reason, or container.UnstoppedError with `ran` False when the guard may not have
-    been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
+    a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool.
+    `call_id` and `attempt` name the call the lookup belongs to: its container is knight-<call id>-<attempt>-resolve
+    unless `name` says otherwise, and both it and its guard carry them as labels. A stop raises RunError with its
+    reason, or container.UnstoppedError with `ran` False when the guard may not have been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
     with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError. A name off the lab raises RunError
     before any container: execute() looks such a name up over DNS over HTTPS before the claim
     (authorize.Prover.target_address), and no container ever does.
@@ -491,12 +515,14 @@ def resolve(
         # On the egress network Docker's resolver forwards a lookup from the daemon's own namespace, past any guard.
         raise RunError(f"{target!r} is off the lab, and Knight looks names off the lab up only over DNS over HTTPS, never in a container")
     prof = resolver(prof)
-    name = name or f"knight-resolve-{secrets.token_hex(4)}"
+    name = name or (f"knight-{call_id}-{attempt}-resolve" if call_id is not None else f"knight-resolve-{secrets.token_hex(4)}")
     box = backend or container.backend()
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
     # one, the backend makes it ready on the daemon the lookup runs on.
     image = image or box.image(prof, engagement)
-    isolation = container.Isolation(network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE)
+    isolation = container.Isolation(
+        network, run_id, engagement, lane, allowed=guard.EMBEDDED_RESOLVER, guard_image=guard_image, mode=container.RESOLVE, call_id=call_id, attempt=attempt,
+    )
     outcome = box.run(prof, prof.resolve_argv(target), image, isolation, name=name, timeout=60, stopped=stopped)
     if outcome.stopped and outcome.unstopped:
         raise container.UnstoppedError(outcome.stopped, ran=False)
@@ -542,6 +568,9 @@ def execute(
     """
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
+    # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
+    # containers' names and labels all name it, and a call refused before its commit names one too.
+    call_id, attempt = secrets.token_hex(16), 1
     # Fields only the harness may set; a caller's value is discarded.
     call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of")}
     try:
@@ -568,7 +597,7 @@ def execute(
     if call["tool"] in tools.grandfathered():
         result = Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"], failure_class=failure.POLICY)
         if not dry_run:
-            result.record = write_record(result, {"plan": ref})
+            result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
     # A halt file overrides the signed scope's initial value.
     verified_scope = audit.apply_halt(verified_scope)
@@ -593,7 +622,7 @@ def execute(
     except (profile.ProfileError, findings.FindingError) as exc:
         result = Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
         if not dry_run:
-            result.record = write_record(result, {"plan": ref})
+            result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
     digest = profile.args_sha256(template)
     if call.get("args_sha256") not in (None, digest):
@@ -601,7 +630,7 @@ def execute(
     call["args_sha256"] = digest
     if egress_port is not None:
         call["egress_port"] = egress_port
-    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref}
+    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref, "call_id": call_id}
     if dry_run:
         return Result("dry_run", call, argv=template)
     # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
@@ -872,9 +901,12 @@ def execute(
                 address = found.address
             else:
                 # An address is its own; a lab name is looked up here, behind its guard.
-                lookup = f"knight-resolve-{secrets.token_hex(4)}"
+                lookup = f"knight-{call_id}-{attempt}-resolve"
                 may_run[:] = [lookup, f"{lookup}-guard"]
-                address = resolve(prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image, stopped=stopped, name=lookup)
+                address = resolve(
+                    prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image,
+                    stopped=stopped, name=lookup, call_id=call_id, attempt=attempt,
+                )
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a
             # killed lookup finds no address. Then the stop answers for the call, as once a tool ran: halted, never
@@ -943,7 +975,7 @@ def execute(
                     return verdict.reason
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
-                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by))
+                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id))
                 return None
 
             try:
@@ -968,8 +1000,10 @@ def execute(
 
         argv = prof.argv(inputs, {**slots, "resolved_ip": address})
         egress = {"network": network, "allowed": address, "port": egress_port}
-        isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
-        tool_name = f"knight-{secrets.token_hex(6)}"
+        isolation = container.Isolation(
+            network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image, call_id=call_id, attempt=attempt,
+        )
+        tool_name = f"knight-{call_id}-{attempt}"
         may_run[:] = [tool_name, f"{tool_name}-guard"]
 
         def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:

@@ -102,7 +102,7 @@ def tool_running(engagement_id: str) -> bool:
     containers can be the lookup alone; a halt test that waits for the tool waits for this.
     """
     names = ps("--filter", f"label=knight.engagement={engagement_id}", "--format", "{{.Names}}")
-    return any(not name.startswith("knight-resolve-") and not name.endswith("-guard") for name in names)
+    return any(not name.endswith(("-resolve", "-guard")) for name in names)
 
 
 def attached() -> list[str]:

@@ -84,13 +84,16 @@ def entry_data(
     address: str,
     claim: dict[str, Any] | None = None,
     spend: dict[str, Any] | None = None,
+    call_id: str | None = None,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
     `plan` is the plan reference with the plan record's entry, filled under the lock, or None for a call off any
-    plan; `spend` is the approval's `nonce`, its `batch` nonce or None, and the `signer`.
+    plan; `spend` is the approval's `nonce`, its `batch` nonce or None, and the `signer`. `call_id` is the id
+    run.execute minted for this attempt, which its `call` entry, its run record and its containers' names carry too.
     """
     data: dict[str, Any] = {
+        "call_id": call_id,
         "run_id": call["run_id"],
         "lane": call["lane"],
         "tool": call["tool"],

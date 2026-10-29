@@ -64,6 +64,9 @@ class GuardLog:
         # Kept only for a name lookup's guard, so every tool guard's entry keeps the shape it was written with.
         if kwargs.get("resolve"):
             got["resolve"] = True
+        # Kept only for a guard started for a call, so a guard of a call with no id keeps its shape.
+        if kwargs.get("call_id") is not None:
+            got.update(call_id=kwargs["call_id"], attempt=kwargs.get("attempt"), deadline=None if kwargs.get("deadline") is None else kwargs["deadline"].isoformat())
         self.events.append({"start": got})
         if self.on_start:
             self.on_start(got)

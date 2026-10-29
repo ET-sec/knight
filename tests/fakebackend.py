@@ -13,7 +13,8 @@ the image and the isolation), so a test reads the address and port a call's
 guard opened instead of the docker argv positions that happened to carry
 them.
 
-Every container it starts carries the labels Docker's would, so a kill by
+Every container it starts carries the labels Docker's would, the call's
+id, attempt and deadline among them when its spec names a call, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
 one there already running, or created and not yet started, for a test of
 what a halt finds; a halt's `remove_created` removes the created ones. It answers who
@@ -304,6 +305,8 @@ class FakeBackend:
         labels = {"knight.run": isolation.run_id, "knight.engagement": isolation.engagement, "knight.lane": isolation.lane}
         if role == "guard":
             labels["knight.role"] = "guard"
+        # A call's container and its guard also carry knight.call, knight.attempt and knight.deadline, as guard.call_labels gives them to Docker's.
+        labels.update(dict(item.split("=", 1) for item in guard.call_labels(isolation.call_id, isolation.attempt, isolation.deadline)[1::2]))
         with self._lock:
             box = Box(f"{next(self._ids):012x}", name, role, labels)
             self.boxes.append(box)

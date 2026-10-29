@@ -21,6 +21,14 @@ host; on a network with outside access it would forward a name it cannot
 answer from the daemon's own namespace, past every rule the guard sets. The
 lookup's container runs inside that guard as a tool runs inside its own.
 
+A guard is named for its container, `<name>-guard`, and a call's containers
+are named for the call: knight-<call id>-<attempt> for the tool and
+knight-<call id>-<attempt>-resolve for a name lookup, the call id being the
+one run.execute mints for each attempt. A guard started for a call carries
+the same `knight.call`, `knight.attempt` and `knight.deadline` labels as its
+container (call_labels), beside the run, engagement, lane and role labels,
+so every container of one call, guards included, is found by that call's id.
+
 On a halt the harness tells every guard of the engagement, on every daemon
 the halt sweeps (audit.py) but knight-re, where no guard runs, to drop all
 traffic before it kills the containers, so packets stop even before the tool
@@ -38,6 +46,7 @@ import contextlib
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from knight import daemons, images, parse
@@ -82,6 +91,19 @@ def ensure_egress_network(*, daemon: daemons.Daemon) -> None:
         _docker(daemon.argv("network", "create", EGRESS_NETWORK), env, f"cannot create {EGRESS_NETWORK!r}", "docker network create")
 
 
+def call_labels(call_id: str | None, attempt: int | None, deadline: datetime | None) -> list[str]:
+    """The docker labels that name a container's call: knight.call, knight.attempt and knight.deadline, or none.
+
+    A container started for a call carries all three, the deadline in UTC to the second and empty while the call has
+    none; one started for no call, such as an osint call's until its call id comes, carries none of them. The tool,
+    the name lookup and both their guards get the same three, so a sweep by call finds every container of one call.
+    """
+    if call_id is None:
+        return []
+    until = deadline.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if deadline is not None else ""
+    return ["--label", f"knight.call={call_id}", "--label", f"knight.attempt={attempt}", "--label", f"knight.deadline={until}"]
+
+
 def start(
     address: str,
     network: str,
@@ -95,13 +117,18 @@ def start(
     *,
     daemon: daemons.Daemon,
     resolve: bool = False,
+    call_id: str | None = None,
+    attempt: int | None = None,
+    deadline: datetime | None = None,
 ) -> str:
     """Start a guard open only to `address`, and only to TCP `port` there when one is given; return its name once its firewall is in place.
 
     `image` is the guard image the caller already made ready, and `network_ready` says the caller already made
     the egress network exist. Without them start does both itself. `daemon` is the daemon the guard's tool will
     run on. With `resolve`, the guard is a name lookup's: `address` must be Docker's resolver, EMBEDDED_RESOLVER,
-    with no port, and `network` an internal one, which the daemon is asked before the guard starts.
+    with no port, and `network` an internal one, which the daemon is asked before the guard starts. `call_id`,
+    `attempt` and `deadline` label the guard with the call it guards (call_labels); container.check_isolation has
+    checked their shape.
     """
     if resolve:
         if port is not None:
@@ -122,6 +149,7 @@ def start(
         "--label", f"knight.engagement={engagement}",
         "--label", "knight.role=guard",
         "--label", f"knight.lane={lane}",
+        *call_labels(call_id, attempt, deadline),
         "--network", network,
         "--cap-drop", "ALL", "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW",
         "--security-opt", "no-new-privileges:true",

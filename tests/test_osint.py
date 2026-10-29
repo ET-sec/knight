@@ -1669,7 +1669,8 @@ def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(sig
     monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     assert go(box, call(), verified(signed)).status == "done"
-    assert started == [{"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False}]
+    # A fetcher's call names no call id until slice 1.7 gives it one, so its guard carries no call labels.
+    assert started == [{"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": None, "attempt": None, "deadline": None}]
 
 
 # --- The osint guard opens only TCP 443 -----------------------------------------

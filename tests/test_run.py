@@ -140,7 +140,7 @@ def docker(monkeypatch):
 
     def stop(name, **_):
         fake.guard_events.append(("stop", name))
-        (fake.resolve_guards if name.startswith("knight-resolve-") else fake.guards).append(("stopped", name))
+        (fake.resolve_guards if name.endswith("-resolve-guard") else fake.guards).append(("stopped", name))
 
     monkeypatch.setattr(run.guard, "start", start)
     monkeypatch.setattr(run.guard, "stop", stop)
@@ -1451,9 +1451,11 @@ def test_one_call_makes_the_guard_image_ready_once_for_its_lookup_and_its_tool(v
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert ensured == ["image"]
+    # Both guards carry the call they guard: its id and attempt, and no deadline yet.
+    call = {"call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": None}
     assert started == [
-        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": True},
-        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False},
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": True, **call},
+        {"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, **call},
     ]
 
 
@@ -1496,10 +1498,12 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     monkeypatch.setattr(container, "backend", lambda: box)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
+    # Both specs name the call they run for, as its run record does.
+    call_id = json.loads(result.record.read_text())["call_id"]
     assert box.runs == [
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve"), 60),
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="127.0.0.11", guard_image="guard-img", mode="resolve", call_id=call_id, attempt=1), 60),
         # The tool's timeout is passed as run.execute sets it: the profile's, far from the window end.
-        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img"), profile.load("scout", "nmap").timeout_seconds),
+        ("nmap", "img-nmap", container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", guard_image="guard-img", call_id=call_id, attempt=1), profile.load("scout", "nmap").timeout_seconds),
     ]
     assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
 
@@ -1746,7 +1750,8 @@ def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_gu
     assert fake.runs[0].resolving
     assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"] == []
     assert [e["kind"] for e in seen["tool"]] == ["call_started"]
-    assert seen["tool"][0]["data"] == {"run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2"}
+    call_id = json.loads(result.record.read_text())["call_id"]
+    assert seen["tool"][0]["data"] == {"call_id": call_id, "run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2"}
 
 
 @needs_opa
@@ -1906,6 +1911,81 @@ def test_a_commit_the_chain_refuses_starts_no_tool_and_removes_the_guard(verifie
     assert result.status == "refused" and result.reasons == [words]
     entry = _calls()[-1]
     assert entry["start_entry"] is None and entry["status"] == "refused" and _open_starts() == []
+
+
+# --- Every call carries a call id in its names and labels, and one commit takes one outcome ---------
+# Each test below failed before its fix.
+
+CALL_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _label(cmd, key):
+    """The value of the docker label `key` in one docker run command, or None when the command carries no such label."""
+    found = [cmd[i + 1].split("=", 1)[1] for i, a in enumerate(cmd[:-1]) if a == "--label" and cmd[i + 1].startswith(f"{key}=")]
+    return found[0] if found else None
+
+
+@needs_opa
+def test_container_names_and_labels_carry_the_call(verified, home, docker, monkeypatch):
+    # Names were random (knight-<12 hex>, knight-resolve-<8 hex>) and no label named the call, so nothing on the
+    # daemon tied a container to the chain entry that committed it. Now the lookup, the tool and both guards carry
+    # the call id: in their names, knight-<call id>-<attempt>, and in the knight.call and knight.attempt labels, with
+    # a knight.deadline label beside them.
+    real = run.guard.start
+    guard_labels = []
+
+    def start(*args, **kwargs):
+        guard_labels.append({k: kwargs.get(k) for k in ("call_id", "attempt", "deadline")})
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(run.guard, "start", start)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    lookup, tool = docker.calls
+    assert "-sL" in lookup
+    name = re.fullmatch(r"knight-([0-9a-f]{32})-1", tool[tool.index("--name") + 1])
+    assert name, tool
+    call_id = name.group(1)
+    assert _calls()[-1]["call_id"] == call_id
+    assert lookup[lookup.index("--name") + 1] == f"knight-{call_id}-1-resolve"
+    assert tool[tool.index("--name") + 1] == f"knight-{call_id}-1"
+    for cmd in (lookup, tool):
+        assert (_label(cmd, "knight.call"), _label(cmd, "knight.attempt"), _label(cmd, "knight.deadline")) == (call_id, "1", "")
+    assert [e[1] for e in docker.guard_events if e[0] == "start"] == [f"knight-{call_id}-1-resolve-guard", f"knight-{call_id}-1-guard"]
+    assert guard_labels == [{"call_id": call_id, "attempt": 1, "deadline": None}] * 2
+
+
+@needs_opa
+def test_a_second_outcome_for_one_commit_is_refused(verified, home, docker):
+    # Nothing stopped a second `call` entry naming a start that already had its outcome, so one commit could read as
+    # two calls. The outcome is now a checked append that refuses it, naming both entries, and leaves the chain as it was.
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    start, outcome = entries[-1]["data"]["start_entry"], entries[-1]["seq"]
+    record = json.loads(result.record.read_text())
+    with pytest.raises(audit.AuditError, match=rf"the call started at entry {start} already has its outcome at entry {outcome}"):
+        run.write_record(result, {"start_entry": start, "daemon": record["daemon"], "call_id": record.get("call_id")})
+    assert audit.read("lab-001") == entries
+
+
+@needs_opa
+def test_every_entry_of_an_attempt_names_its_call_id(verified, home, docker):
+    # The start named no call id, and neither did a refusal before it, so two attempts of one call could not be told
+    # apart from two calls. The id is minted at the top of run.execute, so the commit, the outcome and the run record
+    # of one attempt name the same id, and a call refused before its commit names one too.
+    done = run.execute(dict(SCAN), verified[0], verified[2])
+    assert done.status == "done", done.reasons
+    start, outcome = audit.read("lab-001")[-2:]
+    assert start["kind"] == audit.CALL_STARTED and outcome["kind"] == "call"
+    call_id = outcome["data"]["call_id"]
+    assert CALL_ID.fullmatch(call_id)
+    assert start["data"]["call_id"] == call_id == json.loads(done.record.read_text())["call_id"]
+    refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
+    assert refused.status == "refused"
+    other = _calls()[-1]
+    assert CALL_ID.fullmatch(other["call_id"]) and other["call_id"] != call_id and other["start_entry"] is None
+    assert json.loads(refused.record.read_text())["call_id"] == other["call_id"]
 
 
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
@@ -2524,7 +2604,7 @@ def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
     assert ensured == ["image"]
-    assert started == [{"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False}]
+    assert started == [{"port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": None}]
 
 
 @needs_opa
@@ -2563,7 +2643,8 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     monkeypatch.setattr(container, "backend", lambda daemon=None: box)
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
-    assert box.runs == [("nmap", "img-nmap", container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img"), profile.load("scout", "nmap").timeout_seconds)]
+    call_id = json.loads(result.record.read_text())["call_id"]
+    assert box.runs == [("nmap", "img-nmap", container.Isolation("knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1), profile.load("scout", "nmap").timeout_seconds)]
 
 
 @needs_opa

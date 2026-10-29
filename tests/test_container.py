@@ -313,6 +313,43 @@ def test_both_backends_refuse_a_resolve_spec_that_opens_anything_but_dockers_res
     assert log == []
 
 
+CALL_ID = "0123456789abcdef" * 2
+
+
+@pytest.mark.parametrize(("change", "why"), [
+    ({"call_id": "0123ABCD" * 4, "attempt": 1}, "call id '0123ABCD0123ABCD0123ABCD0123ABCD' is not 32 lowercase hexadecimal digits"),
+    ({"call_id": "knight-x", "attempt": 1}, "call id 'knight-x' is not 32 lowercase hexadecimal digits"),
+    ({"call_id": CALL_ID, "attempt": 0}, "attempt 0 is not a whole number from 1"),
+    ({"call_id": CALL_ID, "attempt": True}, "attempt True is not a whole number from 1"),
+    ({"call_id": CALL_ID}, "attempt None is not a whole number from 1"),
+    ({"attempt": 1}, "an attempt or a deadline belongs to a call, and this spec names no call id"),
+    ({"call_id": CALL_ID, "attempt": 1, "deadline": datetime(2026, 10, 29, 12, 0)}, "deadline 2026-10-29 12:00:00 is not a time with its time zone"),
+    ({"call_id": CALL_ID, "attempt": 1, "deadline": "2026-10-29T12:00:00Z"}, "deadline '2026-10-29T12:00:00Z' is not a time with its time zone"),
+])
+def test_both_backends_refuse_a_spec_whose_call_is_misshapen(backend, change, why):
+    # Slice 1.7: the call id, the attempt and the deadline become names and labels a sweep finds containers by, so a
+    # spec that carries a malformed one is refused in the same words before anything is asked or started.
+    box, log, _ = backend
+    spec = container.Isolation(**{"network": "knight-lab", "run_id": "r1", "engagement": "lab-001", "lane": "scout", "allowed": "172.18.0.2", **change})
+    with pytest.raises(container.RunError, match=rf"^{re.escape(why)}$"):
+        box.run(PROF, ARGV, "knight-nmap:test", spec, name=NAME, stopped=lambda guard_up: log.append(("asked", guard_up)))
+    assert log == []
+
+
+def test_the_fake_labels_a_calls_containers_as_docker_does():
+    # Docker labels the tool and its guard with the call (container_argv, guard.start); the fake's containers carry
+    # the same labels, so a sweep by call label finds on the fake what it would find on a daemon.
+    fake = fakebackend.FakeBackend()
+    fake.answers = {"nmap.service_scan": lambda r: b"<nmaprun/>"}
+    spec = container.Isolation("knight-lab", "r1", "lab-001", "scout", allowed="172.18.0.2", call_id=CALL_ID, attempt=1, deadline=datetime(2026, 10, 29, 12, 0, tzinfo=UTC))
+    fake.run(PROF, ARGV, "knight-nmap:test", spec, name=f"knight-{CALL_ID}-1")
+    (run,) = fake.runs
+    want = {"knight.call": CALL_ID, "knight.attempt": "1", "knight.deadline": "2026-10-29T12:00:00Z"}
+    assert {k: run.tool_box.labels[k] for k in want} == {k: run.guard_box.labels[k] for k in want} == want
+    plain = fake.place("lab-001")
+    assert not set(want) & set(plain.labels)
+
+
 def test_both_backends_put_a_lab_lookup_behind_its_guard_in_the_same_order(backend):
     # The lookup now has a guard of its own, so it is asked, guarded and cleaned up exactly as a tool is: the run
     # loop's stops reach it, and its guard is gone before the call's tool guard starts.

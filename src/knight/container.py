@@ -84,6 +84,8 @@ INFO_SECONDS = 5
 MAX_INFO = 1024 * 1024
 # An engine id as Docker writes one: a UUID on Docker 26 and later, colon-separated base32 groups before.
 DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
+# A call id as run.execute mints one, secrets.token_hex(16): it goes into container names and labels.
+CALL_ID = re.compile(r"[0-9a-f]{32}")
 # How long a daemon has to name one of Knight's networks' subnets, and Docker's words for a network it does not have
 # (older engines say "No such network", newer ones "network knight-lab not found").
 NETWORK_SECONDS = 10
@@ -124,7 +126,9 @@ class Isolation:
     Every container runs behind a guard of its own. In `guarded` mode `allowed` is the one address the guard
     opens, and `port` the one TCP port there for a one-port profile or an osint source (443). In `resolve` mode
     `allowed` is Docker's embedded resolver (guard.EMBEDDED_RESOLVER), `port` stays None and `network` is the lab's.
-    `guard_image` is the guard image the call already made ready.
+    `guard_image` is the guard image the call already made ready. `call_id` and `attempt` name the call the
+    container belongs to and `deadline` the time its call must be over by, in the knight.call, knight.attempt and
+    knight.deadline labels of the container and its guard (guard.call_labels); a spec with no call id carries none.
     """
 
     network: str
@@ -135,6 +139,9 @@ class Isolation:
     port: int | None = None
     guard_image: str | None = None
     mode: str = GUARDED
+    call_id: str | None = None
+    attempt: int | None = None
+    deadline: datetime | None = None
 
 
 def check_isolation(isolation: Isolation) -> None:
@@ -142,8 +149,24 @@ def check_isolation(isolation: Isolation) -> None:
 
     A spec with no address would run its container on the open network. A resolve spec runs only on the lab
     network: Docker's resolver forwards nothing from the host only on an internal network, and the lab's is the one
-    Knight looks names up on. It opens Docker's resolver and nothing else, with no port.
+    Knight looks names up on. It opens Docker's resolver and nothing else, with no port. A call id is 32 lowercase
+    hexadecimal digits with a whole attempt number from 1, and a deadline a time with its time zone; an attempt or a
+    deadline with no call id is refused, since every label of a call names the call.
     """
+    if isolation.call_id is None:
+        if isolation.attempt is not None or isolation.deadline is not None:
+            raise RunError("an attempt or a deadline belongs to a call, and this spec names no call id")
+    else:
+        if not isinstance(isolation.call_id, str) or not CALL_ID.fullmatch(isolation.call_id):
+            raise RunError(f"call id {isolation.call_id!r} is not 32 lowercase hexadecimal digits")
+        if type(isolation.attempt) is not int or isolation.attempt < 1:
+            raise RunError(f"attempt {isolation.attempt!r} is not a whole number from 1")
+        until = isolation.deadline
+        if isinstance(until, datetime):
+            if until.utcoffset() is None:
+                raise RunError(f"deadline {until} is not a time with its time zone")
+        elif until is not None:
+            raise RunError(f"deadline {until!r} is not a time with its time zone")
     if isolation.allowed is None:
         raise RunError("the isolation spec names no address for its guard, and Knight runs no container on an open network")
     if isolation.mode not in MODES:
@@ -298,6 +321,7 @@ def backend(daemon: daemons.Daemon | None = None) -> Backend:
 
 def container_argv(
     prof: profile.Profile, argv: list[str], network: str, name: str, run_id: str, engagement: str, lane: str = "", image: str | None = None, *, daemon: daemons.Daemon,
+    call_id: str | None = None, attempt: int | None = None, deadline: datetime | None = None,
 ) -> list[str]:
     if not image:
         # The backend made the image ready before the call was claimed; a build here would land on whatever daemon built it.
@@ -309,6 +333,8 @@ def container_argv(
         "--label", f"knight.run={run_id}",
         "--label", f"knight.engagement={engagement}",
         "--label", f"knight.lane={lane}",
+        # The call this container belongs to, as its guard is labelled (guard.call_labels), so a sweep finds both.
+        *guard.call_labels(call_id, attempt, deadline),
         "--network", network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges:true",
@@ -519,6 +545,7 @@ class Docker:
         guard.start(
             isolation.allowed, isolation.network, guard_name, isolation.run_id, isolation.engagement, isolation.lane,
             port=isolation.port, image=isolation.guard_image, daemon=self.daemon, resolve=isolation.mode == RESOLVE,
+            call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
         )
         why: str | None = None
         closed = window_cut = False
@@ -539,7 +566,10 @@ class Docker:
                 # The call's commit, after the last stop check: nothing it spends is written for a call stopped here.
                 why = commit()
             if not why:
-                cmd = container_argv(prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
+                cmd = container_argv(
+                    prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,
+                    call_id=isolation.call_id, attempt=isolation.attempt, deadline=isolation.deadline,
+                )
                 started = time.monotonic()
                 try:
                     proc = _container(cmd, name, timeout, kill=self._kill, env=self.daemon.env())
