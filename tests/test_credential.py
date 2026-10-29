@@ -175,8 +175,8 @@ def test_every_uncounted_mark_has_a_class(home):
     from knight import failure
 
     assert failure.NAMES == ("target_caused", "decoy", "policy", "infra_transient", "infra_fatal", "infra_disruption", "tool", "operator", "unknown_outcome")
-    # Two are reserved: no code writes them until slices 1.7 and later.
-    assert failure.WRITTEN == tuple(n for n in failure.NAMES if n not in ("infra_disruption", "unknown_outcome"))
+    # One is reserved: no code writes it yet. knight reconcile writes unknown_outcome.
+    assert failure.WRITTEN == tuple(n for n in failure.NAMES if n != "infra_disruption")
     assert tuple(failure.MARKS) == credential.UNCOUNTED
     assert all(cls in failure.WRITTEN for cls in failure.MARKS.values())
     assert failure.MARKS == {

@@ -86,8 +86,8 @@ INFO_SECONDS = 5
 MAX_INFO = 1024 * 1024
 # An engine id as Docker writes one: a UUID on Docker 26 and later, colon-separated base32 groups before.
 DAEMON_ID = re.compile(r"[A-Za-z0-9:-]{1,128}")
-# A call id as run.execute mints one, secrets.token_hex(16): it goes into container names and labels.
-CALL_ID = re.compile(r"[0-9a-f]{32}")
+# A call id as run.execute mints one (daemons.CALL_ID).
+CALL_ID = daemons.CALL_ID
 # How long a daemon has to name one of Knight's networks' subnets, and Docker's words for a network it does not have
 # (older engines say "No such network", newer ones "network knight-lab not found").
 NETWORK_SECONDS = 10
@@ -326,6 +326,21 @@ class Backend(Protocol):
         A halt calls it after the kill, for a container docker run had made and not yet started. Raises
         daemons.DaemonError when no docker command line can be found or the daemon does not answer, and
         daemons.UnconfirmedError when the daemon still lists a created container after its removal.
+        """
+        ...
+
+    def labelled(self, engagement: str) -> daemons.Labelled:
+        """Every container labelled with this engagement, in any state, each with its knight.call label (daemons.labelled).
+
+        Raises daemons.DaemonError when no docker command line can be found or the daemon does not answer.
+        """
+        ...
+
+    def kill_call(self, call_id: str) -> list[str]:
+        """Remove every container labelled with this call, in any state, guards and name lookups included; returns the ids removed.
+
+        Returns once a listing by the call's label shows none of them. Raises daemons.DaemonError when no docker command
+        line can be found or the daemon does not answer, and daemons.UnconfirmedError when the daemon still lists one.
         """
         ...
 
@@ -709,6 +724,34 @@ class Docker:
         if again.more:
             said.append(f"listed more created containers than the {daemons.MAX_PS} bytes of docker ps Knight reads")
         raise daemons.UnconfirmedError(f"{where} {'; '.join(said)}", [cid for cid in removed if cid not in again], list(again)[: daemons.MAX_IDS])
+
+
+    def labelled(self, engagement: str) -> daemons.Labelled:
+        return daemons.labelled(self.daemon, *_labelled(engagement, None))
+
+    def kill_call(self, call_id: str) -> list[str]:
+        if not CALL_ID.fullmatch(call_id):
+            raise RunError(f"call id {call_id!r} is not one run.execute mints")
+        filters = ["--filter", f"label=knight.call={call_id}"]
+        where = f"the Docker daemon {self.daemon.name} at {self.daemon.host}"
+        removed: list[str] = []
+        failed: str | None = None
+        # docker rm -f kills a running container and removes it in one step, and removes a created or exited one too.
+        # Each round lists the call's containers again, so one docker run made meanwhile is caught by the next.
+        for _ in range(daemons.ROUNDS):
+            listing = daemons.labelled(self.daemon, *filters)
+            if not listing and not listing.more:
+                return removed
+            for start in range(0, len(listing), daemons.MAX_IDS):
+                batch = listing[start : start + daemons.MAX_IDS]
+                # `--` ends the options, as for a kill.
+                failed = daemons.failure(self.daemon, "rm", "-f", "--", *batch) or failed
+                removed += [cid for cid in batch if cid not in removed]
+        listing = daemons.labelled(self.daemon, *filters)
+        if not listing and not listing.more:
+            return removed
+        said = f"still listed {daemons.named(list(listing))} of call {call_id} after {daemons.ROUNDS} rounds of docker rm -f" if listing else f"listed more containers of call {call_id} than the {daemons.MAX_PS} bytes of docker ps Knight reads"
+        raise daemons.UnconfirmedError(f"{where} {said}" + (f": {failed}" if failed else ""), [cid for cid in removed if cid not in listing], list(listing)[: daemons.MAX_IDS])
 
 
 def _labelled(engagement: str, lane: str | None) -> list[str]:

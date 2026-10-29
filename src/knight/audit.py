@@ -132,6 +132,8 @@ SECOND_SWEEP_SECONDS = 1.0
 # The longest one daemon's sweep, both passes, may hold a halt: past it the daemon's row reads as not reached and the halt goes on.
 SWEEP_SECONDS = 60.0
 CALL_STARTED, HALT_INCOMPLETE = "call_started", "halt_incomplete"
+# knight reconcile's entries (reconcile.py): a slot it released, naming the start, and the orphans it killed.
+SLOT_RELEASE, ORPHAN_KILLED = "slot_release", "orphan_killed"
 # The longest a write or a read waits for the chain's lock. A checked append on a chain of 100,000 entries takes
 # about two seconds, so a few dozen writers queued behind one another can wait close to a minute.
 LOCK_SECONDS = 60.0
@@ -460,8 +462,10 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Call starts that nothing has closed yet: work whose containers may still run.
 
     A `call` or an `osint_query` naming the start closes it, unless it says a container of the call may still run
-    (`unstopped`: its daemon did not confirm the kill at the timeout or the guard's removal). A halt that reached
-    the daemon id the start recorded closes it, and so does a `halt_incomplete` that reported that daemon replaced.
+    (`unstopped`: its daemon did not confirm the kill at the timeout or the guard's removal). A `slot_release` naming
+    the start closes it too: knight reconcile writes one only after such an outcome, once the kill is confirmed
+    (reconcile.py). A halt that reached the daemon id the start recorded closes it, and so does a `halt_incomplete`
+    that reported that daemon replaced.
     """
     open_: dict[Any, dict[str, Any]] = {}
     for e in entries:
@@ -470,6 +474,8 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if kind == CALL_STARTED and type(e.get("seq")) is int:
             open_[e["seq"]] = e
         elif kind in ("call", "osint_query") and type(data.get("start_entry")) is int and data.get("unstopped") is not True:
+            open_.pop(data["start_entry"], None)
+        elif kind == SLOT_RELEASE and type(data.get("start_entry")) is int:
             open_.pop(data["start_entry"], None)
         elif kind == "halt":
             open_ = {seq: w for seq, w in open_.items() if not reached_by(data, w["data"].get("daemon") if isinstance(w.get("data"), dict) else None)}

@@ -124,7 +124,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, reconcile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -595,13 +595,42 @@ def execute(
     cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
     halted with that cause, or None.
     """
+    # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
+    # containers' names and labels all name it, and a call refused before its commit names one too. The call's lease
+    # (reconcile.lease) is held from here until the call returns, so knight reconcile leaves the call alone while this
+    # process lives and may settle it once the process has died. A dry run, which writes nothing, takes no lease, and
+    # neither does a call whose engagement cannot name a folder, which _execute refuses before any entry.
+    call_id = secrets.token_hex(16)
+    engagement = call.get("engagement") if isinstance(call, dict) else None
+    if dry_run or not isinstance(engagement, str) or not paths.safe_id(engagement):
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, call_id=call_id)
+    with reconcile.lease(engagement, call_id):
+        return _execute(call, verified_scope, public_key, approval_doc=approval_doc, ledger_path=ledger_path, allow_rootful=allow_rootful, dry_run=dry_run, lane_stopped=lane_stopped, batch_doc=batch_doc, prover=prover, run_stopped=run_stopped, run_killed=run_killed, per_target=per_target, call_id=call_id)
+
+
+def _execute(
+    call: dict[str, Any],
+    verified_scope: dict[str, Any],
+    public_key: Path,
+    approval_doc: dict[str, Any] | None = None,
+    ledger_path: Path | None = None,
+    allow_rootful: bool = False,
+    dry_run: bool = False,
+    lane_stopped: Callable[[], str | None] | None = None,
+    batch_doc: dict[str, Any] | None = None,
+    prover: authorize.Prover | None = None,
+    run_stopped: Callable[[], str | None] | None = None,
+    run_killed: Callable[[], tuple[str, str] | None] | None = None,
+    per_target: int = 1,
+    *,
+    call_id: str,
+) -> Result:
+    """execute's body, run under the lease of the call id execute minted."""
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
     if type(per_target) is not int or per_target < 1:
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
-    # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
-    # containers' names and labels all name it, and a call refused before its commit names one too.
-    call_id, attempt = secrets.token_hex(16), 1
+    attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
     call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of")}
     try:

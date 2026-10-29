@@ -66,8 +66,9 @@ MAX_RANK = 1_000_000
 # security.txt read are written while planning and before a call starts, so counting them would make every
 # plan stale; a revocation does count. A waiver for a flagged tool image (images.WAIVER) is applied while a call's
 # image is made ready, before its claim, and says nothing about the targets; so is the note that a call ran on a stale
-# clean scan record (images.STALE). Acknowledging a pause only lets a run id's calls start again.
-NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown", "credential_renew_failed")
+# clean scan record (images.STALE). Acknowledging a pause only lets a run id's calls start again. knight reconcile's
+# slot release and orphan kill only free a slot and stop containers whose calls left no output behind.
+NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown", "credential_renew_failed", "slot_release", "orphan_killed")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule")
 
 
@@ -158,7 +159,8 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
     A call entry that says a container of the call may still run
     (`unstopped`) leaves its claim open, as it leaves its call start open
     (audit.open_starts), so planning stays refused until a halt reaches
-    that daemon. A halt kills every container of the engagement on each
+    that daemon or a `slot_release` names the start that holds the claim
+    (knight reconcile, once the kill is confirmed). A halt kills every container of the engagement on each
     daemon it reaches, so it closes the claims whose recorded daemon id it reached,
     and every claim when it or the claim predates daemon records (audit.py).
     A claim on a daemon the halt did not reach stays open, so planning stays
@@ -186,6 +188,8 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
             finished = key(ref.get("entry"), ref.get("rank"))
             if finished is not None:
                 open_.pop(finished, None)
+        elif kind == audit.SLOT_RELEASE and type(data.get("start_entry")) is int:
+            open_ = {k: c for k, c in open_.items() if c.get("seq") != data["start_entry"]}
         elif kind == "halt":
             open_ = {k: c for k, c in open_.items() if not audit.reached_by(data, c["data"].get("daemon") if isinstance(c.get("data"), dict) else None)}
         elif kind == audit.HALT_INCOMPLETE:

@@ -12,7 +12,8 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `infra_disruption`: reserved for slice 1.7 and later (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, or a source that stopped answering.
 - `operator`: a pause or cancel by the operator.
-- `unknown_outcome`: reserved for slice 1.7 and later (a lost runner after the commit point).
+- `unknown_outcome`: a lost runner after the commit point; knight reconcile writes it on the `abandoned` outcome of a call
+  whose process died after its commit (reconcile.py).
 
 The run credential counts a refusal only when its class is `target_caused` or `policy` and it carries none of
 the seven uncounted marks (credential.UNCOUNTED). Those two classes keep the marks because a plan claim, a run
@@ -39,8 +40,8 @@ UNKNOWN_OUTCOME = "unknown_outcome"
 
 # The nine classes of system-design section 14.1, in its order.
 NAMES = (TARGET_CAUSED, DECOY, POLICY, INFRA_TRANSIENT, INFRA_FATAL, INFRA_DISRUPTION, TOOL, OPERATOR, UNKNOWN_OUTCOME)
-# Reserved: no code writes these until the slices that need them (1.7 and later).
-RESERVED = (INFRA_DISRUPTION, UNKNOWN_OUTCOME)
+# Reserved: no code writes it until the slice that needs it (1.7 and later).
+RESERVED = (INFRA_DISRUPTION,)
 WRITTEN = tuple(name for name in NAMES if name not in RESERVED)
 # The classes a run credential may count, unless an uncounted mark says otherwise.
 COUNTED = (TARGET_CAUSED, POLICY)

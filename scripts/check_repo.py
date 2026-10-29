@@ -981,6 +981,7 @@ SECURITY_MODULES = (
     "src/knight/keystore.py",
     "src/knight/parsers",
     "src/knight/commit.py",
+    "src/knight/reconcile.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

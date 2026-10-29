@@ -19,7 +19,9 @@ Every container it starts carries the labels Docker's would, the call's
 id, attempt and deadline among them when its spec names a call, so a kill by
 label or a guard drop finds what a real one would find, and `place` puts
 one there already running, or created and not yet started, for a test of
-what a halt finds; a halt's `remove_created` removes the created ones. It answers who
+what a halt finds; a halt's `remove_created` removes the created ones. A
+placed container may carry a call's labels, for a test of what reconcile
+finds by `labelled` and removes by `kill_call`. It answers who
 its daemon is as conftest's test daemon does (rootful, id `test-daemon`,
 Docker Engine 28.5.1), or, with `down` set, refuses that question, the lab's
 subnets, a kill and a guard drop in the words container.Docker uses for a
@@ -109,7 +111,8 @@ class FakeBackend:
     Docker.run raises, or, with `kill_fails` set, leaves it running and raises the UnstoppedError Docker.run
     raises for a kill its daemon did not confirm, `kill_fails` being why. `remove_fails`, when set, is why a
     guard's removal was not confirmed: the guard stands, and the run ends as Docker.run ends it (container.ended).
-    `rm_fails`, when set, is why `remove_created` could not remove a created container: it stays, and the daemon says so.
+    `rm_fails`, when set, is why `remove_created` could not remove a created container: it stays, and the daemon says so;
+    `kill_call_fails` is the same for `kill_call`, reconcile's removal of one call's containers.
     `subnets` are the lab network's and `egress` the egress network's, as the daemon would report them. `daemon`,
     `daemon_id`, `rootless` and `version` are what the fake daemon says about itself, and `down`, when set, is why
     it does not answer.
@@ -143,6 +146,7 @@ class FakeBackend:
         self.kill_fails: str | None = None
         self.remove_fails: str | None = None
         self.rm_fails: str | None = None
+        self.kill_call_fails: str | None = None
         self.runs: list[Run] = []
         self.boxes: list[Box] = []
         # What the fake daemon was told to do, in order: containers started and removed, kills and guard drops.
@@ -289,6 +293,28 @@ class FakeBackend:
                 b.state = "removed"
         return ids
 
+    def labelled(self, engagement: str) -> daemons.Labelled:
+        """The containers of the engagement still on the daemon, created or running, each with its call, as Docker's ps -a lists them.
+
+        Every container Knight starts runs with --rm, so one that exited or was killed is gone, as a removed one is.
+        """
+        self._answering()
+        with self._lock:
+            return daemons.Labelled({b.id: b.labels.get("knight.call", "") for b in self.boxes if b.state in ("created", "running") and b.labels["knight.engagement"] == engagement})
+
+    def kill_call(self, call_id: str) -> list[str]:
+        """Remove every container of the call still on the daemon, guards and lookups included, as Docker's ps -a and rm -f do."""
+        self._answering()
+        with self._lock:
+            found = [b for b in self.boxes if b.state in ("created", "running") and b.labels.get("knight.call") == call_id]
+            ids = [b.id for b in found]
+            self.events.append(("kill_call", call_id, ids))
+            if found and self.kill_call_fails is not None:
+                raise daemons.UnconfirmedError(f"the Docker daemon {self.daemon.name} at {self.daemon.host} still listed {', '.join(ids)} of call {call_id}: {self.kill_call_fails}", [], ids)
+            for b in found:
+                b.state = "removed"
+        return ids
+
     def drop_guards(self, engagement: str) -> list[str]:
         """Tell every running guard of the engagement to drop all traffic, as guard.drop_all does."""
         self._answering()
@@ -300,9 +326,14 @@ class FakeBackend:
             self.events.append(("drop_guards", engagement, ids))
         return ids
 
-    def place(self, engagement: str, lane: str = "", role: str = "tool", run_id: str = "placed", state: str = "running") -> Box:
-        """A container already on this daemon, running or only created, labelled as Knight labels one, for a test of what a halt finds."""
-        box = self._start(f"knight-{secrets.token_hex(6)}", role, container.Isolation("knight-egress", run_id, engagement, lane))
+    def place(self, engagement: str, lane: str = "", role: str = "tool", run_id: str = "placed", state: str = "running", call_id: str | None = None) -> Box:
+        """A container already on this daemon, running or only created, labelled as Knight labels one, for a test of what a halt finds.
+
+        With `call_id` it carries that call's knight.call, knight.attempt and knight.deadline labels too, as a container
+        a dead process left behind would, for a test of what reconcile finds.
+        """
+        isolation = container.Isolation("knight-egress", run_id, engagement, lane, call_id=call_id, attempt=1 if call_id else None)
+        box = self._start(f"knight-{secrets.token_hex(6)}", role, isolation)
         box.state = state
         return box
 

@@ -9,7 +9,8 @@ authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
 replaying them and recording a verdict for each with `knight verify`,
 ranking the next jobs with `knight plan` (which records each plan in the
-audit chain), the kill switch, reading the audit chain with `knight
+audit chain), the kill switch, settling the calls a dead process left open
+with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`. Only `knight
 run`, `knight verify` and `knight osint run` start a container.
@@ -26,7 +27,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools, verifier
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, reconcile, records, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -422,6 +423,21 @@ def _halt(args: argparse.Namespace) -> int:
             print("New calls are refused, but Knight cannot say everything stopped; check those daemons by hand, then run knight halt again.", file=sys.stderr)
         return 1
     return 0
+
+
+def _reconcile(args: argparse.Namespace) -> int:
+    report = reconcile.reconcile(args.engagement)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for line in report["done"]:
+            print(t(line))
+        for line in report["left"]:
+            print(f"LEFT: {t(line)}")
+        if not report["done"] and not report["left"]:
+            print(f"nothing to settle in {args.engagement}: no open call whose process has ended, and no orphaned container")
+    # Exit 1 says something is still open or unconfirmed: a live call, a daemon that did not answer, an old start.
+    return 1 if report["left"] else 0
 
 
 def _resume(args: argparse.Namespace) -> int:
@@ -1124,6 +1140,11 @@ def build_parser() -> argparse.ArgumentParser:
     halt_cmd.add_argument("--reason", required=True)
     halt_cmd.set_defaults(func=_halt)
 
+    reconcile_cmd = sub.add_parser("reconcile", help="settle the calls a dead process left open and remove orphaned containers, each only while no live process holds its call; exit 1 when something stays open")
+    reconcile_cmd.add_argument("engagement")
+    reconcile_cmd.add_argument("--json", action="store_true", help="print what was done and what was left as JSON")
+    reconcile_cmd.set_defaults(func=_reconcile)
+
     resume_cmd = sub.add_parser("resume", help="lift a halt; needs the operator's key, and a passkey when the scope lists approvers")
     resume_cmd.add_argument("engagement")
     resume_cmd.add_argument("--scope", required=True)
@@ -1228,7 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

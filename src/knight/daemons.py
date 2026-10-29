@@ -92,6 +92,8 @@ MAX_REPLY = 64 * 1024
 ROUNDS = 4
 # A container id as `docker ps -q` prints it (12 hexadecimal characters) up to the full 64.
 CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+# A call id as run.execute mints one, secrets.token_hex(16): it goes into container names and labels, and names a lease file.
+CALL_ID = re.compile(r"[0-9a-f]{32}")
 # The oldest Docker Engine whose internal networks forward no DNS from the host (CVE-2024-29018, fixed in 25.0.5 and 26).
 MOBY_FLOOR = 26
 # Docker Engine has numbered its releases by year and month since 17.03, in March 2017. A Docker compatible engine
@@ -115,6 +117,14 @@ class Listed(list):
     def __init__(self, ids: list[str], more: bool = False) -> None:
         super().__init__(ids)
         self.more = more
+
+
+class Labelled(Listed):
+    """The container ids one docker ps -a listed, each with its knight.call label in `calls` ("" for none or a malformed one)."""
+
+    def __init__(self, calls: dict[str, str], more: bool = False) -> None:
+        super().__init__(list(calls), more)
+        self.calls = calls
 
 
 class UnconfirmedError(DaemonError):
@@ -338,7 +348,29 @@ def created(daemon: Daemon, *filters: str) -> Listed:
     return _listed(daemon, ["ps", "-a", "-q", "--filter", "status=created", *filters])
 
 
+def labelled(daemon: Daemon, *filters: str) -> Labelled:
+    """The containers on `daemon` in any state that `filters` match, each with its call id, from one `docker ps -a`.
+
+    Created, running and exited containers all count, so a container docker run made a moment before its process
+    died is found as one already running is (reconcile.py). Read as `running` reads, with the same bounds, and raising
+    DaemonError the same way. A line is a container id and the value of its knight.call label; a label that is not
+    shaped like a call id (container.CALL_ID) reads as none, so it can never name a lease file.
+    """
+    words, more = _words(daemon, ["ps", "-a", "--format", '{{.ID}}={{.Label "knight.call"}}', *filters])
+    calls: dict[str, str] = {}
+    for word in words:
+        cid, _, call = word.partition("=")
+        if CONTAINER_ID.fullmatch(cid):
+            calls[cid] = call if CALL_ID.fullmatch(call) else ""
+    return Labelled(calls, more)
+
+
 def _listed(daemon: Daemon, args: list[str]) -> Listed:
+    words, more = _words(daemon, args)
+    return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more)
+
+
+def _words(daemon: Daemon, args: list[str]) -> tuple[list[str], bool]:
     where = f"the Docker daemon {daemon.name} at {daemon.host}"
     # The cap bounds what Knight reads from the docker command line, not what that command line reads: docker ps
     # decodes the daemon's whole reply before it prints a line, for up to PS_SECONDS.
@@ -355,7 +387,7 @@ def _listed(daemon: Daemon, args: list[str]) -> Listed:
     words = text.split()
     if more and words and not text[-1].isspace():
         words.pop()
-    return Listed([word for word in words if CONTAINER_ID.fullmatch(word)], more)
+    return words, more
 
 
 def named(ids: list[str]) -> str:
