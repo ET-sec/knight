@@ -211,6 +211,52 @@ def test_a_planted_tracked_pyc_never_answers_the_tracked_check(lab, keys, tmp_pa
     assert not pyc.parent.exists()
 
 
+def installed(site, link=False):
+    """An installed package: site/knight/gate.py with the real gate and catalog in its bundle, and no git anywhere.
+
+    With `link`, `_resources` is a symbolic link to a bundle kept elsewhere under `site`.
+    """
+    module = site / "knight" / "gate.py"
+    module.parent.mkdir(parents=True)
+    module.write_text("")
+    bundle = site / "elsewhere" if link else module.parent / "_resources"
+    for rel in gate.RULE_FILES:
+        (bundle / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, bundle / rel)
+    if link:
+        (module.parent / "_resources").symlink_to(bundle, target_is_directory=True)
+    return module
+
+
+@needs_opa
+@pytest.mark.parametrize("call", [REFUSED, ALLOWED], ids=["refused", "allowed"])
+def test_an_installed_package_asks_its_own_bundle_and_gets_the_real_decision(lab, keys, tmp_path, monkeypatch, call):
+    # The bundle has no git and no scripts/tracked.py, so only the installed-bundle exemption lets the gate answer
+    # there; without it every call of an installed Knight was refused with a tracked-check error.
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    monkeypatch.setattr(gate, "__file__", str(installed(tmp_path / "site")))
+    assert gate.repo_root() == tmp_path / "site" / "knight" / "_resources"
+    decision = gate.ask(call, verified)
+    assert decision.allow is (call is ALLOWED)
+    assert not any("git tracks" in reason or "gate error" in reason for reason in decision.reasons)
+    if call is REFUSED:
+        assert 'target "example.com" is not in scope' in decision.reasons
+
+
+def test_an_installed_bundle_reached_through_a_symbolic_link_gets_no_exemption(lab, keys, tmp_path, monkeypatch):
+    # A symbolic link in place of the bundle could point it anywhere, so that root goes through the tracked check,
+    # which it cannot pass with no git.
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    monkeypatch.setattr(gate, "__file__", str(installed(tmp_path / "site", link=True)))
+    assert gate.repo_root() == tmp_path / "site" / "knight" / "_resources"
+    monkeypatch.setattr(gate.opa, "argv", lambda *a: pytest.fail("OPA ran on a bundle reached through a symbolic link"))
+    decision = gate.ask(ALLOWED, verified)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and "git tracks" in decision.reasons[0]
+
+
 @needs_opa
 def test_a_gate_root_with_a_colon_is_refused_and_opa_runs_in_a_private_folder(lab, keys, tmp_path, monkeypatch):
     # OPA reads `-d a:b` as a data prefix and a path, so for a root under a folder named `k:evil` it loaded
