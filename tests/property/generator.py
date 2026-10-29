@@ -714,7 +714,7 @@ def disagreement_cases() -> list[dict[str, Any]]:
     ]
 
 
-def answer(gate_file: Path, catalog_dir: Path, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def answer(gate_file: Path, catalog_file: Path, cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """allow, deny and stop_lane for each case from the given gate and catalog, through RECORD_WRAPPER."""
     with tempfile.TemporaryDirectory() as tmp:
         wrapper = Path(tmp) / "record.rego"
@@ -722,7 +722,7 @@ def answer(gate_file: Path, catalog_dir: Path, cases: list[dict[str, Any]]) -> l
         data = Path(tmp) / "input.json"
         data.write_text(json.dumps({"cases": cases}), encoding="utf-8")
         proc = subprocess.run(
-            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(wrapper), "-i", str(data), "data.knight.record.verdicts"),
+            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_file), "-d", str(wrapper), "-i", str(data), "data.knight.record.verdicts"),
             capture_output=True, text=True, timeout=120, check=False, env={},
         )
     if proc.returncode != 0:
@@ -754,14 +754,14 @@ def old_gate(tmp: Path) -> tuple[Path, Path]:
     (tmp / "catalog").mkdir()
     (tmp / "policy" / "gate.rego").write_bytes(files["gate.rego"])
     (tmp / "catalog" / "tools.yaml").write_bytes(files["tools.yaml"])
-    return tmp / "policy" / "gate.rego", tmp / "catalog"
+    return tmp / "policy" / "gate.rego", tmp / "catalog" / "tools.yaml"
 
 
 def record() -> dict[str, Any]:
     cases = disagreement_cases()
     with tempfile.TemporaryDirectory() as tmp:
         recorded = answer(*old_gate(Path(tmp)), cases)
-    corrected = answer(ROOT / "policy" / "gate.rego", ROOT / "catalog", cases)
+    corrected = answer(ROOT / "policy" / "gate.rego", ROOT / "catalog" / "tools.yaml", cases)
     return {
         "about": (
             f"OSINT calls the gate at {OLD_COMMIT} (policy/gate.rego blob {OLD_BLOB}) answered wrongly, one class at a time. "

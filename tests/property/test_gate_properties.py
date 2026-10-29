@@ -52,16 +52,17 @@ TOOLS = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text(encoding="utf
 # --- running the gate --------------------------------------------------------------------
 
 
-CATALOG = ROOT / "catalog"
+# The catalog by its named file, as the gate loads it (src/knight/gate.py RULE_FILES), never the whole folder.
+CATALOG = ROOT / "catalog" / "tools.yaml"
 
 
-def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE, catalog_dir: Path = CATALOG) -> Any:
+def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE, catalog_file: Path = CATALOG) -> Any:
     """One `opa eval` of the batch wrapper over the given gate file and catalog."""
     with tempfile.TemporaryDirectory() as tmp:
         data = Path(tmp) / "input.json"
         data.write_text(json.dumps(payload), encoding="utf-8")
         proc = subprocess.run(
-            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_dir), "-d", str(BATCH), "-i", str(data), query),
+            opa.argv("eval", "--format", "json", "-d", str(gate_file), "-d", str(catalog_file), "-d", str(BATCH), "-i", str(data), query),
             capture_output=True,
             text=True,
             timeout=120,
@@ -72,12 +73,12 @@ def evaluate(query: str, payload: dict[str, Any], gate_file: Path = GATE, catalo
     return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
 
 
-def verdicts(cases: list[dict[str, Any]], gate_file: Path = GATE, rule: str = "verdicts", catalog_dir: Path = CATALOG) -> list[dict[str, Any]]:
+def verdicts(cases: list[dict[str, Any]], gate_file: Path = GATE, rule: str = "verdicts", catalog_file: Path = CATALOG) -> list[dict[str, Any]]:
     """The gate's verdict on each case, in order: batches of BATCH_SIZE, one `opa eval` each, four at a time."""
     batches = [cases[i : i + BATCH_SIZE] for i in range(0, len(cases), BATCH_SIZE)]
 
     def run(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        got = evaluate(f"data.knight.gate_batch.{rule}", {"cases": batch}, gate_file, catalog_dir)
+        got = evaluate(f"data.knight.gate_batch.{rule}", {"cases": batch}, gate_file, catalog_file)
         assert len(got) == len(batch)
         return got
 
@@ -495,7 +496,7 @@ def _lookup(**change: Any) -> dict[str, Any]:
 
 def _catalog(tmp: Path, **osint_change: Any) -> Path:
     """A copy of the catalog with crtsh's osint map changed; a key set to None is removed."""
-    doc = yaml.safe_load((CATALOG / "tools.yaml").read_text(encoding="utf-8"))
+    doc = yaml.safe_load(CATALOG.read_text(encoding="utf-8"))
     source = doc["catalog"]["tools"]["crtsh"]["osint"]
     for key, value in osint_change.items():
         if value is None:
@@ -505,7 +506,7 @@ def _catalog(tmp: Path, **osint_change: Any) -> Path:
     out = tmp / "catalog"
     out.mkdir()
     (out / "tools.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
-    return out
+    return out / "tools.yaml"
 
 
 V4, V6 = generator.PUBLIC_V4, generator.PUBLIC_V6
@@ -562,7 +563,7 @@ def test_each_new_refusal_gives_its_own_reason(name: str, tmp_path: Path) -> Non
     sc = generator.osint_scope()
     sc.update(change)
     catalog = _catalog(tmp_path, **catalog_change) if catalog_change else CATALOG
-    [v] = verdicts([{"input": call, "scope": sc, "now_ns": generator.NOW_NS}], catalog_dir=catalog)
+    [v] = verdicts([{"input": call, "scope": sc, "now_ns": generator.NOW_NS}], catalog_file=catalog)
     assert v["deny"] == [reason]
     assert not v["allow"]
     assert v["stop_lane"] is stops
@@ -629,9 +630,9 @@ def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path) -> None
     # computed here; it never runs git.
     old = generator.old_gate(tmp_path)
     assert old is not None
-    gate_file, catalog_dir = old
+    gate_file, catalog_file = old
     assert generator.blob_sha(gate_file.read_bytes()) == generator.OLD_BLOB
-    assert generator.blob_sha((catalog_dir / "tools.yaml").read_bytes()) == generator.OLD_CATALOG_BLOB
+    assert generator.blob_sha(catalog_file.read_bytes()) == generator.OLD_CATALOG_BLOB
 
 
 # A gate that lost one class's check, and the class that must then disagree with CORRECTED.

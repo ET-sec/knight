@@ -110,7 +110,9 @@ def test_the_gate_reads_the_tracked_policy_and_catalog():
                             capture_output=True, text=True, timeout=60, check=True,
                             env={k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")})
     tracked = {name for name in listed.stdout.split("\0") if name}
-    on_disk = {p.relative_to(REPO).as_posix() for folder in ("policy", "catalog") for p in (REPO / folder).rglob("*")
-               if p.is_file() and "__pycache__" not in p.parts}
-    assert on_disk == tracked
-    assert set(gate.RULE_FILES) <= tracked
+    # Every tracked rule or data file under policy/ and catalog/ is one the gate loads, and no other: CI's opa steps
+    # load both folders whole, so a tracked file the gate never names would pass CI and be absent at run time. A
+    # .DS_Store or an editor's swap file, which neither git nor the gate reads, does not count.
+    loadable = {name for name in tracked
+                if name.endswith((".rego", ".json", ".yaml", ".yml")) and not name.endswith("_test.rego")}
+    assert loadable == set(gate.RULE_FILES)
