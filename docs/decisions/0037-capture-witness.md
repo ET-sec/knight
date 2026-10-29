@@ -33,7 +33,7 @@ Two things shape where the capture can run. Docker on macOS keeps its bridge ins
 
 ## Consequences
 
-- The lab job runs a root `tcpdump` and restarts Docker once more for the address pool; the capture steps use `sudo`, which no other step did before. One more third-party action, `actions/upload-artifact`, is pinned by commit SHA and runs only when the job failed, so a red run keeps `lab.pcap` and `tcpdump.log` and a green run keeps nothing.
+- The lab job runs a root `tcpdump` and restarts Docker once more for the address pool; the capture steps use `sudo`, as the gVisor install step already does; the capture is the first root process that outlives its step. One more third-party action, `actions/upload-artifact`, is pinned by commit SHA and runs only when the job failed, so a red run keeps `lab.pcap` and `tcpdump.log` and a green run keeps nothing.
 - A packet to an unapproved lab address, a chain `resolved_address` that disagrees with the wire, a refusal that still starts a container, a guard that stops dropping, and a halt whose containers die while packets keep leaving now fail the lab job, seen from outside.
 - Five runner facts were not verifiable before the first lab run and are settled by it: whether `tcpdump` is on the image, whether a root process started in one step survives into the next, whether `-i any` shows container-to-container frames on the bridge, which link type is written, and whether the job's 30 minute limit still holds.
 - IPv6, calls off the lab and parallel calls are not witnessed; `LIMITATIONS.md` carries the row. The witness anchors nothing: the chain's missing outside anchor stays open.
