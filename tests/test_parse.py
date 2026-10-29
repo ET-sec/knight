@@ -441,3 +441,53 @@ def test_a_crawled_page_says_whether_its_body_was_cut_at_the_cap():
 def test_truncated_must_be_a_boolean(value):
     with pytest.raises(parse.ParseError, match="truncated"):
         parse.scrapling_crawl_v1(crawl_lines({"path": "/a", "truncated": value}))
+
+
+def replay_lines(*sends, body=b"hello"):
+    import base64
+    import json
+
+    out = []
+    for n, s in enumerate(sends, 1):
+        out.append(json.dumps({"send": n, "request_sha256": "ab" * 32, "status": 200, "headers": [], "body_b64": base64.b64encode(body).decode(),
+                               "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z", **s}))
+    return ("\n".join(out) + "\n").encode()
+
+
+def test_replay_v1_keeps_listed_header_values_only():
+    import hashlib
+    import json
+
+    headers = [
+        ["Set-Cookie", "session=canary-cookie-value"],
+        ["Authorization", "Bearer canary-auth-echo"],
+        ["Content-Security-Policy", "default-src 'self'"],
+        ["Server", "lab‮" + "v" * 300],
+        ["X-Custom", "canary-other-value"],
+    ]
+    records = parse.parse("replay_v1", replay_lines({"headers": headers}, {"headers": headers}, {"headers": headers, "status": None, "error": "the reply was cut off"}))
+    text = json.dumps(records)
+    assert "canary" not in text
+    first = records[0]
+    assert first["headers"] == [
+        ["set-cookie", None], ["authorization", None], ["content-security-policy", "default-src 'self'"], ["server", "lab" + "v" * 253], ["x-custom", None],
+    ]
+    assert (first["send"], first["status"], first["error"], first["request_sha256"]) == (1, 200, None, "ab" * 32)
+    assert (first["body_sha256"], first["body_bytes"], first["body_truncated"], first["markers"]) == (hashlib.sha256(b"hello").hexdigest(), 5, False, [])
+    assert "body_b64" not in first and records[2]["status"] is None and records[2]["error"] == "the reply was cut off"
+    assert parse.RECORD_FIELD["replay_v1"] == "responses"
+    refused = {
+        "a fourth line": replay_lines({}, {}, {}, {}),
+        "not UTF-8": replay_lines({}) + b"\xff\xfe\n",
+        "a header value over the cap": replay_lines({"headers": [["Server", "v" * (parse.REPLAY_RAW_VALUE + 1)]]}),
+        "a body over the cap": replay_lines({}, body=b"z" * (parse.REPLAY_BODY + 1)),
+        "a send out of order": replay_lines({"send": 2}),
+        "a status out of range": replay_lines({"status": 99}),
+        "a header that is not a pair": replay_lines({"headers": [["Server"]]}),
+        "a request hash that is not one": replay_lines({"request_sha256": "nope"}),
+        "a line that is not a mapping": b"[1]\n",
+    }
+    for why, data in refused.items():
+        with pytest.raises(parse.ParseError):
+            parse.parse("replay_v1", data)
+            pytest.fail(why)

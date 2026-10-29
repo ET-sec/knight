@@ -280,11 +280,16 @@ catalog:
     replay:
       lanes: [web]
       class: verify
-      status: proposed
+      status: current
       origin: in_house
+      code: replay/
       license: Apache-2.0
       upstream: https://github.com/ET-sec/knight
-      last_reviewed: 2026-10-13
+      profiles:
+        request: verify
+      single_port: [request]
+      last_reviewed: 2026-10-29
+      notes: Knight's own standard library replay tool (replay/replay.py), which resends one GET or HEAD request three times, one second apart, to the one address and port the gate approved, with a fixed header list (Host from the approved target, User-Agent knight-replay (authorized security test), Accept, Connection close), no cookie, no body and no redirect followed, and prints each reply for the verifier to judge
     schemathesis:
       lanes: [web]
       class: scan

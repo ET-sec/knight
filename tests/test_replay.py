@@ -1,0 +1,255 @@
+"""The replay tool (replay/replay.py) and its profile, web/replay.request.
+
+The script runs here with this interpreter against a loopback server, as it
+runs inside its image, so no test needs Docker. The server records the raw
+bytes of every request, so a test sees exactly what went on the wire.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import importlib.util
+import json
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from opabin import needs_opa
+
+from knight import profile
+from knight import run as loop  # run() below starts the tool as a process
+from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "replay" / "replay.py"
+AGENT = "knight-replay (authorized security test)"
+
+
+def replay_module():
+    spec = importlib.util.spec_from_file_location("replay_tool", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    # No __pycache__ in the build folder: the image hash would leave it out, so a build refuses it.
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = before
+    return mod
+
+
+class Target:
+    """A loopback HTTP server that keeps every request's raw bytes and answers by path."""
+
+    def __init__(self, replies: dict[str, bytes], drip: set[str] = frozenset(), silent: set[str] = frozenset()) -> None:
+        self.requests: list[bytes] = []
+        self.connections = 0
+        outer = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self) -> None:
+                outer.connections += 1
+                raw = b""
+                while (line := self.rfile.readline(65537)) not in (b"", b"\r\n", b"\n"):
+                    raw += line
+                raw += line
+                outer.requests.append(raw)
+                path = raw.split(b" ")[1].decode() if raw.count(b" ") >= 2 else ""
+                try:
+                    if path in silent:
+                        time.sleep(5)
+                        return
+                    if path in drip:
+                        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                        for _ in range(100):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                        return
+                    self.wfile.write(replies.get(path, b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"))
+                except OSError:
+                    pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def target():
+    made: list[Target] = []
+
+    def make(replies: dict[str, bytes], **kw) -> Target:
+        t = Target(replies, **kw)
+        made.append(t)
+        return t
+
+    yield make
+    for t in made:
+        t.close()
+
+
+def args(port: int, path: str = "/", method: str = "GET", host: str | None = None, sends: int = 3) -> list[str]:
+    return ["--address", "127.0.0.1", "--host-header", host or f"juice-shop.lab.test:{port}", "--scheme", "http", "--port", str(port),
+            "--method", method, "--path", path, "--sends", str(sends), "--gap", "0"]
+
+
+def run(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *argv], capture_output=True, timeout=60, check=False)
+
+
+OK = b"HTTP/1.1 200 OK\r\nX-Content-Type-Options: nosniff\r\nServer: lab\r\nContent-Length: 5\r\n\r\nhello"
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_the_replay_tool_sends_exactly_the_request_it_was_given(target, method):
+    t = target({"/a?b=1": OK})
+    proc = run(args(t.port, "/a?b=1", method))
+    assert proc.returncode == 0, proc.stderr
+    want = (f"{method} /a?b=1 HTTP/1.1\r\nHost: juice-shop.lab.test:{t.port}\r\nUser-Agent: {AGENT}\r\n"
+            "Accept: */*\r\nConnection: close\r\n\r\n").encode()
+    assert t.requests == [want] * 3 and t.connections == 3
+    lines = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert [x["send"] for x in lines] == [1, 2, 3]
+    for x in lines:
+        assert x["request_sha256"] == hashlib.sha256(want).hexdigest()
+        assert x["status"] == 200 and "error" not in x
+        assert x["headers"][:2] == [["X-Content-Type-Options", "nosniff"], ["Server", "lab"]]
+        assert base64.b64decode(x["body_b64"]) == (b"hello" if method == "GET" else b"") and x["body_truncated"] is False
+        assert x["started"].endswith("Z")
+
+
+def test_no_redirect_no_cookie(target):
+    moved = b"HTTP/1.1 302 Found\r\nLocation: http://198.51.100.7/elsewhere\r\nSet-Cookie: s=canary\r\nContent-Length: 0\r\n\r\n"
+    t = target({"/r": moved, "/elsewhere": OK})
+    proc = run(args(t.port, "/r"))
+    assert proc.returncode == 0, proc.stderr
+    # Three requests, all to the path it was given: the redirect is reported, never followed.
+    assert len(t.requests) == 3 and all(r.startswith(b"GET /r HTTP/1.1\r\n") for r in t.requests)
+    # No cookie goes back, and no body: each request ends at its blank line.
+    assert all(b"cookie" not in r.lower() and r.endswith(b"\r\n\r\n") and b"content-length" not in r.lower() for r in t.requests)
+    lines = [json.loads(x) for x in proc.stdout.decode().splitlines()]
+    assert [x["status"] for x in lines] == [302] * 3
+    assert ["Location", "http://198.51.100.7/elsewhere"] in lines[0]["headers"]
+
+
+@pytest.mark.parametrize("path", ["//evil", "http://x/", "/a\\b", "/a b", "/a#b", "/café", "", "/a\tb"])
+def test_a_path_that_could_name_another_host_is_refused(target, path):
+    t = target({"/": OK})
+    proc = run(args(t.port, path))
+    assert proc.returncode == 2 and proc.stdout == b"" and b"usage: replay.py" in proc.stderr
+    assert t.connections == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"--method": "POST"}, {"--method": "get"}, {"--scheme": "ftp"}, {"--address": "juice-shop.lab.test"},
+    {"--host-header": "Juice-Shop"}, {"--host-header": "evil.test/x"}, {"--host-header": "a.test:1:2"},
+    {"--host-header": "a.test:81"}, {"--sends": "4"}, {"--sends": "0"}, {"--gap": "-1"}, {"--port": "0"},
+])
+def test_arguments_out_of_form_are_refused_before_any_connection(target, change):
+    t = target({"/": OK})
+    argv = args(t.port)
+    for flag, value in change.items():
+        argv[argv.index(flag) + 1] = value
+    proc = run(argv)
+    assert proc.returncode == 2 and proc.stdout == b"" and b"usage: replay.py" in proc.stderr
+    assert t.connections == 0
+
+
+@pytest.mark.parametrize("how", ["drip", "silent"])
+def test_a_slow_reply_is_cut_at_its_deadline(target, monkeypatch, capsys, how):
+    r = replay_module()
+    monkeypatch.setattr(r, "DEADLINE_SECONDS", 0.5)
+    t = target({}, drip={"/slow"} if how == "drip" else set(), silent={"/slow"} if how == "silent" else set())
+    started = time.monotonic()
+    assert r.main(args(t.port, "/slow", sends=1)) == 0
+    assert time.monotonic() - started < 3
+    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert "0.5 second deadline" in line["error"]
+    assert line["status"] == (200 if how == "drip" else None)
+    if how == "drip":
+        assert 1 <= len(base64.b64decode(line["body_b64"])) < 100000
+
+
+def test_a_reply_over_the_body_cap_is_cut_and_marked(target, monkeypatch, capsys):
+    r = replay_module()
+    monkeypatch.setattr(r, "MAX_BODY", 10)
+    t = target({"/big": b"HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n" + b"y" * 30})
+    assert r.main(args(t.port, "/big", sends=1)) == 0
+    (line,) = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert base64.b64decode(line["body_b64"]) == b"y" * 10 and line["body_truncated"] is True and "error" not in line
+
+
+def test_a_send_that_cannot_connect_reports_its_error_and_the_next_send_still_runs(capsys):
+    r = replay_module()
+    # A port nothing listens on: every send fails on its own line, and nothing was written, so no request hash.
+    with socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler) as s:
+        port = s.server_address[1]
+    assert r.main(args(port, "/", sends=2)) == 0
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [x["send"] for x in lines] == [1, 2]
+    assert all(x["error"] and x["status"] is None and x["request_sha256"] is None for x in lines)
+
+
+def test_the_replay_profile_is_one_port_verify_class_and_built_from_replay():
+    prof = profile.load("web", "replay", catalog_profile="request")
+    assert prof.tool_class == "verify" and prof.image == "build:replay" and prof.egress_port_input == "port"
+    assert prof.data["parser"] == "replay_v1"
+    argv = prof.argv({"scheme": "https", "port": 8443}, {"target": "juice-shop.lab.test"})
+    assert argv[:2] == ["replay", "--address"]
+    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--port") + 1] == "8443"
+    assert argv[argv.index("--method") + 1] in ("GET", "HEAD") and argv[argv.index("--sends") + 1] == "3"
+    assert prof.egress_port({"scheme": "http", "port": 3000}) == 3000
+
+
+CALL = {
+    "engagement": "lab-001",
+    "run_id": "v1",
+    "lane": "web",
+    "tool": "replay",
+    "profile": "request",
+    "target": "juice-shop.lab.test",
+    "inputs": {"scheme": "http", "port": 3000},
+}
+
+
+def printed(*headers: list[str]) -> bytes:
+    """What the tool prints for three sends that each got these headers, as replay.py writes it."""
+    return b"".join(json.dumps({"send": n, "request_sha256": "cd" * 32, "status": 200, "headers": list(headers), "body_b64": "aGVsbG8=",
+                                "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
+
+
+@needs_opa
+def test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(loop.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = printed(["Set-Cookie", "sid=KNIGHTCANARYREPLAY0001"], ["X-Content-Type-Options", "nosniff"])
+    result = loop.execute(dict(CALL), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    tool_run = docker.calls[-1]
+    assert "knight-replay:test" in tool_run and tool_run[tool_run.index("--entrypoint") + 1] == "/opt/knight/replay.py"
+    tail = tool_run[tool_run.index("knight-replay:test") + 1:]
+    assert tail[tail.index("--host-header") + 1] == "juice-shop.lab.test" and tail[tail.index("--method") + 1] == "GET"
+    assert tail[tail.index("--path") + 1] == "/" and tail[tail.index("--port") + 1] == "3000"
+    assert result.call["egress_port"] == 3000 and result.alerts is None and result.assets is None
+    text = result.record.read_text()
+    record = json.loads(text)
+    assert [r["send"] for r in record["responses"]] == [1, 2, 3] and "KNIGHTCANARYREPLAY0001" not in text
+    assert record["responses"][0]["headers"] == [["set-cookie", None], ["x-content-type-options", "nosniff"]]
+
+
+def test_a_send_whose_request_hash_differs_from_the_built_one_is_named():
+    sends = [{"send": 1, "request_sha256": "aa"}, {"send": 2, "request_sha256": None}, {"send": 3, "request_sha256": "bb"}]
+    assert loop.replayed_otherwise(sends, "aa") == [3]
+    # A send that wrote no whole request is not compared, and nothing is while the harness built no request.
+    assert loop.replayed_otherwise(sends, None) == []

@@ -229,7 +229,7 @@ def test_tools_build_builds_each_folder_once(capsys, monkeypatch):
     monkeypatch.setattr(tools.images, "ready", lambda f, root=None, **_: built.append(f) or f"knight-{f}:x")
     assert cli.main(["tools", "build"]) == 0
     # The three osint sources share one folder, built once.
-    assert built == ["crawler", "guard", "naabu", "nmap", "osint", "zap"]
+    assert built == ["crawler", "guard", "naabu", "nmap", "osint", "replay", "zap"]
     assert "crawler: knight-crawler:x" in capsys.readouterr().out
     monkeypatch.setattr(tools, "HARNESS_IMAGES", ())
     monkeypatch.setattr(tools, "rows", lambda root=None: [])

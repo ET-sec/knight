@@ -99,15 +99,15 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 362 | count of policy_tests |
+| `policy_tests` | 366 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
-| `catalog_current` | 16 | count of catalog_status:current |
-| `catalog_proposed` | 20 | count of catalog_status:proposed |
+| `catalog_current` | 17 | count of catalog_status:current |
+| `catalog_proposed` | 19 | count of catalog_status:proposed |
 | `catalog_grandfathered` | nine | count of catalog_grandfathered |
 | `catalog_lanes` | 12 | count of catalog_lanes |
 | `catalog_in_house` | 6 | count of catalog_origin:in_house |
-| `tool_profiles` | seven | count of profiles |
+| `tool_profiles` | eight | count of profiles |
 <!-- facts:index:end -->
 
 ## What runs automatically
@@ -158,7 +158,7 @@ If the answers hold, update `last_reviewed`. If not, mark it `deprecated` with a
 
 ## Swapping or adding a tool
 
-1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses. `current` means the gate may allow the tool; `knight run` also needs a profile file in each of its lanes (step 2), and the repo checker fails a current or deprecated tool without one. Today seven<!--fact:tool_profiles--> profile files exist, for nmap, naabu, the Scrapling fetch crawl, the ZAP baseline scan and the crtsh, rdap and mail_posture lookups. The nine<!--fact:catalog_grandfathered--> current tools with none carry a `grandfathered` milestone, `knight run` refuses them, and no tool may join that list.
+1. Add or change the entry in `catalog/tools.yaml`: lanes, class, status, origin, license, upstream, review date, and `profiles` when the tool has modes with different risk. A new tool enters as `status: proposed`, which the gate refuses. `current` means the gate may allow the tool; `knight run` also needs a profile file in each of its lanes (step 2), and the repo checker fails a current or deprecated tool without one. Today eight<!--fact:tool_profiles--> profile files exist, for nmap, naabu, the Scrapling fetch crawl, the ZAP baseline scan, the replay request and the crtsh, rdap and mail_posture lookups. The nine<!--fact:catalog_grandfathered--> current tools with none carry a `grandfathered` milestone, `knight run` refuses them, and no tool may join that list.
 2. Add a tool profile: the fixed argument templates, the parser that turns output into typed fields, and the evidence schema. The model never writes arguments, so the profile defines everything the tool can be asked to do. A tool with catalog `profiles` has one profile file per catalog profile, and each file names the catalog profile it serves. "Attaching a tool" below walks through every file with a worked example.
 3. Add policy tests that prove the tool runs only in its lanes and that every exploit or capture class profile needs an approval. The coverage floor fails the build if a new gate rule has no test.
 4. Add a lab fixture that the tool must find, so the golden run covers it.

@@ -46,6 +46,7 @@ updates:
       - /naabu
       - /nmap
       - /osint
+      - /replay
       - /zap
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }

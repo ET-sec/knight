@@ -20,6 +20,7 @@ def _checker(tmp_path, monkeypatch, dirs):
     (tmp_path / "crawler").mkdir()
     (tmp_path / "zap").mkdir()
     (tmp_path / "osint").mkdir()
+    (tmp_path / "replay").mkdir()
     (tmp_path / "naabu").mkdir()
     (tmp_path / "nmap").mkdir()
     gitrepo.init(tmp_path)

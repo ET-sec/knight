@@ -157,6 +157,8 @@ class Result:
     assets: list[dict[str, Any]] | None = None
     pages: list[dict[str, Any]] | None = None
     alerts: list[dict[str, Any]] | None = None
+    # What a replay got back, one record per send (parse.replay_v1).
+    responses: list[dict[str, Any]] | None = None
 
 
 def knight_home() -> Path:
@@ -206,6 +208,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "pages": result.pages,
         # Only scanners that report alerts add the field, so every other record keeps its shape.
         **({"alerts": result.alerts} if result.alerts is not None else {}),
+        # Only a replay adds its replies, likewise.
+        **({"responses": result.responses} if result.responses is not None else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
         "daemon": None,
         # The chain entry that recorded the call's start before its first container, or None for a call refused before that.
@@ -331,6 +335,17 @@ def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, o
         if not host_ok or (r.get("scheme"), r.get("port")) != (origin.get("scheme"), origin.get("port")):
             out.add(f"{r.get('scheme')}://{r.get('host')}:{r.get('port')}")
     return sorted(out)
+
+
+def replayed_otherwise(records: list[dict[str, Any]], expected: str | None) -> list[int]:
+    """The sends whose request hash differs from the hash of the request the harness built, in order; empty when none differs.
+
+    A send that wrote no whole request carries no hash and is not compared, and nothing is compared while the
+    harness has built no request of its own (expected is None).
+    """
+    if expected is None:
+        return []
+    return [int(r["send"]) for r in records if r.get("request_sha256") is not None and r["request_sha256"] != expected]
 
 
 def network_for(target: str, box: container.Backend) -> str:
@@ -1014,6 +1029,17 @@ def execute(
                     result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
                 else:
                     result.alerts = named
+            elif parse.RECORD_FIELD.get(prof.data["parser"]) == "responses":
+                # The hash of the request this call was built to send; the profile fixes the request for now, so none is built yet.
+                expected: str | None = None
+                otherwise = replayed_otherwise(records, expected)
+                if otherwise:
+                    # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
+                    result.status = "failed"
+                    extra["failure"] = "parser"
+                    result.reasons = [f"the replay tool wrote a request other than the one built for this call (send {', '.join(map(str, otherwise))}); nothing from it is used"]
+                else:
+                    result.responses = named
             elif foreign:
                 # Output that names another address speaks for a host this call never touched, so it is the target's word alone.
                 result.status = "failed"

@@ -14,6 +14,8 @@ probing, and `inferred` for what it read from a banner or guessed.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ipaddress
 import json
 import re
@@ -475,10 +477,107 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
-PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1, "zap_json_v1": zap_json_v1}
+REPLAY_SENDS = 3  # lines in one replay's output, one per send
+REPLAY_BODY = 1024 * 1024  # bytes of one reply the replay tool keeps (replay/replay.py MAX_BODY)
+REPLAY_HEADERS_MAX = 200  # headers in one reply
+REPLAY_RAW_VALUE = 65536  # characters of one header value as the tool printed it, the longest line http.client reads
+# The response headers whose values a replay record keeps, for the verifier's criteria; every other header keeps its
+# name only, so a Set-Cookie or an Authorization echo never reaches the record.
+REPLAY_HEADERS = frozenset({
+    "content-security-policy", "access-control-allow-origin", "x-content-type-options", "strict-transport-security",
+    "server", "x-powered-by", "content-type", "location",
+})
+HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP token (RFC 9110)
+SHA256 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _replay_line(doc: Any, n: int) -> dict[str, Any]:
+    if not isinstance(doc, dict):
+        raise ParseError(f"replay line {n} is not a mapping")
+    if doc.get("send") != n or type(doc.get("send")) is not int:
+        raise ParseError(f"replay line {n} is not send {n}")
+    status = doc.get("status")
+    if status is not None and (type(status) is not int or not 100 <= status <= 599):
+        raise ParseError(f"replay line {n}: status is not an HTTP status")
+    request = doc.get("request_sha256")
+    if request is not None and not (isinstance(request, str) and SHA256.fullmatch(request)):
+        raise ParseError(f"replay line {n}: request_sha256 is not a SHA-256")
+    headers = doc.get("headers")
+    if not isinstance(headers, list) or len(headers) > REPLAY_HEADERS_MAX:
+        raise ParseError(f"replay line {n}: headers must be a list of at most {REPLAY_HEADERS_MAX}")
+    kept = []
+    for h in headers:
+        if not (isinstance(h, list) and len(h) == 2 and isinstance(h[0], str) and isinstance(h[1], str)):
+            raise ParseError(f"replay line {n}: a header is not a [name, value] pair")
+        if not HEADER_NAME.fullmatch(h[0]) or len(h[1]) > REPLAY_RAW_VALUE:
+            raise ParseError(f"replay line {n}: a header name is not a token, or its value is longer than {REPLAY_RAW_VALUE}")
+        name = h[0].lower()
+        kept.append([name, clean(h[1]) if name in REPLAY_HEADERS else None])
+    body_b64, truncated = doc.get("body_b64"), doc.get("body_truncated")
+    if not isinstance(body_b64, str) or len(body_b64) > 4 * (REPLAY_BODY // 3 + 1) or type(truncated) is not bool:
+        raise ParseError(f"replay line {n}: body_b64 or body_truncated is missing or too long")
+    try:
+        body = base64.b64decode(body_b64, validate=True)
+    except ValueError as exc:
+        raise ParseError(f"replay line {n}: body_b64 is not base64") from exc
+    if len(body) > REPLAY_BODY:
+        raise ParseError(f"replay line {n}: the body is longer than {REPLAY_BODY} bytes")
+    error = doc.get("error")
+    if error is not None and not isinstance(error, str):
+        raise ParseError(f"replay line {n}: error is not text")
+    started = doc.get("started")
+    if not isinstance(started, str):
+        raise ParseError(f"replay line {n}: started is not text")
+    return {
+        "send": n,
+        "request_sha256": request,
+        "status": status,
+        "headers": kept,
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+        "body_bytes": len(body),
+        "body_truncated": truncated,
+        # The table's fixed body markers found in the body; none are listed yet.
+        "markers": [],
+        "started": clean(started),
+        # The tool's own words, or None; a send with an error is a reply that did not arrive whole.
+        "error": clean(error) if error else None,
+        "basis": {"status": "observed", "headers": "observed"},
+    }
+
+
+def replay_v1(data: bytes) -> list[dict[str, Any]]:
+    """One record per send from Knight's replay tool (replay/replay.py), JSON Lines.
+
+    The output repeats what the target sent, so every field is taken by name,
+    typed and capped, and anything else is refused, as are more than three
+    lines and output that is not UTF-8. Header names are lowercased. A value is
+    kept, cleaned and cut at 256 characters, only for the names in
+    REPLAY_HEADERS; every other header keeps its name and no value. The body
+    itself is never kept: the record holds its SHA-256 and its length, and the
+    raw output stays in the evidence store.
+    """
+    if len(data) > MAX_INPUT:
+        raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
+    try:
+        lines = [x for x in data.decode("utf-8").splitlines() if x.strip()]
+    except UnicodeDecodeError as exc:
+        raise ParseError("replay output is not UTF-8") from exc
+    if len(lines) > REPLAY_SENDS:
+        raise ParseError(f"replay output holds more than {REPLAY_SENDS} lines")
+    records = []
+    for n, raw in enumerate(lines, 1):
+        try:
+            doc = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ParseError(f"replay line {n} is not JSON") from exc
+        records.append(_replay_line(doc, n))
+    return records
+
+
+PARSERS = {"nmap_xml_v1": nmap_xml_v1, "scrapling_crawl_v1": scrapling_crawl_v1, "naabu_json_v1": naabu_json_v1, "zap_json_v1": zap_json_v1, "replay_v1": replay_v1}
 # Which run record field holds each parser's records: port records feed `knight assets` and the graph, pages feed
-# `knight pages`, and alerts feed `knight findings` (findings.py).
-RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts"}
+# `knight pages`, alerts feed `knight findings` (findings.py), and responses hold what a replay got back.
+RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_json_v1": "assets", "zap_json_v1": "alerts", "replay_v1": "responses"}
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:

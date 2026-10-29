@@ -1,0 +1,48 @@
+# Replay profile for the web lane: resend one GET or HEAD request three
+# times, one second apart, to one port of the target, and print what came
+# back, so the verifier can judge a scanner's finding with a second tool.
+# Field reference: docs/tools/web.md.
+#
+# Built by Knight from replay/ (replay.py, standard library only, base image
+# by digest, pip and every shell removed). The tool connects only to
+# {resolved_ip}, the address the gate approved, and the egress guard opens
+# that address on the one port the call names. It sends a fixed header list
+# (Host, User-Agent: knight-replay (authorized security test), Accept,
+# Connection: close), no cookie and no body, follows no redirect, and refuses
+# a path that is not in origin form before any connection. Each send is cut at
+# 20 seconds and keeps at most 1 MiB of the reply.
+#
+# For now the request is fixed: GET / with the target as the Host header.
+# Taking the method, path and Host header from a finding the audit chain
+# vouches for comes next, through slots only the harness fills.
+id: replay.request
+tool: replay
+lane: web
+catalog_profile: request
+class: verify
+build: replay
+binary: /opt/knight/replay.py
+license: Apache-2.0
+upstream: https://github.com/ET-sec/knight
+attack: [T1595.002]
+mode_input: scheme
+# The egress guard opens the approved address on this one port and nothing else; the gate checks the
+# call carries it (catalog single_port).
+egress_port: port
+inputs:
+  scheme: {type: enum, values: [http, https], default: http}
+  port: {type: port}
+argv_by_profile:
+  http: [replay, --address, "{resolved_ip}", --host-header, "{target}", --scheme, http, --port, "{inputs.port}", --method, GET, --path, /, --sends, "3", --gap, "1"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{target}", --scheme, https, --port, "{inputs.port}", --method, GET, --path, /, --sends, "3", --gap, "1"]
+forbidden_flags: []
+capabilities: []
+# Three sends of at most 20 seconds each and two one-second gaps fit well inside this.
+timeout_seconds: 120
+memory: 128m
+pids: 16
+parser: replay_v1
+evidence: [stdout_jsonl]
+# What `knight plan --estimate` counts (decision 0017): the three sends, and nothing more.
+estimate:
+  requests_at_least: {http: 3, https: 3}
