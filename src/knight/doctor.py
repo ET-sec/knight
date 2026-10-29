@@ -4,6 +4,11 @@ Each check returns ok, warn or fail with one line of detail. A fail means a
 part Knight needs is missing or unsafe; a warn means something to fix before
 real work that does not block a look around. Doctor never starts, stops or
 changes anything.
+
+Rows run by role. The machine rows run in every role; the lanes rows
+need the lanes Docker daemon and the re rows need knight-re, so a session names
+the role it runs, and a row outside it prints "not checked" and never fails the
+exit code. The default role, all, runs every row.
 """
 
 from __future__ import annotations
@@ -23,9 +28,34 @@ from knight import approval, authorize, confine, daemons, doh, images, lab, pass
 from knight.gate import repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
+# A row that looked at nothing: outside the session's role, or about a host this machine is not. Printed as "not checked".
+SKIP = "skip"
 # Docker Engine (Moby) 26 carries the CVE-2024-29018 fix: an internal network, which the lab is, no longer
 # forwards a container's DNS out through the daemon's host side.
 MOBY_FLOOR = daemons.MOBY_FLOOR
+
+ROLES = ("all", "lanes", "re")
+MACHINE, LANES, RE = "machine", "lanes", "re"
+# Every row once, in the order doctor prints them: its group, the row's printed name, and the function's name in this
+# module. run_all reads each function from the module when it runs, so a test can stand one in. The machine group runs in
+# every role; a lanes or re row runs when the role is all or its own. signing_key joins the machine group when --key names
+# a file (run_all).
+ROWS: tuple[tuple[str, str, str], ...] = (
+    (MACHINE, "python", "python"),
+    (MACHINE, "opa", "opa"),
+    (MACHINE, "gate tests", "gate_tests"),
+    (LANES, "resolvers", "resolvers"),
+    (LANES, "docker", "docker"),
+    (LANES, "docker variables", "docker_variables"),
+    (LANES, "rootless runtime", "rootless"),
+    (LANES, "image scans", "image_scans"),
+    (LANES, "lab", "lab_health"),
+    (MACHINE, "state", "state_dir"),
+    (MACHINE, "passkeys", "passkeys"),
+    (MACHINE, "vm neighbours", "vm_neighbours"),
+    (RE, "knight-re", "re_vm"),
+    (RE, "re runtimes", "re_runtimes"),
+)
 
 
 @dataclass(frozen=True)
@@ -256,7 +286,8 @@ def passkeys() -> Check:
 def _re_instance() -> tuple[dict | None, Check | None]:
     """The knight-re instance when it is running, or the check that says why it cannot be used."""
     if sys.platform != "darwin":
-        return None, Check("knight-re", OK, "not macOS; artifact calls need the knight-re VM, which is built for macOS hosts")
+        # Not ok: this row looked at nothing, and `--role re` must not pass on a host that has no knight-re.
+        return None, Check("knight-re", SKIP, "not macOS; artifact calls need the knight-re VM, which is built for macOS hosts")
     try:
         inst = confine.instance()
     except confine.ConfineError as exc:
@@ -315,6 +346,8 @@ def re_vm() -> Check:
 def re_runtimes() -> Check:
     """The runtimes inside knight-re: runc and runsc, runsc on systrap with no flag that drops limits."""
     _, early = _re_instance()
+    if early is not None and early.status == SKIP:
+        return Check("re runtimes", SKIP, early.detail)
     if early is not None:
         return Check("re runtimes", early.status if early.status != FAIL else WARN, "skipped: knight-re is not usable")
     try:
@@ -328,8 +361,39 @@ def re_runtimes() -> Check:
     return Check("re runtimes", OK, f"[{', '.join(names)}], runsc systrap, logs off, docker {info.get('ServerVersion', 'unknown')}")
 
 
-def run_all(key: Path | None = None) -> list[Check]:
-    checks: list[Callable[[], Check]] = [python, opa, gate_tests, resolvers, docker, docker_variables, rootless, image_scans, lab_health, state_dir, passkeys, re_vm, re_runtimes]
+def vm_neighbours() -> Check:
+    """knight-re and Docker Desktop's VM both running: they do not fit in memory together (docs/runtime.md).
+
+    `re_vm` fails on the same pair, but a lanes session skips `re_vm`, so the machine group keeps a row of its own
+    that every role runs. It only lists the instance; it starts nothing.
+    """
+    if sys.platform != "darwin":
+        return Check("vm neighbours", SKIP, "not macOS; knight-re and Docker Desktop's VM are macOS neighbours")
+    if shutil.which("limactl") is None:
+        return Check("vm neighbours", OK, "limactl is not installed, so no knight-re runs on this machine")
+    try:
+        inst = confine.instance()
+    except confine.ConfineError as exc:
+        return Check("vm neighbours", WARN, f"{exc}; cannot tell whether knight-re runs beside Docker Desktop's VM")
+    if inst is None or inst.get("status") != "Running":
+        return Check("vm neighbours", OK, "knight-re is not running")
+    if confine.docker_desktop_vm_running():
+        return Check("vm neighbours", FAIL, "Docker Desktop's VM runs beside knight-re; quit one of them (both do not fit in memory)")
+    return Check("vm neighbours", OK, "knight-re runs alone; Docker Desktop's VM is off")
+
+
+def run_all(key: Path | None = None, role: str = "all") -> list[Check]:
+    """Every row in ROWS, in order; a row outside `role` reads SKIP, and signing_key runs last when `key` names a file."""
+    if role not in ROLES:
+        raise ValueError(f"role must be one of {ROLES}, not {role!r}")
+    module = sys.modules[__name__]
+    checks: list[Check] = []
+    for group, name, function in ROWS:
+        if role != "all" and group not in (MACHINE, role):
+            checks.append(Check(name, SKIP, f"not checked: this session runs the {role} role"))
+            continue
+        row: Callable[[], Check] = getattr(module, function)
+        checks.append(row())
     if key is not None:
-        checks.append(lambda: signing_key(key))
-    return [check() for check in checks]
+        checks.append(signing_key(key))
+    return checks

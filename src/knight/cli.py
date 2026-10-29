@@ -867,12 +867,15 @@ def _lab_status(args: argparse.Namespace) -> int:
 
 
 def _doctor(args: argparse.Namespace) -> int:
-    checks = doctor.run_all(Path(args.key) if args.key else None)
+    checks = doctor.run_all(Path(args.key) if args.key else None, args.role)
+    labels = {c.status: ("not checked" if c.status == doctor.SKIP else c.status) for c in checks}
+    label_width = max(len(label) for label in labels.values())
     width = max(len(c.name) for c in checks)
     for c in checks:
-        print(f"{c.status:<4}  {c.name:<{width}}  {t(c.detail)}")
+        print(f"{labels[c.status]:<{label_width}}  {c.name:<{width}}  {t(c.detail)}")
     failed = [c for c in checks if c.status == doctor.FAIL]
-    print(f"\n{len(failed)} failed, {sum(c.status == doctor.WARN for c in checks)} warnings")
+    skipped = sum(c.status == doctor.SKIP for c in checks)
+    print(f"\n{len(failed)} failed, {sum(c.status == doctor.WARN for c in checks)} warnings, {skipped} not checked")
     return 1 if failed else 0
 
 
@@ -1080,6 +1083,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     doc = sub.add_parser("doctor", help="check that this machine is ready to run Knight")
     doc.add_argument("--key", help="also check that this private signing key is owner-only")
+    doc.add_argument("--role", choices=doctor.ROLES, default="all",
+                     help="the rows this session needs: lanes (the Docker daemon, the lab and the resolvers), re (knight-re) or all; the machine rows run in every role, and a row outside it reads not checked")
     doc.set_defaults(func=_doctor)
 
     lab_cmd = sub.add_parser("lab", help="start, stop and check the bundled lab")

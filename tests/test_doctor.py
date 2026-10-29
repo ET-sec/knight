@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 
 import pytest
@@ -182,10 +183,10 @@ def test_signing_key_permissions(tmp_path):
 
 
 def test_cli_exit_code_follows_failures(monkeypatch, capsys):
-    monkeypatch.setattr(doctor, "run_all", lambda key=None: [doctor.Check("a", doctor.OK, "x"), doctor.Check("b", doctor.WARN, "y")])
+    monkeypatch.setattr(doctor, "run_all", lambda key=None, role="all": [doctor.Check("a", doctor.OK, "x"), doctor.Check("b", doctor.WARN, "y")])
     assert cli.main(["doctor"]) == 0
-    assert "0 failed, 1 warnings" in capsys.readouterr().out
-    monkeypatch.setattr(doctor, "run_all", lambda key=None: [doctor.Check("a", doctor.FAIL, "x")])
+    assert "0 failed, 1 warnings, 0 not checked" in capsys.readouterr().out
+    monkeypatch.setattr(doctor, "run_all", lambda key=None, role="all": [doctor.Check("a", doctor.FAIL, "x")])
     assert cli.main(["doctor"]) == 1
 
 
@@ -197,19 +198,25 @@ def test_doctor_fails_an_unbuilt_edition_with_the_refusal(home, monkeypatch, cap
     row = doctor.passkeys()
     assert row.status == doctor.FAIL
     assert f"{home / 'knight.toml'}: mode 'team' is not built" in row.detail
-    monkeypatch.setattr(doctor, "run_all", lambda key=None: [row])
+    monkeypatch.setattr(doctor, "run_all", lambda key=None, role="all": [row])
     assert cli.main(["doctor"]) == 1
     out = capsys.readouterr().out
     assert "not built" in out and "refuse:" not in out
 
 
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
-    for name in ("python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health", "state_dir", "passkeys", "re_vm", "re_runtimes"):
+    for _, _, name in doctor.ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     names = [c.name for c in doctor.run_all()]
     # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.
     assert names[-1] == "re_runtimes" and "resolvers" in names
-    assert doctor.run_all(tmp_path / "k")[-1].name == "signing key"
+    # GA-257: every row is in the table once, under one of the three groups, and the key row comes last in every role.
+    assert len({name for _, _, name in doctor.ROWS}) == len(doctor.ROWS)
+    assert {group for group, _, _ in doctor.ROWS} == {doctor.MACHINE, doctor.LANES, doctor.RE}
+    for role in doctor.ROLES:
+        assert doctor.run_all(tmp_path / "k", role)[-1].name == "signing key"
+    with pytest.raises(ValueError):
+        doctor.run_all(role="web")
 
 
 INST = {"status": "Running", "dir": "/x/knight-re", "hostAgentPID": 4242, "config": {}}
@@ -308,3 +315,120 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
     monkeypatch.setattr(authorize, "_SUFFIXES", None)
     check = doctor.resolvers(config)
     assert check.status == doctor.FAIL and check.detail.startswith(f"cannot read {str(data / 'public_suffix_list.dat')!r}: "), check
+
+
+# --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
+# Each test below failed before its fix.
+
+MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "passkeys", "vm_neighbours")
+LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
+RE_ROWS = ("re_vm", "re_runtimes")
+STAND_IN_NAMES = {"gate_tests": "gate tests", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours"}
+
+
+def _raise(exc):
+    raise exc
+
+
+def status_of(out, name):
+    """The printed status of the doctor row `name`, or None when no such row printed."""
+    found = re.search(rf"^(ok|warn|fail|not checked) +{re.escape(name)} {{2,}}", out, re.M)
+    return found.group(1) if found else None
+
+
+@pytest.fixture
+def no_daemon(home, monkeypatch):
+    """The knight-re situation: no lanes daemon answers, so docker, rootless runtime and lab FAIL.
+
+    The rows that would run opa test, read the resolver files or ask limactl are quick stand-ins that read ok.
+    """
+    for key in [k for k in os.environ if k.startswith(doctor.daemons.SCRUBBED)]:
+        monkeypatch.delenv(key)
+    monkeypatch.setattr(doctor.daemons, "context_name", lambda path=None: None)
+    monkeypatch.setattr(doctor.daemons, "lanes", lambda path=None: _raise(doctor.daemons.DaemonError("the docker command line's current context cannot be read")))
+    monkeypatch.setattr(doctor.lab, "status", lambda: _raise(lab.LabError("the Docker daemon is not answering")))
+    for name, shown in STAND_IN_NAMES.items():
+        monkeypatch.setattr(doctor, name, lambda n=shown: doctor.Check(n, doctor.OK, "stand-in"), raising=False)
+
+
+def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
+    # knight doctor exited 1 in every knight-re session, because docker, rootless runtime and lab assume Docker Desktop is up.
+    assert cli.main(["doctor"]) == 1
+    assert status_of(capsys.readouterr().out, "docker") == "fail"
+    assert cli.main(["doctor", "--role", "re"]) == 0
+    out = capsys.readouterr().out
+    for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
+        assert status_of(out, name) == "not checked", (name, out)
+    for name in ("python", "opa", "gate tests", "state", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
+        assert status_of(out, name) == "ok", (name, out)
+    assert "this session runs the re role" in out
+    assert "0 failed, 0 warnings, 6 not checked" in out
+
+
+def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
+    assert cli.main(["doctor", "--role", "lanes"]) == 1
+    out = capsys.readouterr().out
+    for name in ("docker", "rootless runtime", "lab"):
+        assert status_of(out, name) == "fail", (name, out)
+    for name in ("knight-re", "re runtimes"):
+        assert status_of(out, name) == "not checked", (name, out)
+    assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
+    assert "this session runs the lanes role" in out
+    assert "3 failed, 1 warnings, 2 not checked" in out
+
+
+def test_role_all_is_todays_output(monkeypatch, tmp_path):
+    """`all`, the default, runs every row in today's order, the vm neighbours row after passkeys, and skips none."""
+    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS:
+        monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
+    names = [c.name for c in doctor.run_all()]
+    assert names == ["python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
+                     "lab_health", "state_dir", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
+    assert doctor.run_all(role="all") == doctor.run_all()
+    assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
+
+
+def test_a_skipped_row_prints_not_checked_and_is_counted(monkeypatch, capsys):
+    rows = [doctor.Check("a", doctor.OK, "x"), doctor.Check("b", doctor.SKIP, "not checked: this session runs the re role"), doctor.Check("c", doctor.WARN, "y")]
+    monkeypatch.setattr(doctor, "run_all", lambda key=None, role="all": rows)
+    assert cli.main(["doctor", "--role", "re"]) == 0
+    out = capsys.readouterr().out
+    assert status_of(out, "b") == "not checked" and "skip" not in out
+    assert "0 failed, 1 warnings, 1 not checked" in out
+
+
+@pytest.mark.parametrize("role", ["all", "lanes", "re"])
+def test_vm_neighbours_fails_in_every_role_when_both_vms_run(monkeypatch, role):
+    # Only re_vm noticed Docker Desktop's VM beside knight-re, and a lanes session skips re_vm; both do not fit in memory.
+    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS:
+        monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
+    monkeypatch.setattr(doctor.sys, "platform", "darwin")
+    monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
+    monkeypatch.setattr(doctor.confine, "instance", lambda: INST)
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: True)
+    rows = {c.name: c for c in doctor.run_all(role=role)}
+    assert rows["vm neighbours"].status == doctor.FAIL and "Docker Desktop" in rows["vm neighbours"].detail, rows
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: False)
+    assert doctor.vm_neighbours().status == doctor.OK
+    # Docker Desktop alone, with knight-re stopped or never created, is the lanes session as designed.
+    monkeypatch.setattr(doctor.confine, "docker_desktop_vm_running", lambda: True)
+    monkeypatch.setattr(doctor.confine, "instance", lambda: {**INST, "status": "Stopped"})
+    assert doctor.vm_neighbours().status == doctor.OK
+    monkeypatch.setattr(doctor.confine, "instance", lambda: None)
+    assert doctor.vm_neighbours().status == doctor.OK
+
+
+def test_re_rows_are_skipped_off_macOS_not_ok(monkeypatch):
+    # Off macOS both re rows read ok having looked at nothing, so `--role re` on a Linux host exited 0 with two empty passes.
+    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    row = doctor.re_vm()
+    assert row.status == doctor.SKIP and "not macOS" in row.detail, row
+    assert doctor.re_runtimes().status == doctor.SKIP
+    assert doctor.vm_neighbours().status == doctor.SKIP
+
+
+def test_an_unknown_role_is_refused(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["doctor", "--role", "web"])
+    assert exc.value.code == 2
+    assert "invalid choice: 'web'" in capsys.readouterr().err

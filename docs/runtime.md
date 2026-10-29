@@ -28,11 +28,13 @@ Every call whose input is an artifact (a binary, firmware, a sample) runs in `kn
 vm/knight-re.sh create     # once: the instance from vm/knight-re.yaml
 vm/knight-re.sh build      # once per instance: Docker and gVisor from their signed apt repositories, under the build profile
 vm/knight-re.sh start      # under the run profile: no IP route at all
-knight doctor              # knight-re and re runtimes must both read ok before an artifact call
+knight doctor --role re    # knight-re and re runtimes must both read ok before an artifact call
 vm/knight-re.sh stop       # graceful, then forced after 60 s; waits for the host agent to exit
 vm/knight-re.sh update     # after editing vm/knight-re.yaml: copies it over the stopped instance's config
 vm/knight-re.sh delete     # the instance and its disk
 ```
+
+Doctor's rows run by role. A reverse engineering session runs with Docker Desktop off, so `knight doctor` alone failed its docker, rootless runtime and lab rows every time; `--role re` runs the machine rows and the two knight-re rows, prints every lanes row as "not checked", and exits 0 when its own rows pass. `--role lanes` is the mirror image for a web or scout session, and the default, `all`, runs every row. Section 6 lists which rows belong to which role.
 
 `build` stops the VM on every exit (success, failure, timeout or Ctrl-C), because the build profile allows the internet, and it refuses an instance that has booted under the run profile since it was created: a disk that ran artifact calls never gets the internet again. The record of that boot lives in `~/.knight/knight-re/`, outside every profile's reach, keyed on the instance's path. `build` also pulls the one test image, `alpine:3.24` pinned by digest, while it still has the internet. `start` refuses when Lima's shared `_config/override.yaml` or `default.yaml` exists (Lima merges them into every instance), or when the instance's config differs from `vm/knight-re.yaml`.
 
@@ -79,7 +81,11 @@ log stream --style compact --predicate 'sender == "Sandbox"' | grep -E 'Sandbox:
 
 ## 6. What doctor checks
 
-`knight doctor` reads `limactl list --json knight-re`, then asks the live host agent:
+`knight doctor --role {all,lanes,re}` groups its rows. The machine rows run in every role: python, opa, gate tests, state, passkeys, vm neighbours, and signing key when `--key` names one. The lanes rows run under `lanes` and `all`: resolvers, docker, docker variables, rootless runtime, image scans and lab. The re rows run under `re` and `all`: knight-re and re runtimes. A row outside the chosen role prints "not checked" and never changes the exit code, which depends only on failed rows. Off macOS the re rows and vm neighbours read "not checked" too, since there is no knight-re to look at; they never read ok having checked nothing.
+
+The vm neighbours row fails in every role when knight-re is running and Docker Desktop's VM runs beside it, since the two do not fit in memory together; the knight-re row below repeats that check for a reverse engineering session, and adds FileVault.
+
+For the two re rows, `knight doctor` reads `limactl list --json knight-re`, then asks the live host agent:
 
 | Check | Fails when |
 |---|---|
