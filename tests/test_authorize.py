@@ -598,6 +598,182 @@ def test_a_due_check_that_still_holds_keeps_the_run_going():
     assert prover.recheck(sc) is sc and world.queries() > asked
 
 
+# --- An owner's proof Knight could not check is unknown (decision 0014, NEW-1.6-2) ---
+# Each test below failed before its change, but the pin.
+
+
+def _outage_prover(world: World, down: set[str], recheck: int | None = None) -> authorize.Prover:
+    """A prover over the World where every address in `down` cannot be reached, as doh.https says of a refused connection."""
+
+    def fetch(url, body, headers):
+        if url in down:
+            raise doh.DnsTransportError(f"cannot reach {url}: [Errno 61] Connection refused")
+        return world.web(url, body, headers)
+
+    return authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors(), recheck=recheck)
+
+
+def _fake_waits(world: World, prover: authorize.Prover, waited: list[float], after: Callable[[], None] | None = None) -> None:
+    """The prover's backoff waits move the World's clock instead of sleeping, and `after` runs once each wait ends."""
+
+    def wait(seconds: float) -> bool:
+        waited.append(seconds)
+        world.clock[0] += timedelta(seconds=seconds)
+        if after is not None:
+            after()
+        return False
+
+    prover.wait = wait
+
+
+def _kinds(kind: str) -> list[dict]:
+    return [e["data"] for e in audit.read("eng-1") if e["kind"] == kind]
+
+
+def test_only_a_check_knight_could_not_make_is_unknown():
+    # Unknown only when every failure is transport. An answer any resolver gives that refuses (no record, another
+    # scope, an expired record) is a validated negative, and a DNSSEC failure beside a transport one is the zone's.
+    sc = letter()
+    holding = World({rec("app.example.test"): [value(sc)]})
+    assert _outage_prover(holding, {R1, R2}).check(sc, "app.example.test")["unknown"] is True
+    # One resolver holds and the other could not be asked: the agreement is not known yet.
+    assert _outage_prover(holding, {R2}).check(sc, "app.example.test")["unknown"] is True
+    for world in (World(), World({rec("app.example.test"): [value(sc, "2026-10-15T11:00:00Z")]}), World({rec("app.example.test"): [value(letter(("other.example.test",)))]})):
+        proof = _outage_prover(world, {R2}).check(sc, "app.example.test")
+        assert proof["verified"] is False and "unknown" not in proof, proof
+    dnssec = World({rec("app.example.test"): [value(sc)]}, tampers=(_strip_txt_signatures, None))
+    assert "unknown" not in _outage_prover(dnssec, {R2}).check(sc, "app.example.test")
+    # The file on one host and the registry: a fetch that cannot be made is unknown, an HTTP answer is not.
+    wk = letter(well_known=["app.example.test"])
+    assert _outage_prover(World(), {WK}).check(wk, "app.example.test")["unknown"] is True
+    assert "unknown" not in _outage_prover(World(pages={WK: (503, {}, b"")}), set()).check(wk, "app.example.test")
+    assert _outage_prover(World(), {RDAP}).check(attested(), "203.0.113.0/28")["unknown"] is True
+    assert "unknown" not in _outage_prover(World(pages={RDAP: (503, {}, b"")}), set()).check(attested(), "203.0.113.0/28")
+
+
+def _strip_txt_signatures(query, resp):
+    if query.question[0].rdtype == dns.rdatatype.TXT:
+        resp.answer = [r for r in resp.answer if r.rdtype != dns.rdatatype.RRSIG]
+    return resp
+
+
+@pytest.mark.parametrize("down", [{R2}, {R1, R2}], ids=["one resolver", "every resolver"])
+def test_a_resolver_blip_at_recheck_kills_nothing(monkeypatch, down):
+    # Slice 1.6 exit criterion (P13): one resolver that did not answer at the due recheck revoked the run credential
+    # and killed every container. The resolvers answer again by the first retry, five seconds later.
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    waited: list[float] = []
+    _fake_waits(world, prover, waited, after=outage.clear)
+    outage.update(down)
+    world.clock[0] += prover.recheck_after
+    assert cred.renew() is True
+    assert cred.revoked_reason is None and killed == []
+    assert waited == [5]
+    (unknown,) = _kinds("proof_unknown")
+    assert unknown["entry"] == "app.example.test" and "cannot reach" in unknown["reason"]
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+
+
+@pytest.mark.parametrize("configured", [None, 15])
+@pytest.mark.parametrize("phase", [0, 1, 30, 59])
+def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monkeypatch, configured, phase):
+    # Both sides of decision 0014's bound, on the fake clock. Renewals come a minute after the last one ended, as
+    # credential.Renewer runs them, `phase` seconds out of step with the last answer that held. The stop lands no later
+    # than that answer plus recheck_after plus one renewal, and no earlier than the first due renewal, where a
+    # deleted record stops the same run. The retries at 5, 10 and 20 seconds run inside that renewal while they fit.
+    stops = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage, recheck=configured)
+    prover.attach(sc, "app.example.test")
+    held = world.clock[0]
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    waited: list[float] = []
+    _fake_waits(world, prover, waited)
+    outage.update({R1, R2})
+    world.clock[0] = held + timedelta(seconds=phase)
+    ticks = []
+    while cred.revoked_reason is None and len(ticks) < 100:
+        world.clock[0] += credential.RENEW_EVERY
+        ticks.append(world.clock[0])
+        cred.renew()
+    bound = held + prover.recheck_after + credential.RENEW_EVERY
+    first_due = next(t for t in ticks if t - held >= prover.recheck_after)
+    expected, at = [], first_due
+    for pause in (5, 10, 20):
+        if at + timedelta(seconds=pause) > bound:
+            break
+        expected.append(pause)
+        at += timedelta(seconds=pause)
+    assert ticks[-1] == first_due and waited == expected
+    (stop,) = stops
+    assert first_due <= stop == at <= bound
+    assert "proof_stale" in cred.revoked_reason and cred.killed() == ("proof_stale", cred.revoked_reason)
+    (revoked,) = _kinds("authorization_revoked")
+    assert revoked["cause"] == "proof_stale" and revoked["containers_killed"] == ["c1"]
+    assert _kinds("credential_revoke")[0]["cause"] == "proof_stale"
+    # One entry for the change from holding to unknown, never one per retry.
+    assert len(_kinds("proof_unknown")) == 1
+    assert len(_kinds("authorization_check")) == 2 + len(waited)
+
+
+
+def test_a_run_that_ends_during_the_last_retry_kills_and_revokes_nothing(monkeypatch):
+    # The run ended while the last retry's check ran, and the proof still went stale: the credential
+    # was revoked and every container of the engagement killed, which can be another run's on the same engagement.
+    stops = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+    prover.attach(sc, "app.example.test")
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    ended: list[bool] = []
+    # As the dispatcher wires it: the prover asks whether the run is over.
+    prover.ended = lambda: bool(ended)
+    waited: list[float] = []
+
+    def end_after_the_last_pause():
+        if len(waited) == 3:
+            ended.append(True)
+            cred.end()
+
+    _fake_waits(world, prover, waited, after=end_after_the_last_pause)
+    outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    cred.renew()
+    assert waited == [5, 10, 20]
+    assert stops == [] and cred.revoked_reason is None
+    assert _kinds("authorization_revoked") == [] and _kinds("credential_revoke") == []
+
+
+def test_an_unknown_proof_beside_a_refused_one_is_not_only_unknown():
+    # A target under two scope entries, one proof unknown (the registry cannot be reached) and one
+    # a validated negative (no attestation), read as only unknown, so the gate's one owner reason went uncounted.
+    both = letter(targets=("203.0.113.0/28", "203.0.113.0/24"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "the letter names this owner"}])
+    attached = _outage_prover(World(), {RDAP}).attach(both, "203.0.113.5")
+    proofs = attached["authorization"]["domain_proofs"]
+    assert proofs["203.0.113.0/28"]["unknown"] is True and "unknown" not in proofs["203.0.113.0/24"]
+    assert authorize.only_unknown(attached) is False
+    alone = _outage_prover(World(), {RDAP}).attach(attested(), "203.0.113.5")
+    assert authorize.only_unknown(alone) is True
+
 # --- the file on one host ----------------------------------------------------------------
 
 
@@ -1190,6 +1366,54 @@ def test_a_batch_points_the_prover_at_its_run_credential(lab):
     prover = world.prover()
     dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=prover)
     assert isinstance(prover.on_revoke.__self__, credential.RunCredential)
+    # The retries wait on the same credential, and once the batch is over the run reads as ended.
+    assert prover.wait.__self__ is prover.ended.__self__ is prover.on_revoke.__self__ and prover.ended()
+
+
+@needs_opa
+def test_a_first_check_that_cannot_be_made_refuses_uncounted(lab):
+    # No resolver could be asked, so the owner's proof is unknown. The gate refuses the call, as
+    # for any proof that does not hold, and the refusal is infra_transient, so the run credential never counts it.
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
+    result = run.execute(dict(CALL), verified, pub, prover=_outage_prover(world, {R1, R2}))
+    assert result.status == "refused" and result.failure_class == "infra_transient"
+    assert result.reasons[0].startswith('letter mode needs proof from the owner of "juice-shop.lab.test": ') and "cannot reach" in result.reasons[0]
+    assert _calls_of("eng-1")[-1]["failure_class"] == "infra_transient"
+    assert cred._refused_since_renewal() == 0
+    (check,) = _kinds("authorization_check")
+    assert check["unknown"] is True and check["verified"] is False
+
+
+@needs_opa
+def test_an_unknown_proof_refuses_new_starts_on_that_target(lab, monkeypatch):
+    # A proof that held is due and no resolver answers: no new call starts on its target, the refusal is not counted,
+    # and nothing running is killed, since only the renewal's retries decide when the proof goes stale.
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    verified, pub, sc = lab
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: verified, verified)
+    prover.on_revoke = cred.revoke
+    assert run.execute(dict(CALL), verified, pub, prover=prover).status == "done"
+    outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    for _ in range(2):
+        result = run.execute(dict(CALL), verified, pub, prover=prover)
+        assert result.status == "refused" and result.failure_class == "infra_transient", result.reasons
+        assert "cannot reach" in result.reasons[0]
+    assert killed == [] and cred.revoked_reason is None
+    assert cred._refused_since_renewal() == 0
+    # The second call reused the unknown answer: the renewal is what asks again.
+    assert len([c for c in _kinds("authorization_check") if c["entry"] == "juice-shop.lab.test"]) == 2
+    assert len(_kinds("proof_unknown")) == 1 and _kinds("authorization_revoked") == []
+
+
+def _calls_of(engagement: str) -> list[dict]:
+    return [e["data"] for e in audit.read(engagement) if e["kind"] == "call"]
 
 
 @needs_opa

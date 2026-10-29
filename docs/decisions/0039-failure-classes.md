@@ -1,6 +1,6 @@
 # 0039: Every refusal names its failure class, and the run credential and the injection pause count only by it
 
-Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end. Commit 3 adds the name lookup's row under `infra_transient`.
+Status: proposed, 2026-10-29. Items 1 to 7 are built in slice 1.6 commit 1; the later commits of slice 1.6 add classes to the name lookup, the owner's proof, the renewal and the window end. Commit 3 adds the name lookup's row under `infra_transient`. Commit 4 adds the owner's proof that could not be checked under `infra_transient`; a call killed when that proof went stale is a halt after a run stop, `policy`, with the cause `proof_stale`.
 
 Acronyms: architecture decision record (ADR), Open Policy Agent (OPA), open source intelligence (OSINT), Domain Name System (DNS), DNS over HTTPS (DoH).
 
@@ -22,7 +22,7 @@ The system design names nine failure classes (section 14.1) and says which reade
    | The gate refused, for a reason a target could steer | `target_caused` |
    | The gate refused with `stop_lane`, or a refusal follows a lane stop | `decoy` |
    | The gate refused as `run_wide`; a halt, a run stop or a pause; an approval, a batch, a nonce, a plan claim, a profile, a grandfathered tool or the rootless rule | `policy` |
-   | The backend, its daemon or the daemon's identity did not answer; a guard or a container the daemon could not confirm; docker run's own exits 125 to 127; a gate that cannot answer at all (item 4); a name lookup refused only because Knight could not ask a resolver (unreachable, its deadline, an HTTP error status) or ran past its budget, or a screen that could not read Knight's own networks ([decision 0023](0023-network-modes.md) items 6 and 13) | `infra_transient` |
+   | The backend, its daemon or the daemon's identity did not answer; a guard or a container the daemon could not confirm; docker run's own exits 125 to 127; a gate that cannot answer at all (item 4); a name lookup refused only because Knight could not ask a resolver (unreachable, its deadline, an HTTP error status) or ran past its budget, or a screen that could not read Knight's own networks ([decision 0023](0023-network-modes.md) items 6 and 13); a gate refusal whose one reason is an owner's proof Knight could not check ([decision 0014](0014-proof-of-authorization.md), note of 2026-10-29) | `infra_transient` |
    | An image or a guard image that cannot be built; a lab name Knight will not look up; a call that raised out of its lane | `infra_fatal` |
    | The tool's own exit, its timeout or its output cap; a source that answered 403 or 429 earlier in the run | `tool` |
    | Any other name lookup, screen or address that refused the call; output the parser refused or that names another host | `target_caused` |

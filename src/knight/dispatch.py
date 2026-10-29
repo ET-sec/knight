@@ -34,7 +34,11 @@ and anything after the credential was already revoked.
 Calls already past their checks are stopped too: each call asks
 `run_stopped` just before its guard starts and again just before its tool
 starts, and that check also answers for a credential revoked by a renewal
-or by an owner's proof that stopped holding. Nothing prompts: the operator
+or by an owner's proof that stopped holding. Once a tool returns, the call
+asks `run_killed` once: when the credential's revocation killed the run's
+running work (an owner's proof that could not be checked within decision
+0014's bound, cause `proof_stale`), the call is recorded halted with that
+cause, never as a tool that failed. Nothing prompts: the operator
 reads the reasons with `knight audit attempts`, and the result list's
 `paused` says why the run paused, or None. The pause outlives the process:
 `run.execute` and `osint.execute` refuse every call and lookup of a run id
@@ -141,6 +145,10 @@ def execute_many(
     if cred is not None:
         # A call that sees an owner's proof stop holding revokes the credential, so no worker starts another call.
         prover.on_revoke = cred.revoke
+        # A renewal's retries of a proof Knight could not check wait on the credential, so the run's end wakes them,
+        # and once the run is over no proof goes stale for it.
+        prover.wait = cred.wait
+        prover.ended = cred.ended
 
     def run_stopped() -> str | None:
         with guard:
@@ -214,6 +222,7 @@ def execute_many(
                     lane_stopped=check,
                     prover=prover,
                     run_stopped=run_stopped,
+                    run_killed=cred.killed if cred is not None else None,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)

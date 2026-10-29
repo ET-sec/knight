@@ -47,6 +47,19 @@ that is due, so a record that disappears, stops matching or expires stops
 the run within about recheck_minutes plus one minute; a single call is its
 own run and always checks afresh. Every lookup goes into the audit chain.
 
+A check Knight cannot make, because every failure was transport (a resolver,
+the host or the registry that cannot be reached, a request deadline, a
+resolver's HTTP error status), is unknown (ProofUnknown); a refusal any
+resolver gives and resolvers that disagree still refuse. An unknown proof
+refuses new calls on its target, and the refusal is `infra_transient`, which
+no run credential counts. A proof that held keeps its last holding answer
+while unknown, so running work goes on: the renewal asks again after 5, 10
+and 20 seconds while each pause ends by decision 0014's bound, the last
+answer that held plus recheck_minutes plus one renewal, writes one
+`proof_unknown` entry when the proof goes unknown, and at the bound revokes
+the run credential with the cause `proof_stale` and kills the engagement's
+running containers. A call that kill ended is recorded halted with that cause.
+
 The client may also co-sign the authorization summary with OpenSSH
 (`ssh-keygen -Y sign -n knight-scope`) and publish the public key at
 `_<token>._knight-key.<domain>`. Knight verifies and records the signature;
@@ -112,7 +125,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight import addresses, audit, container, daemons, doh, failure, guard, lab
+from knight import addresses, audit, container, credential, daemons, doh, failure, guard, lab
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -120,6 +133,13 @@ from knight.gate import repo_root
 DEFAULT_RECHECK_MINUTES = 5
 RECHECK_MINUTES_MIN = 1
 RECHECK_MINUTES_MAX = 60
+# The pauses, in seconds, before each new try at a due proof that held and could not be checked, all inside one
+# renewal and never past decision 0014's bound (Prover.recheck).
+RETRY_SECONDS = (5, 10, 20)
+# The audit chain entry written once when a proof that held can no longer be checked; decision.NO_FACT lists it.
+PROOF_UNKNOWN = "proof_unknown"
+# The cause a run credential and a killed call carry when a proof that could not be checked reached the bound.
+PROOF_STALE = "proof_stale"
 MIN_RESOLVERS = 2
 FILE_LIMIT = 4096
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
@@ -171,6 +191,24 @@ HOST_SECONDS = 10
 
 class AuthorizationError(Exception):
     """The owner's proof cannot be checked, or no longer holds."""
+
+
+class ProofUnknown(AuthorizationError):
+    """Knight could not check an owner's proof: every failure was transport (doh.DnsTransportError).
+
+    `answer` is the TXT answer the resolvers that did answer agree on, or None when none answered. A refusal in it
+    still decides the proof; a pass waits for the resolvers that could not be asked.
+    """
+
+    def __init__(self, message: str, answer: doh.Answer | None = None) -> None:
+        super().__init__(message)
+        self.answer = answer
+
+
+def _sleep(seconds: float) -> bool:
+    """Prover.wait when no run credential gives one: sleep, and never report the run as over."""
+    time.sleep(seconds)
+    return False
 
 
 def data_dir() -> Path:
@@ -370,6 +408,23 @@ def holds(proof: dict[str, Any]) -> bool:
     return proof.get("verified") is True or proof.get("attested") is True
 
 
+def only_unknown(scope: dict[str, Any]) -> bool:
+    """Whether the owner's proofs Prover.attach and attach_address wrote fail only because Knight could not check one.
+
+    True in letter mode when no domain proof for the call's target holds and every one of them is unknown, or when the
+    domain proofs hold and the address proof is unknown. A validated negative beside an unknown proof makes it False. run.execute reads it beside a gate refusal with that one reason, since the
+    gate refuses a letter mode target in scope whose proofs all fail with exactly one reason for it.
+    """
+    if not Prover.required(scope):
+        return False
+    auth = scope["authorization"]
+    domain = [p for p in (auth.get("domain_proofs") or {}).values() if isinstance(p, dict)]
+    address = [p for p in (auth.get("address_proofs") or {}).values() if isinstance(p, dict)]
+    if domain and not any(holds(p) for p in domain):
+        return all(p.get("unknown") is True for p in domain)
+    return bool(address) and all(p.get("unknown") is True for p in address)
+
+
 def _expired(proof: dict[str, Any], now: datetime) -> bool:
     expires = proof.get("expires")
     return isinstance(expires, str) and _parse_stamp(expires) <= now
@@ -402,10 +457,19 @@ class Prover:
         self._now = now
         self._resolvers = resolver_urls
         self._lock = threading.Lock()
-        # Called with the reason when a proof stops holding; the dispatcher points it at the run credential.
-        self.on_revoke: Callable[[str], None] | None = None
+        # Called with the reason when a proof stops holding, and with kills=True and the cause when a proof that could
+        # not be checked reached decision 0014's bound; the dispatcher points it at the run credential.
+        self.on_revoke: Callable[..., None] | None = None
+        # The pause before each retry of a due proof that could not be checked; True means the run is over, so stop
+        # asking. The dispatcher points it at the run credential, whose end wakes it.
+        self.wait: Callable[[float], bool] = _sleep
+        # Whether the run is over: a proof then never goes stale, so nothing is revoked or killed for a run that ended,
+        # whose engagement may hold another run's containers. The dispatcher points it at the run credential.
+        self.ended: Callable[[], bool] = lambda: False
         # (summary hash, entry) -> (checked at, proof)
         self._cache: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
+        # (summary hash, entry) -> the latest unknown answer for a proof whose holding answer the cache keeps.
+        self._unknown: dict[tuple[str, str], dict[str, Any]] = {}
 
     # --- what needs a proof
 
@@ -486,58 +550,166 @@ class Prover:
         if not ranges:
             return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client's account)"}
         reasons = []
+        unknown = True
         for entry in ranges:
             proof = self.proof(scope, entry)
             # A range that stands on the operator's word covers only an address inside the attest-only list.
             if holds(proof) and (proof.get("rdap") or _attest_only(ipaddress.ip_network(ip))):
                 return {"attested": True, "range": entry}
+            unknown = unknown and proof.get("unknown") is True
             reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
         # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
-        # every address in them fails alike, so the gate reports it as the run's problem, never the target's.
-        return {"attested": False, "range_failed": True, "reason": "; ".join(reasons)}
+        # every address in them fails alike, so the gate reports it as the run's problem, never the target's. When
+        # Knight could not check any of them, the proof is unknown (only_unknown).
+        return {"attested": False, "range_failed": True, "reason": "; ".join(reasons), **({"unknown": True} if unknown else {})}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
         """The proof for one scope entry, from this run's memory if checked within `recheck_after`.
 
         A failed answer is remembered too, so a batch of calls to a target whose owner has not agreed
         asks the resolvers once for the whole batch; each refused call still revokes the run credential
-        at its next renewal, and the next run checks afresh.
+        at its next renewal, and the next run checks afresh. An unknown answer, a check Knight could not make
+        (ProofUnknown), is remembered the same way and its refusal is never counted. When a proof that held is due
+        and its check cannot be made, memory keeps the holding answer and its time, and the calls get the unknown
+        answer, which the gate refuses: they reuse it, and the run credential's renewal asks again (recheck).
         """
         key = (summary_sha256(scope), _canonical(entry))
         now = self._now()
         with self._lock:
             cached = self._cache.get(key)
+            pending = self._unknown.get(key)
         if not fresh and cached and now - cached[0] < self.recheck_after and not _expired(cached[1], now):
             return cached[1]
-        result = self.check(scope, entry)
+        if not fresh and cached and pending is not None and now < self._stale_at(cached[0]) and not _expired(cached[1], now):
+            return pending
+        return self._settle(scope, entry, key, self.check(scope, entry))
+
+    def _stale_at(self, checked: datetime) -> datetime:
+        """Decision 0014's bound for a proof whose last holding answer was checked at `checked`."""
+        return checked + self.recheck_after + credential.RENEW_EVERY
+
+    def _settle(self, scope: dict[str, Any], entry: str, key: tuple[str, str], result: dict[str, Any]) -> dict[str, Any]:
+        """Keep a fresh answer and act on it: revoke when a holding proof stops holding, or note that it went unknown."""
+        now = self._now()
+        kept_at: datetime | None = None
+        first = stale = revoke = False
         with self._lock:
-            # Compared with what is stored now, under the lock: of several workers that noticed at once, one revokes.
+            # Compared with what is stored now, under the lock: of several workers that noticed at once, one acts.
             current = self._cache.get(key)
-            revoke = current is not None and holds(current[1]) and not holds(result)
-            self._cache[key] = (now, result)
+            held = current is not None and holds(current[1])
+            if current is not None and held and result.get("unknown") is True:
+                if _expired(current[1], now):
+                    # The holding answer ran out at the record's own expiry and nobody could say it was renewed, so it
+                    # no longer holds, as when a resolver shows the record expired.
+                    result = {**{k: v for k, v in result.items() if k != "unknown"}, "reason": f"it expired at {current[1].get('expires')} and could not be checked again: {result.get('reason')}"}
+                elif now >= self._stale_at(current[0]) and not self.ended():
+                    result, stale = self._stale(current[0], result), True
+                else:
+                    # Due and unanswered: the holding answer stays with its time, and this one answers the calls.
+                    kept_at, first = current[0], key not in self._unknown
+                    self._unknown[key] = result
+            if kept_at is None:
+                revoke = held and not holds(result)
+                self._cache[key] = (now, result)
+                self._unknown.pop(key, None)
+        if kept_at is not None:
+            if first:
+                # One entry when a holding proof goes unknown, never one per retry; every check has its own entry too.
+                audit.append(str(scope.get("engagement", "")), PROOF_UNKNOWN, {"entry": entry, "reason": result.get("reason"), "held_at": kept_at.strftime(STAMP), "stale_at": self._stale_at(kept_at).strftime(STAMP)})
+            return result
         if revoke:
-            # Whatever noticed first, a call or the credential's check, the run stops here.
-            engagement = str(scope.get("engagement", ""))
-            why = f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
-            if self.on_revoke is not None:
-                # No new calls start: the run credential every worker checks is revoked first.
-                self.on_revoke(why)
-            killed = audit.stop_containers(engagement)
-            # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
-            audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None})
+            self._stop(scope, entry, result, stale)
         return result
 
+    def _stale(self, checked: datetime, result: dict[str, Any]) -> dict[str, Any]:
+        """The answer for a proof that held and could not be checked again within decision 0014's bound."""
+        return {
+            "verified": False,
+            "method": result.get("method"),
+            "cause": PROOF_STALE,
+            "reason": f"{PROOF_STALE}: it could not be checked again by {self._stale_at(checked).strftime(STAMP)}, the last answer that held "
+                      f"({checked.strftime(STAMP)}) plus recheck_minutes plus one renewal (decision 0014): {result.get('reason')}",
+            "checked_at": result.get("checked_at"),
+        }
+
+    def _stop(self, scope: dict[str, Any], entry: str, result: dict[str, Any], stale: bool) -> None:
+        """Whatever noticed first, a call or the credential's check, the run stops here."""
+        engagement = str(scope.get("engagement", ""))
+        why = f"the owner's proof for {entry} no longer holds: {result.get('reason')}"
+        if self.on_revoke is not None:
+            # No new calls start: the run credential every worker checks is revoked first. A stale proof's revocation
+            # also says it kills, so a call whose tool the kill below ends is recorded halted with its cause.
+            if stale:
+                self.on_revoke(why, kills=True, cause=PROOF_STALE)
+            else:
+                self.on_revoke(why)
+        killed = audit.stop_containers(engagement)
+        # Every daemon the kill did not reach is named, so nothing reads as stopped that was never reached.
+        audit.append(engagement, "authorization_revoked", {"entry": entry, "reason": result.get("reason"), "containers_killed": list(killed), "kill_error": "; ".join(getattr(killed, "errors", [])) or None,
+                                                           **({"cause": PROOF_STALE} if stale else {})})
+
     def recheck(self, scope: dict[str, Any]) -> dict[str, Any]:
-        """For the run credential: check again every proof older than `recheck_after`. A proof that stopped holding stops the run."""
+        """For the run credential: check again every proof older than `recheck_after`. A proof that stopped holding stops the run.
+
+        A validated negative (the record gone, for another scope or expired, as any resolver answers it) stops the run
+        at once. A proof that held and cannot be checked now is unknown: it is asked again after each pause of
+        RETRY_SECONDS, inside this renewal, while the pause ends by decision 0014's bound, the last answer that held
+        plus `recheck_after` plus one renewal (RENEW_EVERY). The first renewal that finds a proof due comes inside that
+        bound and the next one after it, so a proof still unknown after the last retry that fits goes stale here: the
+        run credential is revoked with kills, every container of the engagement is killed, and this raises with the
+        cause proof_stale. When `wait` or `ended` says the run is over, the check ends without a verdict, and nothing is
+        revoked or killed for it.
+        """
         sha = summary_sha256(scope)
         now = self._now()
         with self._lock:
             due = [(k, v) for k, v in self._cache.items() if k[0] == sha and (now - v[0] >= self.recheck_after or _expired(v[1], now))]
-        for (_, entry), (_, before) in due:
-            after = self.proof(scope, entry, fresh=True)
+        for (_, entry), (checked, before) in due:
+            after: dict[str, Any] | None = self.proof(scope, entry, fresh=True)
+            if self.ended():
+                # The run ended while this check ran: no verdict acts on it.
+                return scope
+            if after is not None and holds(before) and after.get("unknown") is True:
+                after = self._retry(scope, entry, checked)
+            if after is None:
+                return scope
             if holds(before) and not holds(after):
                 raise AuthorizationError(f"the owner's proof for {entry} no longer holds: {after.get('reason')}")
         return scope
+
+    def _retry(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
+        """Ask again after each pause that ends by the bound; the first answer that is not unknown decides, else it goes stale."""
+        bound = self._stale_at(checked)
+        for pause in RETRY_SECONDS:
+            if self._now() + timedelta(seconds=pause) > bound:
+                break
+            if self.wait(pause):
+                return None
+            after = self.proof(scope, entry, fresh=True)
+            if after.get("unknown") is not True:
+                return after
+        return self._give_up(scope, entry, checked)
+
+    def _give_up(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
+        """Mark a proof still unknown after its last retry stale and stop the run, unless an answer since then decided it.
+
+        None when the run ended meanwhile, during the last retry's check included: nothing is revoked or killed then.
+        """
+        key = (summary_sha256(scope), _canonical(entry))
+        now = self._now()
+        with self._lock:
+            if self.ended():
+                return None
+            current = self._cache.get(key)
+            pending = self._unknown.get(key)
+            if current is None or current[0] != checked or not holds(current[1]) or pending is None:
+                # A call's check since then held, refused or already went stale: that answer stands.
+                return current[1] if current is not None else {"verified": False, "reason": "no answer is remembered for this proof"}
+            result = self._stale(checked, pending)
+            self._cache[key] = (now, result)
+            del self._unknown[key]
+        self._stop(scope, entry, result, stale=True)
+        return result
 
     # --- target names off the lab (decision 0023)
 
@@ -650,6 +822,9 @@ class Prover:
             method, how = "dns", self._dns
         try:
             result = how(scope, entry, now, lookups)
+        except ProofUnknown as exc:
+            # Knight could not ask: neither the owner nor any resolver said no, so the proof is neither held nor refused.
+            result = {"verified": False, "unknown": True, "method": method, "reason": str(exc)}
         except (AuthorizationError, doh.DnsError) as exc:
             result = {"verified": False, "method": method, "reason": str(exc)}
         except Exception as exc:  # noqa: BLE001 - fail closed: any other failure is a failed proof, with its reason
@@ -693,19 +868,26 @@ class Prover:
         return answers
 
     def _agreeing_txt(self, name: str, validators: dict[str, doh.Validator]) -> doh.Answer:
-        """The TXT answer at `name`, which every resolver must give the same way."""
+        """The TXT answer at `name`, which every resolver must give the same way.
+
+        A failure that is not transport refuses, and so do answers that disagree. When every failure is transport,
+        ProofUnknown carries the answer the other resolvers agree on, or None when no resolver answered.
+        """
         qname = dns.name.from_text(name)
         answers: dict[str, doh.Answer | str] = self._ask_every(validators, lambda url, validator: validator.txt(qname))
         errors = {u: a for u, a in answers.items() if isinstance(a, str)}
-        if errors:
+        if errors and not all(isinstance(a, Failed) and a.transport for a in errors.values()):
             raise AuthorizationError(f"{name}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items()))
+        given = {u: a for u, a in answers.items() if not isinstance(a, str)}
 
         def shown(a: doh.Answer) -> str:
             return f"{a.dnssec} {a.strings}" if a.found else "no record"
 
-        if len({shown(a) for a in answers.values()}) != 1:  # type: ignore[arg-type]
-            raise AuthorizationError(f"resolvers disagree about {name}: " + "; ".join(f"{u} says {shown(a)}" for u, a in answers.items()))  # type: ignore[arg-type]
-        return next(iter(answers.values()))  # type: ignore[return-value]
+        if len({shown(a) for a in given.values()}) > 1:
+            raise AuthorizationError(f"resolvers disagree about {name}: " + "; ".join(f"{u} says {shown(a)}" for u, a in given.items()))
+        if errors:
+            raise ProofUnknown(f"{name}: " + "; ".join(f"{u} gave {a}" for u, a in errors.items()), next(iter(given.values()), None))
+        return next(iter(given.values()))
 
     def _validators(self, now: datetime, lookups: list[dict[str, Any]], before: Callable[[], None] | None = None, follow_aliases: bool = False) -> dict[str, doh.Validator]:
         """One validator per configured resolver; `before` runs ahead of every request, and `follow_aliases` is for address lookups only."""
@@ -736,15 +918,24 @@ class Prover:
         expect = summary_sha256(scope)
         validators = self._validators(now, lookups)
         tried = []
+        # The first name some resolver could not be asked about: a refusal still stands, a pass waits for it.
+        unknown: ProofUnknown | None = None
         for domain in candidates(entry):
             name = record_name(token, domain)
             tried.append(name)
-            answer = self._agreeing_txt(name, validators)
+            try:
+                answer = self._agreeing_txt(name, validators)
+            except ProofUnknown as exc:
+                if exc.answer is None:
+                    raise
+                unknown, answer = unknown or exc, exc.answer
             if not answer.found:
                 continue
             expires, why = match_record(answer.strings, expect, now)
             if why:
                 raise AuthorizationError(f"the record at {name} does not authorize this scope: {why}")
+            if unknown is not None:
+                raise unknown
             result = {"verified": True, "method": "dns", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
             result["cosignature"] = self._cosignature(scope, token, domain, now, lookups, validators)
             return result
@@ -756,6 +947,8 @@ class Prover:
             status, _, body = self._fetcher()(url, None, {"accept": "text/plain"})
         except doh.DnsError as exc:
             lookups.append({"via": "https", "name": url, "result": f"error: {exc}"})
+            if isinstance(exc, doh.DnsTransportError):
+                raise ProofUnknown(str(exc)) from exc
             raise AuthorizationError(str(exc)) from exc
         lookups.append({"via": "https", "name": url, "result": f"HTTP {status}"})
         if status != 200:
@@ -1482,6 +1675,9 @@ def rdap_owner(fetch: doh.Fetch, address: str, lookups: list[dict[str, Any]]) ->
             status, headers, body = fetch(url, None, {"accept": "application/rdap+json"})
         except doh.DnsError as exc:
             lookups.append({"via": "https", "name": url, "result": f"error: {exc}"})
+            if isinstance(exc, doh.DnsTransportError):
+                # The registry could not be reached; an HTTP answer from it, an error status included, still refuses.
+                raise ProofUnknown(str(exc)) from exc
             raise AuthorizationError(str(exc)) from exc
         lookups.append({"via": "https", "name": url, "result": f"HTTP {status}"})
         location = headers.get("location", "")

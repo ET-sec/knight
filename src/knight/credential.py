@@ -14,8 +14,9 @@ address, or a name with only IPv6 addresses, until slice 3.7): the marks in
 UNCOUNTED. A name off the lab refused at its lookup or its screen is
 counted, unless a decoy among its answers stopped the lane. A refusal also
 carries its failure class, and one Knight's own
-infrastructure caused, a Docker daemon that does not answer or a gate that
-cannot answer, is never counted (failure.counted, decision 0039).
+infrastructure caused, a Docker daemon that does not answer, a gate that
+cannot answer or an owner's proof Knight could not check, is never counted
+(failure.counted, decision 0039).
 
 The refusals are counted from the verified audit chain, by sequence number:
 the `credential_renew` entry is written with a check that reads the whole
@@ -28,7 +29,11 @@ chain; a revocation the chain cannot take still holds in memory. A halt
 revokes at once, because a credential checks the halt file every time it is
 used, and so does the end of the window, which it checks against the last
 scope that verified. A revocation also pauses the run's ids in every
-process until the operator acknowledges it (audit.paused).
+process until the operator acknowledges it (audit.paused). An owner's proof
+that held and could not be checked again within decision 0014's bound
+revokes with `kills` and the cause `proof_stale` (authorize.py): the
+engagement's running containers are killed, and a call whose tool that kill
+ended asks `killed` once and is recorded halted with the cause.
 
 Lanes never renew their own credentials; only this harness does.
 """
@@ -78,6 +83,10 @@ class RunCredential:
         self.scope = scope
         self._lock = threading.Lock()
         self.revoked_reason: str | None = None
+        # (cause, reason) when a revocation also killed the run's running containers (revoke kills=True); see killed.
+        self._killed: tuple[str, str] | None = None
+        # Set when the run ends (end); it wakes a renewal waiting to ask about an owner's proof again (wait, ended).
+        self._ended = threading.Event()
         self.token = ""
         self.expires = _now()
         self.renewed_at = _now()
@@ -98,16 +107,40 @@ class RunCredential:
         )
         self.token, self.renewed_at, self.expires, self.issued_seq = token, renewed, expires, entry["seq"]
 
-    def revoke(self, reason: str) -> None:
-        """Revoke for good. Never raises: the revocation holds in memory even when the chain cannot take its entry."""
+    def revoke(self, reason: str, kills: bool = False, cause: str | None = None) -> None:
+        """Revoke for good. Never raises: the revocation holds in memory even when the chain cannot take its entry.
+
+        `kills` says the revocation also kills the run's running containers, for `cause` (`proof_stale` when an
+        owner's proof could not be checked within decision 0014's bound), so a call whose tool that kill ended is
+        recorded halted with the cause (killed), never as a tool that failed.
+        """
         with self._lock:
+            if kills and self._killed is None:
+                self._killed = (cause or "credential_revoke", reason)
             if self.revoked_reason is not None:
                 return
             self.revoked_reason = reason
             try:
-                audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": self.token[:8], "reason": reason})
+                audit.append(self.engagement, "credential_revoke", {"run_id": self.run_id, "token_id": self.token[:8], "reason": reason, **({"kills": True, "cause": cause} if kills else {})})
             except Exception:  # noqa: BLE001, S110 - a chain that cannot take the entry must not keep the credential alive
                 pass
+
+    def killed(self) -> tuple[str, str] | None:
+        """The cause and the reason when a revocation killed the run's running work, else None: the dispatcher's run_killed."""
+        with self._lock:
+            return self._killed
+
+    def wait(self, seconds: float) -> bool:
+        """Wait up to `seconds`; True when the run ended meanwhile (authorize.Prover.wait)."""
+        return self._ended.wait(seconds)
+
+    def ended(self) -> bool:
+        """Whether the run is over, so no verdict on an owner's proof may revoke or kill for it (authorize.Prover.ended)."""
+        return self._ended.is_set()
+
+    def end(self) -> None:
+        """The run is over: a renewal waiting to ask about an owner's proof again stops waiting and gives no verdict."""
+        self._ended.set()
 
     def check(self) -> None:
         """Raise unless the credential may start a call right now."""
@@ -214,4 +247,6 @@ class Renewer:
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()
+        # A renewal waiting between retries of an owner's proof wakes here, so nothing outlives the run.
+        self.credential.end()
         self._thread.join(timeout=5)

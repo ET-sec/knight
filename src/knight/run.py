@@ -80,9 +80,11 @@ Order matters, and every step fails closed:
 7. Store the output under its SHA-256 and write a run record. Refusals are
    recorded too, with the gate's reasons. Every refused, failed or halted
    call's chain entry names its failure class (failure.py, decision 0039),
-   so a Docker daemon that does not answer or a gate that cannot answer
-   never counts against the run. A call whose daemon did not
-   confirm the kill at its timeout or its guard's removal is marked
+   so a Docker daemon that does not answer, a gate that cannot answer or
+   an owner's proof Knight could not check never counts against the run. A
+   tool the run's own stop killed (an owner's proof that went stale, as
+   `run_killed` says) is recorded halted with that cause. A call whose
+   daemon did not confirm the kill at its timeout or its guard's removal is marked
    `unstopped`, and its start stays open for the next halt. A chain whose
    tail does not verify refuses the call's entry: the record and evidence
    stand, and for an `unstopped` call the refusal names its containers and
@@ -286,6 +288,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"unstopped": True} if extra.get("unstopped") else {}),
             # Only a call refused as untested in a family Knight does not connect over yet carries it (IPv6 until slice 3.7).
             **({"family_untested": True} if extra.get("family_untested") else {}),
+            # Only a call the run's own stop killed carries its cause (proof_stale), so every other entry keeps its shape.
+            **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
         },
@@ -464,6 +468,7 @@ def execute(
     batch_doc: dict[str, Any] | None = None,
     prover: authorize.Prover | None = None,
     run_stopped: Callable[[], str | None] | None = None,
+    run_killed: Callable[[], tuple[str, str] | None] | None = None,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
@@ -474,6 +479,9 @@ def execute(
     tool's, so a call that passed its checks before the stop never starts its tool. A lane stop that comes after the
     claim spends it.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
+    `run_killed`, when given, is asked once after the tool returns, unless a halt or a lane stop answers first: a
+    cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
+    halted with that cause, or None.
     """
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
@@ -561,6 +569,10 @@ def execute(
         # gate refused, at a decoy, for the whole run, or for a reason a target could steer.
         if verdict.failure_class:
             return refuse(verdict.reasons, verdict.failure_class)
+        if not verdict.stop_lane and len(verdict.reasons) == 1 and authorize.only_unknown(verified_scope):
+            # The one reason is an owner's proof Knight could not check (decision 0014): no owner and no resolver
+            # said no, so the refusal is Knight's own and no run credential counts it.
+            return refuse(verdict.reasons, failure.INFRA_TRANSIENT, by_gate=True, run_wide=verdict.run_wide)
         cls = failure.DECOY if verdict.stop_lane else failure.POLICY if verdict.run_wide else failure.TARGET_CAUSED
         return refuse(verdict.reasons, cls, verdict.stop_lane, by_gate=True, run_wide=verdict.run_wide)
 
@@ -892,8 +904,14 @@ def execute(
     proc = outcome.proc
     extra["seconds"] = outcome.seconds
     stopped_why = lane_stopped() if lane_stopped else None
-    if audit.halted(call["engagement"]) or stopped_why:
+    halted = audit.halted(call["engagement"])
+    # Asked once, now the tool has returned: whether the run's own stop killed its running work, and why.
+    killed = run_killed() if run_killed is not None and not (halted or stopped_why) else None
+    if halted or stopped_why or killed:
         why = "the engagement was halted while the tool ran; its container was killed" if not stopped_why else f"{stopped_why}; this call's container was killed"
+        if killed:
+            extra["cause"] = killed[0]
+            why = f"{killed[1]}; this call's container was killed"
         result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode, failure_class=failure.DECOY if stopped_why else failure.POLICY)
         if proc.stdout:
             result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])

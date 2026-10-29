@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import dns.message
@@ -2233,6 +2234,61 @@ def test_a_resolver_that_cannot_be_reached_refuses_the_call_uncounted(home, dock
     assert result.status == "refused" and f"{R2} gave error: " in result.reasons[0]
     assert cred._refused_since_renewal() == 0 and docker.calls == []
     assert _calls()[-1]["failure_class"] == "infra_transient"
+
+
+class _NoRenewer:
+    """credential.Renewer with no timer thread, for a test that renews the credential itself."""
+
+    def __init__(self, credential, every=None):
+        self.credential = credential
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+@needs_opa
+def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home, monkeypatch, real_stop_containers):
+    # Owner decision 8: the kill when an owner's proof went stale left the tool to exit 137, and
+    # the call was recorded failed with tool_exit, as if the tool had failed. The dispatcher's run_killed is asked once
+    # the tool returns, and the call is halted with the cause. The renewal runs while the tool runs, at the due
+    # recheck, with no resolver answering through every retry.
+    from knight import dispatch
+    from test_authorize import CALL, LAB, _outage_prover, lab_letter, on_the_clock, rec, value, write_scope
+
+    sc = lab_letter()
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+
+    def wait(self, seconds):
+        world.clock[0] += timedelta(seconds=seconds)
+        return False
+
+    monkeypatch.setattr(credential.RunCredential, "wait", wait, raising=False)
+    monkeypatch.setattr(credential, "Renewer", _NoRenewer)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+
+    def outage_while_the_tool_runs(r):
+        if r.resolving:
+            return
+        outage.update({R1, R2})
+        world.clock[0] += prover.recheck_after
+        prover.on_revoke.__self__.renew()
+
+    fake.on_tool = outage_while_the_tool_runs
+    (result,) = dispatch.execute_many([dict(CALL)], verified, pub, workers=1, prover=prover, recheck=lambda: prover.recheck(verified))
+    assert result.status == "halted", (result.status, result.reasons)
+    assert "proof_stale" in result.reasons[0] and result.reasons[0].endswith("; this call's container was killed")
+    entry = [e["data"] for e in audit.read("eng-1") if e["kind"] == "call"][-1]
+    assert entry["status"] == "halted" and entry["cause"] == "proof_stale" and entry["failure_class"] == "policy"
+    assert fake.tools[0].tool_box.state == "killed"
 
 
 # --- Every answer meets the tripwires, a stop after the lookup, a screen that raises ---

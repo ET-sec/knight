@@ -6,7 +6,8 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `target_caused`: a refusal a target could steer, such as a gate refusal of an address in no attested range.
 - `decoy`: a refusal at a flagged decoy, or one that only follows the lane stop it caused.
 - `policy`: the scope, the window, the halt, an approval, a plan claim, a pause or a run-wide gate refusal.
-- `infra_transient`: a Docker daemon that does not answer, or an `opa` that cannot answer even a fixed question.
+- `infra_transient`: a Docker daemon that does not answer, an `opa` that cannot answer even a fixed question, a
+  resolver Knight could not reach, or an owner's proof it could not check.
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane.
 - `infra_disruption`: reserved for slice 1.7 and later (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, or a source that stopped answering.
