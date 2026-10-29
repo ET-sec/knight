@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from knight import cli, passkey, scope
+from knight import cli, passkey, run, scope
 from test_decision import keys  # noqa: F401 - fixture
+from test_run import SCAN, home, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 UNBUILT = ("team", "enterprise")
@@ -102,3 +103,14 @@ def test_halt_still_works_under_an_unbuilt_edition(idle_daemons, capsys):
     _operator_file('mode = "team"\n')
     assert cli.main(["halt", "e-mode-01", "--reason", "drill"]) == 0
     assert "halted e-mode-01" in capsys.readouterr().out
+
+
+def test_a_library_caller_of_run_execute_refuses_under_an_unbuilt_edition(verified, home):  # noqa: F811 - fixtures
+    """The module boundary: a caller that never enters cli.main, running a lab call with no approval, is refused before the gate and the refusal is recorded."""
+    path = _operator_file('mode = "team"\n')
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", (result.status, result.reasons)
+    (reason,) = result.reasons
+    _refusal(reason, path, "team")
+    assert result.record is not None and result.record.is_file()
+    assert "is not built" in result.record.read_text()

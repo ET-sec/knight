@@ -569,6 +569,12 @@ def execute(
             return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
         return None
 
+    # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
+    # no approval (the one path that never reads passkey.settings) is refused before the gate and the refusal is recorded.
+    try:
+        passkey.edition()
+    except passkey.PasskeyError as exc:
+        return refuse([str(exc)])
     # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it.
     held = pause_refusal(call["engagement"], call["run_id"], public_key)
     if held is not None:
