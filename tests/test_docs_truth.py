@@ -24,3 +24,6 @@ def test_the_data_handling_template_says_evidence_is_plaintext_until_encryption_
         assert "deleted" in row.lower() and "key" not in row.lower(), row
     assert "Method: deletion of the files and every backup" in data
     assert "encryption per engagement is planned" in roe
+    # The Loot row promises only the scrub that is built: detected secrets in ZAP alerts and crawl pages, nothing more.
+    loot = next(line for line in data.splitlines() if line.startswith("| Loot | Credentials"))
+    assert "never values" not in loot and "kept as found" in loot and "LIMITATIONS.md" in loot, loot

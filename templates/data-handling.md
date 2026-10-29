@@ -28,7 +28,7 @@ Data protection roles under applicable law (for example controller and processor
 |-------|----------|----------------------|
 | Tool output | Scan results, HTTP exchanges, screenshots | Evidence store, under its SHA-256 hash, as owner-only files (see the notice in section 3) |
 | Traffic captures | Packet captures from segments the scope lists under `capture` | Evidence store, as owner-only files (see the notice in section 3) |
-| Loot | Credentials, tokens, keys found during testing | Loot store under the Knight home, owner-only files (see the notice in section 3); records and findings hold handles, never values. A vault is planned |
+| Loot | Credentials, tokens, keys found during testing | Loot store under the Knight home, owner-only files (see the notice in section 3). Secrets that Knight's detectors recognize in Zed Attack Proxy (ZAP) alerts and crawl pages are replaced in records and findings by a handle or a placeholder that names only their kind; other tools' output and secrets of other shapes are kept as found (see Knight's LIMITATIONS.md). A vault is planned |
 | Audit records | Every gate decision, approval and call | Hash-chained audit log |
 | Reports | Full and sanitized reports | [location] |
 | Model call records | Which model saw which typed fields | Run records |
