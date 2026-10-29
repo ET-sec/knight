@@ -20,6 +20,18 @@ LockTimeout, class `infra_transient` (decision 0039), so a writer that hangs
 holding it stops no halt: the halt sweeps the daemons it knows and says it
 could neither read nor record the chain.
 
+Durability. An append writes its line whole, in as many writes as the
+system takes, and flushes it to the drive before it returns (`paths.flush`:
+F_FULLFSYNC on macOS, where fsync can leave the line in the drive's cache,
+and fsync on a volume that refuses it or on any other system); the first
+entry of a chain flushes the chain's folder too. A write or flush that fails,
+on a full disk or past a file size limit, cuts the file back to where the
+chain ended and raises, so it leaves no torn last line. Every entry this
+version writes carries `"sync": "full"` inside the body its hash covers;
+an older entry has none and verifies as it did. Run records and evidence are
+flushed with their folders before the entry that names them is written
+(`paths.write_private`).
+
 Paused runs. An `injection_suspected` or `credential_revoke` entry pauses
 the run ids it names in every process (`paused`), until the operator signs
 a `pause_acknowledged` entry naming that pause's seq and hash with the
@@ -28,7 +40,9 @@ one, as for a resume (`acknowledge`, decision 0016).
 
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
-hold the key. While it exists the harness hands the gate a halted scope, and
+hold the key. It is written to a temp file, flushed, renamed, and then its
+folder is flushed, so after a power loss it is there whole or not at all.
+While it exists the harness hands the gate a halted scope, and
 `halt` also kills every running container labelled with the engagement.
 Resuming needs the operator's key, and a passkey when the scope's
 `approval_signers` ask for one, as for an approval (decision 0013). The
@@ -266,6 +280,7 @@ def append(
         wait_lock(fh.fileno(), fcntl.LOCK_EX, LOCK_SECONDS, f"the audit chain of {engagement!r}")
         fh.seek(0)
         text = fh.read()
+        length = os.fstat(fh.fileno()).st_size
         if check is not None:
             _whole(text)
             verified = verified_entries(text)
@@ -280,12 +295,34 @@ def append(
                 if not follow_broken_tail:
                     raise
                 prev, seq = _broken_tail(text, exc)
-        entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data}
+        # "sync" sits in the hashed body, so the hash vouches that the entry was written with a full flush.
+        entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data, "sync": "full"}
         entry["hash"] = _digest(entry)
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+        # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
+        _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), length, path.parent if length == 0 else None)
     return entry
+
+
+def _write_entry(fd: int, line: bytes, length: int, folder: Path | None) -> None:
+    """Write `line` whole and flush it, then `folder` when given; on any failure cut the file back to `length` bytes and raise.
+
+    A write cut short by a full disk or a file size limit would otherwise leave a torn last line, which refuses every
+    later append. The caller holds the chain's lock, so `length` is still the end of the chain.
+    """
+    try:
+        view = memoryview(line)
+        while view:
+            view = view[os.write(fd, view) :]
+        paths.flush(fd)
+        if folder is not None:
+            paths.fsync_dir(folder)
+    except BaseException:
+        try:
+            os.ftruncate(fd, length)
+            paths.flush(fd)
+        except OSError:
+            pass
+        raise
 
 
 def verify(path: Path) -> int:
@@ -662,10 +699,8 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     path = halt_path(engagement)
     paths.private_dir(path.parent)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc), encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    # Flushed as a temp file, renamed, then its folder flushed: a power loss leaves the old state or the whole file.
+    paths.replace_private(path, json.dumps(doc).encode("utf-8"))
     # Read only now: a call that writes its start after this finds the halt file before its tool starts.
     entries, broken = _sweep_entries(engagement)
     # Guards drop every packet first, then the containers die, on each daemon.

@@ -22,6 +22,7 @@ import dockerinfo
 import fakebackend
 import livelab
 from fakedns import R1, R2, World
+from flushes import Flushes
 from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, guard, osint, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1390,6 +1391,23 @@ def test_every_call_records_the_daemon_it_ran_on(verified, home, docker):
     assert refused.status == "refused"
     assert json.loads(refused.record.read_text()).get("daemon", "missing") is None
     assert _calls()[-1].get("daemon", "missing") is None
+
+
+@needs_opa
+def test_a_run_record_and_its_evidence_are_flushed_before_the_chain_entry(verified, home, docker, monkeypatch):
+    # The record and the evidence were written with no flush while the chain entry that vouches for them
+    # was flushed, so after a power loss the chain could vouch for a record that is not there. Each file and its
+    # folder are now flushed before the call's chain entry is written.
+    chain = audit.chain_path("lab-001")
+    flushes = Flushes(monkeypatch, note=lambda: chain.exists() and '"kind": "call",' in chain.read_text())
+    done = run.execute(dict(SCAN), verified[0], verified[2])
+    assert done.status == "done", done.reasons
+    entry = next(i for i, _ in flushes.of(chain) if flushes.calls[i][2])
+    evidence = records.evidence_path(done.evidence_sha256)
+    for path in (evidence, evidence.parent, done.record, done.record.parent):
+        mine = flushes.of(path)
+        assert mine, f"{path.relative_to(home)} was never flushed"
+        assert mine[-1][0] < entry, f"{path.relative_to(home)} was flushed after the chain entry that names it"
 
 
 @needs_opa

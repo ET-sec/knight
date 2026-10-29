@@ -8,11 +8,15 @@ raises its own error with its own wording when the check fails.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import re
+import sys
 from pathlib import Path
 
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+# macOS's fcntl command that asks the drive to write out its cache; Python's fcntl module names it only on macOS.
+F_FULLFSYNC = 51
 
 
 def safe_id(value: str) -> bool:
@@ -29,8 +33,58 @@ def private_dir(path: Path) -> Path:
     return path
 
 
+def flush(fd: int) -> None:
+    """Flush `fd` to the drive itself, not only to the drive's cache, or raise OSError.
+
+    On macOS `fsync` hands the data to the drive, which may keep it in a volatile cache; F_FULLFSYNC asks the drive
+    to write its cache out. A volume that refuses F_FULLFSYNC (some network and external volumes) gets `fsync`, the
+    most it offers. Elsewhere `fsync` is the full flush.
+    """
+    if sys.platform == "darwin":
+        try:
+            fcntl.fcntl(fd, F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def fsync_dir(path: Path) -> None:
+    """Flush folder `path`, so a file created, renamed or removed in it keeps its name after a power loss."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        flush(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view) :]
+
+
 def write_private(path: Path, data: bytes) -> None:
-    """Write a new owner-only file. An existing file is never overwritten: that raises FileExistsError."""
+    """Write a new owner-only file and flush it and its folder. An existing file is never overwritten: that raises FileExistsError."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
+    try:
+        _write_all(fd, data)
+        flush(fd)
+    finally:
+        os.close(fd)
+    fsync_dir(path.parent)
+
+
+def replace_private(path: Path, data: bytes) -> None:
+    """Replace `path` with `data`, owner-only, through a temp file beside it that is flushed before it takes the name; then flush the folder."""
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        # A temp file left by an earlier writer keeps the mode it had; the name it takes is owner-only.
+        os.fchmod(fd, 0o600)
+        _write_all(fd, data)
+        flush(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    fsync_dir(path.parent)

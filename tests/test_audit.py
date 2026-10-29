@@ -1,8 +1,10 @@
+import errno
 import fcntl
 import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import types
@@ -14,6 +16,7 @@ import conftest
 import dockerargv
 import dockercli
 import fakebackend
+from flushes import Flushes
 from knight import audit, cli, container, daemons, guard, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -241,6 +244,106 @@ def test_a_halt_still_kills_when_the_chain_lock_is_held(home, real_stop_containe
     err = capsys.readouterr().err
     assert "INCOMPLETE: " in err and "the halt could not be recorded in the audit chain" in err and "lock" in err
     assert audit.chain_path("lab-001").read_bytes() == before
+
+
+# --- durability of a chain write -------------------------------------------------
+
+
+@pytest.mark.parametrize(("platform", "refuse", "expected"), [
+    ("darwin", False, ["full"]),
+    ("darwin", True, ["full", "fsync"]),
+    ("linux", False, ["fsync"]),
+], ids=["darwin", "darwin-volume-refuses", "linux"])
+def test_an_append_asks_for_a_full_flush_and_marks_its_entry(home, monkeypatch, platform, refuse, expected):
+    # Slice 1.6: append flushed with os.fsync alone, which on macOS can leave the entry in the drive's cache, never
+    # flushed the folder of a chain it created, and wrote nothing in an entry to say how it was flushed. On macOS it
+    # now asks for F_FULLFSYNC, falling back to fsync on a volume that refuses it, and every entry says "sync": "full".
+    monkeypatch.setattr(sys, "platform", platform)
+    flushes = Flushes(monkeypatch, refuse=refuse)
+    first = audit.append("lab-001", "call", {"n": 0})
+    path = audit.chain_path("lab-001")
+    assert [how for _, how in flushes.of(path)] == expected
+    folder = flushes.of(path.parent)
+    assert [how for _, how in folder] == expected, "the folder of a new chain is not flushed"
+    assert folder[0][0] > flushes.of(path)[-1][0]
+    flushes.calls.clear()
+    second = audit.append("lab-001", "call", {"n": 1})
+    assert [how for _, how in flushes.of(path)] == expected and not flushes.of(path.parent)
+    assert first.get("sync") == second.get("sync") == "full"
+    lines = path.read_text().splitlines()
+    assert [json.loads(line).get("sync") for line in lines] == ["full", "full"]
+    # The marker is inside the hashed body: an entry whose marker is taken out no longer verifies.
+    edited = json.loads(lines[1])
+    del edited["sync"]
+    path.write_text(lines[0] + "\n" + json.dumps(edited, sort_keys=True) + "\n")
+    with pytest.raises(audit.AuditError, match="entry 1 was changed"):
+        audit.verify(path)
+    # An entry written before the marker existed verifies as it did, and the chain takes marked entries after it.
+    old = {"seq": 0, "time": "2026-10-01T00:00:00.000000Z", "engagement": "old-001", "kind": "call", "prev": audit.GENESIS, "data": {}}
+    old["hash"] = audit._digest(old)
+    older = audit.chain_path("old-001")
+    older.write_text(json.dumps(old, sort_keys=True) + "\n")
+    assert audit.verify(older) == 1
+    assert audit.append("old-001", "call", {})["sync"] == "full" and audit.verify(older) == 2
+
+
+FILE_SIZE_LIMIT = """
+import resource, signal
+from knight import audit
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+size = audit.chain_path("lab-001").stat().st_size
+resource.setrlimit(resource.RLIMIT_FSIZE, (size + 100, resource.getrlimit(resource.RLIMIT_FSIZE)[1]))
+try:
+    audit.append("lab-001", "call", {"blob": "x" * 5000})
+except OSError as exc:
+    print("refused", exc.errno)
+"""
+
+
+@pytest.mark.parametrize("cause", ["file size limit", "disk full"])
+def test_a_failed_write_leaves_the_chain_as_it_was(chain, home, monkeypatch, cause):
+    # Slice 1.6: a write cut short by a file size limit or a full disk left the bytes it had written, a torn last
+    # line that refused every later append as "cut short". A failed append now cuts the file back to where it was.
+    before = chain.read_bytes()
+    if cause == "file size limit":
+        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "KNIGHT_HOME": str(home)}
+        child = subprocess.run([sys.executable, "-c", FILE_SIZE_LIMIT], check=False, env=env, capture_output=True, text=True, timeout=60)
+        assert child.stdout.strip() == f"refused {errno.EFBIG}", child.stderr
+    else:
+        inode, real_write, writes = chain.stat().st_ino, os.write, []
+
+        def write(fd, data):
+            if os.fstat(fd).st_ino != inode:
+                return real_write(fd, data)
+            writes.append(len(data))
+            if len(writes) == 1:
+                return real_write(fd, data[:40])
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(os, "write", write)
+        with pytest.raises(OSError) as refused:
+            audit.append("lab-001", "call", {"blob": "x" * 5000})
+        monkeypatch.setattr(os, "write", real_write)
+        assert refused.value.errno == errno.ENOSPC and len(writes) == 2
+    assert chain.read_bytes() == before, f"{len(chain.read_bytes()) - len(before)} stray bytes after the failed append"
+    assert audit.append("lab-001", "call", {"n": 4})["seq"] == 4
+    assert audit.verify(chain) == 5
+
+
+def test_the_halt_file_is_flushed(home, idle_daemons, monkeypatch):
+    # Slice 1.6: the halt file was written to a temp file and renamed with no flush of either, so a power loss could
+    # leave no halt file, or an empty one, after `knight halt` said the engagement was halted. The temp file is now
+    # flushed before it takes the halt file's name, and the folder after, so the name survives too.
+    path = audit.halt_path("lab-001")
+    flushes = Flushes(monkeypatch, note=path.exists)
+    audit.halt("lab-001", "drill", "tester")
+    file = flushes.of(path)
+    assert file, "the halt file was never flushed"
+    assert all(flushes.calls[i][2] is False for i, _ in file), "the halt file was flushed only after it took its name"
+    folder = flushes.of(path.parent)
+    assert folder, "the halt file's folder was never flushed"
+    assert folder[0][0] > file[-1][0] and flushes.calls[folder[0][0]][2] is True
+    assert json.loads(path.read_text())["halted"] is True and path.stat().st_mode & 0o077 == 0
 
 
 # --- halt ----------------------------------------------------------------------
