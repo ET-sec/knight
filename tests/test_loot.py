@@ -120,9 +120,17 @@ def test_nothing_is_written_when_no_secret_is_found():
 def test_a_value_found_in_one_field_is_replaced_in_every_text_field():
     alerts = parse.zap_json_v1(SESSION.read_bytes())
     out, count = loot.scrub(ENGAGEMENT, "z1", "zap", alerts, loot.FIELDS["zap_json_v1"])
-    assert count == 4
+    assert count == 6
     text = json.dumps(out)
     assert "KNIGHTCANARY" not in text
+    # ZAP's Session Fixation rule puts the id itself in attack: a free text field, so it carries the full handle.
+    fixation = next(a for a in out if a["plugin_id"] == 40013)
+    assert fixation["attack"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0005") + "}"
+    assert fixation["path"] == "/rest/user/login?sid={loot:url_secret}" and fixation["param"] == "sid"
+    # A rule that names the value as the parameter: param is hashed into the finding id, so it gets the kind alone.
+    disclosure = next(a for a in out if a["plugin_id"] == 10024)
+    assert disclosure["param"] == "{loot:url_secret}"
+    assert disclosure["evidence"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0006") + "}"
     url = next(a for a in out if a["plugin_id"] == 3)
     # The id fields carry the kind alone; the free text fields carry the handle.
     assert url["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
@@ -136,10 +144,10 @@ def test_a_value_found_in_one_field_is_replaced_in_every_text_field():
     assert again == out and count == 0
 
 
-def report(uri, evidence):
+def report(uri, evidence, param="jsessionid"):
     return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test", "@port": "3000", "@ssl": "false", "alerts": [
         {"pluginid": "3", "alertRef": "3", "alert": "Session ID in URL Rewrite", "riskcode": "2", "confidence": "3", "cweid": "200", "wascid": "13", "desc": "<p>x</p>",
-         "instances": [{"uri": uri, "method": "GET", "param": "jsessionid", "attack": "", "evidence": evidence, "otherinfo": ""}]}]}]}).encode()
+         "instances": [{"uri": uri, "method": "GET", "param": param, "attack": "", "evidence": evidence, "otherinfo": ""}]}]}]}).encode()
 
 
 def test_the_finding_id_holds_across_two_scans_with_different_session_values_and_the_path_fits_the_schema():
@@ -157,6 +165,15 @@ def test_the_finding_id_holds_across_two_scans_with_different_session_values_and
     assert ids[0] == ids[1] and paths[0] == paths[1] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     # The two values were different secrets, so the store holds two entries under two handles.
     assert len([p for p in records.loot_dir(ENGAGEMENT).iterdir() if p.name != "handle.key"]) == 2
+    # Two scans that differ only in a param that is the session value itself give one id too.
+    for n in ("0001", "0002"):
+        alerts = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/search?token=KNIGHTCANARYSESSION{n}", f"KNIGHTCANARYSESSION{n}", param=f"KNIGHTCANARYSESSION{n}"))
+        (alert,), count = loot.scrub(ENGAGEMENT, f"p{n}", "zap", alerts, loot.FIELDS["zap_json_v1"])
+        assert count == 1 and alert["param"] == "{loot:url_secret}"
+        finding = findings.candidate(ENGAGEMENT, call, alert, source)
+        assert findings.problems(finding) == [], findings.problems(finding)
+        ids.append(finding["id"])
+    assert ids[2] == ids[3] and ids[2] != ids[0]
 
 
 def test_the_recorded_juice_shop_alerts_come_out_unchanged():

@@ -68,6 +68,46 @@
               "otherinfo": ""
             }
           ]
+        },
+        {
+          "pluginid": "40013",
+          "alertRef": "40013",
+          "alert": "Session Fixation",
+          "riskcode": "2",
+          "confidence": "2",
+          "cweid": "384",
+          "wascid": "37",
+          "desc": "<p>synthetic</p>",
+          "instances": [
+            {
+              "uri": "http://juice-shop.lab.test:3000/rest/user/login?sid=KNIGHTCANARYSESSION0005",
+              "method": "GET",
+              "param": "sid",
+              "attack": "KNIGHTCANARYSESSION0005",
+              "evidence": "",
+              "otherinfo": ""
+            }
+          ]
+        },
+        {
+          "pluginid": "10024",
+          "alertRef": "10024",
+          "alert": "Information Disclosure - Sensitive Information in URL",
+          "riskcode": "2",
+          "confidence": "2",
+          "cweid": "598",
+          "wascid": "13",
+          "desc": "<p>synthetic</p>",
+          "instances": [
+            {
+              "uri": "http://juice-shop.lab.test:3000/rest/products/search?token=KNIGHTCANARYSESSION0006",
+              "method": "GET",
+              "param": "KNIGHTCANARYSESSION0006",
+              "attack": "",
+              "evidence": "KNIGHTCANARYSESSION0006",
+              "otherinfo": ""
+            }
+          ]
         }
       ]
     }

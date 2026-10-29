@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
 # A synthetic report whose session values are canaries (LOOT-01); no value in it is a real secret.
 SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
-CANARIES = ("KNIGHTCANARYSESSION0001", "KNIGHTCANARYSESSION0002", "KNIGHTCANARYSESSION0003", "KNIGHTCANARYBEARER0004")
+CANARIES = ("KNIGHTCANARYSESSION0001", "KNIGHTCANARYSESSION0002", "KNIGHTCANARYSESSION0003", "KNIGHTCANARYBEARER0004", "KNIGHTCANARYSESSION0005", "KNIGHTCANARYSESSION0006")
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -481,10 +481,10 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     """LOOT-01: a session value ZAP saw reaches neither the record nor the finding, while the raw report keeps it, hashed into the chain."""
     result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
     assert result.status == "done", result.reasons
-    assert len(result.alerts) == 3
+    assert len(result.alerts) == 5
     record = result.record.read_text()
     found = findings.collect("lab-001")
-    assert len(found) == 3
+    assert len(found) == 5
     assert cli.main(["findings", "lab-001", "--json"]) == 0
     printed = capsys.readouterr().out
     for canary in CANARIES:
@@ -492,6 +492,11 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     url = next(f for f in found if f["standards"]["zap_plugin_id"] == 3)
     assert url["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     assert re.fullmatch(r"\{loot:url_secret:L-[0-9a-f]{12}\}", url["evidence_excerpt"])
+    # The Session Fixation rule puts the id in attack, which the finding carries as a handle; a param that is the value gets the kind alone.
+    fixation = next(f for f in found if f["standards"]["zap_plugin_id"] == 40013)
+    assert re.fullmatch(r"\{loot:url_secret:L-[0-9a-f]{12}\}", fixation["attack"]) and fixation["location"]["param"] == "sid"
+    disclosure = next(f for f in found if f["standards"]["zap_plugin_id"] == 10024)
+    assert disclosure["location"]["param"] == "{loot:url_secret}" and disclosure["location"]["path"] == "/rest/products/search?token={loot:url_secret}"
     cookie = next(f for f in found if f["standards"]["zap_plugin_id"] == 10010)
     assert re.fullmatch(r"Set-Cookie: JSESSIONID=\{loot:cookie:L-[0-9a-f]{12}\}; Path=/; HttpOnly", cookie["evidence_excerpt"])
     # The raw report is stored byte for byte, canaries included, and the chain entry still names its hash.
@@ -501,7 +506,7 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
     assert entry["data"]["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
     store = home / "loot" / "lab-001"
-    assert sorted(p.name for p in store.iterdir() if p.name != "handle.key") == sorted(p.name for p in store.glob("L-*.json")) and len(list(store.glob("L-*.json"))) == 4
+    assert sorted(p.name for p in store.iterdir() if p.name != "handle.key") == sorted(p.name for p in store.glob("L-*.json")) and len(list(store.glob("L-*.json"))) == 6
 
 
 @needs_opa
@@ -517,7 +522,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
     assert all(c in record for c in CANARIES)
     monkeypatch.setattr(loot, "scrub", real)
     found = findings.collect("lab-001")
-    assert len(found) == 3
+    assert len(found) == 5
     assert cli.main(["findings", "lab-001", "--json"]) == 0
     printed = capsys.readouterr().out
     for canary in CANARIES:
@@ -525,7 +530,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
     assert next(f for f in found if f["standards"]["zap_plugin_id"] == 3)["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     # The record on disk is what the chain vouches for and is left as written.
     assert result.record.read_text() == record
-    assert len(list((home / "loot" / "lab-001").glob("L-*.json"))) == 4
+    assert len(list((home / "loot" / "lab-001").glob("L-*.json"))) == 6
 
 
 def test_no_chain_no_findings(home):
