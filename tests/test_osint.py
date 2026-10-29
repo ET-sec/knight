@@ -569,6 +569,21 @@ def test_a_missing_bootstrap_file_is_recorded_as_a_refused_query(signed, box, mo
     assert box.cmds == [] and box.guards == []
 
 
+@pytest.mark.parametrize("damage", [b'{"services": [[["test"], ["https://rdap.example.test/"', b"\xff\xfe not utf-8"], ids=["truncated", "not utf-8"])
+def test_a_corrupt_bootstrap_file_is_recorded_infra_fatal_and_never_counted(signed, box, monkeypatch, tmp_path, damage):
+    # A damaged rdap-dns.json raised ValueError after the suffix list was read, so every rdap
+    # query was refused as policy and counted, and the next renewal revoked the run for Knight's own file.
+    s = verified(signed)
+    for name in ("public_suffix_list.dat", "rdap-ipv4.json", "rdap-ipv6.json"):
+        shutil.copy(osint.authorize.data_dir() / name, tmp_path / name)
+    (tmp_path / "rdap-dns.json").write_bytes(damage)
+    monkeypatch.setattr(osint.authorize, "_SUFFIXES", None)
+    monkeypatch.setattr(osint.authorize, "data_dir", lambda: tmp_path)
+    result = go(box, call(tool="rdap"), s)
+    _refused_as_infra_fatal(result, s, "rdap-dns.json")
+    assert box.cmds == [] and box.guards == []
+
+
 @needs_opa
 def test_429_stops_the_source_for_the_rest_of_the_run(signed, box):
     box.outputs = [envelope("certificates for %.example.com", b"", status=429), envelope("certificates for %.example.com", b"[]")]

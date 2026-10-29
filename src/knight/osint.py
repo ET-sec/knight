@@ -231,8 +231,22 @@ def canonical_subject(kind: str, subject: str) -> str:
     return subject.strip()
 
 
+class BundledFileError(OSError):
+    """A file Knight bundles that cannot be parsed: Knight's own fault, as a missing one is, so infra_fatal and uncounted."""
+
+
+@contextlib.contextmanager
+def _bundled(name: str) -> Iterator[None]:
+    """Turns a parse error of a bundled file, a JSONDecodeError or a UnicodeDecodeError, into BundledFileError."""
+    try:
+        yield
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise BundledFileError(f"{name} does not parse: {exc}") from exc
+
+
 def _bootstrap_domain(domain: str) -> str:
-    doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+    with _bundled("rdap-dns.json"):
+        doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
     best: tuple[int, str] | None = None
     for suffixes, urls in doc.get("services") or []:
         good = [u for u in urls if isinstance(u, str) and u.startswith("https://")]
@@ -246,9 +260,11 @@ def _bootstrap_domain(domain: str) -> str:
 
 def rdap_bases() -> set[str]:
     """Every registry base URL the bundled bootstrap files name, for domains and for addresses."""
-    doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
+    with _bundled("rdap-dns.json"):
+        doc = json.loads((authorize.data_dir() / "rdap-dns.json").read_text(encoding="utf-8"))
     bases = {u if u.endswith("/") else u + "/" for _, urls in doc.get("services") or [] for u in urls if isinstance(u, str) and u.startswith("https://")}
-    return bases | authorize._registries()
+    with _bundled("an rdap-ipv bootstrap file"):
+        return bases | authorize._registries()
 
 
 def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: dict[str, Any], via: str | None = None) -> tuple[str, str]:
@@ -256,7 +272,8 @@ def destination(tool: str, src: dict[str, Any], kind: str, subject: str, scope: 
     if via is not None:
         url = via
     elif tool == "rdap":
-        url = _bootstrap_domain(subject) if kind == "domain" else authorize._rdap_base(str(ipaddress.ip_network(subject).network_address))
+        with _bundled("an rdap-ipv bootstrap file"):
+            url = _bootstrap_domain(subject) if kind == "domain" else authorize._rdap_base(str(ipaddress.ip_network(subject).network_address))
     elif tool == "mail_posture":
         listed = set(src.get("endpoints") or [])
         url = next((r for r in authorize.resolvers() if urllib.parse.urlsplit(r).hostname in listed), None)
