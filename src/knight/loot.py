@@ -60,7 +60,10 @@ CUT_HANDLE = re.compile(r"\{loot:[^}]*$")
 # A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
 SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
 COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\s*:\s*([^\r\n]*)")
-URL_VALUE = re.compile(r"[;?&]([^=;?&#\s/]+)=([^;?&#\s]+)")
+# Neither a name nor a value runs into a quote or a bracket, so a URL quoted inside HTML evidence gives the bare value and
+# the markup after it stays. A path parameter (after `;`) applies to its own segment, so its value ends at a slash too;
+# a query value (after `?` or `&`) keeps a slash, which is part of it.
+URL_VALUE = re.compile(r"""(?:[?&]([^=;?&#\s/"'<>]+)=([^;?&#\s"'<>)]+)|;([^=;?&#\s/"'<>]+)=([^;?&#\s/"'<>)]+))""")
 AUTHORIZATION = re.compile(r"(?i)\bauthorization\s*:\s*(?:[a-z][a-z0-9-]*\s+)?([^\s,;]+)")
 JWT = re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 AWS_ACCESS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
@@ -96,7 +99,12 @@ def _cookies(text: str) -> Found:
 
 def _url_values(text: str) -> Found:
     """A path parameter (`;name=value`) or query value whose name says it is a session, token, key, secret or password."""
-    return [("url_secret", m.group(2)) for m in URL_VALUE.finditer(text) if SECRET_NAME.fullmatch(m.group(1)) and _worth(m.group(2))]
+    out: Found = []
+    for m in URL_VALUE.finditer(text):
+        name, value = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(3), m.group(4))
+        if SECRET_NAME.fullmatch(name) and _worth(value):
+            out.append(("url_secret", value))
+    return out
 
 
 def _authorization(text: str) -> Found:

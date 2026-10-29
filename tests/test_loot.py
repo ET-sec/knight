@@ -33,6 +33,12 @@ DETECTED = [
     ("Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION0001; Path=/; HttpOnly", "cookie", "KNIGHTCANARYSESSION0001"),
     ("Cookie: theme=dark; token=KNIGHTCANARYSESSION0002", "cookie", "KNIGHTCANARYSESSION0002"),
     ("/cart;jsessionid=KNIGHTCANARYSESSION0003", "url_secret", "KNIGHTCANARYSESSION0003"),
+    # A path parameter applies to its segment: the segments after it are not part of the value.
+    ("/cart;jsessionid=KNIGHTCANARYSESSION0003/items", "url_secret", "KNIGHTCANARYSESSION0003"),
+    ("/app;jsessionid=KNIGHTCANARYSESSION0003/index.jsp?x=1", "url_secret", "KNIGHTCANARYSESSION0003"),
+    # A query value ends at a quote or a bracket, so a URL inside HTML evidence gives the bare value.
+    ('<a href="/account?token=KNIGHTCANARYTOKEN0010">x</a>', "url_secret", "KNIGHTCANARYTOKEN0010"),
+    ("<form action='/login?sid=KNIGHTCANARYSESSION0011'>", "url_secret", "KNIGHTCANARYSESSION0011"),
     ("/login?user=alice&sid=KNIGHTCANARYSESSION0004&page=2", "url_secret", "KNIGHTCANARYSESSION0004"),
     # The name and the value are joined at run time, so the file holds no `name=value` pair the secret scan reads as a key.
     ("/api?api_key=" + "KNIGHTCANARYAPIKEY0008", "url_secret", "KNIGHTCANARYAPIKEY0008"),
@@ -212,3 +218,25 @@ def test_a_scrubbed_crawl_path_stays_within_the_crawl_cap_and_the_graph_reads_it
     assert read["path"].startswith("/" + "a" * 10)
     # The ZAP path keeps the URL cap the ZAP parser gives it.
     assert loot.FIELDS["zap_json_v1"]["path"] == parse.MAX_URL and loot.FIELDS["scrapling_crawl_v1"]["path"] == parse.MAX_FIELD
+
+
+def test_a_value_quoted_in_html_evidence_is_the_bare_value_and_is_replaced_where_it_stands_alone():
+    """A URL inside markup must give the bare value, or the copy of it in another field is missed and the store holds markup."""
+    rows = [{"evidence": '<a href="/account?token=KNIGHTCANARYTOKEN0010">x</a>', "attack": "KNIGHTCANARYTOKEN0010", "path": "/account"}]
+    (out,), count = loot.scrub(ENGAGEMENT, "r1", "zap", rows, loot.FIELDS["zap_json_v1"])
+    assert count == 1
+    h = loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYTOKEN0010")
+    assert out["evidence"] == '<a href="/account?token={loot:url_secret:' + h + '}">x</a>'
+    assert out["attack"] == "{loot:url_secret:" + h + "}"
+    stored = json.loads((records.loot_dir(ENGAGEMENT) / f"{h}.json").read_text())
+    assert stored["value"] == "KNIGHTCANARYTOKEN0010"
+
+
+def test_a_path_parameter_before_another_segment_keeps_the_segment_and_scrubs_the_bare_evidence():
+    """ZAP's Session ID in URL Rewrite alert: the id sits on a directory segment and the evidence is the bare id."""
+    rows = [{"path": "/app;jsessionid=KNIGHTCANARYSESSION0012/index.jsp", "evidence": "KNIGHTCANARYSESSION0012", "param": "jsessionid", "attack": None}]
+    (out,), count = loot.scrub(ENGAGEMENT, "r1", "zap", rows, loot.FIELDS["zap_json_v1"])
+    assert count == 1
+    assert out["path"] == "/app;jsessionid={loot:url_secret}/index.jsp"
+    assert out["evidence"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0012") + "}"
+    assert out["param"] == "jsessionid"
