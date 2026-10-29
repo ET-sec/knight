@@ -28,7 +28,7 @@ Data protection roles under applicable law (for example controller and processor
 |-------|----------|----------------------|
 | Tool output | Scan results, HTTP exchanges, screenshots | Evidence store, under its SHA-256 hash, as owner-only files (see the notice in section 3) |
 | Traffic captures | Packet captures from segments the scope lists under `capture` | Evidence store, as owner-only files (see the notice in section 3) |
-| Loot | Credentials, tokens, keys found during testing | Vault; agents and lanes hold handles, never values |
+| Loot | Credentials, tokens, keys found during testing | Loot store under the Knight home, owner-only files (see the notice in section 3); records and findings hold handles, never values. A vault is planned |
 | Audit records | Every gate decision, approval and call | Hash-chained audit log |
 | Reports | Full and sanitized reports | [location] |
 | Model call records | Which model saw which typed fields | Run records |
