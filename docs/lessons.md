@@ -107,7 +107,7 @@ Build steps since the attack graph get this review before they merge (earlier st
 
 **R5. Approvals lived too long (2026-10-13).** Approvals defaulted to 15 minutes with a 24 hour cap, far longer than the gap between signing and the job claim. They now default to 10 minutes, 30 at most; signing refuses a longer lifetime and verify refuses a longer expiry even with a valid signature. Test: `test_expiry_past_the_cap_is_refused_even_when_signed`. Principle P10.
 
-**R4. Two runs could spend one approval (2026-10-13).** Two runs starting at once could both use the same one-time approval. Now exactly one runs and the other is refused and recorded. Test: `test_two_runs_racing_on_one_approval_run_once`.
+**R4. Two runs could spend one approval (2026-10-13).** Two runs starting at once could both use the same one-time approval. Now exactly one runs and the other is refused and recorded. Test: `test_two_runs_racing_on_one_approval_are_decided_by_the_commit` (renamed when the spend moved into the call's commit).
 
 **R3. Concurrent writers lost audit entries (2026-10-13).** Two writers creating the same state folder at once could fail, and an entry was lost. Folder creation now tolerates another writer, and the chain is appended under an exclusive lock. Test: `test_concurrent_writers_never_fork_the_chain`.
 

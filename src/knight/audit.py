@@ -67,8 +67,10 @@ A halt reaches every Docker daemon that may hold the engagement's work, not
 only the one the shell names: the daemons Knight is configured with (the
 lanes daemon and knight-re, daemons.py), and every daemon an open claim or
 an open call start in the chain records. A call writes `call_started`, with
-the name, socket and id of its daemon, before its first container, and its
-`call` or `osint_query` entry closes it, unless that entry says a container
+the name, socket and id of its daemon, before its tool starts (an osint
+query before its first container; a lab name's lookup runs on the lanes
+daemon before the start), and its `call` or `osint_query` entry
+closes it, unless that entry says a container
 of the call may still run (`unstopped`). The halt reads the chain only once
 the halt file exists: a call that writes its start later finds the file
 before its tool starts, and the second sweep reads the chain again for a

@@ -18,14 +18,15 @@ which kind of signature, whether the passkey was synced, and the SHA-256 of
 the whole signature object, so the audit chain can name it.
 
 The nonce makes an approval single use. The audit chain decides whether a
-nonce was spent: the run loop spends it under the chain's write lock, with a
-check that refuses a nonce the verified chain already names, after the gate
-allows the call and before the tool starts. A spend sits in one of two chain
-shapes, and every reader reads both for ever: an `approval_spent` entry of its
-own, the shape the run loop writes today and every older chain holds, or a
-`spend` object (`nonce`, `batch`, `signer`) inside the call's `call_started`
-entry, the commit point's shape, which holds the call's start, its
-plan claim and its spend in one entry. `spends` yields both in one shape and
+nonce was spent: the run loop spends it in the call's commit (commit.py),
+under the chain's write lock, with a check that refuses a nonce the verified
+chain already names, once the tool's guard is up and just before the tool
+starts. A spend sits in one of two chain shapes, and every reader reads both
+for ever: an `approval_spent` entry of its own, the shape an older Knight
+wrote, or a `spend` object (`nonce`, `batch`, `signer`)
+inside the call's `call_started` entry, the commit point's shape
+the run loop writes, which holds the call's start, its plan claim and its
+spend in one entry. `spends` yields both in one shape and
 `spent_at` finds the entry that holds a nonce. `Ledger` records spent nonces
 in a local SQLite file as a second witness, written after the chain entry: it
 outlives a chain file that was replaced, and a call is refused when either one

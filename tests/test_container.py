@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
@@ -126,6 +127,40 @@ def test_both_backends_ask_and_guard_in_the_same_order(backend, stop_at):
     else:
         assert log == full
         assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
+
+
+# --- The commit point sits between the second stop check and the tool ---------------------
+# The test below failed before its fix: neither backend took a commit step.
+
+
+@pytest.mark.parametrize("case", ["commits", "refuses", "stopped", "closed"])
+def test_the_fake_and_docker_call_commit_between_the_second_stop_check_and_the_tool(backend, case):
+    # run.py writes the call's one chain entry (claim, spend and start) from `commit`, so both backends must call it
+    # once the guard is up and the stop asked again, before the tool, and never after a stop or a closed window. A
+    # refusal it returns stops the tool and removes the guard as a stop does.
+    box, log, _ = backend
+
+    def stopped(guard_up):
+        log.append(("asked", guard_up))
+        return "drill stop" if case == "stopped" and guard_up else None
+
+    def commit():
+        log.append(("commit",))
+        return "the chain refused the commit" if case == "refuses" else None
+
+    deadline = datetime(2000, 1, 1, tzinfo=UTC) if case == "closed" else None
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=stopped, ran=lambda: log.append(("ran",)), deadline=deadline, commit=commit)
+    guard_name = f"{NAME}-guard"
+    full = [("asked", False), ("start", guard_name), ("asked", True), ("commit",), ("start", NAME), ("ran",), ("remove", guard_name)]
+    if case == "commits":
+        assert log == full
+        assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
+    elif case == "refuses":
+        assert log == [*full[:4], full[-1]]
+        assert outcome.stopped == "the chain refused the commit" and outcome.guarded and outcome.proc is None and not outcome.closed
+    else:
+        assert log == [*full[:3], full[-1]]
+        assert outcome.guarded and outcome.proc is None and outcome.closed is (case == "closed")
 
 
 def test_both_backends_turn_a_hung_tool_into_a_knight_timeout(backend):

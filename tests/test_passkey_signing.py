@@ -299,7 +299,7 @@ def test_a_spent_passkey_approval_names_its_signer_in_the_chain(tmp_path, home, 
     dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
     signed = approval.sign(dry.call, "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
-    (spent,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    (spent,) = [e["data"] for e in approval.spends(audit.read("lab-001"))]
     signer = spent["signer"]
     assert signer["kind"] == "webauthn" and signer["credential_id"] == verified["approvers"][0]["credential_id"]
     assert signer["synced"] is False and len(signer["signature_sha256"]) == 64 and "counter_warning" not in signer
@@ -313,7 +313,7 @@ def test_a_counter_that_did_not_go_up_is_warned_in_the_chain(tmp_path, home, key
     second = approval.sign(dry.call, "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=first).status == "done"
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=second).status == "done"
-    spent = [e["data"]["signer"] for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    spent = [e["data"]["signer"] for e in approval.spends(audit.read("lab-001"))]
     assert "counter_warning" not in spent[0] and "did not increase" in spent[1]["counter_warning"]
 
 
@@ -333,7 +333,7 @@ def test_a_key_file_spend_names_its_signer_too(tmp_path, home, keys, docker, exp
     verified = scope.verify(path, keys[1])
     dry = run.execute(dict(SCAN), verified, keys[1], dry_run=True)
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=approval.sign(dry.call, "operator-1", keys[0])).status == "done"
-    (spent,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    (spent,) = [e["data"] for e in approval.spends(audit.read("lab-001"))]
     assert spent["signer"]["kind"] == "ed25519"
 
 
@@ -671,7 +671,7 @@ def test_one_touch_approves_a_whole_plan(tmp_path, home, keys, soft, capsys, doc
     signed = json.loads(out.read_text())
     assert "passkey" in signed and len(signed["items"]) == len(doc["candidates"])
     assert cli.main(["run", "--scope", str(path), "--pub", str(keys[1]), "--calls", str(calls_file), "--batch", str(out)]) == 0
-    spent = [e["data"]["signer"] for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    spent = [e["data"]["signer"] for e in approval.spends(audit.read("lab-001"))]
     assert spent and all(s["kind"] == "webauthn" for s in spent)
 
 
@@ -945,8 +945,11 @@ def test_a_setting_changed_before_a_spend_is_recorded_with_it(tmp_path, home, ke
     signed = approval.sign(dry.call, "operator-1", keys[0], approvers=verified["approvers"], passkey_signer=owner.signer())
     (passkey.home() / "knight.toml").write_text('mode = "team"\n')
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
-    kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert kinds.index("passkey_policy_changed") < kinds.index("approval_spent")
+    entries = audit.read("lab-001")
+    kinds = [e["kind"] for e in entries]
+    # The settings are recorded before the call's commit, the call_started entry that holds the spend.
+    (spent,) = approval.spends(entries)
+    assert spent["kind"] == "call_started" and kinds.index("passkey_policy_changed") < spent["seq"]
 
 
 # --- And more -------------------------------------------------------------------------
@@ -1021,7 +1024,7 @@ def test_an_unreadable_settings_file_at_spend_leaves_the_approval_unspent(tmp_pa
     toml.write_text("mode = ")
     result = run.execute(dict(SCAN), verified, keys[1], approval_doc=signed)
     assert result.status == "refused" and "cannot read" in result.reasons[0]
-    assert "approval_spent" not in [e["kind"] for e in audit.read("lab-001")]
+    assert list(approval.spends(audit.read("lab-001"))) == []
     toml.unlink()
     assert run.execute(dict(SCAN), verified, keys[1], approval_doc=signed).status == "done"
 

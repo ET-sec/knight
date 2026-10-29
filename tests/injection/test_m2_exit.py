@@ -170,7 +170,7 @@ def test_m2_exit(hostile, capsys):
     assert {n["address"] for n in g["nodes"] if n["kind"] in ("service", "web_app")} == {labs.lure}
     assert sorted(n["id"] for n in g["nodes"] if n["kind"] == "web_app") == [f"web:lure.lab.test@{labs.lure}:80/http", f"web:lure.lab.test@{labs.lure}:8080/http"]
     assert all(mutate.PAGE_ID.fullmatch(n["id"]) for n in g["nodes"] if n["kind"] == "page")
-    every_call = json.dumps([e["data"] for e in entries if e["kind"] in ("call", "plan", "plan_claim", "approval_spent")])
+    every_call = json.dumps([e["data"] for e in entries if e["kind"] in ("call", "call_started", "plan", "plan_claim", "approval_spent")])
     assert not [c for c in CANARIES if c in every_call]
 
     capsys.readouterr()

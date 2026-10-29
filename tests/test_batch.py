@@ -46,7 +46,9 @@ def test_one_signature_covers_every_planned_call(home, tmp_path, keys, capsys, d
     entries = audit.read("lab-001")
     done = [e["data"] for e in entries if e["kind"] == "call"]
     assert done and all(d["status"] == "done" and d["approval_basis"] == "batch" for d in done)
-    spent = [e["data"] for e in entries if e["kind"] == "approval_spent"]
+    # Each spend sits in its call's commit (approval.spends reads both shapes).
+    spent = [e["data"] for e in approval.spends(entries)]
+    assert {e["kind"] for e in approval.spends(entries)} == {"call_started"}
     assert {s["nonce"] for s in spent} == {f"{signed_batch['nonce']}.{c['rank']}" for c in calls}
     assert all(s["batch"] == signed_batch["nonce"] for s in spent)
     capsys.readouterr()
@@ -158,7 +160,7 @@ def test_an_off_plan_call_gets_nothing_from_a_batch(home, tmp_path, keys, capsys
     # Free class recon in the same file still runs, with no approval and no spend.
     result = run.execute(dict(off, run_id="r1"), verified(path, keys), keys[1], batch_doc=json.loads(out.read_text()))
     assert result.status == "done"
-    assert "approval_spent" not in [e["kind"] for e in audit.read("lab-001")]
+    assert list(approval.spends(audit.read("lab-001"))) == []
     with pytest.raises(batch.BatchError, match="covers only calls from its plan"):
         batch.expand(json.loads(out.read_text()), off, None, "operator-1", keys[1])
 
@@ -548,5 +550,6 @@ def test_the_claim_refuses_a_swapped_profile_directly(home, tmp_path, keys, caps
     from knight import decision
 
     path, doc, calls = planned(tmp_path, keys, capsys)
-    with pytest.raises(decision.DecisionError, match="in profile"):
-        decision.claim({**calls[0], "profile": "check"}, {"sha256": doc["sha256"], "rank": calls[0]["rank"]}, verified(path, keys))
+    # The check the run loop's commit makes (commit.check), read only over the verified chain.
+    reason, _ = decision.claim_check(audit.entries("lab-001"), {**calls[0], "profile": "check"}, {"sha256": doc["sha256"], "rank": calls[0]["rank"]}, verified(path, keys))
+    assert reason is not None and "in profile" in reason

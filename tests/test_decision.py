@@ -154,11 +154,13 @@ def test_a_planned_call_is_claimed_then_run_and_both_are_recorded(home, tmp_path
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
-    assert [e["kind"] for e in entries] == ["plan", "plan_claim", "call_started", "call"]
-    assert entries[1]["data"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"], "run_id": "r9", "daemon": DAEMON}
+    # The claim sits inside the call's one start entry, its commit, with the run and daemon beside it.
+    assert [e["kind"] for e in entries] == ["plan", "call_started", "call"]
+    assert entries[1]["data"]["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": calls[0]["target"]}
+    assert entries[1]["data"]["run_id"] == "r9" and entries[1]["data"]["daemon"] == DAEMON
     # The start names the plan record its claim was checked against, so it is the plan's own work.
-    assert entries[2]["data"]["plan"] == entries[3]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
-    record = json.loads((home / "runs" / "r9" / entries[3]["data"]["record"]).read_text())
+    assert entries[1]["data"]["plan"] == entries[2]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    record = json.loads((home / "runs" / "r9" / entries[2]["data"]["record"]).read_text())
     assert record["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     assert "plan_sha256" not in record["call"] and "rank" not in record["call"]
 
@@ -168,8 +170,8 @@ def test_a_claim_records_the_daemon_its_call_runs_on(home, tmp_path, keys, capsy
     # the claim now names the daemon the call asked before claiming, the same one its call entry names.
     path, _, calls = planned(tmp_path, keys, capsys)
     assert run.execute(calls[0], scope.verify(path, keys[1]), keys[1]).status == "done"
-    claim, call = [e["data"] for e in audit.read("lab-001") if e["kind"] in ("plan_claim", "call")]
-    assert claim.get("daemon") == DAEMON and call.get("daemon") == DAEMON
+    start, call = [e["data"] for e in audit.read("lab-001") if e["kind"] in ("call_started", "call")]
+    assert "claim" in start and start.get("daemon") == DAEMON and call.get("daemon") == DAEMON
 
 
 def test_the_gate_never_sees_the_plan_reference(home, tmp_path, keys, capsys, docker, monkeypatch):
@@ -187,7 +189,7 @@ def test_a_planned_job_runs_once(home, tmp_path, keys, capsys, docker):
     assert run.execute(calls[0], verified, keys[1]).status == "done"
     again = run.execute(calls[0], verified, keys[1])
     assert again.status == "refused" and "already claimed at entry 1 by run r9" in again.reasons[0]
-    assert kinds() == ["plan", "plan_claim", "call_started", "call", "call"]
+    assert kinds() == ["plan", "call_started", "call", "call"]
 
 
 def test_two_runs_racing_for_one_planned_job_claim_it_once(home, tmp_path, keys, capsys):
@@ -267,8 +269,8 @@ def test_a_stale_plan_names_the_claims_and_calls_but_not_plan_records(home, tmp_
     (first,) = sorted((home / "plans" / "lab-001").iterdir())
     assert cli.main(["plan", "--check", str(first), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
-    assert "stale: the audit chain has 3 entries newer than this plan" in out
-    assert "entry 0: plan" in out and "entry 1: plan_claim" in out and "entry 2: call_started scout naabu" in out and "entry 3: call done scout naabu" in out
+    assert "stale: the audit chain has 2 entries newer than this plan" in out
+    assert "entry 0: plan" in out and "entry 1: call_started scout naabu" in out and "claims " in out and "entry 2: call done scout naabu" in out
 
 
 @pytest.mark.parametrize(
@@ -312,16 +314,16 @@ def test_audit_decisions_shows_every_candidate_and_what_became_of_it(home, tmp_p
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     out = capsys.readouterr().out
     assert f"plan {doc['sha256']}" in out and "built from chain entry none" in out
-    assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 1); done in run r9 (entry 3)" in out
+    assert "scout/naabu/top100/a.lab.test  claimed by run r9 (entry 1); done in run r9 (entry 2)" in out
     assert "scout/naabu/top100/b.lab.test  not run" in out
     assert cli.main(["audit", "decisions", "lab-001", "--json"]) == 0
     (rec,) = json.loads(capsys.readouterr().out)
-    assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 1)", "done in run r9 (entry 3)"], "2": ["not run"]}
+    assert rec["outcomes"] == {"1": ["claimed by run r9 (entry 1)", "done in run r9 (entry 2)"], "2": ["not run"]}
 
 
 def test_a_claim_without_its_call_shows_as_claimed(home, tmp_path, keys, capsys):
-    path, doc, calls = planned(tmp_path, keys, capsys)
-    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+    _, doc, _ = planned(tmp_path, keys, capsys)
+    committed(doc["sha256"], 0, 1)
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
     assert "claimed by run r9 (entry 1)" in capsys.readouterr().out
 
@@ -540,8 +542,8 @@ def test_check_says_so_when_the_chain_disappears_while_read(home, tmp_path, keys
 
 
 def test_planning_while_a_claimed_job_runs_is_refused_until_it_finishes_or_a_halt(home, tmp_path, keys, capsys):
-    path, doc, calls = planned(tmp_path, keys, capsys)
-    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]))
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    committed(doc["sha256"], 0, 1)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     assert "claimed work is still running (entry 1)" in capsys.readouterr().err
     audit.halt("lab-001", "drill", "tester")
@@ -578,8 +580,8 @@ def test_a_halt_that_did_not_reach_a_claims_daemon_leaves_the_claim_open(home):
 def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_daemon(home, tmp_path, keys, capsys):
     # Failed before its fix: the refusal still said "or halt", but a halt closes a claim only when it
     # reaches the claim's daemon, so an operator whose daemon did not answer halted again and again to no effect.
-    path, doc, calls = planned(tmp_path, keys, capsys)
-    decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]), daemon=DAEMON)
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    committed(doc["sha256"], 0, 1)
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     err = capsys.readouterr().err
     assert f"claimed work is still running (entry 1); wait for it to finish, or halt once the Docker daemon it runs on (test at {DAEMON['host']}) answers, then plan again" in err
@@ -588,9 +590,9 @@ def test_planning_refused_by_an_open_claim_says_its_halt_must_reach_the_claims_d
 def test_a_claim_whose_call_was_not_stopped_stays_open_until_a_halt(home, tmp_path, keys, capsys):
     # Failed before its fix: a call entry closed its claim even when it said a container of the call may
     # still run, so a new plan could fire the same job again while the first container ran.
-    path, doc, calls = planned(tmp_path, keys, capsys)
-    claimed = decision.claim(calls[0], {"sha256": doc["sha256"], "rank": 1}, scope.verify(path, keys[1]), daemon=DAEMON)
-    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": claimed["data"]["plan_entry"]}})
+    path, doc, _ = planned(tmp_path, keys, capsys)
+    claimed = committed(doc["sha256"], 0, 1)
+    audit.append("lab-001", "call", {"status": "failed", "unstopped": True, "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 0}, "start_entry": claimed["seq"]})
     assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [claimed["seq"]]
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) == 2
     assert f"claimed work is still running (entry {claimed['seq']})" in capsys.readouterr().err
@@ -652,7 +654,7 @@ def test_a_refused_claim_shows_under_its_plan_in_decisions(home, tmp_path, keys,
     run.execute(calls[0], verified, keys[1])
     run.execute(dict(calls[0], run_id="r2"), verified, keys[1])
     assert cli.main(["audit", "decisions", "lab-001"]) == 0
-    assert "done in run r9 (entry 3); refused in run r2 (entry 4)" in capsys.readouterr().out
+    assert "done in run r9 (entry 2); refused in run r2 (entry 3)" in capsys.readouterr().out
 
 
 # --- A claim, a spend and a start in one call_started entry ------------------------
@@ -817,4 +819,4 @@ def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_pa
     path, doc, calls = planned(tmp_path, keys, capsys, authorization=auth)
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons
-    assert kinds().count("authorization_check") >= 2 and "plan_claim" in kinds()
+    assert kinds().count("authorization_check") >= 2 and len(list(decision.claims(audit.read("lab-001")))) == 1

@@ -139,7 +139,7 @@ The CBOR inside a passkey is read strictly: one encoding per value, and no boole
 
 A packed attestation certificate must be version 3, have the subject OU `Authenticator Attestation`, not be a certificate authority, be inside its validity window, carry a key that fits the signature algorithm, and name the same authenticator model if it names one. Every certificate above it must be a certificate authority (with certificate signing allowed when it says how it may be used, and its path length limit respected) inside its validity window. A certificate that breaks in any part Knight reads is a refusal.
 
-The signature counter is checked when an approval is spent; scope verify does not read it. A counter that did not go up is written into the `approval_spent` entry as a warning, and the spend goes ahead, because synced passkeys always report zero.
+The signature counter is checked when an approval is spent; scope verify does not read it. A counter that did not go up is written as a warning into the signer of the spend, in the call's commit entry (`call_started`, its `spend`), and the spend goes ahead, because synced passkeys always report zero.
 
 ## What a passkey does not prove
 

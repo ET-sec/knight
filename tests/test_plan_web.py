@@ -6,6 +6,7 @@ changes in the plan is that its origin is not crawled again.
 """
 
 import json
+import re
 
 import pytest
 from opabin import needs_opa
@@ -223,10 +224,13 @@ def test_a_crawl_is_recorded_in_the_decision_and_claimed_only_as_planned(home, t
     verified = scope_mod.verify(path, keys[1])
     ref = decision.plan_ref(crawl_call)
     # A call that swaps the crawl's port or drops its profile is not the planned job.
+    # The check the run loop's commit makes (commit.check), read only over the verified chain.
+    entries = audit.entries("lab-001")
     for changed in (dict(crawl_call, inputs=dict(crawl_call["inputs"], port=22)), {k: v for k, v in crawl_call.items() if k != "profile"}):
-        with pytest.raises(decision.DecisionError, match=r"the call differs from plan [0-9a-f]{12} rank 2 in (inputs|profile)"):
-            decision.claim(changed, ref, verified)
-    assert decision.claim(crawl_call, ref, verified)["data"]["rank"] == 2
+        reason, _ = decision.claim_check(entries, changed, ref, verified)
+        assert reason is not None and re.fullmatch(r"the call differs from plan [0-9a-f]{12} rank 2 in (inputs|profile)", reason)
+    reason, claim = decision.claim_check(entries, crawl_call, ref, verified)
+    assert reason is None and claim["rank"] == 2 and type(claim["plan_entry"]) is int
 
 
 @needs_opa

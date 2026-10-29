@@ -8,17 +8,19 @@ skipped and why. The entry is written only if nothing other than a plan
 record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
 
-A call written by `knight plan --calls-out` names its plan and rank. Before
-such a call runs, the harness claims it under the chain's write lock. A claim
-sits in one of two chain shapes, and every reader reads both for ever: a
-`plan_claim` entry of its own, the shape the run loop writes today and every
-older chain holds, or a `claim` object (`plan_sha256`, `plan_entry`, `rank`,
-`key`, `target`) inside the call's `call_started` entry, the commit point's
-shape, which holds the call's start, its claim and its approval
-spend in one entry. `claims` yields both in one claim shape, carrying the
-entry's seq, run id and daemon. Unchanged facts give the same plan hash, so
-the same plan can be recorded more than once; a claim is checked against its
-newest record. The claim is refused when:
+A call written by `knight plan --calls-out` names its plan and rank. Just
+before such a call's tool starts, the harness claims it under the chain's
+write lock, in the call's commit (commit.py, `claim_check`). A claim sits in
+one of two chain shapes, and every reader reads both for ever: a
+`plan_claim` entry of its own, the shape an older Knight wrote and `claim`
+still writes, or a `claim` object (`plan_sha256`,
+`plan_entry`, `rank`, `key`, `target`) inside the call's `call_started`
+entry, the commit point's shape the run loop writes, which holds
+the call's start, its claim and its approval spend in one entry. `claims`
+yields both in one claim shape, carrying the entry's seq, run id and daemon.
+Unchanged facts give the same plan hash, so the same plan can be recorded
+more than once; a claim is checked against its newest record. The claim is
+refused when:
 
 - the plan is not recorded in this engagement's chain, or records of it
   disagree;
@@ -337,48 +339,62 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
     return f"plan {ref['sha256'][:12]} rank {ref['rank']} waits for your signature: sign it with knight approve --plan and run it with --batch"
 
 
-def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None, daemon: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Claim one planned job for this run, atomically. Raises DecisionError with the reason when refused.
+def claim_check(entries: list[dict[str, Any]], call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None) -> tuple[str | None, dict[str, Any]]:
+    """Why this planned call may not claim its job in this verified chain, or None, with the claim it would hold.
 
-    With `expect_entry`, the plan record a batch approval was signed against,
-    the claim is refused unless that record is still the newest of its plan.
-    `daemon` is the name, socket and id of the Docker daemon the call asked
-    before claiming, recorded with the claim so a halt can tell whether it
-    reached the daemon the claimed work runs on.
+    Read only, for a check under the chain's write lock (commit.check, and `claim`
+    below): `entries` must come from a verified read of the chain. The claim is
+    `plan_sha256`, `plan_entry`, `rank`, `key` and `target`; `plan_entry` is the plan
+    record the claim was checked against, filled in only when the claim is allowed.
+    With `expect_entry`, the plan record a batch approval was signed against, the
+    claim is refused unless that record is still the newest of its plan.
     """
-    engagement, run_id = call["engagement"], call["run_id"]  # recorded, never trusted
     sha, rank = ref["sha256"], ref["rank"]
-    current_scope = scope_sha256(verified_scope)
+    claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"]}
+    if plan_entry(entries, sha) is None:
+        return f"plan {sha[:12]} is not recorded in the audit chain of {call['engagement']!r}", claim_data
+    entry, problem = current_record(entries, sha, scope_sha256(verified_scope))
+    if entry is None:
+        return problem, claim_data
+    if expect_entry is not None and entry["seq"] != expect_entry:
+        return f"the batch approval was signed for plan {sha[:12]} as recorded at entry {expect_entry}; its newest record is entry {entry['seq']}, so sign the batch again", claim_data
+    candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
+    if candidate is None:
+        return f"plan {sha[:12]} has no candidate at rank {rank}", claim_data
+    # The profile decides the gate's risk class and never-auto effects, so a call may not swap it.
+    differs = [f for f in ("lane", "tool", "profile", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
+    if differs:
+        return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}", claim_data
+    for c in claims(entries):
+        d = c.get("data") if isinstance(c.get("data"), dict) else {}
+        if d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
+            return f"plan {sha[:12]} rank {rank} was already claimed at entry {c['seq']} by run {d.get('run_id')}; plan again to retry", claim_data
+    running = [c for c in open_claims(entries, sha) if c["data"].get("rank") == rank]
+    if running:
+        return f"plan {sha[:12]} rank {rank} is still running under the claim at entry {running[0]['seq']}", claim_data
+    claim_data["plan_entry"] = entry["seq"]
+    return None, claim_data
+
+
+def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any], expect_entry: int | None = None, daemon: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Write a `plan_claim` entry for one planned job, atomically. Raises DecisionError with the reason when refused.
+
+    The run loop no longer calls this: its claim sits in the call's commit (commit.py), and this
+    writer stays for the chains and tests that hold the older shape. The checks are `claim_check`'s. `daemon` is
+    the name, socket and id of the Docker daemon the call asked before claiming, recorded with the claim so a
+    halt can tell whether it reached the daemon the claimed work runs on.
+    """
+    engagement = call["engagement"]
     # Filled in under the lock with the plan record the claim is checked against.
-    claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"], "run_id": run_id}
-    if daemon is not None:
-        # Only a claim the run loop made names one, so a claim written any other way keeps its shape.
-        claim_data["daemon"] = daemon
+    claim_data: dict[str, Any] = {}
 
     def allowed(entries: list[dict[str, Any]]) -> str | None:
-        if plan_entry(entries, sha) is None:
-            return f"plan {sha[:12]} is not recorded in the audit chain of {engagement!r}"
-        entry, problem = current_record(entries, sha, current_scope)
-        if entry is None:
-            return problem
-        if expect_entry is not None and entry["seq"] != expect_entry:
-            return f"the batch approval was signed for plan {sha[:12]} as recorded at entry {expect_entry}; its newest record is entry {entry['seq']}, so sign the batch again"
-        candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == rank), None)
-        if candidate is None:
-            return f"plan {sha[:12]} has no candidate at rank {rank}"
-        # The profile decides the gate's risk class and never-auto effects, so a call may not swap it.
-        differs = [f for f in ("lane", "tool", "profile", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
-        if differs:
-            return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
-        for c in claims(entries):
-            d = c.get("data") if isinstance(c.get("data"), dict) else {}
-            if d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
-                return f"plan {sha[:12]} rank {rank} was already claimed at entry {c['seq']} by run {d.get('run_id')}; plan again to retry"
-        running = [c for c in open_claims(entries, sha) if c["data"].get("rank") == rank]
-        if running:
-            return f"plan {sha[:12]} rank {rank} is still running under the claim at entry {running[0]['seq']}"
-        claim_data["plan_entry"] = entry["seq"]
-        return None
+        reason, found = claim_check(entries, call, ref, verified_scope, expect_entry)
+        claim_data.update(found, run_id=call["run_id"])  # recorded, never trusted
+        if daemon is not None:
+            # Only a claim the run loop made names one, so a claim written any other way keeps its shape.
+            claim_data["daemon"] = daemon
+        return reason
 
     try:
         return audit.append(engagement, CLAIM, claim_data, check=allowed)

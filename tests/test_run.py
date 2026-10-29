@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import warnings
 from datetime import timedelta
 from pathlib import Path
 
@@ -995,17 +996,17 @@ def test_deleting_the_ledger_between_two_uses_of_an_approval_is_refused_by_the_c
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
-    (spent,) = [e for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
+    (spent,) = _spends()
     approval.default_ledger().unlink()
     before = len(docker.calls)
     again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert again.status == "refused"
     assert again.reasons == [f"approval nonce {signed['nonce']} was already used: spent at audit chain entry {spent['seq']}"]
-    # Refused before the call's start, so no lookup and no tool container ran a second time.
+    # Refused by the read of the chain before any container, so no lookup and no tool container ran a second time.
     assert len(docker.calls) == before
 
 
-def test_a_crash_between_the_chain_spend_and_the_ledger_cannot_replay(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+def test_a_crash_between_the_commit_and_the_ledger_cannot_replay(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
 
@@ -1016,8 +1017,10 @@ def test_a_crash_between_the_chain_spend_and_the_ledger_cannot_replay(verified, 
         m.setattr(approval.Ledger, "spend", crash)
         with pytest.raises(RuntimeError, match="died"):
             run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
-    (spent,) = [e for e in audit.read("lab-001") if e["kind"] == "approval_spent"]
-    assert spent["data"]["nonce"] == signed["nonce"]
+    # The commit holds the nonce, and the tool's guard was removed though the call never reached its tool.
+    (spent,) = _spends()
+    assert spent["kind"] == "call_started" and spent["data"]["nonce"] == signed["nonce"]
+    assert docker.guards[-1][0] == "stopped" and not [c for c in docker.calls if "-sL" not in c]
     ledger = approval.Ledger(approval.default_ledger())
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
@@ -1140,28 +1143,30 @@ def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, do
     assert all("-sL" in c for c in docker.calls)
 
 
-def test_two_runs_racing_on_one_approval_run_once(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+def test_two_runs_racing_on_one_approval_are_decided_by_the_commit(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
-    # Both pass the early checks, the ledger's and the chain's, so the spend under the chain's write lock decides. The
-    # early chain check sees every entry but the spends, so the pause check and every other reader keep a real chain.
+    # Both pass the early checks, the ledger's and the chain's, so the commit's check under the chain's write lock
+    # decides. The early chain check sees every entry but the spends, so the pause check and every other reader keep a
+    # real chain.
     monkeypatch.setattr(approval.Ledger, "is_spent", lambda self, nonce: False)
     real_entries = run.audit.entries
 
     def unspent_entries(engagement):
-        return [e for e in real_entries(engagement) if e["kind"] != "approval_spent"]
+        return [e for e in real_entries(engagement) if not list(approval.spends([e]))]
 
     monkeypatch.setattr(run.audit, "entries", unspent_entries)
     signed = _approve(verified, SCAN)
     with ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda _: run.execute(dict(SCAN), verified[0], verified[2], approval_doc=dict(signed)), range(2)))
     assert sorted(r.status for r in results) == ["done", "refused"]
-    chain = audit.read("lab-001")
-    assert [e["kind"] for e in chain].count("approval_spent") == 1
-    spent = next(e["seq"] for e in chain if e["kind"] == "approval_spent")
+    # One commit carries the nonce; the refused call wrote no start.
+    (spent,) = _spends()
+    assert spent["kind"] == "call_started" and spent["data"]["nonce"] == signed["nonce"]
+    assert [e["kind"] for e in audit.read("lab-001")].count("call_started") == 1
     refused = next(r for r in results if r.status == "refused")
-    assert refused.reasons == [run.already_spent(signed["nonce"], spent)]
+    assert refused.reasons == [run.already_spent(signed["nonce"], spent["seq"])]
 
 
 # --- lane stops ---------------------------------------------------------------------
@@ -1234,7 +1239,7 @@ def test_a_paused_run_spends_no_plan_claim_and_no_approval(verified, home, docke
     result = run.execute(call, verified[0], verified[2], run_stopped=lambda: "run paused as likely injection: the gate refused 3")
     assert result.status == "refused" and result.reasons == ["run paused as likely injection: the gate refused 3"]
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "approval_spent" not in kinds
+    assert _claims() == [] and _spends() == [] and "call_started" not in kinds
     assert [e["data"]["run_stopped"] for e in audit.read("lab-001") if e["kind"] == "call"] == [True]
     # The tool never started and no name was looked up: the stop came before resolution.
     assert docker.calls == [] and docker.guards == []
@@ -1327,8 +1332,8 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
     call = dict(sweep, plan_sha256=doc["sha256"], rank=1)
     assert run.execute(call, verified[0], verified[2], approval_doc=signed).status == "done"
     entries = audit.read("lab-001")
-    (spent,) = [e for e in entries if e["kind"] == "approval_spent"]
-    assert spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    (spent,) = _spends()
+    assert spent["kind"] == "call_started" and spent["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
     assert decision.moved(entries, None, entries[0]) == []
 
 
@@ -1473,12 +1478,15 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None):
             self.runs.append((argv[0], image, isolation, timeout))
             # The name lookup and the tool alike are asked before their guard and once it is up.
             assert stopped(False) is None and stopped(True) is None
             if isolation.mode == container.RESOLVE:
+                # A name lookup commits nothing; the tool's run carries the call's commit, asked after the stop check.
+                assert commit is None
                 return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, b'<address addr="172.18.0.2" addrtype="ipv4"/>', b""), guarded=True, seconds=0.0)
+            assert commit is not None and commit() is None
             return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML, b""), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
@@ -1580,9 +1588,10 @@ def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_count
     assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
 
 
-def test_a_chain_lock_timeout_at_the_start_entry_refuses_the_claimed_call_with_its_plan(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+def test_a_chain_lock_timeout_at_the_commit_refuses_the_planned_call_with_its_plan(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     # A LockTimeout at the call_started append escaped run.execute after the plan's claim was
-    # spent, and the dispatcher recorded it infra_fatal with no plan. It is refused here, infra_transient, plan kept.
+    # spent, and the dispatcher recorded it infra_fatal with no plan. It is refused here, infra_transient, plan kept;
+    # since slice 1.7 that append is the commit, so the timeout also leaves the rank and the approval unspent.
     from knight import decision, plan
 
     doc = plan.make("lab-001", verified[3], verified[2])
@@ -1604,6 +1613,7 @@ def test_a_chain_lock_timeout_at_the_start_entry_refuses_the_claimed_call_with_i
     entry = _calls()[-1]
     assert entry["failure_class"] == "infra_transient"
     assert json.loads(result.record.read_text())["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    assert _claims() == [] and _spends() == []
 
 
 # --- Each call reads its daemon's identity, records it, and judges rootless on it ------
@@ -1665,7 +1675,7 @@ def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spen
     result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed)
     assert result.status == "refused" and result.reasons == [f"the Docker daemon test at {dockerinfo.HOST} did not answer: {cannot}"]
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds and "approval_spent" not in kinds
+    assert _claims() == [] and "call_started" not in kinds and _spends() == []
     ledger = approval.Ledger(approval.default_ledger())
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
@@ -1717,19 +1727,26 @@ def test_only_exploit_and_capture_work_asks_for_rootless(tool_class, rootless, a
 
 
 @needs_opa
-def test_call_started_lands_before_the_first_container(verified, home, monkeypatch):
-    # Nothing was written while a call ran, so a process killed mid call (a SIGKILLed docker command line leaves its
-    # container running) left no trace of the daemon that container ran on, and no halt could look for it there.
+def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_guard(verified, home, monkeypatch):
+    # The start was written before the name lookup, so a call refused on its looked-up address, or one that died
+    # before its tool, held a start and a claim for work that never ran. The lookup now runs with nothing in the chain
+    # for the call, and the call's one entry, its commit, is written once the tool's guard is up.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
-    seen = []
-    fake.on_tool = lambda r: seen.append(audit.read("lab-001")[-1:])
+    seen = {}
+
+    def tail(when):
+        return lambda r: seen.setdefault(when if not r.resolving else f"lookup {when}", audit.read("lab-001")[-1:])
+
+    fake.on_guard_start = tail("guard up")
+    fake.on_tool = tail("tool")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    # The name lookup is the call's first container; the start is already the chain's newest entry.
+    # The name lookup is the call's first container, with no chain entry before it, nor before the tool's guard.
     assert fake.runs[0].resolving
-    assert [e["kind"] for e in seen[0]] == ["call_started"]
-    assert seen[0][0]["data"] == {"run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON}
+    assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"] == []
+    assert [e["kind"] for e in seen["tool"]] == ["call_started"]
+    assert seen["tool"][0]["data"] == {"run_id": "r1", "lane": "scout", "tool": "nmap", "plan": None, "daemon": DAEMON, "target": "juice-shop.lab.test", "address": "172.18.0.2"}
 
 
 @needs_opa
@@ -1747,6 +1764,148 @@ def test_every_call_links_its_record_to_the_start_the_chain_holds(verified, home
     assert refused.status == "refused"
     assert json.loads(refused.record.read_text()).get("start_entry", "missing") is None
     assert _calls()[-1].get("start_entry", "missing") is None
+
+
+# --- Claim, spend and start are one checked entry written after the guard is up -----------
+# Each test below failed before its fix.
+
+
+def _claims():
+    """Every claim the chain holds, in either shape (decision.claims)."""
+    from knight import decision
+
+    return list(decision.claims(audit.read("lab-001")))
+
+
+def _spends():
+    """Every approval spend the chain holds, in either shape (approval.spends)."""
+    return list(approval.spends(audit.read("lab-001")))
+
+
+def _planned_sweep(verified, monkeypatch):
+    """A recorded plan and its rank 1, the first-look naabu sweep, as a call; the gate says yes to it."""
+    from knight import decision, plan
+
+    doc = plan.make("lab-001", verified[3], verified[2])
+    decision.record_plan(doc, "p.json")
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    return doc, dict(SCAN, tool="naabu", plan_sha256=doc["sha256"], rank=1)
+
+
+@needs_opa
+def test_claim_spend_and_start_are_one_entry_written_after_the_guard_is_up(verified, home, docker, monkeypatch):
+    # The claim, the call's start and the approval spend were three entries written at three times, all before the
+    # name lookup and the tool's guard, so a call that died or was refused in between had spent its plan rank and its
+    # approval on work that never ran. They are one call_started entry now, written once the tool's guard is up.
+    doc, call = _planned_sweep(verified, monkeypatch)
+    signed = _approve(verified, dict(SCAN, tool="naabu"))
+    real = audit.append
+
+    def logged(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED:
+            docker.guard_events.append(("commit",))
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", logged)
+    result = run.execute(dict(call), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    kinds = [e["kind"] for e in entries]
+    assert kinds[-2:] == ["call_started", "call"] and "plan_claim" not in kinds and "approval_spent" not in kinds
+    start = entries[-2]["data"]
+    assert start["claim"] == {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
+    assert start["spend"]["nonce"] == signed["nonce"] and start["spend"]["batch"] is None and isinstance(start["spend"]["signer"], dict)
+    assert start["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0} and start["address"] == "172.18.0.2"
+    assert [c["seq"] for c in _claims()] == [s["seq"] for s in _spends()] == [entries[-2]["seq"]] == [entries[-1]["data"]["start_entry"]]
+    # The tool's guard came up before the commit, and the commit before the guard went.
+    tool_guard = docker.guards[0][2]
+    events = docker.guard_events
+    assert events.index(("start", tool_guard)) < events.index(("commit",)) < events.index(("stop", tool_guard))
+
+
+@needs_opa
+def test_a_refusal_at_the_address_gate_spends_no_plan_rank_and_writes_no_start(verified, home, docker, monkeypatch):
+    # The claim and the start came before the name lookup, so a call the gate refused on its looked-up address had
+    # spent its plan rank: the job could not run again without a new plan.
+    _, call = _planned_sweep(verified, monkeypatch)
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(False, ["address refused"]) if c.get("resolved_address") else run.gate.Decision(True, []))
+    refused = run.execute(dict(call), verified[0], verified[2])
+    assert refused.status == "refused" and refused.reasons == ["address refused"]
+    kinds = [e["kind"] for e in audit.read("lab-001")]
+    assert kinds[-1] == "call" and "call_started" not in kinds and _claims() == []
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    again = run.execute(dict(call), verified[0], verified[2])
+    assert again.status == "done", again.reasons
+    assert len(_claims()) == 1
+
+
+@needs_opa
+def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, monkeypatch):
+    # The claim came before the rootless check, so a call refused on a rootful daemon had spent its plan rank, and the
+    # same job run again with the operator's override was refused as already claimed.
+    _, call = _planned_sweep(verified, monkeypatch)
+    data = dict(profile.load("scout", "naabu").data, **{"class": "exploit"})
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "naabu" else real_load(lane, tool, root, catalog_profile))
+    refused = run.execute(dict(call), verified[0], verified[2])
+    assert refused.status == "refused" and "needs a rootless runtime" in refused.reasons[0]
+    assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+    over = run.execute(dict(call), verified[0], verified[2], allow_rootful=True)
+    assert over.status == "done", over.reasons
+    assert len(_claims()) == 1
+
+
+@needs_opa
+def test_a_crash_after_the_guard_is_up_and_before_the_commit_leaves_no_claim_and_no_start(verified, home, monkeypatch):
+    # A process that died once the tool's guard was up left its claim and its start in the chain: the plan rank was
+    # spent on a call that never reached its tool. A child dies there now, and the job is still the plan's to run.
+    from knight import decision
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"naabu.port_discovery": lambda r: NAABU_JSON}
+    _, call = _planned_sweep(verified, monkeypatch)
+    fake.on_guard_start = lambda r: None if r.resolving else os._exit(17)
+    with warnings.catch_warnings():
+        # The child runs only Knight's own code and leaves by os._exit, so a thread of the parent's is never waited on.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        try:
+            run.execute(dict(call), verified[0], verified[2])
+        finally:
+            os._exit(3)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 17
+    entries = audit.read("lab-001")
+    assert decision.open_claims(entries) == [] and _claims() == []
+    assert "call_started" not in [e["kind"] for e in entries]
+    fake.on_guard_start = None
+    again = run.execute(dict(call), verified[0], verified[2])
+    assert again.status == "done", again.reasons
+
+
+@needs_opa
+def test_a_commit_the_chain_refuses_starts_no_tool_and_removes_the_guard(verified, home, monkeypatch):
+    # The start was written before any container; a chain that refused it refused the call with no guard ever up. The
+    # commit is written once the tool's guard is up, so a refusal there must stop the tool and take the guard down.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    real = audit.append
+    words = "the audit chain of 'lab-001' does not verify: entry 0 was changed after it was written"
+
+    def refusing(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED:
+            raise audit.AuditError(words)
+        return real(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", refusing)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    monkeypatch.setattr(audit, "append", real)
+    (tool_run,) = [r for r in fake.runs if not r.resolving]
+    assert tool_run.guard_box is not None and tool_run.guard_box.state == "removed" and fake.tools == []
+    assert result.status == "refused" and result.reasons == [words]
+    entry = _calls()[-1]
+    assert entry["start_entry"] is None and entry["status"] == "refused" and _open_starts() == []
 
 
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
@@ -1912,10 +2071,11 @@ def test_a_lab_address_needs_no_lookup_and_runs_on_any_engine(verified, home, do
 
 
 @needs_opa
-def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record_of_its_start(verified, home, docker, monkeypatch):
+def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record(verified, home, docker, monkeypatch):
     # The resolve guard's readiness polled docker logs with no time limit, after the claim and the call's start. A
     # Docker Desktop VM that froze right after the guard's docker run left the call with no `call` entry, its start
-    # open and the batch waiting for good; the call now refuses with a record that names its start. The
+    # open and the batch waiting for good; the call now refuses with a record. The lookup comes before
+    # the call's one start entry, its commit, so the record names no start and none stays open. The
     # readiness probe is a docker exec of guard.sh ready, so that is the command that hangs here.
     def frozen(cmd, **kwargs):
         if cmd[0] == "/usr/bin/docker":
@@ -1935,8 +2095,8 @@ def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record_of_it
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker exec did not finish in {run.guard.READY_PROBE_SECONDS} seconds"]
     entries = audit.read("lab-001")
-    assert [e["kind"] for e in entries[-2:]] == ["call_started", "call"]
-    assert json.loads(result.record.read_text())["start_entry"] == entries[-2]["seq"] == entries[-1]["data"]["start_entry"]
+    assert [e["kind"] for e in entries] == ["call"]
+    assert json.loads(result.record.read_text())["start_entry"] is None and entries[-1]["data"]["start_entry"] is None
 
 
 def test_a_daemon_that_fails_network_inspect_refuses_a_lab_address_rather_than_send_it_to_egress(verified, home, docker, monkeypatch):
@@ -2027,7 +2187,8 @@ def test_a_stop_before_the_tool_whose_guard_cannot_be_removed_is_still_a_refusal
     assert result.status == "refused" and result.reasons == [f"{LANE_STOP}; egress guard {guard_name} may not have been removed: {RM_STALLED}"]
     entry = _calls()[-1]
     assert entry["lane_stopped"] is True and entry["unstopped"] is True and fake.tools == []
-    assert _open_starts() == [entry["start_entry"]]
+    # Stopped before its commit, the call wrote no start; a halt finds the guard on the lanes daemon it always sweeps.
+    assert entry["start_entry"] is None and _open_starts() == []
 
 
 @needs_opa
@@ -2041,7 +2202,8 @@ def test_a_lookup_whose_guard_cannot_be_removed_fails_on_the_harnesss_side(verif
     (lookup,) = fake.resolves
     assert result.status == "failed" and _failure(result) == "harness"
     assert result.reasons == [f"egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
-    assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _open_starts() == [_calls()[-1]["start_entry"]]
+    # The lookup comes before the commit, so no start was written; a halt sweeps the lanes daemon the guard ran on.
+    assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _calls()[-1]["start_entry"] is None and _open_starts() == []
 
 
 # --- A finished tool whose guard removal is unconfirmed (NEW-1.6-3) ---------------------
@@ -2078,7 +2240,7 @@ def test_a_clean_scan_keeps_its_output_when_the_guard_removal_is_unconfirmed(ver
 
 
 @needs_opa
-def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refusal_that_keeps_its_start_open(verified, home, monkeypatch):
+def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refusal_marked_unstopped(verified, home, monkeypatch):
     # No test reached this path: with run.resolve raising a plain RunError for it, the call was refused with no
     # `unstopped` mark, and its `call` entry closed the start though the lookup's guard may still stand.
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
@@ -2097,7 +2259,8 @@ def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refus
     entry = _calls()[-1]
     assert entry["lane_stopped"] is True and entry.get("unstopped") is True and lookup.tool_box is None and fake.tools == []
     assert json.loads(result.record.read_text())["unstopped"] is True
-    assert _open_starts() == [entry["start_entry"]]
+    # The lookup comes before the call's commit, so it wrote no start; the halt sweeps the lanes daemon.
+    assert entry["start_entry"] is None and _open_starts() == []
 
 
 # --- A chain whose tail breaks while a call runs takes no call entry ---------------------------
@@ -2229,7 +2392,7 @@ def test_a_refused_lookup_off_the_lab_spends_no_planned_job(verified, home, dock
     result = run.execute(dict(OFF_LAB, tool="naabu", plan_sha256=doc["sha256"], rank=1), off_lab_scope(), verified[2], prover=world.prover())
     assert result.status == "refused" and result.reasons[0].startswith(f"resolvers share no IPv4 address for {NAME!r}: ")
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert _claims() == [] and "call_started" not in kinds
     assert docker.calls == [] and docker.guard_events == []
 
 
@@ -2311,7 +2474,7 @@ def test_a_name_whose_answers_hold_an_excluded_or_decoy_address_is_refused_befor
     assert result.stop_lane is stops and result.gate_refused is False
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds and _calls()[-1]["decoy"] is stops
+    assert _claims() == [] and "call_started" not in kinds and _calls()[-1]["decoy"] is stops
 
 
 def test_a_call_to_a_name_off_the_lab_builds_no_list_scan_image(home, docker, quiet_host, monkeypatch):
@@ -2387,9 +2550,10 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def identity(self):
             return {"name": "recorder", "host": "unix:///recorder.sock", "id": "recorder-1", "rootless": False, "version": "28.5.1"}
 
-        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None):
+        def run(self, prof, argv, image, isolation, *, name=None, timeout=None, stopped=None, ran=None, deadline=None, clock=None, commit=None):
             self.runs.append((argv[0], image, isolation, timeout))
             assert stopped(False) is None and stopped(True) is None
+            assert commit is not None and commit() is None
             return container.Outcome(proc=subprocess.CompletedProcess(argv, 0, NMAP_XML.replace(b"172.18.0.2", b"203.0.113.7"), b""), guarded=True, seconds=0.0)
 
         def kill(self, engagement, lane=None):
@@ -2413,7 +2577,7 @@ def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(hom
     assert result.status == "refused" and result.reasons == [f"'2001:db8::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert _claims() == [] and "call_started" not in kinds
     assert _calls()[-1]["family_untested"] is True and json.loads(result.record.read_text())["family_untested"] is True
     assert cred._refused_since_renewal() == 0
 
@@ -2440,7 +2604,7 @@ def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, 
     assert result.status == "refused" and result.reasons == [f"{target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"]
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert _claims() == [] and "call_started" not in kinds
 
 
 @needs_opa
@@ -2743,7 +2907,7 @@ def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), deco
 def first_look(tmp_path, target: str, **fields) -> tuple[dict, Path, dict]:
     """A plan made and recorded from signed_off_lab(tmp_path, **fields), and the call that is its rank 1, the first-look
     naabu sweep of `target`: (verified scope, public key, call). The call matches its candidate in every field the claim
-    compares, so a claim of it would succeed, and a test that finds no plan_claim shows the refusal came first."""
+    compares, so a claim of it would succeed, and a test that finds no claim (_claims) shows the refusal came first."""
     from knight import decision, plan
 
     verified = signed_off_lab(tmp_path, **fields)
@@ -2776,7 +2940,7 @@ def test_a_stop_that_lands_after_the_last_lookup_request_refuses_before_the_clai
     result = run.execute(dict(sweep, plan_sha256=doc["sha256"], rank=1), verified[0], verified[2], approval_doc=signed, prover=world.prover(), run_stopped=lambda: stop if landed else None)
     assert result.status == "refused" and result.reasons == [stop] and landed
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds and "approval_spent" not in kinds
+    assert _claims() == [] and "call_started" not in kinds and _spends() == []
     ledger = approval.Ledger(approval.default_ledger())
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
@@ -2818,7 +2982,7 @@ def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_cou
     assert result.status == "refused" and result.reasons == ["'::' is the unspecified address, which no target can be"]
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
-    assert "plan_claim" not in kinds and "call_started" not in kinds
+    assert _claims() == [] and "call_started" not in kinds
     assert "family_untested" not in _calls()[-1] and "family_untested" not in json.loads(result.record.read_text())
     assert cred._refused_since_renewal() == 1
 

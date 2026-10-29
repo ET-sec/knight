@@ -24,8 +24,8 @@ Order matters, and every step fails closed:
    IPv4-mapped address is its IPv4 address and a trailing dot is gone.
    Choose the call's network, make its images ready, then ask the call's
    Docker daemon who it is: its name, socket and id go into the run record,
-   the chain's `call` entry and the claim, and a daemon that does not answer
-   refuses the call before any claim or spend. So does a lab name on a
+   the chain's `call` entry and the call's commit, and a daemon that does not
+   answer refuses the call before any claim or spend. So does a lab name on a
    Docker Engine older than 26, whose internal networks may still forward
    lookups from the host; that refusal is Knight's own limit, so a run
    credential does not count it. Then a name off the lab is looked up by
@@ -46,37 +46,43 @@ Order matters, and every step fails closed:
    answers, have met the decoys and exclusions. A loopback address off the
    lab is refused here too, since its loopback is the guard's empty
    namespace. The stops are asked again once the lookup and its screen
-   pass. A refusal here comes before the claim and the call's start, so it
-   spends no planned job. A call that names a plan (`plan_sha256` and
-   `rank`, from `knight plan --calls-out`) is then claimed against its
-   recorded plan under the audit chain's write lock (decision.py); a
-   refused claim is recorded. The gate never sees the plan reference, only
-   `planned: true`, which the harness alone sets, so a standing approval or
-   the autonomous level can cover exploit work only when a plan chose it.
+   pass. A refusal here, and any refusal before the commit in step 6, spends
+   nothing: no planned job, no approval. A call that names a plan
+   (`plan_sha256` and `rank`, from `knight plan --calls-out`) has its claim
+   read against its recorded plan here, without writing, so a call its plan
+   refuses reaches no container; the commit asks again under the chain's
+   write lock and decides. A refused claim is recorded. The gate never sees
+   the plan reference, only `planned: true`, which the harness alone sets,
+   so a standing approval or the autonomous level can cover exploit work
+   only when a plan chose it.
 4. Refuse exploit and capture work when that daemon reports a rootful
    runtime, unless the operator passed an override, which goes into the run
-   record. The answer is the call's own daemon, never the shell's. Then
-   record the call's start in the audit chain (`call_started`, with that
-   daemon), before any container, so a halt finds the daemon even if this
-   process dies; the call's record and its `call` entry name the start.
+   record. The answer is the call's own daemon, never the shell's.
 5. Resolve a hostname. A name off the lab was looked up by the harness in
-   step 3, after the gate's check by name and before any claim, so no
-   container looks up its address and a refused lookup spends no planned
-   job. A lab name gets a list scan on the lab network, which sends nothing
-   to the target, behind a guard open only to Docker's resolver; it asks the
-   same stop questions as the tool, and a lookup a halt or a lane stop
+   step 3, after the gate's check by name, so no container looks up its
+   address. A lab name gets a list scan on the lab network, which sends
+   nothing to the target, behind a guard open only to Docker's resolver; it
+   is the call's first container and writes nothing to the chain, since a
+   halt sweeps the lanes daemon it runs on whatever the chain says. It asks
+   the same stop questions as the tool, and a lookup a halt or a lane stop
    killed reads as halted, as a killed tool does. Then ask the gate again
    with the address.
-6. Spend the approval's nonce: record the passkey settings and the
-   signature counter, then write `approval_spent` under the chain's write
-   lock with a check that refuses a nonce the chain already names, then
-   write the ledger, whose failure still refuses with the chain entry
-   standing. Then start an egress guard whose firewall lets traffic reach
-   only the approved address, then start the tool inside the guard's
-   network: a container with no shell, the binary as entrypoint, no
-   capabilities, a read-only root, a non-root user and memory, process and
-   time limits. The container pipeline in container.py does this step for
-   this lane and the osint lane alike.
+6. Start an egress guard whose firewall lets traffic reach only the
+   approved address and ask the stops again. Then the commit (commit.py):
+   record the passkey settings and the signature counter, then write the
+   call's one `call_started` entry under the chain's write lock with a
+   check that refuses an approval nonce the chain already names and a
+   plan claim that no longer holds. The entry holds the run, lane, tool,
+   daemon, target and address, the plan claim for a planned call and the
+   approval spend for an approved one. Then write the ledger, whose failure
+   still refuses with the commit standing. A commit refused leaves the
+   chain as it was, starts no tool and removes the guard. Only then start
+   the tool inside the guard's network: a container with no shell, the
+   binary as entrypoint, no capabilities, a read-only root, a non-root user
+   and memory, process and time limits. The container pipeline in
+   container.py does this step for this lane and the osint lane alike; the
+   call's record and its `call` entry name the start, so a halt finds the
+   daemon even if this process dies.
 7. Store the output under its SHA-256 and write a run record. Refusals are
    recorded too, with the gate's reasons. Every refused, failed or halted
    call's chain entry names its failure class (failure.py, decision 0039),
@@ -118,7 +124,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -224,9 +230,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
     return path
 
 
-def already_spent(nonce: str, seq: int) -> str:
-    """Why a call is refused when the audit chain records its approval's nonce as spent."""
-    return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
+# Why a call is refused when the audit chain records its approval's nonce as spent: one wording, the commit's.
+already_spent = commit.already_spent
 
 
 def pause_refusal(engagement: str, run_id: str, public_key: Path | None) -> tuple[str, bool, str] | None:
@@ -833,33 +838,30 @@ def execute(
             stopped_why = stopped(False)
             if stopped_why:
                 return refuse([stopped_why], stop_class())
+        expect = batch_doc.get("plan_entry") if batch_doc is not None else None
+        expect_entry = expect if type(expect) is int else None
         if ref is not None:
+            # Read only, where an older Knight wrote the claim, so a call its plan refuses reaches no lookup and
+            # no container. The commit asks again under the chain's write lock, and that answer decides.
             try:
-                # After the approval and the first gate check, so a call they refuse spends no claim;
-                # under the chain's write lock, so one plan record's job runs once.
-                expect = batch_doc.get("plan_entry") if batch_doc is not None else None
-                claimed = decision.claim(call, ref, signed_scope, expect_entry=expect if type(expect) is int else None, daemon=extra["daemon"])
-            except decision.DecisionError as exc:
-                # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
+                early = commit.check(audit.entries(call["engagement"]), call, nonce=None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry)
+            except (audit.AuditError, UnicodeDecodeError) as exc:
+                # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it; a
+                # chain whose lock stayed held carries the lock's class.
                 extra["claim_refused"] = True
-                # A claim the chain's lock kept from being checked carries the lock's class.
                 return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
-            # The plan record the claim was checked against, so the attempt log ties the call to it.
-            extra["plan"] = {**ref, "entry": claimed["data"]["plan_entry"]}
+            if early.reason is not None:
+                extra["claim_refused"] = True
+                return refuse([early.reason], failure.POLICY)
+            if early.claim is not None:
+                # The plan record the claim was checked against, so a refusal before the commit still names it; the
+                # commit names the record it checked under the lock.
+                extra["plan"] = {**ref, "entry": early.claim["plan_entry"]}
         refused, overridden = rootless_refusal(prof, ident, allow_rootful)
         if refused:
             return refuse([refused], failure.POLICY)
         if overridden:
             extra["rootful_override"] = True
-        # Before the first container, the lab lookup's included: a halt reads the open starts to find every daemon
-        # that may run this engagement's work, even when the process running this call dies with its container up.
-        try:
-            started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": call["lane"], "tool": call["tool"], "plan": extra.get("plan"), "daemon": extra["daemon"]})
-        except audit.AuditError as exc:
-            # The claim is spent and nothing started: refused here, with the plan it names, and a lock that stayed
-            # held carries its own class, infra_transient, which no run credential counts.
-            return refuse([f"the call's start could not be written: {exc}"], failure.of_error(exc, failure.INFRA_FATAL))
-        extra["start_entry"] = started["seq"]
         if network == lab.NETWORK and not gate.is_ip_literal(target):
             # Where the name is looked up, written once the lookup is tried, so a lookup a stop or its guard ended
             # still names it; the record's hash in the chain's `call` entry binds it.
@@ -907,74 +909,99 @@ def execute(
         if verdict.approval_basis == "signed" and from_batch:
             # One signature over the plan, not one over this call: the log keeps the difference.
             extra["approval_basis"] = "batch"
-        if spend is not None:
-            # Who signed, with what, and a hash of the whole signature object (decision 0013).
-            signer = dict(call["approval"].get("signer") or {})
-            try:
-                # The passkey settings in force, recorded again when they changed since the last record.
-                # Before the spend: a settings file that cannot be read refuses the call and leaves the approval unspent.
-                passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
-            except (passkey.PasskeyError, audit.AuditError) as exc:
-                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
-            batch_nonce = spend["batch"]["nonce"] if from_batch else None
-            warning = passkey.note_counter(signer)
-            if warning:
-                signer["counter_warning"] = warning
-            nonce = spend["nonce"]
+        # The class of the refusal the commit returned, once it has.
+        commit_refused: list[str] = []
 
-            def unspent(entries: list[dict[str, Any]]) -> str | None:
-                spent = approval.spent_at(entries, nonce)
-                return None if spent is None else already_spent(nonce, spent)
+        def commit_call() -> str | None:
+            # The call's one chain entry, its claim, spend and start (commit.py), called by box.run once the tool's guard
+            # is up and the stop asked again, just before the tool. It returns why the call may not start, or None.
+            data: dict[str, Any] = {}
+            spent_by: dict[str, Any] | None = None
+            if spend is not None:
+                # Who signed, with what, and a hash of the whole signature object (decision 0013).
+                signer = dict(call["approval"].get("signer") or {})
+                try:
+                    # The passkey settings in force, recorded again when they changed since the last record. Before the
+                    # commit: a settings file that cannot be read refuses the call and leaves the approval unspent.
+                    passkey.record_policy(call["engagement"], passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+                except (passkey.PasskeyError, audit.AuditError) as exc:
+                    commit_refused.append(failure.of_error(exc, failure.POLICY))
+                    return str(exc)
+                warning = passkey.note_counter(signer)
+                if warning:
+                    signer["counter_warning"] = warning
+                spent_by = {"nonce": spend["nonce"], "batch": spend["batch"]["nonce"] if from_batch else None, "signer": signer}
+
+            def checked(entries: list[dict[str, Any]]) -> str | None:
+                # Under the chain's write lock: it reads and never appends (commit.py), so of two runs racing on one
+                # approval or one plan rank exactly one commits, and a chain that does not verify commits nothing.
+                verdict = commit.check(entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry)
+                if verdict.reason is not None:
+                    if verdict.claim_refused:
+                        # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
+                        extra["claim_refused"] = True
+                    return verdict.reason
+                # The plan record the claim was checked against, so the attempt log ties the call to it.
+                plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
+                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by))
+                return None
 
             try:
-                # The spend itself: checked and written under the chain's write lock, so of two runs racing on one
-                # approval exactly one writes it, and a chain that does not verify spends nothing.
-                audit.append(call["engagement"], "approval_spent", {"nonce": nonce, "batch": batch_nonce, "run_id": call["run_id"], "tool": call["tool"], "target": call["target"], "plan": extra.get("plan"), "signer": signer}, check=unspent)
+                started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked)
             except audit.AuditError as exc:
-                return refuse([str(exc)], failure.of_error(exc, failure.POLICY))
-            try:
-                # The second witness, after the chain: a failure here still refuses, and the chain entry stands, so a
-                # crash between the two writes leaves the nonce spent.
-                ledger.spend(spend)
-            except approval.ApprovalError as exc:
-                return refuse([str(exc)], failure.POLICY)
+                # Nothing is written: refused with the chain's words, and a lock that stayed held carries its own
+                # class, infra_transient, which no run credential counts.
+                commit_refused.append(failure.of_error(exc, failure.POLICY))
+                return str(exc)
+            extra["start_entry"] = started["seq"]
+            if ref is not None:
+                extra["plan"] = data["plan"]
+            if spend is not None:
+                try:
+                    # The second witness, after the chain: a failure here still refuses, and the commit stands, so a
+                    # crash between the two writes leaves the nonce spent.
+                    ledger.spend(spend)
+                except approval.ApprovalError as exc:
+                    commit_refused.append(failure.POLICY)
+                    return str(exc)
+            return None
+
+        argv = prof.argv(inputs, {**slots, "resolved_ip": address})
+        egress = {"network": network, "allowed": address, "port": egress_port}
+        isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
+        tool_name = f"knight-{secrets.token_hex(6)}"
+        may_run[:] = [tool_name, f"{tool_name}-guard"]
+
+        def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:
+            # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
+            # wrote is stored, never parsed.
+            result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
+            if proc is not None and proc.stdout:
+                result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
+            result.record = write_record(result, extra)
+            return result
+
+        # No tool runs past the window: box.run cuts the profile's timeout to the seconds left before the window ends,
+        # measured once the guard is up, and starts no tool once it has ended.
+        deadline = credential.window_end(verified_scope)
+        try:
+            outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=deadline, clock=lambda: credential._now(), commit=commit_call)
+        except (guard.GuardError, daemons.DaemonError) as exc:
+            return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        except RunError as exc:
+            extra["egress"] = egress
+            unstopped = isinstance(exc, container.UnstoppedError)
+            if unstopped:
+                # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
+                extra["unstopped"] = True
+            if exc.window_cut:
+                # The tool ran into the window end and was killed there: the window stopped it, as a halt would.
+                extra["cause"] = credential.WINDOW_CLOSED
+                ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
+                return halt(f"{ended}: {exc}" if unstopped else f"{ended}; this call's container was killed", failure.POLICY, None)
+            return failed_run(exc, argv)
     finally:
         ledger.close()
-
-    argv = prof.argv(inputs, {**slots, "resolved_ip": address})
-    egress = {"network": network, "allowed": address, "port": egress_port}
-    isolation = container.Isolation(network, call["run_id"], call["engagement"], call["lane"], allowed=address, port=egress_port, guard_image=guard_image)
-    tool_name = f"knight-{secrets.token_hex(6)}"
-    may_run[:] = [tool_name, f"{tool_name}-guard"]
-
-    def halt(why: str, cls: str, proc: subprocess.CompletedProcess[bytes] | None) -> Result:
-        # A tool a halt, a lane stop or the run's own stop killed, or one that ran into the window end: what it
-        # wrote is stored, never parsed.
-        result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
-        if proc is not None and proc.stdout:
-            result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
-        result.record = write_record(result, extra)
-        return result
-
-    # No tool runs past the window: box.run cuts the profile's timeout to the seconds left before the window ends,
-    # measured once the guard is up, and starts no tool once it has ended.
-    deadline = credential.window_end(verified_scope)
-    try:
-        outcome = box.run(prof, argv, image, isolation, name=tool_name, timeout=prof.timeout_seconds, stopped=stopped, deadline=deadline, clock=lambda: credential._now())
-    except (guard.GuardError, daemons.DaemonError) as exc:
-        return refuse([str(exc)], failure.INFRA_TRANSIENT)
-    except RunError as exc:
-        extra["egress"] = egress
-        unstopped = isinstance(exc, container.UnstoppedError)
-        if unstopped:
-            # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
-            extra["unstopped"] = True
-        if exc.window_cut:
-            # The tool ran into the window end and was killed there: the window stopped it, as a halt would.
-            extra["cause"] = credential.WINDOW_CLOSED
-            ended = f"the engagement window ended at {verified_scope['window']['end']} while the tool ran"
-            return halt(f"{ended}: {exc}" if unstopped else f"{ended}; this call's container was killed", failure.POLICY, None)
-        return failed_run(exc, argv)
     if outcome.unstopped:
         extra["unstopped"] = True
     if outcome.cleanup:
@@ -989,7 +1016,8 @@ def execute(
         # A guard whose removal was not confirmed is named, as a stopped call names it.
         return halt(f"{said}: {outcome.stopped}" if outcome.unstopped else said, failure.POLICY, None)
     if outcome.stopped:
-        return refuse([outcome.stopped], stop_class())
+        # A refusal the commit returned is the commit's, with its own class; any other is a stop.
+        return refuse([outcome.stopped], commit_refused[0] if commit_refused else stop_class())
     proc = outcome.proc
     extra["seconds"] = outcome.seconds
     stopped_why = lane_stopped() if lane_stopped else None

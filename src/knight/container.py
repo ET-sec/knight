@@ -3,9 +3,14 @@
 run.py and osint.py decide whether a call may run. This module runs it.
 For one call it asks the caller's `stopped()` whether a halt or a stop has
 come, starts an egress guard open to the one address the gate approved,
-asks `stopped()` again once the guard is up, builds the tool container's
-command and runs it inside the guard's network with Knight's hardening
-flags, and removes the guard in a `finally`, whatever came of the run.
+asks `stopped()` again once the guard is up, then calls the caller's
+`commit()`, which writes the call's one start entry, its claim and its
+spend, under the audit chain's lock (commit.py, run.py), builds the tool
+container's command and runs it inside the guard's network with Knight's
+hardening flags, and removes the guard in a `finally`, whatever came of the
+run. A commit that refuses ends the call there, stopped, with no tool
+started. The commit is asked after the stop check because the check can
+write to the chain, which inside the commit's lock would wait for ever.
 
 The work goes through a Backend, which offers images made ready (built or
 found), the lab network's subnets, who its daemon is, a run under an
@@ -27,15 +32,15 @@ A spec with no address, a resolve spec on any other network, and one that
 opens anything but Docker's resolver are refused before anything is asked
 or started (`check_isolation`, which tests/fakebackend.py keeps too). No
 container looks up the address of a target name off the lab: the harness
-does that over DNS over HTTPS before the claim (run.py, decision 0023).
+does that over DNS over HTTPS before the commit (run.py, decision 0023).
 
 One Docker backend serves one call, on one daemon (daemons.py): every
 docker command of the call names it with `--host`, the timeout kill and the
 kill for output over the cap included. The guard image the call made ready
-before any claim is the one its guards start from, so it is not checked
-again; a guard on the egress network makes that network exist itself
-(guard.py), and so does the read of its subnets for the screen of a name
-off the lab, which comes before the claim; a network still missing then
+before its first container is the one its guards start from, so it is not
+checked again; a guard on the egress network makes that network exist
+itself (guard.py), and so does the read of its subnets for the screen of a
+name off the lab, which comes before the commit; a network still missing then
 refuses the call. Images are built only here, on the daemon the call's
 containers run on. A kill at the timeout that the daemon does not confirm
 ends the call with UnstoppedError, and so does a guard it does not confirm
@@ -47,7 +52,7 @@ caller records and parses the output beside that mark. No record says a
 container stopped when nobody confirmed it, and the chain keeps the call's
 start open for the next halt.
 
-Once per call, after its images and before any claim, the caller asks the
+Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
 the daemon reports, whether it runs rootless, and its engine version, which
 decides whether a lab name may be looked up there. Docker reads that from one
@@ -238,6 +243,7 @@ class Backend(Protocol):
         ran: Callable[[], None] | None = None,
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
+        commit: Callable[[], str | None] | None = None,
     ) -> Outcome:
         """Run one tool container under `isolation`, behind a guard of its own.
 
@@ -251,7 +257,10 @@ class Backend(Protocol):
         given, is called as soon as the tool container is done, whatever came of it, while the guard is still up.
         `deadline`, the engagement window's end, cuts `timeout` to the seconds left on `clock` (the wall clock when
         None), measured once the guard is up and just before the tool starts; once it has passed the tool never
-        starts and the outcome is stopped with `closed` set.
+        starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
+        the stop asked again and the window found open, just before the tool starts, and never after a stop: it
+        writes the call's commit (run.py) and returns None, or why the call may not start, which stops it as a stop
+        does, its guard removed.
         """
         ...
 
@@ -498,6 +507,7 @@ class Docker:
         ran: Callable[[], None] | None = None,
         deadline: datetime | None = None,
         clock: Callable[[], datetime] | None = None,
+        commit: Callable[[], str | None] | None = None,
     ) -> Outcome:
         timeout = prof.timeout_seconds if timeout is None else timeout
         check_isolation(isolation)
@@ -525,6 +535,9 @@ class Docker:
                     why, closed = "the engagement window ended before the tool started", True
                 else:
                     window_cut, timeout = cut < timeout, cut
+            if not why and commit is not None:
+                # The call's commit, after the last stop check: nothing it spends is written for a call stopped here.
+                why = commit()
             if not why:
                 cmd = container_argv(prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon)
                 started = time.monotonic()
