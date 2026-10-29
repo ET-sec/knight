@@ -487,3 +487,35 @@ def test_a_renewal_that_raises_out_of_the_renewer_revokes(home, monkeypatch):
         time.sleep(0.2)
         assert not r._thread.is_alive()
     assert "unexpected" in c.revoked_reason
+
+
+class _Ticks:
+    """A stop event for credential.Renewer on a fake monotonic clock: each wait moves the clock and is recorded."""
+
+    def __init__(self, clock: list[float], rounds: int) -> None:
+        self.clock, self.rounds, self.waits = clock, rounds, []
+
+    def wait(self, seconds: float) -> bool:
+        self.waits.append(seconds)
+        self.clock[0] += seconds
+        return len(self.waits) > self.rounds
+
+    def set(self) -> None:
+        pass
+
+
+def test_renewals_keep_a_fixed_rate_when_a_renewal_is_slow():
+    # The loop waited a whole interval after each renewal ended, so a renewal that took 30
+    # seconds pushed every later one 30 seconds back, and a proof's first due check could come after its bound.
+    clock = [1000.0]
+
+    class Slow:
+        def renew(self):
+            clock[0] += 30
+            return True
+
+    renewer = credential.Renewer(Slow(), monotonic=lambda: clock[0])  # type: ignore[arg-type]
+    ticks = _Ticks(clock, 3)
+    renewer._stop = ticks  # type: ignore[assignment]
+    renewer._loop()
+    assert ticks.waits == [60, 30, 30, 30]

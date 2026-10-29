@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import secrets
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -320,14 +321,21 @@ def refused_since(entries: list[dict[str, Any]], run_ids: set[str], seq: int) ->
 class Renewer:
     """Renews a credential on a timer until stopped or a renewal fails."""
 
-    def __init__(self, credential: RunCredential, every: timedelta = RENEW_EVERY) -> None:
+    def __init__(self, credential: RunCredential, every: timedelta = RENEW_EVERY, monotonic: Callable[[], float] = time.monotonic) -> None:
         self.credential = credential
         self.every = every
+        self._monotonic = monotonic
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
     def _loop(self) -> None:
-        while not self._stop.wait(self.every.total_seconds()):
+        # Renewals keep a fixed rate on the monotonic clock: a slow renewal does not push the next one later, since a
+        # proof's first due check must come within one renewal of its due time (decision 0014). One that ran past the
+        # next tick is followed at once.
+        every = self.every.total_seconds()
+        due = self._monotonic() + every
+        while not self._stop.wait(max(0.0, due - self._monotonic())):
+            due += every
             try:
                 renewed = self.credential.renew()
             except Exception as exc:  # noqa: BLE001 - renew retries what it can; nothing may end renewal in silence

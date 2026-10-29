@@ -653,7 +653,8 @@ class Prover:
 
         A validated negative (the record gone, for another scope or expired, as any resolver answers it) stops the run
         at once. A proof that held and cannot be checked now is unknown: it is asked again after each pause of
-        RETRY_SECONDS, inside this renewal, while the pause ends by decision 0014's bound, the last answer that held
+        RETRY_SECONDS, inside this renewal, while the pause and one more whole check (_check_budget) end by decision
+        0014's bound, the last answer that held
         plus `recheck_after` plus one renewal (RENEW_EVERY). The first renewal that finds a proof due comes inside that
         bound and the next one after it, so a proof still unknown after the last retry that fits goes stale here: the
         run credential is revoked with kills, every container of the engagement is killed, and this raises with the
@@ -681,7 +682,9 @@ class Prover:
         """Ask again after each pause that ends by the bound; the first answer that is not unknown decides, else it goes stale."""
         bound = self._stale_at(checked)
         for pause in RETRY_SECONDS:
-            if self._now() + timedelta(seconds=pause) > bound:
+            # The pause and the whole check after it must end by the bound, so a check of resolvers that never answer
+            # cannot carry the stop past it.
+            if self._now() + timedelta(seconds=pause) + self._check_budget() > bound:
                 break
             if self.wait(pause):
                 return None
@@ -689,6 +692,15 @@ class Prover:
             if after.get("unknown") is not True:
                 return after
         return self._give_up(scope, entry, checked)
+
+    def _check_budget(self) -> timedelta:
+        """The longest one check can take: each resolver asked in turn, each request ending by doh.DEADLINE_SECONDS."""
+        try:
+            count = len(self._resolver_list())
+        except (AuthorizationError, OSError, ValueError):
+            # The checks themselves fail on a broken setting; the budget still counts the fewest resolvers allowed.
+            count = MIN_RESOLVERS
+        return timedelta(seconds=doh.DEADLINE_SECONDS * max(count, MIN_RESOLVERS))
 
     def _give_up(self, scope: dict[str, Any], entry: str, checked: datetime) -> dict[str, Any] | None:
         """Mark a proof still unknown after its last retry stale and stop the run, unless an answer since then decided it.

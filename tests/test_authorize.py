@@ -689,7 +689,8 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
     # Both sides of decision 0014's bound, on the fake clock. Renewals come a minute after the last one ended, as
     # credential.Renewer runs them, `phase` seconds out of step with the last answer that held. The stop lands no later
     # than that answer plus recheck_after plus one renewal, and no earlier than the first due renewal, where a
-    # deleted record stops the same run. The retries at 5, 10 and 20 seconds run inside that renewal while they fit.
+    # deleted record stops the same run. The retries at 5, 10 and 20 seconds run inside that renewal while each, with
+    # one more whole check, fits.
     stops = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
     sc = letter()
@@ -714,7 +715,8 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
     first_due = next(t for t in ticks if t - held >= prover.recheck_after)
     expected, at = [], first_due
     for pause in (5, 10, 20):
-        if at + timedelta(seconds=pause) > bound:
+        # Each retry also keeps room for one whole check through both resolvers, though the checks here take no time.
+        if at + timedelta(seconds=pause + 2 * doh.DEADLINE_SECONDS) > bound:
             break
         expected.append(pause)
         at += timedelta(seconds=pause)
@@ -729,6 +731,43 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
     assert len(_kinds("proof_unknown")) == 1
     assert len(_kinds("authorization_check")) == 2 + len(waited)
 
+
+
+@pytest.mark.parametrize("phase", [0, 1, 20])
+def test_a_slow_outage_stops_running_work_by_the_bound(monkeypatch, phase):
+    # Each check of a blackholed resolver waits doh.DEADLINE_SECONDS before it fails, so a
+    # check through two resolvers takes 40 seconds. The clock moves by that much in each check here, and renewals tick
+    # at a fixed rate as credential.Renewer runs them. A retry runs only when its pause and one more such check fit by
+    # the bound, so the stop lands no later than the last holding answer plus recheck_after plus one renewal.
+    stops = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    down: set[str] = set()
+
+    def fetch(url, body, headers):
+        if url in down:
+            world.clock[0] += timedelta(seconds=doh.DEADLINE_SECONDS)
+            raise doh.DnsTransportError(f"{url} did not answer within {doh.DEADLINE_SECONDS} seconds")
+        return world.web(url, body, headers)
+
+    prover = authorize.Prover(fetch=fetch, now=lambda: world.clock[0], resolver_urls=[R1, R2], anchors=world.h.anchors())
+    prover.attach(sc, "app.example.test")
+    held = world.clock[0]
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    _fake_waits(world, prover, [])
+    down.update({R1, R2})
+    tick = held + timedelta(seconds=phase)
+    while cred.revoked_reason is None and tick - held < timedelta(hours=2):
+        tick += credential.RENEW_EVERY
+        world.clock[0] = max(world.clock[0], tick)
+        cred.renew()
+    bound = held + prover.recheck_after + credential.RENEW_EVERY
+    (stop,) = stops
+    assert stop <= bound, (stop - bound).total_seconds()
+    assert "proof_stale" in cred.revoked_reason
 
 
 def test_a_run_that_ends_during_the_last_retry_kills_and_revokes_nothing(monkeypatch):
@@ -750,7 +789,8 @@ def test_a_run_that_ends_during_the_last_retry_kills_and_revokes_nothing(monkeyp
     waited: list[float] = []
 
     def end_after_the_last_pause():
-        if len(waited) == 3:
+        # The last retry that fits with room for one whole check after it is the second, at 10 seconds.
+        if len(waited) == 2:
             ended.append(True)
             cred.end()
 
@@ -758,7 +798,7 @@ def test_a_run_that_ends_during_the_last_retry_kills_and_revokes_nothing(monkeyp
     outage.update({R1, R2})
     world.clock[0] += prover.recheck_after
     cred.renew()
-    assert waited == [5, 10, 20]
+    assert waited == [5, 10]
     assert stops == [] and cred.revoked_reason is None
     assert _kinds("authorization_revoked") == [] and _kinds("credential_revoke") == []
 
