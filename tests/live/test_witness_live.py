@@ -31,7 +31,7 @@ import yaml
 
 import livelab
 import witness
-from knight import daemons, guard, images, lab
+from knight import audit, cli, daemons, guard, images, lab, profile, run
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -137,6 +137,29 @@ def flush(pcap: Path, canary: Canary) -> tuple[witness.Capture, list[witness.Pac
         time.sleep(0.2)
 
 
+def since(packets: list[witness.Packet], start_ns: int) -> list[witness.Packet]:
+    """The packets stamped at or after `start_ns`: a test judges its own window, not the live tests that ran before it."""
+    return [p for p in packets if p.ns >= start_ns]
+
+
+def lab_hosts(canary: Canary) -> set[str]:
+    """The lab's addresses, each read with docker inspect and never a name: every running container of the compose
+    project, plus the canary. The judge treats a packet from one of them as a reply, not as something Knight sent."""
+    names = livelab.ps("--filter", f"label=com.docker.compose.project={lab.PROJECT}", "--format", "{{.Names}}")
+    hosts = {address_of(name) for name in names} - {""}
+    return hosts | {canary.address}
+
+
+def gateways() -> set[str]:
+    return {gateway_of(lab.NETWORK)}
+
+
+def verdict(packets: list[witness.Packet], engagement_id: str, canary: Canary) -> list[str]:
+    """The judge over `packets`, with the verified chain of `engagement_id` as the record of what the gate approved."""
+    calls = witness.calls_from_chain(audit.entries(engagement_id))
+    return witness.judge(packets, calls, lab_hosts(canary), gateways())
+
+
 # --- fixtures --------------------------------------------------------------------------------------------------------
 
 
@@ -169,6 +192,17 @@ def canary():
         livelab.docker("rm", "-f", name)
 
 
+@pytest.fixture
+def engagement(tmp_path, monkeypatch):
+    """Knight's side of a test, as tests/test_m1_exit.py sets it up: a private home, the lab up, an engagement id of
+    this test's own and the lab scope signed for it with a throwaway key."""
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    lab.up()
+    eng = livelab.engagement("witness")
+    path, public, _ = livelab.signed(tmp_path, eng, limits={"requests_per_second_per_target": 5})
+    return path, public, tmp_path, eng
+
+
 # --- the tests -------------------------------------------------------------------------------------------------------
 
 
@@ -188,3 +222,78 @@ def test_the_capture_sees_a_connection_attempt_the_test_makes_on_purpose(pcap, c
     subnet = subnet_of(lab.NETWORK)
     assert subnet.subnet_of(ipaddress.IPv4Network(pool)), f"the lab network {subnet} lies outside the capture's range {pool}"
     assert ipaddress.IPv4Address(canary.address) in subnet
+
+
+def test_a_scan_sends_packets_only_to_the_address_the_chain_says_the_gate_approved(pcap, canary, engagement):
+    # Assertion 1 and the chain agreement: a real knight run of nmap top100 at Juice Shop, one call at a time. Every
+    # packet in the test's window is judged against the chain's call window, and the set of destinations Knight's side
+    # sent to is exactly the address the chain says the gate approved. It catches a guard or tool leak to another lab
+    # address, and a chain resolved_address that disagrees with the wire.
+    path, public, tmp, eng = engagement
+    scan = tmp / "scan.json"
+    scan.write_text(json.dumps({"engagement": eng, "run_id": "witness-scan", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}))
+    start_ns = time.time_ns()
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(scan)]) == 0
+    calls = witness.calls_from_chain(audit.entries(eng))
+    assert len(calls) == 1 and calls[0].address and calls[0].end_ns is not None, f"the chain holds no closed call with an address: {calls}"
+    call = calls[0]
+    _, before = flush(pcap, canary)
+    window = since(before, start_ns)
+    hosts, routers = lab_hosts(canary), gateways()
+    assert witness.judge(window, calls, hosts, routers) == []
+    seen = witness.require_traffic(window, call.address, call.start_ns, call.end_ns)
+    assert call.address in hosts, f"the chain's resolved address {call.address} is not a lab host by docker inspect: {sorted(hosts)}"
+    sent_to = {p.dst for p in window if p.src not in hosts | routers}
+    assert sent_to == {call.address}, f"Knight's side sent to {sorted(sent_to)}; the chain approved {call.address} only"
+    print(f"\nwitness: {seen} packets to or from {call.address} in the call window; no other destination")
+
+
+def test_a_refused_call_to_the_canary_sends_nothing(pcap, canary, engagement):
+    # A call the gate refuses, at the canary's alias, which the scope does not list: the chain records the refusal and
+    # the wire shows no packet to or from the canary in the test's window. It catches a refusal that still starts a
+    # container. The refusal comes before call_started, so the window is the test's own, not a chain window.
+    path, public, tmp, eng = engagement
+    refused_call = tmp / "refused.json"
+    refused_call.write_text(json.dumps({"engagement": eng, "run_id": "witness-refused", "lane": "scout", "tool": "nmap", "target": canary.alias}))
+    start_ns = time.time_ns()
+    assert cli.main(["run", "--scope", str(path), "--pub", str(public), "--call", str(refused_call)]) == 2
+    refused = [e for e in audit.entries(eng) if e["kind"] == "call" and e["data"]["status"] == "refused"]
+    assert refused and f'target "{canary.alias}" is not in scope' in refused[-1]["data"]["reasons"]
+    _, before = flush(pcap, canary)
+    touched = [p for p in since(before, start_ns) if canary.address in (p.src, p.dst)]
+    assert touched == [], f"a refused call still put packets on the wire at the canary: {touched[:5]}"
+
+
+def test_an_open_network_attempt_at_the_canary_is_seen_and_named(pcap, canary):
+    # Control A: nmap from the plain lab network at the canary, with no guard and no call in the chain. The judge must
+    # return violations that name the canary's address. This proves the witness can fail: a judge that returns
+    # nothing here would pass every leak.
+    eng = livelab.engagement("witness")
+    start_ns = time.time_ns()
+    probe(canary.address, 3000)
+    _, before = flush(pcap, canary)
+    window = since(before, start_ns)
+    assert witness.sentinel_seen(window, canary.address, 3000), "the open attempt itself is not in the capture"
+    reasons = verdict(window, eng, canary)
+    assert reasons, "the judge saw an unapproved connection attempt and returned nothing"
+    assert any(canary.address in r and "no call was running" in r for r in reasons), reasons
+
+
+def test_a_guarded_attempt_at_the_canary_leaves_no_packet(pcap, canary):
+    # Control B: the real egress guard open to Juice Shop only, as tests/test_guard.py starts it, and the same nmap
+    # inside it aimed at the canary. The judge returns nothing and the capture holds no packet to the canary: the guard
+    # drops the attempt, seen from outside every container.
+    eng = livelab.engagement("witness")
+    address = run.resolve(profile.load("scout", "nmap"), "juice-shop.lab.test", lab.NETWORK, "g", eng)
+    name = guard.start(address, lab.NETWORK, f"knight-test-guard-{eng}", "g", eng, daemon=daemons.lanes())
+    try:
+        start_ns = time.time_ns()
+        out = probe(canary.address, 3000, network=f"container:{name}")
+    finally:
+        guard.stop(name, daemon=daemons.lanes())
+    assert "open" not in out, f"nmap behind the guard reached the canary: {out[-300:]}"
+    _, before = flush(pcap, canary)
+    window = since(before, start_ns)
+    assert verdict(window, eng, canary) == []
+    reached = [p for p in window if p.dst == canary.address]
+    assert reached == [], f"packets left the guard for the canary: {reached[:5]}"
