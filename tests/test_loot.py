@@ -40,6 +40,9 @@ DETECTED = [
     ('<a href="/account?token=KNIGHTCANARYTOKEN0010">x</a>', "url_secret", "KNIGHTCANARYTOKEN0010"),
     ("<form action='/login?sid=KNIGHTCANARYSESSION0011'>", "url_secret", "KNIGHTCANARYSESSION0011"),
     ("/login?user=alice&sid=KNIGHTCANARYSESSION0004&page=2", "url_secret", "KNIGHTCANARYSESSION0004"),
+    # HTML writes a link's query separator as `&amp;` or `&#38;`: the value after it is a query value, slash and all.
+    ('<a href="/x?a=1&amp;' + 'token=' + 'KNIGHTCANARY/TOKEN0018+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0018+=="),
+    ('<a href="/x?a=1&#38;' + 'token=' + 'KNIGHTCANARY/TOKEN0019+==">x</a>', "url_secret", "KNIGHTCANARY/TOKEN0019+=="),
     # The name and the value are joined at run time, so the file holds no `name=value` pair the secret scan reads as a key.
     ("/api?api_key=" + "KNIGHTCANARYAPIKEY0008", "url_secret", "KNIGHTCANARYAPIKEY0008"),
     ("/reset?password=" + "KNIGHTCANARYPASSWORD09", "url_secret", "KNIGHTCANARYPASSWORD09"),
