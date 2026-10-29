@@ -1,5 +1,6 @@
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -18,6 +19,7 @@ import dockercli
 import fakebackend
 from flushes import Flushes
 from knight import audit, cli, container, daemons, guard, run, scope
+from softauth import SoftAuthenticator
 
 ROOT = Path(__file__).resolve().parents[1]
 live = pytest.mark.skipif(
@@ -114,7 +116,8 @@ def test_engagement_ids_cannot_escape_the_directory(home, name):
 
 
 # --- An append verifies the chain's tail, and only a halt writes on one that does not ----------
-# Each test below failed before its fix. The two torn-line tests hold until slice 1.6 adds its narrow repair.
+# Each test below failed before its fix. The two torn-line tests stay as pins: append still refuses a torn tail, and
+# only the signed knight audit repair, a command outside append, cuts one.
 
 
 def test_append_refuses_a_chain_whose_last_entry_was_edited(chain):
@@ -458,9 +461,10 @@ def test_resume_needs_the_operators_key(home, keys, tmp_path, idle_daemons):
 
 
 def test_a_resume_that_cannot_be_recorded_leaves_the_engagement_halted(home, keys, tmp_path, idle_daemons, capsys):
-    # Slice 1.3: resume deleted the halt file before it wrote its chain entry, so a chain that took no entry left the
+    # Resume deleted the halt file before it wrote its chain entry, so a chain that took no entry left the
     # engagement running with no record of who lifted the halt. A chain that does not verify now refuses the resume
-    # (decision D14: the recovery is a new engagement id).
+    # (decision D14: the recovery is a new engagement id). A torn tail is cut only by the signed knight audit repair, a
+    # command outside append and resume; the resume itself still refuses it.
     lab = tmp_path / "lab.yaml"
     shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
     scope.sign(lab, keys[0])
@@ -781,9 +785,9 @@ def test_a_broken_chain_still_halts_on_the_configured_daemons(home, real_stop_co
 
 
 def test_a_halt_on_a_chain_with_a_torn_tail_still_kills_and_exits_1(home, real_stop_containers, monkeypatch, capsys):
-    # Decision D14 (holds until slice 1.6's repair): a halt writes on top of a last line that parses but
-    # does not verify, and records nothing on a torn one. It still kills, exits 1 and says why in the chain's words;
-    # it said only that json could not decode the line.
+    # Decision D14, kept as a pin, since knight audit repair is a signed command outside append and halt: a
+    # halt writes on top of a last line that parses but does not verify, and records nothing on a torn one. It still
+    # kills, exits 1 and says why in the chain's words; it said only that json could not decode the line.
     desktop, re = two_daemons(monkeypatch)
     here, there = desktop.place("lab-001", "scout"), re.place("lab-001", "re")
     started("knight-re", RE, "re-1")
@@ -1307,3 +1311,272 @@ def test_read_text_takes_a_shared_lock(tmp_path, monkeypatch):
     # Shared, and tried without blocking so the wait has a deadline.
     assert fcntl.LOCK_SH | fcntl.LOCK_NB in ops and not any(op & fcntl.LOCK_EX for op in ops)
     assert audit.read_text("other") is None
+
+
+# --- knight audit repair cuts a torn tail under a signed statement --------------------
+# Each test below failed before its change: nothing could cut a torn tail, so it refused every later write until a
+# new engagement id, and knight audit show raised JSONDecodeError on it.
+
+TORN = b'{"seq": 4, "kind": "ca'
+
+
+def tear(path, fragment=TORN):
+    with path.open("ab") as fh:
+        fh.write(fragment)
+    return path.read_bytes()
+
+
+def signed_lab(tmp_path, keys):
+    lab = tmp_path / "lab.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.sign(lab, keys[0])
+    return lab
+
+
+def enrolled_lab(tmp_path, keys, auth):
+    """The lab scope with one passkey approver, signed with the key file and the passkey."""
+    lab = tmp_path / "enrolled.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", lab)
+    scope.add_approver(lab, auth.approver("laptop"))
+    scope.sign(lab, keys[0], auth.signer())
+    return lab
+
+
+def repair_args(lab, keys, *extra):
+    return ["audit", "repair", "lab-001", "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def hand_chain(path, marks):
+    """A chain written by hand whose entry i carries "sync": "full" only when marks[i]; older writers wrote none."""
+    prev, lines = audit.GENESIS, []
+    for seq, marked in enumerate(marks):
+        entry = {"seq": seq, "time": "2026-10-28T00:00:00.000000Z", "engagement": "lab-001", "kind": "call", "prev": prev, "data": {"n": seq}}
+        if marked:
+            entry["sync"] = "full"
+        entry["hash"] = audit._digest(entry)
+        prev = entry["hash"]
+        lines.append(json.dumps(entry, sort_keys=True))
+    path.write_text("\n".join(lines) + "\n")
+
+
+def test_repair_cuts_a_torn_tail_signed_and_records_it(chain, keys, tmp_path, capsys):
+    lab = signed_lab(tmp_path, keys)
+    head = audit.entries("lab-001")[-1]
+    tear(chain)
+    assert cli.main(repair_args(lab, keys)) == 0
+    assert f"cut the torn tail of the audit chain of lab-001 after entry 3: {len(TORN)} bytes, signed with the key file" in capsys.readouterr().out
+    assert audit.verify(chain) == 5
+    entry = audit.entries("lab-001")[-1]
+    data = entry["data"]
+    assert entry["kind"] == "chain_repair" and entry["sync"] == "full" and entry["prev"] == head["hash"]
+    assert data["head"] == {"seq": 3, "hash": head["hash"]} and data["operator"] == "operator-1"
+    assert data["length"] == len(TORN) and data["sha256"] == hashlib.sha256(TORN).hexdigest()
+    assert data["signer"]["kind"] == "ed25519" and len(data["signer"]["signature_sha256"]) == 64 and "passkey" not in data
+    # The statement the operator signed names this engagement, the head the fragment hung from and the fragment.
+    scope._public_key(keys[1]).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    said = json.loads(data["statement"])
+    assert said["engagement"] == "lab-001" and said["repair"] == "torn_tail" and said["head"] == data["head"]
+    assert said["fragment"] == {"length": len(TORN), "sha256": hashlib.sha256(TORN).hexdigest()}
+    # The chain takes writes again.
+    audit.append("lab-001", "call", {"n": 5})
+    assert audit.verify(chain) == 6
+
+
+def test_repair_takes_a_chain_whose_older_entries_carry_no_marker(home, keys, tmp_path):
+    # A chain an older Knight began and this one writes on: every entry from the first marked one on is marked.
+    path = audit.chain_path("lab-001")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    hand_chain(path, [False, False, True, True])
+    tear(path)
+    entry = audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=scope.verify(signed_lab(tmp_path, keys), keys[1]))
+    assert entry["seq"] == 4 and audit.verify(path) == 5
+
+
+def _edited(chain, keys, tmp_path, monkeypatch):
+    lines = _lines(chain)
+    lines[1] = lines[1].replace('"n": 1', '"n": 9')
+    chain.write_text("\n".join(lines) + "\n")
+    return "the chain before its torn tail does not verify (entry 1 was changed after it was written)", None
+
+
+def _missing(chain, keys, tmp_path, monkeypatch):
+    lines = _lines(chain)
+    del lines[1]
+    chain.write_text("\n".join(lines) + "\n")
+    return "the chain before its torn tail does not verify (line 2 has seq 2, expected 1)", None
+
+
+def _parses(chain, keys, tmp_path, monkeypatch):
+    tear(chain, b'{"seq": 4}')
+    return "its last line parses as JSON though it has no newline", None
+
+
+def _unmarked(chain, keys, tmp_path, monkeypatch):
+    hand_chain(chain, [False] * 4)
+    return 'entry 3, the last before the torn tail, carries no "sync": "full"', None
+
+
+def _mixed(chain, keys, tmp_path, monkeypatch):
+    hand_chain(chain, [True, False, True, True])
+    return 'entry 1 carries no "sync": "full" though entry 0 before it does', None
+
+
+def _alone(chain, keys, tmp_path, monkeypatch):
+    chain.write_bytes(b"")
+    return "no entry before the torn tail", None
+
+
+def _changed(chain, keys, tmp_path, monkeypatch):
+    from knight import passkey
+
+    real, swapped = passkey.check_document, chain.read_bytes() + TORN.replace(b"ca", b"xx")
+
+    def swap(*args, **kwargs):
+        chain.write_bytes(swapped)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(passkey, "check_document", swap)
+    return "the torn tail changed while this repair was signed", swapped
+
+
+def _unsigned(chain, keys, tmp_path, monkeypatch):
+    scope.signature_path(tmp_path / "lab.yaml").unlink()
+    return "no readable signature", None
+
+
+def _wrong_key(chain, keys, tmp_path, monkeypatch):
+    other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
+    scope.generate_key(other_private, other_public)
+    return "the private key does not match the operator's public key", ("--key", str(other_private))
+
+
+REPAIR_REFUSALS = {
+    "an edited entry": _edited,
+    "a missing line": _missing,
+    "a fragment that parses": _parses,
+    "an unmarked tail": _unmarked,
+    "a mixed tail": _mixed,
+    "nothing before the fragment": _alone,
+    "a changed fragment": _changed,
+    "an unsigned scope": _unsigned,
+    "a wrong key": _wrong_key,
+}
+
+
+@pytest.mark.parametrize("case", REPAIR_REFUSALS)
+def test_repair_refuses(chain, keys, tmp_path, monkeypatch, capsys, case):
+    lab = signed_lab(tmp_path, keys)
+    said, extra = REPAIR_REFUSALS[case](chain, keys, tmp_path, monkeypatch)
+    if case != "a fragment that parses":
+        tear(chain)
+    before = chain.read_bytes()
+    args = repair_args(lab, keys)
+    if isinstance(extra, tuple):
+        args[args.index("--key") : args.index("--key") + 2] = extra
+    assert cli.main(args) == 2
+    assert said in capsys.readouterr().err
+    # Nothing is cut and nothing is written.
+    assert chain.read_bytes() == (extra if isinstance(extra, bytes) else before)
+
+
+def test_repair_with_pinned_approvers_and_only_the_key_file_is_refused(chain, keys, tmp_path, monkeypatch, capsys):
+    from knight import authenticator, passkey
+
+    lab = enrolled_lab(tmp_path, keys, SoftAuthenticator())
+    verified = scope.verify(lab, keys[1])
+    before = tear(chain)
+
+    def no_authenticator(method):
+        def sign(document, approvers, summary):
+            raise passkey.PasskeyError("no authenticator answered")
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(repair_args(lab, keys)) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main(repair_args(lab, keys, "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(audit.AuditError, match="needs a passkey signature from a listed approver to repair a torn chain tail"):
+        audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert chain.read_bytes() == before
+
+
+def test_a_repair_cannot_be_replayed_on_another_tail(chain, keys, tmp_path, monkeypatch, capsys):
+    from knight import authenticator
+
+    # The clock is held still, so the two statements differ only in the head and the fragment they name.
+    monkeypatch.setattr(audit, "_now", lambda: "2026-10-29T00:00:00.000000Z")
+    owner = SoftAuthenticator()
+    lab = enrolled_lab(tmp_path, keys, owner)
+    scope.verify(lab, keys[1])
+    made = []
+
+    def keep(method):
+        def sign(document, approvers, summary):
+            made.append(owner.signer()(document, approvers, summary))
+            return made[-1]
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", keep)
+    tear(chain)
+    assert cli.main(repair_args(lab, keys)) == 0
+    assert "signed with passkey laptop" in capsys.readouterr().out
+    (first,) = [e for e in audit.entries("lab-001") if e["kind"] == "chain_repair"]
+    # The signer is kept, the assertion never is: the chain holds its digest only.
+    assert first["data"]["signer"]["kind"] == "webauthn" and "passkey" not in first["data"] and "authenticator_data" not in json.dumps(first["data"])
+    # The same fragment torn again on a later head gets the first assertion back: it was made over the first head.
+    audit.append("lab-001", "call", {"n": 9})
+    before = tear(chain)
+    monkeypatch.setattr(authenticator, "signer", lambda method: lambda document, approvers, summary: made[0])
+    assert cli.main(repair_args(lab, keys)) == 2
+    assert "challenge does not match" in capsys.readouterr().err
+    assert chain.read_bytes() == before
+
+
+def test_a_crash_between_the_cut_and_the_record_leaves_a_chain_that_verifies(chain, keys, tmp_path, monkeypatch, capsys):
+    lab = signed_lab(tmp_path, keys)
+    before = chain.read_bytes()
+    tear(chain)
+
+    def crash(fd, line, length, folder):
+        raise OSError(errno.EIO, "the machine lost power")
+
+    real = audit._write_entry
+    monkeypatch.setattr(audit, "_write_entry", crash)
+    with pytest.raises(OSError, match="lost power"):
+        audit.repair("lab-001", "operator-1", keys[0], keys[1], verified_scope=scope.verify(lab, keys[1]))
+    monkeypatch.setattr(audit, "_write_entry", real)
+    # The cut landed and the record did not: the chain verifies, and the signed statement is all that was lost.
+    assert chain.read_bytes() == before and audit.verify(chain) == 4
+    # A second run finds no torn tail and says so; it makes up no record of a cut it did not make.
+    assert cli.main(repair_args(lab, keys)) == 2
+    assert "the audit chain of 'lab-001' has no torn tail" in capsys.readouterr().err
+    assert chain.read_bytes() == before
+    audit.append("lab-001", "call", {"n": 4})
+    assert audit.verify(chain) == 5
+
+
+def test_audit_show_reads_a_chain_with_a_torn_tail(chain, capsys):
+    tear(chain)
+    assert cli.main(["audit", "show", "lab-001"]) == 1
+    out, err = capsys.readouterr()
+    assert [line.split()[0] for line in out.splitlines()] == ["0", "1", "2", "3"]
+    assert f"the chain's last line, line 5, is cut short: {len(TORN)} bytes with no newline" in err
+    assert "knight audit repair" in err
+
+
+def test_a_scope_verify_on_a_torn_tail_records_nothing_and_refuses_a_record_it_needs(chain, keys, tmp_path):
+    # knight audit repair verifies its scope on the torn chain. The passkey settings record read the whole chain, so a
+    # scope with approvers was refused on the fragment before any repair could run. The record now reads the entries
+    # before an unterminated last line; a record it must write still meets append's refusal.
+    lab = enrolled_lab(tmp_path, keys, SoftAuthenticator())
+    before = tear(chain)
+    with pytest.raises(scope.ScopeError, match="is cut short"):
+        scope.verify(lab, keys[1])
+    assert chain.read_bytes() == before
+    chain.write_bytes(before[: -len(TORN)])
+    scope.verify(lab, keys[1])
+    before = tear(chain)
+    assert scope.verify(lab, keys[1])["engagement"] == "lab-001" and chain.read_bytes() == before

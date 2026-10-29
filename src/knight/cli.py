@@ -452,6 +452,22 @@ def _audit_acknowledge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_repair(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = audit.repair(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    data, signer = entry["data"], entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"cut the torn tail of the audit chain of {args.engagement} after entry {data['head']['seq']}: {data['length']} bytes, signed with {by}; recorded as entry {entry['seq']}")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 0
+
+
 def _audit_verify(args: argparse.Namespace) -> int:
     path = audit.chain_path(args.engagement)
     if not path.exists():
@@ -461,7 +477,8 @@ def _audit_verify(args: argparse.Namespace) -> int:
 
 
 def _audit_show(args: argparse.Namespace) -> int:
-    for e in audit.read(args.engagement):
+    whole, torn = audit.whole_lines(audit.read_text(args.engagement, errors="replace") or "")
+    for e in [json.loads(line) for line in whole.splitlines() if line.strip()]:
         d = e["data"]
         if e["kind"] == "call":
             what = f"{d.get('status', '')} {d.get('tool', '')} {d.get('target', '')}".strip()
@@ -477,6 +494,11 @@ def _audit_show(args: argparse.Namespace) -> int:
         print(f"{e['seq']:>4}  {e['time']}  {t(e['kind']):<15} {t(what)}")
         for reason in d.get("reasons") or []:
             print(f"{'':>6}- {t(reason)}")
+    if torn:
+        # A write that never finished: shown as what it is, never parsed. Only a signed repair cuts it.
+        n = len(whole.splitlines()) + 1
+        print(f"the chain's last line, line {n}, is cut short: {len(torn.encode('utf-8', 'replace'))} bytes with no newline; the chain takes no new entry until knight audit repair cuts it under a signed statement", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1062,6 +1084,14 @@ def build_parser() -> argparse.ArgumentParser:
     ack.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     ack.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     ack.set_defaults(func=_audit_acknowledge)
+    rep = audit_sub.add_parser("repair", help="cut a torn last line, a write that never finished, off the chain; needs the operator's key, and a passkey when the scope lists approvers")
+    rep.add_argument("engagement")
+    rep.add_argument("--scope", required=True)
+    rep.add_argument("--key", required=True, help="the operator's private key")
+    rep.add_argument("--pub", required=True, help="the operator's public key")
+    rep.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    rep.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    rep.set_defaults(func=_audit_repair)
 
     authz_cmd = sub.add_parser("authorize", help="the owner's proof of authorization: make a token, print the record the owner publishes, check it")
     authz_sub = authz_cmd.add_subparsers(dest="authorize_cmd", required=True)

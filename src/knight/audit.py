@@ -11,8 +11,9 @@ Every append verifies before it writes: one given a `check` verifies the
 whole chain, and one without verifies its tail (`_tail`: the last line ends
 in a newline, and its seq, its digest and its link to the line before hold).
 A chain whose tail does not verify takes no new entry but a halt's, which is
-written on top of a last line that parses and not at all on a torn one; the
-recovery is a new engagement id (LIMITATIONS.md). `entries` is the verified
+written on top of a last line that parses and not at all on a torn one. The
+recovery is a new engagement id (LIMITATIONS.md), except for a torn last line
+that `repair` may cut (below). `entries` is the verified
 read. `read` is unverified, for display and tests, and so is the halt's own
 read (`_sweep_entries`), so a broken chain never stops a kill. Every write
 and read waits at most LOCK_SECONDS for the chain's lock and then raises
@@ -31,6 +32,19 @@ version writes carries `"sync": "full"` inside the body its hash covers;
 an older entry has none and verifies as it did. Run records and evidence are
 flushed with their folders before the entry that names them is written
 (`paths.write_private`).
+
+Torn tail repair. A last line with no newline that does not parse is a write
+that never returned. When the chain before it verifies and its entries carry
+the `sync` marker (the last one, and every one from the first marked one),
+`knight audit repair` cuts it (`repair`): the operator signs a statement
+naming the entry the fragment hangs from and the fragment's length and
+SHA-256 hash, with a passkey beside the key file when the scope's
+`approval_signers` ask for one, as for a resume. The cut is flushed and a
+`chain_repair` entry records the statement, the signature and the signer.
+Nothing cuts a tail by itself: `append` and `halt` still refuse a torn one
+and record nothing. A last line that parses, an older chain with no marker
+and any other break are still refused, and their recovery is a new
+engagement id. A `chain_repair` entry makes plans made before it stale.
 
 Paused runs. An `injection_suspected` or `credential_revoke` entry pauses
 the run ids it names in every process (`paused`), until the operator signs
@@ -295,11 +309,16 @@ def append(
                 if not follow_broken_tail:
                     raise
                 prev, seq = _broken_tail(text, exc)
-        # "sync" sits in the hashed body, so the hash vouches that the entry was written with a full flush.
-        entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data, "sync": "full"}
-        entry["hash"] = _digest(entry)
+        entry = _entry(engagement, kind, data, prev, seq)
         # The first entry flushes the folder too, so a new chain keeps its name after a power loss.
         _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), length, path.parent if length == 0 else None)
+    return entry
+
+
+def _entry(engagement: str, kind: str, data: dict[str, Any], prev: str, seq: int) -> dict[str, Any]:
+    # "sync" sits in the hashed body, so the hash vouches that the entry was written with a full flush.
+    entry = {"seq": seq, "time": _now(), "engagement": engagement, "kind": kind, "prev": prev, "data": data, "sync": "full"}
+    entry["hash"] = _digest(entry)
     return entry
 
 
@@ -373,6 +392,12 @@ def entries(engagement: str) -> list[dict[str, Any]]:
     """The chain's entries, verified, read once under a shared lock; empty when no chain exists. Raises AuditError at the first break."""
     text = read_text(engagement)
     return [] if text is None else verified_entries(text)
+
+
+def whole_lines(text: str) -> tuple[str, str]:
+    """The chain's text split before an unterminated last line: (every line that ends in a newline, the rest)."""
+    cut = text.rfind("\n") + 1
+    return text[:cut], text[cut:]
 
 
 def read(engagement: str) -> list[dict[str, Any]]:
@@ -754,7 +779,7 @@ def resume(
     `resume` entry with its signer (never the assertion, only its digest), checked under the chain's write lock
     against a halt that landed meanwhile. Only then is the halt file removed, so a resume the chain cannot take leaves
     the engagement halted. A chain that does not verify refuses the resume; the recovery is a new engagement id
-    (LIMITATIONS.md).
+    (LIMITATIONS.md), or `knight audit repair` first when only the last line is torn.
     """
     from knight import passkey
     from knight.scope import _private_key, _public_key
@@ -766,7 +791,7 @@ def resume(
     try:
         chain = entries(engagement)
     except AuditError as exc:
-        raise AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); a halt is lifted only on a chain that verifies, so the recovery is a new engagement id") from exc
+        raise AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); a halt is lifted only on a chain that verifies, so the recovery is a new engagement id, or knight audit repair first when only the last line is torn") from exc
     halt_file = halt_path(engagement).read_bytes()
     lifts = _unlifted(chain)
     statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
@@ -927,3 +952,132 @@ def acknowledge(
         return None
 
     return append(engagement, ACKNOWLEDGED, {"run_id": run_id, "operator": operator, "pause_entry": named, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, same_pause)
+
+
+# --- the signed repair of a torn tail ----------------------------------
+
+REPAIRED = "chain_repair"
+
+
+def _torn_tail(engagement: str, data: bytes) -> tuple[int, dict[str, Any], bytes]:
+    """Where a torn tail starts, the entry it hangs from as its seq and hash, and the fragment; or AuditError saying why it may not be cut.
+
+    A tail may be cut only when the chain's last line has no newline and does not parse as JSON, the text before it
+    verifies in full, and the entries before it were written with the full flush and its rollback: the last one
+    carries `"sync": "full"`, and so does every entry from the first one that carries it. Such a fragment is
+    a write that never returned, so nothing read it as an entry.
+    """
+    if not data or data.endswith(b"\n"):
+        raise AuditError(f"the audit chain of {engagement!r} has no torn tail: its last line ends in a newline, so there is nothing to repair")
+    cut = data.rfind(b"\n") + 1
+    fragment = data[cut:]
+    try:
+        json.loads(fragment)
+    except (ValueError, RecursionError):
+        pass
+    else:
+        raise AuditError(f"the audit chain of {engagement!r} cannot be repaired: its last line parses as JSON though it has no newline, and a repair cuts only a fragment that never parsed; the recovery is a new engagement id")
+    try:
+        before = verified_entries(data[:cut].decode("utf-8"))
+    except (AuditError, UnicodeDecodeError) as exc:
+        raise AuditError(f"the audit chain of {engagement!r} cannot be repaired: the chain before its torn tail does not verify ({exc}); the recovery is a new engagement id") from exc
+    if not before:
+        raise AuditError(f"the audit chain of {engagement!r} cannot be repaired: there is no entry before the torn tail to show it was written with a full flush; the recovery is a new engagement id")
+    last = before[-1]
+    if last.get("sync") != "full":
+        raise AuditError(
+            f'the audit chain of {engagement!r} cannot be repaired: entry {last["seq"]}, the last before the torn tail, carries no "sync": "full", '
+            "so the fragment may come from a writer that did not roll back a failed write; the recovery is a new engagement id"
+        )
+    first = next(e for e in before if e.get("sync") == "full")
+    for e in before[first["seq"] :]:
+        if e.get("sync") != "full":
+            raise AuditError(
+                f'the audit chain of {engagement!r} cannot be repaired: entry {e["seq"]} carries no "sync": "full" though entry {first["seq"]} before it does, '
+                "so a writer without the full flush wrote to it; the recovery is a new engagement id"
+            )
+    return cut, {"seq": last["seq"], "hash": last["hash"]}, fragment
+
+
+def _chain_bytes(engagement: str) -> bytes | None:
+    """The chain's bytes, read under a shared lock; None if there is no chain."""
+    try:
+        fd = os.open(chain_path(engagement), os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as fh:
+        wait_lock(fh.fileno(), fcntl.LOCK_SH, LOCK_SECONDS, f"the audit chain of {engagement!r}")
+        return fh.read()
+
+
+def repair(
+    engagement: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """Cut a torn tail off the chain, signed as the scope's signer policy asks; return the `chain_repair` entry.
+
+    Never automatic and never part of `append`, which still refuses a torn tail, as `halt` does. The operator signs a
+    statement naming the entry the fragment hangs from and the fragment's length and SHA-256 hash; when the scope lists
+    passkey approvers `passkey_signer` is asked for an assertion over the same statement, and
+    `passkey.check_document` holds the pair to the scope's `approval_signers`, as for a resume. Then, under the
+    chain's write lock, the chain is read again and every condition of `_torn_tail` checked once more, with the head
+    and the fragment the statement names. Only then is the fragment cut and flushed, and the entry written with its
+    signer (never the assertion, only its digest). A crash between the cut and the entry leaves a chain that verifies
+    and no record of the cut; a second run finds no torn tail and records nothing. The passkey settings in force are
+    recorded after the entry, since the torn chain took no record before it.
+    """
+    from knight import passkey
+    from knight.scope import _private_key, _public_key
+
+    if verified_scope.get("engagement") != engagement:
+        raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    data = _chain_bytes(engagement)
+    if data is None:
+        raise AuditError(f"no audit chain for {engagement!r}")
+    _, head, fragment = _torn_tail(engagement, data)
+    length, sha256 = len(fragment), hashlib.sha256(fragment).hexdigest()
+    statement = json.dumps({"engagement": engagement, "repair": "torn_tail", "operator": operator, "head": head, "fragment": {"length": length, "sha256": sha256}, "time": _now()}, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise AuditError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"cut a torn tail of {length} bytes after audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to repair a torn chain tail")
+    except passkey.PasskeyError as exc:
+        raise AuditError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+    try:
+        fd = os.open(chain_path(engagement), os.O_RDWR | os.O_APPEND)
+    except FileNotFoundError:
+        raise AuditError(f"the audit chain of {engagement!r} was removed while this repair was signed") from None
+    with os.fdopen(fd, "r+b", buffering=0) as fh:
+        wait_lock(fh.fileno(), fcntl.LOCK_EX, LOCK_SECONDS, f"the audit chain of {engagement!r}")
+        cut, now_head, now_fragment = _torn_tail(engagement, fh.read())
+        if now_head != head:
+            raise AuditError(f"the audit chain of {engagement!r} changed while this repair was signed: the torn tail now follows entry {now_head['seq']}, not entry {head['seq']}; run knight audit repair again")
+        if len(now_fragment) != length or hashlib.sha256(now_fragment).hexdigest() != sha256:
+            raise AuditError(f"the torn tail changed while this repair was signed: it is now {len(now_fragment)} bytes, not the {length} the statement names; run knight audit repair again")
+        os.ftruncate(fh.fileno(), cut)
+        paths.flush(fh.fileno())
+        entry = _entry(
+            engagement,
+            REPAIRED,
+            {"operator": operator, "head": head, "length": length, "sha256": sha256, "statement": statement.decode(), "signature": signature.hex(), "signer": signer},
+            head["hash"],
+            head["seq"] + 1,
+        )
+        _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), cut, None)
+    passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    return entry

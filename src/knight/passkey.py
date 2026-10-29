@@ -725,7 +725,9 @@ def record_policy(engagement: str, current: Settings, force: bool = False) -> No
         return
     summary = current.summary()
     digest = digest_json(summary)
-    entries = audit.verified_entries(text) if text else []
+    # An unterminated last line is set aside for this read: it was never an entry, and a scope verify on a torn chain
+    # must reach `knight audit repair`. A record this needs still meets append's refusal of the torn tail.
+    entries = audit.verified_entries(audit.whole_lines(text)[0]) if text else []
     last = next((e for e in reversed(entries) if e["kind"] in ("passkey_policy", "passkey_policy_changed")), None)
     if last is not None and last["data"].get("sha256") == digest:
         return
@@ -824,7 +826,8 @@ def note_fresh(engagement: str, others: list[str]) -> None:
     from knight import audit
 
     text = audit.read_text(engagement)
-    if text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(text)):
+    # An unterminated last line is set aside, as in record_policy.
+    if text is not None and any(e["kind"] == "passkey_fresh_engagement" for e in audit.verified_entries(audit.whole_lines(text)[0])):
         return
     audit.append(engagement, "passkey_fresh_engagement", {"pinned_elsewhere": others})
     print(
