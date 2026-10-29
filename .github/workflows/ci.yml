@@ -137,11 +137,12 @@ jobs:
           echo "Docker address pool for this run: ${base}"
           echo "KNIGHT_WITNESS_RANGE=${base}" >> "$GITHUB_ENV"
       # The witness itself: one tcpdump on the runner host's own network namespace, outside every container and
-      # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any sees each
-      # container's own interface and survives the lab going down and up; -s 128 keeps headers and little payload;
-      # -U --nano writes every packet at once with nanosecond stamps, so a test can read the growing file; -Z root
-      # keeps the file root's, readable by the test user and writable by no one else. The filter is the lab range
-      # alone. The versions below read at a glance when the runner image changes.
+      # outside Knight's code (the runner user has sudo, so it is not out of reach of the CI user). -i any should see
+      # each container's own interface and survive the lab going down and up; the first lab run settles it (decision
+      # 0037, Consequences). -s 128 keeps headers and little payload; -U --nano writes every packet at once with
+      # nanosecond stamps, so a test can read the growing file; -Z root keeps the file root's, readable by the test
+      # user and writable by no one else. The filter is the lab range alone. The versions below read at a glance when
+      # the runner image changes.
       - name: Start the capture witness on the runner's own network namespace, outside every container
         run: |
           set -euo pipefail
