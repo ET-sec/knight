@@ -72,6 +72,9 @@ MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
 # scrub is idempotent and no value in the store is a fragment of the handle text.
 HANDLE_TEXT = re.compile(r"loot:|L-[0-9a-f]{12}")
+# The flag a parser sets on a row whose field it cut, set too when the scrub cuts that field: the ZAP parser's path. A
+# crawl page has no such flag for its path (its `truncated` is about the body), and graph._page refuses one over the cap.
+CUT_FLAG = {"path": "path_truncated"}
 # A placeholder or a handle as scrub writes it.
 WRITTEN = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
 
@@ -295,6 +298,9 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         new = copy.deepcopy(row)
         for field in fields:
             for container, key, text in _texts(new, field):
-                container[key] = _cap(fields[field], kind_only(field, text) if field in KIND_ONLY else secrets_found.sub(full, text))
+                grown = kind_only(field, text) if field in KIND_ONLY else secrets_found.sub(full, text)
+                container[key] = _cap(fields[field], grown)
+                if container[key] != grown and CUT_FLAG.get(field) in new:
+                    new[CUT_FLAG[field]] = True
         out.append(new)
     return out, len(found)

@@ -396,3 +396,22 @@ def test_a_placeholder_an_earlier_one_pushes_across_the_cap_leaves_no_piece_of_i
     text, count = scrubbed(evidence)
     assert count == 2 and "CANARY0" not in text and len(text) <= parse.MAX_FIELD
     no_cut_placeholder(text)
+
+
+def test_a_zap_path_the_scrub_cuts_back_to_the_url_cap_is_marked_truncated():
+    """A placeholder is longer than the value it stands for, so a path the parser kept whole can grow past MAX_URL; the finding must not call the cut path complete."""
+    tail = ";jsessionid=KNIGHTCANARY01"
+    path = "/" + "a" * (parse.MAX_URL - 2 - len(tail)) + tail
+    (alert,) = parse.zap_json_v1(report("http://juice-shop.lab.test:3000" + path, ""))
+    assert alert["path"] == path and alert["path_truncated"] is False
+    ((_, cut),) = _ids_of_plugin([alert], 3, "t1")
+    assert len(cut) <= parse.MAX_URL and "KNIGHTCANARY01" not in cut and cut.endswith(";jsessionid=")
+    (out,), _ = loot.scrub(ENGAGEMENT, "t1", "zap", [alert], loot.FIELDS["zap_json_v1"])
+    assert out["path_truncated"] is True and alert["path_truncated"] is False
+    call = {"target": "juice-shop.lab.test", "lane": "web", "tool": "zap", "profile": "baseline"}
+    source = {"run_id": "t1", "chain_seq": 3, "record": "x-zap-done.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64, "resolved_address": "172.18.0.2"}
+    assert findings.candidate(ENGAGEMENT, call, out, source)["location"]["path_truncated"] is True
+    # A path the placeholder still fits in keeps the parser's flag.
+    (alert,) = parse.zap_json_v1(report("http://juice-shop.lab.test:3000/" + path[40:], ""))
+    (out,), _ = loot.scrub(ENGAGEMENT, "t2", "zap", [alert], loot.FIELDS["zap_json_v1"])
+    assert out["path"].endswith(";jsessionid={loot:url_secret}") and out["path_truncated"] is False
