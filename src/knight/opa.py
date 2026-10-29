@@ -271,18 +271,26 @@ def install(source: Path | None = None) -> Verified:
         raise OpaError(f"{where} has SHA-256 {sha}, which is no OPA {VERSION} release asset for {platform_name()}; nothing was written")
     target = path()
     folder = target.parent
-    paths.private_dir(folder)
+    try:
+        paths.private_dir(folder)
+    except OSError as exc:
+        raise OpaError(f"cannot make {folder}: {exc.strerror or exc}; nothing was installed") from exc
     _check_folder(folder)
     tmp = folder / f".{target.name}.{secrets.token_hex(8)}"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-        os.chmod(tmp, 0o500)
-        problem = _version_problem(tmp)
-        if problem is not None:
-            raise OpaError(f"{where}: {problem.replace(str(tmp), 'the copy')}; nothing was installed")
-        os.replace(tmp, target)
+        # An OSError from the copy or the replace is a refusal that names the folder; the
+        # OpaError from the version check is not an OSError and passes through as it is.
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.chmod(tmp, 0o500)
+            problem = _version_problem(tmp)
+            if problem is not None:
+                raise OpaError(f"{where}: {problem.replace(str(tmp), 'the copy')}; nothing was installed")
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise OpaError(f"cannot install OPA in {folder}: {exc.strerror or exc}; nothing was installed") from exc
     finally:
         tmp.unlink(missing_ok=True)
     _checked.pop(str(target), None)

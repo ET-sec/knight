@@ -307,6 +307,20 @@ def test_knight_opa_install_from_a_file(home, monkeypatch, tmp_path, capsys):
     assert str(opa.path()) in out and hashlib.sha256(data).hexdigest() in out
 
 
+def test_an_install_the_file_system_refuses_is_a_refusal_without_a_traceback(home, monkeypatch, tmp_path, capsys):
+    # The target is a folder, so the final replace raises an OSError after the copy passed its checks.
+    data = script()
+    pin(monkeypatch, data)
+    source = tmp_path / "opa"
+    source.write_bytes(data)
+    (home / "bin").mkdir(parents=True, mode=0o700)
+    opa.path().mkdir(mode=0o700)
+    assert cli.main(["opa", "install", "--from", str(source)]) == 2
+    err = capsys.readouterr().err
+    assert "nothing was installed" in err and str(home / "bin") in err and "Traceback" not in err
+    assert opa.path().is_dir() and [p.name for p in (home / "bin").iterdir()] == [opa.path().name]
+
+
 @opabin.needs_opa
 def test_the_session_binary_is_a_release_binary_of_the_pinned_version():
     found = opa.verified()
