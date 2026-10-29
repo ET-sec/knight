@@ -210,12 +210,17 @@ def test_a_pcapng_file_is_refused_by_name():
 
 
 def test_a_cut_final_record_is_refused_unless_the_capture_is_live():
-    whole = pcap([at(1, eth(ipv4(KNIGHT, JUICE))), at(2, eth(ipv4(KNIGHT, JUICE)))])
-    cut = whole[:-5]
-    with pytest.raises(witness.CaptureError, match="record 2"):
-        witness.read_capture(cut)
-    read = witness.read_capture(cut, live=True)
-    assert len(read.packets) == 1 and read.truncated_tail is True
+    last_frame = eth(ipv4(KNIGHT, JUICE))
+    whole = pcap([at(1, eth(ipv4(KNIGHT, JUICE))), at(2, last_frame)])
+    # Two shapes of cut: the file ends inside the last frame, and the file ends inside the last 16 byte record header
+    # (9 bytes of it present), which a reader that checked only the frame would take as a whole file.
+    cut_frame = whole[:-5]
+    cut_head = whole[:len(whole) - len(last_frame) - 7]
+    for cut in (cut_frame, cut_head):
+        with pytest.raises(witness.CaptureError, match="record 2"):
+            witness.read_capture(cut)
+        read = witness.read_capture(cut, live=True)
+        assert len(read.packets) == 1 and read.truncated_tail is True
     assert witness.read_capture(whole).truncated_tail is False
 
 
