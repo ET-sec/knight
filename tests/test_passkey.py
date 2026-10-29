@@ -489,8 +489,8 @@ def test_settings_read_the_mode(tmp_path, monkeypatch, text, want):
         ("[passkeys]\nrequired = 1\n", "true or false"),
         ("[passkeys]\nsomething = true\n", "true or false"),
         ("passkeys = 3\n", "true or false"),
-        ("[passkeys]\nallow_synced = true\n", "only in the administrator's file"),
-        ('mode = "enterprise"\n[passkeys]\nallow_key_file = true\n', "only in the administrator's file"),
+        ("[passkeys]\nallow_synced = true\n", "only the administrator's file"),
+        ('mode = "enterprise"\n[passkeys]\nallow_key_file = true\n', "only the administrator's file"),
         ("[passkeys]\napprovers = []\n", "true or false"),
     ],
 )
@@ -975,7 +975,11 @@ def test_a_solo_or_team_administrator_file_sets_a_floor(admin, tmp_path, monkeyp
     _toml(tmp_path / "home", monkeypatch, 'mode = "enterprise"\n[passkeys]\ndevice_bound = true\n')
     assert passkey.settings() == passkey.Settings("team", required=True, device_bound=True, admin=True)
     admin.write_text('mode = "team"\n[passkeys]\nallow_synced = true\n')
-    with pytest.raises(passkey.PasskeyError, match="relax enterprise mode"):
+    with pytest.raises(passkey.PasskeyError, match="belong to the enterprise design, which is not built; solo has no setting that relaxes"):
+        passkey.settings()
+    # The administrator who follows older docs and puts the flag in a solo file is told solo cannot relax, not to set enterprise.
+    admin.write_text('mode = "solo"\n[passkeys]\nallow_key_file = true\n')
+    with pytest.raises(passkey.PasskeyError, match="solo has no setting that relaxes"):
         passkey.settings()
 
 

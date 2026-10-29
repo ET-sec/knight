@@ -635,7 +635,7 @@ def _table(path: Path, doc: dict[str, Any], admin: bool) -> tuple[str, dict[str,
     if "approvers" in table and (not isinstance(table["approvers"], list) or not all(isinstance(c, str) and c for c in table["approvers"])):
         raise PasskeyError(f"{path}: [passkeys] approvers is a list of credential IDs")
     if (table.get("allow_synced") or table.get("allow_key_file")) and not (admin and mode == "enterprise"):
-        raise PasskeyError(f"{path}: allow_synced and allow_key_file relax enterprise mode, and only in the administrator's file {admin_path()}")
+        raise PasskeyError(f"{path}: allow_synced and allow_key_file belong to the enterprise design, which is not built; solo has no setting that relaxes the passkey rules, and in that design only the administrator's file {admin_path()} sets them")
     return mode, table
 
 
@@ -646,7 +646,9 @@ def settings() -> Settings:
     operator's `$KNIGHT_HOME/knight.toml` changes that, and only it may relax
     enterprise rules or list the allowed approvers. Without it, the operator's
     file sets the mode and may only tighten. No file at all means solo with
-    no passkey requirement.
+    no passkey requirement. Only solo is built (knight.mode.BUILT), so the
+    enterprise and team branches below run only under the
+    `unbuilt_editions_allowed` test fixture until those editions are built.
     """
     path = admin_path()
     admin_doc = _read_toml(path)
@@ -669,7 +671,7 @@ def settings() -> Settings:
     user_doc = _read_toml(user_path) or {}
     user_mode, user_table = _table(user_path, user_doc, admin=False)
     if admin_doc is not None:
-        # A solo or team administrator file sets the mode and its floor; the operator may only tighten it.
+        # A solo administrator file sets the mode and its floor; the operator may only tighten it.
         return Settings(
             mode,
             required=table.get("required", False) or user_table.get("required", False),
