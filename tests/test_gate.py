@@ -203,10 +203,14 @@ def test_the_gate_is_asked_with_a_ten_second_limit(monkeypatch):
     # Slice 1.6: a call waited up to 30 seconds for the gate, and as long again for the health question. Both now
     # get ASK_SECONDS, ten, so a gate that hangs refuses the call within twenty.
     limits = []
+    real_run = subprocess.run
 
     def fake_run(argv, **kwargs):
+        if argv[0] != "/nonexistent/opa":
+            # The tracked check runs git before OPA is asked; only the OPA runs are faked.
+            return real_run(argv, **kwargs)
         limits.append(kwargs.get("timeout"))
-        return gate.subprocess.CompletedProcess(argv, 1, "", "opa: cannot load the policy")
+        return subprocess.CompletedProcess(argv, 1, "", "opa: cannot load the policy")
 
     monkeypatch.setattr(opa, "argv", lambda *a: ["/nonexistent/opa", *a])
     monkeypatch.setattr(gate.subprocess, "run", fake_run)
