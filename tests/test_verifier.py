@@ -12,7 +12,7 @@ import subprocess
 
 from opabin import needs_opa
 
-from knight import audit, cli, decision, findings, gate, run
+from knight import audit, cli, decision, findings, gate, run, verifier
 from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
 
 ENGAGEMENT = "lab-001"
@@ -163,6 +163,34 @@ def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_d
     assert verify(verified, *one) == 3
     inconclusive("halted", None)
     assert len(verdicts()) == 3 and {e["kind"] for e in verdicts()} == {"finding_replay_inconclusive"}
+
+
+@needs_opa
+def test_a_scan_that_lands_between_a_replay_and_its_verdict_writes_no_verdict(verified, home, docker, monkeypatch, capsys):
+    # A baseline that finishes in another shell after the replay calls and before their verdicts reports the findings
+    # again. The reader refuses a verdict judged on a replay older than a report of its finding, so none is written,
+    # every finding stays a candidate the next knight verify replays, and the listing keeps working.
+    scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    real, late = verifier._judge_group, []
+
+    def scan_first(*args, **kwargs):
+        if not late:
+            late.append(run.execute(dict(ZAP_SCAN, run_id="z2"), verified[0], verified[2]))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(verifier, "_judge_group", scan_first)
+    capsys.readouterr()
+    assert verify(verified, "--workers", "1") == 1
+    assert late[0].status == "done"
+    assert verdicts() == []
+    out = capsys.readouterr().out
+    assert "0 reproduced, 0 not reproduced, 0 inconclusive, 10 unrecorded" in out
+    scan_seq = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["run_id"] == "z2"][0]["seq"]
+    assert f"was reported again by audit entry {scan_seq}" in out
+    after = findings.collect(ENGAGEMENT)
+    assert {f["status"] for f in after} == {"candidate"} and {len(f["sources"]) for f in after} == {2}
+    assert findings.lifecycle(ENGAGEMENT) and cli.main(["findings", ENGAGEMENT]) == 0
 
 
 @needs_opa

@@ -170,9 +170,24 @@ def test_a_replay_older_than_the_finding_cannot_speak_for_it(home):
     rep = replay(f, "10038-positive.jsonl")
     scan()
     assert csp_at_root()["id"] == f["id"]
-    verdict("finding_replayed", f, rep)
-    with pytest.raises(findings.FindingError, match="not later than"):
-        findings.collect(ENGAGEMENT)
+    v = verdict("finding_replayed", f, rep)
+    # The verdict is listed and moves nothing: the finding stays a candidate the next knight verify replays.
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and got["reproduce"] == {} and got["verification"] is None
+    assert v["seq"] in [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]]
+
+
+@pytest.mark.parametrize("kind", ["finding_dropped", "finding_replay_inconclusive"])
+def test_a_verdict_on_a_replay_a_later_scan_overtook_moves_nothing(home, kind):
+    # Another shell's baseline reports the finding again between the replay call and its verdict.
+    scan()
+    f = csp_at_root()
+    rep = replay(f, "10038-negative.jsonl" if kind == "finding_dropped" else "mixed.jsonl")
+    scan("z2")
+    v = verdict(kind, f, rep)
+    got = by_id(f["id"])
+    assert got["status"] == "candidate" and len(got["sources"]) == 2 and got["verification"] is None
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [rep["seq"], v["seq"]]
 
 
 def test_a_verdict_the_judge_does_not_repeat_stops_the_listing(home):

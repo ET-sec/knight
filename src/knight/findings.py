@@ -16,9 +16,13 @@ from the first verdict that moved a finding, and before it accepts any
 verdict it checks it: the replay entry is a finished replay call the chain
 vouches for, of this finding's request, later than every source the finding
 had when the verdict was written, and the replies in its record give the
-same verdict when the judge (verify/web.py) runs again. A verdict that fails
-any check stops the listing, as a record that no longer matches its hash
-does, so nothing built on `collect` shows a state the chain does not prove.
+same verdict when the judge (verify/web.py) runs again. A verdict judged on
+a replay older than a source the finding already had is listed and moves
+nothing, so the finding stays a candidate for the next replay; `knight
+verify` checks the same order before it appends (`reported_after`). A
+verdict that fails any other check stops the listing, as a record that no
+longer matches its hash does, so nothing built on `collect` shows a state
+the chain does not prove.
 A dropped finding a later scan reports again stays dropped and gains the
 source. `lifecycle` lists the entries that named each finding, from the
 same read.
@@ -343,7 +347,9 @@ def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, t
     """The reproduce and verification blocks a verdict entry gives once it holds; FindingError says why it does not.
 
     None for an inconclusive verdict on a call that did not finish, which
-    has no replies to judge again and moves nothing.
+    has no replies to judge again, and for a verdict judged on a replay older
+    than a source the finding had when the verdict was written, which speaks
+    for an earlier state of the target. Both move nothing.
     """
     seq, kind, data = entry["seq"], entry["kind"], entry["data"]
     where = f"audit entry {seq}, a {kind} verdict for finding {f['id']},"
@@ -386,7 +392,8 @@ def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, t
     # Sources reported after the verdict are a later scan seeing the finding again; they do not unsettle the verdict.
     earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
     if earlier and ref <= max(earlier):
-        raise FindingError(f"{where} cites replay entry {ref}, which is not later than entry {max(earlier)} that reported the finding")
+        # A scan that reported the finding after its replay ran: the verdict is stale, not forged, and moves nothing.
+        return None
     responses = body.get("responses")
     if not isinstance(responses, list) or any(isinstance(r, dict) and r.get("request_sha256") not in (None, sha256) for r in responses):
         raise FindingError(f"{where} cites replay entry {ref}, whose record holds no replies to this finding's request")
@@ -397,6 +404,31 @@ def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, t
                  "run_id": cdata["run_id"], "chain_seq": ref, "evidence_sha256": evidence}
     verification = {"result": got.result, "by": dict(VERIFIER), "time": entry["time"], "chain_seq": seq, "evidence_sha256": evidence, "reason": got.reason}
     return reproduce, verification
+
+
+def reported_after(f: dict[str, Any], ref: int, entries: list[dict[str, Any]]) -> int | None:
+    """The first finished call after replay entry `ref` that could have reported finding `f` again, or None.
+
+    A call of a tool whose alerts become findings (ALERT_PARSERS), on the
+    finding's target, may add a source the replay is older than, and a
+    verdict judged on that replay then moves nothing when it is read. It is
+    read from chain entries alone, so `knight verify` can check it under the
+    append lock and write no such verdict. A target that does not read as one
+    counts as the finding's.
+    """
+    for e in entries:
+        d, seq = e.get("data"), e.get("seq")
+        if e.get("kind") != "call" or not isinstance(d, dict) or type(seq) is not int or seq <= ref:
+            continue
+        if d.get("status") != "done" or d.get("tool") not in ALERT_PARSERS:
+            continue
+        try:
+            same = records.canonical_target(str(d.get("target"))) == f["target"]
+        except records.RecordError:
+            same = True
+        if same:
+            return seq
+    return None
 
 
 def host_header(host: str, scheme: str, port: int) -> str:

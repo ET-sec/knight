@@ -20,8 +20,11 @@ The steps, in order:
    judge every finding of its group on the call's replies (verify.web.judge),
    and append one verdict entry per finding: `finding_replayed`,
    `finding_dropped` or `finding_replay_inconclusive`. The append's check
-   refuses a verdict for a finding a verdict already moved, and one whose
-   replay entry is not in the chain.
+   refuses a verdict for a finding a verdict already moved, one whose replay
+   entry is not in the chain or is a replay of another request, and one
+   judged on a finished replay that a later scan call on the finding's target
+   overtook (findings.reported_after), which the reader would not accept;
+   that finding is reported unrecorded and stays a candidate.
 
 A call that comes back refused, failed or halted gives each finding of its
 group an inconclusive verdict naming the call's reasons and its `failure`
@@ -205,7 +208,8 @@ def _failure_class(data: dict[str, Any], result: Any) -> str | None:
 
 
 def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, verdict: web.Verdict, extra: dict[str, Any]) -> Outcome:
-    """Append one verdict entry, under a check that no verdict moved the finding first and that its replay entry is in the chain."""
+    """Append one verdict entry, under a check that no verdict moved the finding first, that its replay entry is in the chain
+    and replays this finding's request, and that no scan reported the finding again after a finished replay."""
     loc, fid = f["location"], f["id"]
     header = findings.host_header(loc["host"], loc["scheme"], loc["port"])
     _bytes, sha256 = findings.request_bytes(loc["method"], loc["path"], header)
@@ -233,9 +237,20 @@ def _append(engagement: str, f: dict[str, Any], call: dict[str, Any] | None, ver
             d = e.get("data")
             if e.get("kind") in MOVES and isinstance(d, dict) and d.get("finding") == fid:
                 return f"finding {fid} was already moved by audit entry {e['seq']}, so no second verdict is written"
-        if ref is not None and not any(e.get("seq") == ref and e.get("kind") == "call" and isinstance(e.get("data"), dict)
-                                       and e["data"].get("record") == cdata.get("record") for e in entries):
+        if ref is None:
+            return None
+        named = [e for e in entries if e.get("seq") == ref and e.get("kind") == "call" and isinstance(e.get("data"), dict)
+                 and e["data"].get("record") == cdata.get("record")]
+        if not named:
             return f"replay entry {ref} for finding {fid} is not in the audit chain, so no verdict is written"
+        replay_of = named[0]["data"].get("replay_of")
+        if not isinstance(replay_of, dict) or replay_of.get("request_sha256") != sha256:
+            return f"replay entry {ref} is a replay of another request than finding {fid}'s, so no verdict is written"
+        # The reader takes a verdict on a finished replay only when no source of the finding is newer than the replay.
+        later = findings.reported_after(f, ref, entries) if cdata.get("status") == "done" else None
+        if later is not None:
+            return (f"finding {fid} was reported again by audit entry {later}, after its replay entry {ref}, so no verdict is written "
+                    "on that replay; it stays a candidate for the next knight verify")
         return None
 
     try:
