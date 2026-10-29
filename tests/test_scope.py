@@ -1,7 +1,10 @@
 import json
+import os
 import shutil
+import subprocess
 from pathlib import Path
 
+import gitrepo
 import pytest
 import yaml
 
@@ -100,6 +103,90 @@ def test_gate_refuses_with_reasons(lab, keys):
     assert not decision.allow
     assert 'target "example.com" is not in scope' in decision.reasons
     assert "scope signature has not been verified" not in decision.reasons
+
+
+# --- the gate loads only the named, tracked rule files, and OPA gets an empty environment ----
+# Each test below failed before its fix.
+
+REPO = Path(__file__).resolve().parents[1]
+ALLOWED = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+REFUSED = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "metasploit", "target": "example.com"}
+# A rule file planted beside the catalog: in the gate's package, it says allow to every call.
+PLANTED = "package knight.gate\n\nimport rego.v1\n\nallow if true\n"
+
+
+def gate_tree(root, git=True, tracked=("policy/gate.rego", "catalog/tools.yaml", "scripts/tracked.py")):
+    """A copy of the gate, the catalog and scripts/tracked.py under `root`; with `git`, a repository tracking `tracked`."""
+    for rel in ("policy/gate.rego", "catalog/tools.yaml", "scripts/tracked.py"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / rel, root / rel)
+    if git:
+        gitrepo.init(root)
+        gitrepo.stage(root, *tracked)
+    return root
+
+
+def opa_the_old_way(root, call, verified):
+    """The gate's answer with the whole catalog folder loaded, as gate.ask ran OPA before rule files were named."""
+    (root.parent / "scope.json").write_text(json.dumps({"scope": verified}))
+    (root.parent / "input.json").write_text(json.dumps(call))
+    proc = subprocess.run(
+        [shutil.which("opa"), "eval", "--format", "json", "-d", str(root / "policy" / "gate.rego"), "-d", str(root / "catalog"),
+         "-d", str(root.parent / "scope.json"), "-i", str(root.parent / "input.json"), "data.knight.gate"],
+        capture_output=True, text=True, timeout=30, check=True)
+    return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
+
+
+@needs_opa
+@pytest.mark.parametrize("call", [REFUSED, ALLOWED], ids=["refused", "allowed"])
+def test_an_untracked_rule_file_in_the_catalog_folder_never_changes_the_decision(lab, keys, tmp_path, call):
+    # gate.ask loaded the whole catalog folder, so one planted rule file in the gate's package turned every refusal
+    # into an allow. The gate now loads only the named rule files, each of which git must track.
+    scope.sign(lab, keys[0])
+    verified = scope.verify(lab, keys[1])
+    root = gate_tree(tmp_path / "repo")
+    before = gate.ask(call, verified, root=root)
+    assert before.allow is (call is ALLOWED)
+    (root / "catalog" / "zz.rego").write_text(PLANTED)
+    # Loaded the old way, the planted file decides: a refused call is allowed.
+    assert opa_the_old_way(root, call, verified)["allow"] is True
+    assert gate.ask(call, verified, root=root) == before
+
+
+@needs_opa
+def test_a_rule_file_git_does_not_track_is_refused_by_name(lab, keys, tmp_path):
+    scope.sign(lab, keys[0])
+    root = gate_tree(tmp_path / "repo", tracked=("policy/gate.rego", "scripts/tracked.py"))
+    decision = gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and "catalog/tools.yaml" in decision.reasons[0]
+    assert "not a file git tracks" in decision.reasons[0]
+
+
+@needs_opa
+def test_a_gate_root_git_cannot_list_is_refused(lab, keys, tmp_path):
+    scope.sign(lab, keys[0])
+    root = gate_tree(tmp_path / "plain", git=False)
+    decision = gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and decision.reasons[0].startswith("gate error: ")
+    assert "policy/gate.rego" in decision.reasons[0] and "catalog/tools.yaml" in decision.reasons[0]
+
+
+def test_opa_runs_with_an_empty_environment(tmp_path, monkeypatch):
+    # OPA inherited the whole process environment, which a policy can read through opa.runtime().
+    seen = tmp_path / "seen.txt"
+    fake = tmp_path / "bin" / "opa"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\n/usr/bin/env > '{seen}'\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("KNIGHT_TEST_MARKER", "planted-value")
+    decision = gate.ask(ALLOWED, {})
+    assert not decision.allow
+    names = {line.split("=", 1)[0] for line in seen.read_text().splitlines()}
+    assert "KNIGHT_TEST_MARKER" not in names and "PATH" not in names
+    assert "planted-value" not in seen.read_text()
 
 
 @needs_opa

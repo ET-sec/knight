@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 import dockerinfo
+import gitrepo
 from knight import audit, cli, credential, daemons, dispatch, doctor, gate, graph, osint, osint_parse, parse, profile, run, scope
 from knight.schema import check_scope
 
@@ -1477,6 +1478,11 @@ def crtsh_with_effect(tmp_path, monkeypatch):
     data = yaml.safe_load(cat.read_text())
     data["catalog"]["tools"]["crtsh"]["never_auto"] = ["credential_use"]
     cat.write_text(yaml.safe_dump(data))
+    # The gate loads its rule files only from a root where git tracks them.
+    (root / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "tracked.py", root / "scripts" / "tracked.py")
+    gitrepo.init(root)
+    gitrepo.stage(root, *gate.RULE_FILES, "scripts/tracked.py")
     # Only gate.ask reads the patched root; every other module imported repo_root by name and keeps the real catalog.
     monkeypatch.setattr(osint.gate, "repo_root", lambda: root)
 

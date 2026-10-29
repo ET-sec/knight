@@ -1,6 +1,7 @@
 import copy
 import shutil
 
+import gitrepo
 import pytest
 
 from knight import cli, gate, plan, scope
@@ -82,6 +83,11 @@ def lab_with_effect(tmp_path, monkeypatch):
     data = yaml.safe_load(cat.read_text())
     data["catalog"]["tools"]["naabu"]["never_auto"] = ["data_change"]
     cat.write_text(yaml.safe_dump(data))
+    # The gate loads its rule files only from a root where git tracks them.
+    (root / "scripts").mkdir()
+    shutil.copy(repo / "scripts" / "tracked.py", root / "scripts" / "tracked.py")
+    gitrepo.init(root)
+    gitrepo.stage(root, *gate.RULE_FILES, "scripts/tracked.py")
     monkeypatch.setattr(gate, "repo_root", lambda: root)
 
 
