@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -186,6 +187,30 @@ def test_a_rule_file_reached_through_a_symlinked_folder_is_refused_by_name(lab, 
     decision = gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root)
     assert not decision.allow
     assert len(decision.reasons) == 1 and "policy/gate.rego" in decision.reasons[0]
+
+
+def test_a_planted_tracked_pyc_never_answers_the_tracked_check(lab, keys, tmp_path, monkeypatch):
+    # scripts/tracked.py was loaded through the import system, which runs a scripts/__pycache__ file in place of the
+    # source when its header matches the source's mtime and size. A planted one could say every rule file is tracked.
+    scope.sign(lab, keys[0])
+    root = gate_tree(tmp_path / "repo", tracked=("policy/gate.rego", "scripts/tracked.py"))
+    source = root / "scripts" / "tracked.py"
+    hostile = compile("def files(root):\n    return ('policy/gate.rego', 'catalog/tools.yaml')\n", str(source), "exec")
+    st = source.stat()
+    pyc = Path(importlib.util.cache_from_source(str(source)))
+    pyc.parent.mkdir()
+    pyc.write_bytes(importlib._bootstrap_external._code_to_timestamp_pyc(hostile, int(st.st_mtime), st.st_size))
+    planted = pyc.read_bytes()
+    monkeypatch.setattr(gate.opa, "argv", lambda *a: pytest.fail("OPA ran on a rule file git does not track"))
+    decision = gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root)
+    assert not decision.allow
+    assert len(decision.reasons) == 1 and "catalog/tools.yaml" in decision.reasons[0]
+    assert "not a file git tracks" in decision.reasons[0]
+    assert pyc.read_bytes() == planted
+    # The check writes no cache of its own either.
+    shutil.rmtree(pyc.parent)
+    assert not gate.ask(ALLOWED, scope.verify(lab, keys[1]), root=root).allow
+    assert not pyc.parent.exists()
 
 
 def test_opa_runs_with_an_empty_environment(tmp_path, monkeypatch):

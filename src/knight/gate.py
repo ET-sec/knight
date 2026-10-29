@@ -8,11 +8,13 @@ never one found on PATH.
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import ipaddress
 import json
 import subprocess
 import tempfile
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,16 +79,26 @@ def _installed_bundle(root: Path) -> bool:
     return root.resolve() == bundled and not bundled.is_symlink() and repo_root() == bundled
 
 
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Compiles the file from its source bytes on every load, so no `__pycache__` file is ever read or written."""
+
+    def get_code(self, fullname: str) -> types.CodeType:
+        return self.source_to_code(self.get_data(self.path), self.path)
+
+
 def _untracked(root: Path) -> str | None:
     """Why the gate may not load its rule files from `root`, or None when git tracks every one of them.
 
     `src/knight` cannot import `scripts/` as a package, so this loads `<root>/scripts/tracked.py` from its file path.
-    The checkout that holds the rules checks itself with its own copy, and running that copy trusts nothing that
-    loading its `policy/gate.rego` does not already trust.
+    The checkout that holds the rules checks itself with its own copy, compiled from that file's source bytes: a
+    planted `scripts/__pycache__` file whose header matches the source is never run, so the check reads no file
+    beyond the copy's source, which sits in the same checkout as `policy/gate.rego`.
     """
     named = ", ".join(RULE_FILES)
+    path = root / "scripts" / "tracked.py"
     try:
-        spec = importlib.util.spec_from_file_location("knight_gate_tracked", root / "scripts" / "tracked.py")
+        spec = importlib.util.spec_from_file_location(
+            "knight_gate_tracked", path, loader=_SourceOnlyLoader("knight_gate_tracked", str(path)))
         if spec is None or spec.loader is None:
             return f"gate error: cannot load scripts/tracked.py in {root} to check {named} against the files git tracks"
         tracked = importlib.util.module_from_spec(spec)
