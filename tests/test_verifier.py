@@ -303,3 +303,38 @@ def test_dry_run_names_every_call_and_every_skipped_finding_with_its_reason(veri
     # The same chain gives the same calls.
     assert verify(verified, "--dry-run") == 0
     assert capsys.readouterr().out == out
+
+
+@needs_opa
+def test_knight_verify_refuses_an_engagement_halted_before_it_starts(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    audit.halt(ENGAGEMENT, "drill", "tester")
+    before = audit.entries(ENGAGEMENT)
+    capsys.readouterr()
+    # Refused before any call: no replay reaches the gate, and no inconclusive verdict is written for a halt.
+    assert verify(verified) == 2
+    assert f"engagement '{ENGAGEMENT}' is halted; resume it before verifying" in capsys.readouterr().err
+    assert sent == [] and audit.entries(ENGAGEMENT) == before
+
+
+@needs_opa
+def test_a_halt_between_two_replay_calls_exits_as_halted(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    real = run.execute
+
+    def halt_after_first(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not audit.halted(ENGAGEMENT):
+            audit.halt(ENGAGEMENT, "drill", "tester")
+        return result
+
+    monkeypatch.setattr(run, "execute", halt_after_first)
+    # The first call finished before the halt, and every later call is refused by it: no result reads halted, and the
+    # exit code still says the kill switch stopped the run.
+    assert verify(verified, "--workers", "1") == 3
+    assert sent == [("GET", REQUESTS[0], "juice-shop.lab.test:3000")]
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
+    assert calls[0]["data"]["status"] == "done" and "halted" not in {e["data"]["status"] for e in calls}
+    assert "finding_replayed" in {e["kind"] for e in verdicts()}

@@ -758,7 +758,8 @@ def _verify_findings(args: argparse.Namespace) -> int:
     print(f"{counts['reproduced']} reproduced, {counts['not_reproduced']} not reproduced, {counts['inconclusive']} inconclusive{unrecorded}")
     if report.paused:
         print(f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
-    if any(r.status == "halted" for r in report.results):
+    # A halt that lands between two calls leaves the later ones refused, not halted, so the halt file is read too.
+    if any(r.status == "halted" for r in report.results) or audit.halted(args.engagement):
         return 3
     return 1 if counts["inconclusive"] or counts["unrecorded"] else 0
 

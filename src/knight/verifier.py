@@ -2,9 +2,10 @@
 
 The steps, in order:
 
-1. Refuse while claimed work runs (decision.claimed_work), with the message
-   `knight plan` gives, since a replay call and a verdict are both facts a
-   running plan has not seen.
+1. Refuse while the engagement is halted, so the kill switch never shows
+   up as inconclusive verdicts, and while claimed work runs
+   (decision.claimed_work), with the message `knight plan` gives, since a
+   replay call and a verdict are both facts a running plan has not seen.
 2. Take every `candidate` findings.collect lists, or only the ones named,
    and split them with verify.web.replayable: a finding the table cannot
    judge is skipped with its reason, and no chain entry records the skip.
@@ -137,6 +138,9 @@ def verify(
         raise VerifierError(f"workers must be 1 to {dispatch.MAX_WORKERS}")
     if verified_scope.get("engagement") != engagement:
         raise VerifierError(f"the scope is for engagement {verified_scope.get('engagement')!r}, not {engagement!r}")
+    # A halted engagement makes no call, so no verdict is written for a refusal the kill switch caused.
+    if audit.halted(engagement):
+        raise VerifierError(f"engagement {engagement!r} is halted; resume it before verifying")
     why = refusal(engagement)
     if why is not None:
         raise VerifierError(why)
