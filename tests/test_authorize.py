@@ -791,12 +791,16 @@ def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monke
 
 
 
-@pytest.mark.parametrize("phase", [0, 1, 20])
+@pytest.mark.parametrize("phase", [0, 1, 20, 21, 30, 59])
 def test_a_slow_outage_stops_running_work_by_the_bound(monkeypatch, phase):
     # Each check of a blackholed resolver waits doh.DEADLINE_SECONDS before it fails, so a
     # check through two resolvers takes 40 seconds. The clock moves by that much in each check here, and renewals tick
     # at a fixed rate as credential.Renewer runs them. A retry runs only when its pause and one more such check fit by
     # the bound, so the stop lands no later than the last holding answer plus recheck_after plus one renewal.
+    # One case is outside that: the renewal that first finds the proof due can come so late (more than about 20 seconds
+    # after the due time, phases 21 to 59) that its first check, already in flight at the bound, ends after it. Only a
+    # check in flight finishes late, so the stop is then no later than the bound plus one whole check; it is never
+    # later than the bound when that first check ends by it. Whether to bound that first check is an owner question.
     stops = []
     monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
     sc = letter()
@@ -818,13 +822,20 @@ def test_a_slow_outage_stops_running_work_by_the_bound(monkeypatch, phase):
     _fake_waits(world, prover, [])
     down.update({R1, R2})
     tick = held + timedelta(seconds=phase)
+    ticks = []
     while cred.revoked_reason is None and tick - held < timedelta(hours=2):
         tick += credential.RENEW_EVERY
         world.clock[0] = max(world.clock[0], tick)
+        ticks.append(world.clock[0])
         cred.renew()
     bound = held + prover.recheck_after + credential.RENEW_EVERY
+    one_check = timedelta(seconds=2 * doh.DEADLINE_SECONDS)
+    first_due = next(t for t in ticks if t - held >= prover.recheck_after)
     (stop,) = stops
-    assert stop <= bound, (stop - bound).total_seconds()
+    assert stop <= bound + one_check, (stop - bound).total_seconds()
+    if first_due + one_check <= bound:
+        # No first check in flight crosses the bound, and no retry runs past it.
+        assert stop <= bound, (stop - bound).total_seconds()
     assert "proof_stale" in cred.revoked_reason
 
 
