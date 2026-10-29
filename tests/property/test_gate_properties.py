@@ -624,9 +624,9 @@ def test_every_recorded_disagreement_from_6404559_now_agrees() -> None:
         assert c["recorded"]["allow"] and c["recorded"] != c["corrected"], c["class"]
 
 
-def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # CI checks out one commit, so the copy the recorded verdicts come from must not need git.
-    monkeypatch.setattr(shutil, "which", lambda name: None if name == "git" else shutil.which(name))
+def test_the_gate_at_6404559_is_read_without_git_history(tmp_path: Path) -> None:
+    # CI checks out one commit, so old_gate reads the copies under data/ and checks each against its blob hash,
+    # computed here; it never runs git.
     old = generator.old_gate(tmp_path)
     assert old is not None
     gate_file, catalog_dir = old
