@@ -385,6 +385,13 @@ def check_verification(errors: list[str]) -> None:
         for kind in ("positive", "negative"):
             if not (folder / f"{plugin}-{kind}.jsonl").is_file():
                 errors.append(f"catalog/verification.yaml: row {plugin} needs the fixture tests/fixtures/replay/{plugin}-{kind}.jsonl")
+    # Judging the fixtures reads them through knight.parse and knight.loot, which need Knight's runtime. The repo-checks
+    # job installs only scripts/requirements.txt, so there this stops at the table and the fixture files, and
+    # tests/test_verify.py judges every fixture in the policy job; a full environment judges them here too.
+    try:
+        from knight import loot, parse  # noqa: F401
+    except ImportError:
+        return
     errors.extend(f"tests/fixtures/replay/{p}" for p in web.fixture_problems(folder) if (folder / p.split(":")[0]).is_file())
 
 
