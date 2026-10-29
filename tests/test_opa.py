@@ -134,6 +134,28 @@ def test_a_symlinked_bin_folder_is_refused(home, monkeypatch, tmp_path):
         opa.verified()
 
 
+def test_a_bin_folder_another_user_owns_is_refused(home, monkeypatch):
+    data = script()
+    pin(monkeypatch, data)
+    installed(home, data)
+    other = os.getuid() + 1
+    monkeypatch.setattr(opa.os, "getuid", lambda: other)
+    with pytest.raises(opa.OpaError, match="owned by another user; Knight runs OPA only from a folder you own"):
+        opa.verified()
+
+
+def test_a_binary_another_user_owns_is_refused(home, monkeypatch):
+    data = script()
+    pin(monkeypatch, data)
+    installed(home, data)
+    # The folder check asks first and gets this user's uid; the binary check asks next and gets another's.
+    me = os.getuid()
+    uids = iter([me])
+    monkeypatch.setattr(opa.os, "getuid", lambda: next(uids, me + 1))
+    with pytest.raises(opa.OpaError, match="owned by another user; run knight opa install"):
+        opa.verified()
+
+
 @pytest.mark.parametrize("folder_mode", [0o770, 0o707, 0o730])
 def test_a_bin_folder_others_can_write_is_refused(home, monkeypatch, folder_mode):
     data = script()
