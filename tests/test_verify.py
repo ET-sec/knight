@@ -230,3 +230,20 @@ def test_a_row_whose_drop_reason_could_outgrow_the_schema_is_refused():
     # The same pattern, short enough, passes.
     row["criteria"][0]["value"] = "^" + "a" * 20 + "$"
     assert web.table_problems(doc, kinds) == []
+
+
+def test_a_status_outside_the_rows_range_misses_and_a_mixed_one_is_inconclusive():
+    # Row 10038 asks for a 2xx reply with no Content-Security-Policy header. An error page or a redirect with no such
+    # header misses on its status, so three of them drop the finding and none confirms it.
+    f = row_finding(10038)
+    base = replies("10038-positive.jsonl")
+    assert all(not any(h[0] == "content-security-policy" for h in r["headers"]) for r in base)
+    for status in (404, 302, 500):
+        got = web.judge(f, [dict(r, status=status) for r in base])
+        assert (got.result, got.met) == ("not_reproduced", [False, False, False]), (status, got)
+        assert f"status {status}, not 2xx" in got.reason
+    # The x of 2xx stands for any digit, and only there: 200 and 299 meet it, 199 and 300 do not.
+    for status, met in ((200, True), (299, True), (199, False), (300, False)):
+        assert web.judge(f, [dict(r, status=status) for r in base]).met == [met] * 3, status
+    split = web.judge(f, [dict(r, status=s) for r, s in zip(base, (200, 404, 200), strict=True)])
+    assert (split.result, split.met) == ("inconclusive", [True, False, True])
