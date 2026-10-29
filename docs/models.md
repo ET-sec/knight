@@ -107,7 +107,7 @@ You can drive the Knight command line from an agent client such as Claude Code, 
 - **The same provider policies apply.** The agent client sends your prompts and Knight's output to its provider under your account. Anthropic's policy makes you responsible for "actions those agents take through tools, browsers, or connected systems" ([Anthropic Usage Policy](https://www.anthropic.com/legal/aup)). The client's model may refuse to help with an offensive step, and if it does, that refusal is final for the same reasons as above.
 - **Offensive work may need the provider's verified access** on the account the client signs in with, not only on the API key Knight's advisor uses. An organization's Red Team Access does not carry over to a personal account.
 
-Knight's own gate, scope and approvals still apply. The agent client is one more operator interface; it cannot sign approvals on your behalf, and Knight is designed to refuse approval signatures that did not come from the operator's key; the gate today trusts a verified flag set by the planned harness.
+Knight's own gate, scope and approvals still apply. The agent client is one more operator interface, and it runs as the operator's account, so it can read the operator's key file; the harness checks that an approval's signature verifies and the gate checks only that `signed_by` is the scope's operator, so such a client can sign approvals alone unless the scope lists passkey approvers, in which case every approval also needs the person at the authenticator ([passkeys.md](passkeys.md)). Keep agent clients off the machine that holds the key, or list passkey approvers in every scope.
 
 ## Open-weight models run locally
 

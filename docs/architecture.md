@@ -295,13 +295,13 @@ Follows the zero trust principles in NIST SP 800-207: no request is trusted beca
 
 ### Human identity
 
-Roles: `knight-operator`, `knight-approver`, `knight-auditor`, `knight-viewer` and `knight-policy-admin`. The policy admin changes policy only through a signed, audited update ([decision 0008](decisions/0008-no-master-override.md)). In solo mode one person holds the operator role, signs in with a local passkey and signs approvals with an ed25519 key. Session cookies alone never approve anything.
+Roles: `knight-operator`, `knight-approver`, `knight-auditor`, `knight-viewer` and `knight-policy-admin`. The policy admin changes policy only through a signed, audited update ([decision 0008](decisions/0008-no-master-override.md)). In solo mode one person holds the operator role and signs scopes and approvals with an ed25519 key, plus a passkey signature once the scope lists passkey approvers (built, [passkeys.md](passkeys.md)); there is no sign-in, since the roles above and the sessions below are design. Session cookies alone never approve anything.
 
 Team mode maps the roles from IdP group claims and adds OIDC single sign-on, SCIM provisioning, short sessions, WebAuthn step-up for approvals and break-glass accounts ([team-mode.md](team-mode.md#human-identity)).
 
 ### Workload identity
 
-Every component and every lane run gets a short-lived certificate from Knight's built-in certificate authority in solo mode. Service-to-service traffic is mTLS only, with no shared secrets between components. Each lane's MCP server accepts only the identity of the run and lane it belongs to, so a credential issued for one lane is refused by every other lane. Team mode replaces the built-in authority with SPIFFE IDs from SPIRE and run-scoped vault tokens ([team-mode.md](team-mode.md#workload-identity)).
+In the design, every component and every lane run gets a short-lived certificate from Knight's own certificate authority in solo mode. That authority has no code yet: today the only workload credential is the run credential (`src/knight/credential.py`), a batch's authority to keep starting calls. Service-to-service traffic is mTLS only, with no shared secrets between components. Each lane's MCP server accepts only the identity of the run and lane it belongs to, so a credential issued for one lane is refused by every other lane. Team mode replaces the built-in authority with SPIFFE IDs from SPIRE and run-scoped vault tokens ([team-mode.md](team-mode.md#workload-identity)).
 
 **Lifetimes and renewal.** Nothing a lane holds outlives a short window, so a stolen credential is worth minutes, not a working day.
 
@@ -316,7 +316,7 @@ The harness renews a run credential only after it checks, each time: the scope s
 
 ### Solo mode
 
-Solo mode uses a local passkey, Knight's built-in certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Section 23 lists each swap and what solo gives up.
+Solo mode is designed to use a passkey, Knight's own certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Of these only the passkey is built ([passkeys.md](passkeys.md)); the certificate authority and the encrypted file store have no code. Section 23 lists each swap and what solo gives up.
 
 ## 18. Scale
 
@@ -468,7 +468,7 @@ Solo and team are the same codebase ([decision 0006](decisions/0006-solo-and-tea
 | Database | Postgres in one container | Postgres, managed or replicated |
 | Secrets and loot | Encrypted file store (age), key in the OS keychain | HashiCorp Vault |
 | Human identity | Optional local passkey (WebAuthn) for signing, built ([passkeys.md](passkeys.md)) | OIDC single sign-on, SCIM, group roles |
-| Workload identity | Knight's built-in certificate authority issuing short-lived certs | SPIFFE IDs from SPIRE |
+| Workload identity | Knight's own certificate authority issuing short-lived certs (design, no code) | SPIFFE IDs from SPIRE |
 | Approvals | ed25519 key held by the operator, plus a passkey signature once the scope lists approvers (unless it allows the key file alone) | WebAuthn signatures, two-person rule |
 | Egress control | nftables rules plus Knight's built-in forward proxy | Envoy egress proxy |
 | Traces | OpenTelemetry spans to local JSONL, viewed with `knight trace` | Same spans exported to Langfuse or any OpenTelemetry backend |

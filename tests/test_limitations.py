@@ -1,0 +1,84 @@
+"""LIMITATIONS.md states every residual the design accepts and every critical bypass still open (07 DOC-03, the truth slice)."""
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _gap_rows() -> list[tuple[str, str, str]]:
+    """The rows of the Known gaps table as (gap, effect, closed by)."""
+    text = (ROOT / "LIMITATIONS.md").read_text()
+    table = text.split("## Known gaps", 1)[1].split("## What Knight will not do", 1)[0]
+    rows = []
+    for line in table.splitlines():
+        if not line.startswith("| ") or line.startswith("| Gap |"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        assert len(cells) == 3, line
+        rows.append((cells[0], cells[1], cells[2]))
+    assert rows
+    return rows
+
+
+def _row_with(rows, phrase: str) -> tuple[str, str, str]:
+    found = [row for row in rows if phrase in " ".join(row)]
+    assert found, f"no Known gaps row says {phrase!r}"
+    assert len(found) == 1, f"{len(found)} Known gaps rows say {phrase!r}"
+    return found[0]
+
+
+def test_limitations_names_each_stated_residual():
+    """The six residuals the editions research states (07 section ES0) each have a Known gaps row."""
+    rows = _gap_rows()
+    residuals = {
+        "same user code in solo": "mint its own key pair",
+        "local page passkey phishing in solo": "phishing",
+        "a team platform admin inside the loot boundary": "platform administrator",
+        "plaintext evidence hashes through audit retention": "audit retention",
+        "a few bits carried by typed advisor proposals": "a few bits",
+        "one knight-re VM per engagement": "VM per engagement",
+    }
+    missing = [name for name, phrase in residuals.items() if not any(phrase in " ".join(row) for row in rows)]
+    assert not missing, f"{len(missing)} of {len(residuals)} stated residuals have no row: {missing}"
+    # Each residual says who or what closes it, or that Knight cannot.
+    for phrase in residuals.values():
+        gap, effect, closed = _row_with(rows, phrase)
+        assert closed, gap
+
+
+def test_each_open_critical_bypass_has_a_row_that_names_its_closing_slice():
+    """Every critical bypass left open has a row that names what closes it."""
+    rows = _gap_rows()
+    bypasses = {
+        "planted under `catalog/`": "slice 1.2b",
+        "`opa` binary": "slice 1.2b",
+        "certificate bundle": "slice 3A",
+        "what the operator types": "slice 3A",
+        "mint its own key pair": "slice 3B",
+        "attestation alone": "slice 3A",
+    }
+    for phrase, closing in bypasses.items():
+        gap, effect, closed = _row_with(rows, phrase)
+        assert closing.lower() in closed.lower(), f"{gap!r} is closed by {closed!r}, which does not name {closing}"
+    # The public addresses row says in plain words that the gap is open today.
+    gap, effect, closed = _row_with(rows, "attestation alone")
+    assert "known gap" in effect
+    gap, effect, closed = _row_with(rows, "`opa` binary")
+    assert "PATH" in effect
+
+
+def test_adr_0013_notes_correct_the_second_approver_claim():
+    """ADR 0013 keeps its history and its Notes carry a dated correction: no edition needs a second approver today."""
+    adr = (ROOT / "docs" / "decisions" / "0013-passkey-approvals.md").read_text()
+    assert "Team mode already needs a second approver for exploit class steps" in adr  # history stays
+    notes = adr.split("## Notes", 1)[1].split("## Built", 1)[0]
+    correction = [line for line in notes.splitlines() if "2026-10-29" in line and "second approver" in line]
+    assert len(correction) == 1, "the Notes hold no dated correction of the second approver claim"
+    line = correction[0]
+    assert "one" in line and "`signed`" in line and "policy/gate.rego" in line
+    assert "designed" in line and "team-mode.md" in line
+    assert "copied key file" in line and "passkey approvers" in line
+    assert "Note, 2026-10-26" in notes  # slice 1.3's note stays beside it
+    # The approvals row in LIMITATIONS says the same: team mode is not built and refuses to start.
+    gap, effect, closed = _row_with(_gap_rows(), "One operator signs approvals")
+    assert "not built" in effect and 'mode = "team"' in effect and "refuses" in effect
