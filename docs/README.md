@@ -41,7 +41,7 @@ Status: partly built. The policy gate, scope and approval signing, batch approva
 | [concepts/](concepts/README.md) | Primers on networking, web, identity, artificial intelligence (AI), Model Context Protocol (MCP) and red team methodology |
 | [maintenance.md](maintenance.md) | Where facts live, tool reviews, versioning |
 | [tool-freshness.md](tool-freshness.md) | How stale pins and known vulnerabilities in pinned tools are found, and how an update reaches `main` with no automatic merge |
-| [witness.md](witness.md) | The capture witness: an independent measurement of what crossed the lab's wire in the CI lab job, judged against the audit chain; its three assertions, CI steps, controls, limits and how to read a failure |
+| [witness.md](witness.md) | The capture witness: an independent measurement of what crossed the lab's wire in the continuous integration (CI) lab job, judged against the audit chain; its three assertions, CI steps, controls, limits and how to read a failure |
 | [diagrams/](diagrams/README.md) | Rendered views of the system, harness, decisions and each lane |
 | [lessons.md](lessons.md) | Problems found while building Knight, the principle each one taught, and why the code looks the way it does |
 | [glossary.md](glossary.md) | Knight's own terms: lane, Joust, Squire, harness, gate |
