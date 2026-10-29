@@ -102,8 +102,8 @@ jobs:
           sudo systemctl restart docker
           rm -f gvisor.tar.bz2
       # Slice 1.8, the capture witness. Docker gets an address range of this run's own, picked at random from
-      # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so no lab address is
-      # the same twice; the capture below is told only that range. The runsc install step above edited daemon.json
+      # 172.18.0.0 to 172.31.240.0 in /20 blocks and rerolled while a route already covers it, so a lab address is not
+      # fixed across runs; the capture below and the first witness test read the range. The runsc install step above edited daemon.json
       # too, so the pool is merged into the file it left, and docker is restarted once more to read it.
       - name: Give Docker an address range picked for this run
         run: |
