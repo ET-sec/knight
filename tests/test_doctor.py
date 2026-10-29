@@ -59,9 +59,24 @@ def test_gate_tests_run_the_installed_opa_with_an_empty_environment(monkeypatch)
     monkeypatch.setattr(doctor, "_run", run)
     assert doctor.gate_tests() == doctor.Check("gate tests", doctor.OK, "PASS: 121/121")
     root = gate.repo_root()
-    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy"), str(root / "catalog"), str(root / "examples" / "scope")], {})]
+    assert runs == [(["/installed/opa-1.21.2", "test", str(root / "policy"), str(root / "catalog" / "tools.yaml"),
+                     str(root / "examples" / "scope")], {})]
     monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc("FAIL: 1/121\n", 1))
     assert doctor.gate_tests().status == doctor.FAIL
+
+
+def test_gate_tests_load_the_catalog_by_its_named_file_only(tmp_path, monkeypatch):
+    # doctor passed the whole catalog folder to opa test, so a planted catalog/zz_test.rego ran on every doctor run.
+    (tmp_path / "catalog").mkdir()
+    (tmp_path / "catalog" / "tools.yaml").write_text("tools: {}\n")
+    (tmp_path / "catalog" / "zz_test.rego").write_text("package planted_test\n\nimport rego.v1\n\ntest_planted if true\n")
+    runs = []
+    monkeypatch.setattr(opa, "argv", lambda *a: ["/installed/opa-1.21.2", *a])
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, env=None: runs.append(argv) or proc("PASS: 1/1\n"))
+    doctor.gate_tests(tmp_path)
+    assert runs and str(tmp_path / "catalog") not in runs[0]
+    assert str(tmp_path / "catalog" / "tools.yaml") in runs[0]
+    assert not any("zz_test" in arg for arg in runs[0])
 
 
 def test_docker_daemon_down_fails(monkeypatch):

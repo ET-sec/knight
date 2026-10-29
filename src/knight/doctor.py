@@ -25,7 +25,7 @@ from pathlib import Path
 
 from knight import approval, authorize, confine, daemons, doh, images, lab, passkey, tools
 from knight import opa as installed_opa
-from knight.gate import repo_root
+from knight.gate import RULE_FILES, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 # A row that looked at nothing: outside the session's role, or about a host this machine is not. Printed as "not checked".
@@ -96,8 +96,11 @@ def opa() -> Check:
 def gate_tests(root: Path | None = None) -> Check:
     """Run the gate's own tests against the real catalog with the installed OPA, so a broken policy is caught here."""
     root = root or repo_root()
+    # The tests live in policy/. The catalog goes in by its named file from gate.RULE_FILES, so a file planted
+    # beside it, a test included, never runs here.
+    catalog = [str(root / rel) for rel in RULE_FILES if rel.startswith("catalog/")]
     try:
-        argv = installed_opa.argv("test", str(root / "policy"), str(root / "catalog"), str(root / "examples" / "scope"))
+        argv = installed_opa.argv("test", str(root / "policy"), *catalog, str(root / "examples" / "scope"))
     except installed_opa.OpaError as exc:
         return Check("gate tests", FAIL, f"skipped: {exc}")
     proc = _run(argv, 120, env={})
