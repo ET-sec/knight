@@ -5,7 +5,7 @@ its `call` entry closes it. A process that dies between the two leaves the commi
 claim, so planning is refused, and its address slot (commit.holders), and the call's containers may still run.
 Before this module only `knight halt` closed such a commit, by stopping the whole engagement.
 
-Leases. run.execute holds an exclusive flock on $KNIGHT_HOME/leases/<engagement>/<call id> from before the call's
+Leases. run.execute and osint.execute each hold an exclusive flock on $KNIGHT_HOME/leases/<engagement>/<call id> from before the call's
 first entry until it returns (`lease`), and the operating system drops the lock when the process dies, however it
 dies. Reconcile acts on a call only when it takes that lock without waiting (`try_lease`), and holds it while it
 acts, so a call whose process still runs is never touched. A start with no call id, written before calls had one,
@@ -20,7 +20,9 @@ Reconcile reads a chain that verifies, and refuses a torn tail, naming knight au
    no `unstopped` when the daemon confirmed none of the call's containers is left, which closes the start, its claim
    and its address slot; the plan rank stays spent, as for any call that reached its commit. With `unstopped: true`
    and the reason when the daemon did not answer, reports another id, or still lists a container: then all three
-   stay held. A start whose outcome is `unstopped`, the run's own or an earlier reconcile's, gets a `slot_release`
+   stay held. An osint start's outcome is the `osint_query` entries naming it, so reconcile abandons it only when
+   none does, with an `osint_query` of status `abandoned` (osint.abandon) in place of the `call` entry; an osint
+   call holds no claim and no address slot, and a start an abandoned query names takes no further query. A start whose outcome is `unstopped`, the run's own or an earlier reconcile's, gets a `slot_release`
    with `how: kill_confirmed` once the daemon answers with the recorded id and lists none of the call's
    containers; the release closes the start and its claim. After the call's hard deadline plus
    RELEASE_MARGIN_SECONDS a `slot_release` with `how: deadline_passed` would release a slot the daemon cannot
@@ -57,6 +59,8 @@ from knight import audit, commit, container, daemons, failure, paths, records
 DEADLINE_RELEASE = False
 RELEASE_MARGIN_SECONDS = 300
 ABANDONED = "abandoned"
+# osint.LANE and osint.QUERY, named here since osint imports this module for its lease.
+OSINT_LANE, OSINT_QUERY = "osint", "osint_query"
 KILL_CONFIRMED, DEADLINE_PASSED = "kill_confirmed", "deadline_passed"
 
 
@@ -196,7 +200,10 @@ def _settle(engagement: str, start: dict[str, Any], now: datetime, report: Repor
                 # Only an abandoned call whose kill was not confirmed: its start, claim and address stay held.
                 **({"unstopped": True} if why is not None else {}),
             }
-            if _append(engagement, "call", abandoned, _no_outcome(seq), what, report) is None:
+            if data.get("lane") == OSINT_LANE:
+                if _abandon_osint(engagement, start, abandoned, what, report) is None:
+                    return
+            elif _append(engagement, "call", abandoned, _no_outcome(seq), what, report) is None:
                 return
             report.done.append(f"{what}: call {call_id} abandoned" + ("; its claim and its address are free" if why is None else f", unstopped: {why}"))
             if why is None:
@@ -232,6 +239,23 @@ def _remove(recorded: Any, call_id: str) -> tuple[str | None, list[str]]:
         return str(exc), []
 
 
+def _abandon_osint(engagement: str, start: dict[str, Any], abandoned: dict[str, Any], what: str, report: Report) -> dict[str, Any] | None:
+    """Abandon an osint start no query names: an `osint_query` (osint.abandon) carrying the same reasons and kill."""
+    # osint imports this module for its lease, so the lane is imported here, when reconcile first meets one of its starts.
+    from knight import osint
+
+    try:
+        entry = osint.abandon(
+            engagement, start, reasons=abandoned["reasons"], removed=abandoned["containers_removed"], unstopped=abandoned.get("unstopped") is True,
+            check=_no_outcome(start["seq"]),
+        )
+    except audit.AuditError as exc:
+        report.left.append(f"{what}: the audit chain took no {OSINT_QUERY} entry: {exc}")
+        return None
+    report.entries.append(entry["seq"])
+    return entry
+
+
 def _release(engagement: str, seq: int, call_id: str, recorded: Any, how: str, why: str, what: str, report: Report) -> None:
     data = {"start_entry": seq, "call_id": call_id, "daemon": recorded, "how": how, "reason": why}
     if _append(engagement, audit.SLOT_RELEASE, data, _unstopped_outcome(seq), what, report) is not None:
@@ -249,11 +273,15 @@ def _append(engagement: str, kind: str, data: dict[str, Any], check: Callable[[l
 
 
 def _outcome(entries: list[dict[str, Any]], seq: int) -> dict[str, Any] | None:
-    """The last `call` entry naming the start at entry `seq`, or None."""
+    """The last `call` or `osint_query` entry naming the start at entry `seq`, or None.
+
+    An osint call may write several queries naming its start; the start stays open only while every one of them is
+    `unstopped` (audit.open_starts), so the last speaks for them all.
+    """
     found = None
     for e in entries:
         data = e.get("data")
-        if e.get("kind") == "call" and isinstance(data, dict) and type(data.get("start_entry")) is int and data["start_entry"] == seq:
+        if e.get("kind") in ("call", OSINT_QUERY) and isinstance(data, dict) and type(data.get("start_entry")) is int and data["start_entry"] == seq:
             found = e
     return found
 

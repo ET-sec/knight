@@ -1,5 +1,5 @@
 {
- "chain": "{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o1\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"472e8ceaa5b9381aa32fe86f9ad69561ae9624c294a9baee669da133a3848dc3\", \"kind\": \"call_started\", \"prev\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"seq\": 0, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"http_status\": 200, \"question\": \"certificates for %.example.com\", \"reasons\": [], \"request_bytes\": 120, \"response_bytes\": 1964, \"response_sha256\": \"7aa95fa93f2afa0c93c59047c555e95eb5c1e731eded384de0e008d50719c45d\", \"run_id\": \"o1\", \"sent\": true, \"source\": \"crtsh\", \"start_entry\": 0, \"started\": \"2026-10-16T00:00:00.000000Z\", \"status\": \"done\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"dd0d7a72f15d365628fa1d635c18bc7950378d123201fc5a695a7fd74e25ace2\", \"kind\": \"osint_query\", \"prev\": \"472e8ceaa5b9381aa32fe86f9ad69561ae9624c294a9baee669da133a3848dc3\", \"seq\": 1, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"candidates\": 3, \"evidence_sha256\": \"afb49d59fbaaf22a21afd1fcea9746fdac17a429530e1adf2d961be7c68fb085\", \"facts\": 3, \"people\": 2, \"record\": \"20261016T120000123456Z-crtsh.json\", \"record_sha256\": \"afb49d59fbaaf22a21afd1fcea9746fdac17a429530e1adf2d961be7c68fb085\", \"run_id\": \"o1\", \"source\": \"crtsh\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"0c7e94431fe8849e700178432a759a7a112859c3370e08a313d8da8803a4ed34\", \"kind\": \"osint_facts\", \"prev\": \"dd0d7a72f15d365628fa1d635c18bc7950378d123201fc5a695a7fd74e25ace2\", \"seq\": 2, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o2\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"ddfb5e580562728849f8608d9c8224665df0c6d4c613e5e97f4e23e2b2c824d5\", \"kind\": \"call_started\", \"prev\": \"0c7e94431fe8849e700178432a759a7a112859c3370e08a313d8da8803a4ed34\", \"seq\": 3, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"failure_class\": \"tool\", \"http_status\": null, \"question\": null, \"reasons\": [\"the fetch was cut off: tool did not finish in 300 seconds and was killed\"], \"request_bytes\": 0, \"response_bytes\": 0, \"response_sha256\": null, \"run_id\": \"o2\", \"sent\": true, \"source\": \"crtsh\", \"start_entry\": 3, \"started\": null, \"status\": \"failed\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"208b9a3b9715af34703a2e0b3e903845af9106a2004b6a776a7c44b6e8936752\", \"kind\": \"osint_query\", \"prev\": \"ddfb5e580562728849f8608d9c8224665df0c6d4c613e5e97f4e23e2b2c824d5\", \"seq\": 4, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o3\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"431273a74e2666eddc609e75290cb9e57c806c77b2ba59fbc04c52b99b025869\", \"kind\": \"call_started\", \"prev\": \"208b9a3b9715af34703a2e0b3e903845af9106a2004b6a776a7c44b6e8936752\", \"seq\": 5, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"by\": \"tester\", \"containers_killed\": [], \"daemons\": [{\"error\": null, \"guards_dropped\": [], \"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"killed\": [], \"name\": \"test\", \"reached\": true}], \"engagement\": \"lab-001\", \"guards_dropped\": [], \"halted\": true, \"reason\": \"drill\", \"time\": \"2026-10-16T12:00:00.123456Z\"}, \"engagement\": \"lab-001\", \"hash\": \"e5feec57ea5a1b45336ce55fd6a54436e62520d4e9b5d4b06fb590038eacd808\", \"kind\": \"halt\", \"prev\": \"431273a74e2666eddc609e75290cb9e57c806c77b2ba59fbc04c52b99b025869\", \"seq\": 6, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"failure_class\": \"policy\", \"http_status\": null, \"question\": null, \"reasons\": [\"engagement halted by kill switch before the fetch started\"], \"request_bytes\": 0, \"response_bytes\": 0, \"response_sha256\": null, \"run_id\": \"o3\", \"sent\": false, \"source\": \"crtsh\", \"start_entry\": 5, \"started\": null, \"status\": \"halted\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"4676a66dd05e2002968b6a0862794b3afcbe18a0887ef9cc6120a1c887d8f244\", \"kind\": \"osint_query\", \"prev\": \"e5feec57ea5a1b45336ce55fd6a54436e62520d4e9b5d4b06fb590038eacd808\", \"seq\": 7, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n",
+ "chain": "{\"data\": {\"address\": \"2606:2800:220:1::1\", \"call_id\": \"00000000000000000000000000000000\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"deadline\": \"2026-10-16T12:05:30Z\", \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o1\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"14824097e8479b27f803d648f67cdd596ea3957196f5e378c1dfd3f0c176a067\", \"kind\": \"call_started\", \"prev\": \"0000000000000000000000000000000000000000000000000000000000000000\", \"seq\": 0, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"call_id\": \"00000000000000000000000000000000\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"http_status\": 200, \"question\": \"certificates for %.example.com\", \"reasons\": [], \"request_bytes\": 120, \"response_bytes\": 1964, \"response_sha256\": \"7aa95fa93f2afa0c93c59047c555e95eb5c1e731eded384de0e008d50719c45d\", \"run_id\": \"o1\", \"sent\": true, \"source\": \"crtsh\", \"start_entry\": 0, \"started\": \"2026-10-16T00:00:00.000000Z\", \"status\": \"done\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"d7b15a8b8bbad92c6b2b6d0eccbfd0d8c09b6c6d854d2c3c1283956d24e1c37e\", \"kind\": \"osint_query\", \"prev\": \"14824097e8479b27f803d648f67cdd596ea3957196f5e378c1dfd3f0c176a067\", \"seq\": 1, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"candidates\": 3, \"evidence_sha256\": \"afb49d59fbaaf22a21afd1fcea9746fdac17a429530e1adf2d961be7c68fb085\", \"facts\": 3, \"people\": 2, \"record\": \"20261016T120000123456Z-crtsh.json\", \"record_sha256\": \"afb49d59fbaaf22a21afd1fcea9746fdac17a429530e1adf2d961be7c68fb085\", \"run_id\": \"o1\", \"source\": \"crtsh\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"8a0370c67aa0e9258d4d3fb02c3bb664297397407c3dd3bfc44d06a89f8ad5d3\", \"kind\": \"osint_facts\", \"prev\": \"d7b15a8b8bbad92c6b2b6d0eccbfd0d8c09b6c6d854d2c3c1283956d24e1c37e\", \"seq\": 2, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"address\": \"2606:2800:220:1::1\", \"call_id\": \"00000000000000000000000000000001\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"deadline\": \"2026-10-16T12:05:30Z\", \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o2\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"d56d51a41168012dca03f160ef7f594d0c4d518749c70a9261ec93146a9dd667\", \"kind\": \"call_started\", \"prev\": \"8a0370c67aa0e9258d4d3fb02c3bb664297397407c3dd3bfc44d06a89f8ad5d3\", \"seq\": 3, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"call_id\": \"00000000000000000000000000000001\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"failure_class\": \"tool\", \"http_status\": null, \"question\": null, \"reasons\": [\"the fetch was cut off: tool did not finish in 300 seconds and was killed\"], \"request_bytes\": 0, \"response_bytes\": 0, \"response_sha256\": null, \"run_id\": \"o2\", \"sent\": true, \"source\": \"crtsh\", \"start_entry\": 3, \"started\": null, \"status\": \"failed\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"86618941bcc9dc7476712fce6748d4731291f8c5d547751d7b1ab7effb6d9ba0\", \"kind\": \"osint_query\", \"prev\": \"d56d51a41168012dca03f160ef7f594d0c4d518749c70a9261ec93146a9dd667\", \"seq\": 4, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"address\": \"2606:2800:220:1::1\", \"call_id\": \"00000000000000000000000000000002\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"deadline\": \"2026-10-16T12:05:30Z\", \"lane\": \"osint\", \"plan\": null, \"run_id\": \"o3\", \"tool\": \"crtsh\"}, \"engagement\": \"lab-001\", \"hash\": \"48ed06d647f25798d1098441842680144cc3df0275cef90f2602f8932586220b\", \"kind\": \"call_started\", \"prev\": \"86618941bcc9dc7476712fce6748d4731291f8c5d547751d7b1ab7effb6d9ba0\", \"seq\": 5, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"by\": \"tester\", \"containers_killed\": [], \"daemons\": [{\"error\": null, \"guards_dropped\": [], \"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"killed\": [], \"name\": \"test\", \"reached\": true}], \"engagement\": \"lab-001\", \"guards_dropped\": [], \"halted\": true, \"reason\": \"drill\", \"time\": \"2026-10-16T12:00:00.123456Z\"}, \"engagement\": \"lab-001\", \"hash\": \"34c96107fd03b34bf803eee83b999f8b9c605e2a93a79ff610d55e48dbfe4fba\", \"kind\": \"halt\", \"prev\": \"48ed06d647f25798d1098441842680144cc3df0275cef90f2602f8932586220b\", \"seq\": 6, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n{\"data\": {\"call_id\": \"00000000000000000000000000000002\", \"daemon\": {\"host\": \"unix:///knight-test/docker.sock\", \"id\": \"test-daemon\", \"name\": \"test\"}, \"destination\": \"crt.sh\", \"destination_address\": \"2606:2800:220:1::1\", \"failure_class\": \"policy\", \"http_status\": null, \"question\": null, \"reasons\": [\"engagement halted by kill switch before the fetch started\"], \"request_bytes\": 0, \"response_bytes\": 0, \"response_sha256\": null, \"run_id\": \"o3\", \"sent\": false, \"source\": \"crtsh\", \"start_entry\": 5, \"started\": null, \"status\": \"halted\", \"subject\": \"example.com\", \"subject_kind\": \"domain\"}, \"engagement\": \"lab-001\", \"hash\": \"9a18310e9d3c7f55f36dd3f41fb9023eb92471ddbbea255c9f34898eea721836\", \"kind\": \"osint_query\", \"prev\": \"34c96107fd03b34bf803eee83b999f8b9c605e2a93a79ff610d55e48dbfe4fba\", \"seq\": 7, \"sync\": \"full\", \"time\": \"2026-10-16T12:00:00.123456Z\"}\n",
  "docker": [
   [
    "/usr/bin/docker",
@@ -10,15 +10,21 @@
    "--log-driver",
    "none",
    "--name",
-   "knight-000000000000",
+   "knight-00000000000000000000000000000000-1",
    "--label",
    "knight.run=o1",
    "--label",
    "knight.engagement=lab-001",
    "--label",
    "knight.lane=osint",
+   "--label",
+   "knight.call=00000000000000000000000000000000",
+   "--label",
+   "knight.attempt=1",
+   "--label",
+   "knight.deadline=2026-10-16T12:05:30Z",
    "--network",
-   "container:knight-000000000000-guard",
+   "container:knight-00000000000000000000000000000000-1-guard",
    "--cap-drop",
    "ALL",
    "--security-opt",
@@ -61,15 +67,21 @@
    "--log-driver",
    "none",
    "--name",
-   "knight-000000000001",
+   "knight-00000000000000000000000000000001-1",
    "--label",
    "knight.run=o2",
    "--label",
    "knight.engagement=lab-001",
    "--label",
    "knight.lane=osint",
+   "--label",
+   "knight.call=00000000000000000000000000000001",
+   "--label",
+   "knight.attempt=1",
+   "--label",
+   "knight.deadline=2026-10-16T12:05:30Z",
    "--network",
-   "container:knight-000000000001-guard",
+   "container:knight-00000000000000000000000000000001-1-guard",
    "--cap-drop",
    "ALL",
    "--security-opt",
@@ -108,44 +120,56 @@
   {
    "start": {
     "address": "2606:2800:220:1::1",
+    "attempt": 1,
+    "call_id": "00000000000000000000000000000000",
+    "deadline": "2026-10-16T12:05:30+00:00",
     "engagement": "lab-001",
     "lane": "osint",
-    "name": "knight-000000000000-guard",
+    "name": "knight-00000000000000000000000000000000-1-guard",
     "network": "knight-egress",
     "port": 443,
-    "run_id": "o1"
+    "run_id": "o1",
+    "until": "2026-10-16T12:07:30+00:00"
    }
   },
   {
-   "stop": "knight-000000000000-guard"
+   "stop": "knight-00000000000000000000000000000000-1-guard"
   },
   {
    "start": {
     "address": "2606:2800:220:1::1",
+    "attempt": 1,
+    "call_id": "00000000000000000000000000000001",
+    "deadline": "2026-10-16T12:05:30+00:00",
     "engagement": "lab-001",
     "lane": "osint",
-    "name": "knight-000000000001-guard",
+    "name": "knight-00000000000000000000000000000001-1-guard",
     "network": "knight-egress",
     "port": 443,
-    "run_id": "o2"
+    "run_id": "o2",
+    "until": "2026-10-16T12:07:30+00:00"
    }
   },
   {
-   "stop": "knight-000000000001-guard"
+   "stop": "knight-00000000000000000000000000000001-1-guard"
   },
   {
    "start": {
     "address": "2606:2800:220:1::1",
+    "attempt": 1,
+    "call_id": "00000000000000000000000000000002",
+    "deadline": "2026-10-16T12:05:30+00:00",
     "engagement": "lab-001",
     "lane": "osint",
-    "name": "knight-000000000002-guard",
+    "name": "knight-00000000000000000000000000000002-1-guard",
     "network": "knight-egress",
     "port": 443,
-    "run_id": "o3"
+    "run_id": "o3",
+    "until": "2026-10-16T12:07:30+00:00"
    }
   },
   {
-   "stop": "knight-000000000002-guard"
+   "stop": "knight-00000000000000000000000000000002-1-guard"
   }
  ],
  "record": "{\n  \"counts\": {\n    \"certificates\": 5,\n    \"names\": 3,\n    \"outside_listed_subjects\": 1,\n    \"truncated\": false,\n    \"unparseable\": 6\n  },\n  \"daemon\": {\n    \"host\": \"unix:///knight-test/docker.sock\",\n    \"id\": \"test-daemon\",\n    \"name\": \"test\"\n  },\n  \"destination\": \"crt.sh\",\n  \"destination_address\": \"2606:2800:220:1::1\",\n  \"engagement\": \"lab-001\",\n  \"facts\": [\n    {\n      \"basis\": \"derived\",\n      \"candidate\": true,\n      \"certificates\": 2,\n      \"first_seen\": \"2026-01-02\",\n      \"found_in\": \"certificate transparency log\",\n      \"issuers\": [\n        \"Let's Encrypt\"\n      ],\n      \"kind\": \"name\",\n      \"last_seen\": \"2026-08-01\",\n      \"provenance\": {\n        \"destination\": \"crt.sh\",\n        \"queries\": [\n          {\n            \"audit_seq\": 1,\n            \"question\": \"certificates for %.example.com\",\n            \"response_sha256\": \"7aa95fa93f2afa0c93c59047c555e95eb5c1e731eded384de0e008d50719c45d\"\n          }\n        ],\n        \"source\": \"crtsh\",\n        \"subject\": \"example.com\",\n        \"subject_kind\": \"domain\"\n      },\n      \"under_subject\": true,\n      \"value\": \"example.com\",\n      \"wildcard\": true\n    },\n    {\n      \"basis\": \"derived\",\n      \"candidate\": true,\n      \"certificates\": 1,\n      \"first_seen\": \"2025-06-01\",\n      \"found_in\": \"certificate transparency log\",\n      \"issuers\": [\n        \"Example Trust Services, Inc.\"\n      ],\n      \"kind\": \"name\",\n      \"last_seen\": \"2026-06-01\",\n      \"provenance\": {\n        \"destination\": \"crt.sh\",\n        \"queries\": [\n          {\n            \"audit_seq\": 1,\n            \"question\": \"certificates for %.example.com\",\n            \"response_sha256\": \"7aa95fa93f2afa0c93c59047c555e95eb5c1e731eded384de0e008d50719c45d\"\n          }\n        ],\n        \"source\": \"crtsh\",\n        \"subject\": \"example.com\",\n        \"subject_kind\": \"domain\"\n      },\n      \"under_subject\": true,\n      \"value\": \"mail.example.com\",\n      \"wildcard\": false\n    },\n    {\n      \"basis\": \"derived\",\n      \"candidate\": true,\n      \"certificates\": 1,\n      \"first_seen\": \"2026-01-02\",\n      \"found_in\": \"certificate transparency log\",\n      \"issuers\": [\n        \"Let's Encrypt\"\n      ],\n      \"kind\": \"name\",\n      \"last_seen\": \"2026-04-02\",\n      \"provenance\": {\n        \"destination\": \"crt.sh\",\n        \"queries\": [\n          {\n            \"audit_seq\": 1,\n            \"question\": \"certificates for %.example.com\",\n            \"response_sha256\": \"7aa95fa93f2afa0c93c59047c555e95eb5c1e731eded384de0e008d50719c45d\"\n          }\n        ],\n        \"source\": \"crtsh\",\n        \"subject\": \"example.com\",\n        \"subject_kind\": \"domain\"\n      },\n      \"under_subject\": true,\n      \"value\": \"www.example.com\",\n      \"wildcard\": false\n    }\n  ],\n  \"people\": {\n    \"over_cap\": {\n      \"categories\": 0,\n      \"tokens\": 0\n    },\n    \"people_by_category\": {\n      \"certificate email at example.com\": 1,\n      \"certificate subject name\": 1\n    },\n    \"personal_data\": \"redact\",\n    \"tokens\": [\n      {\n        \"categories\": [\n          \"certificate email at example.com\"\n        ],\n        \"token\": \"person#3aea38380359\"\n      },\n      {\n        \"categories\": [\n          \"certificate subject name\"\n        ],\n        \"token\": \"person#a57a0f16ed67\"\n      }\n    ],\n    \"withheld_by_source\": 0\n  },\n  \"run_id\": \"o1\",\n  \"source\": \"crtsh\",\n  \"start_entry\": 0,\n  \"subject\": \"example.com\",\n  \"subject_kind\": \"domain\",\n  \"time\": \"2026-10-16T12:00:00.123456Z\"\n}\n",

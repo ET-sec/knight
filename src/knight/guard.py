@@ -43,8 +43,8 @@ while the in-image wrapper that would kill the tool itself is
 not built; tests/test_guard.py has the live test the release waits on. The
 deadline is read against the wall clock each time, so a sleep of the host
 does not stretch it, as it would one long relative sleep. A guard started
-for no call waits for good as before; an osint fetcher's guard is one until
-slice 1.7 commit 8 gives its call an id.
+for no call waits for good as before; an osint fetcher's guard is started
+for its call, and carries the call's deadline.
 
 Every docker command of a guard's start, the readiness loop included, waits
 for the smaller of its own limit and what is left of the call's budget
@@ -119,8 +119,8 @@ def call_labels(call_id: str | None, attempt: int | None, deadline: datetime | N
     """The docker labels that name a container's call: knight.call, knight.attempt and knight.deadline, or none.
 
     A container started for a call carries all three, the deadline in UTC to the second and empty while the call has
-    none; one started for no call, such as an osint call's until its call id comes, carries none of them. The tool,
-    the name lookup and both their guards get the same three, so a sweep by call finds every container of one call.
+    none; one started for no call carries none of them. The tool, the name lookup and both their guards get the same
+    three, and so do an osint fetcher and its guard, so a sweep by call finds every container of one call.
     """
     if call_id is None:
         return []

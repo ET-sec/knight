@@ -25,22 +25,34 @@ for one call, failing closed at every step:
 3. Wait out the source's catalog rate, counted from the last query to it that
    the audit chain holds, and ask about a run or lane stop again, so a stop
    that came during the wait sends nothing. Record the lookup's start in the
-   audit chain (`call_started`, with its daemon), so a halt finds that daemon
-   even if this process dies; every query after it names the start. Then
-   start an egress guard open to that one address on TCP port 443 only and
-   run Knight's fetcher (osint/fetch.py) inside it, the same hardened
-   container every tool gets. A halt, a run stop or a lane stop is asked
-   about just before the guard starts and again once it is up.
+   audit chain (`call_started`), the lookup's commit: its call id, minted
+   when the lookup began and leased (reconcile.lease) until it returns, its
+   daemon, the address its guard opens, and its hard deadline, the
+   profile's timeout plus commit.TOOL_GRACE_SECONDS from now, never past the
+   window end. A halt finds that daemon even if this process dies, and
+   knight reconcile settles the start once the lease is free: a start no
+   query names gets an `abandoned` query, which takes no further one. Every
+   query after the start names it and every query of the lookup names its
+   call id. This lane takes no claim, no spend and no address slot; its
+   slot is the source's lock. Then start an egress guard open to that one
+   address on TCP port 443 only and run Knight's fetcher (osint/fetch.py)
+   inside it, the same hardened container every tool gets, both named and
+   labelled with the call (guard.call_labels); the guard drops all traffic
+   and exits commit.GUARD_GRACE_SECONDS after the hard deadline. A halt, a
+   run stop or a lane stop is asked about just before the guard starts and
+   again once it is up.
 4. Record every query in the audit chain: source, subject, time, bytes sent
    and received and the SHA-256 of the reply, and refused, skipped and failed
    ones too. A 403 or 429 stops the source for the rest of the run. A halt or
    a lane stop while the fetch runs kills the fetcher: its queries are
    recorded, the call reads as halted, and nothing it found is kept. A run
    stop lets a fetch already under way finish. The fetcher's timeout is cut
-   to the seconds left before the engagement window ends, measured once its
-   guard is up, a fetch whose guard comes up after the end never starts
-   (halted, `window_closed`), and a fetch
-   killed there reads as halted with the cause `window_closed`.
+   to the seconds left before its hard deadline, measured once its guard is
+   up. When that deadline is the engagement window's end, a fetch whose
+   guard comes up after it never starts and one killed there reads as
+   halted with the cause `window_closed`; an earlier deadline cuts the fetch
+   as its own timeout would (failed), and one passed before the fetch
+   started refuses it as `infra_transient`.
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
    is written. A raw reply is kept only when the scope sets `keep_raw`, and
@@ -78,11 +90,13 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, run, tools
+from knight import audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, reconcile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
 LANE = "osint"
+# Every lookup is one attempt at its call: a redirect hop is a call of its own, with its own id.
+ATTEMPT = 1
 # The one TCP port the fetcher connects to (osint/fetch.py, Pinned) and so the only one the egress guard opens. Every
 # source is HTTPS today; a source on another port would need the fetcher to dial it and a note on decision 0018.
 EGRESS_PORT = 443
@@ -433,8 +447,20 @@ def _is_source(tool: str) -> bool:
     return True
 
 
-def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
-    body = {
+def _query(call: dict[str, Any], *, call_id: str | None = None, **data: Any) -> dict[str, Any]:
+    """Record one query. One that names a start is refused once an `abandoned` query names that start (`abandon`).
+
+    `call_id` is the id osint.execute minted for the lookup; a lookup the dispatcher refused before the lane has none.
+    """
+    body = _query_body(call, call_id, **data)
+    start = body.get("start_entry")
+    return audit.append(call["engagement"], QUERY, body, check=_not_abandoned(start) if type(start) is int else None)
+
+
+def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[str, Any]:
+    return {
+        # The lookup's call id, the same in its start, its container names and labels, and every query it records.
+        **({"call_id": call_id} if call_id is not None else {}),
         "run_id": call["run_id"],
         # The kind and the source are the caller's words too: recorded only when they are the lane's own.
         "source": call["tool"] if _is_source(call["tool"]) else WITHHELD,
@@ -457,7 +483,62 @@ def _query(call: dict[str, Any], **data: Any) -> dict[str, Any]:
         **({"start_entry": call["start_entry"]} if "start_entry" in call else {}),
         **data,
     }
-    return audit.append(call["engagement"], QUERY, body)
+
+
+def abandoned_at(entries: list[dict[str, Any]], seq: int) -> int | None:
+    """The chain entry of the `abandoned` query naming the start at entry `seq`, or None."""
+    for e in entries:
+        data = e.get("data")
+        if e.get("kind") == QUERY and isinstance(data, dict) and data.get("status") == reconcile.ABANDONED and type(data.get("start_entry")) is int and data["start_entry"] == seq:
+            return int(e["seq"])
+    return None
+
+
+def _not_abandoned(seq: int) -> Callable[[list[dict[str, Any]]], str | None]:
+    """The check on a query naming the start at entry `seq`: a start knight reconcile abandoned takes no further query."""
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        at = abandoned_at(entries, seq)
+        return None if at is None else f"the osint call started at entry {seq} was abandoned at entry {at} by knight reconcile, so it takes no further query"
+
+    return check
+
+
+def abandon(
+    engagement: str,
+    start: dict[str, Any],
+    *,
+    reasons: list[str],
+    removed: list[str],
+    unstopped: bool,
+    check: Callable[[list[dict[str, Any]]], str | None],
+) -> dict[str, Any]:
+    """Settle an osint start that no query names, for knight reconcile: one `osint_query` with status `abandoned`.
+
+    An osint call's outcome is the queries naming its start, one or several (a mail posture lookup writes six), so
+    reconcile abandons a start only when none names it, and `_query` refuses any query after this one. The entry
+    carries the start's call id, run, source, daemon and destination address, failure class `unknown_outcome`, and
+    `unstopped` when the daemon did not confirm the call's containers gone, which keeps the start open. Its subject
+    and its kind are null, since the start does not record them, and so is `sent`: whether a question went out is
+    not known. `check` is reconcile's, run under the chain's lock: the start is still open and nothing names it.
+    Raises audit.AuditError when the chain refuses the entry.
+    """
+    data = start["data"]
+    call = {
+        "engagement": engagement,
+        "run_id": data.get("run_id"),
+        "tool": str(data.get("tool")),
+        "subject_kind": None,
+        "subject": None,
+        "destination_address": data.get("address"),
+        "daemon": data.get("daemon"),
+        "start_entry": start["seq"],
+    }
+    body = _query_body(
+        call, data.get("call_id"), subject_kind=None, sent=None, status=reconcile.ABANDONED, reasons=reasons, containers_removed=removed,
+        failure_class=failure.UNKNOWN_OUTCOME, **({"unstopped": True} if unstopped else {}),
+    )
+    return audit.append(engagement, QUERY, body, check=check)
 
 
 class SourceLock:
@@ -615,6 +696,35 @@ def execute(
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
 
+    The lookup's call id is minted first, so its start, its containers' names and labels and every query it records
+    name it, and its lease (reconcile.lease) is held from there until it returns, so knight reconcile leaves the
+    lookup alone while this process lives and may settle it once the process has died. A call whose engagement
+    cannot name a folder takes no lease; _execute refuses it before anything is recorded. The rest is _execute's.
+    """
+    call_id = secrets.token_hex(16)
+    engagement = call.get("engagement") if isinstance(call, dict) else None
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id)
+    with reconcile.lease(engagement, call_id):
+        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id)
+
+
+def _execute(
+    call: dict[str, Any],
+    verified_scope: dict[str, Any],
+    *,
+    lane_stopped: Callable[[], str | None] | None,
+    run_stopped: Callable[[], str | None] | None,
+    resolver: Callable[[str], str],
+    sleep: Callable[[float], None],
+    now: Callable[[], datetime],
+    via: str | None,
+    redirects: int,
+    public_key: Path | None,
+    call_id: str,
+) -> Result:
+    """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
+
     A run id the verified audit chain names in a pause that no acknowledgement signed with the operator's key
     (`public_key`) answers is refused first, as run.execute refuses it (run.pause_refusal, decision 0016), so a
     paused run stays paused in this lane in every process; without the key no acknowledgement counts, and a chain
@@ -641,7 +751,7 @@ def execute(
         # source_stopped), and one at a flagged decoy as `decoy`, as a call's record is, so a run credential can
         # leave it uncounted. A mark is written only when set, so every other query entry keeps its shape. The
         # failure class is written on every refused, failed or halted query.
-        _query(call, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, failure_class=cls)
+        _query(call, call_id=call_id, status=status, reasons=reasons, **{k: True for k, v in {**marks, "decoy": stop_lane}.items() if v}, failure_class=cls)
         result.status, result.reasons, result.queries = status, reasons, 1
         result.gate_refused, result.run_wide, result.stop_lane = by_gate, run_wide, stop_lane
         result.failure_class = cls
@@ -788,18 +898,35 @@ def execute(
         stop = run_or_lane()
         if stop:
             return refuse([stop[0]], cls=failure.MARKS[stop[1]], **{stop[1]: True})
+        # The start is this lookup's commit: no claim, no spend and no address slot in this lane, whose slot is the
+        # source's lock held here. Its hard deadline counts from now: the profile's timeout plus
+        # commit.TOOL_GRACE_SECONDS, never past the window end; the fetcher and its guard carry it as a label.
+        window_end = credential.window_end(verified_scope)
+        hard = commit.deadline_after(now(), prof.timeout_seconds, window_end)
+        # Whether the hard deadline is the window end, so a fetch cut or never started there was stopped by the window.
+        window_bound = window_end is not None and hard >= window_end
         # Before the fetcher's guard, under the lock: a halt reads the open starts to find every daemon that may run
-        # this engagement's work, the fetcher's included, even when the process running this lookup dies.
-        started = audit.append(call["engagement"], audit.CALL_STARTED, {"run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"]})
+        # this engagement's work, the fetcher's included, even when the process running this lookup dies, and
+        # knight reconcile finds the call's containers by the call id it records.
+        started = audit.append(call["engagement"], audit.CALL_STARTED, {
+            "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
+            "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
+        })
         call["start_entry"] = started["seq"]
-        # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else.
-        isolation = container.Isolation(guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image)
-        # No fetch runs past the window, as run.execute caps a tool: the profile's timeout, or the seconds left.
-        # box.run measures the seconds left once the guard is up, and starts no fetch once the window has ended.
-        deadline = credential.window_end(verified_scope)
+        # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The
+        # guard drops all traffic and exits commit.GUARD_GRACE_SECONDS after the hard deadline, never past the window end.
+        isolation = container.Isolation(
+            guard.EGRESS_NETWORK, call["run_id"], call["engagement"], LANE, allowed=call["destination_address"], port=EGRESS_PORT, guard_image=guard_image,
+            call_id=call_id, attempt=ATTEMPT, deadline=hard, until=commit.guard_until(hard, window_end),
+        )
         try:
-            # The container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
-            outcome = box.run(prof, argv, image, isolation, timeout=prof.timeout_seconds, stopped=stopped, ran=lambda: held.sent(now().timestamp()), deadline=deadline, clock=now)
+            # No fetch runs past its hard deadline, as run.execute caps a tool: box.run cuts the profile's timeout to the
+            # seconds left before it, measured once the guard is up, and starts no fetch once it has passed. The
+            # container ran, so questions may have gone out, whatever came of it: `ran` stamps the send.
+            outcome = box.run(
+                prof, argv, image, isolation, name=f"knight-{call_id}-{ATTEMPT}", timeout=prof.timeout_seconds, stopped=stopped,
+                ran=lambda: held.sent(now().timestamp()), deadline=hard, clock=now,
+            )
         except (guard.GuardError, daemons.DaemonError) as exc:
             return refuse([str(exc)], "failed", cls=failure.INFRA_TRANSIENT)
         except container.RunError as exc:
@@ -807,22 +934,29 @@ def execute(
             # A fetch whose only failure was its guard's removal finished; one whose kill or guard removal its daemon
             # did not confirm keeps its start open (audit.open_starts).
             unstopped = {"unstopped": True} if isinstance(exc, container.UnstoppedError) else {}
-            if exc.window_cut:
-                # The fetch ran into the window end and was killed there: the window stopped it, as a halt would.
+            if exc.window_cut and window_bound:
+                # The fetch ran into the window end and was killed there: the window stopped it, as a halt would. A cut
+                # at a hard deadline before the window end is the fetcher's own timeout, as the profile's would be.
                 said = f"the engagement window ended at {verified_scope['window']['end']} while the fetch ran: {exc}"
-                _query(call, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, failure_class=failure.POLICY)
+                _query(call, call_id=call_id, sent=True, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **unstopped, failure_class=failure.POLICY)
                 result.status, result.reasons, result.queries, result.failure_class = "halted", [said], 1, failure.POLICY
                 return result
             said = f"the fetch ran, but {exc}" if isinstance(exc.__cause__, guard.GuardError) else f"the fetch was cut off: {exc}"
             # Cut off at its timeout is the fetcher's own failure, as a tool's is; anything else is the guard or the daemon.
             cls = failure.TOOL if isinstance(exc.__cause__, subprocess.TimeoutExpired) else failure.INFRA_TRANSIENT
-            _query(call, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
+            _query(call, call_id=call_id, sent=True, status="failed", reasons=[said], **unstopped, failure_class=cls)
             result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, cls
             return result
+        if outcome.closed and not window_bound:
+            # The guard came up after a hard deadline before the window end, which only a wall clock that jumped (a sleep
+            # of the host) or a guard that took longer than the fetcher's whole timeout can do: Knight's own timing, so
+            # nothing was sent and the lookup can be run again.
+            said = f"the call's hard deadline {hard.strftime(commit.DEADLINE_FORMAT)} passed before its fetch started"
+            return refuse([said], cls=failure.INFRA_TRANSIENT, unstopped=outcome.unstopped)
         if outcome.closed:
             # The guard came up after the window ended, so the fetch never started and nothing was sent.
             said = f"the engagement window ended at {verified_scope['window']['end']} before the fetch started"
-            _query(call, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), failure_class=failure.POLICY)
+            _query(call, call_id=call_id, sent=False, status="halted", reasons=[said], cause=credential.WINDOW_CLOSED, **({"unstopped": True} if outcome.unstopped else {}), failure_class=failure.POLICY)
             result.status, result.reasons, result.failure_class = "halted", [said], failure.POLICY
             return result
         if outcome.stopped:
@@ -832,7 +966,7 @@ def execute(
         # A fetch that finished keeps its reply when only its guard's removal was not confirmed: every query it records
         # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
         after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
-        recorded = _record(call, verified_scope, outcome.proc, result, **after)
+        recorded = _record(call, verified_scope, outcome.proc, result, call_id=call_id, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
     killed = lane_stopped() if lane_stopped else None
@@ -858,8 +992,8 @@ def execute(
 def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
     """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
 
-    `after` is written into every query recorded here: `unstopped` and `cleanup` for a fetch whose guard's removal
-    was not confirmed.
+    `after` is written into every query recorded here: the lookup's `call_id`, and `unstopped` and `cleanup` for a
+    fetch whose guard's removal was not confirmed.
     """
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}

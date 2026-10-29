@@ -85,6 +85,8 @@ TOOL_GRACE_SECONDS = 30
 GUARD_GRACE_SECONDS = 120
 # The UTC form the hard deadline is recorded and labelled in (guard.call_labels writes the same).
 DEADLINE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+# osint.LANE, named here since osint imports this module: a start in that lane holds no address slot (`holders`).
+OSINT_LANE = "osint"
 
 
 def _monotonic() -> float:
@@ -132,7 +134,16 @@ def _whole(moment: datetime) -> datetime:
 
 def hard_deadline(budget: Deadline, timeout: int, window_end: datetime | None) -> datetime:
     """The time by which the call's tool must be gone: the budget's end plus `timeout` and TOOL_GRACE_SECONDS, or the window end if earlier."""
-    hard = budget.ends_at + timedelta(seconds=timeout + TOOL_GRACE_SECONDS)
+    return deadline_after(budget.ends_at, timeout, window_end)
+
+
+def deadline_after(commit_time: datetime, timeout: int, window_end: datetime | None) -> datetime:
+    """A hard deadline counted from `commit_time`: plus `timeout` and TOOL_GRACE_SECONDS, or the window end if earlier.
+
+    run.execute counts from its budget's end (`hard_deadline`); osint.execute, whose start is its commit, from the
+    moment it writes that start.
+    """
+    hard = commit_time + timedelta(seconds=timeout + TOOL_GRACE_SECONDS)
     return _whole(hard if window_end is None else min(hard, window_end))
 
 
@@ -172,12 +183,16 @@ def _spelling(value: Any) -> str | None:
 
 
 def holders(entries: list[dict[str, Any]], address: str) -> list[int]:
-    """The chain entries of the open starts (audit.open_starts) that hold `address`, oldest first."""
+    """The chain entries of the open starts (audit.open_starts) that hold `address`, oldest first.
+
+    An osint start records the address its fetcher's guard opened, a source's endpoint, and holds no address slot:
+    its lane's slot is the source's lock (osint.source_lock), so it is never counted here.
+    """
     own = _spelling(address)
     return [
         e["seq"]
         for e in audit.open_starts(entries)
-        if own is not None and isinstance(e.get("data"), dict) and _spelling(e["data"].get("address")) == own
+        if own is not None and isinstance(e.get("data"), dict) and e["data"].get("lane") != OSINT_LANE and _spelling(e["data"].get("address")) == own
     ]
 
 

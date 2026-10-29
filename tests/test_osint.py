@@ -15,11 +15,13 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -27,8 +29,9 @@ import yaml
 from opabin import needs_opa
 
 import dockerinfo
+import fakebackend
 import gitrepo
-from knight import audit, cli, credential, daemons, dispatch, doctor, gate, graph, osint, osint_parse, parse, paths, profile, run, scope
+from knight import audit, cli, credential, daemons, dispatch, doctor, failure, gate, graph, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1669,8 +1672,10 @@ def test_the_fetchers_guard_starts_from_the_image_made_ready_before_the_wait(sig
     monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append(k) or a[2])
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
     assert go(box, call(), verified(signed)).status == "done"
-    # A fetcher's call names no call id until slice 1.7 gives it one, so its guard carries no call labels.
-    assert started == [{"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": None, "attempt": None, "deadline": None, "until": None, "step": None}]
+    # A fetcher's call has an id, so its guard carries the call's labels and an --until.
+    (kw,) = started
+    assert re.fullmatch(r"[0-9a-f]{32}", kw["call_id"]) and kw["attempt"] == 1 and kw["deadline"] < kw["until"]
+    assert {k: v for k, v in kw.items() if k not in ("call_id", "deadline", "until")} == {"port": 443, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "attempt": 1, "step": None}
 
 
 # --- The osint guard opens only TCP 443 -----------------------------------------
@@ -2143,7 +2148,9 @@ def test_every_lookup_records_its_start_before_the_fetch(signed, box, monkeypatc
     assert go(box, call(), verified(signed)).status == "done"
     assert [e["kind"] for e in seen[0]] == ["call_started"]
     start = seen[0][0]
-    assert start["data"] == {"run_id": "r1", "lane": "osint", "tool": "crtsh", "plan": None, "daemon": DAEMON}
+    # The start also names the call, the address its guard opens and its hard deadline.
+    assert re.fullmatch(r"[0-9a-f]{32}", start["data"]["call_id"]) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", start["data"]["deadline"])
+    assert {k: v for k, v in start["data"].items() if k not in ("call_id", "deadline")} == {"run_id": "r1", "lane": "osint", "tool": "crtsh", "plan": None, "daemon": DAEMON, "address": PUBLIC}
     (q,) = entries(osint.QUERY)
     assert q.get("start_entry") == start["seq"]
     assert osint.records("lab-001")[0].get("start_entry") == start["seq"]
@@ -2171,7 +2178,7 @@ def test_a_fetch_whose_guard_cannot_be_removed_says_it_ran_and_keeps_its_start_o
     assert result.facts == 3 and result.failure_class is None
     (q,) = entries(osint.QUERY)
     assert q["sent"] is True and q["status"] == "done" and q["http_status"] == 200 and q.get("unstopped") is True
-    assert re.fullmatch(r"egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["cleanup"])
+    assert re.fullmatch(r"egress guard knight-[0-9a-f]{32}-1-guard may not have been removed: docker rm did not finish in 60 seconds", q["cleanup"])
     assert "failure_class" not in q
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
 
@@ -2194,5 +2201,139 @@ def test_a_fetch_stopped_once_its_guard_is_up_whose_guard_cannot_be_removed_keep
     q = entries(osint.QUERY)[-1]
     assert result.status == "refused" and box.cmds == []
     assert q["lane_stopped"] is True and q["sent"] is False and q.get("unstopped") is True
-    assert len(q["reasons"]) == 1 and re.fullmatch(rf"{re.escape(LANE_STOP)}; egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["reasons"][0])
+    assert len(q["reasons"]) == 1 and re.fullmatch(rf"{re.escape(LANE_STOP)}; egress guard knight-[0-9a-f]{{32}}-1-guard may not have been removed: docker rm did not finish in 60 seconds", q["reasons"][0])
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
+
+
+# --- An osint call's id, lease and deadline, and reconcile in the osint lane ----------
+# Each test below failed before its change.
+
+
+def _label(cmd, key):
+    """The value of the docker label `key` in one docker run command, or None when the command carries no such label."""
+    found = [cmd[i + 1].split("=", 1)[1] for i, a in enumerate(cmd[:-1]) if a == "--label" and cmd[i + 1].startswith(f"{key}=")]
+    return found[0] if found else None
+
+
+@needs_opa
+def test_osint_containers_carry_the_call_labels(signed, box, monkeypatch):
+    # A fetcher and its guard had random names and no label named their call, so knight reconcile could tie neither
+    # to the start that committed it, and the start recorded no call id, no address and no deadline. Now the call
+    # id is in the fetcher's name and in the knight.call, knight.attempt and knight.deadline labels of both
+    # containers, the start records the three, every query names the call, and no fetch outlives its hard deadline,
+    # which never passes the window end.
+    started = []
+    real = osint.guard.start
+    monkeypatch.setattr(osint.guard, "start", lambda *a, **k: started.append((a, k)) or real(*a, **k))
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    doc = verified(signed)
+    assert go(box, call(), doc).status == "done"
+    (cmd,) = box.cmds
+    name = re.fullmatch(r"knight-([0-9a-f]{32})-1", cmd[cmd.index("--name") + 1])
+    assert name, cmd
+    call_id = name.group(1)
+    (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    data = start["data"]
+    assert (data["call_id"], data["address"]) == (call_id, PUBLIC)
+    deadline = datetime.strptime(data["deadline"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    assert datetime.strptime(start["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC) < deadline <= credential.window_end(doc)
+    assert (_label(cmd, "knight.call"), _label(cmd, "knight.attempt"), _label(cmd, "knight.deadline")) == (call_id, "1", data["deadline"])
+    ((args, kwargs),) = started
+    assert args[2] == f"knight-{call_id}-1-guard"
+    assert (kwargs["call_id"], kwargs["attempt"], kwargs["deadline"]) == (call_id, 1, deadline)
+    assert deadline < kwargs["until"] <= credential.window_end(doc)
+    assert [q.get("call_id") for q in entries(osint.QUERY)] == [call_id]
+
+
+@needs_opa
+def test_an_osint_call_holds_its_lease_while_it_runs(signed, box, monkeypatch):
+    # An osint call took no lease, so knight reconcile could not tell a fetch still running from one whose process
+    # died. Now osint.execute holds the call's lease from its first step until it returns, as run.execute does.
+    seen = []
+    fetch = box.container
+
+    def held(cmd, name, timeout, **k):
+        found = re.fullmatch(r"knight-([0-9a-f]{32})-1", name)
+        if found is None:
+            seen.append(f"no call id in {name}")
+        else:
+            with reconcile.try_lease("lab-001", found.group(1)) as free:
+                seen.append(free)
+        return fetch(cmd, name, timeout, **k)
+
+    monkeypatch.setattr(osint.container, "_container", held)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed)).status == "done"
+    assert seen == [False]
+    leases = records.home() / "leases" / "lab-001"
+    assert not leases.exists() or list(leases.iterdir()) == []
+
+
+# The fake daemon's identity, as an osint start on it records it (tests/fakebackend.py).
+FAKE_DAEMON = {"name": "test", "host": "unix:///knight-test/docker.sock", "id": "test-daemon"}
+
+
+def _osint_start(call_id):
+    """A start as osint.execute writes it, on the fake daemon."""
+    deadline = (datetime.now(UTC) + timedelta(minutes=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data = {"call_id": call_id, "run_id": "r1", "lane": "osint", "tool": "crtsh", "plan": None, "daemon": dict(FAKE_DAEMON), "address": PUBLIC, "deadline": deadline}
+    return audit.append("lab-001", audit.CALL_STARTED, data)
+
+
+def _asked(start, **data):
+    """A query the fetch of `start` recorded, as osint.execute records one."""
+    c = {**call(), "destination": "crt.sh", "destination_address": PUBLIC, "daemon": dict(FAKE_DAEMON), "start_entry": start["seq"]}
+    return osint._query(c, call_id=start["data"]["call_id"], **data)
+
+
+def test_an_osint_start_with_no_query_is_abandoned_and_one_with_queries_is_not(monkeypatch):
+    # An osint call's outcome is one query or several naming its start (a mail posture lookup writes six), never one
+    # `call` entry, and reconcile read only `call` entries: it would have written a `call` entry, abandoned, for a
+    # start whose fetch had recorded its queries. Now reconcile abandons an osint start only when no query names it,
+    # with an `osint_query` entry of status `abandoned` (osint.abandon). A start whose queries say its guard may still
+    # stand is not abandoned; once its daemon confirms none of its containers is left, a slot_release closes it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    silent, asked = _osint_start(secrets.token_hex(16)), _osint_start(secrets.token_hex(16))
+    for question in ("MX example.com", "TXT example.com"):
+        _asked(asked, question=question, sent=True, status="done", http_status=200, unstopped=True, cleanup="egress guard may not have been removed")
+    for start in (silent, asked):
+        fake.place("lab-001", "osint", call_id=start["data"]["call_id"])
+    report = reconcile.reconcile("lab-001")
+    assert report["left"] == [], report
+    chain = audit.read("lab-001")
+    assert [e for e in chain if e["kind"] == "call"] == []
+    (abandoned,) = [e["data"] for e in chain if e["kind"] == osint.QUERY and e["data"]["status"] == reconcile.ABANDONED]
+    assert abandoned["start_entry"] == silent["seq"] and abandoned["call_id"] == silent["data"]["call_id"]
+    assert abandoned["failure_class"] == failure.UNKNOWN_OUTCOME and "unstopped" not in abandoned
+    assert (abandoned["run_id"], abandoned["source"], abandoned["daemon"], abandoned["destination_address"]) == ("r1", "crtsh", FAKE_DAEMON, PUBLIC)
+    (released,) = [e["data"] for e in chain if e["kind"] == audit.SLOT_RELEASE]
+    assert (released["start_entry"], released["how"]) == (asked["seq"], reconcile.KILL_CONFIRMED)
+    assert audit.open_starts(chain) == []
+    assert [e[1] for e in fake.events if e[0] == "kill_call"] == [silent["data"]["call_id"], asked["data"]["call_id"]]
+    assert reconcile.reconcile("lab-001")["entries"] == []
+
+
+def test_an_osint_start_whose_kill_is_not_confirmed_is_abandoned_unstopped(monkeypatch):
+    # As for a `call`: a daemon that does not answer leaves the abandoned query marked unstopped,
+    # so the start stays open and the next halt dials that daemon.
+    fakebackend.install(monkeypatch, fakebackend.FakeBackend(down="the socket is gone"))
+    start = _osint_start(secrets.token_hex(16))
+    report = reconcile.reconcile("lab-001")
+    assert report["left"], report
+    (abandoned,) = entries(osint.QUERY)
+    assert abandoned["status"] == reconcile.ABANDONED and abandoned["unstopped"] is True and abandoned["start_entry"] == start["seq"]
+    assert "the socket is gone" in abandoned["reasons"][0]
+    assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [start["seq"]]
+
+
+def test_a_start_an_abandoned_query_names_takes_no_further_query():
+    # Nothing stopped a query naming a start that reconcile had already abandoned, so a fetch that outlived its own
+    # lease could add outcomes to a call already settled. Now such a query is refused and the chain left as it was;
+    # a query naming another start still lands.
+    gone, live = _osint_start(secrets.token_hex(16)), _osint_start(secrets.token_hex(16))
+    _asked(gone, status=reconcile.ABANDONED, reasons=["the process that ran this call ended"], failure_class=failure.UNKNOWN_OUTCOME)
+    before = audit.read("lab-001")
+    with pytest.raises(audit.AuditError, match=rf"the osint call started at entry {gone['seq']} was abandoned at entry {before[-1]['seq']}"):
+        _asked(gone, question="certificates for %.example.com", sent=True, status="done", http_status=200)
+    assert audit.read("lab-001") == before
+    assert _asked(live, question="certificates for %.example.com", sent=True, status="done", http_status=200)["data"]["start_entry"] == live["seq"]
