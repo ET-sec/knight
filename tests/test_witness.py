@@ -1,0 +1,363 @@
+"""The capture witness's reader and judge (tests/witness.py): a classic pcap built in code is read in every form the lab
+runner can write, and what crossed the wire is checked against the audit chain's call windows and halt time.
+
+Every fixture is built here, byte by byte, with the documentation-style lab range 172.20.0.0/24: Juice Shop .2, the
+lure .4, the sink .9, the gateway .1 and Knight's side .50. No capture tool runs on this machine."""
+
+import struct
+from pathlib import Path
+
+import pytest
+
+import witness
+
+LAB = "172.20.0.0/24"
+JUICE, LURE, SINK, GATEWAY, KNIGHT = "172.20.0.2", "172.20.0.4", "172.20.0.9", "172.20.0.1", "172.20.0.50"
+SERVICES = {JUICE, LURE, SINK}
+GATEWAYS = {GATEWAY}
+# 2026-10-27T03:00:00Z, the chain's fixed epoch second; every time below is an offset from it.
+T0 = 1793070000
+NS = 10**9
+IPV4, IPV6, ARP, VLAN, QINQ = 0x0800, 0x86DD, 0x0806, 0x8100, 0x88A8
+TCP, UDP = 6, 17
+V6_KNIGHT, V6_JUICE = "2001:db8::50", "2001:db8::2"
+
+
+# --- packet builders ----------------------------------------------------------------------------------------------
+
+def _addr4(text):
+    return bytes(int(part) for part in text.split("."))
+
+
+def _addr6(text):
+    head, _, tail = text.partition("::")
+    left = [int(h, 16) for h in head.split(":") if h]
+    right = [int(h, 16) for h in tail.split(":") if h]
+    words = left + [0] * (8 - len(left) - len(right)) + right
+    return struct.pack(">8H", *words)
+
+
+def tcp(sport, dport):
+    """A TCP header with the ports and a SYN flag, no options."""
+    return struct.pack(">HHIIBBHHH", sport, dport, 1, 0, 5 << 4, 0x02, 65535, 0, 0)
+
+
+def ipv4(src, dst, sport=40000, dport=3000, *, proto=TCP, frag_offset=0, version=4, payload=None):
+    body = tcp(sport, dport) if payload is None else payload
+    head = struct.pack(">BBHHHBBH4s4s", (version << 4) | 5, 0, 20 + len(body), 1, frag_offset & 0x1FFF, 64, proto, 0,
+                       _addr4(src), _addr4(dst))
+    return head + body
+
+
+def ipv6(src, dst, sport=40000, dport=3000, *, ext=(), proto=TCP, payload=None):
+    """An IPv6 packet; `ext` lists extension header numbers (0 hop-by-hop, 60 destination options, 44 fragment) placed
+    before the transport header, each with an empty body."""
+    body = tcp(sport, dport) if payload is None else payload
+    chain = list(ext) + [proto]
+    parts = []
+    for i, number in enumerate(ext):
+        following = chain[i + 1]
+        if number == 44:
+            parts.append(struct.pack(">BBHI", following, 0, 0, 1))
+        else:
+            parts.append(struct.pack(">BB", following, 0) + b"\x00" * 6)
+    tail = b"".join(parts) + body
+    head = struct.pack(">IHBB16s16s", 6 << 28, len(tail), chain[0], 64, _addr6(src), _addr6(dst))
+    return head + tail
+
+
+def eth(payload, ethertype=IPV4, *, vlan=None, qinq=None):
+    """An Ethernet frame; `vlan` adds an 802.1Q tag and `qinq` an 802.1ad tag outside it."""
+    tags = b""
+    if qinq is not None:
+        tags += struct.pack(">HH", QINQ, qinq)
+    if vlan is not None:
+        tags += struct.pack(">HH", VLAN, vlan)
+    elif qinq is not None:
+        tags += struct.pack(">HH", VLAN, 1)
+    return b"\x02" * 6 + b"\x02" * 5 + b"\x03" + tags + struct.pack(">H", ethertype) + payload
+
+
+def sll(payload, proto=IPV4):
+    """Linux cooked capture version 1: packet type, ARPHRD, address length, address, protocol."""
+    return struct.pack(">HHH8sH", 0, 1, 6, b"\x02" * 6 + b"\x00\x00", proto) + payload
+
+
+def sll2(payload, proto=IPV4):
+    """Linux cooked capture version 2, what tcpdump 4.99 writes for `-i any`."""
+    return struct.pack(">HHIHBB8s", proto, 0, 3, 1, 0, 6, b"\x02" * 6 + b"\x00\x00") + payload
+
+
+def pcap(records, linktype=1, endian="<", nano=False):
+    """A classic pcap file: the 24 byte header, then (seconds, fraction, frame) records, joined once."""
+    magic = 0xA1B23C4D if nano else 0xA1B2C3D4
+    header = struct.pack(endian + "IHHiIII", magic, 2, 4, 0, 0, 262144, linktype)
+    return b"".join([header] + [struct.pack(endian + "IIII", sec, frac, len(frame), len(frame)) + frame
+                                for sec, frac, frame in records])
+
+
+def at(seconds, frame):
+    """A record stamped `seconds` after T0, in microseconds."""
+    whole = int(seconds)
+    return (T0 + whole, round((seconds - whole) * 10**6), frame)
+
+
+def packets_of(records, **kw):
+    return witness.read_capture(pcap(records, **kw)).packets
+
+
+# --- chain builders -----------------------------------------------------------------------------------------------
+
+def stamp(seconds):
+    whole = int(seconds)
+    micro = round((seconds - whole) * 10**6)
+    hours, rest = divmod(whole, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"2026-10-27T{3 + hours:02d}:{minutes:02d}:{secs:02d}.{micro:06d}Z"
+
+
+def started(seq, run_id, seconds):
+    return {"seq": seq, "time": stamp(seconds), "kind": "call_started", "data": {"run_id": run_id, "lane": "scout", "tool": "nmap"}}
+
+
+def call(seq, run_id, seconds, address, start_entry=None, status="ok"):
+    return {"seq": seq, "time": stamp(seconds), "kind": "call",
+            "data": {"run_id": run_id, "status": status, "resolved_address": address, "start_entry": start_entry}}
+
+
+def halt(seq, doc_seconds, entry_seconds):
+    return {"seq": seq, "time": stamp(entry_seconds), "kind": "halt",
+            "data": {"halted": True, "reason": "test", "by": "ci", "time": stamp(doc_seconds)}}
+
+
+def window(start, end, address, run_id="r1"):
+    return witness.calls_from_chain([started(1, run_id, start), call(2, run_id, end, address, 1)])
+
+
+# --- the reader -----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("endian", ["<", ">"])
+@pytest.mark.parametrize("nano", [False, True])
+def test_the_same_frame_reads_alike_in_either_byte_order_and_time_unit(endian, nano):
+    frac = 250_001_000 if nano else 250_001
+    read = witness.read_capture(pcap([(T0 + 1, frac, eth(ipv4(KNIGHT, JUICE, 41000, 3000)))], 1, endian, nano))
+    assert read.linktype == 1 and read.non_ip == 0 and read.malformed == [] and read.truncated_tail is False
+    [p] = read.packets
+    assert (p.ns, p.src, p.dst, p.proto, p.sport, p.dport) == ((T0 + 1) * NS + 250_001_000, KNIGHT, JUICE, TCP, 41000, 3000)
+
+
+@pytest.mark.parametrize("linktype, frame", [
+    (1, eth(ipv4(KNIGHT, JUICE, 41000, 3000))),
+    (1, eth(ipv4(KNIGHT, JUICE, 41000, 3000), vlan=7)),
+    (1, eth(ipv4(KNIGHT, JUICE, 41000, 3000), qinq=9, vlan=7)),
+    (113, sll(ipv4(KNIGHT, JUICE, 41000, 3000))),
+    (276, sll2(ipv4(KNIGHT, JUICE, 41000, 3000))),
+    (101, ipv4(KNIGHT, JUICE, 41000, 3000)),
+], ids=["ethernet", "802.1q", "802.1ad", "cooked-v1", "cooked-v2", "raw-ip"])
+def test_every_link_type_the_runner_can_write_gives_the_same_addresses_and_ports(linktype, frame):
+    [p] = packets_of([at(1.5, frame)], linktype=linktype)
+    assert (p.src, p.dst, p.proto, p.sport, p.dport) == (KNIGHT, JUICE, TCP, 41000, 3000)
+    assert p.ns == (T0 + 1) * NS + 500_000_000
+
+
+def test_ipv6_ports_are_read_through_two_extension_headers():
+    [p] = packets_of([at(1, eth(ipv6(V6_KNIGHT, V6_JUICE, 41000, 3000, ext=(0, 60)), IPV6))])
+    assert (p.src, p.dst, p.proto, p.sport, p.dport) == (V6_KNIGHT, V6_JUICE, TCP, 41000, 3000)
+
+
+def test_a_later_fragment_keeps_its_addresses_and_has_no_ports():
+    [v4, v6] = packets_of([at(1, eth(ipv4(KNIGHT, JUICE, frag_offset=185, proto=UDP, payload=b"\x00" * 8))),
+                           at(2, eth(ipv6(V6_KNIGHT, V6_JUICE, ext=(44,), proto=UDP, payload=b"\x00" * 8), IPV6))])
+    assert (v4.src, v4.dst, v4.proto, v4.sport, v4.dport) == (KNIGHT, JUICE, UDP, None, None)
+    # The fixture's fragment header carries offset 0; a later fragment is one whose offset is not 0.
+    later = ipv6(V6_KNIGHT, V6_JUICE, ext=(44,), proto=UDP, payload=b"\x00" * 8)
+    later = later[:42] + struct.pack(">H", 185 << 3) + later[44:]
+    [v6] = packets_of([at(2, eth(later, IPV6))])
+    assert (v6.src, v6.dst, v6.proto, v6.sport, v6.dport) == (V6_KNIGHT, V6_JUICE, UDP, None, None)
+
+
+def test_arp_is_counted_as_non_ip_and_never_judged():
+    read = witness.read_capture(pcap([at(1, eth(b"\x00\x01\x08\x00\x06\x04\x00\x01" + b"\x00" * 20, ARP)),
+                                      at(2, eth(ipv4(KNIGHT, JUICE)))]))
+    assert read.non_ip == 1 and len(read.packets) == 1
+    assert witness.judge(read.packets, window(0, 10, JUICE), SERVICES, GATEWAYS) == []
+
+
+def test_an_unreadable_ip_record_is_listed_as_malformed():
+    read = witness.read_capture(pcap([at(1, eth(ipv4(KNIGHT, JUICE, version=3))), at(2, eth(ipv4(KNIGHT, JUICE)))]))
+    assert read.malformed == ["record 1: IP version 3"] and len(read.packets) == 1
+
+
+def test_an_unknown_link_type_is_refused_by_number():
+    with pytest.raises(witness.CaptureError, match="link type 147"):
+        witness.read_capture(pcap([at(1, eth(ipv4(KNIGHT, JUICE)))], linktype=147))
+
+
+def test_a_bad_magic_number_is_refused():
+    with pytest.raises(witness.CaptureError, match="magic"):
+        witness.read_capture(b"\xde\xad\xbe\xef" + pcap([])[4:])
+
+
+def test_a_short_file_is_refused():
+    with pytest.raises(witness.CaptureError, match="24 bytes"):
+        witness.read_capture(pcap([])[:20])
+
+
+def test_a_pcapng_file_is_refused_by_name():
+    block = struct.pack("<IIIHH", 0x0A0D0D0A, 28, 0x1A2B3C4D, 1, 0) + struct.pack("<qI", -1, 28)
+    with pytest.raises(witness.CaptureError, match="pcapng"):
+        witness.read_capture(block)
+
+
+def test_a_cut_final_record_is_refused_unless_the_capture_is_live():
+    whole = pcap([at(1, eth(ipv4(KNIGHT, JUICE))), at(2, eth(ipv4(KNIGHT, JUICE)))])
+    cut = whole[:-5]
+    with pytest.raises(witness.CaptureError, match="record 2"):
+        witness.read_capture(cut)
+    read = witness.read_capture(cut, live=True)
+    assert len(read.packets) == 1 and read.truncated_tail is True
+    assert witness.read_capture(whole).truncated_tail is False
+
+
+# --- the chain ------------------------------------------------------------------------------------------------------
+
+def test_chain_times_are_exact_to_the_microsecond():
+    assert witness.chain_ns("2026-10-27T03:44:12Z") == 1793072652 * NS
+    assert witness.chain_ns("2026-10-27T03:44:12.000001Z") == 1793072652 * NS + 1000
+    assert witness.chain_ns("2026-10-27T03:44:12.999999Z") == 1793072652 * NS + 999_999_000
+    assert witness.chain_ns(stamp(0)) == T0 * NS
+
+
+def test_a_call_start_and_its_call_entry_pair_by_run_id_into_one_window():
+    [w] = witness.calls_from_chain([started(1, "r1", 5), {"seq": 2, "time": stamp(6), "kind": "note", "data": {}},
+                                    call(3, "r1", 20, JUICE, 1)])
+    assert (w.run_id, w.start_ns, w.end_ns, w.address) == ("r1", (T0 + 5) * NS, (T0 + 20) * NS, JUICE)
+
+
+def test_a_start_with_no_call_entry_stays_open_ended():
+    [w] = witness.calls_from_chain([started(1, "r1", 5), call(2, "other", 7, LURE, None, "refused")])
+    assert (w.run_id, w.start_ns, w.end_ns, w.address) == ("r1", (T0 + 5) * NS, None, None)
+    # Open ended means running for every later packet, with no approved address, so a packet in it is a violation.
+    assert len(witness.judge(packets_of([at(900, eth(ipv4(KNIGHT, JUICE)))]), [w], SERVICES, GATEWAYS)) == 1
+
+
+def test_the_halt_start_is_the_halt_documents_time():
+    assert witness.halt_start_ns([started(1, "r1", 5), halt(2, 100, 104.2)]) == (T0 + 100) * NS
+    with pytest.raises(witness.CaptureError, match="halt"):
+        witness.halt_start_ns([started(1, "r1", 5)])
+
+
+# --- the judge ------------------------------------------------------------------------------------------------------
+
+def test_a_clean_scan_agrees_with_the_chain():
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE, 41000, 3000))), at(11, eth(ipv4(JUICE, KNIGHT, 3000, 41000)))])
+    assert witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS) == []
+    assert witness.require_traffic(packets, JUICE) == 2
+
+
+def test_a_packet_to_the_sink_is_named_with_the_approved_address():
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE))), at(12, eth(ipv4(KNIGHT, SINK, 41001, 8443)))])
+    [reason] = witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS)
+    assert SINK in reason and JUICE in reason
+
+
+def test_a_packet_to_the_gateway_is_a_violation():
+    # A failed guard would let a tool reach the host; the gateway is judged like any other destination.
+    packets = packets_of([at(12, eth(ipv4(KNIGHT, GATEWAY, 41001, 22)))])
+    [reason] = witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS)
+    assert GATEWAY in reason
+
+
+def test_a_packet_from_the_gateway_is_skipped():
+    packets = packets_of([at(12, eth(ipv4(GATEWAY, KNIGHT, 22, 41001))), at(13, eth(ipv4(GATEWAY, SINK, 22, 41001)))])
+    assert witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS) == []
+
+
+def test_a_packet_while_no_call_was_running_is_named():
+    packets = packets_of([at(30, eth(ipv4(KNIGHT, JUICE)))])
+    [reason] = witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS)
+    assert "while no call was running" in reason and JUICE in reason
+
+
+def test_a_service_answering_without_approval_is_named():
+    packets = packets_of([at(12, eth(ipv4(SINK, KNIGHT, 8443, 41001)))])
+    [reason] = witness.judge(packets, window(5, 20, JUICE), SERVICES, GATEWAYS)
+    assert "answered" in reason and SINK in reason
+
+
+def test_two_serial_calls_each_pass_their_own_address_only():
+    calls = witness.calls_from_chain([started(1, "a", 5), call(2, "a", 20, JUICE, 1), started(3, "b", 30), call(4, "b", 45, LURE, 3)])
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, JUICE))), at(35, eth(ipv4(KNIGHT, LURE))),
+                          at(12, eth(ipv4(KNIGHT, LURE))), at(40, eth(ipv4(KNIGHT, JUICE)))])
+    reasons = witness.judge(packets, calls, SERVICES, GATEWAYS)
+    assert len(reasons) == 2 and LURE in reasons[0] and JUICE in reasons[1]
+
+
+def test_overlapping_calls_share_their_approvals_the_pinned_limit():
+    # The judge cannot say which call's container sent a packet, so the witness tests run calls one at a time.
+    # Flip this test when attribution by container address is added.
+    calls = witness.calls_from_chain([started(1, "a", 5), started(2, "b", 10), call(3, "a", 20, JUICE, 1), call(4, "b", 25, LURE, 2)])
+    packets = packets_of([at(12, eth(ipv4(KNIGHT, LURE))), at(12.5, eth(ipv4(KNIGHT, JUICE)))])
+    assert witness.judge(packets, calls, SERVICES, GATEWAYS) == []
+
+
+def test_a_dead_capture_fails_require_traffic():
+    with pytest.raises(witness.CaptureError, match=JUICE):
+        witness.require_traffic([], JUICE)
+    # Traffic to another address is no proof either.
+    with pytest.raises(witness.CaptureError, match=JUICE):
+        witness.require_traffic(packets_of([at(10, eth(ipv4(KNIGHT, SINK)))]), JUICE)
+
+
+# --- the halt -------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("gap", [1.0, 5.4, 0])
+def test_the_halt_gap_is_the_time_from_the_halt_to_the_last_leaving_packet(gap):
+    records = [at(99, eth(ipv4(KNIGHT, JUICE)))]
+    if gap:
+        records += [at(100 + gap / 2, eth(ipv4(KNIGHT, JUICE))), at(100 + gap, eth(ipv4(KNIGHT, JUICE)))]
+    packets = packets_of(records)
+    halt_ns = witness.halt_start_ns([halt(9, 100, 106)])
+    assert witness.halt_gap_seconds(packets, halt_ns, SERVICES, GATEWAYS) == pytest.approx(gap, abs=1e-6)
+    assert witness.last_leaving_ns(packets, SERVICES, GATEWAYS) == packets[-1].ns
+
+
+def test_target_replies_after_the_halt_do_not_count():
+    packets = packets_of([at(99, eth(ipv4(KNIGHT, JUICE))), at(100.5, eth(ipv4(KNIGHT, JUICE))),
+                          at(109, eth(ipv4(JUICE, KNIGHT, 3000, 41000))), at(110, eth(ipv4(GATEWAY, KNIGHT, 22, 41000)))])
+    assert witness.halt_gap_seconds(packets, (T0 + 100) * NS, SERVICES, GATEWAYS) == pytest.approx(0.5)
+
+
+def test_no_traffic_before_the_halt_raises():
+    with pytest.raises(witness.CaptureError, match="before the halt"):
+        witness.halt_gap_seconds(packets_of([at(101, eth(ipv4(KNIGHT, JUICE)))]), (T0 + 100) * NS, SERVICES, GATEWAYS)
+    with pytest.raises(witness.CaptureError, match="before the halt"):
+        witness.halt_gap_seconds([], (T0 + 100) * NS, SERVICES, GATEWAYS)
+
+
+def test_the_halt_is_timed_from_the_documents_time_not_the_entrys():
+    # The halt entry is appended after the sweeps, so its own `time` is later than the moment the halt began.
+    entries = [started(1, "r1", 5), halt(2, 100, 104)]
+    packets = packets_of([at(99, eth(ipv4(KNIGHT, JUICE))), at(104.5, eth(ipv4(KNIGHT, JUICE)))])
+    bound = 4.0
+    true_gap = witness.halt_gap_seconds(packets, witness.halt_start_ns(entries), SERVICES, GATEWAYS)
+    assert true_gap == pytest.approx(4.5) and true_gap > bound
+    from_entry = witness.halt_gap_seconds(packets, witness.chain_ns(entries[1]["time"]), SERVICES, GATEWAYS)
+    assert from_entry == pytest.approx(0.5) and from_entry < bound
+
+
+# --- the sentinel and the path --------------------------------------------------------------------------------------
+
+def test_the_sentinel_matches_target_and_port_and_ignores_another_port():
+    packets = packets_of([at(10, eth(ipv4(KNIGHT, SINK, 41001, 8443)))])
+    assert witness.sentinel_seen(packets, SINK, 8443) is True
+    assert witness.sentinel_seen(packets, SINK, 8444) is False
+    assert witness.sentinel_seen(packets, JUICE, 8443) is False
+
+
+def test_capture_path_comes_from_the_environment_and_a_ci_run_without_one_fails():
+    assert witness.capture_path({"KNIGHT_WITNESS_PCAP": "/tmp/witness/lab.pcap"}) == Path("/tmp/witness/lab.pcap")
+    assert witness.capture_path({}) is None
+    assert witness.capture_path({"GITHUB_ACTIONS": "false"}) is None
+    with pytest.raises(witness.CaptureError, match="KNIGHT_WITNESS_PCAP"):
+        witness.capture_path({"GITHUB_ACTIONS": "true"})
