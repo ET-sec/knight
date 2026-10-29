@@ -683,6 +683,64 @@ def test_a_resolver_blip_at_recheck_kills_nothing(monkeypatch, down):
     assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
 
 
+@pytest.mark.parametrize("error", [audit.LockTimeout("the chain lock was held for 60 seconds"), OSError(28, "No space left on device")], ids=["lock", "disk"])
+def test_a_proof_unknown_entry_that_cannot_be_written_is_written_by_the_next_check(monkeypatch, error):
+    # The transition was marked before an unguarded append, so a lock timeout or a full disk
+    # escaped attach, which never raises, and no later check wrote the proof_unknown entry for that transition.
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]["verified"]
+    outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    append = audit.append
+    fails = [error]
+
+    def flaky(engagement, kind, data, *a, **k):
+        if kind == authorize.PROOF_UNKNOWN and fails:
+            raise fails.pop()
+        return append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", flaky)
+    first = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
+    assert first["unknown"] is True and _kinds("proof_unknown") == []
+    again = prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"]["app.example.test"]
+    assert again["unknown"] is True
+    (unknown,) = _kinds("proof_unknown")
+    assert unknown["entry"] == "app.example.test"
+
+
+def test_a_proof_unknown_entry_that_never_writes_still_stops_the_run_at_the_bound(monkeypatch):
+    # The owed entry keeps the proof unknown, so its retries and its stop at the bound go on while the chain fails.
+    stops = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: stops.append(world.clock[0]) or ["c1"])
+    sc = letter()
+    world = World({rec("app.example.test"): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    outage: set[str] = set()
+    prover = _outage_prover(world, outage)
+    prover.attach(sc, "app.example.test")
+    held = world.clock[0]
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc), sc)
+    prover.on_revoke = cred.revoke
+    _fake_waits(world, prover, [])
+    append = audit.append
+
+    def failing(engagement, kind, data, *a, **k):
+        if kind == authorize.PROOF_UNKNOWN:
+            raise audit.LockTimeout("the chain lock was held for 60 seconds")
+        return append(engagement, kind, data, *a, **k)
+
+    monkeypatch.setattr(audit, "append", failing)
+    outage.update({R1, R2})
+    world.clock[0] += prover.recheck_after
+    cred.renew()
+    (stop,) = stops
+    assert stop <= held + prover.recheck_after + credential.RENEW_EVERY
+    assert "proof_stale" in cred.revoked_reason
+
+
 @pytest.mark.parametrize("configured", [None, 15])
 @pytest.mark.parametrize("phase", [0, 1, 30, 59])
 def test_a_sustained_outage_stops_running_work_at_recheck_plus_one_renewal(monkeypatch, configured, phase):

@@ -470,6 +470,8 @@ class Prover:
         self._cache: dict[tuple[str, str], tuple[datetime, dict[str, Any]]] = {}
         # (summary hash, entry) -> the latest unknown answer for a proof whose holding answer the cache keeps.
         self._unknown: dict[tuple[str, str], dict[str, Any]] = {}
+        # Keys whose proof_unknown entry could not be written; the next check that finds them unknown writes it.
+        self._owed: set[tuple[str, str]] = set()
 
     # --- what needs a proof
 
@@ -577,7 +579,8 @@ class Prover:
         now = self._now()
         with self._lock:
             cached = self._cache.get(key)
-            pending = self._unknown.get(key)
+            # An unknown answer whose proof_unknown entry is still owed is checked again, so that check writes it.
+            pending = self._unknown.get(key) if key not in self._owed else None
         if not fresh and cached and now - cached[0] < self.recheck_after and not _expired(cached[1], now):
             return cached[1]
         if not fresh and cached and pending is not None and now < self._stale_at(cached[0]) and not _expired(cached[1], now):
@@ -606,16 +609,26 @@ class Prover:
                     result, stale = self._stale(current[0], result), True
                 else:
                     # Due and unanswered: the holding answer stays with its time, and this one answers the calls.
-                    kept_at, first = current[0], key not in self._unknown
+                    kept_at, first = current[0], key not in self._unknown or key in self._owed
                     self._unknown[key] = result
+                    self._owed.discard(key)
             if kept_at is None:
                 revoke = held and not holds(result)
                 self._cache[key] = (now, result)
                 self._unknown.pop(key, None)
+                self._owed.discard(key)
         if kept_at is not None:
             if first:
                 # One entry when a holding proof goes unknown, never one per retry; every check has its own entry too.
-                audit.append(str(scope.get("engagement", "")), PROOF_UNKNOWN, {"entry": entry, "reason": result.get("reason"), "held_at": kept_at.strftime(STAMP), "stale_at": self._stale_at(kept_at).strftime(STAMP)})
+                try:
+                    audit.append(str(scope.get("engagement", "")), PROOF_UNKNOWN, {"entry": entry, "reason": result.get("reason"), "held_at": kept_at.strftime(STAMP), "stale_at": self._stale_at(kept_at).strftime(STAMP)})
+                except (audit.AuditError, OSError):
+                    # The chain lock timed out or the disk is full: the entry stays owed, so the next check that finds
+                    # the proof unknown writes it, and this one still answers unknown, since attach never raises. The
+                    # proof stays unknown meanwhile, so its retries and its stop at the bound go on as before.
+                    with self._lock:
+                        if self._unknown.get(key) is result:
+                            self._owed.add(key)
             return result
         if revoke:
             self._stop(scope, entry, result, stale)
@@ -720,6 +733,7 @@ class Prover:
             result = self._stale(checked, pending)
             self._cache[key] = (now, result)
             del self._unknown[key]
+            self._owed.discard(key)
         self._stop(scope, entry, result, stale=True)
         return result
 
