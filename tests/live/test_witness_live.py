@@ -126,12 +126,16 @@ def flush(pcap: Path, canary: Canary) -> tuple[witness.Capture, list[witness.Pac
     capture and the packets stamped before the sentinel, which are the ones a test judges.
     """
     port = 20000 + secrets.randbelow(40000)
+    # Only a packet stamped after the probe left can be the sentinel. The canary takes an address another container of
+    # this run held a minute earlier (the verifier's ZAP client, a replay), and that container's replies arrived on
+    # ephemeral ports in the same range, so an old reply matched a random port once and the test judged an empty window.
+    sent_ns = time.time_ns()
     probe(canary.address, port)
     deadline = time.monotonic() + FLUSH_SECONDS
     while True:
         capture = witness.read_capture(pcap.read_bytes(), live=True)
         assert capture.malformed == [], f"the capture holds records the reader cannot read: {capture.malformed[:5]}"
-        sentinel = [p.ns for p in capture.packets if p.dst == canary.address and p.dport == port]
+        sentinel = [p.ns for p in capture.packets if p.dst == canary.address and p.dport == port and p.ns >= sent_ns]
         if sentinel:
             return capture, [p for p in capture.packets if p.ns < sentinel[0]]
         assert time.monotonic() < deadline, f"the capture never showed the sentinel to {canary.address}:{port} within {FLUSH_SECONDS} s"
