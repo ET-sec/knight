@@ -2,10 +2,12 @@
 
 Every evidence folder under $KNIGHT_HOME is named here and nowhere else:
 `evidence/` (tool output kept under its SHA-256), `runs/<run_id>/` (run
-records), and `osint/<engagement>/` with its `records/` and `raw/` folders.
-The writers (`store_evidence`, `write_run_record`, `write_osint_record`,
-`keep_sealed`) are the only code that puts files there, and the readers
-below are the only code that reads them.
+records), `osint/<engagement>/` with its `records/` and `raw/` folders, and
+`loot/<engagement>/` (the secrets loot.py moved out of run records, under
+their handles). The writers (`store_evidence`, `write_run_record`,
+`write_osint_record`, `keep_sealed`, and loot.py through `loot_dir`) are the
+only code that puts files there, and the readers below are the only code
+that reads them.
 
 The engagement's audit chain is the index. It is read once and verified,
 and every finished call in it names its run record and that record's
@@ -74,6 +76,13 @@ def osint_dir(engagement: str) -> Path:
     if not paths.safe_id(engagement):
         raise RecordError(f"engagement id {engagement!r} cannot name a folder")
     return home() / "osint" / engagement
+
+
+def loot_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's loot: the handle key and one owner-only file per secret loot.py moved out of a record."""
+    if not paths.safe_id(engagement):
+        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
+    return home() / "loot" / engagement
 
 
 # --- writers ----------------------------------------------------------------------

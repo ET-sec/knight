@@ -49,3 +49,7 @@ No model, advisor or planner rule can move a finding, and the scanner's own conf
 - The id covers the parameter name and path as the parser cleaned them. Two parameter names that differ only by characters the parser strips (control characters, every Unicode format character and the other invisible ones in `output.py`) give one id, so one finding stands for both; a target cannot use invisible characters to split one weakness into many findings or hide one behind another.
 - The OWASP Top 10 2021 category comes from the CWE lists OWASP publishes for each category; a CWE in none of them gets none, and CWE-259 gets two.
 - Severity stays the scanner's; Knight's priority for a finding comes from the published formula once the knowledge base exists.
+
+## Notes
+
+- 2026-10-29: a session value or other secret in an alert's text becomes a loot handle before the record is written (`src/knight/loot.py`, LOOT-01). The free text fields, `evidence_excerpt` and `attack`, carry `{loot:<kind>:<handle>}`, where the handle names the value in the engagement's loot store. `path` and `param`, which the id hashes, carry `{loot:<kind>}` alone: a second scan of the same place carries a new session id, and a handle in the path would give that one weakness a new id each time, the fault the rejected alternative "the evidence text in the id" names. A record written before this note is scrubbed when `knight findings` reads it, so a finding whose path held a session value changes id once; no finding is verified or dropped yet, so nothing stored depends on an id.

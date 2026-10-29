@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -13,13 +14,16 @@ from pathlib import Path
 
 import pytest
 
-from knight import cli, daemons, findings, gate, parse, profile, run
+from knight import audit, cli, daemons, findings, gate, parse, profile, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
+# A synthetic report whose session values are canaries (LOOT-01); no value in it is a real secret.
+SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
+CANARIES = ("KNIGHTCANARYSESSION0001", "KNIGHTCANARYSESSION0002", "KNIGHTCANARYSESSION0003", "KNIGHTCANARYBEARER0004")
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -470,6 +474,58 @@ def test_findings_read_only_what_the_chain_vouches_for(verified, home, docker, m
     with pytest.raises(findings.FindingError, match="no longer matches its hash"):
         findings.collect("lab-001")
     assert cli.main(["findings", "lab-001"]) == 2
+
+
+@needs_opa
+def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, capsys):
+    """LOOT-01: a session value ZAP saw reaches neither the record nor the finding, while the raw report keeps it, hashed into the chain."""
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
+    assert result.status == "done", result.reasons
+    assert len(result.alerts) == 3
+    record = result.record.read_text()
+    found = findings.collect("lab-001")
+    assert len(found) == 3
+    assert cli.main(["findings", "lab-001", "--json"]) == 0
+    printed = capsys.readouterr().out
+    for canary in CANARIES:
+        assert canary not in record and canary not in json.dumps(found) and canary not in printed
+    url = next(f for f in found if f["standards"]["zap_plugin_id"] == 3)
+    assert url["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
+    assert re.fullmatch(r"\{loot:url_secret:L-[0-9a-f]{12}\}", url["evidence_excerpt"])
+    cookie = next(f for f in found if f["standards"]["zap_plugin_id"] == 10010)
+    assert re.fullmatch(r"Set-Cookie: JSESSIONID=\{loot:cookie:L-[0-9a-f]{12}\}; Path=/; HttpOnly", cookie["evidence_excerpt"])
+    # The raw report is stored byte for byte, canaries included, and the chain entry still names its hash.
+    raw = (home / "evidence" / result.evidence_sha256).read_bytes()
+    assert raw == SESSION_VALUES.read_bytes() and all(c.encode() in raw for c in CANARIES)
+    entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
+    assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
+    assert entry["data"]["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
+    store = home / "loot" / "lab-001"
+    assert sorted(p.name for p in store.iterdir() if p.name != "handle.key") == sorted(p.name for p in store.glob("L-*.json")) and len(list(store.glob("L-*.json"))) == 4
+
+
+@needs_opa
+def test_findings_scrub_a_record_written_before_loot(verified, home, docker, monkeypatch, capsys):
+    """A record written before loot.py existed holds the values; findings.collect scrubs them at read time."""
+    from knight import loot
+
+    real = loot.scrub
+    monkeypatch.setattr(loot, "scrub", lambda engagement, run_id, tool, records, fields: (records, 0))
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
+    assert result.status == "done", result.reasons
+    record = result.record.read_text()
+    assert all(c in record for c in CANARIES)
+    monkeypatch.setattr(loot, "scrub", real)
+    found = findings.collect("lab-001")
+    assert len(found) == 3
+    assert cli.main(["findings", "lab-001", "--json"]) == 0
+    printed = capsys.readouterr().out
+    for canary in CANARIES:
+        assert canary not in json.dumps(found) and canary not in printed
+    assert next(f for f in found if f["standards"]["zap_plugin_id"] == 3)["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
+    # The record on disk is what the chain vouches for and is left as written.
+    assert result.record.read_text() == record
+    assert len(list((home / "loot" / "lab-001").glob("L-*.json"))) == 4
 
 
 def test_no_chain_no_findings(home):

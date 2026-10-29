@@ -135,9 +135,12 @@ def test_the_path_helpers_name_folders_under_knight_home_and_refuse_ids_that_can
     assert records.evidence_path(digest) == home / "evidence" / digest
     assert records.run_dir("r1") == home / "runs" / "r1"
     assert records.osint_dir(ENGAGEMENT) == home / "osint" / ENGAGEMENT
+    assert records.loot_dir(ENGAGEMENT) == home / "loot" / ENGAGEMENT
     with pytest.raises(records.RecordError, match="is not a SHA-256"):
         records.evidence_path("../token.key")
     with pytest.raises(records.RecordError, match="cannot name"):
         records.run_dir("../r1")
     with pytest.raises(records.RecordError, match="cannot name"):
         records.osint_dir("../" + ENGAGEMENT)
+    with pytest.raises(records.RecordError, match="cannot name"):
+        records.loot_dir("../" + ENGAGEMENT)

@@ -1,0 +1,75 @@
+{
+  "@programName": "ZAP",
+  "@version": "2.17.0",
+  "@generated": "synthetic fixture, every value is a canary and none is a real secret",
+  "site": [
+    {
+      "@name": "http://juice-shop.lab.test:3000",
+      "@host": "juice-shop.lab.test",
+      "@port": "3000",
+      "@ssl": "false",
+      "alerts": [
+        {
+          "pluginid": "10010",
+          "alertRef": "10010",
+          "alert": "Cookie No HttpOnly Flag",
+          "riskcode": "1",
+          "confidence": "2",
+          "cweid": "1004",
+          "wascid": "13",
+          "desc": "<p>synthetic</p>",
+          "instances": [
+            {
+              "uri": "http://juice-shop.lab.test:3000/rest/user/login",
+              "method": "POST",
+              "param": "JSESSIONID",
+              "attack": "",
+              "evidence": "Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION0001; Path=/; HttpOnly",
+              "otherinfo": ""
+            }
+          ]
+        },
+        {
+          "pluginid": "3",
+          "alertRef": "3",
+          "alert": "Session ID in URL Rewrite",
+          "riskcode": "2",
+          "confidence": "3",
+          "cweid": "200",
+          "wascid": "13",
+          "desc": "<p>synthetic</p>",
+          "instances": [
+            {
+              "uri": "http://juice-shop.lab.test:3000/cart;jsessionid=KNIGHTCANARYSESSION0002?sid=KNIGHTCANARYSESSION0003",
+              "method": "GET",
+              "param": "jsessionid",
+              "attack": "",
+              "evidence": "KNIGHTCANARYSESSION0002",
+              "otherinfo": ""
+            }
+          ]
+        },
+        {
+          "pluginid": "10111",
+          "alertRef": "10111",
+          "alert": "Authentication Request Identified",
+          "riskcode": "0",
+          "confidence": "3",
+          "cweid": "287",
+          "wascid": "1",
+          "desc": "<p>synthetic</p>",
+          "instances": [
+            {
+              "uri": "http://juice-shop.lab.test:3000/rest/basket/1",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004",
+              "otherinfo": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

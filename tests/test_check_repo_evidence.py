@@ -63,6 +63,7 @@ def test_an_evidence_path_built_outside_records_is_an_error(tmp_path):
         "c = home.joinpath('osint', 'e')\n"
         "d = os.path.join(home, 'records')\n"
         "e = home / 'raw'\n"
+        "f = home / 'loot' / 'e'\n"
     )
     fine = (
         "import os\n"
@@ -72,7 +73,7 @@ def test_an_evidence_path_built_outside_records_is_an_error(tmp_path):
         "g = Path('h') / 'plans' / 'p.json'\n"
     )
     errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body, "src/knight/fine.py": fine})
-    assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7, 8, 9)]
+    assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (5, 6, 7, 8, 9, 10)]
 
 
 def test_a_module_git_does_not_track_is_never_checked(tmp_path):

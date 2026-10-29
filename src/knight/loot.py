@@ -1,0 +1,214 @@
+"""Loot: a secret a tool's output carries moves to an owner-only store, and the record keeps a handle in its place (LOOT-01).
+
+A Zed Attack Proxy (ZAP) alert repeats what the target sent: a `Set-Cookie`
+line with a live session id, a URL with the id rewritten into its path, an
+`Authorization` header. The crawler's page paths and titles can carry the
+same. Left in the run record, a value reaches `knight findings`, the attack
+graph and every reader of the record, and the finding id would change with
+every new session.
+
+`scrub` runs on the parsed records before they are written (run.execute) and
+again when `findings.collect` reads a record written before this module
+existed. It finds each secret with the detectors in DETECTORS, keeps the
+value in one owner-only JSON file per handle under
+`$KNIGHT_HOME/loot/<engagement>/` (records.loot_dir), and replaces every
+occurrence in the records' text fields. A free text field (`evidence`,
+`attack`, `title`) gets the full handle, `{loot:<kind>:<handle>}`; a field the
+finding id hashes (`path`, `param`) gets `{loot:<kind>}` alone, so one weakness
+keeps one id across scans that carry different session values (decision
+0019, note of 2026-10-29). The handle is `L-` and 12 hexadecimal characters
+of a hash-based message authentication code (HMAC) with SHA-256 over the kind
+and the value, under a 32-byte key made once per engagement, so the same
+secret maps to the same handle inside an engagement and to nothing outside it.
+
+The raw tool output in the evidence store is never changed: the audit chain
+hashes exactly what the tool printed. The store itself is plaintext,
+owner-only files, like the evidence; LIMITATIONS.md says so, and slice 2.1
+encrypts both. Nothing reads the store yet (LOOT-02 to LOOT-04 belong to a
+later slice), and the surface is kept to `scrub`, `handle`, `detect` and the
+field tables so that slice can replace the store.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from collections.abc import Callable
+from typing import Any
+
+from knight import parse, paths, records
+
+KEY_FILE = "handle.key"
+# The fields of each parser's records that repeat the target's text, in the order the finding reads them.
+FIELDS: dict[str, tuple[str, ...]] = {"zap_json_v1": ("evidence", "attack", "param", "path"), "scrapling_crawl_v1": ("path", "title")}
+# The fields findings.finding_id hashes: they get the kind alone, so the id holds across session values.
+ID_FIELDS = frozenset({"path", "param"})
+# A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
+MIN_LENGTH = 8
+# A handle or placeholder already in a record is never read as a secret, so a scrub is idempotent.
+HANDLE_TEXT = re.compile(r"\{loot:[a-z_]+(?::L-[0-9a-f]{12})?\}")
+CUT_HANDLE = re.compile(r"\{loot:[^}]*$")
+
+# A parameter or cookie name that says its value is a session, token, key, secret, password or credential.
+SECRET_NAME = re.compile(r"(?i)(?:.*(?:sess|token|secret|passw|pwd|auth(?!or)|credential|bearer|api[-_]?key|access[-_]?key|private[-_]?key).*|(?:.*[-_.])?(?:sid|ssid|key|jwt|otp))")
+COOKIE_LINE = re.compile(r"(?i)\b(set-cookie|cookie)\s*:\s*([^\r\n]*)")
+URL_VALUE = re.compile(r"[;?&]([^=;?&#\s/]+)=([^;?&#\s]+)")
+AUTHORIZATION = re.compile(r"(?i)\bauthorization\s*:\s*(?:[a-z][a-z0-9-]*\s+)?([^\s,;]+)")
+JWT = re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+AWS_ACCESS_KEY_ID = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
+GITHUB_TOKEN = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b")
+SLACK_TOKEN = re.compile(r"\bxox[abeprs]-[A-Za-z0-9-]{10,}\b")
+PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
+
+Found = list[tuple[str, str]]
+
+
+class LootError(Exception):
+    """A secret the output carried could not be moved to the loot store."""
+
+
+def _worth(value: str) -> bool:
+    return len(value) >= MIN_LENGTH and not value.isspace() and "{loot:" not in value
+
+
+def _cookies(text: str) -> Found:
+    """The value of each cookie in a `Set-Cookie:` or `Cookie:` line; a Set-Cookie line's attributes after the first pair are not cookies."""
+    out: Found = []
+    for line in COOKIE_LINE.finditer(text):
+        pairs = [p.strip() for p in line.group(2).split(";")]
+        if line.group(1).lower() == "set-cookie":
+            pairs = pairs[:1]
+        for pair in pairs:
+            name, equals, value = pair.partition("=")
+            value = value.strip().strip('"')
+            if equals and name.strip() and " " not in value and _worth(value):
+                out.append(("cookie", value))
+    return out
+
+
+def _url_values(text: str) -> Found:
+    """A path parameter (`;name=value`) or query value whose name says it is a session, token, key, secret or password."""
+    return [("url_secret", m.group(2)) for m in URL_VALUE.finditer(text) if SECRET_NAME.fullmatch(m.group(1)) and _worth(m.group(2))]
+
+
+def _authorization(text: str) -> Found:
+    return [("authorization", m.group(1)) for m in AUTHORIZATION.finditer(text) if _worth(m.group(1))]
+
+
+def _shape(kind: str, pattern: re.Pattern[str]) -> Callable[[str], Found]:
+    return lambda text: [(kind, m.group(0)) for m in pattern.finditer(text) if _worth(m.group(0))]
+
+
+# Shapes first, so a token that also sits in a query or a cookie keeps the name of what it is.
+DETECTORS: tuple[Callable[[str], Found], ...] = (
+    _shape("private_key", PRIVATE_KEY),
+    _shape("jwt", JWT),
+    _shape("aws_access_key_id", AWS_ACCESS_KEY_ID),
+    _shape("github_token", GITHUB_TOKEN),
+    _shape("slack_token", SLACK_TOKEN),
+    _authorization,
+    _cookies,
+    _url_values,
+)
+
+
+def detect(text: str) -> Found:
+    """Every (kind, value) the detectors find in `text`, each value once under the first kind that named it."""
+    found: dict[str, str] = {}
+    for detector in DETECTORS:
+        for kind, value in detector(text):
+            found.setdefault(value, kind)
+    return [(kind, value) for value, kind in found.items()]
+
+
+def _key(engagement: str) -> bytes:
+    """The engagement's 32-byte handle key, made owner-only on first use, as osint._key makes the token key."""
+    try:
+        folder = paths.private_dir(records.loot_dir(engagement))
+    except records.RecordError as exc:
+        raise LootError(str(exc)) from exc
+    path = folder / KEY_FILE
+    try:
+        paths.write_private(path, secrets.token_bytes(32))
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise LootError(f"loot key {path} cannot be written: {exc}") from exc
+    key = path.read_bytes()
+    if len(key) != 32:
+        raise LootError(f"{path} does not hold a 32-byte key")
+    return key
+
+
+def _handle(key: bytes, kind: str, value: str) -> str:
+    return "L-" + hmac.new(key, kind.encode() + b"\x00" + value.encode(), hashlib.sha256).hexdigest()[:12]
+
+
+def handle(engagement: str, kind: str, value: str) -> str:
+    """The handle `value` gets in this engagement: the same secret gives the same handle here and another one elsewhere."""
+    return _handle(_key(engagement), kind, value)
+
+
+def _keep(engagement: str, run_id: str, tool: str, key: bytes, kind: str, value: str) -> str:
+    """Write the secret's file under its handle; one already kept stays, so `first_run` is the run that first saw it."""
+    h = _handle(key, kind, value)
+    body = {"handle": h, "kind": kind, "value": value, "first_run": run_id, "tool": tool}
+    try:
+        paths.write_private(records.loot_dir(engagement) / f"{h}.json", (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    except FileExistsError:
+        pass
+    except (OSError, records.RecordError) as exc:
+        raise LootError(f"loot {h} cannot be kept: {exc}") from exc
+    return h
+
+
+def _cap(field: str, text: str) -> str:
+    limit = parse.MAX_URL if field == "path" else parse.MAX_FIELD
+    if len(text) <= limit:
+        return text
+    # A handle cut in the middle would read as text; drop the tail instead.
+    return CUT_HANDLE.sub("", text[:limit])
+
+
+def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], fields: tuple[str, ...]) -> tuple[list[dict[str, Any]], int]:
+    """The parsed records with every secret in `fields` moved to the loot store, and how many distinct secrets moved.
+
+    Two passes: the detectors find the values in every record of the batch, then
+    every occurrence of each value is replaced in every record's text fields, so
+    an evidence field that holds a bare value found in a URL goes too. The input
+    list is not changed. Nothing is written when nothing is found.
+    """
+    found: dict[str, str] = {}
+    for row in rows:
+        if isinstance(row, dict):
+            for field in fields:
+                value = row.get(field)
+                if isinstance(value, str):
+                    for kind, secret in detect(value):
+                        found.setdefault(secret, kind)
+    if not found:
+        return list(rows), 0
+    key = _key(engagement)
+    handles = {secret: (kind, _keep(engagement, run_id, tool, key, kind, secret)) for secret, kind in found.items()}
+    # Longest first, so a value that contains another is replaced whole.
+    order = sorted(handles, key=len, reverse=True)
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        new = dict(row)
+        for field in fields:
+            text = new.get(field)
+            if not isinstance(text, str):
+                continue
+            for secret in order:
+                if secret in text:
+                    kind, h = handles[secret]
+                    text = text.replace(secret, f"{{loot:{kind}}}" if field in ID_FIELDS else f"{{loot:{kind}:{h}}}")
+            new[field] = _cap(field, text)
+        out.append(new)
+    return out, len(found)

@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,6 +19,10 @@ from knight import approval, audit, authorize, cli, container, credential, daemo
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
+# A synthetic ZAP report whose session values are canaries (LOOT-01); none is a real secret.
+ZAP_SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
+ZAP_SCAN = {"engagement": "lab-001", "run_id": "z1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test",
+            "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
 needs_opa = pytest.mark.skipif(shutil.which("opa") is None, reason="opa not installed")
 live = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -263,6 +269,47 @@ def test_dry_run_prints_the_hash_and_runs_nothing(verified, home, docker):
     assert result.argv[-1] == "{resolved_ip}"
     assert docker.calls == []
     assert not home.exists()
+
+
+@needs_opa
+def test_a_zap_run_writes_handles_and_the_evidence_hash_still_matches_the_chain(verified, home, docker, monkeypatch):
+    """LOOT-01: the run record carries loot handles in place of the session values; the raw report is stored whole and its hash is the chain's."""
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    record = json.loads(result.record.read_text())
+    alerts = json.dumps(record["alerts"])
+    assert "KNIGHTCANARY" not in alerts
+    # Three of the four secrets sit in free text and carry full handles; the fourth sits in a path alone, as a kind placeholder.
+    assert len(re.findall(r"\{loot:[a-z_]+:L-[0-9a-f]{12}\}", alerts)) == 3
+    assert len(re.findall(r"\{loot:url_secret\}", alerts)) == 2
+    raw = (home / "evidence" / result.evidence_sha256).read_bytes()
+    assert raw == ZAP_SESSION_VALUES.read_bytes() and b"KNIGHTCANARYSESSION0001" in raw
+    entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
+    assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
+    assert entry["data"]["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
+    store = home / "loot" / "lab-001"
+    assert store.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in store.iterdir())
+
+
+@needs_opa
+def test_a_zap_run_fails_when_the_loot_store_refuses_a_secret(verified, home, docker, monkeypatch):
+    """A secret that cannot move to the store never stays in the record: the call fails and no alert is kept."""
+    from knight import loot
+
+    def refuse(engagement, run_id, tool, rows, fields):
+        raise loot.LootError("no room")
+
+    monkeypatch.setattr(loot, "scrub", refuse)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.alerts is None
+    assert result.reasons == ["the loot store refused a secret the output carried: no room"]
+    record = json.loads(result.record.read_text())
+    assert record["failure"] == "harness" and "KNIGHTCANARY" not in json.dumps(record)
 
 
 @needs_opa

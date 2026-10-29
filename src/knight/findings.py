@@ -31,7 +31,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from knight import records, schema
+from knight import loot, records, schema
 from knight.gate import repo_root
 
 SCHEMA_ID = "knight.finding/1"
@@ -169,6 +169,8 @@ def collect(engagement: str) -> list[dict[str, Any]]:
                 raise FindingError(f"record {name} holds alerts from a tool that reports none")
             if not alerts:
                 continue
+            # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
+            alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
             evidence = records.evidence_digest(body, name)
             scheme, port = _origin(body, name)
             target = records.canonical_target(call["target"])
@@ -198,7 +200,7 @@ def collect(engagement: str) -> list[dict[str, Any]]:
                         found[f["id"]]["sources"].append(source)
                     continue
                 found[f["id"]] = f
-    except records.RecordError as exc:
+    except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
     for f in found.values():

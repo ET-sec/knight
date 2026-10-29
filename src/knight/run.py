@@ -102,7 +102,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, container, daemons, decision, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -858,10 +858,20 @@ def execute(
     elif prof.data.get("parser"):
         try:
             records = parse.parse(prof.data["parser"], proc.stdout)
+            fields = loot.FIELDS.get(prof.data["parser"])
+            if fields:
+                # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
+                # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
+                records, _ = loot.scrub(call["engagement"], call["run_id"], call["tool"], records, fields)
         except parse.ParseError as exc:
             result.status = "failed"
             result.reasons = [f"parser refused the output: {exc}"]
             extra["failure"] = "parser"
+        except loot.LootError as exc:
+            # Without the store the secret would stay in the record, so the call fails and nothing parsed is kept.
+            result.status = "failed"
+            result.reasons = [f"the loot store refused a secret the output carried: {exc}"]
+            extra["failure"] = "harness"
         else:
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]

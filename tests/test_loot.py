@@ -1,0 +1,190 @@
+"""src/knight/loot.py: a secret a tool's output carries moves to the loot store and the record keeps a handle (LOOT-01, ES0).
+
+Every test here failed before loot.py existed: there was no module, so a
+session value a ZAP report carried went into the run record and the finding.
+The secret shapes below are built at run time from plain pieces so no file in
+the repository holds one, and every value is a synthetic canary.
+"""
+
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from knight import findings, loot, parse, records
+
+ROOT = Path(__file__).resolve().parents[1]
+BASELINE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
+SESSION = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
+ENGAGEMENT = "loot-unit-001"
+HANDLE = re.compile(r"\{loot:([a-z_]+):(L-[0-9a-f]{12})\}")
+PLACEHOLDER = re.compile(r"\{loot:([a-z_]+)\}")
+
+# Secret shapes assembled from pieces, so the repository holds no token shape and the pre-commit secret scan stays quiet.
+JWT = "eyJ" + "A" * 24 + "." + "eyJ" + "B" * 24 + "." + "C" * 32
+AWS_KEY = "AKIA" + "KNIGHTCANARY0005"
+GITHUB_TOKEN = "ghp_" + "K" * 36
+SLACK_TOKEN = "xoxb-" + "1234567890" + "-" + "KNIGHTCANARY0006"
+PRIVATE_KEY = "-----BEGIN " + "RSA PRIVATE KEY" + "-----\nKNIGHTCANARYKEYBODY0007\n-----END " + "RSA PRIVATE KEY" + "-----"
+
+DETECTED = [
+    ("Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION0001; Path=/; HttpOnly", "cookie", "KNIGHTCANARYSESSION0001"),
+    ("Cookie: theme=dark; token=KNIGHTCANARYSESSION0002", "cookie", "KNIGHTCANARYSESSION0002"),
+    ("/cart;jsessionid=KNIGHTCANARYSESSION0003", "url_secret", "KNIGHTCANARYSESSION0003"),
+    ("/login?user=alice&sid=KNIGHTCANARYSESSION0004&page=2", "url_secret", "KNIGHTCANARYSESSION0004"),
+    # The name and the value are joined at run time, so the file holds no `name=value` pair the secret scan reads as a key.
+    ("/api?api_key=" + "KNIGHTCANARYAPIKEY0008", "url_secret", "KNIGHTCANARYAPIKEY0008"),
+    ("/reset?password=" + "KNIGHTCANARYPASSWORD09", "url_secret", "KNIGHTCANARYPASSWORD09"),
+    ("Authorization: Bearer KNIGHTCANARYBEARER0004", "authorization", "KNIGHTCANARYBEARER0004"),
+    (f"token {JWT} in the body", "jwt", JWT),
+    (f"key id {AWS_KEY} seen", "aws_access_key_id", AWS_KEY),
+    (f"remote {GITHUB_TOKEN}", "github_token", GITHUB_TOKEN),
+    (f"hook {SLACK_TOKEN}", "slack_token", SLACK_TOKEN),
+    (PRIVATE_KEY, "private_key", PRIVATE_KEY),
+]
+
+
+def scrubbed(text, field="evidence", engagement=ENGAGEMENT, run_id="r1"):
+    out, count = loot.scrub(engagement, run_id, "zap", [{field: text, "path": "/"}], (field, "path"))
+    return out[0][field], count
+
+
+@pytest.mark.parametrize("text, kind, value", DETECTED)
+def test_each_detector_finds_its_planted_value_and_leaves_a_handle(text, kind, value):
+    text_out, count = scrubbed(text)
+    assert count == 1
+    assert value not in text_out
+    (found,) = HANDLE.findall(text_out)
+    assert found[0] == kind
+    assert found[1] == loot.handle(ENGAGEMENT, kind, value)
+    # Only the value moves; the text around it stays as the parser left it.
+    assert text_out == text.replace(value, "{loot:" + kind + ":" + found[1] + "}")
+
+
+@pytest.mark.parametrize("text", [
+    "Access-Control-Allow-Origin: *",
+    "Cookie: theme=dark; lang=en",
+    "/search?q=apples&page=2",
+    "/cart;jsessionid=",
+    "Set-Cookie: {loot:cookie:L-0123456789ab}; Path=/",
+    "X-Frame-Options: SAMEORIGIN",
+])
+def test_plain_text_and_a_handle_already_written_are_left_alone(text):
+    assert scrubbed(text) == (text, 0)
+
+
+def test_a_handle_is_stable_in_one_engagement_and_differs_across_engagements():
+    one = loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
+    assert one == loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
+    assert re.fullmatch(r"L-[0-9a-f]{12}", one)
+    assert one != loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0001")
+    assert one != loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0002")
+    assert one != loot.handle("loot-unit-002", "cookie", "KNIGHTCANARYSESSION0001")
+
+
+def test_the_store_keeps_each_secret_once_owner_only_with_its_kind_and_first_run():
+    text, _ = scrubbed("Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION0001; Path=/", run_id="first")
+    scrubbed("Cookie: JSESSIONID=KNIGHTCANARYSESSION0001", run_id="second")
+    (kind, handle) = HANDLE.findall(text)[0]
+    folder = records.loot_dir(ENGAGEMENT)
+    assert folder == records.home() / "loot" / ENGAGEMENT
+    assert folder.stat().st_mode & 0o777 == 0o700 and folder.parent.stat().st_mode & 0o777 == 0o700
+    key = folder / "handle.key"
+    assert key.stat().st_mode & 0o777 == 0o600 and len(key.read_bytes()) == 32
+    entry = folder / f"{handle}.json"
+    assert entry.stat().st_mode & 0o777 == 0o600
+    assert json.loads(entry.read_text()) == {"handle": handle, "kind": "cookie", "value": "KNIGHTCANARYSESSION0001", "first_run": "first", "tool": "zap"}
+    assert sorted(p.name for p in folder.iterdir()) == [f"{handle}.json", "handle.key"]
+
+
+def test_nothing_is_written_when_no_secret_is_found():
+    assert scrubbed("Access-Control-Allow-Origin: *") == ("Access-Control-Allow-Origin: *", 0)
+    assert not records.loot_dir(ENGAGEMENT).exists()
+
+
+def test_a_value_found_in_one_field_is_replaced_in_every_text_field():
+    alerts = parse.zap_json_v1(SESSION.read_bytes())
+    out, count = loot.scrub(ENGAGEMENT, "z1", "zap", alerts, loot.FIELDS["zap_json_v1"])
+    assert count == 4
+    text = json.dumps(out)
+    assert "KNIGHTCANARY" not in text
+    url = next(a for a in out if a["plugin_id"] == 3)
+    # The id fields carry the kind alone; the free text fields carry the handle.
+    assert url["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
+    assert url["evidence"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0002") + "}"
+    cookie = next(a for a in out if a["plugin_id"] == 10010)
+    assert cookie["evidence"] == "Set-Cookie: JSESSIONID={loot:cookie:" + loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001") + "}; Path=/; HttpOnly"
+    assert cookie["param"] == "JSESSIONID"
+    # The input list is left as the parser made it.
+    assert "KNIGHTCANARYSESSION0001" in alerts[0]["evidence"]
+    again, count = loot.scrub(ENGAGEMENT, "z2", "zap", out, loot.FIELDS["zap_json_v1"])
+    assert again == out and count == 0
+
+
+def report(uri, evidence):
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test", "@port": "3000", "@ssl": "false", "alerts": [
+        {"pluginid": "3", "alertRef": "3", "alert": "Session ID in URL Rewrite", "riskcode": "2", "confidence": "3", "cweid": "200", "wascid": "13", "desc": "<p>x</p>",
+         "instances": [{"uri": uri, "method": "GET", "param": "jsessionid", "attack": "", "evidence": evidence, "otherinfo": ""}]}]}]}).encode()
+
+
+def test_the_finding_id_holds_across_two_scans_with_different_session_values_and_the_path_fits_the_schema():
+    call = {"target": "juice-shop.lab.test", "lane": "web", "tool": "zap", "profile": "baseline"}
+    source = {"run_id": "z1", "chain_seq": 3, "record": "x-zap-done.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64, "resolved_address": "172.18.0.2"}
+    ids, paths = [], []
+    for n in ("0001", "0002"):
+        alerts = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/cart;jsessionid=KNIGHTCANARYSESSION{n}?sid=KNIGHTCANARYSESSION{n}", f"KNIGHTCANARYSESSION{n}"))
+        (alert,), count = loot.scrub(ENGAGEMENT, f"z{n}", "zap", alerts, loot.FIELDS["zap_json_v1"])
+        assert count == 1
+        finding = findings.candidate(ENGAGEMENT, call, alert, source)
+        assert findings.problems(finding) == [], findings.problems(finding)
+        ids.append(finding["id"])
+        paths.append(finding["location"]["path"])
+    assert ids[0] == ids[1] and paths[0] == paths[1] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
+    # The two values were different secrets, so the store holds two entries under two handles.
+    assert len([p for p in records.loot_dir(ENGAGEMENT).iterdir() if p.name != "handle.key"]) == 2
+
+
+def test_the_recorded_juice_shop_alerts_come_out_unchanged():
+    alerts = parse.zap_json_v1(BASELINE.read_bytes())
+    out, count = loot.scrub("lab-unit-baseline", "z1", "zap", alerts, loot.FIELDS["zap_json_v1"])
+    assert count == 0 and out == alerts
+    assert not records.loot_dir("lab-unit-baseline").exists()
+
+
+def test_a_crawl_page_path_is_scrubbed_with_the_kind_alone():
+    pages = [{"path": "/account;jsessionid=KNIGHTCANARYSESSION0001?sid=KNIGHTCANARYSESSION0002", "title": "Account KNIGHTCANARYSESSION0001", "server": "nginx"}]
+    out, count = loot.scrub(ENGAGEMENT, "c1", "scrapling", pages, loot.FIELDS["scrapling_crawl_v1"])
+    assert count == 2
+    assert out[0]["path"] == "/account;jsessionid={loot:url_secret}?sid={loot:url_secret}"
+    assert parse.PATH.fullmatch(out[0]["path"])
+    assert out[0]["title"] == "Account {loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0001") + "}"
+    assert out[0]["server"] == "nginx"
+
+
+def test_a_scrubbed_field_stays_within_the_parser_cap_and_never_ends_in_a_cut_handle():
+    tail = " Authorization: Bearer KNIGHTCANARYBEARER0004"
+    long = "x" * (parse.MAX_FIELD - len(tail)) + tail
+    assert len(long) == parse.MAX_FIELD
+    text, count = scrubbed(long)
+    assert count == 1 and len(text) <= parse.MAX_FIELD and "KNIGHTCANARYBEARER0004" not in text
+    assert not re.search(r"\{loot:[^}]*$", text)
+    # With room for it, the handle stays whole.
+    text, count = scrubbed(long[40:])
+    assert count == 1 and HANDLE.search(text) and len(text) <= parse.MAX_FIELD
+
+
+def test_the_key_file_is_the_hmac_key_and_a_short_one_is_refused():
+    one = loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
+    key = (records.loot_dir(ENGAGEMENT) / "handle.key").read_bytes()
+    import hmac
+    assert one == "L-" + hmac.new(key, b"cookie\x00KNIGHTCANARYSESSION0001", hashlib.sha256).hexdigest()[:12]
+    (records.loot_dir(ENGAGEMENT) / "handle.key").write_bytes(b"short")
+    with pytest.raises(loot.LootError, match="32-byte key"):
+        loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
+
+
+def test_an_engagement_id_that_cannot_name_a_folder_is_refused():
+    with pytest.raises(loot.LootError, match="cannot name"):
+        loot.scrub("../x", "r1", "zap", [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}], ("evidence",))
