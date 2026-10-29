@@ -5,6 +5,7 @@ moves nothing, and the attempt log lists the verdicts.
 The setup writes records and chain entries the way the run loop and `knight verify` do, with run.write_record and
 plain audit.append, so what each test exercises is the reader."""
 
+import dataclasses
 import importlib.util
 import json
 from pathlib import Path
@@ -60,14 +61,19 @@ def request_of(finding):
     return {"method": loc["method"], "url": f"{loc['scheme']}://{header}{loc['path']}", "param": loc["param"], "request_sha256": sha256}
 
 
-def replay(finding, fixture, run_id="v1", status="done", **replay_of):
-    """A replay call of the finding's request whose three replies are a fixture's, as the run loop records it; its chain entry."""
+def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha256=None, **replay_of):
+    """A replay call of the finding's request whose three replies are a fixture's, as the run loop records it; its chain entry.
+
+    `inputs` changes the call's typed inputs and `reply_sha256` the request hash the replies carry, for the cases a
+    reader must refuse.
+    """
     loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
-    out = b"".join(json.dumps({**json.loads(line), "request_sha256": sha256}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
+    said = reply_sha256 or sha256
+    out = b"".join(json.dumps({**json.loads(line), "request_sha256": said}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
     ev = run.store_evidence(out)
     named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **replay_of}
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
-            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"]}, "resolved_address": APPROVED, "replay_of": named}
+            "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], **(inputs or {})}, "resolved_address": APPROVED, "replay_of": named}
     responses = [{"target": SCAN["target"], **r} for r in parse.replay_v1(out)] if status == "done" else None
     run.write_record(run.Result(status, call, evidence_sha256=ev, responses=responses), {})
     return last_call()
@@ -143,6 +149,39 @@ def unvouched(case, f):
     if case == "another record":
         verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), record="planted.json")
         return "does not match its replay entry"
+    if case == "written by a tester":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), by={"kind": "tester", "name": "operator-1"})
+        return "was not written by knight verify"
+    if case == "an unknown finding":
+        rep = replay(f, "10038-positive.jsonl")
+        audit.append(ENGAGEMENT, "finding_replayed", {**verdict_data(f, rep), "finding": "F-" + "0" * 16, "result": "reproduced"})
+        return "which no record the audit chain vouches for reported"
+    if case == "another scheme":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", inputs={"scheme": "https"}))
+        return "a replay of another request"
+    if case == "another source":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", profile="active"))
+        return "a replay of another request"
+    if case == "a record that names another replay":
+        # The record's call names another finding than its chain entry does; the run loop writes both from one call.
+        real = run._record_call
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(run, "_record_call", lambda result, extra, path, sha: real(
+                dataclasses.replace(result, call={**result.call, "replay_of": {**result.call["replay_of"], "finding": "F-" + "1" * 16}}), extra, path, sha))
+            rep = replay(f, "10038-positive.jsonl")
+        assert rep["data"]["replay_of"]["finding"] != f["id"]
+        verdict("finding_replayed", f, rep)
+        return "a replay of another request"
+    if case == "a verdict naming another request":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"), request={**request_of(f), "param": "q"})
+        return "names a request other than the one its finding was seen with"
+    if case == "an inconclusive verdict on a failed replay of another request":
+        rep = replay(f, "10038-positive.jsonl", status="failed", request_sha256="e" * 64)
+        audit.append(ENGAGEMENT, "finding_replay_inconclusive", {**verdict_data(f, rep), "result": "inconclusive"})
+        return "a replay of another request"
+    if case == "replies to another request":
+        verdict("finding_replayed", f, replay(f, "10038-positive.jsonl", reply_sha256="d" * 64), criteria=[], met=[], reason="x")
+        return "holds no replies to this finding's request"
     raise AssertionError(case)
 
 
@@ -153,7 +192,10 @@ def verdict_data(f, rep):
             "table_sha256": web.table().sha256, "by": dict(VERIFIER)}
 
 
-@pytest.mark.parametrize("case", ["no such entry", "the scan itself", "a failed call", "another request", "another record"])
+@pytest.mark.parametrize("case", ["no such entry", "the scan itself", "a failed call", "another request", "another record", "written by a tester",
+                                  "an unknown finding", "another scheme", "another source", "a record that names another replay",
+                                  "a verdict naming another request", "an inconclusive verdict on a failed replay of another request",
+                                  "replies to another request"])
 def test_a_verdict_whose_replay_the_chain_does_not_vouch_for_stops_the_listing(home, case):
     scan()
     f = csp_at_root()

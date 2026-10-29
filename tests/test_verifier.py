@@ -248,6 +248,31 @@ def test_a_criteria_table_that_does_not_load_stops_the_verifier_and_not_the_kill
 
 
 @needs_opa
+def test_a_second_verdict_for_a_moved_finding_is_never_written(verified, home, docker, monkeypatch):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    answer(docker, monkeypatch, OPEN)
+    # Two shells judge the same replay: the first verdict moves the finding, and the check under the lock refuses the second.
+    real = verifier._judge_group
+    seen = []
+
+    def twice(engagement, group, result, by_record, bodies):
+        first = real(engagement, group, result, by_record, bodies)
+        entry = by_record[result.record.name]
+        replies = bodies[entry["data"]["record"]]["responses"]
+        seen.extend(verifier._append(engagement, f, entry, web.judge(f, replies), {}) for f in group.findings)
+        return first
+
+    monkeypatch.setattr(verifier, "_judge_group", twice)
+    assert verify(verified, "--finding", root["id"]) == 0
+    (first,) = verdicts()
+    assert first["data"]["finding"] == root["id"] and first["kind"] == "finding_replayed"
+    (again,) = seen
+    assert again.result == "unrecorded" and again.reason == f"finding {root['id']} was already moved by audit entry {first['seq']}, so no second verdict is written"
+    assert len(verdicts()) == 1
+
+
+@needs_opa
 def test_knight_verify_refuses_while_claimed_work_runs(verified, home, docker, monkeypatch, capsys):
     scanned(verified, docker, monkeypatch)
     claim = audit.append(ENGAGEMENT, decision.CLAIM, {"plan_entry": 1, "rank": 1, "plan_sha256": "a" * 64})
