@@ -25,9 +25,10 @@ MAX_TIMEOUTS timeouts in a row, it starts no new request, lets the one in
 flight finish and prints its summary with what it has. A site that answers
 one byte a second therefore ends a crawl early, never makes Knight kill it.
 
-Output is JSON Lines on stdout, one record per fetched page, then one summary
-record. Every value is capped here and again by Knight's parser, which treats
-the whole output as untrusted. Logs go to stderr only.
+Output is JSON Lines on stdout: one record per page that answered, a 429 or
+503 that arrives in full getting none, then one summary record. Every value is
+capped here and again by Knight's parser, which treats the whole output as
+untrusted. Logs go to stderr only.
 """
 
 from __future__ import annotations
