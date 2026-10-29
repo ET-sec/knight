@@ -88,11 +88,13 @@ def sll2(payload, proto=IPV4):
     return struct.pack(">HHIHBB8s", proto, 0, 3, 1, 0, 6, b"\x02" * 6 + b"\x00\x00") + payload
 
 
-def pcap(records, linktype=1, endian="<", nano=False):
-    """A classic pcap file: the 24 byte header, then (seconds, fraction, frame) records, joined once."""
+def pcap(records, linktype=1, endian="<", nano=False, snaplen=262144):
+    """A classic pcap file: the 24 byte header, then (seconds, fraction, frame) records, joined once. A frame longer
+    than `snaplen` is cut to it, as tcpdump -s does: the record's captured length is the cut and its original length
+    the whole frame."""
     magic = 0xA1B23C4D if nano else 0xA1B2C3D4
-    header = struct.pack(endian + "IHHiIII", magic, 2, 4, 0, 0, 262144, linktype)
-    return b"".join([header] + [struct.pack(endian + "IIII", sec, frac, len(frame), len(frame)) + frame
+    header = struct.pack(endian + "IHHiIII", magic, 2, 4, 0, 0, snaplen, linktype)
+    return b"".join([header] + [struct.pack(endian + "IIII", sec, frac, len(frame[:snaplen]), len(frame)) + frame[:snaplen]
                                 for sec, frac, frame in records])
 
 
@@ -222,6 +224,21 @@ def test_a_cut_final_record_is_refused_unless_the_capture_is_live():
         read = witness.read_capture(cut, live=True)
         assert len(read.packets) == 1 and read.truncated_tail is True
     assert witness.read_capture(whole).truncated_tail is False
+
+
+def test_a_snapped_record_is_sized_by_its_captured_length_not_its_original_length():
+    # The lab job runs tcpdump -s 128, so a long frame is written with a captured length under its original length. A
+    # reader that stepped by the original length would land inside the next record, and a live read would take that
+    # for a cut tail and drop the rest of the file.
+    long_frame = eth(ipv4(KNIGHT, JUICE, 41000, 3000, payload=tcp(41000, 3000) + b"\x00" * (1500 - 54)))
+    assert len(long_frame) == 1500
+    data = pcap([at(1, long_frame), at(2, eth(ipv4(KNIGHT, SINK, 41001, 8443)))], snaplen=60)
+    assert struct.unpack("<II", data[24 + 8:24 + 16]) == (60, 1500)
+    for live in (False, True):
+        read = witness.read_capture(data, live=live)
+        assert read.truncated_tail is False and read.malformed == [] and read.non_ip == 0
+        assert [(p.src, p.dst, p.sport, p.dport, p.record) for p in read.packets] == [
+            (KNIGHT, JUICE, 41000, 3000, 1), (KNIGHT, SINK, 41001, 8443, 2)]
 
 
 # --- the chain ------------------------------------------------------------------------------------------------------
