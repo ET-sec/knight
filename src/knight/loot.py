@@ -165,11 +165,17 @@ def detect(text: str) -> Found:
 
 
 def _key(engagement: str) -> bytes:
-    """The engagement's 32-byte handle key, made owner-only on first use, as osint._key makes the token key."""
+    """The engagement's 32-byte handle key, made owner-only on first use, as osint._key makes the token key.
+
+    Every failure is a LootError, the one error run.execute and findings.collect catch around scrub, so a store the file
+    system refuses fails the call with a record instead of escaping after the tool ran.
+    """
     try:
         folder = paths.private_dir(records.loot_dir(engagement))
     except records.RecordError as exc:
         raise LootError(str(exc)) from exc
+    except OSError as exc:
+        raise LootError(f"loot folder for {engagement} cannot be made: {exc}") from exc
     path = folder / KEY_FILE
     try:
         paths.write_private(path, secrets.token_bytes(32))
@@ -177,7 +183,10 @@ def _key(engagement: str) -> bytes:
         pass
     except OSError as exc:
         raise LootError(f"loot key {path} cannot be written: {exc}") from exc
-    key = path.read_bytes()
+    try:
+        key = path.read_bytes()
+    except OSError as exc:
+        raise LootError(f"loot key {path} cannot be read: {exc}") from exc
     if len(key) != 32:
         raise LootError(f"{path} does not hold a 32-byte key")
     return key

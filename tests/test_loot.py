@@ -415,3 +415,16 @@ def test_a_zap_path_the_scrub_cuts_back_to_the_url_cap_is_marked_truncated():
     (alert,) = parse.zap_json_v1(report("http://juice-shop.lab.test:3000/" + path[40:], ""))
     (out,), _ = loot.scrub(ENGAGEMENT, "t2", "zap", [alert], loot.FIELDS["zap_json_v1"])
     assert out["path"].endswith(";jsessionid={loot:url_secret}") and out["path_truncated"] is False
+
+
+def test_a_loot_folder_or_key_the_file_system_refuses_is_a_loot_error():
+    """run.execute and findings.collect catch LootError alone; any other error would escape them after the tool ran."""
+    rows = [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}]
+    records.home().mkdir(parents=True, exist_ok=True)
+    (records.home() / "loot").write_text("not a folder\n")
+    with pytest.raises(loot.LootError, match="cannot"):
+        loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})
+    (records.home() / "loot").unlink()
+    (records.loot_dir(ENGAGEMENT) / loot.KEY_FILE).mkdir(parents=True)
+    with pytest.raises(loot.LootError, match="cannot"):
+        loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})

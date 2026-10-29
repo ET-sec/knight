@@ -2311,3 +2311,18 @@ def test_a_suffix_list_that_cannot_be_read_refuses_a_call_off_the_lab_with_a_rec
     record = json.loads(result.record.read_text())
     assert record["status"] == "refused" and "resolve" not in record
     assert _calls()[-1]["status"] == "refused"
+
+
+@needs_opa
+def test_a_loot_store_that_cannot_be_written_fails_the_call_and_records_it(verified, home, docker, monkeypatch):
+    """A file where the loot folder belongs: the tool already ran, so the call must close with a failed record, not a traceback that leaves its start open."""
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_SESSION_VALUES.read_bytes()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "loot").write_text("not a folder\n")
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "failed" and "loot store" in result.reasons[0], result.reasons
+    record = json.loads(result.record.read_text())
+    assert record["failure"] == "harness" and "KNIGHTCANARY" not in result.record.read_text()
+    entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
+    assert entry["data"]["evidence_sha256"] == result.evidence_sha256
