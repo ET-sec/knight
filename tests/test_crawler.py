@@ -12,7 +12,7 @@ import sys
 import traceback
 import types
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlencode, urlsplit, urlunsplit
 
 import pytest
 
@@ -62,17 +62,18 @@ class Response:
 
 
 class Request:
-    def __init__(self, url, sid="", callback=None, meta=None, _retry_count=0, **kwargs):
+    def __init__(self, url, sid="", callback=None, dont_filter=False, meta=None, _retry_count=0, **kwargs):
         self.url = url
         self.sid = sid
         self.callback = callback
+        self.dont_filter = dont_filter
         self.meta = meta or {}
         self._retry_count = _retry_count
         self._session_kwargs = kwargs
 
     def copy(self):
         # As Scrapling's: a copy of meta, and the same session arguments, the content callback among them.
-        return Request(self.url, sid=self.sid, callback=self.callback, meta=dict(self.meta), _retry_count=self._retry_count, **self._session_kwargs)
+        return Request(self.url, sid=self.sid, callback=self.callback, dont_filter=self.dont_filter, meta=dict(self.meta), _retry_count=self._retry_count, **self._session_kwargs)
 
 
 class CurlFailure(Exception):
@@ -107,6 +108,30 @@ def requote(url):
     set percent-encoded, an escape already there kept. (requote_uri also decodes an escaped letter, digit or -._~,
     which no test here holds.)"""
     return quote(url, safe="!#$%&'()*+,/:;=?@[]~|")
+
+
+# What w3lib 2.5.0 leaves as it is in a canonical path, past letters, digits and -._~: RFC 3986's reserved characters
+# other than "#", with "|" and "%".
+PATH_SAFE = ":/?[]@!$&'()*+,;=|%"
+
+
+def canonical(url):
+    """The URL Scrapling 0.4.15's scheduler fingerprints, from w3lib 2.5.0's canonicalize_url: no fragment, scheme and
+    host in lower case, the query arguments sorted, and the path unquoted and quoted again with an escaped %, /, ; or ?
+    kept, then its dot segments resolved. A raw and a percent-encoded form of one path are one URL."""
+    parts = urlsplit(url)
+    path = re.sub(r"%(25|2[fF]|3[bBfF])", lambda m: "%25" + m.group(1).upper(), parts.path)
+    path = quote(unquote_to_bytes(path), safe=PATH_SAFE) or "/"
+    segments = []
+    for segment in path.split("/")[1:]:
+        if segment == "..":
+            segments[-1:] = []
+        elif segment != ".":
+            segments.append(segment)
+    if path.rsplit("/", 1)[-1] in (".", ".."):
+        segments.append("")  # a trailing dot segment leaves the path ending in "/"
+    query = urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True)))
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), "/" + "/".join(segments), query, ""))
 
 
 def site_spec(url, default):
@@ -191,8 +216,19 @@ class Spider:
 
         self.configure_sessions(Manager())
 
+        queue, seen = [], set()
+
+        def enqueue(req):
+            # Scrapling's scheduler drops a request whose fingerprint it has seen unless dont_filter is set. With no
+            # body and the one session, the fingerprint comes down to the canonical URL.
+            fingerprint = (req.sid or "default", canonical(req.url))
+            if req.dont_filter or fingerprint not in seen:
+                seen.add(fingerprint)
+                queue.append(req)
+
         async def drive():
-            queue = [r async for r in self.start_requests()]
+            async for r in self.start_requests():
+                enqueue(r)
             while queue and len(World.fetched) < 200 and not getattr(self, "_paused", False):
                 req = queue.pop(0)
                 World.fetched.append(req.url)
@@ -231,11 +267,12 @@ class Spider:
                     if req._retry_count < self.max_blocked_retries:
                         retry = req.copy()
                         retry._retry_count += 1
-                        queue.append(retry)
+                        retry.dont_filter = True  # as the engine sets it, so the scheduler takes the same URL again
+                        enqueue(retry)
                     continue
                 try:
                     async for r in self.parse(response):
-                        queue.append(r)
+                        enqueue(r)
                 except Exception as error:
                     # Scrapling's engine logs an exception from the callback, sends it to on_error, then takes the
                     # next request. on_error keeps nothing for a page that was not cut short, so it is kept here.
@@ -815,11 +852,12 @@ def test_a_page_cut_short_at_a_path_curl_encodes_is_recorded_as_curl_sent_it(cra
     assert World.fetched.count(ORIGIN + path) == 1 and ORIGIN + "/after" in World.fetched
 
 
-def test_a_link_written_raw_and_percent_encoded_is_fetched_once(crawl, capsys):
-    # Both forms are one URL on the wire, so the second would send the same request again.
-    site = {ORIGIN + "/": {"title": "Home", "links": ["/a b", "/a%20b", "/über", "/%C3%BCber"]}, ORIGIN + "/a b": {"title": "A"}, ORIGIN + "/über": {"title": "U"}}
-    assert crawl(site) == 0
-    sent = [requote(u) for u in World.fetched]
-    assert sent.count(ORIGIN + "/a%20b") == 1 and sent.count(ORIGIN + "/%C3%BCber") == 1
+def test_a_link_written_raw_and_percent_encoded_takes_one_request_of_the_budget(crawl, capsys):
+    # Both forms are one URL on the wire. Scrapling's scheduler drops the second as a duplicate, but every URL the
+    # crawler queues takes one of max_pages, so a duplicate spelling took the place of the next link: here /c.
+    links = ["/a b", "/a%20b", "/über", "/%C3%BCber", "/c"]
+    site = {ORIGIN + "/": {"title": "Home", "links": links}, ORIGIN + "/a b": {"title": "A"}, ORIGIN + "/über": {"title": "U"}, ORIGIN + "/c": {"title": "C"}}
+    assert crawl(site, max_pages=7) == 0
+    assert World.fetched[4:] == [ORIGIN + "/a b", ORIGIN + "/über", ORIGIN + "/c"]
     pages = {r["path"]: r for r in out_records(capsys) if r["kind"] == "page"}
-    assert pages["/a%20b"]["title"] == "A" and pages["/%C3%BCber"]["title"] == "U"
+    assert pages["/a%20b"]["title"] == "A" and pages["/%C3%BCber"]["title"] == "U" and pages["/c"]["title"] == "C"
