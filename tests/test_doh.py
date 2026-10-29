@@ -863,7 +863,7 @@ def server(tmp_path, monkeypatch):
 
 def test_https_checks_the_certificate(server, real_https):
     base, _ = server
-    with pytest.raises(doh.DnsError, match="cannot reach"):
+    with pytest.raises(doh.DnsError, match="certificate"):
         doh.https(base + "/ok")
 
 
@@ -938,7 +938,7 @@ def trust(monkeypatch, cert):
 def test_a_server_that_breaks_http_is_a_dns_error(raw_tls, monkeypatch, real_https):
     url, cert, state = raw_tls
     trust(monkeypatch, cert)
-    with pytest.raises(doh.DnsError, match="cannot reach"):
+    with pytest.raises(doh.DnsError, match="not valid HTTP"):
         doh.https(url)
 
 
@@ -951,6 +951,21 @@ def test_a_slow_server_is_cut_off_at_the_deadline(raw_tls, monkeypatch, mode, re
     monkeypatch.setattr(doh, "TIMEOUT_SECONDS", 2)
     with pytest.raises(doh.DnsError, match="did not answer within 1 seconds"):
         doh.https(url)
+
+
+def test_a_bad_certificate_and_broken_http_are_counted_dns_errors(server, raw_tls, monkeypatch, real_https):
+    # A certificate that fails verification and a reply that breaks HTTP were transport, so a
+    # target's well-known host could make its own proof unknown, uncounted. The host picks both: they stay plain
+    # DnsError, counted, as before. Owner item 2 allows only an unreachable host, the deadline and an HTTP status.
+    base, _ = server
+    with pytest.raises(doh.DnsError, match="certificate") as bad_cert:
+        doh.https(base + "/ok")
+    assert not isinstance(bad_cert.value, doh.DnsTransportError)
+    url, cert, _state = raw_tls
+    trust(monkeypatch, cert)
+    with pytest.raises(doh.DnsError) as broken:
+        doh.https(url)
+    assert not isinstance(broken.value, doh.DnsTransportError), broken.value
 
 
 def test_transport_failures_have_their_own_kind(raw_tls, monkeypatch, real_https):

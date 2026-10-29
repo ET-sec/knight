@@ -156,7 +156,17 @@ def _request(url: str, body: bytes | None, headers: dict[str, str], limit: int, 
             status, got = resp.status, {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
         return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, b""
-    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+    # Only a host that cannot be reached, the request deadline and an HTTP status are transport. The
+    # host picks a certificate that fails and a reply that breaks HTTP, so both stay plain DnsError and count.
+    except ssl.SSLError as exc:
+        raise DnsError(f"{url} failed its certificate or TLS check: {exc}") from exc
+    except (http.client.HTTPException, ValueError) as exc:
+        raise DnsError(f"{url} sent a reply that is not valid HTTP: {type(exc).__name__}: {exc}") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, ssl.SSLError):
+            raise DnsError(f"{url} failed its certificate or TLS check: {exc.reason}") from exc
+        raise DnsTransportError(f"cannot reach {url}: {exc}") from exc
+    except OSError as exc:
         raise DnsTransportError(f"cannot reach {url}: {exc}") from exc
     if len(data) > limit:
         raise DnsError(f"{url} sent more than {limit} bytes")
