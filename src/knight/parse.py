@@ -491,6 +491,17 @@ HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}$")  # an HTTP toke
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
+def _kept_value(value: str) -> str | None:
+    """A listed header's value with control characters stripped, or None when it is longer than MAX_FIELD.
+
+    A value is never cut: ZAP matched the whole value, and a cut one could
+    miss a pattern the whole one meets, so the judge reads None as a value it
+    cannot judge and the reply cannot count as a miss.
+    """
+    text = CONTROL.sub("", value).strip()
+    return (text or None) if len(text) <= MAX_FIELD else None
+
+
 def _replay_line(doc: Any, n: int) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise ParseError(f"replay line {n} is not a mapping")
@@ -512,7 +523,7 @@ def _replay_line(doc: Any, n: int) -> dict[str, Any]:
         if not HEADER_NAME.fullmatch(h[0]) or len(h[1]) > REPLAY_RAW_VALUE:
             raise ParseError(f"replay line {n}: a header name is not a token, or its value is longer than {REPLAY_RAW_VALUE}")
         name = h[0].lower()
-        kept.append([name, clean(h[1]) if name in REPLAY_HEADERS else None])
+        kept.append([name, _kept_value(h[1]) if name in REPLAY_HEADERS else None])
     body_b64, truncated = doc.get("body_b64"), doc.get("body_truncated")
     if not isinstance(body_b64, str) or len(body_b64) > 4 * (REPLAY_BODY // 3 + 1) or type(truncated) is not bool:
         raise ParseError(f"replay line {n}: body_b64 or body_truncated is missing or too long")
@@ -551,9 +562,10 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     The output repeats what the target sent, so every field is taken by name,
     typed and capped, and anything else is refused, as are more than three
     lines and output that is not UTF-8. Header names are lowercased. A value is
-    kept, cleaned and cut at 256 characters, only for the names in
-    REPLAY_HEADERS, the ones the criteria table reads; every other header keeps
-    its name and no value. The body itself is never kept: the record holds its
+    kept, cleaned, only for the names in REPLAY_HEADERS, the ones the criteria
+    table reads, and only when it is at most 256 characters; a longer one, and
+    every other header, keeps its name and no value. The body itself is never
+    kept: the record holds its
     SHA-256, its length and which of the table's fixed markers it holds, and
     the raw output stays in the evidence store.
     """

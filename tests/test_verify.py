@@ -95,7 +95,7 @@ def test_header_names_match_without_case_and_values_by_a_fixed_pattern():
     # A value the record does not keep cannot be judged, so the reply is inconclusive rather than a miss.
     assert web.judge(f, with_origin("Access-Control-Allow-Origin", None)).result == "inconclusive"
     # A hostile reply: control and format characters are stripped before the pattern sees the value, a long value is
-    # cut, a cookie value never reaches the record, and a fourth line is refused whole.
+    # not kept, a cookie value never reaches the record, and a fourth line is refused whole.
     hostile = (FIXTURES / "hostile.jsonl").read_bytes()
     try:
         parse.replay_v1(hostile)
@@ -105,6 +105,22 @@ def test_header_names_match_without_case_and_values_by_a_fixed_pattern():
     three = parse.replay_v1(b"".join(hostile.splitlines(keepends=True)[:3]))
     assert "KNIGHTCANARYHOSTILE0001" not in json.dumps(three)
     assert web.judge(f, three).result == "reproduced"
+
+
+def test_a_header_value_too_long_to_keep_is_inconclusive_never_a_miss():
+    # ZAP saw the whole Server value and its digits past character 256; a value cut there would miss the pattern, and
+    # three such replies would drop a finding the target still shows.
+    f = row_finding(10036)
+    lines = [json.loads(line) for line in (FIXTURES / "10036-positive.jsonl").read_text().splitlines()]
+    banner = "Apache " + "x" * 260 + " 2.4.49"
+    data = "".join(json.dumps({**d, "headers": [["Server", banner]]}) + "\n" for d in lines).encode()
+    got = web.judge(f, parse.replay_v1(data))
+    assert (got.result, got.met) == ("inconclusive", [None, None, None])
+    assert "send 1" in got.reason and "not kept" in got.reason
+    # The hostile fixture's 300 character Server value is no exception.
+    three = parse.replay_v1(b"".join((FIXTURES / "hostile.jsonl").read_bytes().splitlines(keepends=True)[:3]))
+    assert ["server", None] in three[2]["headers"]
+    assert web.judge(f, three).result == "inconclusive"
 
 
 def test_a_rule_with_no_row_is_not_replayable_and_says_why():

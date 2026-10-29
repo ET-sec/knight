@@ -470,8 +470,12 @@ def test_replay_v1_keeps_listed_header_values_only():
     assert "canary" not in text
     first = records[0]
     assert first["headers"] == [
-        ["set-cookie", None], ["authorization", None], ["content-security-policy", "default-src 'self'"], ["server", "lab" + "v" * 253], ["x-custom", None],
+        ["set-cookie", None], ["authorization", None], ["content-security-policy", "default-src 'self'"], ["server", None], ["x-custom", None],
     ]
+    # A listed value longer than the record keeps is kept as no value at all, never cut: a cut value could miss a
+    # pattern the whole one meets. One at the cap, once its control characters are stripped, is kept whole.
+    at_cap = parse.replay_v1(replay_lines({"headers": [["Server", "lab‮" + "v" * (parse.MAX_FIELD - 3)]]}))
+    assert at_cap[0]["headers"] == [["server", "lab" + "v" * (parse.MAX_FIELD - 3)]]
     assert (first["send"], first["status"], first["error"], first["request_sha256"]) == (1, 200, None, "ab" * 32)
     assert (first["body_sha256"], first["body_bytes"], first["body_truncated"], first["markers"]) == (hashlib.sha256(b"hello").hexdigest(), 5, False, [])
     assert "body_b64" not in first and records[2]["status"] is None and records[2]["error"] == "the reply was cut off"
