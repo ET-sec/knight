@@ -235,7 +235,7 @@ Files you will touch:
 
 6. **Unit and live lab tests.** Unit tests cover the typed inputs, unsafe profiles, the image tag, the parser on a clean fixture and on hostile ones, and a call through the run loop with Docker faked. A live test runs the real tool against the lab with `KNIGHT_LAB_TESTS=1`. Scrapling's are in `tests/test_tools.py`; its live test crawls Juice Shop and must find the exposed `/ftp` folder.
    - **Add the test file to the CI `lab` job** in `.github/workflows/ci.yml`, so the live test runs in CI. The repo checker fails while a module with a `KNIGHT_LAB_TESTS` marker is missing from that list.
-   - A new live module still goes on that list, between the capture witness's start and stop steps, which the lab job runs around every live test ([witness.md](witness.md)); nothing else in the workflow changes for it.
+   - A new live module still goes on that list, the `KNIGHT_LAB_TESTS` step, which runs between the capture witness's start and stop steps, so the capture records it ([witness.md](witness.md)); nothing else in the workflow changes for it. The gVisor runtime tests (`tests/test_runsc.py`, under `KNIGHT_RUNSC_TESTS=1`) run after the stop step, so the capture does not record them.
 
 7. **Build and check.** `knight tools build` builds the egress guard and every build folder of a current tool, so the first call does not wait for a build. A call still builds or finds its image and the guard's after the gate allows the call by name and before any claim or approval spend, so a refused call never builds anything. Then `knight tools list` (or `--json`) shows each catalog tool with its status, origin, upstream, wrapper and the profiles the harness can load; Scrapling shows `runs as: web/scrapling/fetch`.
 
