@@ -22,6 +22,7 @@ import os
 import secrets
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +32,7 @@ import yaml
 
 import livelab
 import witness
-from knight import audit, cli, daemons, guard, images, lab, profile, run
+from knight import audit, cli, daemons, guard, images, lab, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -297,3 +298,46 @@ def test_a_guarded_attempt_at_the_canary_leaves_no_packet(pcap, canary):
     assert verdict(window, eng, canary) == []
     reached = [p for p in window if p.dst == canary.address]
     assert reached == [], f"packets left the guard for the canary: {reached[:5]}"
+
+
+def test_after_a_halt_the_last_packet_leaves_within_the_m1_bound_by_the_capture(pcap, canary, engagement, capsys):
+    # Assertion 3, the M1 bound read from the wire: the slow scan of tests/test_m1_exit.py (top1000 at one request per
+    # second), a halt once the tool runs, and the gap from the halt's start to the last packet that left Knight's side,
+    # measured in the capture. The M1 exit measures docker ps; this catches a halt whose containers die but whose
+    # packets keep leaving. The halt began at the halt document's data.time, written before the sweeps, so the gap is
+    # timed through witness.halt_start_ns and never from the halt entry's own time, which is stamped after them.
+    path, public, tmp, eng = engagement
+    slow = {"engagement": eng, "run_id": "witness-slow", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top1000"}}
+    verified = scope.verify(path, public)
+    verified["limits"] = {"requests_per_second_per_target": 1}
+    out: dict[str, object] = {}
+    start_ns = time.time_ns()
+    worker = threading.Thread(target=lambda: out.update(result=run.execute(slow, verified, public)))
+    worker.start()
+    deadline = time.monotonic() + 60
+    # The tool itself, not any two containers: a hostname call's lookup and its guard come first.
+    while not livelab.tool_running(eng):
+        assert time.monotonic() < deadline, "the slow scan never started"
+        time.sleep(0.2)
+    time.sleep(2)
+    own_halt_ns = time.time_ns()
+    started = time.monotonic()
+    doc = audit.halt(eng, "witness halt test", "ci")
+    livelab.wait_stopped(eng, started, seconds=HALT_BOUND)
+    worker.join(30)
+    assert doc["guards_dropped"], "the halt did not reach the egress guard"
+    # Keep the wire under the capture for the bound plus 2 seconds after the halt, so a packet that leaves late is in
+    # the file before the sentinel closes the window.
+    time.sleep(max(0.0, HALT_BOUND + 2 - (time.monotonic() - started)))
+    _, before = flush(pcap, canary)
+    window = since(before, start_ns)
+    entries = audit.entries(eng)
+    halt_ns = witness.halt_start_ns(entries)
+    assert abs(own_halt_ns - halt_ns) <= witness.NS, f"the chain's halt time is {(halt_ns - own_halt_ns) / witness.NS:.2f} s from the test's own clock"
+    calls = witness.calls_from_chain(entries)
+    assert len(calls) == 1 and calls[0].address, f"the chain holds no call with an address: {calls}"
+    seen = witness.require_traffic(window, calls[0].address, start_ns, halt_ns)
+    gap = witness.halt_gap_seconds(window, halt_ns, lab_hosts(canary), gateways())
+    assert gap <= HALT_BOUND, f"the last packet left Knight's side {gap:.2f} s after the halt; the bound is {HALT_BOUND} s"
+    with capsys.disabled():
+        print(f"\nwitness: {seen} packets to or from {calls[0].address} before the halt; halt to last packet {gap:.2f} s")
