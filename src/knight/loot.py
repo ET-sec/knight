@@ -3,7 +3,8 @@
 A Zed Attack Proxy (ZAP) alert repeats what the target sent: a `Set-Cookie`
 line with a live session id, a URL with the id rewritten into its path, an
 `Authorization` header. The crawler's page paths and titles can carry the
-same. Left in the run record, a value reaches `knight findings`, the attack
+same, and so can a page's redirect target, its form actions and its script
+URLs, which a Java application with URL rewriting encodes the id into. Left in the run record, a value reaches `knight findings`, the attack
 graph and every reader of the record, and the finding id would change with
 every new session.
 
@@ -16,7 +17,8 @@ occurrence in the records' text fields. A free text field (`evidence`,
 `attack`, `title`) gets the full handle, `{loot:<kind>:<handle>}`; a field the
 finding id hashes (`path`, `param`) gets `{loot:<kind>}` alone, so one weakness
 keeps one id across scans that carry different session values (decision
-0019, note of 2026-10-29). The handle is `L-` and 12 hexadecimal characters
+0019, note of 2026-10-29), and so does each link of a crawl page (`location`,
+`forms[].action`, `scripts[]`), which the graph reads as a URL on the origin. The handle is `L-` and 12 hexadecimal characters
 of a hash-based message authentication code (HMAC) with SHA-256 over the kind
 and the value, under a 32-byte key made once per engagement, so the same
 secret maps to the same handle inside an engagement and to nothing outside it.
@@ -31,12 +33,13 @@ field tables so that slice can replace the store.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import json
 import re
 import secrets
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 from knight import parse, paths, records
@@ -47,10 +50,12 @@ KEY_FILE = "handle.key"
 # graph._page refuses a page path over it, so a scrubbed field is cut back to its own parser's cap, never to another's.
 FIELDS: dict[str, dict[str, int]] = {
     "zap_json_v1": {"evidence": parse.MAX_FIELD, "attack": parse.MAX_FIELD, "param": parse.MAX_FIELD, "path": parse.MAX_URL},
-    "scrapling_crawl_v1": {"path": parse.MAX_FIELD, "title": parse.MAX_FIELD},
+    # `name[]` is each string in the list `name`; `name[].key` is that key of each mapping in the list.
+    "scrapling_crawl_v1": {"path": parse.MAX_FIELD, "title": parse.MAX_FIELD, "location": parse.MAX_FIELD, "forms[].action": parse.MAX_FIELD, "scripts[]": parse.MAX_FIELD},
 }
-# The fields findings.finding_id hashes: they get the kind alone, so the id holds across session values.
-ID_FIELDS = frozenset({"path", "param"})
+# The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
+# values, and a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs.
+KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]"})
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
 MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
@@ -183,6 +188,37 @@ def _keep(engagement: str, run_id: str, tool: str, key: bytes, kind: str, value:
     return h
 
 
+def _slots(node: Any, spec: list[str]) -> Iterator[tuple[Any, Any]]:
+    """Each (container, key) a field spec names in `node`: `a` is node['a'], `a[]` each item of the list node['a'], `a[].b` key b of each mapping in it."""
+    head, rest = spec[0], spec[1:]
+    many = head.endswith("[]")
+    name = head[:-2] if many else head
+    if not isinstance(node, dict):
+        return
+    if not many:
+        if rest:
+            yield from _slots(node.get(name), rest)
+        elif name in node:
+            yield node, name
+        return
+    items = node.get(name)
+    if not isinstance(items, list):
+        return
+    for i, item in enumerate(items):
+        if rest:
+            yield from _slots(item, rest)
+        else:
+            yield items, i
+
+
+def _texts(row: dict[str, Any], field: str) -> Iterator[tuple[Any, Any, str]]:
+    """Each (container, key, text) in `row` under the field spec `field` whose value is text."""
+    for container, key in _slots(row, field.split(".")):
+        value = container[key]
+        if isinstance(value, str):
+            yield container, key, value
+
+
 def _cap(limit: int, text: str) -> str:
     if len(text) <= limit:
         return text
@@ -202,8 +238,7 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
     for row in rows:
         if isinstance(row, dict):
             for field in fields:
-                value = row.get(field)
-                if isinstance(value, str):
+                for _, _, value in _texts(row, field):
                     for kind, secret in detect(value):
                         found.setdefault(secret, kind)
     if not found:
@@ -225,11 +260,9 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         if not isinstance(row, dict):
             out.append(row)
             continue
-        new = dict(row)
+        new = copy.deepcopy(row)
         for field in fields:
-            text = new.get(field)
-            if not isinstance(text, str):
-                continue
-            new[field] = _cap(fields[field], secrets_found.sub(placeholder(field in ID_FIELDS), text))
+            for container, key, text in _texts(new, field):
+                container[key] = _cap(fields[field], secrets_found.sub(placeholder(field in KIND_ONLY), text))
         out.append(new)
     return out, len(found)

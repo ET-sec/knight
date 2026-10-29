@@ -263,3 +263,26 @@ def test_a_planted_value_that_is_a_piece_of_a_handle_corrupts_no_other_handle():
     # A value that reads as a handle, a placeholder or a piece of one is never taken as a secret.
     for text in ("Set-Cookie: sid=L-0123456789ab; Path=/", "Set-Cookie: sid=xxL-0123456789abxx; Path=/", "Set-Cookie: sid=zzloot:zz; Path=/", "/cart;jsessionid={loot:url_secret}"):
         assert scrubbed(text) == (text, 0), text
+
+
+def test_a_crawl_pages_location_form_actions_and_scripts_are_scrubbed_with_the_kind_alone():
+    """A Java application with URL rewriting puts the live id in the redirect target, every form action and every script URL too."""
+    sid = "KNIGHTCANARYSESSION0014"
+    page = crawl_page(path="/", status=302, location=f"/account;jsessionid={sid}",
+                      forms=[{"action": f"/login;jsessionid={sid}", "method": "post", "inputs": ["email", "password"]}, {"action": None, "method": "get", "inputs": []}],
+                      scripts=[f"/main.js;jsessionid={sid}", "/other.js", f"/x.js?token={sid}"])
+    before = json.dumps(page, sort_keys=True)
+    (out,), count = loot.scrub(ENGAGEMENT, "c1", "scrapling", [page], loot.FIELDS["scrapling_crawl_v1"])
+    assert count == 1
+    assert sid not in json.dumps(out)
+    assert out["location"] == "/account;jsessionid={loot:url_secret}"
+    assert out["forms"][0]["action"] == "/login;jsessionid={loot:url_secret}" and out["forms"][0]["inputs"] == ["email", "password"]
+    assert out["forms"][1] == {"action": None, "method": "get", "inputs": []}
+    assert out["scripts"] == ["/main.js;jsessionid={loot:url_secret}", "/other.js", "/x.js?token={loot:url_secret}"]
+    # The input page, its forms and its scripts are left as the parser made them.
+    assert json.dumps(page, sort_keys=True) == before
+    # graph._page reads the scrubbed page: every link is still one on this origin, within the crawl cap.
+    read = graph._page(out, "juice-shop.lab.test", "rec.json")
+    assert read["location"] == out["location"] and read["scripts"] == out["scripts"] and read["forms"][0]["action"] == out["forms"][0]["action"]
+    for name in ("location", "forms[].action", "scripts[]"):
+        assert loot.FIELDS["scrapling_crawl_v1"][name] == parse.MAX_FIELD
