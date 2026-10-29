@@ -506,3 +506,34 @@ def test_the_disk_encryption_probe_reads_filevault_on_the_boot_volume_and_luks_o
     # Windows: cannot tell.
     monkeypatch.setattr(doctor.sys, "platform", "win32")
     assert doctor.volume_encryption(home)[1] is None
+
+
+def test_the_linux_probe_counts_a_volume_encrypted_only_when_every_device_under_it_is_behind_a_cipher(monkeypatch, tmp_path):
+    """dm-integrity and dm-verity carry CRYPT- uuids but hide nothing, and a logical volume with one plain physical volume can keep extents in the clear."""
+    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    monkeypatch.setattr(doctor, "_mount_point", lambda path: Path("/"))
+    sys_block = tmp_path / "block"
+    monkeypatch.setattr(doctor, "SYS_BLOCK", sys_block)
+    devices = {
+        "dm-0": ("CRYPT-LUKS2-0123-cryptroot", ["sda2"]),
+        "dm-1": ("CRYPT-INTEGRITY-4567-integ", ["sdb1"]),
+        "dm-2": ("LVM-mixed", ["dm-0", "sdb1"]),
+        "dm-3": ("LVM-whole", ["dm-0", "dm-4"]),
+        "dm-4": ("CRYPT-PLAIN-89ab-second", ["sdc1"]),
+        "dm-5": ("CRYPT-VERITY-cdef-root", ["sdd1"]),
+        "dm-6": ("CRYPT-LUKS2-0124-onintegrity", ["dm-1"]),
+        "sda2": (None, []), "sdb1": (None, []), "sdc1": (None, []), "sdd1": (None, []),
+    }
+    for name, (uuid, slaves) in devices.items():
+        (sys_block / name).mkdir(parents=True, exist_ok=True)
+        if uuid:
+            (sys_block / name / "dm").mkdir()
+            (sys_block / name / "dm" / "uuid").write_text(uuid + "\n")
+        for slave in slaves:
+            (sys_block / name / "slaves" / slave).mkdir(parents=True)
+    source = ["/dev/dm-0"]
+    monkeypatch.setattr(doctor, "_run", lambda argv, timeout=30, **_: proc(source[0] + "\n"))
+    expected = {"dm-0": True, "dm-1": False, "dm-2": False, "dm-3": True, "dm-4": True, "dm-5": False, "dm-6": True, "sdb1": False}
+    for name, encrypted in expected.items():
+        source[0] = f"/dev/{name}"
+        assert doctor.volume_encryption(tmp_path / "home") == (Path("/"), encrypted), name

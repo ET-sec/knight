@@ -266,6 +266,9 @@ def state_dir() -> Check:
 # number through firmlinks, so a home under /Users walks up to /. FileVault covers both or neither.
 MACOS_BOOT_VOLUMES = (Path("/"), Path("/System/Volumes/Data"))
 SYS_BLOCK = Path("/sys/class/block")
+# The device mapper uuid prefixes cryptsetup gives the targets that encrypt: LUKS1 and LUKS2, plain dm-crypt, BitLocker and
+# TrueCrypt or VeraCrypt. CRYPT-INTEGRITY and CRYPT-VERITY are cryptsetup's too and only check what they hold.
+CIPHERS = ("CRYPT-LUKS1", "CRYPT-LUKS2", "CRYPT-PLAIN", "CRYPT-BITLK", "CRYPT-TCRYPT")
 
 
 def _existing(path: Path) -> Path:
@@ -286,9 +289,12 @@ def _mount_point(path: Path) -> Path:
 def _luks_on(path: Path) -> bool | None:
     """Linux: whether the device under `path` is a LUKS (Linux Unified Key Setup) volume, read from sysfs.
 
-    findmnt names the source device; its device mapper uuid in sysfs starts `CRYPT-` for LUKS. A logical volume stacked
-    on LUKS carries an `LVM-` uuid, so the crypt device is looked for among its slaves too. A device sysfs does not list
-    from here, or no findmnt, is None: cannot tell.
+    findmnt names the source device; its device mapper uuid in sysfs names a cipher target (CIPHERS) for LUKS and the
+    other dm-crypt formats. A logical volume stacked on LUKS carries an `LVM-` uuid, so the walk goes down its slaves,
+    and the volume counts as encrypted only when every path from it down to a device with no slaves passes a cipher
+    target: one plain physical volume in the group can hold extents in the clear. dm-integrity and dm-verity also carry
+    `CRYPT-` uuids and hide nothing, so they do not count. A device sysfs does not list from here, or no findmnt, is
+    None: cannot tell.
     """
     proc = _run(["findmnt", "-no", "SOURCE", "--target", str(_existing(path))])
     if proc is None or proc.returncode != 0 or not proc.stdout.strip():
@@ -297,19 +303,19 @@ def _luks_on(path: Path) -> bool | None:
     first = Path(os.path.realpath(source)).name
     if not (SYS_BLOCK / first).exists():
         return None
-    pending, seen = [first], set()
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen.add(name)
+
+    def covered(name: str, above: frozenset[str]) -> bool:
         uuid = SYS_BLOCK / name / "dm" / "uuid"
-        if uuid.is_file() and uuid.read_text().startswith("CRYPT-"):
+        if uuid.is_file() and uuid.read_text().startswith(CIPHERS):
             return True
         slaves = SYS_BLOCK / name / "slaves"
-        if slaves.is_dir():
-            pending.extend(p.name for p in slaves.iterdir())
-    return False
+        below = sorted(p.name for p in slaves.iterdir()) if slaves.is_dir() else []
+        # A device with no slaves and no cipher holds its data as written; a loop in sysfs proves nothing either.
+        if not below or name in above:
+            return False
+        return all(covered(slave, above | {name}) for slave in below)
+
+    return covered(first, frozenset())
 
 
 def volume_encryption(path: Path) -> tuple[Path, bool | None]:
