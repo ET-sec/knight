@@ -411,3 +411,24 @@ def test_a_get_and_a_head_at_one_path_are_two_requests(verified, home, docker, m
     assert sorted(s for s in sent if s[1] == "/") == [("GET", "/", "juice-shop.lab.test:3000"), ("HEAD", "/", "juice-shop.lab.test:3000")]
     ids = {f["id"] for f in at_root}
     assert {f["status"] for f in findings.collect(ENGAGEMENT) if f["id"] in ids} == {"verified"}
+
+
+@needs_opa
+def test_knight_verify_refuses_a_finding_that_is_not_a_candidate_and_a_scope_for_another_engagement(verified, home, docker, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    sent = answer(docker, monkeypatch, CLOSED)
+    assert verify(verified, "--finding", root["id"]) == 0
+    assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "dropped"
+    sent.clear()
+    before = audit.entries(ENGAGEMENT)
+    capsys.readouterr()
+    # An id no record reported, and the id of a finding a verdict already dropped: refused, so nothing reads as success.
+    for fid in ("F-" + "0" * 24, root["id"]):
+        assert verify(verified, "--finding", fid) == 2
+        assert f"finding {fid} is not a candidate the audit chain vouches for in engagement {ENGAGEMENT}" in capsys.readouterr().err
+    # A scope signed for one engagement never runs replay calls for another.
+    other = "agent-0a1b2c3d4e5f"
+    assert cli.main(["verify", other, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v2"]) == 2
+    assert f"the scope is for engagement '{ENGAGEMENT}', not '{other}'" in capsys.readouterr().err
+    assert sent == [] and audit.entries(ENGAGEMENT) == before and audit.entries(other) == []
