@@ -127,27 +127,29 @@ def gate_tree(root, git=True, tracked=("policy/gate.rego", "catalog/tools.yaml",
 
 
 def opa_the_old_way(root, call, verified):
-    """The gate's answer with the whole catalog folder loaded, as gate.ask ran OPA before rule files were named."""
+    """The gate's answer with the whole policy and catalog folders loaded, as a folder load would run OPA."""
     (root.parent / "scope.json").write_text(json.dumps({"scope": verified}))
     (root.parent / "input.json").write_text(json.dumps(call))
     proc = subprocess.run(
-        opa.argv("eval", "--format", "json", "-d", str(root / "policy" / "gate.rego"), "-d", str(root / "catalog"),
+        opa.argv("eval", "--format", "json", "-d", str(root / "policy"), "-d", str(root / "catalog"),
                  "-d", str(root.parent / "scope.json"), "-i", str(root.parent / "input.json"), "data.knight.gate"),
         capture_output=True, text=True, timeout=30, check=True, env={})
     return json.loads(proc.stdout)["result"][0]["expressions"][0]["value"]
 
 
 @needs_opa
+@pytest.mark.parametrize("planted", ["catalog/zz.rego", "policy/zz.rego"])
 @pytest.mark.parametrize("call", [REFUSED, ALLOWED], ids=["refused", "allowed"])
-def test_an_untracked_rule_file_in_the_catalog_folder_never_changes_the_decision(lab, keys, tmp_path, call):
+def test_an_untracked_rule_file_beside_the_gate_never_changes_the_decision(lab, keys, tmp_path, call, planted):
     # gate.ask loaded the whole catalog folder, so one planted rule file in the gate's package turned every refusal
-    # into an allow. The gate now loads only the named rule files, each of which git must track.
+    # into an allow. The gate now loads only the named rule files, each of which git must track, so a file planted
+    # in policy/ or in catalog/ changes nothing.
     scope.sign(lab, keys[0])
     verified = scope.verify(lab, keys[1])
     root = gate_tree(tmp_path / "repo")
     before = gate.ask(call, verified, root=root)
     assert before.allow is (call is ALLOWED)
-    (root / "catalog" / "zz.rego").write_text(PLANTED)
+    (root / planted).write_text(PLANTED)
     # Loaded the old way, the planted file decides: a refused call is allowed.
     assert opa_the_old_way(root, call, verified)["allow"] is True
     assert gate.ask(call, verified, root=root) == before
