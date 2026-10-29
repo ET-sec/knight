@@ -1,0 +1,198 @@
+"""`knight verify`: one replay call per distinct request of the replayable candidates, three sends each, and a verdict
+entry for every finding the call covers.
+
+The scan runs through the run loop on the Juice Shop baseline report, and each replay call through the same loop on a
+fake Docker that prints the replay tool's three lines for the request the call's argv names. Nothing reaches Docker,
+the network or a model.
+"""
+
+import importlib.util
+import json
+import subprocess
+
+from opabin import needs_opa
+
+from knight import audit, cli, decision, findings, gate, run
+from test_run import ZAP_JUICE_SHOP, ZAP_SCAN, docker, home, verified  # noqa: F401 - fixtures
+
+ENGAGEMENT = "lab-001"
+VERDICT_KINDS = tuple(findings.VERDICTS)
+HAS_FAILURE = importlib.util.find_spec("knight.failure") is not None
+# The replay image's name in a test, as images.ensure answers it below.
+IMAGE = "knight-replay:test"
+# The distinct replayable requests of the Juice Shop report, by the lowest finding id each covers: 10038 at five paths
+# and 10098 at five, over eight paths. The five 10109 findings have no row in the table and are not replayed.
+REQUESTS = ["/", "/assets/public/favicon_js.ico", "/styles.css", "/robots.txt", "/ftp/coupons_2013.md.bak", "/sitemap.xml", "/ftp/eastere.gg", "/ftp"]
+# Replies that meet the criteria of both rows the report raises: no Content-Security-Policy, and any origin allowed.
+OPEN = [["Server", "lab"], ["Access-Control-Allow-Origin", "*"]]
+# Replies that miss both: a Content-Security-Policy header, and one named origin allowed.
+CLOSED = [["Content-Security-Policy", "default-src 'self'"], ["Access-Control-Allow-Origin", "https://app.example.com"]]
+
+
+def scanned(verified, docker, monkeypatch):
+    """Juice Shop's baseline, run through the loop; the candidates the chain then vouches for."""
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = ZAP_JUICE_SHOP.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    found = findings.collect(ENGAGEMENT)
+    assert len(found) == 15 and {f["status"] for f in found} == {"candidate"}
+    return found
+
+
+def answer(docker, monkeypatch, headers, returncode=0, before=None):
+    """Answer every replay run with three replies carrying `headers`, for the request its argv names; the requests sent."""
+    sent = []
+
+    def fake(cmd, **kwargs):
+        if cmd[0] != "/usr/bin/docker" or IMAGE not in cmd:
+            return docker(cmd, **kwargs)
+        docker.calls.append(cmd)
+        tail = cmd[cmd.index(IMAGE) + 1:]
+        method, path, host = (tail[tail.index(flag) + 1] for flag in ("--method", "--path", "--host-header"))
+        sent.append((method, path, host))
+        if before is not None:
+            before()
+        _, sha256 = findings.request_bytes(method, path, host)
+        out = b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": headers, "body_b64": "", "body_truncated": False,
+                                   "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
+        return subprocess.CompletedProcess(cmd, returncode, out, b"")
+
+    monkeypatch.setattr(run.subprocess, "run", fake)
+    return sent
+
+
+def verify(verified, *extra):
+    return cli.main(["verify", ENGAGEMENT, "--scope", str(verified[3]), "--pub", str(verified[2]), "--run-id", "v1", *extra])
+
+
+def verdicts():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] in VERDICT_KINDS]
+
+
+def by_path(found, plugin):
+    return {f["location"]["path"]: f for f in found if f["standards"]["zap_plugin_id"] == plugin}
+
+
+@needs_opa
+def test_knight_verify_replays_each_distinct_request_once(verified, home, docker, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    assert verify(verified, "--workers", "1") == 0
+    # One call per distinct request, in the order of the lowest finding id each covers, each to the approved target.
+    assert sent == [("GET", path, "juice-shop.lab.test:3000") for path in REQUESTS]
+    calls = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["tool"] == "replay"]
+    assert [e["data"]["status"] for e in calls] == ["done"] * len(REQUESTS)
+    at = {}
+    for path, e in zip(REQUESTS, calls, strict=True):
+        covered = [f for f in found if f["location"]["path"] == path and f["standards"]["zap_plugin_id"] in (10038, 10098)]
+        assert e["data"]["replay_of"]["finding"] == min(f["id"] for f in covered)
+        at.update({f["id"]: e["seq"] for f in covered})
+    # A verdict for each of the ten findings the calls cover, each judged on the call at its own request.
+    got = verdicts()
+    assert len(got) == 10 and {e["kind"] for e in got} == {"finding_replayed"}
+    assert {e["data"]["finding"]: e["data"]["replay_entry"] for e in got} == at
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    assert sorted(fid for fid, f in after.items() if f["status"] == "verified") == sorted(at)
+    assert {f["standards"]["zap_plugin_id"] for f in after.values() if f["status"] == "candidate"} == {10109}
+    assert all(findings.problems(f) == [] for f in after.values())
+    out = capsys.readouterr().out
+    assert "10 reproduced, 0 not reproduced, 0 inconclusive" in out
+    # A second run finds no candidate left to replay, and makes no call.
+    sent.clear()
+    assert verify(verified) == 0
+    assert sent == []
+
+
+@needs_opa
+def test_a_replay_that_misses_the_criteria_drops_its_findings_with_the_reason(verified, home, docker, monkeypatch):
+    # Exit criterion, unit half: a finding the target no longer shows is dropped as not_reproduced, with its reason and replay evidence.
+    found = scanned(verified, docker, monkeypatch)
+    answer(docker, monkeypatch, CLOSED)
+    assert verify(verified) == 0
+    after = {f["id"]: f for f in findings.collect(ENGAGEMENT)}
+    csp = by_path(found, 10038)
+    assert len(csp) == 5
+    for f in csp.values():
+        got = after[f["id"]]
+        assert got["status"] == "dropped" and findings.problems(got) == []
+        ver, rep = got["verification"], got["reproduce"]
+        assert ver["result"] == "not_reproduced" and ver["by"] == {"kind": "verifier", "name": "knight verify"}
+        assert "a content-security-policy header" in ver["reason"]
+        assert ver["evidence_sha256"] == rep["evidence_sha256"]
+        call = [e for e in audit.entries(ENGAGEMENT) if e["seq"] == rep["chain_seq"]][0]
+        assert call["kind"] == "call" and call["data"]["status"] == "done" and call["data"]["evidence_sha256"] == rep["evidence_sha256"]
+    assert all(e["kind"] == "finding_dropped" for e in verdicts())
+
+
+@needs_opa
+def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_daemons, monkeypatch, capsys):
+    # Exit criterion: a replay that fails for any reason but the target's answer moves no finding.
+    found = scanned(verified, docker, monkeypatch)
+    root = by_path(found, 10038)["/"]
+    one = ("--finding", root["id"])
+
+    def inconclusive(status, failure):
+        (e,) = verdicts()[-1:]
+        d = e["data"]
+        assert e["kind"] == "finding_replay_inconclusive" and d["result"] == "inconclusive" and d["finding"] == root["id"]
+        call = [c for c in audit.entries(ENGAGEMENT) if c["seq"] == d["replay_entry"]][0]
+        assert call["kind"] == "call" and call["data"]["status"] == status and call["data"]["tool"] == "replay"
+        assert d.get("failure") == failure
+        if HAS_FAILURE:
+            assert isinstance(d.get("failure_class"), str)
+        else:
+            assert "failure_class" not in d
+        assert {f["id"]: f["status"] for f in findings.collect(ENGAGEMENT)}[root["id"]] == "candidate"
+        return d
+
+    # The tool exits 1.
+    answer(docker, monkeypatch, CLOSED, returncode=1)
+    assert verify(verified, *one) == 1
+    inconclusive("failed", "tool_exit")
+    # The gate refuses the replay.
+    real = gate.ask
+    monkeypatch.setattr(run.gate, "ask", lambda call, sc, root=None: gate.Decision(False, ["refused for this test"]) if call.get("tool") == "replay" else real(call, sc))
+    sent = answer(docker, monkeypatch, CLOSED)
+    assert verify(verified, *one) == 1
+    assert sent == []
+    assert "refused for this test" in inconclusive("refused", None)["reason"]
+    monkeypatch.setattr(run.gate, "ask", real)
+    # The engagement is halted while the replay runs.
+    answer(docker, monkeypatch, CLOSED, before=lambda: audit.halt(ENGAGEMENT, "drill", "tester"))
+    assert verify(verified, *one) == 3
+    inconclusive("halted", None)
+    assert len(verdicts()) == 3 and {e["kind"] for e in verdicts()} == {"finding_replay_inconclusive"}
+
+
+@needs_opa
+def test_knight_verify_refuses_while_claimed_work_runs(verified, home, docker, monkeypatch, capsys):
+    scanned(verified, docker, monkeypatch)
+    claim = audit.append(ENGAGEMENT, decision.CLAIM, {"plan_entry": 1, "rank": 1, "plan_sha256": "a" * 64})
+    sent = answer(docker, monkeypatch, OPEN)
+    before = audit.entries(ENGAGEMENT)
+    assert verify(verified) == 2
+    err = capsys.readouterr().err
+    assert f"claimed work is still running (entry {claim['seq']}); wait for it to finish, or halt once the Docker daemon it runs on answers, then plan again" in err
+    assert sent == [] and audit.entries(ENGAGEMENT) == before
+
+
+@needs_opa
+def test_dry_run_names_every_call_and_every_skipped_finding_with_its_reason(verified, home, docker, monkeypatch, capsys):
+    found = scanned(verified, docker, monkeypatch)
+    sent = answer(docker, monkeypatch, OPEN)
+    before = audit.entries(ENGAGEMENT)
+    capsys.readouterr()
+    assert verify(verified, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert sent == [] and audit.entries(ENGAGEMENT) == before
+    lines = out.splitlines()
+    calls = [line for line in lines if line.startswith("call ")]
+    assert [line.split()[3] for line in calls] == [f"http://juice-shop.lab.test:3000{path}" for path in REQUESTS]
+    skipped = [f for f in found if f["standards"]["zap_plugin_id"] == 10109]
+    assert len(skipped) == 5
+    for f in skipped:
+        assert f"skip {f['id']}: ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it" in lines
+    # The same chain gives the same calls.
+    assert verify(verified, "--dry-run") == 0
+    assert capsys.readouterr().out == out

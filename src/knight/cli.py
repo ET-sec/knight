@@ -7,11 +7,12 @@ stopping the bundled lab, checking the machine with `knight doctor`,
 running checked calls with `knight run`, the owner's proof of
 authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
+replaying them and recording a verdict for each with `knight verify`,
 ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
 passive lookups with `knight osint run`, `list` and `queries`. Only `knight
-run` and `knight osint run` start a container.
+run`, `knight verify` and `knight osint run` start a container.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, records, run, scope, tools, verifier
 from knight.output import terminal as t
 
 
@@ -726,6 +727,41 @@ def _findings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_findings(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
+    prover = authorize.Prover(Path(args.scope))
+    report = verifier.verify(
+        args.engagement,
+        args.run_id,
+        verified,
+        Path(args.pub),
+        only=args.finding,
+        workers=args.workers,
+        # Each renewal re-reads and re-verifies the scope file from disk, and checks again any owner proof that is due.
+        recheck=lambda: prover.recheck(scope.verify(Path(args.scope), Path(args.pub))),
+        prover=prover,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        for n, g in enumerate(report.groups, 1):
+            print(f"call {n} {g.key[2]} {t(g.url)}  covers {len(g.findings)}: {' '.join(f['id'] for f in g.findings)}")
+    for f, why in report.skipped:
+        print(f"skip {f['id']}: {t(why)}")
+    if args.dry_run:
+        return 0
+    for o in report.outcomes:
+        print(f"{o.finding}  {o.result:<14} {t(o.reason)}")
+    counts = {r: sum(o.result == r for o in report.outcomes) for r in ("reproduced", "not_reproduced", "inconclusive", "unrecorded")}
+    unrecorded = f", {counts['unrecorded']} unrecorded" if counts["unrecorded"] else ""
+    print(f"{counts['reproduced']} reproduced, {counts['not_reproduced']} not reproduced, {counts['inconclusive']} inconclusive{unrecorded}")
+    if report.paused:
+        print(f"ALERT: {dispatch.PAUSED}. Read knight audit attempts and check the targets; the run id stays refused until knight audit acknowledge, or start a new run.", file=sys.stderr)
+    if any(r.status == "halted" for r in report.results):
+        return 3
+    return 1 if counts["inconclusive"] or counts["unrecorded"] else 0
+
+
 def _read_plan(path: str) -> dict:
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
@@ -1045,6 +1081,16 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
     findings_cmd.set_defaults(func=_findings)
 
+    verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; exit 1 when any is inconclusive, 3 when halted")
+    verify_cmd.add_argument("engagement")
+    verify_cmd.add_argument("--scope", required=True)
+    verify_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    verify_cmd.add_argument("--run-id", required=True, help="the run id the replay calls are made under")
+    verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
+    verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
+    verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
+    verify_cmd.set_defaults(func=_verify_findings)
+
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")
     plan_cmd.add_argument("--scope", help="the signed scope for this engagement")
@@ -1167,7 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
 

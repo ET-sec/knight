@@ -164,6 +164,21 @@ def plan_entry(entries: list[dict[str, Any]], sha256: str) -> dict[str, Any] | N
     return None
 
 
+def claimed_work(entries: list[dict[str, Any]]) -> str | None:
+    """Why nothing may be planned or verified while claimed work runs, or None when no claim is open.
+
+    `knight plan` and `knight verify` both refuse with it. A halt closes the
+    claim only once it reaches the daemon the claim recorded, so the refusal
+    names that daemon when there is one.
+    """
+    running = open_claims(entries)
+    if not running:
+        return None
+    recorded = running[0]["data"].get("daemon")
+    at = f" ({recorded['name']} at {recorded['host']})" if isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host")) else ""
+    return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
+
+
 def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write the plan's decision record into the audit chain. Refused if the chain moved since the plan was made.
 
@@ -197,13 +212,10 @@ def record_plan(doc: dict[str, Any], file_name: str, notes: dict[str, Any] | Non
         data["advisor_review"] = advisor.review(recorded["advisor"])
 
     def unchanged(entries: list[dict[str, Any]]) -> str | None:
-        running = open_claims(entries)
+        # A job still running is not yet a fact, so a plan made now would propose it again.
+        running = claimed_work(entries)
         if running:
-            # A job still running is not yet a fact, so a plan made now would propose it again. A halt closes the claim
-            # only once it reaches the daemon the claim recorded, so the refusal names that daemon when there is one.
-            recorded = running[0]["data"].get("daemon")
-            at = f" ({recorded['name']} at {recorded['host']})" if isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host")) else ""
-            return f"claimed work is still running (entry {running[0]['seq']}); wait for it to finish, or halt once the Docker daemon it runs on{at} answers, then plan again"
+            return running
         try:
             later = moved(entries, head)
         except DecisionError as exc:
