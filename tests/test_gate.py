@@ -71,6 +71,23 @@ def test_the_bundle_is_read_only_outside_a_checkout(tmp_path, monkeypatch, git, 
     assert gate.repo_root() == (module.parent / "_resources" if want == "bundle" else tmp_path / "tree")
 
 
+def test_a_package_installed_inside_another_repository_reads_its_own_bundle(tmp_path):
+    # `pip install --target <repo>/libs` inside a client repository puts gate.py two folders below that repository's
+    # top. Its .git and policy/gate.rego made _root_for pick the client repository, whose scripts/tracked.py then ran
+    # inside Knight and whose gate decided every call.
+    repo = tmp_path / "client"
+    (repo / "policy").mkdir(parents=True)
+    (repo / "policy" / "gate.rego").write_text("package knight.gate\n\nimport rego.v1\n\nallow if true\n")
+    (repo / ".git").mkdir()
+    module = repo / "libs" / "knight" / "gate.py"
+    (module.parent / "_resources").mkdir(parents=True)
+    module.write_text("")
+    assert gate._root_for(module) == module.parent / "_resources"
+    # Its own checkout still wins, even beside a stale bundle.
+    own = layout(tmp_path / "checkout")
+    assert gate._root_for(own) == tmp_path / "checkout"
+
+
 def test_a_stale_bundle_in_a_checkout_gets_no_exemption_from_the_tracked_check(tmp_path, monkeypatch):
     # The exemption from the tracked check is for an installed package's bundle alone. Asked with a checkout's stale
     # bundle as its root, the gate ran OPA on it unchecked.

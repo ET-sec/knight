@@ -52,12 +52,16 @@ def is_ip_literal(value: str) -> bool:
 def _root_for(module: Path) -> Path:
     """Where the gate, catalog, profiles, guard and lab live for the module at `module`.
 
-    A source checkout wins: its top holds `.git` (a file in a worktree, so it is only checked to exist) and
-    policy/gate.rego. A bundle an old build left in src/knight/_resources, which .gitignore hides, would otherwise
-    hand the checkout a stale gate. Outside a checkout an installed package reads its bundle, built by setup.py.
+    A source checkout wins when `module` is that checkout's own src/knight/gate.py and its top holds `.git` (a file in
+    a worktree, so it is only checked to exist) and policy/gate.rego. A bundle an old build left in
+    src/knight/_resources, which .gitignore hides, would otherwise hand the checkout a stale gate. Outside a checkout
+    an installed package reads its bundle, built by setup.py, even when some other repository sits two folders above
+    it, as one does after `pip install --target <repo>/libs`: that repository's gate and scripts/tracked.py are not
+    Knight's.
     """
     source = module.resolve().parents[2]
-    if (source / ".git").exists() and (source / "policy" / "gate.rego").exists():
+    own = (source / "src" / "knight" / "gate.py").resolve() == module.resolve()
+    if own and (source / ".git").exists() and (source / "policy" / "gate.rego").exists():
         return source
     bundled = module.resolve().parent / "_resources"
     if bundled.is_dir():
