@@ -562,6 +562,7 @@ def execute(
     prover: authorize.Prover | None = None,
     run_stopped: Callable[[], str | None] | None = None,
     run_killed: Callable[[], tuple[str, str] | None] | None = None,
+    per_target: int = 1,
 ) -> Result:
     """Check and run one call. `lane_stopped`, when given, returns why the call's lane was stopped, or None.
 
@@ -572,7 +573,8 @@ def execute(
     tool's, and once more after the tool's commit, so a call that passed its checks before the stop never starts its
     tool. A stop after the commit leaves the claim and the approval spent, and the call's outcome closes the commit.
     The commit itself refuses a halt file, a halt the chain gained since this call's pause check, lifted or not, an
-    ended window and an expired approval (commit.check).
+    ended window and an expired approval (commit.check), and a call whose address already holds `per_target` open
+    commits of this engagement, naming them; that refusal is `infra_transient`, so no run credential counts it.
     `prover` holds the run's owner proofs; without one the call checks them afresh, as a new run does.
     `run_killed`, when given, is asked once after the tool returns, unless a halt or a lane stop answers first: a
     cause and a reason when the run's own stop killed its running work (`proof_stale`), so the call is recorded
@@ -580,6 +582,8 @@ def execute(
     """
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
+    if type(per_target) is not int or per_target < 1:
+        raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     # The id of this attempt at the call, minted before any entry, so its commit, its outcome, its run record and its
     # containers' names and labels all name it, and a call refused before its commit names one too.
     call_id, attempt = secrets.token_hex(16), 1
@@ -962,6 +966,8 @@ def execute(
             # is up and the stop asked again, just before the tool. It returns why the call may not start, or None.
             data: dict[str, Any] = {}
             spent_by: dict[str, Any] | None = None
+            # The class of a refusal the check gave one, a busy address's infra_transient; any other is policy.
+            classed: list[str] = []
             if spend is not None:
                 # Who signed, with what, and a hash of the whole signature object (decision 0013).
                 signer = dict(call["approval"].get("signer") or {})
@@ -984,8 +990,11 @@ def execute(
                 verdict = commit.check(
                     entries, call, nonce=spend["nonce"] if spend is not None else None, ref=ref, verified_scope=signed_scope, expect_entry=expect_entry,
                     halted=audit.halted(call["engagement"]), halts_seen=halts_seen, window_now=credential._now(), approval_now=approval._now(),
+                    address=address, per_target=per_target,
                 )
                 if verdict.reason is not None:
+                    if verdict.failure_class is not None:
+                        classed.append(verdict.failure_class)
                     if verdict.claim_refused:
                         # A plan's bookkeeping refused this call, not the policy, so a run credential does not count it.
                         extra["claim_refused"] = True
@@ -998,9 +1007,9 @@ def execute(
             try:
                 started = audit.append(call["engagement"], audit.CALL_STARTED, data, check=checked)
             except audit.AuditError as exc:
-                # Nothing is written: refused with the chain's words, and a lock that stayed held carries its own
-                # class, infra_transient, which no run credential counts.
-                commit_refused.append(failure.of_error(exc, failure.POLICY))
+                # Nothing is written: refused with the chain's or the check's words, and a lock that stayed held, or an
+                # address another commit holds, carries its own class, infra_transient, which no run credential counts.
+                commit_refused.append(classed[0] if classed else failure.of_error(exc, failure.POLICY))
                 return str(exc)
             extra["start_entry"] = started["seq"]
             if ref is not None:

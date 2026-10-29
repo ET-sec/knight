@@ -2100,6 +2100,110 @@ def test_a_halt_after_the_commit_stops_the_tool_and_closes_the_start(verified, h
     assert _calls()[-1]["start_entry"] == start["seq"] and _open_starts() == []
 
 
+# --- An address holds as many open commits as per_target allows ---------
+# Each test below failed before its fix, except the pin marked as one.
+
+
+def _held(seq):
+    """Why a call is refused while the call committed at chain entry `seq` holds 172.18.0.2's one slot."""
+    return f"address 172.18.0.2 is held by the call at audit chain entry {seq}; it frees when that call's outcome is recorded, or knight reconcile or knight halt releases it"
+
+
+def _starts():
+    return [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+
+
+@needs_opa
+def test_a_call_whose_kill_was_not_confirmed_holds_its_address(verified, home, monkeypatch, real_stop_containers):
+    # Nothing recorded which address a call held, so a call whose kill at the timeout its daemon did not confirm left
+    # its tool running and the next call at that address started a second container beside it (P8). The commit counts
+    # the open starts at its address, and that one stays open until a halt reaches its daemon.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    fake.hang = lambda r: not r.resolving
+    fake.kill_fails = STALLED
+    first = run.execute(dict(SCAN), verified[0], verified[2])
+    assert first.status == "failed" and _calls()[-1]["unstopped"] is True
+    (start,) = _starts()
+    assert _open_starts() == [start["seq"]] and start["data"]["address"] == "172.18.0.2"
+    fake.hang = lambda r: False
+    second = run.execute(dict(SCAN, run_id="r2"), verified[0], verified[2])
+    assert second.status == "refused" and second.reasons == [_held(start["seq"])]
+    assert len(fake.tools) == 1 and len(_starts()) == 1
+    entry = _calls()[-1]
+    assert entry["start_entry"] is None and entry["failure_class"] == "infra_transient"
+    # A halt that reached the daemon closes the start, and once the halt is lifted the address is free again.
+    audit.halt("lab-001", "drill", "tester")
+    audit.resume("lab-001", verified[0]["operator"], verified[1], verified[2], verified_scope=verified[0])
+    assert _open_starts() == []
+    third = run.execute(dict(SCAN, run_id="r3"), verified[0], verified[2])
+    assert third.status == "done", third.reasons
+
+
+def _nested(fake, verified, calls, **kwargs):
+    """Run each of `calls`, with `kwargs`, from inside the tool of the one before it, so every earlier call still holds its commit."""
+    results = []
+
+    def nest(r):
+        if not r.resolving and len(results) < len(calls):
+            results.append(None)
+            n = len(results) - 1
+            results[n] = run.execute(dict(calls[n]), verified[0], verified[2], **kwargs)
+
+    fake.on_tool = nest
+    return results
+
+
+@needs_opa
+def test_per_target_2_allows_two_commits_at_one_address_and_refuses_the_third(verified, home, monkeypatch):
+    # No limit existed at the commit, so any number of calls held one address at once. Two commits fit at per_target 2,
+    # and the third is refused while both are open, naming both.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    inner = _nested(fake, verified, [dict(SCAN, run_id="r2"), dict(SCAN, run_id="r3")], per_target=2)
+    first = run.execute(dict(SCAN), verified[0], verified[2], per_target=2)
+    second, third = inner
+    assert first.status == second.status == "done", (first.reasons, second.reasons)
+    starts = [e["seq"] for e in _starts()]
+    assert len(starts) == 2 and len(fake.tools) == 2
+    assert third.status == "refused" and third.reasons == [
+        f"address 172.18.0.2 is held by the calls at audit chain entries {starts[0]} and {starts[1]}, as many as per_target 2 allows;"
+        " a slot frees when one of those calls' outcome is recorded, or knight reconcile or knight halt releases it"
+    ]
+    assert _open_starts() == []
+
+
+@needs_opa
+def test_a_slot_busy_refusal_is_not_counted_at_renewal(verified, home, monkeypatch):
+    # A busy address is Knight's own scheduling, never the target's doing, so a run credential must not count it. It
+    # carries failure_class infra_transient, which failure.counted leaves out; no new uncounted mark.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    inner = _nested(fake, verified, [dict(SCAN, run_id="r2")])
+    first = run.execute(dict(SCAN), verified[0], verified[2])
+    assert first.status == "done", first.reasons
+    (busy,) = inner
+    assert busy.status == "refused", busy.reasons
+    (start,) = _starts()
+    assert busy.reasons == [_held(start["seq"])] and busy.failure_class == "infra_transient"
+    (entry,) = [c for c in _calls() if c["run_id"] == "r2"]
+    assert entry["status"] == "refused" and entry["failure_class"] == "infra_transient"
+    assert not any(entry.get(mark) for mark in credential.UNCOUNTED)
+    assert credential.refused_since(audit.entries("lab-001"), {"r2"}, -1) == 0
+
+
+@needs_opa
+def test_the_slot_frees_when_the_outcome_is_recorded(verified, home, monkeypatch):
+    # Pin: a call's outcome closes its commit, so the next call at the same address runs, and the one after it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
+    for n in range(3):
+        result = run.execute(dict(SCAN, run_id=f"r{n}"), verified[0], verified[2])
+        assert result.status == "done", result.reasons
+        assert _open_starts() == []
+    assert len(fake.tools) == 3
+
+
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
 # Each test below failed before its fix.
 

@@ -876,3 +876,54 @@ def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(mo
     kind = osint.QUERY if lane == "osint" else "call"
     (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == kind]
     assert entry["failure_class"] == "infra_transient"
+
+
+# --- An address holds as many open commits as per_target allows ------------------
+# The test below failed before its fix.
+
+
+def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatch, home, tmp_path):
+    # Exit criterion for slot keying. The dispatcher's limit per target is keyed by the name a call gives, so two names
+    # for one address each took a slot and both tools ran against 172.18.0.2 at once at per_target 1 (P4b). The commit
+    # counts the open starts at the call's looked-up address now, and refuses the second call, naming the first's entry.
+    import fakebackend
+
+    verified = _signed_lab(tmp_path)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", "shop.lab.test": "172.18.0.2"}))
+    # Only the address is under test: the gate says yes to both names.
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    lock = threading.Lock()
+    running: list[str] = []
+    peak: list[int] = []
+
+    def decided():
+        try:
+            return any(e["kind"] == "call" for e in audit.read("lab-001"))
+        except (audit.AuditError, ValueError):
+            return False
+
+    def tool(r):
+        # The first tool runs until the other call is decided, or until a second tool joins it.
+        with lock:
+            running.append(r.name)
+            peak.append(len(running))
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and len(running) < 2 and not decided():
+                time.sleep(0.02)
+            return b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'
+        finally:
+            with lock:
+                running.remove(r.name)
+
+    fake.answers = {"nmap.service_scan": tool}
+    calls = [dict(call(name, n), inputs={"port_profile": "top100"}) for n, name in enumerate(("juice-shop.lab.test", "shop.lab.test"))]
+    results = dispatch.execute_many(calls, verified[0], verified[2], workers=2, per_target=1)
+    assert max(peak) == 1 and len(fake.tools) == 1
+    assert sorted(r.status for r in results) == ["done", "refused"], [r.reasons for r in results]
+    (start,) = [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    (refused,) = [r for r in results if r.status == "refused"]
+    assert refused.reasons == [
+        f"address 172.18.0.2 is held by the call at audit chain entry {start['seq']}; it frees when that call's outcome is recorded, or knight reconcile or knight halt releases it"
+    ]
+    assert refused.failure_class == "infra_transient"

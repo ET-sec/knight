@@ -15,8 +15,8 @@ a halt file; a halt the chain records that landed after the call began,
 lifted or not (the call's stop generation: the count of `halt` entries the
 pause check read at its start, `halts`); an engagement window that has
 ended; an approval whose `expires` has passed; an approval nonce the chain
-already names in either shape (approval.spends); then the plan claim
-(decision.claim_check). The caller reads the halt file and the clocks under
+already names in either shape (approval.spends); the plan claim
+(decision.claim_check); then the address slot. The caller reads the halt file and the clocks under
 the same lock and hands them in, so `check` itself stays a function of what
 it is given. It never appends to the chain and never calls anything that
 does: the check runs under the chain's own lock, so an append from inside
@@ -26,6 +26,20 @@ never inside it, and asked once more after it, just before the tool
 (container.Docker.run), so a stop that lands while the commit is written
 still keeps the tool from starting. Lane stops are only in the process
 that runs the call, so they stay with that stop check.
+
+The address slot: an address holds at most `per_target` open commits of one
+engagement at a time. The check counts the starts nothing has closed yet
+(audit.open_starts) whose `address` is the call's, in one spelling
+(addresses.canonical), and refuses the call at `per_target`, naming each
+commit that holds the address and what frees it. It never waits. A call
+whose kill its daemon did not confirm keeps its start open (`unstopped`),
+so it holds its address until a halt reaches its daemon. The refusal is
+class `infra_transient`: Knight's own scheduling, which no run credential
+counts (failure.counted). The slot reads one engagement's chain, so two
+engagements against one host do not see each other. The dispatcher's limit
+per target is keyed by the name a call gives (dispatch._key); this one is
+keyed by the address the call's guard opened, so two names for one address
+share it.
 
 `entry_data` builds the entry: the fields a start always held (`run_id`,
 `lane`, `tool`, `plan`, `daemon`), the call's `target` and the `address`
@@ -40,24 +54,60 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from knight import approval, credential, decision
+from knight import addresses, approval, audit, credential, decision, failure
 
 
 @dataclass
 class Verdict:
     """What `check` found: why the commit is refused, or None, and the claim it holds for a planned call.
 
-    `claim_refused` is True when the plan claim refused it, so the call's record carries that mark.
+    `claim_refused` is True when the plan claim refused it, so the call's record carries that mark. `failure_class` is
+    the refusal's class when it is not `policy`: `infra_transient` for a busy address.
     """
 
     reason: str | None = None
     claim: dict[str, Any] | None = None
     claim_refused: bool = False
+    failure_class: str | None = None
 
 
 def already_spent(nonce: str, seq: int) -> str:
     """Why a call is refused when the audit chain records its approval's nonce as spent."""
     return f"approval nonce {nonce} was already used: spent at audit chain entry {seq}"
+
+
+def _spelling(value: Any) -> str | None:
+    """An address in its one spelling (addresses.canonical), or None for a value that is not text or carries a zone."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return addresses.canonical(value)
+    except addresses.AddressError:
+        return None
+
+
+def holders(entries: list[dict[str, Any]], address: str) -> list[int]:
+    """The chain entries of the open starts (audit.open_starts) that hold `address`, oldest first."""
+    own = _spelling(address)
+    return [
+        e["seq"]
+        for e in audit.open_starts(entries)
+        if own is not None and isinstance(e.get("data"), dict) and _spelling(e["data"].get("address")) == own
+    ]
+
+
+def busy(address: str, held_by: list[int], per_target: int) -> str:
+    """Why a call is refused while `held_by`, the commits at its address, fill its `per_target` slots."""
+    if len(held_by) == 1:
+        return (
+            f"address {address} is held by the call at audit chain entry {held_by[0]}; it frees when that call's outcome is"
+            " recorded, or knight reconcile or knight halt releases it"
+        )
+    named = ", ".join(str(seq) for seq in held_by[:-1]) + f" and {held_by[-1]}"
+    return (
+        f"address {address} is held by the calls at audit chain entries {named}, as many as per_target {per_target} allows;"
+        " a slot frees when one of those calls' outcome is recorded, or knight reconcile or knight halt releases it"
+    )
 
 
 def halts(entries: list[dict[str, Any]]) -> int:
@@ -115,13 +165,16 @@ def check(
     halts_seen: int | None = None,
     window_now: datetime | None = None,
     approval_now: datetime | None = None,
+    address: str | None = None,
+    per_target: int = 1,
 ) -> Verdict:
     """Whether a call may commit in this verified chain. Pure: it reads `entries` and what it is given, and writes nothing.
 
     `nonce` is the approval the call spends, or None; `ref` the plan and rank it claims, or None; `expect_entry`
     the plan record a batch approval was signed against, or None. `halted`, `halts_seen`, `window_now` and
     `approval_now` are read by the caller under the chain's lock (`last_moment`); left out, as the read-only check
-    before the call's first container leaves them, they refuse nothing.
+    before the call's first container leaves them, they refuse nothing. `address` is the address the call's guard
+    opened, which holds at most `per_target` open commits (`holders`); left out, no slot is counted.
     """
     late = last_moment(entries, call, verified_scope=verified_scope, halted=halted, halts_seen=halts_seen, window_now=window_now, approval_now=approval_now)
     if late is not None:
@@ -130,11 +183,16 @@ def check(
         spent = approval.spent_at(entries, nonce)
         if spent is not None:
             return Verdict(already_spent(nonce, spent))
-    if ref is None:
-        return Verdict()
-    reason, claim = decision.claim_check(entries, call, ref, verified_scope, expect_entry)
-    if reason is not None:
-        return Verdict(reason, claim_refused=True)
+    claim = None
+    if ref is not None:
+        reason, claim = decision.claim_check(entries, call, ref, verified_scope, expect_entry)
+        if reason is not None:
+            return Verdict(reason, claim_refused=True)
+    if address is not None:
+        held_by = holders(entries, address)
+        if len(held_by) >= per_target:
+            # Knight's own scheduling, never the target's doing, so no run credential counts it (failure.counted).
+            return Verdict(busy(address, held_by, per_target), failure_class=failure.INFRA_TRANSIENT)
     return Verdict(claim=claim)
 
 

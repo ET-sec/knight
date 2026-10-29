@@ -5,7 +5,10 @@ the whole run loop on its own: its approval, the gate by name, its plan claim, t
 the halt check and its own container (a lookup takes the osint lane's own
 path, below). On top of that the scheduler holds a
 limit per target, so ten workers do not open ten scans against the same host
-at once. A halt stops every worker's next call, and `knight halt` kills what
+at once. That limit is keyed by the name a call gives; each call's commit
+also holds its looked-up address to `per_target` open commits (commit.py),
+so two names for one address share one limit, and a call that finds its
+address full is refused, naming the commits that hold it, and not counted. A halt stops every worker's next call, and `knight halt` kills what
 is already running.
 
 Calls start in priority order: a call carrying `rank` (1 is first, as
@@ -225,6 +228,7 @@ def execute_many(
                     prover=prover,
                     run_stopped=run_stopped,
                     run_killed=cred.killed if cred is not None else None,
+                    per_target=per_target,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                 return raised(call, exc)
