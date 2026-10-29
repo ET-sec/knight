@@ -282,9 +282,10 @@ def test_a_zap_run_writes_handles_and_the_evidence_hash_still_matches_the_chain(
     alerts = json.dumps(record["alerts"])
     assert "KNIGHTCANARY" not in alerts
     # Five of the six secrets sit in free text (evidence or attack) and carry full handles; the sixth sits in a path alone.
-    # The kind placeholder stands in two paths of the first three alerts, then in the fixation path, and in the disclosure path and param.
+    # The kind placeholder stands in two paths of the first three alerts, then in the fixation path and the disclosure path;
+    # the disclosure param is the bare value, which no detector finds in that field's own text, so it names the fixed kind.
     assert len(re.findall(r"\{loot:[a-z_]+:L-[0-9a-f]{12}\}", alerts)) == 5
-    assert len(re.findall(r"\{loot:url_secret\}", alerts)) == 5
+    assert len(re.findall(r"\{loot:url_secret\}", alerts)) == 4 and len(re.findall(r"\{loot:secret\}", alerts)) == 1
     raw = (home / "evidence" / result.evidence_sha256).read_bytes()
     assert raw == ZAP_SESSION_VALUES.read_bytes() and b"KNIGHTCANARYSESSION0001" in raw
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]

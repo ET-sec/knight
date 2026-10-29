@@ -17,8 +17,11 @@ occurrence in the records' text fields. A free text field (`evidence`,
 `attack`, `title`) gets the full handle, `{loot:<kind>:<handle>}`; a field the
 finding id hashes (`path`, `param`) gets `{loot:<kind>}` alone, so one weakness
 keeps one id across scans that carry different session values (decision
-0019, note of 2026-10-29), and so does each link of a crawl page (`location`,
-`forms[].action`, `scripts[]`), which the graph reads as a URL on the origin. The handle is `L-` and 12 hexadecimal characters
+0019, note of 2026-10-29). That kind is the one the detectors find in the
+field's own text, or `secret` for a value only another field showed, so what
+else the scan saw never changes it. Each link of a crawl page (`location`,
+`forms[].action`, `scripts[]`) gets the kind alone too, since the graph reads
+it as a URL on the origin. The handle is `L-` and 12 hexadecimal characters
 of a hash-based message authentication code (HMAC) with SHA-256 over the kind
 and the value, under a 32-byte key made once per engagement, so the same
 secret maps to the same handle inside an engagement and to nothing outside it.
@@ -56,6 +59,8 @@ FIELDS: dict[str, dict[str, int]] = {
 # The fields that get the kind alone: the ones findings.finding_id hashes (path, param), so the id holds across session
 # values, and a crawl page's links (its redirect target, form actions and script URLs), which the graph reads as URLs.
 KIND_ONLY = frozenset({"path", "param", "location", "forms[].action", "scripts[]"})
+# The kind a KIND_ONLY field names for a value no detector finds in that field's own text.
+OTHER_KIND = "secret"
 # A value shorter than this is a flag, a count or a short id, not a secret worth a handle.
 MIN_LENGTH = 8
 # A handle or placeholder already in a record, or any piece of one a target could plant, is never read as a secret, so a
@@ -249,11 +254,16 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
     # is ever rescanned: a planted value equal to a piece of the handle text cannot rewrite a handle already written.
     secrets_found = re.compile("|".join(re.escape(s) for s in sorted(handles, key=len, reverse=True)))
 
-    def placeholder(kind_only: bool) -> Callable[[re.Match[str]], str]:
-        def replace(m: re.Match[str]) -> str:
-            kind, h = handles[m.group(0)]
-            return f"{{loot:{kind}}}" if kind_only else f"{{loot:{kind}:{h}}}"
-        return replace
+    def full(m: re.Match[str]) -> str:
+        kind, h = handles[m.group(0)]
+        return f"{{loot:{kind}:{h}}}"
+
+    def kind_only(text: str) -> str:
+        # The kind comes from the detectors run on this field's own text, never from another field or row of the batch,
+        # so the placeholder, and the finding id that hashes it, holds whatever else the scan saw. A value the field holds
+        # only because another field showed it gets the fixed kind `secret`.
+        own = {value: kind for kind, value in detect(text)}
+        return secrets_found.sub(lambda m: f"{{loot:{own.get(m.group(0), OTHER_KIND)}}}", text)
 
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -263,6 +273,6 @@ def scrub(engagement: str, run_id: str, tool: str, rows: list[dict[str, Any]], f
         new = copy.deepcopy(row)
         for field in fields:
             for container, key, text in _texts(new, field):
-                container[key] = _cap(fields[field], secrets_found.sub(placeholder(field in KIND_ONLY), text))
+                container[key] = _cap(fields[field], kind_only(text) if field in KIND_ONLY else secrets_found.sub(full, text))
         out.append(new)
     return out, len(found)

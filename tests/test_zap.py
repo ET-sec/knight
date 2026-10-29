@@ -496,7 +496,7 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     fixation = next(f for f in found if f["standards"]["zap_plugin_id"] == 40013)
     assert re.fullmatch(r"\{loot:url_secret:L-[0-9a-f]{12}\}", fixation["attack"]) and fixation["location"]["param"] == "sid"
     disclosure = next(f for f in found if f["standards"]["zap_plugin_id"] == 10024)
-    assert disclosure["location"]["param"] == "{loot:url_secret}" and disclosure["location"]["path"] == "/rest/products/search?token={loot:url_secret}"
+    assert disclosure["location"]["param"] == "{loot:secret}" and disclosure["location"]["path"] == "/rest/products/search?token={loot:url_secret}"
     cookie = next(f for f in found if f["standards"]["zap_plugin_id"] == 10010)
     assert re.fullmatch(r"Set-Cookie: JSESSIONID=\{loot:cookie:L-[0-9a-f]{12}\}; Path=/; HttpOnly", cookie["evidence_excerpt"])
     # The raw report is stored byte for byte, canaries included, and the chain entry still names its hash.

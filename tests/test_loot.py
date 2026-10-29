@@ -127,9 +127,10 @@ def test_a_value_found_in_one_field_is_replaced_in_every_text_field():
     fixation = next(a for a in out if a["plugin_id"] == 40013)
     assert fixation["attack"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0005") + "}"
     assert fixation["path"] == "/rest/user/login?sid={loot:url_secret}" and fixation["param"] == "sid"
-    # A rule that names the value as the parameter: param is hashed into the finding id, so it gets the kind alone.
+    # A rule that names the value as the parameter: param is hashed into the finding id, so it gets a kind alone, and since
+    # no detector finds the bare value in the param itself, that kind is the fixed one.
     disclosure = next(a for a in out if a["plugin_id"] == 10024)
-    assert disclosure["param"] == "{loot:url_secret}"
+    assert disclosure["param"] == "{loot:secret}"
     assert disclosure["evidence"] == "{loot:url_secret:" + loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYSESSION0006") + "}"
     url = next(a for a in out if a["plugin_id"] == 3)
     # The id fields carry the kind alone; the free text fields carry the handle.
@@ -169,7 +170,7 @@ def test_the_finding_id_holds_across_two_scans_with_different_session_values_and
     for n in ("0001", "0002"):
         alerts = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/search?token=KNIGHTCANARYSESSION{n}", f"KNIGHTCANARYSESSION{n}", param=f"KNIGHTCANARYSESSION{n}"))
         (alert,), count = loot.scrub(ENGAGEMENT, f"p{n}", "zap", alerts, loot.FIELDS["zap_json_v1"])
-        assert count == 1 and alert["param"] == "{loot:url_secret}"
+        assert count == 1 and alert["param"] == "{loot:secret}"
         finding = findings.candidate(ENGAGEMENT, call, alert, source)
         assert findings.problems(finding) == [], findings.problems(finding)
         ids.append(finding["id"])
@@ -303,3 +304,46 @@ def test_a_crawl_pages_location_form_actions_and_scripts_are_scrubbed_with_the_k
     assert read["location"] == out["location"] and read["scripts"] == out["scripts"] and read["forms"][0]["action"] == out["forms"][0]["action"]
     for name in ("location", "forms[].action", "scripts[]"):
         assert loot.FIELDS["scrapling_crawl_v1"][name] == parse.MAX_FIELD
+
+
+# --- And more -------------------------------------------------------------------------------------------------------
+
+
+def _ids_of_plugin(rows, plugin, run_id):
+    call = {"target": "juice-shop.lab.test", "lane": "web", "tool": "zap", "profile": "baseline"}
+    source = {"run_id": run_id, "chain_seq": 3, "record": "x-zap-done.json", "record_sha256": "a" * 64, "evidence_sha256": "b" * 64, "resolved_address": "172.18.0.2"}
+    out, _ = loot.scrub(ENGAGEMENT, run_id, "zap", rows, loot.FIELDS["zap_json_v1"])
+    found = [findings.candidate(ENGAGEMENT, call, a, source) for a in out if a["plugin_id"] == plugin]
+    for f in found:
+        assert findings.problems(f) == [], findings.problems(f)
+    return [(f["id"], f["location"]["path"]) for f in found]
+
+
+def cookie_report(evidence):
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [{"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test", "@port": "3000", "@ssl": "false", "alerts": [
+        {"pluginid": "10010", "alertRef": "10010", "alert": "Cookie No HttpOnly Flag", "riskcode": "1", "confidence": "2", "cweid": "1004", "wascid": "13", "desc": "<p>x</p>",
+         "instances": [{"uri": "http://juice-shop.lab.test:3000/rest/user/login", "method": "POST", "param": "JSESSIONID", "attack": "", "evidence": evidence, "otherinfo": ""}]}]}]}).encode()
+
+
+def test_a_kind_only_placeholder_takes_its_kind_from_its_own_field_so_another_alert_cannot_change_the_finding_id():
+    """A Java application that rewrites URLs sends the same id in a Set-Cookie line and in the URL; a scan that sees both must give the URL alert the id a scan that sees only the URL gives it."""
+    sid = "KNIGHTCANARYSESSION0015"
+    url = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/cart;jsessionid={sid}", sid))
+    cookie = parse.zap_json_v1(cookie_report(f"Set-Cookie: JSESSIONID={sid}; Path=/; HttpOnly"))
+    alone = _ids_of_plugin(url, 3, "s1")
+    beside = _ids_of_plugin(cookie + url, 3, "s2")
+    # The same row's evidence names the value as an Authorization credential, and evidence is read before path.
+    url_auth = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/cart;jsessionid={sid}", f"Authorization: Bearer {sid}"))
+    in_evidence = _ids_of_plugin(url_auth, 3, "s3")
+    assert alone == beside == in_evidence == [(alone[0][0], "/cart;jsessionid={loot:url_secret}")]
+
+
+def test_a_value_a_field_holds_only_because_another_field_showed_it_gets_a_fixed_kind():
+    """A param that is the session value itself has no detector of its own, so its placeholder names no detector's kind."""
+    sid = "KNIGHTCANARYSESSION0016"
+    rows = [{"evidence": f"Set-Cookie: JSESSIONID={sid}; Path=/", "path": "/", "param": sid}]
+    (out,), count = loot.scrub(ENGAGEMENT, "r1", "zap", rows, loot.FIELDS["zap_json_v1"])
+    assert count == 1 and out["param"] == "{loot:secret}"
+    rows = [{"evidence": f"Authorization: Bearer {sid}", "path": "/", "param": sid}]
+    (out,), _ = loot.scrub(ENGAGEMENT, "r2", "zap", rows, loot.FIELDS["zap_json_v1"])
+    assert out["param"] == "{loot:secret}"
