@@ -8,7 +8,8 @@ running checked calls with `knight run`, the owner's proof of
 authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
 replaying them and recording a verdict for each with `knight verify`,
-ranking the next jobs with `knight plan` (which records each plan in the
+writing the findings report from the audit chain with `knight report
+render` (which records each report in the chain), ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
@@ -29,7 +30,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, reconcile, records, run, scope, tools, verifier
+from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -755,6 +756,20 @@ def _findings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_render(args: argparse.Namespace) -> int:
+    if args.tier != "full":
+        raise report.ReportError("only the full tier renders until the sanitized tier's handles are built; give --tier full")
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    notes_file = report.load_notes(Path(args.notes))
+    model = report.build(args.engagement, verified, args.at, notes_file)
+    raw = report.render(model, args.tier)
+    kept, entry = report.write(model, args.tier, raw, Path(args.out) if args.out else None)
+    shown = Path(args.out) / kept.name if args.out else kept
+    print(f"wrote the {args.tier} report at audit chain entry {model.head['seq']} to {t(shown)}, SHA-256 {entry['data']['sha256']}; "
+          f"recorded as audit chain entry {entry['seq']}")
+    return 0
+
+
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
@@ -1124,6 +1139,18 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
     verify_cmd.set_defaults(func=_verify_findings)
 
+    report_cmd = sub.add_parser("report", help="the findings report, written from the audit chain and the records it vouches for")
+    report_sub = report_cmd.add_subparsers(dest="action", required=True)
+    rrender = report_sub.add_parser("render", help="write the report pinned at one audit chain entry, keep it owner-only under $KNIGHT_HOME/reports, and record it")
+    rrender.add_argument("engagement")
+    rrender.add_argument("--scope", required=True)
+    rrender.add_argument("--pub", required=True, help="the operator's public key")
+    rrender.add_argument("--notes", required=True, help="the tester's notes file (schemas/report-notes.schema.json)")
+    rrender.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the report is pinned at (default: the current head)")
+    rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="full", help="which tier to write (default full; only full renders today)")
+    rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
+    rrender.set_defaults(func=_report_render)
+
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")
     plan_cmd.add_argument("--scope", help="the signed scope for this engagement")
@@ -1277,7 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError) as exc:
+    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     finally:

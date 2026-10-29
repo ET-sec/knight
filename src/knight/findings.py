@@ -45,6 +45,9 @@ parser has already percent-encoded or cleaned and capped.
 
 Every text field a target could have written (title, path, parameter,
 evidence, attack) stays inert text; renderers pass it through output.py.
+The findings report (report.py) is a reader: it calls `collect` and
+`lifecycle` at the head it is pinned at, lists in its findings section only
+what `collect` gives as `verified`, and changes no state.
 
 A replay call names a finding, and `request` gives the request to resend:
 the finding's method and path, with a Host header built from the call's

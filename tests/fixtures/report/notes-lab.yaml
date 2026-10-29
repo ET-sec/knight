@@ -1,0 +1,20 @@
+# The tester's notes for a report of the bundled lab (tests/test_report.py). The tester is fictional, and the
+# prose names no host, address, path or value that no claim in the report holds.
+tester:
+  name: Avery Example
+  organization: Example Testing Ltd
+  qualifications: Ten years of web application testing
+  independence: Independent of the people who run the tested systems
+summary: >
+  One web application in the lab was scanned with a passive baseline. The missing content
+  security policy header was replayed by a second tool and verified.
+findings:
+  F-0e6e1e0e138feb62a11c7b8b:
+    why: Without a content security policy a browser has no second line of defense against injected script.
+    fix: Send a Content-Security-Policy header that allows only the application's own scripts.
+    severity:
+      level: medium
+      reason: The application holds no payment data, so the tester keeps the scanner's medium.
+not_tested:
+  - area: Mobile application
+    reason: No mobile application was in the agreed scope.

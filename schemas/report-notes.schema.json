@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Knight report notes",
+  "description": "What the tester of record writes for a report (src/knight/report.py): who they are, the summary, and per verified finding why it matters, how to fix it and an optional severity with its reason. Every string is the tester's prose and renders only inside a fenced tester-prose block. Keys under findings are finding ids (F- and 24 hexadecimal digits); report.load_notes checks them.",
+  "type": "object",
+  "required": ["tester", "summary"],
+  "additionalProperties": false,
+  "properties": {
+    "tester": {
+      "type": "object",
+      "required": ["name", "organization", "qualifications", "independence"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"$ref": "#/$defs/line"},
+        "organization": {"$ref": "#/$defs/line"},
+        "qualifications": {"$ref": "#/$defs/prose"},
+        "independence": {"$ref": "#/$defs/prose"}
+      }
+    },
+    "summary": {"$ref": "#/$defs/prose"},
+    "findings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["why", "fix"],
+        "additionalProperties": false,
+        "properties": {
+          "why": {"$ref": "#/$defs/prose"},
+          "fix": {"$ref": "#/$defs/prose"},
+          "severity": {
+            "type": "object",
+            "required": ["level", "reason"],
+            "additionalProperties": false,
+            "properties": {
+              "level": {"enum": ["critical", "high", "medium", "low", "informational"]},
+              "reason": {"$ref": "#/$defs/prose"}
+            }
+          }
+        }
+      }
+    },
+    "not_tested": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "required": ["area", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "area": {"$ref": "#/$defs/line"},
+          "reason": {"$ref": "#/$defs/prose"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "line": {"type": "string", "minLength": 1, "maxLength": 200},
+    "prose": {"type": "string", "minLength": 1, "maxLength": 4000}
+  }
+}

@@ -2,12 +2,13 @@
 
 Every evidence folder under $KNIGHT_HOME is named here and nowhere else:
 `evidence/` (tool output kept under its SHA-256), `runs/<run_id>/` (run
-records), `osint/<engagement>/` with its `records/` and `raw/` folders, and
+records), `osint/<engagement>/` with its `records/` and `raw/` folders,
 `loot/<engagement>/` (the secrets loot.py moved out of run records, under
-their handles). The writers (`store_evidence`, `write_run_record`,
-`write_osint_record`, `keep_sealed`, and loot.py through `loot_dir`) are the
-only code that puts files there, and the readers below are the only code
-that reads them, with one exception: loot.py reads and writes its own files
+their handles), and `reports/<engagement>/` (the reports `knight report
+render` wrote). The writers (`store_evidence`, `write_run_record`,
+`write_osint_record`, `keep_sealed`, `write_report`, and loot.py through
+`loot_dir`) are the only code that puts files there, and the readers below
+are the only code that reads them, with one exception: loot.py reads and writes its own files
 under `loot_dir`, the engagement's `handle.key` and one file per handle,
 itself, and `findings.collect` reaches them through `loot.scrub`. A change
 to how these folders are read, such as decryption, has to cover loot.py too.
@@ -24,8 +25,8 @@ record alone therefore cannot add, change or hide a fact. Someone who can
 also rewrite or truncate the chain can, until the chain head is anchored
 outside the machine (docs/threat-model.md 4.7, Gap).
 
-The attack graph, `knight findings`, `knight pages`, `knight assets` and
-`knight osint list` read through this module.
+The attack graph, `knight findings`, `knight pages`, `knight assets`,
+`knight osint list` and the report read through this module.
 """
 
 from __future__ import annotations
@@ -41,6 +42,8 @@ from typing import Any
 from knight import approval, audit, paths
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
+# The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
+REPORT_NAME = re.compile(r"at[0-9]{1,12}-[a-z]{1,16}-[0-9a-f]{12}\.md")
 # The name osint._keep_facts gives a facts record: its time stamp and the source.
 OSINT_RECORD_NAME = re.compile(r"[0-9TZ]+-[a-z0-9_-]+\.json")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -88,6 +91,13 @@ def loot_dir(engagement: str) -> Path:
     return home() / "loot" / engagement
 
 
+def report_dir(engagement: str) -> Path:
+    """The folder that holds one engagement's rendered reports, owner-only."""
+    if not paths.safe_id(engagement):
+        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
+    return home() / "reports" / engagement
+
+
 # --- writers ----------------------------------------------------------------------
 
 
@@ -117,6 +127,19 @@ def write_osint_record(engagement: str, name: str, raw: bytes) -> tuple[Path, st
     path = paths.private_dir(osint_dir(engagement) / "records") / name
     paths.write_private(path, raw)
     return path, hashlib.sha256(raw).hexdigest()
+
+
+def write_report(engagement: str, name: str, raw: bytes) -> Path:
+    """Keep a rendered report owner-only under `report_dir`. The same bytes under the same name are kept once; other bytes are refused."""
+    if not REPORT_NAME.fullmatch(name):
+        raise RecordError(f"report name {name!r} is not a head, a tier and a hash")
+    path = paths.private_dir(report_dir(engagement)) / name
+    try:
+        paths.write_private(path, raw)
+    except FileExistsError:
+        if path.read_bytes() != raw:
+            raise RecordError(f"report {name} already exists with other bytes") from None
+    return path
 
 
 def _sealed_path(engagement: str, digest: str) -> Path:
