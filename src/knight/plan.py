@@ -1063,6 +1063,12 @@ def _advisor_chain(entries: list[dict[str, Any]], recorded: dict[str, Any]) -> l
     return []
 
 
+def _claimed(c: dict[str, Any]) -> str:
+    """A claim from decision.claims, in either chain shape, as plan check names it."""
+    d = c.get("data") if isinstance(c.get("data"), dict) else {}
+    return f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
+
+
 def _newer(entries: list[dict[str, Any]]) -> list[str]:
     """One line per audit chain entry written after the plan was made, each `decision.NO_FACT` kind marked as such."""
     lines = []
@@ -1074,10 +1080,13 @@ def _newer(entries: list[dict[str, Any]]) -> list[str]:
             what = f"{d.get('provider') or d.get('status') or ''} (an advisor call changes no fact)".strip()
         elif e.get("kind") in decision.NO_FACT:
             what = "(changes no fact)"
-        elif e.get("kind") == "plan_claim":
-            what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
+        elif e.get("kind") == decision.CLAIM:
+            what = _claimed(next(decision.claims([e])))
         else:
             what = " ".join(str(d.get(k)) for k in ("status", "lane", "tool", "target") if d.get(k)) or str(d.get("reason") or d.get("lane") or "")
+            # A call start that holds its claim names it as a plan_claim entry would.
+            for c in decision.claims([e]):
+                what = f"{what}; claims {_claimed(c)}"
         lines.append(f"entry {e.get('seq')}: {e.get('kind')} {what}".rstrip())
     return lines
 

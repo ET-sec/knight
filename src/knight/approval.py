@@ -18,14 +18,19 @@ which kind of signature, whether the passkey was synced, and the SHA-256 of
 the whole signature object, so the audit chain can name it.
 
 The nonce makes an approval single use. The audit chain decides whether a
-nonce was spent: the run loop writes an `approval_spent` entry under the
-chain's write lock, with a check that refuses a nonce the verified chain
-already names, after the gate allows the call and before the tool starts.
-`spent_at` finds that entry. `Ledger` records spent nonces in a local SQLite
-file as a second witness, written after the chain entry: it outlives a chain
-file that was replaced, and a call is refused when either one names its
-nonce, so deleting the ledger or a crash between the two writes never lets
-an approval run twice.
+nonce was spent: the run loop spends it under the chain's write lock, with a
+check that refuses a nonce the verified chain already names, after the gate
+allows the call and before the tool starts. A spend sits in one of two chain
+shapes, and every reader reads both for ever: an `approval_spent` entry of its
+own, the shape the run loop writes today and every older chain holds, or a
+`spend` object (`nonce`, `batch`, `signer`) inside the call's `call_started`
+entry, the commit point's shape, which holds the call's start, its
+plan claim and its spend in one entry. `spends` yields both in one shape and
+`spent_at` finds the entry that holds a nonce. `Ledger` records spent nonces
+in a local SQLite file as a second witness, written after the chain entry: it
+outlives a chain file that was replaced, and a call is refused when either one
+names its nonce, so deleting the ledger or a crash between the two writes never
+lets an approval run twice.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ import json
 import os
 import secrets
 import sqlite3
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -172,16 +178,33 @@ def verify(approval: dict[str, Any], call: dict[str, Any], operator: str, public
     return verified
 
 
+def spends(entries: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Every approval spend in the chain, oldest first, whichever entry holds it.
+
+    Each `approval_spent` entry as written, and a view of each `call_started`
+    entry that holds a `spend` object: the spend's fields with the start's run
+    id, tool, target and plan, the fields an `approval_spent` entry carries,
+    under the start's seq. A nonce at the top level of any other entry spends
+    nothing. Audit imports this module, so the start's kind is spelled here.
+    """
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == "approval_spent":
+            yield entry
+        elif entry.get("kind") == "call_started" and isinstance(data, dict) and isinstance(data.get("spend"), dict):
+            yield {"seq": entry.get("seq"), "kind": "call_started", "data": {**data["spend"], **{k: data.get(k) for k in ("run_id", "tool", "target", "plan")}}}
+
+
 def spent_at(entries: list[dict[str, Any]], nonce: str) -> int | None:
-    """The seq of the audit chain entry that spent `nonce`, or None when no entry did.
+    """The seq of the audit chain entry that spent `nonce`, in either shape (`spends`), or None when no entry did.
 
     `entries` must come from a verified read of the chain. Audit imports this
     module, so this one never imports audit and the caller reads the chain.
     """
-    for entry in entries:
-        data = entry.get("data")
-        if entry.get("kind") == "approval_spent" and isinstance(data, dict) and data.get("nonce") == nonce:
-            return entry["seq"]
+    for spend in spends(entries):
+        data = spend.get("data")
+        if isinstance(data, dict) and data.get("nonce") == nonce:
+            return spend["seq"]
     return None
 
 

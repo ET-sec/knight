@@ -9,10 +9,16 @@ record landed in the chain after the plan's head, so a decision recorded
 there was made from the chain as it stands.
 
 A call written by `knight plan --calls-out` names its plan and rank. Before
-such a call runs, the harness claims it with a `plan_claim` entry, under the
-chain's write lock. Unchanged facts give the same plan hash, so the same plan
-can be recorded more than once; a claim is checked against its newest
-record. The claim is refused when:
+such a call runs, the harness claims it under the chain's write lock. A claim
+sits in one of two chain shapes, and every reader reads both for ever: a
+`plan_claim` entry of its own, the shape the run loop writes today and every
+older chain holds, or a `claim` object (`plan_sha256`, `plan_entry`, `rank`,
+`key`, `target`) inside the call's `call_started` entry, the commit point's
+shape, which holds the call's start, its claim and its approval
+spend in one entry. `claims` yields both in one claim shape, carrying the
+entry's seq, run id and daemon. Unchanged facts give the same plan hash, so
+the same plan can be recorded more than once; a claim is checked against its
+newest record. The claim is refused when:
 
 - the plan is not recorded in this engagement's chain, or records of it
   disagree;
@@ -29,8 +35,8 @@ record. The claim is refused when:
   estimate count with it too, without the own work exemption. Another
   run's work, a halt, a resume, a revoked credential or a stopped lane
   makes the plan stale;
-- that rank was already claimed under the same plan record, by any run, or
-  is still running under an older record of the same plan.
+- that rank was already claimed under the same plan record, by any run and
+  in either shape, or is still running under an older record of the same plan.
 
 A refused claim is recorded like any refused call, so the attempt log shows
 it. Each planned job runs at most once per plan record; to try again, plan
@@ -43,6 +49,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from knight import audit, scope
@@ -116,6 +123,33 @@ def moved(entries: list[dict[str, Any]], head: Any, own: dict[str, Any] | None =
     return found
 
 
+def _claim_of(e: dict[str, Any]) -> dict[str, Any] | None:
+    """The claim an entry holds, claim shaped, or None: a `plan_claim` as written, or a view of a start's `claim`.
+
+    The view carries the start's seq, run id and daemon, the fields a halt (audit.reached_by) and the refusals read.
+    A halt reads chains that did not verify, so any field may hold anything here.
+    """
+    kind = e.get("kind")
+    if kind == CLAIM:
+        return e
+    data = e.get("data") if isinstance(e.get("data"), dict) else {}
+    if kind != audit.CALL_STARTED or not isinstance(data.get("claim"), dict):
+        return None
+    view = {**data["claim"], "run_id": data.get("run_id")}
+    if "daemon" in data:
+        view["daemon"] = data["daemon"]
+    return {"seq": e.get("seq"), "kind": kind, "data": view}
+
+
+def claims(entries: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Every claim in the chain, oldest first, whichever entry holds it: each `plan_claim` as written, and a
+    claim-shaped view of each `call_started` that holds a `claim` object."""
+    for e in entries:
+        found = _claim_of(e)
+        if found is not None:
+            yield found
+
+
 def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
     """Claims whose job may still be running: no call has finished them and no halt has reached them since.
 
@@ -128,7 +162,7 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
     A claim on a daemon the halt did not reach stays open, so planning stays
     refused until a later halt reaches it; one whose daemon was replaced
     closes once a `halt_incomplete` reports it. With `sha256`, only claims of
-    that plan hash.
+    that plan hash. Claims are read in both shapes (`claims`).
     """
     def key(a: Any, b: Any) -> tuple[Any, Any] | None:
         # A claim is keyed by its plan entry and rank, both whole numbers when Knight wrote them; a halt reads chains
@@ -140,10 +174,12 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
         kind = e.get("kind")
         data = e.get("data") if isinstance(e.get("data"), dict) else {}
         ref = data.get("plan") if isinstance(data.get("plan"), dict) else {}
-        if kind == CLAIM and (sha256 is None or data.get("plan_sha256") == sha256):
-            claimed = key(data.get("plan_entry"), data.get("rank"))
-            if claimed is not None:
-                open_[claimed] = e
+        found = _claim_of(e)
+        if found is not None:
+            held = found["data"] if isinstance(found.get("data"), dict) else {}
+            claimed = key(held.get("plan_entry"), held.get("rank"))
+            if claimed is not None and (sha256 is None or held.get("plan_sha256") == sha256):
+                open_[claimed] = found
         elif kind == "call" and "entry" in ref and data.get("unstopped") is not True:
             finished = key(ref.get("entry"), ref.get("rank"))
             if finished is not None:
@@ -334,10 +370,10 @@ def claim(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, A
         differs = [f for f in ("lane", "tool", "profile", "target", "inputs") if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
         if differs:
             return f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
-        for e in entries:
-            d = e.get("data") if isinstance(e.get("data"), dict) else {}
-            if e.get("kind") == CLAIM and d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
-                return f"plan {sha[:12]} rank {rank} was already claimed at entry {e['seq']} by run {d.get('run_id')}; plan again to retry"
+        for c in claims(entries):
+            d = c.get("data") if isinstance(c.get("data"), dict) else {}
+            if d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:
+                return f"plan {sha[:12]} rank {rank} was already claimed at entry {c['seq']} by run {d.get('run_id')}; plan again to retry"
         running = [c for c in open_claims(entries, sha) if c["data"].get("rank") == rank]
         if running:
             return f"plan {sha[:12]} rank {rank} is still running under the claim at entry {running[0]['seq']}"

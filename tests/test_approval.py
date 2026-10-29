@@ -279,6 +279,21 @@ def test_spent_at_names_the_entry_that_spent_the_nonce():
     assert approval.spent_at([], "n1") is None
 
 
+def test_a_nonce_spent_inside_a_start_is_spent():
+    # Failed before the fix: spent_at read approval_spent entries only, so a nonce the commit spent inside its call
+    # start read as unspent and the approval could run again.
+    entries = [
+        {"seq": 0, "kind": "call_started", "data": {"run_id": "r1", "spend": {"nonce": "n1", "batch": None, "signer": None}}},
+        {"seq": 1, "kind": "approval_spent", "data": {"nonce": "n2"}},
+        {"seq": 2, "kind": "call_started", "data": {"run_id": "r1", "spend": {"nonce": "n3", "batch": "b1", "signer": None}}},
+        # Only the spend object spends: not a top-level nonce, a spend that is not an object, or another kind.
+        {"seq": 3, "kind": "call_started", "data": {"spend": "n4"}},
+        {"seq": 4, "kind": "call", "data": {"spend": {"nonce": "n5"}}},
+        {"seq": 5, "kind": "call_started", "data": "n6"},
+    ]
+    assert [approval.spent_at(entries, n) for n in ("n1", "n2", "n3", "n4", "n5", "n6")] == [0, 1, 2, None, None, None]
+
+
 def test_cli_approve_needs_an_operator(tmp_path, keys, capsys):
     bare = tmp_path / "bare.yaml"
     bare.write_text("scope:\n  engagement: lab-001\n")

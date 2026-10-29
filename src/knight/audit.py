@@ -478,16 +478,19 @@ def open_starts(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def open_work(entries: list[dict[str, Any]]) -> list[tuple[int, dict[str, Any]]]:
-    """The chain entry and recorded daemon of every open claim and open call start that names one, oldest first."""
+    """The chain entry and recorded daemon of every open claim and open call start that names one, oldest first.
+
+    One row per entry: a call start that holds its claim (decision.claims) is open work once, however many views name it.
+    """
     from knight import decision
 
-    found = []
+    found: dict[int, dict[str, Any]] = {}
     for w in [*decision.open_claims(entries), *open_starts(entries)]:
         recorded = w["data"].get("daemon") if isinstance(w.get("data"), dict) else None
         # Knight writes the three as text; anything else came from a chain that did not verify, which already makes the halt incomplete.
         if type(w.get("seq")) is int and isinstance(recorded, dict) and all(isinstance(recorded.get(k), str) for k in ("name", "host", "id")):
-            found.append((w["seq"], recorded))
-    return sorted(found, key=lambda item: item[0])
+            found.setdefault(w["seq"], recorded)
+    return sorted(found.items(), key=lambda item: item[0])
 
 
 def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:

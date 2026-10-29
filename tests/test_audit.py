@@ -18,7 +18,7 @@ import dockerargv
 import dockercli
 import fakebackend
 from flushes import Flushes
-from knight import audit, cli, container, daemons, guard, run, scope
+from knight import audit, cli, container, daemons, decision, guard, run, scope
 from softauth import SoftAuthenticator
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -877,6 +877,22 @@ def test_open_work_closes_at_its_call_its_query_or_a_halt_that_reached_its_daemo
     reached = e(7, "halt", daemons=[{"name": "elsewhere", "host": DESKTOP, "reached": True, "id": "re-1"}])
     assert audit.open_starts([*entries, reached]) == []
     assert audit.open_starts([*entries, e(7, "halt")]) == []
+
+
+def test_open_work_lists_a_commit_once():
+    # A commit entry is a call start that holds its claim, so the claim view and the start both name it.
+    # Failed before the change: the claim half was not read; without one row per entry a halt's gap names it twice.
+    re = {"name": "knight-re", "host": RE, "id": "re-1"}
+    claim = {"plan_sha256": "e" * 64, "plan_entry": 0, "rank": 1, "key": "re/ghidra", "target": "juice-shop.lab.test"}
+    entries = [
+        {"seq": 0, "kind": "plan", "data": {"sha256": "e" * 64}},
+        {"seq": 1, "kind": "call_started", "data": {"run_id": "r1", "lane": "re", "tool": "ghidra", "plan": {"sha256": "e" * 64, "rank": 1, "entry": 0}, "daemon": re, "claim": claim}},
+    ]
+    assert [c["seq"] for c in decision.open_claims(entries)] == [1]
+    assert [s["seq"] for s in audit.open_starts(entries)] == [1]
+    assert audit.open_work(entries) == [(1, re)]
+    gap = audit._gaps(entries, [{"name": "knight-re", "host": RE, "reached": False, "id": None, "error": down(RE)}], None)
+    assert [g["entries"] for g in gap["daemons"]] == [[1]]
 
 
 # --- A broken chain never stops the kill ------------------------------------------

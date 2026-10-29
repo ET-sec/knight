@@ -655,6 +655,97 @@ def test_a_refused_claim_shows_under_its_plan_in_decisions(home, tmp_path, keys,
     assert "done in run r9 (entry 3); refused in run r2 (entry 4)" in capsys.readouterr().out
 
 
+# --- A claim, a spend and a start in one call_started entry ------------------------
+# The commit point writes a planned call's claim and its approval spend inside its call start. The readers read
+# both shapes for ever, so an old chain and a new one with the same story read alike.
+
+
+def committed(sha, plan_entry, rank, run_id="r9", daemon=DAEMON, nonce=None, lane="scout", tool="naabu", target="juice-shop.lab.test"):
+    """A call start in the shape the commit writes, through plain append, so the setup runs on code from before it too."""
+    data = {
+        "run_id": run_id, "lane": lane, "tool": tool, "plan": {"sha256": sha, "rank": rank, "entry": plan_entry}, "daemon": daemon, "target": target,
+        "claim": {"plan_sha256": sha, "plan_entry": plan_entry, "rank": rank, "key": f"{lane}/{tool}", "target": target},
+    }
+    if nonce is not None:
+        data["spend"] = {"nonce": nonce, "batch": None, "signer": None}
+    return audit.append("lab-001", "call_started", data)
+
+
+def test_a_claim_inside_a_start_is_an_open_claim(home):
+    # Failed before the fix: open_claims opened on plan_claim entries only, so a claim inside a call start was not
+    # open work, and planning would have run the same job again while it ran.
+    start = committed("e" * 64, 9, 1)
+    (found,) = decision.open_claims(audit.read("lab-001"))
+    assert found["seq"] == start["seq"]
+    assert {k: found["data"].get(k) for k in ("plan_sha256", "plan_entry", "rank", "run_id", "daemon")} == {"plan_sha256": "e" * 64, "plan_entry": 9, "rank": 1, "run_id": "r9", "daemon": DAEMON}
+    assert decision.open_claims(audit.read("lab-001"), "f" * 64) == []
+    # A halt that did not reach the start's daemon leaves the claim open; one that did closes it.
+    audit.append("lab-001", "halt", {"halted": True, "daemons": [{"name": "test", "host": DAEMON["host"], "reached": False, "id": None}]})
+    assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [start["seq"]]
+    audit.append("lab-001", "halt", {"halted": True, "daemons": [{"name": "test", "host": DAEMON["host"], "reached": True, "id": DAEMON["id"]}]})
+    assert decision.open_claims(audit.read("lab-001")) == []
+
+
+@pytest.mark.parametrize("shape", ["plan_claim", "call_started"])
+def test_a_rank_claimed_in_either_shape_cannot_be_claimed_again(home, tmp_path, keys, capsys, shape):
+    # Failed before the fix for a claim inside a call start: the already-claimed loop read plan_claim entries only.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    verified = scope.verify(path, keys[1])
+    ref = {"sha256": doc["sha256"], "rank": 1}
+    first = decision.claim(calls[0], ref, verified, daemon=DAEMON) if shape == "plan_claim" else committed(doc["sha256"], 0, 1)
+    # The first call finished, so only the already-claimed rule can refuse the second.
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": {"sha256": doc["sha256"], "rank": 1, "entry": 0}, "start_entry": first["seq"]})
+    assert decision.open_claims(audit.read("lab-001")) == []
+    with pytest.raises(decision.DecisionError, match=f"plan {doc['sha256'][:12]} rank 1 was already claimed at entry {first['seq']} by run r9; plan again to retry"):
+        decision.claim({**calls[0], "run_id": "r2"}, ref, verified)
+
+
+def _story(shape):
+    """One story in either chain shape: rank 1 claimed, spent, started and done; rank 2 claimed, spent and still running."""
+    sha = "a" * 64
+    audit.append("lab-001", "plan", {"sha256": sha, "chain_head": None})
+    for rank, nonce, done in ((1, "n1", True), (2, "n2", False)):
+        ref = {"sha256": sha, "rank": rank, "entry": 0}
+        if shape == "old":
+            audit.append("lab-001", "plan_claim", {"plan_sha256": sha, "plan_entry": 0, "rank": rank, "key": "scout/naabu", "target": "juice-shop.lab.test", "run_id": "r9", "daemon": DAEMON})
+            start = audit.append("lab-001", "call_started", {"run_id": "r9", "lane": "scout", "tool": "naabu", "plan": ref, "daemon": DAEMON})
+            audit.append("lab-001", "approval_spent", {"nonce": nonce, "batch": None, "run_id": "r9", "tool": "naabu", "target": "juice-shop.lab.test", "plan": ref, "signer": None})
+        else:
+            start = committed(sha, 0, rank, nonce=nonce)
+        if done:
+            audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": ref, "start_entry": start["seq"]})
+    return audit.read("lab-001")
+
+
+@pytest.mark.parametrize("shape", ["old", "new"])
+def test_old_and_new_chains_with_one_story_read_alike(home, shape):
+    # A pin for the old shape, which every older chain holds; the new shape must read the same.
+    from knight import approval
+
+    entries = _story(shape)
+    assert [(c["data"]["plan_entry"], c["data"]["rank"], c["data"]["run_id"], c["data"]["daemon"]) for c in decision.open_claims(entries)] == [(0, 2, "r9", DAEMON)]
+    for nonce in ("n1", "n2"):
+        seq = approval.spent_at(entries, nonce)
+        assert seq is not None
+        data = entries[seq]["data"]
+        assert (data.get("spend") or data).get("nonce") == nonce
+    assert approval.spent_at(entries, "n3") is None
+    assert decision.moved(entries, None, entries[0]) == []
+    assert [e["seq"] for e in decision.moved(entries, None)] == [e["seq"] for e in entries[1:]]
+
+
+def test_the_chain_views_show_a_claim_and_a_spend_inside_a_start(home, tmp_path, keys, capsys):
+    # audit show, audit decisions and plan check read a claim and a spend through the same views in either shape.
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    start = committed(doc["sha256"], 0, 1, nonce="n1")
+    assert cli.main(["audit", "show", "lab-001"]) == 0
+    assert f"scout/naabu run r9 on test; claims {doc['sha256'][:12]} rank 1; spends approval nonce n1" in capsys.readouterr().out
+    assert cli.main(["audit", "decisions", "lab-001"]) == 0
+    assert f"claimed by run r9 (entry {start['seq']})" in capsys.readouterr().out
+    lines = plan._newer(audit.read("lab-001"))
+    assert lines[1] == f"entry 1: call_started scout naabu juice-shop.lab.test; claims {doc['sha256'][:12]} rank 1 run r9"
+
+
 # --- review findings, round two mutants ------------------------------------------------
 
 

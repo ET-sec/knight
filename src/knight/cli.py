@@ -490,10 +490,16 @@ def _audit_show(args: argparse.Namespace) -> int:
         elif e["kind"] == decision.PLAN:
             what = f"{d.get('sha256')} selected {d.get('selected')}"
         elif e["kind"] == decision.CLAIM:
-            what = f"{str(d.get('plan_sha256'))[:12]} rank {d.get('rank')} run {d.get('run_id')}"
+            cd = next(decision.claims([e]))["data"]
+            what = f"{str(cd.get('plan_sha256'))[:12]} rank {cd.get('rank')} run {cd.get('run_id')}"
         elif e["kind"] == audit.CALL_STARTED:
             daemon = d.get("daemon") if isinstance(d.get("daemon"), dict) else {}
             what = f"{d.get('lane')}/{d.get('tool')} run {d.get('run_id')} on {daemon.get('name')}"
+            # A commit entry holds the call's claim and its approval spend: shown through the same views.
+            for c in decision.claims([e]):
+                what += f"; claims {str(c['data'].get('plan_sha256'))[:12]} rank {c['data'].get('rank')}"
+            for spend in approval.spends([e]):
+                what += f"; spends approval nonce {spend['data'].get('nonce')}"
         else:
             what = d.get("reason") or d.get("nonce") or d.get("operator", "")
         print(f"{e['seq']:>4}  {e['time']}  {t(e['kind']):<15} {t(what)}")
@@ -529,9 +535,11 @@ def _audit_decisions(args: argparse.Namespace) -> int:
         d = e["data"]
         if e["kind"] == decision.PLAN:
             newest[d.get("sha256")] = e["seq"]
-        if e["kind"] == decision.CLAIM:
-            outcomes.setdefault((d.get("plan_entry"), d.get("rank")), []).append(f"claimed by run {d.get('run_id')} (entry {e['seq']})")
-        elif e["kind"] == "call" and isinstance(d.get("plan"), dict):
+        # A claim reads alike whether a plan_claim entry or a call start holds it (decision.claims).
+        for c in decision.claims([e]):
+            cd = c["data"]
+            outcomes.setdefault((cd.get("plan_entry"), cd.get("rank")), []).append(f"claimed by run {cd.get('run_id')} (entry {c['seq']})")
+        if e["kind"] == "call" and isinstance(d.get("plan"), dict):
             # A call refused before or at its claim names no plan record; it belongs to the newest one of its hash.
             entry = d["plan"].get("entry", newest.get(d["plan"].get("sha256")))
             key = (entry, d["plan"].get("rank"))
