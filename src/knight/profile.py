@@ -36,8 +36,13 @@ KNOWN_SLOTS = {"resolved_ip", "target", "limits.requests_per_second_per_target",
 # The osint lane's slots (osint.py): the listed subject, the source's URL the harness chose from the catalog
 # endpoints, the wait between questions from the catalog rate, and the DKIM selectors the scope lists.
 KNOWN_SLOTS |= {"subject", "subject_kind", "osint.url", "osint.interval_seconds", "osint.dkim_selectors"}
+# The replay's slots (findings.request): the Host header built from the approved target or address, and the method
+# and path of the finding the audit chain vouches for. Only the harness fills them, never the call.
+KNOWN_SLOTS |= {"replay.host_header", "replay.method", "replay.path"}
 NAME = re.compile(r"[a-z0-9_-]+")
-INPUT_TYPES = {"enum", "port", "int", "port_list"}
+# A finding input names a finding by its id (findings.finding_id), and nothing else.
+INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
+FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -107,6 +112,8 @@ class Profile:
                 low, high = (1, 65535) if kind == "port" else (spec["min"], spec["max"])
                 if type(value) is not int or not low <= value <= high:
                     raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
+            if kind == "finding" and not (isinstance(value, str) and FINDING_ID.fullmatch(value)):
+                raise ProfileError(f"{name} {value!r} is not a finding id: F- and 24 lower-case hex digits")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -248,6 +255,9 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"port_list input {name} needs a whole-number max_items of at least 1")
         if spec["type"] == "int" and not (type(spec.get("min")) is int and type(spec.get("max")) is int and spec["min"] <= spec["max"]):
             raise ProfileError(f"int input {name} needs whole-number min and max")
+        # A finding is looked up by the harness, so a profile gives none by default and the call must name one.
+        if spec["type"] == "finding" and "default" in spec and not (isinstance(spec["default"], str) and FINDING_ID.fullmatch(spec["default"])):
+            raise ProfileError(f"finding input {name} has a default that is not a finding id")
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     if "" in forbidden:
@@ -282,6 +292,13 @@ def validate(data: Any, lane: str, tool: str) -> None:
             raise ProfileError(f"egress_port {name!r} must name an input of type port")
         if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
             raise ProfileError(f"egress_port {name} must be passed in every argument template")
+    # A finding input names the one request a replay resends: the harness looks it up on the call's scheme and one
+    # port and fills the replay slots from it, so only such a profile may use those slots.
+    finding_inputs = [k for k, v in specs.items() if v["type"] == "finding"]
+    if finding_inputs and (len(finding_inputs) > 1 or "egress_port" not in data or specs.get("scheme", {}).get("type") != "enum"):
+        raise ProfileError("a profile takes at most one finding input, and only with a scheme input and an egress_port")
+    if not finding_inputs and any(a in ("{replay.host_header}", "{replay.method}", "{replay.path}") for argv in templates for a in argv):
+        raise ProfileError("the replay slots are filled only from a finding input, and this profile has none")
     tmp = data.get("tmp_mb", DEFAULT_TMP_MB)
     if type(tmp) is not int or not 1 <= tmp <= MAX_TMP_MB:
         raise ProfileError(f"tmp_mb {tmp!r} must be a whole number of megabytes from 1 to {MAX_TMP_MB}")

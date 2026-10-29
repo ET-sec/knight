@@ -22,11 +22,23 @@ parser has already percent-encoded or cleaned and capped.
 
 Every text field a target could have written (title, path, parameter,
 evidence, attack) stays inert text; renderers pass it through output.py.
+
+A replay call names a finding, and `request` gives the request to resend:
+the finding's method and path, with a Host header built from the call's
+approved target or address, never from the finding. It refuses a finding the
+chain does not vouch for, one that is no longer a candidate, one another tool
+or profile than ZAP's baseline reported, a method other than GET or HEAD, an
+origin other than the call's, a path the parser cut, and a path or parameter
+that holds a loot placeholder, since that is a secret Knight will not resend.
+`request_bytes` gives the exact bytes the replay tool writes for a request
+(replay/replay.py) and their SHA-256, which the call's chain entry carries in
+`replay_of` and each send's printed hash must equal.
 """
 
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 from typing import Any
@@ -38,6 +50,12 @@ SCHEMA_ID = "knight.finding/1"
 STATUSES = ("candidate", "verified", "dropped")
 # Which record field holds scanner alerts, and the tool and parser each came from.
 ALERT_PARSERS = {"zap": "zap_json_v1"}
+# The work a finding may come from to be replayed in M3: ZAP's passive baseline, scan class. A replay of anything
+# above scan class waits for M3b, and the gate refuses it too (policy/gate.rego, replay_ok).
+REPLAY_SOURCES = {("zap", "baseline")}
+REPLAY_METHODS = ("GET", "HEAD")
+# The replay tool's fixed header list, in the order it writes them (replay/replay.py).
+REPLAY_USER_AGENT = "knight-replay (authorized security test)"
 
 # OWASP Top 10 2021: the CWE ids each category lists under "List of Mapped CWEs"
 # (https://owasp.org/Top10/, read 2026-10-16). CWE-259 is listed under both A02 and A07.
@@ -208,3 +226,76 @@ def collect(engagement: str) -> list[dict[str, Any]]:
         if wrong:
             raise FindingError(f"finding {f['id']} breaks the schema: {wrong[0]}")
     return [found[k] for k in sorted(found)]
+
+
+def host_header(host: str, scheme: str, port: int) -> str:
+    """The Host header for a host the gate approved: an IPv6 address in brackets, and `:port` when the port is not the scheme's."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        name = host
+    else:
+        name = f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
+    return name if port == (443 if scheme == "https" else 80) else f"{name}:{port}"
+
+
+def request_bytes(method: str, path: str, host: str) -> tuple[bytes, str]:
+    """The exact bytes the replay tool writes for one send of this request, and their SHA-256.
+
+    The request line, then Host, User-Agent, Accept and Connection in that
+    order, as replay/replay.py writes them through http.client; no cookie and
+    no body. The harness binds the hash into the call's `replay_of` before the
+    run, and a send whose printed hash differs fails the call.
+    """
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {host}", f"User-Agent: {REPLAY_USER_AGENT}", "Accept: */*", "Connection: close", "", ""]
+    data = "\r\n".join(lines).encode("ascii")
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def request(engagement: str, finding_id: str, target: str, approved: str | None, scheme: str, port: int) -> dict[str, Any]:
+    """The request a replay call resends for a candidate finding the audit chain vouches for; FindingError says why there is none.
+
+    `target` is the call's target as the gate judges it and `approved` the
+    address the gate approved for it, or None while none is known. The
+    finding's host must be one of the two, and the Host header is built from
+    that value of the call's, never from the finding's text.
+    """
+    found = {f["id"]: f for f in collect(engagement)}
+    f = found.get(finding_id)
+    if f is None:
+        raise FindingError(f"finding {finding_id} is not one the audit chain vouches for in engagement {engagement}, so it is not replayed")
+    if f["status"] != "candidate":
+        raise FindingError(f"finding {finding_id} is {f['status']}, and only a candidate is replayed")
+    by, loc = f["found_by"], f["location"]
+    if (by["tool"], by["profile"]) not in REPLAY_SOURCES:
+        raise FindingError(f"finding {finding_id} was found by {by['tool']}/{by['profile']}; only a finding from ZAP's baseline is replayed")
+    if loc["method"] not in REPLAY_METHODS:
+        raise FindingError(f"finding {finding_id} was seen with method {loc['method']}; only GET and HEAD are replayed")
+    if (loc["scheme"], loc["port"]) != (scheme, port):
+        raise FindingError(f"finding {finding_id} was seen on {loc['scheme']} port {loc['port']}, not on the {scheme} port {port} this call names")
+    try:
+        name = records.canonical_target(target)
+        address = None if approved is None else records.canonical_target(approved)
+    except records.RecordError as exc:
+        raise FindingError(str(exc)) from exc
+    # The header takes the call's own value that the finding's host equals, so no byte of it comes from the report.
+    if loc["host"] == name:
+        host = name
+    elif address is not None and loc["host"] == address:
+        host = address
+    else:
+        raise FindingError(f"finding {finding_id} is for {loc['host']}, which is neither this call's target {name} nor the address the gate approved, so it is not replayed")
+    # A path the parser cut is not the request the scanner sent, so a reply to it speaks for another place.
+    if loc["path_truncated"]:
+        raise FindingError(f"finding {finding_id} has a path the parser cut short, so the request the scanner sent is not known whole")
+    # loot.scrub writes {loot:<kind>} into a path or parameter that held a secret, and {loot:<kind>:<handle>} elsewhere.
+    if any(isinstance(v, str) and loot.HANDLE_TEXT.search(v) for v in (loc["path"], loc["param"])):
+        raise FindingError(f"finding {finding_id} holds a secret in its path or parameter, and Knight will not resend a secret")
+    header = host_header(host, scheme, port)
+    return {
+        "method": loc["method"],
+        "path": loc["path"],
+        "host_header": header,
+        "url": f"{scheme}://{header}{loc['path']}",
+        "source": {"tool": by["tool"], "profile": by["profile"]},
+    }

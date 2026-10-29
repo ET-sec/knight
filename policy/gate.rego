@@ -50,6 +50,7 @@ checks_but_approval if {
 	port_ok
 	in_window
 	autonomy_sound
+	replay_ok
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -137,6 +138,34 @@ port_ok if {
 }
 
 free_classes := {"recon", "scan", "analyze", "verify"}
+
+# A replay resends a request another call's work observed, so its effective
+# class is the higher of verify and that work's class (docs/research/06-build-review.md).
+# The harness names that work in `replay_of`, from the finding the audit chain
+# vouches for, and discards a caller's value. In M3 a replay may repeat only
+# recon or scan work; a replay of anything above scan class waits for M3b and
+# its approval, and a replay that names no work the catalog classes is refused.
+replay_ok if input.tool != "replay"
+
+replay_ok if replay_source_class in {"recon", "scan"}
+
+replay_source_class := tools[input.replay_of.tool].profiles[input.replay_of.profile] if input.tool == "replay"
+
+default replay_source_text := "no class in the catalog"
+
+replay_source_text := replay_source_class
+
+default replay_source_name := "unnamed work"
+
+replay_source_name := sprintf("%s/%s", [input.replay_of.tool, input.replay_of.profile]) if {
+	is_string(input.replay_of.tool)
+	is_string(input.replay_of.profile)
+}
+
+deny contains msg if {
+	not replay_ok
+	msg := sprintf("a replay of %s (%s) waits for M3b and its approval", [replay_source_name, replay_source_text])
+}
 
 gated_classes := {"exploit", "capture"}
 

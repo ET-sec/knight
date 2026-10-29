@@ -12,9 +12,12 @@
 # a path that is not in origin form before any connection. Each send is cut at
 # 20 seconds and keeps at most 1 MiB of the reply.
 #
-# For now the request is fixed: GET / with the target as the Host header.
-# Taking the method, path and Host header from a finding the audit chain
-# vouches for comes next, through slots only the harness fills.
+# The call names a finding; the harness looks it up among the candidates the
+# audit chain vouches for (findings.request) and fills the method, the path
+# and the Host header through the replay slots, which only it fills. The Host
+# header is the call's target, with :port when the port is not the scheme's.
+# The call's chain entry carries replay_of: the finding, the tool and profile
+# that found it, and the SHA-256 of the request built for it.
 id: replay.request
 tool: replay
 lane: web
@@ -30,11 +33,12 @@ mode_input: scheme
 # call carries it (catalog single_port).
 egress_port: port
 inputs:
+  finding: {type: finding}
   scheme: {type: enum, values: [http, https], default: http}
   port: {type: port}
 argv_by_profile:
-  http: [replay, --address, "{resolved_ip}", --host-header, "{target}", --scheme, http, --port, "{inputs.port}", --method, GET, --path, /, --sends, "3", --gap, "1"]
-  https: [replay, --address, "{resolved_ip}", --host-header, "{target}", --scheme, https, --port, "{inputs.port}", --method, GET, --path, /, --sends, "3", --gap, "1"]
+  http: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --scheme, http, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
+  https: [replay, --address, "{resolved_ip}", --host-header, "{replay.host_header}", --scheme, https, --port, "{inputs.port}", --method, "{replay.method}", --path, "{replay.path}", --sends, "3", --gap, "1"]
 forbidden_flags: []
 capabilities: []
 # Three sends of at most 20 seconds each and two one-second gaps fit well inside this.

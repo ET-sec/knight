@@ -118,7 +118,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, container, credential, daemons, decision, failure, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
+from knight import addresses, approval, audit, authorize, batch, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -295,6 +295,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             "start_entry": extra.get("start_entry"),
             # Only a call whose name Knight would not look up carries it, so every other entry keeps its shape.
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
+            # Only a replay carries the finding it resends and the hash of the request built for it (findings.request).
+            **({"replay_of": result.call["replay_of"]} if result.call.get("replay_of") else {}),
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
             **({"unstopped": True} if extra.get("unstopped") else {}),
             # Only a finished tool whose guard removal was not confirmed: why, beside its kept output.
@@ -346,6 +348,27 @@ def replayed_otherwise(records: list[dict[str, Any]], expected: str | None) -> l
     if expected is None:
         return []
     return [int(r["send"]) for r in records if r.get("request_sha256") is not None and r["request_sha256"] != expected]
+
+
+def replay_request(call: dict[str, Any], prof: profile.Profile, values: dict[str, Any], port: int | None) -> tuple[dict[str, str], dict[str, Any]] | None:
+    """The replay slots and the call's `replay_of` for a profile with a finding input; None for every other profile.
+
+    The request comes from the finding the engagement's audit chain vouches
+    for (findings.request), so its method and path fill the slots before the
+    argument hash is taken and the hash binds them. The address the gate will
+    approve is not known yet, so only a finding on the call's own target is
+    replayed here; findings.FindingError says why a finding is not.
+    """
+    names = [k for k, spec in prof.data["inputs"].items() if spec["type"] == "finding"]
+    if not names:
+        return None
+    # profile.validate holds a profile with a finding input to a scheme input and one port.
+    if port is None or not isinstance(values.get("scheme"), str):
+        raise profile.ProfileError("a profile with a finding input must name a scheme and one port")
+    req = findings.request(call["engagement"], values[names[0]], call["target"], None, values["scheme"], port)
+    _, sha256 = findings.request_bytes(req["method"], req["path"], req["host_header"])
+    slots = {"replay.host_header": req["host_header"], "replay.method": req["method"], "replay.path": req["path"]}
+    return slots, {"finding": values[names[0]], "tool": req["source"]["tool"], "profile": req["source"]["profile"], "request_sha256": sha256}
 
 
 def network_for(target: str, box: container.Backend) -> str:
@@ -515,7 +538,7 @@ def execute(
     if approval_doc is not None and batch_doc is not None:
         raise RunError("give a call its own approval or a batch approval, not both")
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port")}
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of")}
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)
@@ -554,11 +577,15 @@ def execute(
     try:
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
         prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
-        template = prof.argv(inputs, slots)
+        values = prof.values(inputs)
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
-        values = prof.values(inputs)
-    except profile.ProfileError as exc:
+        replay = replay_request(call, prof, values, egress_port)
+        if replay is not None:
+            slots |= replay[0]
+            call["replay_of"] = replay[1]
+        template = prof.argv(inputs, slots)
+    except (profile.ProfileError, findings.FindingError) as exc:
         result = Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
         if not dry_run:
             result.record = write_record(result, {"plan": ref})
@@ -1030,9 +1057,8 @@ def execute(
                 else:
                     result.alerts = named
             elif parse.RECORD_FIELD.get(prof.data["parser"]) == "responses":
-                # The hash of the request this call was built to send; the profile fixes the request for now, so none is built yet.
-                expected: str | None = None
-                otherwise = replayed_otherwise(records, expected)
+                # The hash of the request this call was built to send, from the finding it replays (replay_request).
+                otherwise = replayed_otherwise(records, (call.get("replay_of") or {}).get("request_sha256"))
                 if otherwise:
                     # The tool says it wrote a request other than the one the gate approved, so nothing it got back speaks for that request.
                     result.status = "failed"

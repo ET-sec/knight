@@ -8,6 +8,7 @@ bytes of every request, so a test sees exactly what went on the wire.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import importlib.util
 import json
@@ -20,11 +21,12 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+import yaml
 from opabin import needs_opa
 
-from knight import profile
+from knight import findings, profile
 from knight import run as loop  # run() below starts the tool as a process
-from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
+from test_run import FakeDocker, docker, home, only_docker, verified, zap_findings  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "replay" / "replay.py"
@@ -120,6 +122,8 @@ def test_the_replay_tool_sends_exactly_the_request_it_was_given(target, method):
     want = (f"{method} /a?b=1 HTTP/1.1\r\nHost: juice-shop.lab.test:{t.port}\r\nUser-Agent: {AGENT}\r\n"
             "Accept: */*\r\nConnection: close\r\n\r\n").encode()
     assert t.requests == [want] * 3 and t.connections == 3
+    # The harness hashes the same bytes before the run, so a send that wrote anything else is named (run.replayed_otherwise).
+    assert findings.request_bytes(method, "/a?b=1", f"juice-shop.lab.test:{t.port}") == (want, hashlib.sha256(want).hexdigest())
     lines = [json.loads(x) for x in proc.stdout.decode().splitlines()]
     assert [x["send"] for x in lines] == [1, 2, 3]
     for x in lines:
@@ -206,11 +210,30 @@ def test_the_replay_profile_is_one_port_verify_class_and_built_from_replay():
     prof = profile.load("web", "replay", catalog_profile="request")
     assert prof.tool_class == "verify" and prof.image == "build:replay" and prof.egress_port_input == "port"
     assert prof.data["parser"] == "replay_v1"
-    argv = prof.argv({"scheme": "https", "port": 8443}, {"target": "juice-shop.lab.test"})
+    finding = "F-" + "0" * 24
+    argv = prof.argv({"finding": finding, "scheme": "https", "port": 8443}, {"target": "juice-shop.lab.test"})
     assert argv[:2] == ["replay", "--address"]
-    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--port") + 1] == "8443"
-    assert argv[argv.index("--method") + 1] in ("GET", "HEAD") and argv[argv.index("--sends") + 1] == "3"
-    assert prof.egress_port({"scheme": "http", "port": 3000}) == 3000
+    assert argv[argv.index("--scheme") + 1] == "https" and argv[argv.index("--port") + 1] == "8443" and argv[argv.index("--sends") + 1] == "3"
+    # The method, path and Host header are slots only the harness fills, from the finding the call names.
+    assert [argv[argv.index(f) + 1] for f in ("--host-header", "--method", "--path")] == ["{replay.host_header}", "{replay.method}", "{replay.path}"]
+    assert prof.egress_port({"finding": finding, "scheme": "http", "port": 3000}) == 3000
+    for bad in (None, "F-" + "0" * 23, "F-" + "0" * 24 + "\n", "F-" + "A" * 24, 7):
+        with pytest.raises(profile.ProfileError, match="is not a finding id"):
+            prof.values({"finding": bad, "scheme": "http", "port": 3000})
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (lambda d: d["inputs"].update(other={"type": "finding"}), "at most one finding input"),
+    (lambda d: d.pop("egress_port"), "at most one finding input"),
+    (lambda d: d["inputs"]["finding"].update(default="F-12"), "default that is not a finding id"),
+    (lambda d: d["inputs"].pop("finding"), "replay slots are filled only from a finding input"),
+])
+def test_a_profile_uses_the_replay_slots_only_with_one_finding_input(change, message):
+    data = yaml.safe_load((ROOT / "profiles" / "web" / "replay.request.yaml").read_text())
+    profile.validate(copy.deepcopy(data), "web", "replay")
+    change(data)
+    with pytest.raises(profile.ProfileError, match=message):
+        profile.validate(data, "web", "replay")
 
 
 CALL = {
@@ -224,22 +247,23 @@ CALL = {
 }
 
 
-def printed(*headers: list[str]) -> bytes:
-    """What the tool prints for three sends that each got these headers, as replay.py writes it."""
-    return b"".join(json.dumps({"send": n, "request_sha256": "cd" * 32, "status": 200, "headers": list(headers), "body_b64": "aGVsbG8=",
+def printed(sha256: str, *headers: list[str]) -> bytes:
+    """What the tool prints for three sends of the request with this hash that each got these headers, as replay.py writes it."""
+    return b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": list(headers), "body_b64": "aGVsbG8=",
                                 "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
 
 
 @needs_opa
 def test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_values(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(loop.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
-    docker.stdout = printed(["Set-Cookie", "sid=KNIGHTCANARYREPLAY0001"], ["X-Content-Type-Options", "nosniff"])
-    result = loop.execute(dict(CALL), verified[0], verified[2])
+    (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    _, sha256 = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
+    docker.stdout = printed(sha256, ["Set-Cookie", "sid=KNIGHTCANARYREPLAY0001"], ["X-Content-Type-Options", "nosniff"])
+    result = loop.execute({**CALL, "inputs": {"finding": root["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2])
     assert result.status == "done", result.reasons
     tool_run = docker.calls[-1]
     assert "knight-replay:test" in tool_run and tool_run[tool_run.index("--entrypoint") + 1] == "/opt/knight/replay.py"
     tail = tool_run[tool_run.index("knight-replay:test") + 1:]
-    assert tail[tail.index("--host-header") + 1] == "juice-shop.lab.test" and tail[tail.index("--method") + 1] == "GET"
+    assert tail[tail.index("--host-header") + 1] == "juice-shop.lab.test:3000" and tail[tail.index("--method") + 1] == "GET"
     assert tail[tail.index("--path") + 1] == "/" and tail[tail.index("--port") + 1] == "3000"
     assert result.call["egress_port"] == 3000 and result.alerts is None and result.assets is None
     text = result.record.read_text()

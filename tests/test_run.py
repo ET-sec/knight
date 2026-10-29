@@ -23,7 +23,7 @@ import fakebackend
 import livelab
 from fakedns import R1, R2, World
 from flushes import Flushes
-from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, guard, osint, profile, records, run, scope
+from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, findings, guard, osint, parse, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -319,6 +319,155 @@ def test_a_zap_run_fails_when_the_loot_store_refuses_a_secret(verified, home, do
     assert result.reasons == ["the loot store refused a secret the output carried: no room"]
     record = json.loads(result.record.read_text())
     assert record["failure"] == "harness" and "KNIGHTCANARY" not in json.dumps(record)
+
+
+# --- a replay call takes its request from a finding the audit chain vouches for ----------------------------------------
+# Each test below failed before a replay call could name a finding: the profile had no finding input and no replay slots.
+
+ZAP_JUICE_SHOP = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
+REPLAY = {"engagement": "lab-001", "run_id": "v1", "lane": "web", "tool": "replay", "profile": "request", "target": "juice-shop.lab.test"}
+
+
+def zap_report(*instances):
+    """A ZAP baseline report on Juice Shop with one CSP alert at each instance given as (method, path)."""
+    inst = [{"uri": f"http://juice-shop.lab.test:3000{path}", "method": method, "param": "", "attack": "", "evidence": "", "otherinfo": ""} for method, path in instances]
+    alert = {"pluginid": "10038", "alertRef": "10038-1", "alert": "Content Security Policy (CSP) Header Not Set", "riskcode": "2", "confidence": "3",
+             "cweid": "693", "wascid": "15", "desc": "<p>x</p>", "instances": inst}
+    site = {"@name": "http://juice-shop.lab.test:3000", "@host": "juice-shop.lab.test", "@port": "3000", "@ssl": "false", "alerts": [alert]}
+    return json.dumps({"@programName": "ZAP", "@version": "2.17.0", "site": [site]}).encode()
+
+
+def zap_findings(verified, docker, monkeypatch, body=None):
+    """Run ZAP's baseline through the loop on a report and return the candidates the chain then vouches for, by path."""
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = body if body is not None else ZAP_JUICE_SHOP.read_bytes()
+    result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    return findings.collect("lab-001")
+
+
+def replies(sha256):
+    """What the replay tool prints for three sends of the request whose hash is given, each answered 200."""
+    return b"".join(json.dumps({"send": n, "request_sha256": sha256, "status": 200, "headers": [["Server", "lab"]], "body_b64": "",
+                                "body_truncated": False, "started": "2026-10-29T10:00:00.000000Z"}).encode() + b"\n" for n in (1, 2, 3))
+
+
+def replay(verified, docker, finding, dry_run=False, **change):
+    call = {**REPLAY, "inputs": {"finding": finding, "scheme": "http", "port": 3000}, **change}
+    return run.execute(call, verified[0], verified[2], dry_run=dry_run)
+
+
+@needs_opa
+def test_a_replay_call_takes_its_request_from_a_chain_vouched_finding(verified, home, docker, monkeypatch):
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    sent, sha256 = findings.request_bytes("GET", "/ftp", "juice-shop.lab.test:3000")
+    assert sent.startswith(b"GET /ftp HTTP/1.1\r\nHost: juice-shop.lab.test:3000\r\n")
+    docker.stdout = replies(sha256)
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "done", result.reasons
+    tail = docker.calls[-1][docker.calls[-1].index("knight-replay:test") + 1:]
+    assert tail[tail.index("--method") + 1] == "GET" and tail[tail.index("--path") + 1] == "/ftp"
+    # The Host header is the approved target with the call's port, never text from the finding.
+    assert tail[tail.index("--host-header") + 1] == "juice-shop.lab.test:3000" and tail[tail.index("--port") + 1] == "3000"
+    named = {"finding": ftp["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256}
+    assert result.call["replay_of"] == named
+    entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "v1"][-1]
+    assert entry["data"]["replay_of"] == named and entry["data"]["status"] == "done"
+    assert json.loads(result.record.read_text())["call"]["replay_of"] == named
+    # A call to any other tool keeps its entry's shape: no replay_of field at all.
+    zap = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
+    assert "replay_of" not in zap["data"]
+
+
+@needs_opa
+def test_a_replay_whose_tool_wrote_another_request_fails_and_keeps_no_reply(verified, home, docker, monkeypatch):
+    (ftp,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/ftp"]
+    _, other = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
+    docker.stdout = replies(other)
+    result = replay(verified, docker, ftp["id"])
+    assert result.status == "failed" and result.responses is None
+    assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 1, 2, 3); nothing from it is used"]
+    assert json.loads(result.record.read_text())["failure"] == "parser"
+
+
+@needs_opa
+def test_a_replay_of_a_finding_the_chain_does_not_vouch_for_is_refused(verified, home, docker, monkeypatch):
+    zap_findings(verified, docker, monkeypatch)
+    # A record the chain does not name, written where the run records live, with an alert at a path of its own.
+    planted = parse.zap_json_v1(zap_report(("GET", "/planted")))[0]
+    folder = home / "runs" / "z9"
+    folder.mkdir(parents=True)
+    (folder / "20990101T000000000000Z-zap-done.json").write_text(json.dumps({"call": dict(ZAP_SCAN, run_id="z9"), "alerts": [planted]}))
+    fid = findings.finding_id("lab-001", "juice-shop.lab.test", planted)
+    before = len(docker.calls)
+    result = replay(verified, docker, fid)
+    assert result.status == "refused"
+    assert result.reasons == [f"finding {fid} is not one the audit chain vouches for in engagement lab-001, so it is not replayed"]
+    assert len(docker.calls) == before and result.record is not None
+
+
+@needs_opa
+def test_a_replay_on_another_port_scheme_or_method_is_refused(verified, home, docker, monkeypatch):
+    (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
+    before = len(docker.calls)
+    other_port = replay(verified, docker, root["id"], inputs={"finding": root["id"], "scheme": "http", "port": 3001})
+    assert other_port.status == "refused"
+    assert other_port.reasons == [f"finding {root['id']} was seen on http port 3000, not on the http port 3001 this call names"]
+    other_scheme = replay(verified, docker, root["id"], inputs={"finding": root["id"], "scheme": "https", "port": 3000})
+    assert other_scheme.status == "refused"
+    assert other_scheme.reasons == [f"finding {root['id']} was seen on http port 3000, not on the https port 3000 this call names"]
+    assert len(docker.calls) == before
+    for method in ("POST", "PROPFIND"):
+        word = "POST" if method == "POST" else "OTHER"
+        (found,) = [f for f in zap_findings(verified, docker, monkeypatch, zap_report((method, "/rest/user/login"))) if f["location"]["method"] == word]
+        before = len(docker.calls)
+        result = replay(verified, docker, found["id"])
+        assert result.status == "refused"
+        assert result.reasons == [f"finding {found['id']} was seen with method {word}; only GET and HEAD are replayed"]
+        assert len(docker.calls) == before
+
+
+@needs_opa
+def test_a_path_holding_a_loot_placeholder_is_never_replayed(verified, home, docker, monkeypatch):
+    found = zap_findings(verified, docker, monkeypatch, ZAP_SESSION_VALUES.read_bytes())
+    in_path = [f for f in found if "{loot:" in f["location"]["path"] and f["location"]["method"] == "GET"]
+    in_param = [f for f in found if "{loot:" in (f["location"]["param"] or "") and f["location"]["method"] == "GET"]
+    assert in_path and in_param
+    before = len(docker.calls)
+    for f in in_path + in_param:
+        result = replay(verified, docker, f["id"])
+        assert result.status == "refused"
+        assert result.reasons == [f"finding {f['id']} holds a secret in its path or parameter, and Knight will not resend a secret"]
+    assert len(docker.calls) == before
+
+
+@needs_opa
+def test_a_caller_cannot_set_replay_of(verified, home, docker, monkeypatch):
+    (ftp, root) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] in ("/ftp", "/") and f["standards"]["zap_plugin_id"] == 10038]
+    _, sha256 = findings.request_bytes("GET", ftp["location"]["path"], "juice-shop.lab.test:3000")
+    docker.stdout = replies(sha256)
+    forged = {"finding": root["id"], "tool": "nmap", "profile": None, "request_sha256": "0" * 64}
+    result = replay(verified, docker, ftp["id"], replay_of=forged)
+    assert result.status == "done", result.reasons
+    assert result.call["replay_of"] == {"finding": ftp["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256}
+    # A call that replays nothing loses a caller's replay_of too, so the gate and the chain never read one.
+    scan = run.execute(dict(ZAP_SCAN, run_id="z2", replay_of=forged), verified[0], verified[2], dry_run=True)
+    assert "replay_of" not in scan.call
+
+
+def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, scope: pytest.fail("a dry run never asks the gate"))
+    body = zap_report(("GET", "/a"), ("GET", "/b"))
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
+    docker.stdout = body
+    vouched_zap = run.Result("done", dict(ZAP_SCAN), evidence_sha256=run.store_evidence(body), alerts=[{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(body)])
+    run.write_record(vouched_zap, {"origin": {"scheme": "http", "port": 3000}})
+    a, b = sorted(findings.collect("lab-001"), key=lambda f: f["location"]["path"])
+    first, second = replay(verified, docker, a["id"], dry_run=True), replay(verified, docker, b["id"], dry_run=True)
+    assert first.argv[first.argv.index("--path") + 1] == "/a" and second.argv[second.argv.index("--path") + 1] == "/b"
+    assert first.call["args_sha256"] == profile.args_sha256(first.argv) and second.call["args_sha256"] == profile.args_sha256(second.argv)
+    assert first.call["args_sha256"] != second.call["args_sha256"]
+    assert docker.calls == []
 
 
 @needs_opa
