@@ -523,6 +523,15 @@ def execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref}
     if dry_run:
         return Result("dry_run", call, argv=template)
+    # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
+    # no approval (the one path that never reads passkey.settings) is refused and the refusal recorded before anything
+    # reaches the network, the owner's proof lookups below included.
+    try:
+        passkey.edition()
+    except passkey.PasskeyError as exc:
+        unbuilt = Result("refused", call, reasons=[str(exc)], argv=template)
+        unbuilt.record = write_record(unbuilt, extra)
+        return unbuilt
     # The gate has no network, so the harness checks the owner's proof and hands the gate the result.
     prover = prover or authorize.Prover()
     verified_scope = prover.attach(verified_scope, call["target"])
@@ -569,12 +578,6 @@ def execute(
             return halted_why or stopped_why or "engagement halted by kill switch before the tool started"
         return None
 
-    # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
-    # no approval (the one path that never reads passkey.settings) is refused before the gate and the refusal is recorded.
-    try:
-        passkey.edition()
-    except passkey.PasskeyError as exc:
-        return refuse([str(exc)])
     # A pause outlives the process that wrote it: the run id stays refused until the operator acknowledges it.
     held = pause_refusal(call["engagement"], call["run_id"], public_key)
     if held is not None:

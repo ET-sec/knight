@@ -108,7 +108,16 @@ def test_halt_still_works_under_an_unbuilt_edition(idle_daemons, capsys):
 def test_a_library_caller_of_run_execute_refuses_under_an_unbuilt_edition(verified, home):  # noqa: F811 - fixtures
     """The module boundary: a caller that never enters cli.main, running a lab call with no approval, is refused before the gate and the refusal is recorded."""
     path = _operator_file('mode = "team"\n')
-    result = run.execute(dict(SCAN), verified[0], verified[2])
+
+    class NoProof:
+        """The owner's proof sends lookups to the configured resolvers; an unbuilt edition must refuse before any of them."""
+
+        def attach(self, *_a, **_k):
+            raise AssertionError("the owner's proof was looked up under an unbuilt edition")
+
+        attach_address = attach
+
+    result = run.execute(dict(SCAN), verified[0], verified[2], prover=NoProof())
     assert result.status == "refused", (result.status, result.reasons)
     (reason,) = result.reasons
     _refusal(reason, path, "team")
