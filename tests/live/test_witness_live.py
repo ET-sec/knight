@@ -166,8 +166,9 @@ def verdict(packets: list[witness.Packet], engagement_id: str, canary: Canary) -
 
 @pytest.fixture
 def pcap() -> Path:
-    """The capture the CI steps write, named by KNIGHT_WITNESS_PCAP; read here, never at import, so the policy job
-    (no KNIGHT_LAB_TESTS) never asks for it."""
+    """The capture the CI steps write, named by KNIGHT_WITNESS_PCAP. `capture_path` already ran once at import, inside
+    the module's skipif, so the policy job (no KNIGHT_LAB_TESTS) never evaluates it and the lab job fails at collection
+    when it is unset; this fixture only checks that the file exists."""
     path = witness.capture_path(os.environ)
     assert path is not None and path.is_file(), f"no capture at {path}"
     return path
