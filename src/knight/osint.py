@@ -797,7 +797,10 @@ def execute(
             # A run or lane stop is followed and refused, as run.execute refuses it; only the kill switch reads as halted.
             cls = failure.DECOY if marks.get("lane_stopped") and not marks.get("run_stopped") else failure.POLICY
             return refuse([outcome.stopped], "refused" if marks else "halted", cls=cls, **marks, **({"unstopped": True} if outcome.unstopped else {}))
-        recorded = _record(call, verified_scope, outcome.proc, result)
+        # A fetch that finished keeps its reply when only its guard's removal was not confirmed: every query it records
+        # says so, so none of them closes the start (audit.open_starts) and the next halt dials the daemon.
+        after = {"unstopped": True, "cleanup": outcome.cleanup} if outcome.cleanup else {}
+        recorded = _record(call, verified_scope, outcome.proc, result, **after)
     # A halt or a lane stop kills the lane's containers, this fetcher's among them. What it wrote before it died is
     # recorded as queries and never kept as facts, as run.execute stores a killed tool's output and parses none of it.
     killed = lane_stopped() if lane_stopped else None
@@ -820,19 +823,23 @@ def execute(
     return _keep_facts(call, verified_scope, envs, hashes, kind, selectors, result)
 
 
-def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
-    """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back."""
+def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Result, **after: Any) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
+    """Record every question the fetcher reports, and stop the source on a 403 or 429. None when nothing usable came back.
+
+    `after` is written into every query recorded here: `unstopped` and `cleanup` for a fetch whose guard's removal
+    was not confirmed.
+    """
     engagement = call["engagement"]
     block = scope.get("osint") if isinstance(scope.get("osint"), dict) else {}
     try:
         envs = envelopes(proc.stdout[: container.MAX_OUTPUT])
     except parse.ParseError as exc:
-        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"], failure_class=failure.TOOL)
+        _query(call, sent=True, status="failed", reasons=[f"the fetcher's output was refused: {exc}"], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.queries, result.failure_class = "failed", [str(exc)], 1, failure.TOOL
         return None
     if not envs:
         why = f"the fetcher exited with {proc.returncode} and asked nothing"
-        _query(call, status="failed", reasons=[why], failure_class=failure.TOOL)
+        _query(call, status="failed", reasons=[why], failure_class=failure.TOOL, **after)
         result.status, result.reasons, result.queries, result.failure_class = "failed", [why], 1, failure.TOOL
         return None
     hashes: dict[str, dict[str, Any]] = {}
@@ -850,7 +857,7 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         else:
             status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
-                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons)
+                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
         if env["status"] in STOP_STATUSES and stop is None:
             stop = env["status"]

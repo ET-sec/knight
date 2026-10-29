@@ -2069,7 +2069,8 @@ def test_every_lookup_records_its_start_before_the_fetch(signed, box, monkeypatc
 def test_a_fetch_whose_guard_cannot_be_removed_says_it_ran_and_keeps_its_start_open(signed, box, monkeypatch):
     # Every RunError read "the fetch was cut off", so a fetch that finished, whose only failure was its guard's rm -f,
     # was recorded as cut off; and its osint_query closed the start, so no later halt dialled that daemon for a guard
-    # that may still stand open to the source's address.
+    # that may still stand open to the source's address. Failed before its change: the finished
+    # fetch keeps its reply and its facts, and every query it recorded says the guard may stand.
     box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
 
     def stuck(name, **_):
@@ -2077,9 +2078,12 @@ def test_a_fetch_whose_guard_cannot_be_removed_says_it_ran_and_keeps_its_start_o
 
     monkeypatch.setattr(osint.guard, "stop", stuck)
     result = go(box, call(), verified(signed))
-    q = entries(osint.QUERY)[-1]
-    assert result.status == "failed" and q["sent"] is True and q.get("unstopped") is True
-    assert len(q["reasons"]) == 1 and re.fullmatch(r"the fetch ran, but egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["reasons"][0])
+    assert result.status == "done", result.reasons
+    assert result.facts == 3 and result.failure_class is None
+    (q,) = entries(osint.QUERY)
+    assert q["sent"] is True and q["status"] == "done" and q["http_status"] == 200 and q.get("unstopped") is True
+    assert re.fullmatch(r"egress guard knight-[0-9a-f]+-guard may not have been removed: docker rm did not finish in 60 seconds", q["cleanup"])
+    assert "failure_class" not in q
     assert [e["seq"] for e in audit.open_starts(audit.read("lab-001"))] == [q["start_entry"]]
 
 

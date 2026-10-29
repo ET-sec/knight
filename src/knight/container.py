@@ -37,11 +37,15 @@ again; a guard on the egress network makes that network exist itself
 (guard.py), and so does the read of its subnets for the screen of a name
 off the lab, which comes before the claim; a network still missing then
 refuses the call. Images are built only here, on the daemon the call's
-containers run on. A kill at the timeout that the daemon does not confirm,
-or a guard it does not confirm removed, ends the call with UnstoppedError,
-or marks a stopped call `unstopped`, so no record says a container stopped
-when nobody confirmed it, and the chain keeps the call's start open for the
-next halt.
+containers run on. A kill at the timeout that the daemon does not confirm
+ends the call with UnstoppedError, and so does a guard it does not confirm
+removed after a run that failed. A stopped call whose guard it does not
+confirm removed is marked `unstopped`. A tool that finished keeps its
+output when its guard's removal is not confirmed: the outcome is marked
+`unstopped` and its `cleanup` says why the guard may still stand, so the
+caller records and parses the output beside that mark. No record says a
+container stopped when nobody confirmed it, and the chain keeps the call's
+start open for the next halt.
 
 Once per call, after its images and before any claim, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id
@@ -149,8 +153,8 @@ class Outcome:
     """What came of one run: the tool's output, or why it stopped before the tool started.
 
     `guarded` says the guard came up, so the record can name the egress it allowed. `seconds` runs from the
-    tool's start to the guard's removal. `unstopped` says a stopped call's guard may not have been removed, which
-    `stopped` then names too.
+    tool's start to the guard's removal. `unstopped` says the call's guard may not have been removed: for a stopped
+    call `stopped` then names it, and for a tool that finished `cleanup` says why, beside the output in `proc`.
     """
 
     proc: subprocess.CompletedProcess[bytes] | None = None
@@ -158,6 +162,7 @@ class Outcome:
     guarded: bool = False
     seconds: float | None = None
     unstopped: bool = False
+    cleanup: str | None = None
 
 
 # Asked with False before the guard starts and with True once it is up; returns why the call must not go on, or None.
@@ -216,9 +221,11 @@ class Backend(Protocol):
 
         Raises RunError for a spec check_isolation refuses, before anything is asked or started, and when the
         container could not run or was killed at its timeout; UnstoppedError, a RunError, when the daemon did not
-        confirm the kill at the timeout or, once the tool ran, the guard's removal; guard.GuardError when the guard
-        does not come up; and daemons.DaemonError when no docker command line can be found. A call stopped before its
-        tool started returns its stop, with `unstopped` set when its guard may not have been removed. `ran`, when
+        confirm the kill at the timeout or, after a run that failed, the guard's removal; guard.GuardError when the
+        guard does not come up; and daemons.DaemonError when no docker command line can be found. A call stopped
+        before its tool started returns its stop, with `unstopped` set when its guard may not have been removed. A
+        tool that finished returns its output, with `unstopped` set and `cleanup` naming why when its guard's removal
+        was not confirmed. `ran`, when
         given, is called as soon as the tool container is done, whatever came of it, while the guard is still up.
         """
         ...
@@ -314,9 +321,10 @@ def ended(
 
     `why` is the stop asked once the guard was up, `proc` the tool's output, `failed` what the run raised, and `left`
     why the guard may still stand, or None once it is removed. A guard that may still stand never replaces what the
-    run came to: a stop stays a stop, with the guard named, and a failure keeps its message and its cause, so a tool
-    killed at its timeout still reads as Knight's timeout. Either way the call is marked unstopped, so the chain keeps
-    its start open until a halt reaches its daemon.
+    run came to: a stop stays a stop, with the guard named, a failure keeps its message and its cause, so a tool
+    killed at its timeout still reads as Knight's timeout, and a tool that finished keeps its output, with the guard
+    named in `cleanup`. Each way the call is marked unstopped, so the chain keeps its start open until a halt reaches
+    its daemon.
     """
     if left is not None:
         if failed is not None:
@@ -324,8 +332,8 @@ def ended(
             raise UnstoppedError(f"{failed}; {left}") from cause
         if why:
             return Outcome(stopped=f"{why}; {left}", guarded=True, unstopped=True)
-        # The tool ran, so the call fails on the harness's side; a refusal would say nothing reached the network.
-        raise UnstoppedError(str(left)) from left
+        # The tool finished, so what it wrote stands; only its guard may still stand, and the caller records that.
+        return Outcome(proc=proc, guarded=True, seconds=seconds, unstopped=True, cleanup=str(left))
     if failed is not None:
         raise failed
     if why:

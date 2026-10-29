@@ -88,7 +88,10 @@ Order matters, and every step fails closed:
    wall clock, and a tool killed there is recorded halted with the cause
    `window_closed`. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
-   `unstopped`, and its start stays open for the next halt. A chain whose
+   `unstopped`, and its start stays open for the next halt. A tool that
+   finished keeps its output, parsed as usual, when only its guard's removal
+   was not confirmed; the record and the chain entry name why in `cleanup`
+   beside the `unstopped` mark. A chain whose
    tail does not verify refuses the call's entry: the record and evidence
    stand, and for an `unstopped` call the refusal names its containers and
    the `knight halt` command; Knight halts nothing by itself.
@@ -289,6 +292,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"lookup_refused": True} if extra.get("lookup_refused") else {}),
             # Only a call whose kill or guard removal its daemon did not confirm: its start stays open (audit.open_starts).
             **({"unstopped": True} if extra.get("unstopped") else {}),
+            # Only a finished tool whose guard removal was not confirmed: why, beside its kept output.
+            **({"cleanup": extra["cleanup"]} if extra.get("cleanup") else {}),
             # Only a call refused as untested in a family Knight does not connect over yet carries it (IPv6 until slice 3.7).
             **({"family_untested": True} if extra.get("family_untested") else {}),
             # Only a call the run's own stop killed carries its cause (proof_stale), so every other entry keeps its shape.
@@ -431,7 +436,8 @@ def resolve(
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
     a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool;
     a stop raises RunError with its reason, or container.UnstoppedError with `ran` False when the guard may not have
-    been removed. A lookup that ran and found no address raises NotResolvedError. A name off the lab raises RunError
+    been removed. A lookup that finished while its guard's removal was not confirmed raises container.UnstoppedError
+    with `ran` True, so the call fails and no tool starts. A lookup that ran and found no address raises NotResolvedError. A name off the lab raises RunError
     before any container: execute() looks such a name up over DNS over HTTPS before the claim
     (authorize.Prover.target_address), and no container ever does.
     """
@@ -452,6 +458,10 @@ def resolve(
         raise container.UnstoppedError(outcome.stopped, ran=False)
     if outcome.stopped:
         raise RunError(outcome.stopped)
+    if outcome.cleanup:
+        # A lookup that finished with its guard possibly still up fails the call: the tool would
+        # start beside a guard Knight could not confirm gone.
+        raise container.UnstoppedError(outcome.cleanup)
     proc = outcome.proc
     found = ADDRESS.findall(proc.stdout.decode("utf-8", "replace"))
     if proc.returncode != 0 or not found:
@@ -918,6 +928,9 @@ def execute(
         return failed_run(exc, argv)
     if outcome.unstopped:
         extra["unstopped"] = True
+    if outcome.cleanup:
+        # The tool finished and its output is kept; why its guard may still stand goes beside it.
+        extra["cleanup"] = outcome.cleanup
     if outcome.guarded:
         extra["egress"] = egress
     if outcome.stopped:

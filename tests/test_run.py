@@ -1806,6 +1806,35 @@ def test_a_lookup_whose_guard_cannot_be_removed_fails_on_the_harnesss_side(verif
     assert _calls()[-1]["unstopped"] is True and fake.tools == [] and _open_starts() == [_calls()[-1]["start_entry"]]
 
 
+# --- A finished tool whose guard removal is unconfirmed (NEW-1.6-3) ---------------------
+# The test below failed before its fix: the call was failed and its evidence None.
+
+
+@needs_opa
+def test_a_clean_scan_keeps_its_output_when_the_guard_removal_is_unconfirmed(verified, home, monkeypatch):
+    # container.ended raised UnstoppedError once the tool had finished and its guard's removal was not confirmed, so a
+    # clean scan was recorded failed and its output dropped. The output is kept and parsed now, and the record and the
+    # chain entry say the guard may still stand, which keeps the start open for the next halt.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+
+    def scan(r):
+        # The name lookup's guard went; the tool's guard sticks.
+        fake.remove_fails = RM_STALLED
+        return NMAP_XML
+
+    fake.answers = {"nmap.service_scan": scan}
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    (tool,) = fake.tools
+    why = f"egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
+    assert result.status == "done" and result.reasons == [] and result.failure_class is None
+    assert result.evidence_sha256 is not None and result.assets
+    record = json.loads(result.record.read_text())
+    assert record["unstopped"] is True and record["cleanup"] == why and record["evidence_sha256"] == result.evidence_sha256
+    entry = _calls()[-1]
+    assert entry["status"] == "done" and entry["unstopped"] is True and entry["cleanup"] == why and "failure_class" not in entry
+    assert _open_starts() == [entry["start_entry"]]
+
+
 # --- A lookup stopped before it ran whose guard cannot be removed -------
 # The test below failed with run.resolve's UnstoppedError for that case taken out.
 

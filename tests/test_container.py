@@ -426,19 +426,21 @@ def test_every_command_of_a_run_goes_to_the_daemon_its_backend_was_built_on(monk
     assert log == [("start", f"{NAME}-guard", OTHER.host), ("run", host), ("kill", host, ["kill", NAME]), ("remove", f"{NAME}-guard", OTHER.host)]
 
 
-def test_a_guard_that_cannot_be_removed_fails_the_call_on_the_harnesss_side(monkeypatch):
+def test_a_guard_that_cannot_be_removed_after_a_finished_tool_keeps_its_output(monkeypatch):
     # guard.stop now gives up on a stalled daemon with a GuardError, and it runs in Docker.run's finally, once the
     # guard is up and the tool may have run. Let out as it is, run and osint would record a refusal, which says nothing
-    # reached the network; it is the harness's failure instead, with the guard's egress in the record.
+    # reached the network. (NEW-1.6-3) a tool that finished keeps its output, and the outcome is
+    # marked unstopped with the removal's failure in `cleanup`; until then this pinned an UnstoppedError.
     box, _ = other_daemon(monkeypatch)
 
     def stuck(name, *, daemon):
         raise guard.GuardError(f"egress guard {name} may not have been removed: docker rm did not finish in 60 seconds")
 
     monkeypatch.setattr(guard, "stop", stuck)
-    with pytest.raises(container.UnstoppedError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
-        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
-    assert isinstance(raised.value.__cause__, guard.GuardError) and raised.value.ran is True
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert outcome.proc is not None and outcome.proc.returncode == 0 and outcome.stopped is None
+    assert outcome.guarded and outcome.unstopped and outcome.seconds is not None
+    assert outcome.cleanup == f"egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds"
 
 
 # --- A kill or a removal Knight could not confirm is never recorded as done ---------
@@ -516,13 +518,15 @@ def test_both_backends_keep_a_timeout_as_knights_when_its_guard_cannot_be_remove
     assert isinstance(raised.value.__cause__, subprocess.TimeoutExpired)
 
 
-def test_both_backends_fail_a_run_whose_guard_cannot_be_removed_after_its_tool(backend):
-    # Pinned on both backends now: the tool ran, so the call fails on the harness's side, and its start stays open.
+def test_both_backends_keep_the_output_of_a_tool_whose_guard_cannot_be_removed_after_it(backend):
+    # Pinned on both backends: the tool finished, so its output stands, and the outcome is marked unstopped with the
+    # removal's failure in `cleanup`, so the call's start stays open. This once pinned an UnstoppedError
+    # that dropped the output.
     box, log, switch = backend
     switch.remove_fails("docker rm did not finish in 60 seconds")
-    with pytest.raises(container.UnstoppedError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds$") as raised:
-        box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: None)
-    assert isinstance(raised.value.__cause__, guard.GuardError)
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, stopped=lambda guard_up: None)
+    assert outcome.proc is not None and outcome.stopped is None and outcome.guarded and outcome.unstopped
+    assert outcome.cleanup == f"egress guard {NAME}-guard may not have been removed: docker rm did not finish in 60 seconds"
     assert log == [("start", f"{NAME}-guard"), ("start", NAME), ("remove", f"{NAME}-guard")]
 
 
@@ -727,10 +731,11 @@ def test_a_guard_removal_the_daemon_refuses_marks_the_run_unstopped(monkeypatch)
     # guard.stop dropped the exit code of `docker rm -f`, so Docker._remove returned None for a removal the daemon
     # refused and the run ended as done: no UnstoppedError, no `unstopped` on the record, and the call entry closed the
     # start a halt dials the daemon by, while the guard could still stand open to the call's address.
+    # (NEW-1.6-3) the finished tool keeps its output and the removal's failure is the outcome's `cleanup`.
     sent = refused_removal(monkeypatch, b"0123456789ab\n")
-    with pytest.raises(container.UnstoppedError, match=rf"^egress guard {NAME}-guard may not have been removed: docker rm exited with 1, and docker ps still lists it$") as raised:
-        container.Docker(daemons.lanes()).run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
-    assert isinstance(raised.value.__cause__, guard.GuardError) and raised.value.ran is True
+    outcome = container.Docker(daemons.lanes()).run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=7)
+    assert outcome.proc is not None and outcome.proc.returncode == 0 and outcome.unstopped
+    assert outcome.cleanup == f"egress guard {NAME}-guard may not have been removed: docker rm exited with 1, and docker ps still lists it"
     assert sent == [["rm", "-f", f"{NAME}-guard"], ["ps", "-q", "--filter", f"name=^/?{NAME}-guard$"]]
 
 
