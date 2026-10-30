@@ -373,7 +373,7 @@ def test_a_crawl_the_planner_gave_up_on_is_listed(home, signed, idle_daemons):
     assert seqs_of(raw, row[1]) == {plan_entry["seq"]}
     # Both failed crawls are listed by the word the run loop gave their failure.
     (failed,) = rows_with(raw, 7, "Failed:")
-    assert failed[0] == "Failed: target juice-shop.lab.test, lane web, tool scrapling, profile fetch, 2 calls: failure tool_exit; class unclassified, written before failure classes."
+    assert failed[0] == "Failed: target juice-shop.lab.test, lane web, tool scrapling, profile fetch, 2 calls: failure tool_exit; class unclassified: the entry records no failure class."
     assert seqs_of(raw, failed[1]) == {e["seq"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "call" and e["data"]["status"] == "failed"}
 
 
@@ -420,7 +420,7 @@ def test_a_refusal_shows_its_failure_class_and_an_old_entry_reads_unclassified(h
     rows = rows_with(raw, 7, "Refused:")
     assert [r[0] for r in rows] == [
         "Refused: target juice-shop.lab.test, lane web, tool zap, profile baseline, 1 call: not approved; class policy.",
-        "Refused: target juice-shop.lab.test, lane web, tool zap, profile baseline, 1 call: not approved; class unclassified, written before failure classes.",
+        "Refused: target juice-shop.lab.test, lane web, tool zap, profile baseline, 1 call: not approved; class unclassified: the entry records no failure class.",
     ]
     assert [seqs_of(raw, cid) for _s, cid in rows] == [{classed["seq"]}, {old["seq"]}]
 
@@ -543,7 +543,7 @@ def test_a_loot_handle_becomes_its_kind_only(home, signed):
     full, clean = both_tiers(signed)
     assert held in full.decode("utf-8")
     (row,) = rows_with(clean, 7, "Refused:")
-    assert row[0].endswith(": the request carried {loot:cookie}; class unclassified, written before failure classes.")
+    assert row[0].endswith(": the request carried {loot:cookie}; class unclassified: the entry records no failure class.")
     assert "L-0123456789ab" not in clean.decode("utf-8")
 
 

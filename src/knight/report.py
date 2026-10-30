@@ -36,8 +36,8 @@ inconclusive verdict, its replay with no verdict, or what the verifier would
 do with it (`verify.web.replayable`) and the SHA-256 of the criteria table.
 Section 7 lists every scope target no call finished on, the refused, failed
 and stopped calls and OSINT queries grouped by target, lane, tool and
-reason with their failure class (`failure.of`; an entry written before
-classes reads "unclassified"), what the latest plan skipped, the tester's
+reason with their failure class (`failure.of`; "unclassified" when the
+entry records no class), what the latest plan skipped, the tester's
 own rows from the notes, and what Knight does not test by design. The
 by-design rows come from the constant `BY_DESIGN`, rest on no entry and so
 carry no claim; its SHA-256 is printed and recorded in `report_rendered`.
@@ -654,7 +654,7 @@ Ran = tuple[dict[str, Any], dict[str, Any], dict[str, Any]]
 UNFINISHED = ("refused", "failed", "halted")
 ABANDONED = "abandoned"
 OSINT_QUERY = "osint_query"
-UNCLASSIFIED = "unclassified, written before failure classes"
+UNCLASSIFIED = "unclassified: the entry records no failure class"
 # What Knight does not test by design, in every report. Each row is fixed text that rests on no chain entry, so it
 # carries no claim; the table's SHA-256 is in the report and in its `report_rendered` entry.
 BY_DESIGN: tuple[tuple[str, str], ...] = (
@@ -669,7 +669,7 @@ BY_DESIGN_SHA256 = hashlib.sha256(json.dumps(BY_DESIGN, sort_keys=True, separato
 
 
 def _class(data: dict[str, Any]) -> list[Part]:
-    """The failure class of a call or query entry, through failure.of; an entry written before classes reads unclassified."""
+    """The failure class of a call or query entry, through failure.of; `UNCLASSIFIED` when the entry records none."""
     cls = failure.of(data)
     return ["class ", _v(cls, "name")] if cls is not None else [f"class {UNCLASSIFIED}"]
 
