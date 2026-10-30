@@ -106,7 +106,7 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `scan_max_days` | 14 | `src/knight/images.py` `SCAN_MAX_DAYS` |
 | `review_every_days` | 180 | `catalog/tools.yaml` `catalog.review_every_days` |
 | `window_warn_days` | 60 | `scripts/check_repo.py` `WINDOW_WARN_DAYS` |
-| `policy_tests` | 400 | count of policy_tests |
+| `policy_tests` | 420 | count of policy_tests |
 | `required_checks` | five | count of ci_jobs |
 | `catalog_tools` | 36 | count of catalog_tools |
 | `catalog_current` | 17 | count of catalog_status:current |

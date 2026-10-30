@@ -3055,6 +3055,19 @@ def off_lab_scope(*more: str, excluded=(), decoys=()) -> dict:
     return s
 
 
+@pytest.fixture
+def listed_documentation_range(tmp_path, monkeypatch):
+    """An administrator's file listing 203.0.113.0/24, the range off_lab_scope's answers use, so internal mode reaches
+    it with no owner's proof (decision 0030). A test folder stands in for the root owned /etc/knight."""
+    from knight import passkey
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    (folder / "knight.toml").write_text('[internal]\nranges = ["203.0.113.0/24"]\n')
+    monkeypatch.setattr(passkey, "admin_path", lambda: folder / "knight.toml")
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+
+
 def world_of(*ips: str, name: str = NAME) -> World:
     """A fake internet where `name` holds these addresses, an A record for the IPv4 ones and an AAAA for the IPv6 ones."""
     world = World()
@@ -3076,7 +3089,7 @@ def scanned_at(docker, address: str) -> None:
 
 
 @needs_opa
-def test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container_before_the_tool(home, docker, quiet_host):
+def test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container_before_the_tool(home, docker, quiet_host, listed_documentation_range):
     # Names off the lab were refused outright, since a container lookup on the egress network is forwarded from the
     # daemon's own namespace, past any guard. The harness now looks them up itself, so the tool's run is the call's
     # only docker command, and the record says how the address was found.
@@ -3114,7 +3127,7 @@ def test_a_refused_lookup_off_the_lab_spends_no_planned_job(verified, home, dock
 
 
 @needs_opa
-def test_the_second_gate_check_and_the_guard_see_the_chosen_address(home, docker, quiet_host, monkeypatch):
+def test_the_second_gate_check_and_the_guard_see_the_chosen_address(home, docker, quiet_host, monkeypatch, listed_documentation_range):
     # The lowest address every resolver returned is the one the gate judges a second time, the guard opens and the
     # tool is pointed at; sorted as text, .10 would come first.
     world = world_of("203.0.113.10", "203.0.113.7", "203.0.113.9")
@@ -3143,7 +3156,7 @@ def test_a_name_off_the_lab_the_resolvers_cannot_agree_on_is_refused_with_every_
 
 
 @needs_opa
-def test_a_halt_during_a_lookup_off_the_lab_stops_it_before_the_next_query(home, docker, quiet_host, idle_daemons):
+def test_a_halt_during_a_lookup_off_the_lab_stops_it_before_the_next_query(home, docker, quiet_host, idle_daemons, listed_documentation_range):
     # The call's stops are asked before every request, so a halt that lands mid lookup sends nothing more, and the
     # record keeps the two requests that did go out.
     world = world_of("203.0.113.7")
@@ -3216,7 +3229,7 @@ def test_the_resolve_step_never_runs_a_container_for_a_name_off_the_lab():
 
 
 @needs_opa
-def test_a_trailing_dot_ip_literal_is_its_own_address_and_never_looked_up(home, docker, quiet_host):
+def test_a_trailing_dot_ip_literal_is_its_own_address_and_never_looked_up(home, docker, quiet_host, listed_documentation_range):
     # The raw target "203.0.113.9." is not an IP literal, so it went down the hostname path; the target's one
     # spelling is an address, which needs no lookup.
     world = World()
@@ -3228,7 +3241,7 @@ def test_a_trailing_dot_ip_literal_is_its_own_address_and_never_looked_up(home, 
 
 
 @needs_opa
-def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network_to_the_backend(home, docker, quiet_host, monkeypatch):
+def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network_to_the_backend(home, docker, quiet_host, monkeypatch, listed_documentation_range):
     # A call to a name off the lab starts one guard, the tool's, from the image made ready before the claim; nothing
     # in the run loop itself makes the egress network, since the backend makes it exist when the screen reads its
     # subnets (stubbed here) and a guard there makes it exist too.
@@ -3249,7 +3262,7 @@ def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network
 
 
 @needs_opa
-def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quiet_host, monkeypatch):
+def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quiet_host, monkeypatch, listed_documentation_range):
     # The egress twin of the Recorder test above: a name off the lab costs the backend one run, the tool's behind a
     # guard open to the chosen address, and no resolve spec at all.
     class Recorder:
@@ -3297,10 +3310,11 @@ def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(hom
     # knight-egress carries IPv4 only until slice 3.7, so an IPv6 address was claimed, started and sent to a guard
     # that could never reach it. It is refused at the lookup's place instead, marked untested, and not counted. The
     # call is its plan's rank 1, so a refusal after the claim would spend the rank the retry after slice 3.7 needs.
-    sc, public, call = first_look(tmp_path, "2001:db8::5", targets=("2001:db8::5",))
+    # A unique local address, which internal mode reaches with no owner's proof (decision 0030), so the gate passes it.
+    sc, public, call = first_look(tmp_path, "fd00::5", targets=("fd00::5",))
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(call, sc, public, prover=World().prover())
-    assert result.status == "refused" and result.reasons == [f"'2001:db8::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
+    assert result.status == "refused" and result.reasons == [f"'fd00::5' is an IPv6 address; {UNTESTED}, so it is recorded untested"]
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
@@ -3309,7 +3323,7 @@ def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(hom
 
 
 @needs_opa
-def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, quiet_host):
+def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, quiet_host, listed_documentation_range):
     # The guard picks ip6tables for an IPv6 spelling, so ::ffff:203.0.113.9 handed on as written would reach nothing
     # over IPv4; its one spelling is the IPv4 address, in the record, the guard and the tool's {resolved_ip}.
     scanned_at(docker, "203.0.113.9")
@@ -3321,16 +3335,54 @@ def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, qui
 
 @needs_opa
 @pytest.mark.parametrize("target", ["127.0.0.1", "::1"])
-def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, quiet_host, tmp_path, target):
+def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, quiet_host, tmp_path, target, monkeypatch):
     # Off the lab the tool joins its guard's network namespace, whose loopback holds nothing, so a scan of a loopback
     # address scanned an empty namespace and reported it as the target. The call is its plan's rank 1, so the refusal
-    # is shown to come before the claim.
+    # is shown to come before the claim. The gate refuses loopback in internal mode too, since it is outside the
+    # private ranges and no owner can prove it (decision 0030); stubbed to allow, the run loop's own reason stands.
+    allow_every_call(monkeypatch)
     sc, public, call = first_look(tmp_path, target, targets=(target,))
     result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"]
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
+
+
+def never_refused(target: str, kind: str) -> str:
+    return f"{target!r} is {kind}, which no target off the lab can be; Knight does not connect to it"
+
+
+def allow_every_call(monkeypatch) -> None:
+    """The gate refuses the never-connect list too (policy/gate_internal_test.rego); stubbed to allow, the harness's
+    own refusal is shown to stand without it."""
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+
+
+@pytest.mark.parametrize("target", ["169.254.169.254", "169.254.1.1"])
+def test_a_literal_link_local_target_is_refused_before_the_claim(home, docker, quiet_host, monkeypatch, target):
+    # A cloud's metadata service answers on a link-local address, and a literal target reached it: the screen of a
+    # name's answers refused the list, and nothing refused the address given as a target. It counts toward the
+    # pause, since a steered call to a metadata address is the target's doing.
+    assert run.literal_refusal(target, target) == (never_refused(target, "link-local"), False)
+    allow_every_call(monkeypatch)
+    result = run.execute(dict(SCAN, target=target), off_lab_scope("169.254.0.0/16"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [never_refused(target, "link-local")]
+    assert result.failure_class == "target_caused" and not result.run_wide
+    assert docker.calls == [] and docker.guard_events == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+def test_a_literal_docker_desktop_host_address_is_refused(home, docker, quiet_host, monkeypatch):
+    # Docker Desktop's host network sits inside 192.168.0.0/16, so a scope with that private range reached it.
+    assert run.literal_refusal("192.168.65.5", "192.168.65.5") == (never_refused("192.168.65.5", "Docker Desktop's host network"), False)
+    assert run.literal_refusal("192.168.64.5", "192.168.64.5") == (None, False)
+    for target, kind in (("100.100.100.200", "a cloud metadata address"), ("0.1.2.3", "this network"), ("224.0.0.1", "multicast or reserved")):
+        assert run.literal_refusal(target, target) == (never_refused(target, kind), False)
+    allow_every_call(monkeypatch)
+    result = run.execute(dict(SCAN, target="192.168.65.5"), off_lab_scope("192.168.0.0/16"), Path("unused.pub"), prover=World().prover())
+    assert result.status == "refused" and result.reasons == [never_refused("192.168.65.5", "Docker Desktop's host network")]
+    assert docker.calls == [] and docker.guard_events == []
 
 
 @needs_opa
@@ -3681,9 +3733,11 @@ def test_an_ipv6_only_name_whose_answer_is_excluded_or_a_decoy_is_the_targets_re
 
 
 @needs_opa
-def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, quiet_host):
+def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, quiet_host, monkeypatch):
     # The gate folds only the IPv6 forms it lists, so an ISATAP address carrying a decoy's IPv4 address passed it and was
-    # refused as untested, uncounted, with the lane still running.
+    # refused as untested, uncounted, with the lane still running. The gate now refuses 2001:db8::/32 in internal mode
+    # with no owner's proof (decision 0030); stubbed to allow, the run loop's own refusal is shown to stand.
+    allow_every_call(monkeypatch)
     target = "2001:db8::5efe:c000:242"
     result = run.execute(dict(SCAN, target=target), off_lab_scope("2001:db8::/32", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} reaches 192.0.2.66 (carried in {target}), which the scope flags as a decoy, lane stops"]
@@ -3789,11 +3843,13 @@ def test_an_answer_inside_the_egress_network_of_the_calls_own_daemon_is_refused_
 
 
 @needs_opa
-def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_counted(home, docker, quiet_host, tmp_path):
+def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_counted(home, docker, quiet_host, tmp_path, monkeypatch):
     # `::` had its own reason and no test, so without it the call was refused as an untested IPv6 address: marked
-    # family_untested, which the run credential skips, with a reason that told the operator to wait for a later
-    # Knight. No target can be `::`, so the refusal is the target's and counts. The call is its plan's rank 1, so the
-    # refusal is shown to come before the claim.
+    # family_untested, which the run credential skips, with a reason that told the operator to wait for a later Knight.
+    # No target can be `::`, so the refusal is the target's and counts. The call is its plan's rank 1, so the refusal
+    # is shown to come before the claim. The gate refuses `::` in internal mode too (decision 0030); stubbed to allow,
+    # the run loop's own reason stands.
+    allow_every_call(monkeypatch)
     sc, public, call = first_look(tmp_path, "::", targets=("::",))
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(call, sc, public, prover=World().prover())

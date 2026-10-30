@@ -1,6 +1,6 @@
 # 0030: The owner's proof opens call classes by its strength
 
-Status: accepted, 2026-10-30. Supersedes in part [decision 0014](0014-proof-of-authorization.md), items 1 and 9. Slice 3A step 5 is built: the strength of each proof and the gate rule below. Later steps of slice 3A add the rest of the authority controls (07 AUTHZ-05 to AUTHZ-07) to this record. Code: `src/knight/authorize.py`, `src/knight/doh.py`, `policy/gate.rego`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `policy/gate_strength_test.rego`.
+Status: accepted, 2026-10-30. Supersedes in part [decision 0014](0014-proof-of-authorization.md), items 1 and 9. Slice 3A step 5 is built: the strength of each proof and the gate rule below. Step 6 is built: internal mode and the never-connect list, in the section of that name. Later steps of slice 3A add the rest of the authority controls (07 AUTHZ-05 to AUTHZ-07) to this record. Code: `src/knight/authorize.py`, `src/knight/doh.py`, `src/knight/ranges.py`, `src/knight/run.py`, `policy/gate.rego`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `tests/test_ranges.py`, `tests/test_run.py`, `policy/gate_strength_test.rego`, `policy/gate_internal_test.rego`.
 
 Acronyms: architecture decision record (ADR), Domain Name System (DNS), DNS Security Extensions (DNSSEC), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
 
@@ -30,11 +30,25 @@ Under decision 0014 every owner's proof that held opened every class of call. A 
 4. **The refusal says why**: "the owner's proof for X is unsigned, which opens recon and scan only; this call is exploit class". It counts toward the injection pause as any refusal a target could steer, since a target could point Knight at an entry whose proof is weaker.
 5. **`knight authorize check` prints the strength** of each proof that holds and what it opens.
 
+## Internal mode and the never-connect list
+
+Under decision 0014 an `internal` scope carried an approver name and a ticket id, and the gate asked for no owner's proof at all, so a public address the operator's organization does not run passed on the operator's word.
+
+6. **Internal mode reaches the free ranges with no proof.** The free ranges are the private ranges (RFC 1918 and `fc00::/7`) and the IPv4 ranges the administrator lists under `[internal] ranges` in the root owned `/etc/knight/knight.toml`. A listed range must be a /22 to a /32, written without host bits, and clear of the never-connect list and loopback; IPv6 ranges wait for slice 3.7a. One bad entry refuses the whole list, which then opens nothing. `src/knight/ranges.py` reads the list, the harness writes it into the verified scope as `admin_ranges` (a harness field a scope file cannot set), and the gate checks each entry again before it uses one.
+7. **Outside the free ranges internal mode needs the owner's proof**, the same proof and strength rule as `letter` mode. The first ask judges the entry: an address entry outside the free ranges needs its proof. A name is judged at the address it resolves to: inside the free ranges it needs nothing, and outside them both the address and the name need the owner's proof.
+8. **Every change to the administrator's list is recorded** in the engagement's audit chain as `internal_ranges`, with the list, its hash and the hash of the record before it, and `knight doctor` shows the list in force.
+9. **The never-connect list applies in every mode.** Its nine rows are `addresses.NEVER_V4` without loopback, which the run loop refuses off the lab on its own terms. The gate refuses a target or a resolved address on any row, whatever the mode or proof, and `knight run` refuses a literal address on a row before any claim.
+10. **Counting.** A refused internal target outside the free ranges counts toward the injection pause, since a target could steer Knight toward one, unless no entry of the scope is free or proven: such a scope cannot have been steered, it was written that way. A never-connect refusal counts in every mode.
+
 ## Alternatives considered
 
 **Keep one tier.** Simplest, and an unsigned zone keeps opening exploit calls on the word of whoever answers DNS on the way.
 
 **Refuse weak proofs outright.** Safer, and it would stop many owners from being tested at all: most zones are unsigned, and some hosts can only serve a file. Recon and scan calls on a weak proof keep those engagements possible.
+
+**Let an internal approver open public targets.** The approver and ticket are text the operator writes; anything running as the operator could write them too. The owner's proof is the check a same user process cannot make up.
+
+**Accept administrator ranges of any size.** A /8 on the list would make internal mode as loose as before for that block; a /22 keeps the list to networks an administrator can name.
 
 **Treat SHA-1 zones as strong.** Most validators still accept RSASHA1 (RFC 8624 keeps validation of it), so Knight validates them too; it marks them so the owner learns why exploit calls are refused.
 
@@ -43,5 +57,7 @@ Under decision 0014 every owner's proof that held opened every class of call. A 
 - An owner with an unsigned zone or only a host file gets recon and scan. To open more, they sign the zone with a current algorithm, publish the record in a validated reverse zone, or serve the file from the address.
 - A proof written before this change has no strength and reads as the weakest, so a scope checked by an older harness opens only recon and scan until it is checked again.
 - Fixtures in the policy tests carry a strength wherever they meant a full proof.
+- An internal scope that named public targets on the operator's word is refused until the owner publishes a proof or the administrator lists the range. `knight authorize check` fails for an address entry outside the free ranges whose proof does not hold, notes a name entry whose proof does not hold without failing, since the name may resolve inside them, and names each free entry.
+- The administrator's list is only as strong as the file's ownership check: it stops a process running as the operator, and anyone with root can change it ([LIMITATIONS.md](../../LIMITATIONS.md)).
 
 ## Notes

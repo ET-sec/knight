@@ -51,6 +51,8 @@ checks_but_approval if {
 	in_window
 	autonomy_sound
 	replay_ok
+	not target_never_connect
+	not address_never_connect
 }
 
 # A call that a valid signed approval alone would let through: every other
@@ -264,10 +266,34 @@ nonempty(v) if {
 # (`attested`) holds only for an entry inside a private, loopback, link local
 # or carrier shared range, which no registry holds and the internet does not
 # route; a registry match on a public range is supporting evidence and never
-# proves it (OQ2). internal mode records a proof when present and never needs one.
-# A proof that holds opens the call's class only when its strength does
-# (proof_class_ok, below).
-owner_proven if auth.mode != "letter"
+# proves it (OQ2). A proof that holds opens the call's class only when its
+# strength does (proof_class_ok, below).
+#
+# internal mode reaches the private ranges and the administrator's list
+# (free_ranges, below) with no proof (decision 0030, OQ4). An address target
+# outside them needs a proof for an entry that covers it, as in letter mode.
+# A name is judged at the address it resolves to (address_owner_ok), so the
+# first ask, by name alone, passes here.
+owner_proven if auth.mode == "self_owned"
+
+owner_proven if {
+	auth.mode == "internal"
+	not is_ip(target)
+}
+
+owner_proven if {
+	auth.mode == "internal"
+	some e in data.scope.targets
+	matches(e)
+	free_entry(e)
+}
+
+owner_proven if {
+	auth.mode == "internal"
+	some e in data.scope.targets
+	matches(e)
+	entry_proven(e)
+}
 
 owner_proven if {
 	auth.mode == "letter"
@@ -350,7 +376,11 @@ proof_for(e) := p if {
 # alone, before resolution, has no address yet; the harness always asks again
 # with it before the tool starts. A proof that holds opens the call's class
 # only when its strength does, as for a scope entry.
-address_owner_ok if auth.mode != "letter"
+#
+# In internal mode an address inside the free ranges needs nothing. Any other
+# address needs the proof letter mode needs, and a name that resolved to it
+# needs its own proof too: a name's owner can point it anywhere.
+address_owner_ok if auth.mode == "self_owned"
 
 address_owner_ok if not "resolved_address" in object.keys(input)
 
@@ -359,6 +389,27 @@ address_owner_ok if {
 	p := address_proof(resolved_address)
 	address_proof_holds(p)
 	proof_class_ok(p)
+}
+
+address_owner_ok if {
+	auth.mode == "internal"
+	free_address(resolved_address)
+}
+
+address_owner_ok if {
+	auth.mode == "internal"
+	p := address_proof(resolved_address)
+	address_proof_holds(p)
+	proof_class_ok(p)
+	internal_name_proven
+}
+
+internal_name_proven if is_ip(target)
+
+internal_name_proven if {
+	some e in data.scope.targets
+	matches(e)
+	entry_proven(e)
 }
 
 address_proof_holds(p) if {
@@ -409,6 +460,85 @@ self_owned_target(t) if {
 }
 
 private_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
+
+# --- the ranges internal mode reaches with no proof (decision 0030, OQ4) -----
+
+# The private ranges, and the IPv4 ranges the administrator lists under
+# `[internal] ranges` in the root owned administrator's file. The harness
+# reads that file, records the list in the audit chain whenever it changes and
+# writes it under `authorization.admin_ranges`; a value the scope file held is
+# discarded first. An entry counts only when it is an IPv4 range written as
+# address/prefix, a /22 or smaller, and clear of the never-connect list and
+# loopback; anything else counts for nothing, so a bad entry can only take
+# calls away. IPv6 waits for slice 3.7a. src/knight/ranges.py reads the file
+# by the same rules and refuses it whole instead.
+admin_ranges := [r |
+	listed := object.get(auth, "admin_ranges", [])
+	is_array(listed)
+	some r in listed
+	admin_range_ok(r)
+]
+
+admin_range_ok(r) if {
+	is_string(r)
+	parts := split(r, "/")
+	count(parts) == 2
+	is_ipv4(parts[0])
+	regex.match(`^(2[2-9]|3[0-2])$`, parts[1])
+	net.cidr_is_valid(r)
+	not near_never_connect(r)
+}
+
+near_never_connect(r) if {
+	some n in never_connect_ranges
+	net.cidr_intersects(n, r)
+}
+
+near_never_connect(r) if net.cidr_intersects("127.0.0.0/8", r)
+
+free_ranges := array.concat(private_ranges, admin_ranges)
+
+# A scope entry wholly inside a free range.
+free_entry(e) if {
+	n := net_of(canonical(e))
+	some r in free_ranges
+	net.cidr_contains(r, n)
+}
+
+free_address(a) if {
+	is_ip(a)
+	some r in free_ranges
+	net.cidr_contains(r, a)
+	not never_connect_row(a)
+}
+
+# The addresses no target can be in any mode, an administrator's range
+# included: the harness's addresses.NEVER_V4 without loopback, in its order
+# (tests/test_ranges.py holds the two equal). The run loop refuses a loopback
+# target off the lab itself, and a self_owned scope reaches loopback. A
+# literal target in one is the target's doing, so its refusal counts toward
+# the injection pause. The rows never overlap, so an address sits in at most one.
+never_connect_ranges := [
+	"0.0.0.0/8",
+	"169.254.0.0/16",
+	"224.0.0.0/3",
+	"100.100.100.200/32",
+	"168.63.129.16/32", # gitleaks:allow
+	"192.168.65.0/24",
+	"192.31.196.0/24",
+	"192.175.48.0/24",
+	"192.88.99.0/24",
+]
+
+never_connect_row(a) := r if {
+	is_ip(a)
+	some r in never_connect_ranges
+	net.cidr_contains(r, a)
+}
+
+target_never_connect if never_connect_row(target)
+
+address_never_connect if never_connect_row(resolved_address)
 
 private_and_small(r) if {
 	net_of(r)
@@ -928,6 +1058,41 @@ default call_class_text := "of no class in the catalog"
 
 call_class_text := sprintf("%s class", [call_class])
 
+deny contains msg if {
+	auth.mode == "internal"
+	target_in_scope
+	not owner_proven
+	not target_never_connect
+	msg := sprintf("internal mode needs proof from the owner of %q, which is outside the private ranges and the administrator's list: %s", [input.target, owner_reason])
+}
+
+deny contains msg if {
+	not osint_call
+	auth.mode == "internal"
+	resolved_address
+	not address_owner_ok
+	not address_never_connect
+	msg := sprintf("internal mode needs the address %q, which is outside the private ranges and the administrator's list, proven by its owner: %s", [resolved_address, internal_address_reason])
+}
+
+internal_address_reason := sprintf("the name %q needs its owner's proof too: %s", [input.target, owner_reason]) if {
+	p := address_proof(resolved_address)
+	address_proof_holds(p)
+	proof_class_ok(p)
+} else := address_reason
+
+deny contains msg if {
+	not osint_call
+	r := never_connect_row(target)
+	msg := sprintf("target %q is in %s on the never-connect list, which no target can be; Knight does not connect to it", [input.target, r])
+}
+
+deny contains msg if {
+	not osint_call
+	r := never_connect_row(resolved_address)
+	msg := sprintf("resolved address %q of %q is in %s on the never-connect list, which no target can be; Knight does not connect to it", [resolved_address, input.target, r])
+}
+
 deny contains "internal mode needs an approver and a ticket" if {
 	auth.mode == "internal"
 	not internal_proof
@@ -1108,11 +1273,30 @@ run_wide if {
 	target_in_scope
 	not owner_proven
 	not some_entry_proven
+	not target_never_connect
 }
 
 some_entry_proven if {
 	some e in data.scope.targets
 	proof_holds_for(e, proof_for(e))
+}
+
+# In internal mode an entry inside the free ranges needs no proof, so a
+# refused public target counts unless the scope has no such entry either
+# (decision 0030). A name that resolved to an unproven public address
+# follows the same rule.
+some_entry_proven if {
+	auth.mode == "internal"
+	some e in data.scope.targets
+	free_entry(e)
+}
+
+run_wide if {
+	auth.mode == "internal"
+	resolved_address
+	not address_owner_ok
+	not address_never_connect
+	not some_entry_proven
 }
 
 # An address inside an attested range whose own proof does not hold (a

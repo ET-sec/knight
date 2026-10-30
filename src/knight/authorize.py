@@ -70,8 +70,10 @@ deleted record or file stops the run.
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
 held, and the gate refuses a `letter` mode target without one that holds.
-`internal` mode records a proof when the scope carries a token and never
-requires one. `self_owned` mode is unchanged.
+`internal` mode reaches the private ranges and the administrator's list
+(src/knight/ranges.py) with no proof, and needs the proof letter mode needs
+for any other address, a name's own proof included when it resolved there
+(decision 0030). `self_owned` mode is unchanged.
 
 Each run checks a target before its first call and keeps the answer for
 `recheck_minutes` (five by default, set in knight.toml), or until the
@@ -160,6 +162,7 @@ import dns.rcode
 import dns.rdatatype
 
 from knight import addresses, audit, container, credential, daemons, doh, failure, guard, lab, trust
+from knight import ranges as internal_ranges
 from knight.gate import repo_root
 
 # How long a run reuses an owner's answer before asking again, unless knight.toml sets recheck_minutes.
@@ -523,11 +526,11 @@ def holds(proof: dict[str, Any]) -> bool:
 def only_unknown(scope: dict[str, Any]) -> bool:
     """Whether the owner's proofs Prover.attach and attach_address wrote fail only because Knight could not check one.
 
-    True in letter mode when no domain proof for the call's target holds and every one of them is unknown, or when the
-    domain proofs hold and the address proof is unknown. A validated negative beside an unknown proof makes it False. run.execute reads it beside a gate refusal with that one reason, since the
+    True in letter mode, and in internal mode outside the free ranges, when no domain proof for the call's target holds
+    and every one of them is unknown, or when the domain proofs hold and the address proof is unknown. A validated negative beside an unknown proof makes it False. run.execute reads it beside a gate refusal with that one reason, since the
     gate refuses a letter mode target in scope whose proofs all fail with exactly one reason for it.
     """
-    if not Prover.required(scope):
+    if not Prover.wanted(scope):
         return False
     auth = scope["authorization"]
     domain = [p for p in (auth.get("domain_proofs") or {}).values() if isinstance(p, dict)]
@@ -586,6 +589,8 @@ class Prover:
         self._unknown: dict[tuple[str, str], dict[str, Any]] = {}
         # Keys whose proof_unknown entry could not be written; the next check that finds them unknown writes it.
         self._owed: set[tuple[str, str]] = set()
+        # engagement -> the hash of the administrator's list last recorded in its chain by this prover.
+        self._recorded_ranges: dict[str, str] = {}
 
     # --- what needs a proof
 
@@ -596,9 +601,34 @@ class Prover:
 
     @staticmethod
     def wanted(scope: dict[str, Any]) -> bool:
-        """Letter mode always; internal mode only when the scope carries a token."""
+        """Letter mode, and internal mode for an address outside the free ranges (decision 0030)."""
         auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
-        return auth.get("mode") == "letter" or (auth.get("mode") == "internal" and isinstance(auth.get("token"), str))
+        return auth.get("mode") in ("letter", "internal")
+
+    @staticmethod
+    def internal(scope: dict[str, Any]) -> bool:
+        auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
+        return auth.get("mode") == "internal"
+
+    def admin_ranges(self, scope: dict[str, Any]) -> list[str]:
+        """The administrator's list in force, recorded in the engagement's chain when it changed. Never raises.
+
+        A file that cannot be trusted or read, or a chain that cannot take the record, gives no list: internal mode
+        then reaches the private ranges only, and an address on the list needs its owner's proof.
+        """
+        engagement = str(scope.get("engagement", ""))
+        try:
+            listed = internal_ranges.admin_ranges()
+            digest = internal_ranges.sha256(listed)
+            with self._lock:
+                seen = self._recorded_ranges.get(engagement)
+            if seen != digest:
+                internal_ranges.record(engagement, listed)
+                with self._lock:
+                    self._recorded_ranges[engagement] = digest
+        except (internal_ranges.RangesError, audit.AuditError, OSError, UnicodeDecodeError, ValueError):
+            return []
+        return listed
 
     @staticmethod
     def entries_for(scope: dict[str, Any], target: Any) -> list[str]:
@@ -625,10 +655,19 @@ class Prover:
         # Only the harness writes these; a value from the file is never trusted.
         auth.pop("domain_proofs", None)
         auth.pop("address_proofs", None)
+        auth.pop("admin_ranges", None)
         if not self.wanted(scope):
             return out
+        entries = self.entries_for(scope, target)
+        if self.internal(scope):
+            admin = self.admin_ranges(scope)
+            auth["admin_ranges"] = admin
+            # A name is judged at the address it resolves to (attach_address), and an address under a free entry
+            # needs nothing.
+            if not isinstance(target, str) or not is_address(target) or any(internal_ranges.free_entry(e, admin) for e in entries):
+                entries = []
         proofs = {}
-        for entry in self.entries_for(scope, target):
+        for entry in entries:
             proofs[_canonical(entry)] = self.proof(scope, entry)
         auth["domain_proofs"] = proofs
         return out
@@ -646,9 +685,28 @@ class Prover:
         if not isinstance(auth, dict):
             return out
         auth.pop("address_proofs", None)
+        if self.internal(scope):
+            return self._internal_address(out, scope, address, host)
         if not self.required(scope):
             return out
         auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address, host)}
+        return out
+
+    def _internal_address(self, out: dict[str, Any], scope: dict[str, Any], address: str, host: Any) -> dict[str, Any]:
+        """internal mode's second ask: nothing for a free or never-connect address; otherwise the address's own proof,
+        and the proofs of the entries the name falls under, since a name's owner can point it anywhere (decision 0030)."""
+        auth = out["authorization"]
+        # Read again here, never taken from the scope handed in, so only this prover's reading reaches the gate.
+        admin = self.admin_ranges(scope)
+        auth["admin_ranges"] = admin
+        if internal_ranges.free_address(address, admin) or addresses.never_kind(address) is not None:
+            return out
+        auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address, host)}
+        if isinstance(host, str) and not is_address(host):
+            proofs = auth.get("domain_proofs") if isinstance(auth.get("domain_proofs"), dict) else {}
+            for entry in self.entries_for(scope, host):
+                proofs[_canonical(entry)] = self.proof(scope, entry)
+            auth["domain_proofs"] = proofs
         return out
 
     def address_proof(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:

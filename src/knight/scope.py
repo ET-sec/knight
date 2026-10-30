@@ -64,8 +64,8 @@ def load(path: Path) -> dict[str, Any]:
     return doc["scope"]
 
 
-# Fields only the harness writes: the signature check and the owner's proofs (authorize.py).
-HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs")
+# Fields only the harness writes: the signature check, the owner's proofs and the administrator's internal ranges (authorize.py).
+HARNESS_FIELDS = ("signature_verified", "domain_proofs", "address_proofs", "admin_ranges")
 
 
 def unverified(scope: dict[str, Any]) -> dict[str, Any]:

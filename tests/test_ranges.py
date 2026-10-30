@@ -1,0 +1,176 @@
+"""The ranges internal mode reaches with no owner's proof (src/knight/ranges.py, decision 0030, OQ4).
+
+The private ranges need no proof, and so do the IPv4 ranges the administrator
+lists under `[internal] ranges` in the root owned administrator's file, each a
+/22 or smaller and clear of the never-connect list. The list in force is
+written to the audit chain whenever it changes, and a value in the scope file
+is discarded. The administrator's file here is a test folder standing in for
+/etc/knight, owned by the test's user as root would own the real one.
+"""
+
+from __future__ import annotations
+
+import os
+
+import pytest
+from test_authorize import World, gate_list, letter, write_scope
+
+from knight import addresses, audit, decision, passkey, ranges, scope
+
+
+@pytest.fixture
+def admin(tmp_path, monkeypatch):
+    """An administrator's file this test may write, standing in for a root-owned one."""
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    path = folder / "knight.toml"
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    return path
+
+
+def listing(*entries: str) -> str:
+    return "[internal]\nranges = [" + ", ".join(f'"{e}"' for e in entries) + "]\n"
+
+
+def internal(targets=("app.example.test", "198.51.100.0/24"), **auth) -> dict:
+    sc = letter(targets=targets)
+    sc["authorization"] = {"mode": "internal", "approver": "a", "ticket": "t", **auth}
+    return sc
+
+
+def recorded(engagement: str = "eng-1") -> list[dict]:
+    return [e["data"] for e in audit.read(engagement) if e["kind"] == ranges.KIND] if audit.read_text(engagement) else []
+
+
+# --- the administrator's file ---------------------------------------------------
+
+
+def test_no_administrators_file_lists_nothing(admin):
+    assert ranges.admin_ranges() == []
+    admin.write_text('mode = "solo"\n')
+    assert ranges.admin_ranges() == []
+
+
+def test_the_administrators_list_is_read_in_its_one_spelling(admin):
+    admin.write_text('mode = "solo"\n' + listing("198.51.100.0/24", "203.0.113.128/25", "192.0.2.7/32"))
+    assert ranges.admin_ranges() == ["198.51.100.0/24", "203.0.113.128/25", "192.0.2.7/32"]
+    # The passkey settings still load beside it.
+    assert passkey.settings().mode == "solo"
+
+
+def test_only_a_root_owned_file_counts(admin, monkeypatch):
+    admin.write_text(listing("198.51.100.0/24"))
+    monkeypatch.setattr(passkey, "ROOT_UID", 0 if os.getuid() else 1)
+    with pytest.raises(ranges.RangesError, match="is not owned by root"):
+        ranges.admin_ranges()
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    admin.chmod(0o664)
+    with pytest.raises(ranges.RangesError, match="writable by its group or by everyone"):
+        ranges.admin_ranges()
+    admin.chmod(0o644)
+    admin.write_text("[internal\n")
+    with pytest.raises(ranges.RangesError, match="cannot read"):
+        ranges.admin_ranges()
+
+
+@pytest.mark.parametrize(("entry", "why"), [
+    ("10.20.0.0/21", "a /22 or smaller"),
+    ("0.0.0.0/0", "a /22 or smaller"),
+    ("2001:db8::/48", "IPv6 ranges wait for slice 3.7a"),
+    ("198.51.100.0", "an IPv4 range written as address/prefix"),
+    ("198.51.100.1/24", "has host bits set"),
+    ("not-a-range", "an IPv4 range written as address/prefix"),
+    ("169.254.169.0/24", "overlaps 169.254.0.0/16 on the never-connect list"),
+    ("168.63.128.0/22", "overlaps 168.63.129.16/32 on the never-connect list"),  # gitleaks:allow
+    ("127.0.0.0/24", "overlaps 127.0.0.0/8 on the never-connect list"),
+])
+def test_a_wide_ipv6_malformed_or_never_connect_entry_refuses_the_file(admin, entry, why):
+    admin.write_text(listing("192.0.2.0/24", entry))
+    with pytest.raises(ranges.RangesError, match=why):
+        ranges.admin_ranges()
+
+
+@pytest.mark.parametrize("text", ['[internal]\nranges = "198.51.100.0/24"\n', "[internal]\nranges = [24]\n", 'internal = "198.51.100.0/24"\n', '[internal]\nranges = []\nwiden = true\n'])
+def test_the_list_is_a_list_of_strings_in_its_own_table(admin, text):
+    admin.write_text(text)
+    with pytest.raises(ranges.RangesError):
+        ranges.admin_ranges()
+
+
+# --- what is free -------------------------------------------------------------------
+
+
+def test_free_entries_and_addresses_mirror_the_gate():
+    admin = ["198.51.100.0/24"]
+    for entry in ("10.20.0.0/24", "192.168.0.0/16", "fd00::/64", "198.51.100.0/25", "198.51.100.7", "10.0.0.5"):
+        assert ranges.free_entry(entry, admin), entry
+    for entry in ("203.0.113.0/24", "0.0.0.0/0", "198.51.100.0/23", "app.example.test", "100.64.0.0/10", "not an entry"):
+        assert not ranges.free_entry(entry, admin), entry
+    for address in ("10.0.0.5", "192.168.64.5", "fd00::5", "198.51.100.7", "::ffff:10.0.0.5"):
+        assert ranges.free_address(address, admin), address
+    # Docker Desktop's host network sits inside 192.168.0.0/16 and is on the never-connect list.
+    for address in ("192.168.65.5", "203.0.113.9", "100.64.0.1", "127.0.0.1", "app.example.test"):
+        assert not ranges.free_address(address, admin), address
+
+
+def test_the_gates_two_lists_equal_the_harness_lists():
+    assert gate_list("private_ranges") == [str(n) for n in ranges.FREE]
+    assert gate_list("never_connect_ranges") == [str(n) for n in ranges.NEVER]
+    # The gate's never-connect list is the harness's IPv4 rows without loopback, which the run loop refuses itself.
+    assert [str(n) for n in ranges.NEVER] == [str(n) for n, _ in addresses.NEVER_V4 if str(n) != "127.0.0.0/8"]
+
+
+# --- the scope file and the chain ------------------------------------------------------
+
+
+def test_a_value_in_the_scope_file_is_discarded(admin, tmp_path):
+    sc = internal(admin_ranges=["0.0.0.0/0"])
+    assert "admin_ranges" not in scope.unverified(sc)["authorization"]
+    path, pub = write_scope(tmp_path, sc)
+    assert "admin_ranges" not in scope.verify(path, pub)["authorization"]
+    # The harness writes the administrator's list in its place, here none.
+    assert World().prover().attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == []
+
+
+def test_the_list_in_force_is_recorded_once_per_change(admin):
+    prover = World().prover()
+    sc = internal()
+    # No list and no record yet: nothing to record.
+    prover.attach(sc, "198.51.100.7")
+    assert recorded() == []
+    admin.write_text(listing("198.51.100.0/24"))
+    for _ in range(3):
+        assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == ["198.51.100.0/24"]
+    first = ranges.sha256(["198.51.100.0/24"])
+    assert recorded() == [{"ranges": ["198.51.100.0/24"], "sha256": first, "path": str(admin), "previous": None}]
+    admin.write_text(listing())
+    assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == []
+    # A fresh prover reads the chain, so the same list is not written again.
+    World().prover().attach(sc, "198.51.100.7")
+    assert recorded()[1:] == [{"ranges": [], "sha256": ranges.sha256([]), "path": str(admin), "previous": first}]
+
+
+def test_a_list_that_cannot_be_read_or_recorded_opens_nothing(admin, monkeypatch):
+    admin.write_text(listing("198.51.100.0/24"))
+    admin.chmod(0o666)
+    assert World().prover().attach(internal(), "198.51.100.7")["authorization"]["admin_ranges"] == []
+    admin.chmod(0o644)
+
+    def broken(*args, **kwargs):
+        raise audit.AuditError("the chain is torn")
+
+    monkeypatch.setattr(audit, "append", broken)
+    # A name, so the first ask checks no proof that would write to the chain itself.
+    assert World().prover().attach(internal(), "app.example.test")["authorization"]["admin_ranges"] == []
+
+
+def test_the_list_is_never_written_outside_internal_mode(admin):
+    admin.write_text(listing("198.51.100.0/24"))
+    assert "admin_ranges" not in World().prover().attach(letter(), "app.example.test")["authorization"]
+    assert recorded() == []
+
+
+def test_a_changed_list_makes_a_plan_stale():
+    # A changed list changes what is authorized, so the kind is a fact a plan stands on.
+    assert ranges.KIND not in decision.NO_FACT

@@ -327,6 +327,25 @@ def test_doctor_fails_an_unbuilt_edition_with_the_refusal(home, monkeypatch, cap
     assert "not built" in out and "refuse:" not in out
 
 
+def test_the_internal_ranges_row_shows_the_administrators_list_and_its_hash(monkeypatch, tmp_path):
+    # Decision 0030: the list internal mode reaches with no owner's proof is shown with its digest, and a list Knight
+    # refuses is a warning naming why, since internal mode then reaches the private ranges alone.
+    from knight import passkey, ranges
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    monkeypatch.setattr(passkey, "admin_path", lambda: folder / "knight.toml")
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    row = doctor.internal_ranges()
+    assert row.status == doctor.OK and row.detail.startswith("none listed")
+    (folder / "knight.toml").write_text('[internal]\nranges = ["198.51.100.0/24"]\n')
+    row = doctor.internal_ranges()
+    assert row.status == doctor.OK and "198.51.100.0/24" in row.detail and ranges.sha256(["198.51.100.0/24"]) in row.detail
+    (folder / "knight.toml").write_text('[internal]\nranges = ["10.20.0.0/16"]\n')
+    row = doctor.internal_ranges()
+    assert row.status == doctor.WARN and "wider than a /22" in row.detail and "private ranges only" in row.detail
+
+
 def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
     for _, _, name in doctor.ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
@@ -450,12 +469,12 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
 # Each test below failed before its fix.
 
-MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours")
+MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "resolvers": "resolvers", "re_vm": "knight-re",
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re",
                   "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption"}
 
 
@@ -493,7 +512,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
@@ -519,7 +538,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
     assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
-                     "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
+                     "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 

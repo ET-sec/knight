@@ -500,11 +500,16 @@ def literal_refusal(call_target: str, target: str) -> tuple[str | None, bool]:
     `target` is the address in its one spelling and `call_target` as the call gave it. Off the lab the tool joins its
     guard's network namespace, so a loopback address there is the guard's own empty loopback. knight-egress carries
     IPv4 alone until slice 3.7, so any other IPv6 address is refused as untested in that family, which a run credential
-    does not count (decision 0023 item 5, owner decision 2).
+    does not count (decision 0023 item 5, owner decision 2). An IPv4 address on the never-connect list (a cloud
+    metadata address, link-local, Docker Desktop's host network and the rest of addresses.NEVER_V4) is refused here in
+    every mode, before any claim, and the gate refuses it too (decision 0030).
     """
     ip = ipaddress.ip_address(target)
     if ip.is_loopback:
         return f"{call_target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test", False
+    kind = addresses.never_kind(ip) if ip.version == 4 else None
+    if kind is not None:
+        return f"{call_target!r} is {kind}, which no target off the lab can be; Knight does not connect to it", False
     if ip.version == 6 and ip.is_unspecified:
         return f"{call_target!r} is the unspecified address, which no target can be", False
     if ip.version == 6:
@@ -1037,7 +1042,7 @@ def _execute(
             # the call's budget running out before its commit.
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
-        # A name's owner can point it anywhere, so in letter mode the address needs its owner's proof too.
+        # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:

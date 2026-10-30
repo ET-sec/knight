@@ -1,0 +1,156 @@
+"""The ranges internal mode reaches with no owner's proof (decision 0030, OQ4).
+
+internal mode reached any address on an approver and a ticket (07 AUTHZ-06).
+It now reaches two kinds of range with no proof from the owner:
+
+- the private ranges, RFC 1918 and fc00::/7 (`FREE`), the gate's
+  `private_ranges`;
+- the IPv4 ranges the administrator lists under `[internal] ranges` in the
+  administrator's file (passkey.admin_path, /etc/knight/knight.toml), which
+  must be owned by root and writable by no one else, as the passkey settings
+  there are. Each is written address/prefix, a /22 or smaller, with no host
+  bits, and clear of every never-connect row, loopback included. IPv6 ranges
+  wait for slice 3.7a. A bad entry refuses the whole file, so a typo never
+  widens what internal mode reaches.
+
+Any other address needs the proof letter mode needs. The harness writes the
+list under `authorization.admin_ranges` (scope.HARNESS_FIELDS, so a value in
+the scope file is discarded) and writes it to the engagement's audit chain
+each time it changes, so the chain shows what internal mode could reach.
+
+The never-connect list (`NEVER`) is addresses.NEVER_V4 without loopback, the
+gate's `never_connect_ranges`: the gate refuses it in every mode, and the run
+loop refuses a loopback target off the lab itself. tests/test_ranges.py holds
+each list equal to the gate's.
+
+The administrator's file stops an agent running as the operator's user from
+widening the list; it does not stop anyone with root (docs/LIMITATIONS.md).
+
+Acronyms: Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Request
+for Comments (RFC).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import Path
+from typing import Any
+
+from knight import addresses, audit, passkey
+
+# The private ranges, in the gate's order.
+FREE: tuple[addresses.Network, ...] = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+# The never-connect rows the gate refuses in every mode: the harness's IPv4 rows without loopback.
+NEVER: tuple[addresses.Network, ...] = tuple(n for n, kind in addresses.NEVER_V4 if kind != "loopback")
+# The widest range the administrator may list.
+ADMIN_MIN_PREFIX = 22
+# The audit entry that records the list in force.
+KIND = "internal_ranges"
+
+
+class RangesError(Exception):
+    """The administrator's list cannot be trusted or read; internal mode then reaches the private ranges only."""
+
+
+def parse(value: Any, where: str) -> str:
+    """One administrator's range in its one spelling, or RangesError saying what is wrong with it."""
+    if not isinstance(value, str) or "/" not in value:
+        raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix")
+    try:
+        net = ipaddress.ip_network(value, strict=False)
+    except ValueError as exc:
+        raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix") from exc
+    if net.version == 6:
+        raise RangesError(f"{where}: {value!r} is an IPv6 range; IPv6 ranges wait for slice 3.7a")
+    address, _, prefix = value.partition("/")
+    if str(ipaddress.ip_address(address)) != address or str(net.prefixlen) != prefix:
+        raise RangesError(f"{where}: {value!r} is not an IPv4 range written as address/prefix")
+    if net.prefixlen < ADMIN_MIN_PREFIX:
+        raise RangesError(f"{where}: {value} is wider than a /{ADMIN_MIN_PREFIX}; list a /{ADMIN_MIN_PREFIX} or smaller")
+    if net.network_address != ipaddress.ip_address(address):
+        raise RangesError(f"{where}: {value} has host bits set; write {net}")
+    for row, kind in addresses.NEVER_V4:
+        if net.overlaps(row):
+            raise RangesError(f"{where}: {value} overlaps {row} on the never-connect list ({kind}), which no target can be")
+    return str(net)
+
+
+def admin_ranges() -> list[str]:
+    """The administrator's list, [] when there is no file or it lists nothing. Raises RangesError when it cannot be trusted."""
+    path = passkey.admin_path()
+    try:
+        doc = passkey._read_toml(path)
+    except passkey.PasskeyError as exc:
+        raise RangesError(str(exc)) from exc
+    if doc is None:
+        return []
+    try:
+        why = passkey._admin_secure(path)
+    except OSError as exc:
+        raise RangesError(f"cannot read {path}: {exc}") from exc
+    if why:
+        raise RangesError(f"refusing the administrator's internal ranges: {why}")
+    if "internal" not in doc:
+        return []
+    table = doc["internal"]
+    if not isinstance(table, dict) or set(table) - {"ranges"}:
+        raise RangesError(f"{path}: [internal] takes only a ranges list")
+    listed = table.get("ranges", [])
+    if not isinstance(listed, list):
+        raise RangesError(f"{path}: [internal] ranges is a list of IPv4 ranges")
+    return [parse(value, f"{path}: [internal] ranges") for value in listed]
+
+
+def _within(net: addresses.Network, admin: list[str]) -> bool:
+    for text in [*map(str, FREE), *admin]:
+        free = ipaddress.ip_network(text)
+        if free.version == net.version and net.subnet_of(free):  # type: ignore[arg-type]
+            return True
+    return False
+
+
+def free_entry(entry: Any, admin: list[str]) -> bool:
+    """Whether a scope entry lies wholly inside the private ranges or the administrator's list, as the gate's free_entry reads it."""
+    if not isinstance(entry, str):
+        return False
+    try:
+        net = ipaddress.ip_network(addresses.canonical(entry.lower().rstrip(".")), strict=False)
+    except (ValueError, addresses.AddressError):
+        return False
+    return _within(net, admin)
+
+
+def free_address(address: Any, admin: list[str]) -> bool:
+    """Whether internal mode reaches an address with no proof: inside a free range and on no never-connect row."""
+    if not isinstance(address, str):
+        return False
+    try:
+        ip = ipaddress.ip_address(addresses.canonical(address))
+    except (ValueError, addresses.AddressError):
+        return False
+    if addresses.never_kind(ip) is not None:
+        return False
+    return _within(ipaddress.ip_network(ip), admin)
+
+
+def sha256(listed: list[str]) -> str:
+    return passkey.digest_json(listed)
+
+
+def record(engagement: str, listed: list[str], path: Path | None = None) -> None:
+    """Write the list in force into the engagement's chain when it differs from the last one recorded.
+
+    An empty list is written only once a list was recorded, so an engagement that never had one gets no entry.
+    Raises audit.AuditError when the chain cannot be read or written.
+    """
+    text = audit.read_text(engagement)
+    if not listed and (text is None or f'"{KIND}"' not in text):
+        return
+    digest = sha256(listed)
+    # An unterminated last line was never an entry, as passkey.record_policy reads it.
+    entries = audit.verified_entries(audit.whole_lines(text)[0]) if text else []
+    last = next((e for e in reversed(entries) if e["kind"] == KIND), None)
+    if last is not None and last["data"].get("sha256") == digest:
+        return
+    where = path if path is not None else passkey.admin_path()
+    audit.append(engagement, KIND, {"ranges": listed, "sha256": digest, "path": str(where), "previous": last["data"].get("sha256") if last else None})

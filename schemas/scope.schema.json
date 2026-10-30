@@ -313,7 +313,12 @@
         },
         "address_proofs": {
           "type": "object",
-          "description": "Set by the harness for the address a letter mode call will reach: whether it sits in an attested private range or has the owner's proof tied to it, with the proof's strength, by which the gate opens call classes (decision 0030). Leave it out of scope files; a value written here is discarded."
+          "description": "Set by the harness for the address a letter mode call will reach, and an internal mode call outside the private ranges and the administrator's list: whether it sits in an attested private range or has the owner's proof tied to it, with the proof's strength, by which the gate opens call classes (decision 0030). Leave it out of scope files; a value written here is discarded."
+        },
+        "admin_ranges": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Set by the harness in internal mode: the IPv4 ranges the administrator lists under [internal] ranges in the root owned administrator's file, which internal mode reaches with no owner's proof (decision 0030). Leave it out of scope files; a value written here is discarded."
         },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
         "token": {

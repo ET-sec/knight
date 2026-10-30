@@ -89,9 +89,14 @@ mode = "solo"
 [passkeys]
 required = true
 approvers = ["credential-id-1", "credential-id-2"]   # only these passkeys may approve or sign scopes
+
+[internal]
+ranges = ["198.51.100.0/24"]   # internal mode reaches these with no owner's proof, beside the private ranges
 ```
 
 In solo mode the administrator's file sets a floor the operator may only tighten: `required` and `device_bound` from either file apply, and `approvers` is read from the administrator's file alone. The enterprise rules (required on every scope, device-bound only, `allow_synced` and `allow_key_file` to relax them, and an administrator's file the operator's file cannot override) are designed and tested through the settings object, and apply to no install until enterprise is built.
+
+The `[internal] ranges` list names the IPv4 ranges, each a /22 or smaller, that `internal` mode reaches with no owner's proof beside the private ranges ([scope.md](scope.md#the-owners-proof), [decision 0030](decisions/0030-authority-and-policy.md#internal-mode-and-the-never-connect-list)). It is read from the administrator's file alone, under the same ownership check. A range wider than a /22, one written with host bits set, one that overlaps the never-connect list or loopback, and any IPv6 range are refused, and so is the whole list with them: internal mode then reaches the private ranges only, and `knight doctor` warns with the reason. The list in force and its hash are recorded in the engagement's audit chain (`internal_ranges`) the first time and whenever they change, and `knight doctor` shows them on its internal ranges row.
 
 Every `knight scope verify` and every approval spend records the settings in force in the engagement's audit chain when passkeys are in play: `passkey_policy` the first time, and `passkey_policy_changed`, with the hash of the previous record, whenever they differ from the last one recorded.
 

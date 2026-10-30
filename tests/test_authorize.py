@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -392,21 +393,85 @@ def test_a_signed_scope_never_carries_the_files_proofs(tmp_path):
     assert "domain_proofs" not in scope.verify(path, pub)["authorization"]
 
 
-def test_self_owned_and_tokenless_internal_scopes_get_no_proofs():
+def test_self_owned_scopes_get_no_proofs():
     world = World()
     owned = {**letter(), "authorization": {"mode": "self_owned", "owner_statement": "mine", "domain_proofs": {"x": {"verified": True}}}}
     assert "domain_proofs" not in world.prover().attach(owned, "app.example.test")["authorization"]
-    internal = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t"}}
-    assert "domain_proofs" not in world.prover().attach(internal, "app.example.test")["authorization"]
     assert world.queries() == 0
     assert world.prover().attach({"targets": []}, "x") == {"targets": []}
 
 
-def test_internal_mode_with_a_token_checks_and_records_but_never_requires():
-    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", "token": LABEL}}
+@pytest.fixture
+def admin_file(tmp_path, monkeypatch):
+    """An administrator's file this test may write, standing in for the root-owned /etc/knight/knight.toml."""
+    from knight import passkey
+
+    folder = tmp_path / "etc-knight"
+    folder.mkdir(mode=0o755)
+    path = folder / "knight.toml"
+    monkeypatch.setattr(passkey, "admin_path", lambda: path)
+    monkeypatch.setattr(passkey, "ROOT_UID", os.getuid())
+    return path
+
+
+def internal_scope(targets=("app.example.test", "10.20.0.0/24", "203.0.113.0/24"), **auth) -> dict:
+    return {**letter(targets=targets), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", **auth}}
+
+
+def test_internal_mode_asks_for_proofs_only_outside_the_free_ranges():
+    # Internal mode needed no proof anywhere (decision 0014, owner decision 1); now an address outside the private
+    # ranges and the administrator's list needs the one letter mode needs (decision 0030, OQ4). A name is judged at
+    # the address it resolves to, so the first ask checks nothing for it.
+    sc = internal_scope(token=LABEL)
     world = World({rec("app.example.test"): [value(sc)]})
-    assert proofs_for(world, sc)["app.example.test"]["verified"]
-    assert not authorize.Prover.required(sc) and authorize.Prover.wanted(sc)
+    prover = world.prover()
+    assert prover.attach(sc, "10.20.0.5")["authorization"]["domain_proofs"] == {}
+    assert prover.attach(sc, "app.example.test")["authorization"]["domain_proofs"] == {}
+    assert prover.attach_address(prover.attach(sc, "app.example.test"), "10.20.0.5", host="app.example.test")["authorization"].get("address_proofs") is None
+    assert world.queries() == 0
+    # A public literal target needs its entry's proof at the first ask.
+    public = prover.attach(sc, "203.0.113.5")["authorization"]["domain_proofs"]
+    assert list(public) == ["203.0.113.0/24"] and not authorize.holds(public["203.0.113.0/24"])
+    # A name that resolves publicly needs the name's proof and the address's own at the second.
+    checked = prover.attach_address(prover.attach(sc, "app.example.test"), ADDR, host="app.example.test")["authorization"]
+    assert checked["domain_proofs"]["app.example.test"]["verified"] is True
+    assert not authorize.holds(checked["address_proofs"][ADDR])
+    assert authorize.Prover.wanted(sc) and authorize.Prover.wanted(internal_scope()) and not authorize.Prover.required(sc)
+
+
+def test_a_never_connect_address_asks_for_no_proof():
+    # The gate refuses it in every mode, so nothing is looked up for it.
+    world = World()
+    checked = world.prover().attach_address(internal_scope(token=LABEL), "169.254.169.254", host="app.example.test")["authorization"]
+    assert "address_proofs" not in checked and world.queries() == 0
+
+
+@needs_opa
+def test_an_internal_public_target_needs_the_owners_proof(tmp_path, monkeypatch, admin_file):
+    # 07 AUTHZ-06: an internal scope reached any public address on an approver and a ticket. The two asks the run loop
+    # makes (run.execute: attach, then attach_address with the address it will connect to) now refuse 203.0.113.5 with
+    # no proof, and let it through on a proof in its reverse zone or the administrator's list.
+    sc = internal_scope(targets=("203.0.113.0/24",), token=LABEL)
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    call = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": ADDR, "inputs": {"port_profile": "top100"}}
+
+    def asks(world: World) -> tuple[gate.Decision, gate.Decision]:
+        on_the_clock(monkeypatch, lambda: world.clock[0])
+        prover = world.prover()
+        first = prover.attach(verified, ADDR)
+        return gate.ask(call, first), gate.ask({**call, "resolved_address": ADDR}, prover.attach_address(first, ADDR, host=ADDR))
+
+    first, second = asks(reverse_world())
+    assert not first.allow and not second.allow
+    assert first.reasons[0].startswith(f'internal mode needs proof from the owner of "{ADDR}", which is outside the private ranges and the administrator\'s list: ')
+    assert first.run_wide
+    first, second = asks(reverse_world({rec(ZONE24): [value(sc)]}))
+    assert first.allow and second.allow, (first.reasons, second.reasons)
+    admin_file.write_text('[internal]\nranges = ["203.0.113.0/24"]\n')
+    first, second = asks(reverse_world())
+    assert first.allow and second.allow, (first.reasons, second.reasons)
+    assert [e["data"]["ranges"] for e in audit.read("eng-1") if e["kind"] == "internal_ranges"] == [["203.0.113.0/24"]]
 
 
 def test_only_the_entries_a_target_falls_under_are_checked():
@@ -1914,19 +1979,34 @@ def test_cli_check_fails_when_a_letter_target_has_no_proof(tmp_path, capsys, wor
 
 
 def test_cli_check_in_a_mode_that_needs_no_proof(tmp_path, capsys, world_cli):
-    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t"}}
+    sc = {**letter(targets=("10.20.0.0/24",)), "authorization": {"mode": "self_owned", "owner_statement": "mine", "owned": [{"range": "10.20.0.0/24", "statement": "home lab"}]}}
     path, pub = write_scope(tmp_path, sc)
     world_cli(World())
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
     assert "needs no proof from the owner" in capsys.readouterr().out
 
 
-def test_cli_check_in_internal_mode_reports_but_never_fails(tmp_path, capsys, world_cli):
-    sc = {**letter(), "authorization": {"mode": "internal", "approver": "a", "ticket": "t", "token": LABEL}}
+def test_cli_check_in_internal_mode_fails_only_for_an_unproven_public_entry(tmp_path, capsys, world_cli, admin_file):
+    # It never failed in internal mode; a public entry outside the administrator's list now needs the owner's proof.
+    sc = internal_scope(token=LABEL)
     path, pub = write_scope(tmp_path, sc)
     world_cli(World())
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
+    out = capsys.readouterr().out
+    assert "10.20.0.0/24: inside the private ranges, which internal mode reaches with no proof" in out
+    assert "203.0.113.0/24: NOT accepted (attested): no owner's record in the reverse DNS zone" in out
+    assert "app.example.test: NOT accepted (dns)" in out
+    assert "needed only when it resolves outside the private ranges and the administrator's list" in out
+    # A name alone never fails the check: it is judged at the address it resolves to.
+    (tmp_path / "names").mkdir()
+    path, pub = write_scope(tmp_path / "names", internal_scope(targets=("app.example.test", "10.20.0.0/24"), token=LABEL))
     assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
-    assert "NOT accepted" in capsys.readouterr().out
+    # The administrator's list counts as free.
+    admin_file.write_text('[internal]\nranges = ["203.0.113.0/24"]\n')
+    (tmp_path / "listed").mkdir()
+    path, pub = write_scope(tmp_path / "listed", internal_scope(targets=("203.0.113.0/24",)))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    assert "203.0.113.0/24: on the administrator's list, which internal mode reaches with no proof" in capsys.readouterr().out
 
 
 # --- end to end through the run loop and the real gate ------------------------------------

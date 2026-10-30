@@ -863,9 +863,11 @@ def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_pa
     import test_authorize as ta
     from knight import authorize
 
-    world = ta.World({ta.rec("lab.test"): [ta.value(ta.letter())]}, extra_zones=(ta.LAB,))
+    # Letter mode, whose proofs every call needs: internal mode checks none for the lab's private addresses (decision 0030).
+    auth = {**ta.lab_letter()["authorization"], "token": ta.LABEL}
+    sc = {**yaml.safe_load(EXAMPLE.read_text())["scope"], "authorization": auth}
+    world = ta.World({ta.rec("lab.test"): [ta.value(sc)]}, extra_zones=(ta.LAB,))
     monkeypatch.setattr(authorize, "Prover", functools.partial(authorize.Prover, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[ta.R1, ta.R2], anchors=world.h.anchors()))
-    auth = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "token": ta.LABEL}
     path, doc, calls = planned(tmp_path, keys, capsys, authorization=auth)
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons

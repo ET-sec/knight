@@ -27,8 +27,7 @@ from pathlib import Path, PurePosixPath
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
-from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, scope, tools, trust
-from knight import anchor as anchor_file
+from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, tools, trust
 from knight import opa as installed_opa
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
@@ -60,6 +59,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "anchor", "anchor"),
     (MACHINE, "disk encryption", "disk_encryption"),
     (MACHINE, "passkeys", "passkeys"),
+    (MACHINE, "internal ranges", "internal_ranges"),
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
     (RE, "re runtimes", "re_runtimes"),
@@ -470,6 +470,17 @@ def passkeys() -> Check:
         # Admin mode (decision B10) is the one reason an anchored host takes approvals with no passkey: name it.
         return Check("passkeys", OK, f"none enrolled ({current.mode} mode); this host's anchor has admin mode on, which waives the passkey every approval and plan batch would otherwise need; knight approver add sets one up, and nothing about you leaves this machine")
     return Check("passkeys", OK, f"none enrolled ({current.mode} mode); optional until a root-owned anchor is installed, and then every approval and plan batch needs one unless the anchor's admin mode is on; knight approver add sets one up, and nothing about you leaves this machine")
+
+
+def internal_ranges() -> Check:
+    """The administrator's list internal mode reaches with no owner's proof (decision 0030), or why it counts for nothing."""
+    try:
+        listed = ranges.admin_ranges()
+    except ranges.RangesError as exc:
+        return Check("internal ranges", WARN, f"{exc}; internal mode reaches the private ranges only")
+    if not listed:
+        return Check("internal ranges", OK, "none listed; internal mode reaches the private ranges alone with no owner's proof")
+    return Check("internal ranges", OK, f"{', '.join(listed)} from {passkey.admin_path()}, sha256 {ranges.sha256(listed)}")
 
 
 def _re_instance() -> tuple[dict | None, Check | None]:

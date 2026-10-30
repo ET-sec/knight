@@ -109,7 +109,16 @@ test_address_proofs_that_are_not_an_object_denied if {
 	not gate.allow with input as to_address("198.51.100.8") with data.scope as with_address_proofs(["198.51.100.8"]) with time.now_ns as g.noon
 }
 
-test_address_proofs_are_read_only_in_letter_mode if {
-	s := object.union(object.remove(g.scope, ["authorization"]), {"targets": covering, "authorization": {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}})
-	gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+# Internal mode read no address proof and reached any address (decision 0014). A public address now needs the proof
+# letter mode needs, and the name behind it its own (decision 0030).
+test_internal_mode_reads_address_proofs_outside_the_private_ranges if {
+	internal := {"signature_verified": true, "mode": "internal", "approver": "ciso", "ticket": "SEC-1"}
+	s := object.union(object.remove(g.scope, ["authorization"]), {"targets": covering, "authorization": internal})
+	not gate.allow with input as to_address("198.51.100.8") with data.scope as s with time.now_ns as g.noon
+	proven := object.union(s, {"authorization": object.union(internal, {
+		"domain_proofs": {"juice-shop": {"verified": true, "strength": "validated"}},
+		"address_proofs": {"198.51.100.8": {"verified": true, "bound": "address", "strength": "address_bound"}},
+	})})
+	gate.allow with input as to_address("198.51.100.8") with data.scope as proven with time.now_ns as g.noon
+	gate.allow with input as to_address("10.20.0.5") with data.scope as s with time.now_ns as g.noon
 }

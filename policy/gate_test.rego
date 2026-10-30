@@ -748,16 +748,23 @@ test_a_private_answer_inside_a_covering_scope_entry_passes if {
 	lab := object.union(with_auth(internal_auth), {"targets": ["juice-shop.lab.test", "10.20.0.0/24"]})
 	allowed_with(object.union(resolved("192.168.1.10"), {"target": "juice-shop.lab.test"}), lab)
 	allowed_with(object.union(resolved("10.20.0.5"), {"target": "10.20.0.5"}), with_auth(internal_auth))
-	# Public answers and IPv6 answers are not screened here.
-	allowed_with(resolved("9.9.9.9"), with_auth(internal_auth))
+	# Public answers and IPv6 answers are not screened here. A public answer needs its owner's proof instead
+	# (decision 0030), and fd00::5 is inside the private ranges internal mode reaches with no proof.
+	reasons_with(resolved("9.9.9.9"), with_auth(internal_auth)) == {"internal mode needs the address \"9.9.9.9\", which is outside the private ranges and the administrator's list, proven by its owner: Knight has not checked it"}
 	allowed_with(resolved("fd00::5"), with_auth(internal_auth))
 }
+
+# Beside the screen, a never-connect answer is refused in every mode, and any other answer outside the private
+# ranges needs its owner's proof in internal mode (decision 0030).
+also_msg(a) := sprintf("resolved address %q of \"juice-shop\" is in %s on the never-connect list, which no target can be; Knight does not connect to it", [a, row]) if {
+	row := {"169.254.169.254": "169.254.0.0/16", "0.1.2.3": "0.0.0.0/8"}[a]
+} else := sprintf("internal mode needs the address %q, which is outside the private ranges and the administrator's list, proven by its owner: Knight has not checked it", [a])
 
 test_a_special_block_answer_is_refused if {
 	every a in ["100.64.0.1", "169.254.169.254", "198.18.0.1", "0.1.2.3"] {
 		row := {"100.64.0.1": "100.64.0.0/10", "169.254.169.254": "169.254.0.0/16", "198.18.0.1": "198.18.0.0/15", "0.1.2.3": "0.0.0.0/8"}[a]
 		not allowed_with(resolved(a), with_auth(internal_auth))
-		reasons_with(resolved(a), with_auth(internal_auth)) == {special_msg(a, row)}
+		reasons_with(resolved(a), with_auth(internal_auth)) == {special_msg(a, row), also_msg(a)}
 	}
 	# 203.0.113.10 is proven in letter mode; the documentation block still needs a target inside it.
 	not allowed(resolved("203.0.113.10"))

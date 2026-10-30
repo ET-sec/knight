@@ -36,7 +36,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, anchor, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, reconcile, records, report, run, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -622,16 +622,26 @@ def _authorize_check(args: argparse.Namespace) -> int:
 
     verified = scope.verify(Path(args.scope), Path(args.pub))
     prover = authorize.Prover(Path(args.scope))
-    required = prover.required(verified)
     if not prover.wanted(verified):
         print(f"authorization mode {t((verified.get('authorization') or {}).get('mode'))} needs no proof from the owner")
         return 0
+    # internal mode reaches the private ranges and the administrator's list with no proof, and judges a name at the
+    # address it resolves to, so only an address entry outside them fails the check (decision 0030).
+    internal = prover.internal(verified)
+    admin = prover.admin_ranges(verified) if internal else []
     failed = 0
     for entry in verified.get("targets") or []:
+        if internal and isinstance(entry, str) and ranges.free_entry(entry, admin):
+            where = "inside the private ranges" if ranges.free_entry(entry, []) else "on the administrator's list"
+            print(f"{t(entry)}: {where}, which internal mode reaches with no proof")
+            continue
         p = prover.proof(verified, entry, fresh=True)
         if not authorize.holds(p):
-            failed += 1
+            named = internal and not authorize.is_address(entry)
+            failed += 0 if named else 1
             print(f"{t(entry)}: NOT accepted ({t(p['method'])}): {t(p.get('reason'))}")
+            if named:
+                print("  needed only when it resolves outside the private ranges and the administrator's list")
         elif p["method"] == "attested":
             # Only a private, loopback, link local or carrier shared range holds on an attestation; no registry holds it.
             print(f"{t(entry)}: attested by a person, which stands alone for this range (registry {t(p.get('registry'))})")
@@ -653,7 +663,7 @@ def _authorize_check(args: argparse.Namespace) -> int:
                 print(f"  no security.txt ({t(contact.get('reason'))}); recorded, not refused")
     print("\nSend this through the owner's published contact and record the reply in the engagement worksheet. Knight sends nothing:")
     print(f"  {t(authorize.confirmation(verified))}")
-    return 2 if required and failed else 0
+    return 2 if failed else 0
 
 
 def _halt(args: argparse.Namespace) -> int:
