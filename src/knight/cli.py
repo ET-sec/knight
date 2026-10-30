@@ -22,6 +22,7 @@ run`, `knight verify` and `knight osint run` start a container.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -86,6 +87,82 @@ def _anchor_check(args: argparse.Namespace) -> int:
 
 def _anchor_fingerprint(args: argparse.Namespace) -> int:
     print(anchor.fingerprint_file(Path(args.pub)))
+    return 0
+
+
+def _at_a_terminal() -> bool:
+    """Whether a person may be reading: both standard input and standard output are a terminal."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str, Path]]:
+    """Each passkey the scopes list, once, with its model identifier and the scope that names it first.
+
+    The scopes are read and not verified: `knight approver add` on an anchored host leaves a new passkey in an
+    unsigned scope, and the owner checks each passkey by its name and credential ID in the table.
+    """
+    found: dict[str, tuple[anchor.Approver, str, Path]] = {}
+    for where in paths_given:
+        for n, entry in enumerate(passkey.approvers(scope.load(where)), 1):
+            if not isinstance(entry, dict):
+                raise anchor.AnchorError(f"{where}: approvers entry {n} is not a mapping")
+            attestation = entry.get("attestation")
+            fields = {
+                "credential_id": entry.get("credential_id"),
+                "name": entry.get("name"),
+                "key_sha256": hashlib.sha256(passkey.unb64url(entry.get("public_key"), "approver public key")).hexdigest(),
+                "alg": entry.get("alg"),
+                "synced": entry.get("synced"),
+                "attestation": attestation.get("format") if isinstance(attestation, dict) else None,
+            }
+            one = anchor.approver(where, n, fields)
+            seen = found.get(one.credential_id)
+            if seen is not None and seen[0] != one:
+                raise anchor.AnchorError(f"credential ID {one.credential_id[:12]} is listed in {seen[2]} and in {where} with different "
+                                         "keys or fields; one passkey has one key, so check which scope was changed")
+            found.setdefault(one.credential_id, (one, str(entry.get("aaguid") or "unknown"), where))
+    return list(found.values())
+
+
+def _anchor_init(args: argparse.Namespace) -> int:
+    # Prints text only: the owner runs the command it prints, in a terminal of their own. This function and the
+    # anchor module start no program (tests/test_anchor.py), and it reads public keys only, never a private key.
+    if os.name == "nt":  # pragma: no cover - Windows runs are manual
+        raise anchor.AnchorError("Windows cannot show that root owns a file, so Knight installs no anchor there")
+    if not args.print_only and not _at_a_terminal():
+        raise anchor.AnchorError("knight anchor init prints the install command only to a terminal: run it yourself in a terminal "
+                                 "of your own, read the table, then paste the command. --print-only skips this check, for CI")
+    keys = [(anchor.fingerprint_file(Path(args.pub)), args.pub)]
+    if args.also_key:
+        keys.append((anchor.fingerprint_file(Path(args.also_key)), args.also_key))
+    listed = _scope_approvers([Path(s) for s in args.scope])
+    state = Path(os.path.abspath(args.state if args.state else paths.home()))
+    group = args.group or anchor.default_group()
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=state, operator_keys=tuple(k for k, _ in keys),
+                          approvers=tuple(a for a, _, _ in listed), admin=args.admin)
+    text = anchor.render(found)
+    command = anchor.install_command(text, group=group)
+    mark = "# " if args.print_only else ""
+    lines = []
+    if args.print_only:
+        lines.append("knight anchor init --print-only: printed without the terminal check, for CI; the lines starting with # are the table")
+    lines.append(f"What the anchor at {anchor.REAL_PATH} will pin, owned by root:{group}, mode 0644:")
+    for fp, source in keys:
+        lines.append(f"  operator key       {fp}  from {t(source)}")
+    lines.append(f"  state folder       {t(state)}")
+    lines.append(f"  admin mode         {'on, admin = true' if args.admin else 'off, admin = false'}")
+    for a, model, where in listed:
+        lines.append(f"  approver           {t(a.name)}  credential ID {t(a.credential_id[:12])}  model {t(model)}  "
+                     f"{'synced' if a.synced else 'device-bound'}  attestation {t(a.attestation)}  from {t(where)}")
+    if not listed:
+        lines.append("  approvers          none; name a scope that lists your passkeys with --scope to pin them")
+    lines.append("Check the key fingerprint against the one knight scope keygen printed when you made the key, and each passkey's")
+    lines.append("name and credential ID against your own. Then paste the command below into your own terminal; sudo asks for your password once.")
+    if args.admin:
+        lines.append("To turn admin mode off later, run knight anchor init again without --admin and install what it prints.")
+    print("\n".join(mark + line for line in lines))
+    print()
+    print(command, end="")
     return 0
 
 
@@ -1141,7 +1218,7 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("--change-approvers", action="store_true", help="confirm that this scope adds or removes pinned passkey approvers")
     sign.set_defaults(func=_sign)
 
-    anchor_cmd = sub.add_parser("anchor", help=f"read the root-owned anchor, {anchor.REAL_PATH}, which Knight never writes")
+    anchor_cmd = sub.add_parser("anchor", help=f"read the root-owned anchor, {anchor.REAL_PATH}, which Knight never writes, or print the command that installs one")
     anchor_sub = anchor_cmd.add_subparsers(dest="action", required=True)
     anchor_sub.add_parser("show", help="print what the installed anchor pins; exit 1 when none is installed").set_defaults(func=_anchor_show)
     anchor_sub.add_parser("check", help="compare the installed anchor with this machine: the state folder it pins and the Knight home; "
@@ -1149,6 +1226,17 @@ def build_parser() -> argparse.ArgumentParser:
     anchor_fp = anchor_sub.add_parser("fingerprint", help="print an operator public key's fingerprint, the form the anchor pins it in")
     anchor_fp.add_argument("--pub", required=True, help="the operator's public key")
     anchor_fp.set_defaults(func=_anchor_fingerprint)
+    init = anchor_sub.add_parser("init", help="print what an anchor would pin and the one sudo command that installs it; "
+                                 "runs nothing, and prints the command only to a terminal")
+    init.add_argument("--pub", required=True, help="the operator's public key; the private key is never read")
+    init.add_argument("--also-key", help="a second operator public key, pinned beside --pub while a key is rotated")
+    init.add_argument("--scope", action="append", default=[], help="a scope whose passkey approvers the anchor pins; repeat for more scopes")
+    init.add_argument("--state", help="the folder that holds Knight's state (default: this machine's Knight home)")
+    init.add_argument("--group", help=f"the group the installed file carries (default: {anchor.default_group()} here)")
+    init.add_argument("--admin", action="store_true", help="write admin = true, the owner's admin mode, into the anchor; "
+                      "to turn it off, run anchor init again without --admin and install what it prints")
+    init.add_argument("--print-only", action="store_true", help="print without checking for a terminal, for CI; the table lines become shell comments")
+    init.set_defaults(func=_anchor_init)
 
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
     approver_sub = approver_cmd.add_subparsers(dest="action", required=True)

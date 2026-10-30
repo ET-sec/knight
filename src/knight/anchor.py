@@ -6,6 +6,15 @@ that holds Knight's state, the attestation roots, the hashes of data files and o
 owner's admin mode is on (`admin`, decision B10 of the 3B plan). In this version `knight anchor show`, `knight
 anchor check` and `knight doctor` read it; no other command acts on what it pins yet.
 
+The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
+command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
+command carries the file inside it, byte for byte, so root installs exactly the text the owner read and nothing a
+user could change in between. It names every program by its absolute path, makes the file under a temporary name and
+moves it into place, so Knight never reads half a file, and ends with `sudo -k`, so the password's grace period ends
+with it. Admin mode is on only when the owner asks `knight anchor init --admin`; turning it off is the same install
+without the flag. It is never read from an environment variable or from the operator's own settings file. This
+module starts no program: tests/test_anchor.py holds it to that.
+
 The root check. The anchor is trusted only when it is a regular file, not a symbolic link, owned by root and
 writable by no group and no one else, and when every folder above it, by its real path up to /, is owned by root
 and writable by no group and no one else. A user who owned any folder on that path could rename the root-owned
@@ -29,9 +38,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import stat
+import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -161,7 +172,8 @@ def _operator(where: Path, table: object) -> tuple[str, ...]:
     return tuple(keys)
 
 
-def _approver(where: Path, n: int, entry: object) -> Approver:
+def approver(where: Path, n: int, entry: object) -> Approver:
+    """Approver `n` of the list read from `where`, checked as the anchor's reader checks it; AnchorError otherwise."""
     at = f"{where}: approvers entry {n}"
     if not isinstance(entry, dict) or set(entry) != APPROVER_KEYS:
         raise AnchorError(f"{at} takes exactly {', '.join(sorted(APPROVER_KEYS))}")
@@ -184,7 +196,7 @@ def _approver(where: Path, n: int, entry: object) -> Approver:
 def _approvers(where: Path, value: object) -> tuple[Approver, ...]:
     if not isinstance(value, list):
         raise AnchorError(f"{where}: approvers is a list of [[approvers]] tables")
-    found = tuple(_approver(where, n, entry) for n, entry in enumerate(value, 1))
+    found = tuple(approver(where, n, entry) for n, entry in enumerate(value, 1))
     seen: set[str] = set()
     for a in found:
         if a.credential_id in seen:
@@ -289,3 +301,107 @@ def fingerprint_file(path: Path) -> str:
     if not isinstance(key, Ed25519PublicKey):
         raise AnchorError(f"{path} is not an ed25519 public key")
     return fingerprint(key)
+
+
+# --- the write side: text the owner reads, and the command the owner runs -----------------------------------------
+
+# The line that ends the here-document the install command carries the file in. A version 2 anchor gets a new word.
+HEREDOC = "KNIGHT_ANCHOR_V1"
+# The programs the install command runs, by absolute path on each system, so a changed PATH cannot stand in for one.
+# On Linux chown lives in /bin (a link to /usr/bin on merged systems); on macOS it is in /usr/sbin.
+PROGRAMS: Mapping[str, Mapping[str, str]] = {
+    "darwin": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "tee": "/usr/bin/tee",
+               "chown": "/usr/sbin/chown", "chmod": "/bin/chmod", "mv": "/bin/mv"},
+    "linux": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "tee": "/usr/bin/tee",
+              "chown": "/bin/chown", "chmod": "/bin/chmod", "mv": "/bin/mv"},
+}
+# A user or group name the command may hand to chown: a plain POSIX name, nothing a shell would read twice.
+ACCOUNT = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def default_group(platform: str = sys.platform) -> str:
+    """The group root's files carry: wheel on macOS, root elsewhere."""
+    return "wheel" if platform == "darwin" else "root"
+
+
+def _programs(platform: str) -> Mapping[str, str]:
+    return PROGRAMS["darwin" if platform == "darwin" else "linux"]
+
+
+def _string(value: str) -> str:
+    """`value` as a TOML basic string: quotes and backslashes escaped, control characters as \\u escapes."""
+    out = []
+    for ch in value:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _strings(values: tuple[str, ...]) -> str:
+    return "[" + ", ".join(_string(v) for v in values) + "]"
+
+
+def render(found: Anchor) -> str:
+    """The anchor `found` as the TOML text `knight anchor init` prints; AnchorError when it would not read back the same.
+
+    `admin` is written whether it is on or off, so the owner reads it in the file.
+    """
+    lines = [
+        f"version = {VERSION}",
+        f"state = {_string(str(found.state))}",
+        f"admin = {'true' if found.admin else 'false'}",
+        f"attestation_roots = {_strings(found.attestation_roots)}",
+        "",
+        "[operator]",
+        f"keys = {_strings(found.operator_keys)}",
+    ]
+    for a in found.approvers:
+        lines += [
+            "",
+            "[[approvers]]",
+            f"credential_id = {_string(a.credential_id)}",
+            f"name = {_string(a.name)}",
+            f"key_sha256 = {_string(a.key_sha256)}",
+            f"alg = {a.alg}",
+            f"synced = {'true' if a.synced else 'false'}",
+            f"attestation = {_string(a.attestation)}",
+        ]
+    if found.pins:
+        lines += ["", "[pins]", *(f"{_string(name)} = {_string(digest)}" for name, digest in sorted(found.pins.items()))]
+    if found.toolchain != Toolchain():
+        lines += ["", "[toolchain]"]
+        if found.toolchain.opa is not None:
+            lines.append(f"opa = {_string(found.toolchain.opa)}")
+        lines.append(f"site_files = {_strings(found.toolchain.site_files)}")
+    text = "\n".join(lines) + "\n"
+    back = parse(text, found.path)
+    if back != found:
+        raise AnchorError(f"the anchor for {found.path} would not read back as written")  # pragma: no cover - a defect in render
+    return text
+
+
+def install_command(text: str, *, group: str, owner: str = "root", path: Path = REAL_PATH, platform: str = sys.platform) -> str:
+    """The command that installs `text` at `path`, owned by `owner` and `group`, mode 0644, in a folder of mode 0755.
+
+    Two sudo words: one runs the install, the last ends the password's grace period. Tests name their own owner and
+    path, so the command runs without sudo in a folder of their own; `knight anchor init` names only the group.
+    """
+    for what, name in (("owner", owner), ("group", group)):
+        if not ACCOUNT.fullmatch(name):
+            raise AnchorError(f"{what} {name!r} is not a plain user or group name")
+    if not text.endswith("\n") or HEREDOC in text.splitlines():
+        raise AnchorError(f"the anchor text must end in a new line and hold no line {HEREDOC}, which would end the command early")
+    if "\x00" in str(path) or "\n" in str(path) or not path.is_absolute():
+        raise AnchorError(f"{path!r} is not an absolute path the command can name")
+    p = _programs(platform)
+    folder, new = shlex.quote(str(path.parent)), shlex.quote(f"{path}.new")
+    script = (
+        f"set -e; umask 022; {p['install']} -d -m 0755 -o {owner} -g {group} {folder}; "
+        f"{p['tee']} {new} > /dev/null; {p['chown']} {owner}:{group} {new}; {p['chmod']} 0644 {new}; "
+        f"{p['mv']} -f {new} {shlex.quote(str(path))}"
+    )
+    return f"{p['sudo']} {p['sh']} -c {shlex.quote(script)} <<'{HEREDOC}'\n{text}{HEREDOC}\n{p['sudo']} -k\n"

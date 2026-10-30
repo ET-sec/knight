@@ -70,6 +70,21 @@ jobs:
           PYTHONPATH: src
           KNIGHT_SEMGREP: ${{ runner.temp }}/semgrep/bin/semgrep
         run: python -m pytest -q -n auto
+      # Step 3B/3 (decision B7): the one automated sudo, on a hosted runner, where sudo asks for no password. The runner
+      # installs a real root-owned /etc/knight/anchor.toml by piping the command knight anchor init --print-only
+      # prints into bash, with a throwaway key made for this run and admin mode on. Then tests/test_anchor_real.py,
+      # as the runner, an ordinary user, reads it, cannot write it or its folder, and refuses a copy it owns.
+      - name: Install a root-owned anchor with the printed command, then read it as an unprivileged user
+        env:
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export KNIGHT_HOME="$work/home"
+          python -m knight.cli scope keygen --private "$work/op.key" --public "$work/op.pub"
+          python -m knight.cli anchor init --print-only --admin --group root --pub "$work/op.pub" | bash
+          ls -ld /etc/knight /etc/knight/anchor.toml
+          KNIGHT_REAL_ANCHOR_TESTS=1 KNIGHT_REAL_ANCHOR_PUB="$work/op.pub" python -m pytest -q -rs -p no:cacheprovider tests/test_anchor_real.py
 
   # Every live test against the real lab on a clean runner: the lab, real
   # nmap scans behind the egress guard, the audit chain, parallel runs, a

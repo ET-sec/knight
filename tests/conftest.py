@@ -65,6 +65,8 @@ that does not exist, so installing one on the machine changes no test. It
 also ends the anchor's root check, which walks every folder above the file,
 at pytest's base temporary folder, so a test's own folder can stand in for
 /etc/knight; tests/anchorfix.py writes such a stand-in.
+The one exception is tests/test_anchor_real.py with KNIGHT_REAL_ANCHOR_TESTS=1,
+which only CI's policy job sets after it installs a real anchor.
 """
 
 import hashlib
@@ -96,6 +98,7 @@ TEST_IDENTITY = {"name": TEST_DAEMON.name, "host": TEST_DAEMON.host, "id": "test
 LIVE_SWITCHES = ("KNIGHT_LAB_TESTS", "KNIGHT_RE_TESTS")
 LIVE = any(os.environ.get(name) == "1" for name in LIVE_SWITCHES)
 LIVE_DNS = "KNIGHT_LIVE_DNS"
+REAL_ANCHOR = "KNIGHT_REAL_ANCHOR_TESTS"
 
 
 def live_test(node) -> bool:
@@ -133,8 +136,18 @@ def _private_knight_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("knight-home")))
 
 
+def real_anchor_test(node) -> bool:
+    """Whether this test reads the real root-owned anchor on purpose: KNIGHT_REAL_ANCHOR_TESTS=1 and a test in tests/test_anchor_real.py.
+
+    Only CI's policy job sets the switch, after it installs an anchor with the runner's sudo (step 3B/3).
+    """
+    return os.environ.get(REAL_ANCHOR) == "1" and node.path.name == "test_anchor_real.py"
+
+
 @pytest.fixture(autouse=True)
-def _no_anchor(tmp_path_factory, monkeypatch):
+def _no_anchor(request, tmp_path_factory, monkeypatch):
+    if real_anchor_test(request.node):
+        return
     base = tmp_path_factory.getbasetemp()
     monkeypatch.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
     monkeypatch.setattr(anchor, "STOP_AT", base)
