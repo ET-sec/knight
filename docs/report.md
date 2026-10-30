@@ -1,0 +1,117 @@
+# The findings report
+
+Status: built for milestone M3 as `knight report render`, `lint` and `sign`, tested by the unit suite (`tests/test_report.py`, `tests/test_report_lint.py`); the live exit test, `tests/test_m3_exit.py` `test_a_lab_report_lints`, runs in the continuous integration (CI) `lab` job. The code is `src/knight/report.py`, whose module docstring holds the full rules.
+
+Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP).
+
+Knight writes the findings report from the engagement's audit chain and the run records, OSINT records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file and renderer give the same bytes. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
+
+## The steps
+
+1. `knight verify` replays each candidate finding with a second tool ([tools/web.md](tools/web.md#free-verification-replay)). Only the verifier moves a finding to verified.
+2. The tester of record reads the findings and drops any they do not stand behind, one at a time, each with a signed entry:
+
+   ```sh
+   knight findings reject <engagement> <finding id> --reason "<why>" --scope <signed scope> --key <operator key> --pub <operator public key>
+   ```
+
+   The rejection is signed as a pause acknowledgement is: with the operator's key, and when the scope lists passkey approvers, with a passkey too, held to the scope's `approval_signers` ([passkeys.md](passkeys.md)). `--no-passkey` signs with the key file alone and works only when `approval_signers` includes `ed25519`. The finding becomes `dropped` with the result `rejected`, and no entry reopens it. Tests: `test_a_signed_rejection_drops_the_finding_with_its_reason`, `test_a_rejection_with_the_key_file_alone_is_refused_when_approvers_are_pinned`.
+3. The tester writes the notes file (below) and renders both tiers:
+
+   ```sh
+   knight report render <engagement> --scope <signed scope> --pub <operator public key> --notes <notes file> [--at SEQ] [--tier full|sanitized|both] [-o DIR]
+   ```
+
+   `--at` pins the report at an earlier entry; the default is the current head. Both tiers come from one model and are rendered before either is written. Each file is kept owner only as `$KNIGHT_HOME/reports/<engagement>/at<head>-<tier>-<start of its SHA-256>.md`, and `-o` writes a copy into another folder. Each write appends a `report_rendered` entry naming the tier, the head, the file's SHA-256, the renderer, and the SHA-256 of the notes file, of the scope's signed fields and of the by-design table. That entry changes no fact a plan rests on, so it makes no plan stale.
+4. Lint each file:
+
+   ```sh
+   knight report lint <file> --engagement <engagement> --scope <signed scope> --pub <operator public key> --notes <notes file> [--signed]
+   ```
+
+   It exits 0 when every rule below holds, 1 with the problems listed, and 2 when the file, the chain, the notes file or the scope cannot be read.
+5. Sign both tiers in one step:
+
+   ```sh
+   knight report sign <engagement> --full <full tier> --sanitized <sanitized tier> --notes <notes file> --scope <signed scope> --key <operator key> --pub <operator public key> [--no-passkey]
+   ```
+
+   [Signing](#signing) below says what it checks and signs. Then `knight report lint <file> ... --signed` checks each tier against its signature.
+
+## Two tiers from one model
+
+`report.build` reads the chain once, up to the head, and makes one model: every line of the report with its values, each value keeping its kind (host, address, path, parameter, URL, free text). `report.sanitize` turns that model into the sanitized tier's model, line for line, so a claim has one id in both tiers.
+
+| Tier | Holds | Drops |
+|------|-------|-------|
+| Full | Everything below, for the engagement's own people: targets, addresses, ports, image digests, the scanner's evidence excerpts and attacks, each verified finding's reproduce block and criteria, the OSINT records and section 10 | Nothing |
+| Sanitized | The same sections and claim ids. Hosts, addresses and the scope's targets become `H-` and `A-` handles, paths and parameter names `P-` handles, and URLs are rebuilt from the handles with only the scheme and port kept. The scope's targets and excluded entries appear as a count | Evidence excerpts and attacks, reproduce blocks and their criteria, image digests, scope entries, resolved addresses and open ports, OSINT records and their names (section 1 keeps their count), and all of section 10 |
+
+A handle's digits are the ones `loot.handle` gives under the engagement's own key for the kind `host`, `address` or `path`. The same host gets the same handle in every report of one engagement and a different one in the next engagement. Handles are made again at each render and never stored, and the report never reads a loot value file or turns a handle back into a value. A loot handle in free text, `{loot:<kind>:L-<hexadecimal digits>}`, is cut to `{loot:<kind>}`. Free text (gate reasons, plan notes, failure text, verdict reasons and the tester's prose) passes an exact token replacement built from the model's own host, address, path and parameter values, longest first, ignoring case and in percent encoded form. Knight records no command line in a report, so neither tier holds one.
+
+The sanitized tier is a smaller copy for wider sharing, and the owner decides who receives it. Its free text is replaced only where it matches a value the model holds, so a value Knight never parsed out of the target's output stays as written; lint rule 7 below checks for the values the model holds. M3 has no per item client approval of what the sanitized tier keeps.
+
+Tests: `test_the_sanitized_tier_holds_no_host_address_path_or_session_value`, `test_a_loot_handle_becomes_its_kind_only`, `test_one_host_gets_one_handle_per_engagement_and_another_in_the_next`, `test_both_tiers_share_claim_ids`.
+
+## What each section holds
+
+- **Header.** The engagement, the tier, the renderer, and the head: "As of audit chain entry N, hash H". A fixed sentence says the head has no outside anchor and the report is self attested ([LIMITATIONS.md](../LIMITATIONS.md)).
+- **Claims.** Every line that states a fact ends with a marker, `<!--claim:cN-->`, which a Markdown viewer does not show. The evidence index at the end lists each claim: its kind, the chain entries it rests on with their hashes, and the record, evidence or scope SHA-256 it names. A count rests on every entry it counted.
+- **Section 4, findings.** Only findings `findings.collect` gives as verified at the head and no `finding_rejected` entry names. A candidate never appears there. Each shows ZAP's risk and confidence as ZAP reported them, and the tester's severity with its reason from the notes beside them.
+- **Section 6, attempts that did not produce a finding.** Every other finding: a dropped one with the verifier's reason or the tester's, and a candidate with its latest inconclusive verdict, its replay with no verdict, or what the verifier would do with it. This is the "not verified and why" of [decision 0019](decisions/0019-finding-record.md).
+- **Section 7, not tested and why.** Every scope target no call finished on; refused, failed and stopped calls and OSINT queries grouped by target, lane, tool and reason with their failure class ("unclassified" for an entry written before classes); what the latest plan skipped; the tester's own rows from the notes; and what Knight does not test by design. The by-design rows come from one constant table, rest on no entry and so carry no claim; the table's SHA-256 is printed and recorded.
+- **Section 8, stops and incidents.** Every halt, resume, lane stop, injection pause and its acknowledgement, credential revocation, revoked authorization, failed credential renewal, stopped OSINT source and chain repair, and the calls a stop ended.
+- **Section 11, tester of record.** The tester's name, organization, qualifications and independence statement from the notes file.
+
+Every line goes through `knight.output`: a value a target or a record could have written is one inert code span (`markdown_code`, and `markdown_cell` in a table), so it renders no link, image or HTML, and Knight's own text goes through `markdown_text`.
+
+## The notes file
+
+The tester of record writes one YAML file, checked against [schemas/report-notes.schema.json](../schemas/report-notes.schema.json):
+
+- `tester`: `name`, `organization`, `qualifications` and `independence`.
+- `summary`: the tester's summary for section 1.
+- `findings`: per verified finding id, `why` it matters, how to `fix` it, and an optional `severity` with a `level` and a `reason`.
+- `not_tested`: extra rows for section 7, each an `area` and a `reason`.
+
+Every string in it is the tester's prose and renders only inside a fenced `tester-prose` block, so a reader and the linter can tell it apart from what Knight states. The prose may name only hosts, addresses, URLs and paths some claim holds (lint rule 6). The file's SHA-256 is recorded with each render and covered by the signature, so the tester named in a signed report is the one this file names. `tests/fixtures/report/notes-lab.yaml` is a filled example for the bundled lab.
+
+## What lint checks
+
+`knight report lint` checks one file against the chain:
+
+1. The header names the engagement, the tier, the head and a renderer this version still renders, and a `report_rendered` entry names the file's SHA-256 with the same tier, head, renderer and hashes.
+2. The chain verifies, and the head the report names is in it with the hash the report gives.
+3. Rendered again from the chain at that head, with the notes file and scope whose SHA-256 the entry recorded, every line outside the `tester-prose` blocks is byte equal. A hand edited value fails here.
+4. Every fact line carries a claim the evidence index lists; every entry a claim names is in the chain at the head with its hash; every SHA-256 a claim names is one its entries hold; and every run record, OSINT record and evidence file those entries name is read and hashed again. One flipped evidence byte fails here.
+5. Section 4 holds only findings verified at the head that no rejection names, so a candidate there fails.
+6. The tester's prose names no host, address, URL or path that no claim holds, and in the sanitized tier none at all except handles.
+7. In the sanitized tier only: no target written value or tester prose holds a host, address, path or parameter name of the full model, no line holds a loot handle or a link to a host that is not a handle, and no line holds the text of a scanner's evidence excerpt or attack.
+8. With `--signed`: a `report_signed` entry names the file's SHA-256 for its tier, and every one that does carries a statement naming this report, a signature that verifies with the operator's public key, a signer the scope's signer policy takes, and as its verified set the findings section 4 holds.
+
+A problem under rule 6 or 7 names the line and the kind of value it found, never the value. Lint runs where the engagement's chain lives; a recipient without that chain cannot run it.
+
+Tests: `test_the_rendered_lab_report_lints` (the unit form of the M3 exit), `test_a_fact_line_with_no_claim_fails`, `test_a_claim_naming_a_missing_entry_fails`, `test_one_flipped_evidence_byte_fails`, `test_a_hand_edited_value_fails_the_rerender`, `test_tester_prose_naming_an_unclaimed_host_fails`, `test_a_candidate_in_section_4_fails`, `test_a_sanitized_report_holding_a_target_fails`, `test_lint_signed_fails_a_file_no_signature_names`.
+
+## Signing
+
+`knight report sign` is the tester of record's one signed step over a report. Both files must lint and be the full and the sanitized tier of one render, at one head with one notes file and scope. It prints what will be signed: the head, the verified findings with their titles, the dropped and candidate ids, the rows of section 7, both tiers' SHA-256 and the tester's name. Then it signs one canonical JSON statement over the engagement, the head, the renderer, both tiers' SHA-256, the finding ids verified, dropped and still candidates at the head, the SHA-256 of the full tier's section 7, the notes file's SHA-256, the tester's name and organization, the operator and the time.
+
+The signer policy is the scope's, as for approvals: the operator's key, and when the scope lists passkey approvers, a passkey over the same statement under `approval_signers`. In solo mode the operator is the tester of record. The command appends a `report_signed` entry, which makes no plan stale, and writes `<file>.sig.json` beside each tier with the statement, the signature in hexadecimal and the signer. Signing moves no finding: the verified set is what the chain holds at the head, and a finding the tester does not stand behind is rejected first. Candidates may remain at sign time; the statement lists them, and section 4 never holds them.
+
+In M3 a recipient checks a `.sig.json` by hand: the Ed25519 signature verifies over the statement's bytes with the operator's public key, and the statement's SHA-256 for the tier equals the received file's.
+
+Tests: `test_sign_records_report_signed_with_both_hashes_and_the_set`, `test_sign_refuses_a_report_that_does_not_lint`, `test_report_signed_stales_no_plan`, `test_sign_follows_the_scope_signer_policy`, and for the bundled lab `test_the_golden_lab_reports_match`, which renders, signs and lints both tiers and compares them with `tests/fixtures/report/golden-lab-full.md` and `golden-lab-sanitized.md`.
+
+## Limits
+
+- The head behind a report, signed or not, is not anchored outside the machine that wrote the chain, so the report is self attested: someone who can rewrite the chain there can change what a new render says. A report for a real client waits for the outside anchor ([LIMITATIONS.md](../LIMITATIONS.md)).
+- Report files are plaintext, owner only, under `$KNIGHT_HOME/reports/` until engagement data is encrypted at rest ([LIMITATIONS.md](../LIMITATIONS.md)). A copy written with `-o` is the owner's to protect.
+- Any change to the rendered bytes takes a new renderer version, and the old renderer stays so older reports still lint.
+
+## HTML and PDF, named and not built
+
+Markdown is the only output today. The two formats below are a plan, with no code behind them:
+
+- **HTML.** An `output.html` encoder escaping `& < > " '` and the characters `terminal` escapes, rendered from the same model and never by converting the Markdown, so no Markdown engine sees target text. A CSP meta element of `default-src 'none'; style-src 'unsafe-inline'`, no script and no remote font or image; links only to the evidence index anchors; claims as `data-claim` attributes, so lint's re-render compares the same model output; and one more format value in `report_rendered`.
+- **PDF.** Made from the HTML by a renderer pinned by digest in a container with no network (headless Chromium or WeasyPrint), as PDF/A for retention, with the source HTML's SHA-256 in the PDF metadata. Lint and the signature stay on the source bytes; a signature inside the PDF is a later choice. The renderer needs a catalog entry and an image, as every other tool does.

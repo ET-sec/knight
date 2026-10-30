@@ -814,3 +814,30 @@ def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monk
     # The sanitized golden names no target, address or path the full one does.
     assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
     assert APPROVED.encode() not in clean.read_bytes() and b"/ftp" not in clean.read_bytes()
+
+
+def _docs_row(path: Path, first_cell: str) -> str:
+    """The one table row of a doc whose first cell is `first_cell`."""
+    rows = [line for line in path.read_text(encoding="utf-8").splitlines() if line.startswith(f"| {first_cell} |")]
+    assert len(rows) == 1, f"{path.relative_to(ROOT)}: {len(rows)} rows start with {first_cell!r}"
+    return rows[0]
+
+
+def test_the_docs_rows_for_the_report_name_tests_that_exist():
+    """The template's tier note, the tester of record and signed report rows of docs/grc.md and the output encoding row
+    of the security checklist each name a test, and every test they name is defined under tests/."""
+    template = (ROOT / "templates" / "findings-report.md").read_text(encoding="utf-8")
+    tiers = template.split("## Two tiers", 1)[1].split("\n---\n", 1)[0]
+    rows = {
+        "templates/findings-report.md, two tiers": tiers,
+        "docs/grc.md, tester of record": _docs_row(ROOT / "docs" / "grc.md", "Tester of record"),
+        "docs/grc.md, signed report": _docs_row(ROOT / "docs" / "grc.md", "Signed report"),
+        "docs/security-checklist.md, output encoding": _docs_row(
+            ROOT / "docs" / "security-checklist.md", "Every renderer (terminal, HTML, Markdown, CSV, chat) passes target data through one output-encoding layer"),
+    }
+    defined = {m for path in (ROOT / "tests").rglob("*.py") for m in re.findall(r"^def (test_\w+)", path.read_text(encoding="utf-8"), re.M)}
+    for where, text in rows.items():
+        named = set(re.findall(r"`(test_\w+)`", text))
+        assert named, f"{where} names no test"
+        assert named <= defined, f"{where} names tests that do not exist: {sorted(named - defined)}"
+        assert "Designed" not in text and "planned for milestone M3" not in text, f"{where} still reads as designed"

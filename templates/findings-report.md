@@ -13,7 +13,7 @@ Drafted with reference to the reporting sections of NIST SP 800-115 and PTES, th
 | **Full** | The client's named recipients only | Everything below, with evidence hashes, reproduce blocks and command lines |
 | **Sanitized** | Wider sharing, auditors, regulators where allowed | Same structure. No passwords or password hashes (even encrypted), keys, tokens, personal data, internal hostnames or command lines unless the client approves each one. Masking is not reversible |
 
-Each section below is marked **[both]** or **[full only]**. Knight's reporter, planned for milestone M3, writes only from stored evidence and produces both tiers; until then, fill this in by hand.
+Each section below is marked **[both]** or **[full only]**. Knight's reporter, built in milestone M3, writes both tiers in these sections from the engagement's audit chain and the evidence it vouches for, pinned at one chain entry, with a claim on every line that states a fact: `knight report render`, then `knight report lint` on each file, then `knight report sign` ([docs/report.md](../docs/report.md)). Its tests include `test_the_full_tier_renders_from_the_chain_and_records_alone`, `test_the_sanitized_tier_holds_no_host_address_path_or_session_value` and `test_the_rendered_lab_report_lints`. Knight's sanitized tier has no per item client approval: it turns hosts, addresses and paths into handles and leaves out evidence excerpts, reproduce blocks and section 10. Fill this template in by hand for work Knight did not record.
 
 ---
 
@@ -140,6 +140,8 @@ Results Knight produced that no person validated. These are not findings and car
 ## 11. Tester of record [both]
 
 I reviewed every finding in section 4, and I am the tester of record for this report.
+
+Knight's reporter fills this section from the tester's notes file, and the tester signs both tiers in one step with `knight report sign`, under the scope's signer policy: the operator's key, and a passkey when the scope lists approvers. The signature covers both tiers' SHA-256, the findings verified, dropped and still candidates, and the not tested list, and is kept in the audit chain and in a `.sig.json` file beside each tier.
 
 | | |
 |---|---|
