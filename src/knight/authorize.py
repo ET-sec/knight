@@ -220,6 +220,8 @@ WEAK_CLASSES = ("recon", "scan")
 # A file served from an address for one host is remembered as `address:<address>|<host>`.
 SERVED_SEPARATOR = "|"
 SERVED_CHECKED = "Knight fetched the file served from it: "
+# How a refusal of the file on a host under well_known names the DNS record Knight looked for first.
+RECORD_CHECKED = "Knight looked for the owner's DNS record first: "
 WELL_KNOWN_PATH = "/.well-known/knight-authorization.txt"
 # No lookup request for a target name off the lab starts after this many seconds, the list scan's old timeout; a
 # request already sent still ends within doh.DEADLINE_SECONDS.
@@ -1072,7 +1074,7 @@ class Prover:
         elif is_address(entry):
             method, how = "attested", self._attested
         elif _canonical(entry) in {_canonical(h) for h in self._well_known(scope)}:
-            method, how = "well_known", self._well_known_file
+            method, how = "well_known", self._record_or_file
         else:
             method, how = "dns", self._dns
         try:
@@ -1236,6 +1238,24 @@ class Prover:
 
     def _address_reverse(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         return self._reverse_zone(scope, entry.removeprefix(ADDRESS_KEY), now, lookups)
+
+    def _record_or_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        """A host listed under well_known: its owner's DNS record when one holds, else the file on the host.
+
+        Listing a host there makes its file count, and Knight dials the address it resolves to for the file served from
+        it (_public_address); it never caps the name's proof at the file's strength, so a record in a validated zone
+        still opens every class. When no record holds, the file decides, unknown included, and its refusal names both.
+        """
+        try:
+            return self._dns(scope, entry, now, lookups)
+        except (AuthorizationError, doh.DnsError) as exc:
+            record = str(exc)
+        try:
+            return self._well_known_file(scope, entry, now, lookups)
+        except ProofUnknown as exc:
+            raise ProofUnknown(f"{exc}. {RECORD_CHECKED}{record}") from exc
+        except AuthorizationError as exc:
+            raise AuthorizationError(f"{exc}. {RECORD_CHECKED}{record}") from exc
 
     def _well_known_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         url = f"https://{_canonical(entry)}{WELL_KNOWN_PATH}"

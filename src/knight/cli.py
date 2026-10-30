@@ -601,6 +601,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
         elif authorize._canonical(entry) in well_known:
             print(f"\n{t(entry)}: the owner serves this one line at https://{t(authorize._canonical(entry))}{authorize.WELL_KNOWN_PATH}")
             print(f"  {value}")
+            print(f"  Knight looks for the name's own TXT record first, at {authorize.record_name(token, authorize._canonical(entry))}, with this value; it proves the name with its zone's strength, and the file alone opens recon and scan only.")
             if auth.get("mode") == "letter":
                 print("  When it is served from the address Knight connects to for it, the same file proves that address for web calls that name the host.")
         else:

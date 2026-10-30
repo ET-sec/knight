@@ -1005,9 +1005,10 @@ def test_the_well_known_file(page, verified, reason):
         assert proof["dnssec"] == "not_applicable" and proof["resolvers"] == []
     else:
         assert reason in proof["reason"]
-    assert world.queries() == 0
+    # The owner's DNS record is looked for first; with none, the file decides, and its fetch is recorded last.
+    assert world.queries() > 0
     entry = [e for e in audit.read("eng-1") if e["kind"] == "authorization_check"][-1]
-    assert entry["data"]["lookups"][0]["name"] == WK
+    assert entry["data"]["lookups"][-1]["name"] == WK
 
 
 # --- attested addresses -----------------------------------------------------------------
@@ -1646,6 +1647,7 @@ def test_cli_record_says_the_well_known_file_served_from_the_address_proves_it_f
     out = capsys.readouterr().out
     assert f"https://{HOST}{SERVED_PATH}" in out
     assert "served from the address Knight connects to for it, the same file proves that address for web calls that name the host" in out
+    assert f"Knight looks for the name's own TXT record first, at {rec(HOST)}, with this value" in out
 
 
 @needs_opa
@@ -1666,6 +1668,43 @@ def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_pat
     scan = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": HOST, "resolved_address": ADDR, "inputs": {"port_profile": "top100"}}
     decision = gate.ask(scan, attached)
     assert not decision.allow and any(f'opens web calls that name "{HOST}" only' in r for r in decision.reasons), decision.reasons
+
+
+def test_a_host_under_well_known_keeps_the_strength_of_its_dns_record():
+    # Listing a host under well_known, the only way to reach the file served from a shared address,
+    # sent its name to the file alone, so its proof was capped at well_known even with a record in a validated zone.
+    sc = letter(targets=(HOST, ADDR), well_known=[HOST])
+    world = reverse_world({rec(HOST): [value(sc)]}, served=served(sc))
+    prover = world.prover()
+    auth = prover.attach_address(prover.attach(sc, HOST), ADDR, host=HOST)["authorization"]
+    assert auth["domain_proofs"][HOST]["method"] == "dns" and auth["domain_proofs"][HOST]["strength"] == "validated"
+    assert auth["address_proofs"][ADDR]["bound"] == "host" and auth["address_proofs"][ADDR]["strength"] == "address_bound"
+
+
+def test_a_host_under_well_known_with_no_record_falls_back_to_its_file_and_names_both():
+    sc = letter(well_known=[HOST])
+    world = World(pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())})
+    proof = proofs_for(world, sc)[HOST]
+    assert proof["method"] == "well_known" and proof["strength"] == "well_known"
+    refused = proofs_for(World(pages={SERVED_URL: (404, {}, b"")}), sc)[HOST]
+    assert refused["reason"] == f"{SERVED_URL} answered HTTP 404. Knight looked for the owner's DNS record first: no owner's record at {rec(HOST)}, {rec('example.test')}; the owner publishes the record knight authorize record prints"
+
+
+@needs_opa
+def test_a_validated_record_and_a_served_file_open_a_verify_call_naming_the_host(tmp_path, monkeypatch):
+    # The owner's own public target behind a shared front: a record in a validated zone proves the name, the file served
+    # from the shared address proves the address for web calls naming the host, and the gate opens a verify call.
+    sc = letter(targets=(HOST, ADDR), well_known=[HOST])
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = reverse_world({rec(HOST): [value(sc)]}, served=served(sc))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
+    replay = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "replay", "profile": "request", "egress_port": 443, "target": HOST,
+              "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}, "replay_of": {"tool": "zap", "profile": "baseline"}}
+    decision = gate.ask(replay, attached)
+    assert decision.allow, decision.reasons
 
 
 # --- 3A/5: every proof carries a strength, and the gate opens classes by it (decision 0030) --------------------
@@ -2263,10 +2302,11 @@ def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, pa
     else:
         sc = {"dns": letter(), "well_known": letter(well_known=[NAME]), "attested": attested()}[path]
         prover.attach(sc, "203.0.113.5" if path == "attested" else NAME)
-    # A public range asks its reverse zone first and then the registry, for supporting evidence (3A/3).
-    first = {"dns": "https://cloudflare-dns.com/dns-query", "target": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": "https://cloudflare-dns.com/dns-query"}[path]
-    assert asked[:1] == [first]
+    # A public range asks its reverse zone first and then the registry, for supporting evidence (3A/3). A host under
+    # well_known asks for its DNS record first and then fetches its file.
+    assert asked[:1] == ["https://cloudflare-dns.com/dns-query"]
     assert path != "attested" or RDAP in asked
+    assert path != "well_known" or asked[-1] == WK
 
 
 def test_the_non_global_ranges_match_the_gates_special_ranges():
