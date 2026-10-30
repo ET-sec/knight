@@ -1382,6 +1382,22 @@ def test_approver_add_on_an_anchored_host_records_the_enrollment(tmp_path, monke
     assert record["key_sha256"] == _key_hash(entry) and record["name"] == "laptop" and record["settings"]["anchored"] is True
 
 
+@pytest.mark.parametrize("admin", [True, False])
+def test_approver_add_names_every_flag_that_keeps_what_the_anchor_pins(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys, admin):
+    # Failed before the fix: the hint named --pub and --scope alone, and anchor init writes only what it is
+    # given, so following it turned admin mode off and unpinned the second key, the other approvers and the roots.
+    owner, _ = owner_and_agent
+    keys = (anchor.fingerprint_file(owner[1]), anchorfix.OTHER_KEY)
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), admin="true" if admin else None, keys=keys))
+    lab = _lab(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop"]) == 0, capsys.readouterr().err
+    said = capsys.readouterr().out
+    assert f"--scope {lab}" in said and "--also-key" in said and "--attestation-root" in said
+    assert "every scope that lists a passkey the anchor pins now" in said
+    assert ("--admin" in said) is admin
+
+
 def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):
     # Failed before 3B/6: the row said Knight works fully without a passkey.
     owner, _ = owner_and_agent

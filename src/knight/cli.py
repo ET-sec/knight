@@ -283,8 +283,8 @@ def _approver_add(args: argparse.Namespace) -> int:
         # The anchor lists the approvers, so a scope naming one it does not list cannot be signed yet: root pins it first.
         print(
             f"added passkey {t(args.name)} to {path}; the scope is not signed again yet, because on a host with an anchor "
-            f"only the approvers the anchor lists approve. Next: run knight anchor init --pub <your public key> --scope {path}, "
-            f"install what it prints, then run knight scope sign {path} (--change-approvers when approvers are already pinned)"
+            f"only the approvers the anchor lists approve. Next: run {_reinit_hint(path)}, install what it prints, then run "
+            f"knight scope sign {path} (--change-approvers when approvers are already pinned)"
         )
         return 0
     try:
@@ -297,6 +297,26 @@ def _approver_add(args: argparse.Namespace) -> int:
     kind = "synced" if entry["synced"] else "device-bound"
     print(f"added {kind} passkey {t(args.name)} to {path} and signed the scope with both signatures; approvals for {t(str(doc.get('engagement')))} now need it")
     return 0
+
+
+def _reinit_hint(path: Path) -> str:
+    """The anchor init command that keeps what the installed anchor pins and adds the scope `path`.
+
+    Init writes only what it is given, so each flag the installed anchor needs is named, and the scopes and roots it
+    pins now are asked for again.
+    """
+    found = anchor.load()
+    words = ["knight anchor init --pub <your public key>"]
+    if found is not None and len(found.operator_keys) > 1:
+        words.append("--also-key <your second public key>")
+    words.append(f"--scope {path}")
+    if found is not None and found.approvers:
+        words.append("--scope <every scope that lists a passkey the anchor pins now>")
+    if found is not None and found.attestation_roots:
+        words.append("--attestation-root <every root file the anchor pins now>")
+    if found is not None and found.admin:
+        words.append("--admin")
+    return " ".join(words)
 
 
 def _approver_list(args: argparse.Namespace) -> int:
@@ -1303,7 +1323,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
     approver_sub = approver_cmd.add_subparsers(dest="action", required=True)
-    add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode")
+    add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode. On a host with "
+                                  "an anchor it stops before signing and prints the anchor init command that pins the passkey first")
     add.add_argument("scope")
     add.add_argument("--key", required=True, help="the operator's private key, to sign the scope again")
     add.add_argument("--name", required=True, help="a name for this passkey, such as the device it lives on")
