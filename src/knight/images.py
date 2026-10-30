@@ -26,7 +26,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import subprocess
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -68,7 +70,10 @@ def _folder(name: str, root: Path | None = None) -> Path:
 
 def source_sha256(name: str, root: Path | None = None) -> str:
     """The hash of every file Docker reads from the folder, with its path. Symbolic links and cached bytecode are refused."""
-    path = _folder(name, root)
+    return _tree_sha256(name, _folder(name, root))
+
+
+def _tree_sha256(name: str, path: Path) -> str:
     digest = hashlib.sha256()
     for f in sorted(path.rglob("*")):
         if "__pycache__" in f.parts or f.name == ".dockerignore":
@@ -107,7 +112,9 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
 
     `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
     it changed after the hash was taken, and SourceMoved is raised before Docker is asked anything, so an approval or
-    a standing entry over one folder never builds or runs another.
+    a standing entry over one folder never builds or runs another. A build reads a private copy of the folder whose
+    own hash is the one checked and the one in the image's label, so an edit saved after the check is never built
+    under the checked hash: one that reached the copy refuses with SourceMoved, and one after it is not read.
     """
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
@@ -125,13 +132,28 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     except subprocess.TimeoutExpired as exc:
         raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
     if have.returncode != 0 or have.stdout.strip() != full:
+        _build(name, root, full, wanted, daemon, env)
+    return wanted
+
+
+def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons.Daemon, env: dict[str, str]) -> None:
+    """Build `wanted` from a private copy of the folder, once the copy hashes to `full`, the hash its tag and label name."""
+    with tempfile.TemporaryDirectory(prefix="knight-build-") as tmp:
+        copy = Path(tmp) / name
         try:
-            built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={full}", "-t", wanted, str(_folder(name, root))), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+            # Links are copied as links, so the copy's hash refuses them as the folder's does.
+            shutil.copytree(_folder(name, root), copy, symlinks=True)
+        except OSError as exc:
+            raise ImageError(f"cannot copy build folder {name} to build it: {exc}") from exc
+        copied = _tree_sha256(name, copy)
+        if copied != full:
+            raise SourceMoved(f"build folder {name} changed after its hash was taken: the copy Knight builds from hashes to {copied[:12]}, not {full[:12]}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
+        try:
+            built = subprocess.run(daemon.argv("build", "-q", "--label", f"knight.src={copied}", "-t", wanted, str(copy)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
         except subprocess.TimeoutExpired as exc:
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
-        if built.returncode != 0:
-            raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
-    return wanted
+    if built.returncode != 0:
+        raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
 
 
 def home() -> Path:

@@ -57,6 +57,48 @@ def test_a_folder_that_moved_since_its_hash_was_bound_is_never_built(tmp_path, m
         images.ensure("box", tmp_path, daemon=daemons.lanes(), bound=bound)
 
 
+def _tree(path):
+    return {str(f.relative_to(path)): f.read_bytes() for f in sorted(path.rglob("*")) if f.is_file()}
+
+
+@pytest.mark.parametrize("edit_at", ["inspect", "build"])
+def test_docker_builds_exactly_the_bytes_the_bound_hash_covers(tmp_path, monkeypatch, edit_at):
+    # The operator saves a Dockerfile edit after the bound check: while Knight asks the daemon for the image, or while
+    # Docker reads the build context. The image under the old tag and label is never built from the edited bytes.
+    _box(tmp_path)
+    original = _tree(tmp_path / "box")
+    full = images.source_sha256("box", tmp_path)
+    builds = []
+
+    def edit():
+        (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\nLABEL planted=1\n")
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        if args[:2] == ["image", "inspect"]:
+            if edit_at == "inspect":
+                edit()
+            return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+        if args[0] == "build":
+            if edit_at == "build":
+                edit()
+            # What Docker reads from the context it was given, and the label it puts on the image.
+            builds.append((_tree(Path(args[-1])), args[args.index("--label") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, "sha256:" + "c" * 64 + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    bound = images.build_ref("box", full)
+    if edit_at == "inspect":
+        with pytest.raises(images.SourceMoved, match=rf"^build folder box changed after its hash was taken: the copy Knight builds from hashes to [0-9a-f]{{12}}, not {full[:12]}"):
+            images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound)
+        assert builds == []
+    else:
+        assert images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound) == f"knight-box:{full[:16]}"
+        assert builds == [(original, f"knight.src={full}")]
+
+
 def test_the_guard_passes_a_moved_folder_through_as_itself(monkeypatch):
     # run.py refuses a moved folder as policy, and any other guard build failure as Knight's own, so the guard keeps the class.
     monkeypatch.setattr(images, "ensure", lambda *a, **k: (_ for _ in ()).throw(images.SourceMoved("moved")))
