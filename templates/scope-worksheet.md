@@ -75,7 +75,7 @@ Leave `capture` empty unless section 4 of the authorization letter names the seg
 |----------|--------|-------------|
 | Which autonomy level did the client approve: `ask` (every exploit or capture call is signed), `standing` (standing approvals below also count) or `autonomous` (any planned call that passes every other check runs)? | [ask / standing / autonomous] | `autonomy.level` |
 | Which never-auto effects, if any, has the client allowed to run without a signature: `privilege_escalation`, `credential_use`, `persistence`, `data_change`, `off_plan`? Name each one; there is no wildcard. | [none / list] | `autonomy.allow_never_auto` |
-| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. | [list] | `standing_approvals` |
+| Which exploit or capture class steps has the client approved for the whole engagement? Give lane, tool, profile and target for each, copied from section 6 of the rules of engagement. Leave empty at level `ask`. The operator adds each entry's `exec_sha256` from `knight tools list` later, when writing the scope. | [list] | `standing_approvals` |
 
 An entry without a profile matches only calls that name no profile. Standing approvals count only at level `standing` or `autonomous` and only for planned calls; the gate refuses a scope that lists them at level `ask`. Anything not covered needs a signed approval for the exact call or a batch approval over a plan.
 

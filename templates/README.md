@@ -57,7 +57,7 @@ The scope file is described in [../docs/scope.md](../docs/scope.md) and checked 
 | `flagged_decoys` | Scope worksheet, section 6 | Yes. The lane stops at a decoy |
 | `capture` | Authorization letter, section 4; scope worksheet, section 7 | Yes. A capture class call needs an approval and a target inside a listed segment |
 | `autonomy` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. `level` is `ask` (the default when missing), `standing` or `autonomous`; `allow_never_auto` names each never-auto effect the client allows to run without a signature |
-| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement; they count only at autonomy level `standing` or `autonomous` and only for planned calls |
+| `standing_approvals` | Rules of engagement, section 6; scope worksheet, section 8 | Yes. Lane, tool, optional profile and target, approved for the whole engagement; they count only at autonomy level `standing` or `autonomous` and only for planned calls. The client's documents never carry an entry's `exec_sha256`, the hash of what the call runs: before signing, add it to each entry from `knight tools list`, or the gate refuses every call under the scope |
 | `white_cell`, `source_ips` | Rules of engagement, section 7 | Planned |
 | `limits` | Rules of engagement, section 5 | Planned |
 | `model_policy`, `ai_endpoints` | Third-party checklist, section 4; data handling, section 5 | Planned |
