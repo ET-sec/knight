@@ -716,6 +716,11 @@ class Prover:
             ip = ipaddress.ip_address(_canonical(address))
         except ValueError:
             return {"attested": False, "reason": f"{address!r} is not an IP address"}
+        never = addresses.never_kind(ip)
+        # No target off the lab can be one (decision 0030), so Knight neither looks it up nor dials it for a file. A
+        # loopback address is left to its range's attestation, which dials nothing, as the run loop refuses it itself.
+        if never is not None and never != "loopback":
+            return {"attested": False, "reason": f"the address {ip} is {never} on the never-connect list, which no target can be; Knight looks up no proof for it and never connects to it"}
         if _translated(ipaddress.ip_network(ip)):
             return {"attested": False, "reason": f"the address {ip} carries or translates another address (IPv4-mapped, 6to4, Teredo or NAT64), so no range owner speaks for the host behind it"}
         ranges = []

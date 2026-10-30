@@ -446,6 +446,33 @@ def test_a_never_connect_address_asks_for_no_proof():
     assert "address_proofs" not in checked and world.queries() == 0
 
 
+
+@pytest.mark.parametrize(("address", "kind"), [("169.254.169.254", "link-local"), ("100.100.100.200", "a cloud metadata address"), ("fd00:ec2::254", "a cloud metadata address")])
+def test_a_never_connect_address_is_never_dialled_for_a_served_file_in_letter_mode(address, kind):
+    # Internal mode skipped the never-connect list, but letter mode looked the address up and dialled it
+    # for a host under well_known, from the operator's machine and outside the egress guard, before the gate refused.
+    sc = letter(well_known=["app.example.test"])
+    world = World(served={(address, "app.example.test"): (200, {}, (value(sc) + "\n").encode())})
+    proof = world.prover().attach_address(sc, address, host="app.example.test")["authorization"]["address_proofs"][address]
+    assert proof == {"attested": False, "reason": f"the address {address} is {kind} on the never-connect list, which no target can be; Knight looks up no proof for it and never connects to it"}
+    assert world.web.dialled == [] and world.queries() == 0
+
+
+def test_knight_check_never_dials_a_never_connect_resolved_address(tmp_path, monkeypatch, capsys):
+    # The call file names the resolved address, and `knight gate check` used to hand it to the served-file check first.
+    sc = letter(well_known=["app.example.test"])
+    path, pub = write_scope(tmp_path, sc)
+    dialled = []
+    monkeypatch.setattr(doh, "https_at", lambda address, name, path, headers: dialled.append((address, name)) or (200, {}, (value(sc) + "\n").encode()))
+    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target: scope)
+    asked = []
+    monkeypatch.setattr(cli.gate, "ask", lambda call, verified: asked.append(verified["authorization"]["address_proofs"]) or gate.Decision(False, ["refused"]))
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps({"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "app.example.test",
+                                "resolved_address": "169.254.169.254", "inputs": {"scheme": "https", "port": 443}}))
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(pub), "--call", str(call)]) == 2
+    assert dialled == [] and asked[0]["169.254.169.254"]["attested"] is False
+
 @needs_opa
 def test_an_internal_public_target_needs_the_owners_proof(tmp_path, monkeypatch, admin_file):
     # 07 AUTHZ-06: an internal scope reached any public address on an approver and a ticket. The two asks the run loop
