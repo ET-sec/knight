@@ -1043,9 +1043,18 @@ def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
     compared case insensitively and also in percent encoded form, each loot handle cut to its kind, and each finding id
     keyed (`keyed_id`). The text of a finding id is never searched for tokens, so a one-letter parameter cannot cut it."""
     table, pattern = _token_table(model, handles)
+    folded = {key.casefold(): made for key, made in table.items()}
+
+    def made_for(found: str) -> str:
+        # re.I takes some characters for a letter whose lower case they are not, such as the long s for an s, so a match
+        # is looked up in lower case, then fully case folded, then against each token; a miss never raises.
+        made = table.get(found.lower()) or folded.get(found.casefold())
+        if made is None:
+            made = next((m for key, m in table.items() if re.fullmatch(re.escape(key), found, re.I)), None)
+        return made if made is not None else handles.of("path", found)
 
     def tokens(text: str) -> str:
-        return pattern.sub(lambda m: table[m.group(0).lower()], text) if pattern else text
+        return pattern.sub(lambda m: made_for(m.group(0)), text) if pattern else text
 
     def scrub(text: str) -> str:
         text = LOOT_HANDLE.sub(r"{loot:\1}", text)

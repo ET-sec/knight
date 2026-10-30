@@ -397,6 +397,22 @@ def test_a_query_parameter_named_like_a_time_scheme_or_port_lints(home, signed, 
     assert lint(recorded(clean, "sanitized", raw), signed) == []
 
 
+def test_a_long_s_in_a_title_is_replaced_and_lints(home, tmp_path, signed, capsys):
+    # The token pattern matches case insensitively, and Python's re takes the long s (U+017F) for an s although its lower
+    # case is itself. A title a target wrote as /\u017fearch is the path /search to a reader, so it gets that path's
+    # handle, and nothing raises.
+    verified_csp()
+    scan_with_alert(path="/search", alert="see /\u017fearch")
+    full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    shown = raw.decode("utf-8")
+    assert "\u017fearch" not in shown and "/search" not in shown
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    path, pub = signed
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "out")]) == 0
+
+
 def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
     # The tool catalog's risk classes (section 9) and the verifier's criteria table (section 6) are read from the tree.
     # report_rendered pins what the report read from each, so a change after rendering is named as such.
