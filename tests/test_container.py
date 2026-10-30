@@ -17,7 +17,7 @@ import json
 import re
 import shutil
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -193,6 +193,45 @@ def test_both_backends_ask_the_stop_once_more_after_the_commit(backend, stop_aft
     else:
         assert log == full
         assert outcome.stopped is None and outcome.guarded and outcome.proc.returncode == 0
+
+
+# --- The tool's timeout is cut once the commit is written ---------------------
+# The test below failed before its fix: both backends cut the timeout before the commit, so a commit that waited on
+# the chain's lock let the tool run past its deadline.
+
+
+@pytest.mark.parametrize("left_after_commit", [40, 0])
+def test_both_backends_cut_the_tool_timeout_to_what_is_left_after_the_commit(backend, monkeypatch, left_after_commit):
+    # The deadline is 100 seconds off when the guard comes up; the commit takes the rest but `left_after_commit`.
+    box, log, _ = backend
+    now = [datetime(2026, 10, 29, 12, 0, 0, tzinfo=UTC)]
+    deadline = datetime(2026, 10, 29, 12, 1, 40, tzinfo=UTC)
+    timeouts = []
+    if isinstance(box, fakebackend.FakeBackend):
+        box.on_tool = lambda r: timeouts.append(r.timeout)
+    else:
+        real = container._capture
+
+        def capture(cmd, name, timeout, **kw):
+            timeouts.append(timeout)
+            return real(cmd, name, timeout, **kw)
+
+        monkeypatch.setattr(container, "_capture", capture)
+
+    def commit():
+        log.append(("commit",))
+        now[0] = deadline - timedelta(seconds=left_after_commit)
+        return None
+
+    outcome = box.run(PROF, ARGV, "knight-nmap:test", GUARDED, name=NAME, timeout=300, deadline=deadline, clock=lambda: now[0], commit=commit)
+    guard_name = f"{NAME}-guard"
+    if left_after_commit:
+        assert timeouts == [left_after_commit]
+        assert outcome.stopped is None and outcome.proc.returncode == 0 and not outcome.closed
+    else:
+        # Nothing is left once the commit is written: the tool never starts, and the call's outcome closes the commit.
+        assert timeouts == [] and ("start", NAME) not in log and ("remove", guard_name) in log
+        assert outcome.proc is None and outcome.closed and outcome.stopped == "the engagement window ended before the tool started"
 
 
 def test_both_backends_turn_a_hung_tool_into_a_knight_timeout(backend):

@@ -5,7 +5,8 @@ spec check (container.check_isolation, so a spec Docker refuses is refused
 here in the same words), the stop check, the guard (its limit asked of the
 call's budget, `step`, as guard.start asks it), the stop check again,
 the window check, the call's `commit`, the stop check once more after a
-commit that went through, the tool, `ran`, and the guard's removal in a
+commit that went through, the window check again with the tool's timeout cut
+to what is left, the tool, `ran`, and the guard's removal in a
 `finally`, whatever came of the tool. A lab name lookup runs behind its own guard in that same order,
 and a list scan on any other network fails the test, since a name off the
 lab is looked up by the harness over DNS over HTTPS and never in a
@@ -237,18 +238,21 @@ class FakeBackend:
         why, proc, failed, started, closed, window_cut = None, None, None, time.monotonic(), False, False
         try:
             why = ask(True)
-            if not why:
-                # As Docker.run: the window end is measured once the guard is up, just before the tool starts.
-                cut = container.capped(run.timeout, deadline, (clock or container._wall)())
-                if cut is None:
-                    why, closed = "the engagement window ended before the tool started", True
-                else:
-                    window_cut, run.timeout = cut < run.timeout, cut
+            if not why and container.capped(run.timeout, deadline, (clock or container._wall)()) is None:
+                # As Docker.run: the window end is checked once the guard is up, so a call out of time commits nothing.
+                why, closed = "the engagement window ended before the tool started", True
             if not why and commit is not None:
                 # As Docker.run: the call's commit, after the stop check, then the stop asked once more before the tool.
                 why = commit()
                 if not why:
                     why = ask(True)
+            if not why:
+                # As Docker.run: the timeout is cut to what is left once the commit is written, just before the tool starts.
+                cut = container.capped(run.timeout, deadline, (clock or container._wall)())
+                if cut is None:
+                    why, closed = "the engagement window ended before the tool started", True
+                else:
+                    window_cut, run.timeout = cut < run.timeout, cut
             if not why:
                 started = time.monotonic()
                 try:

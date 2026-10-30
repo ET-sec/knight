@@ -292,8 +292,9 @@ class Backend(Protocol):
         given, is called as soon as the tool container is done, whatever came of it, while the guard is still up.
         `deadline`, the time the tool must be gone by (run.execute passes the call's hard deadline, never past the
         window end: commit.hard_deadline), cuts `timeout` to the seconds left on `clock` (the wall clock when
-        None), measured once the guard is up and just before the tool starts; once it has passed the tool never
-        starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
+        None), measured once the commit is written and just before the tool starts, so a commit that waited on the
+        chain's lock never lets the tool run past it; once it has passed, at the check before the commit or at that
+        one, the tool never starts and the outcome is stopped with `closed` set. `commit`, when given, is called once the guard is up,
         the stop asked again and the window found open, just before the tool starts, and never after a stop: it
         writes the call's commit (run.py) and returns None, or why the call may not start, which stops it as a stop
         does, its guard removed. After a commit that returns None the stop is asked once more, and a stop then
@@ -587,13 +588,9 @@ class Docker:
         try:
             # Starting the guard can take a while; a halt or a stop in that time still stops the tool.
             why = stopped(True) if stopped else None
-            if not why:
-                # The window end is measured now, after the guard start, so the tool never runs past it.
-                cut = capped(timeout, deadline, (clock or _wall)())
-                if cut is None:
-                    why, closed = "the engagement window ended before the tool started", True
-                else:
-                    window_cut, timeout = cut < timeout, cut
+            if not why and capped(timeout, deadline, (clock or _wall)()) is None:
+                # The window end is checked after the guard start, so a call whose time ran out meanwhile commits nothing.
+                why, closed = "the engagement window ended before the tool started", True
             if not why and commit is not None:
                 # The call's commit, after the stop check: nothing it spends is written for a call stopped here.
                 why = commit()
@@ -602,6 +599,14 @@ class Docker:
                     # landed while the commit was written still keeps the tool from starting; the call's outcome then
                     # names the commit and closes it.
                     why = stopped(True)
+            if not why:
+                # The tool's timeout is cut to what is left once the commit is written, since a commit that waited on
+                # the chain's lock spent part of the time, so the tool never runs past its deadline or the window end.
+                cut = capped(timeout, deadline, (clock or _wall)())
+                if cut is None:
+                    why, closed = "the engagement window ended before the tool started", True
+                else:
+                    window_cut, timeout = cut < timeout, cut
             if not why:
                 cmd = container_argv(
                     prof, argv, f"container:{guard_name}", name, isolation.run_id, isolation.engagement, isolation.lane, image, daemon=self.daemon,

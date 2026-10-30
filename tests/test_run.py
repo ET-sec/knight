@@ -3356,6 +3356,56 @@ def test_a_tool_whose_guard_comes_up_after_the_window_end_never_starts(verified,
     assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
 
 
+def _slow_commit(monkeypatch, sc, left, before, after):
+    """The window ends `left` seconds from now; the commit's chain write takes `before` seconds on that clock before it
+    lands, as one that waited on the chain's lock, and `after` more once it has."""
+    from datetime import datetime
+
+    end = datetime.fromisoformat(str(sc["window"]["end"]).replace("Z", "+00:00"))
+    clock = [end - timedelta(seconds=left)]
+    monkeypatch.setattr(credential, "_now", lambda: clock[0])
+    real = audit.append
+
+    def append(engagement, kind, data, *a, **k):
+        if kind == audit.CALL_STARTED:
+            clock[0] += timedelta(seconds=before)
+        entry = real(engagement, kind, data, *a, **k)
+        if kind == audit.CALL_STARTED:
+            clock[0] += timedelta(seconds=after)
+        return entry
+
+    monkeypatch.setattr(audit, "append", append)
+
+
+@needs_opa
+def test_a_tool_is_capped_at_the_window_end_measured_after_its_commit(verified, home, monkeypatch):
+    # Failed before its fix: the cap was measured before the commit, so a commit that waited 50
+    # seconds on the chain's lock let the tool run 50 seconds past the window end.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _slow_commit(monkeypatch, verified[0], 90, 50, 0)
+    assert run.execute(dict(SCAN), verified[0], verified[2]).status == "done"
+    (tool,) = fake.tools
+    assert 0 < tool.timeout <= 40
+
+
+@needs_opa
+def test_a_tool_whose_window_ends_while_its_commit_is_written_never_starts_and_closes_its_commit(verified, home, monkeypatch):
+    # Failed before its fix: the commit landed with 30 seconds of the window left and took 40 more,
+    # and the tool still started with the 30 seconds measured before it.
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    _slow_commit(monkeypatch, verified[0], 30, 0, 40)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert fake.tools == []
+    assert result.status == "halted", (result.status, result.reasons)
+    assert result.reasons[0].startswith(f"the engagement window ended at {verified[0]['window']['end']} before the tool started")
+    entry = _calls()[-1]
+    assert entry["status"] == "halted" and entry["cause"] == "window_closed" and "unstopped" not in entry
+    (start,) = _starts()
+    assert entry["start_entry"] == start["seq"] and _open_starts() == []
+
+
 @needs_opa
 @pytest.mark.parametrize("confirmed", [True, False])
 def test_a_tool_killed_at_the_window_end_is_halted_window_closed(verified, home, monkeypatch, confirmed):

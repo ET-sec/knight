@@ -1094,7 +1094,7 @@ def _execute(
             return result
 
         # No tool runs past its hard deadline, which is never past the window end: box.run cuts the profile's timeout to
-        # the seconds left before it, measured once the guard is up, and starts no tool once it has passed. The guard's
+        # the seconds left before it, measured once the commit is written, and starts no tool once it has passed. The guard's
         # docker commands wait only for what is left of the budget.
         try:
             outcome = box.run(
