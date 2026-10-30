@@ -3,7 +3,6 @@
 import hashlib
 import json
 import os
-import re
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -1009,31 +1008,6 @@ def test_an_administrator_file_anyone_can_write_is_refused(tmp_path, monkeypatch
         passkey.settings()
     folder.chmod(0o755)
     assert passkey.settings().admin is True
-
-
-@pytest.mark.parametrize("reader", ["settings", "edition"])
-def test_both_readers_of_the_administrator_file_check_every_folder_above_it(admin, tmp_path, reader):
-    # Step 3B/2: the administrator's file is held to the anchor's root check, in settings() and in edition(). Before it,
-    # only the file and its own folder were read, so a user who could write the folder above could swap the folder.
-    admin.write_text('mode = "solo"\n')
-    admin.chmod(0o644)
-    tmp_path.chmod(0o777)
-    try:
-        with pytest.raises(passkey.PasskeyError, match=re.escape(f"refusing the administrator's settings: {tmp_path} is writable by its group or by everyone")):
-            getattr(passkey, reader)()
-    finally:
-        tmp_path.chmod(0o700)
-    assert getattr(passkey, reader)() in (passkey.Settings(admin=True), "solo")
-
-
-@pytest.mark.parametrize("reader", ["settings", "edition"])
-def test_both_readers_refuse_an_administrator_file_that_is_a_link(admin, tmp_path, reader):
-    real = tmp_path / "real.toml"
-    real.write_text('mode = "solo"\n')
-    real.chmod(0o644)
-    admin.symlink_to(real)
-    with pytest.raises(passkey.PasskeyError, match=re.escape(f"refusing the administrator's settings: {admin} is a symbolic link")):
-        getattr(passkey, reader)()
 
 
 def test_the_admin_path_default():

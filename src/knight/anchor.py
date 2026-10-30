@@ -31,9 +31,7 @@ module starts no program: tests/test_anchor.py holds it to that.
 The root check. The anchor is trusted only when it is a regular file, not a symbolic link, owned by root and
 writable by no group and no one else, and when every folder above it, by its real path up to /, is owned by root
 and writable by no group and no one else. A user who owned any folder on that path could rename the root-owned
-folder away and put one of their own in its place. `passkey._admin_secure` holds the administrator's file,
-/etc/knight/knight.toml, to the same check, so both of its readers, `passkey.settings` and `passkey.edition`,
-refuse the same files.
+folder away and put one of their own in its place.
 
 It fails closed. `parse` refuses a version other than 1, a key it does not know at any level and a value of the
 wrong shape, so an anchor Knight does not fully understand is never read as if it said less.
