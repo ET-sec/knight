@@ -2,11 +2,9 @@
 
 Order matters, and every step fails closed:
 
-1. Read the engagement's writer card (keystore.ensure), so everything the
-   call writes can be sealed to its key; a call that cannot have one is
-   refused before any entry, `infra_fatal`, with no record. Then load the
-   tool profile and build the argument template. The approval binds the
-   hash of that template, so the command that runs is the one approved.
+1. Load the tool profile and build the argument template. The approval
+   binds the hash of that template, so the command that runs is the one
+   approved.
    A replay call fills its template from a finding in the sealed records,
    read through the reader its command unlocked before the first call
    (replay_reader); the loop itself never unwraps the root or asks for a
@@ -22,6 +20,12 @@ Order matters, and every step fails closed:
    before the anchor is asked, and those refusals are still recorded. Under
    the anchor's admin mode the call's commit in step 6 carries `anchor_admin`
    and `anchor_sha256`.
+   Then read the engagement's writer card (keystore.ensure), so everything
+   the call writes can be sealed to its key, and under file custody make the
+   key; a call that cannot have one is refused before any entry,
+   `infra_fatal`, with no record. A refusal recorded before the anchor is
+   asked reads the card first, the same way. So a call the anchor refuses
+   writes nothing, not even the engagement's key.
 2. Refuse a run id the verified audit chain names in an
    `injection_suspected` or `credential_revoke` entry that no
    `pause_acknowledged` entry signed with the operator's key answers
@@ -756,21 +760,37 @@ def _execute(
         mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
         if mismatch:
             return Result("refused", call, reasons=[mismatch], run_wide=True, failure_class=failure.POLICY)
-        # Everything the call writes is sealed to its engagement's key, so the writer card comes first: a call that
-        # cannot have one is refused before its first entry, unrecorded and uncounted (keystore.ensure).
+
+    def card_refusal() -> Result | None:
+        """None once the call holds its engagement's writer card; else the refusal, unrecorded and uncounted.
+
+        Everything the call writes is sealed to its engagement's key, so the card comes before the call's first entry
+        or record (keystore.ensure), and under file custody that makes the key. It is asked after the anchor, so a call
+        the anchor refuses writes nothing, not even a key. A refusal recorded before the anchor is asked (a grandfathered
+        tool, a replay call with no reader, a profile that does not load) asks for the card before its record.
+        """
         try:
-            keystore.ensure(call["engagement"], scope=verified_scope)
+            keystore.ensure(call["engagement"], scope=signed_scope)
         except audit.LockTimeout as exc:
             return Result("refused", call, reasons=[str(exc)], failure_class=exc.failure_class)
         except keystore.KeystoreError as exc:
             return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
+        return None
+
+    def recorded(result: Result) -> Result:
+        """`result`, with its run record written when this is no dry run and the call can have its writer card."""
+        if dry_run:
+            return result
+        refused = card_refusal()
+        if refused is not None:
+            return refused
+        result.record = write_record(result, {"plan": ref, "call_id": call_id})
+        return result
+
     # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
     # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
     if call["tool"] in tools.grandfathered():
-        result = Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"], failure_class=failure.POLICY)
-        if not dry_run:
-            result.record = write_record(result, {"plan": ref, "call_id": call_id})
-        return result
+        return recorded(Result("refused", call, reasons=[f"{call['tool']!r} is on the catalog's grandfather list, which knight run refuses until the milestone that builds its lane takes it off"], failure_class=failure.POLICY))
     # A halt file overrides the signed scope's initial value.
     verified_scope = audit.apply_halt(verified_scope)
     inputs = call.get("inputs") or {}
@@ -790,19 +810,14 @@ def _execute(
         if replays(prof) and not dry_run and not (reader is not None and reader.engagement == call["engagement"] and reader.unlocked):
             # The finding sits in sealed evidence, and the run loop never unwraps a root or asks for a passphrase:
             # Knight's own setup failed, so no run credential counts the refusal.
-            lost = Result("refused", call, reasons=[NO_READER.format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL)
-            lost.record = write_record(lost, {"plan": ref, "call_id": call_id})
-            return lost
+            return recorded(Result("refused", call, reasons=[NO_READER.format(engagement=call["engagement"])], failure_class=failure.INFRA_FATAL))
         replay = replay_request(call, prof, values, egress_port, reader)
         if replay is not None:
             slots |= replay[0]
             call["replay_of"] = replay[1]
         template = prof.argv(inputs, slots)
     except (profile.ProfileError, findings.FindingError) as exc:
-        result = Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY)
-        if not dry_run:
-            result.record = write_record(result, {"plan": ref, "call_id": call_id})
-        return result
+        return recorded(Result("refused", call, reasons=[str(exc)], failure_class=failure.POLICY))
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
     # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
     # recorded, as a call the harness cannot take at all; dispatch.execute_many asks before any call of a run, and
@@ -814,6 +829,10 @@ def _execute(
     # Read once: the approval and batch checks and the recorded settings below take this read, so the waiver a call
     # is held to and the admin mode its commit records are one and the same.
     anchor_admin = pinned is not None and pinned.admin
+    if not dry_run:
+        refused = card_refusal()
+        if refused is not None:
+            return refused
     digest = profile.args_sha256(template)
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")

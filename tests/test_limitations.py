@@ -121,9 +121,11 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
     assert "| [0021](0021-approval-2.md) |" in index
     assert index.index("[0020]") < index.index("[0021]") < index.index("[0023]")
     notes = (decisions / "0013-passkey-approvals.md").read_text().split("## Notes", 1)[1].split("## Built", 1)[0]
-    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:")]
-    assert len(note) == 1, "ADR 0013's Notes hold no note of 2026-10-30"
-    assert "`exec_sha256`" in note[0] and "0021-approval-2.md" in note[0]
+    # The same day's note for decision 0033 (the hold and close signer policy) sits beside it, so the one that points
+    # to decision 0021 is picked by its link.
+    note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:") and "0021-approval-2.md" in line]
+    assert len(note) == 1, "ADR 0013's Notes hold no note of 2026-10-30 that points to decision 0021"
+    assert "`exec_sha256`" in note[0]
 
 
 def test_limitations_says_what_sealed_evidence_leaves_open():

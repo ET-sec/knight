@@ -26,7 +26,7 @@ from cryptography.hazmat.primitives import serialization
 import anchorfix
 import childenv
 from test_approval import check_profile, file_call  # noqa: F401 - check_profile is a fixture
-from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, scope
+from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, records, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1030,7 +1030,8 @@ def test_doctor_checks_the_signing_key_against_the_anchor(tmp_path, monkeypatch,
 
 def test_only_the_choke_point_loads_an_operator_key():
     # The pin holds because every operator key is loaded in scope._private_key or scope._public_key. The anchor's own
-    # fingerprint_file reads a public key to print or pin it, and never decides what verifies.
+    # fingerprint_file reads a public key to print or pin it, and never decides what verifies. keystore._keys loads
+    # an engagement's evidence key from the bytes its own root derives (decision 0022), never an operator key.
     import ast
 
     loaders = {"load_pem_private_key", "load_pem_public_key", "load_der_private_key", "load_der_public_key",
@@ -1043,8 +1044,8 @@ def test_only_the_choke_point_loads_an_operator_key():
                 for node in ast.walk(fn):
                     if isinstance(node, ast.Attribute) and node.attr in loaders:
                         found.append(f"{path.name}:{fn.name}:{node.attr}")
-    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "scope.py:_private_key:load_pem_private_key",
-                     "scope.py:_public_key:load_pem_public_key"]
+    assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "keystore.py:_keys:from_private_bytes",
+                     "scope.py:_private_key:load_pem_private_key", "scope.py:_public_key:load_pem_public_key"]
 
 
 # --- the state folder and the ledger are the pinned ones (step 3B/5) --------------------------------------------
@@ -1678,9 +1679,10 @@ def test_run_execute_with_no_anchor_installed_is_refused(tmp_path, monkeypatch, 
     for dry_run in (True, False):
         with pytest.raises(run.RunError, match=re.escape(f"no anchor at {anchor.anchor_path()}")):
             run.execute(dict(SCAN), verified, owner[1], dry_run=dry_run)
-    # Refused before anything is written: no chain entry and no run record.
+    # Refused before anything is written: no chain entry, no run record, and no evidence key made for the engagement,
+    # whose store holds its run records (decision 0022).
     assert not audit.chain_path("lab-001").exists()
-    assert not (paths.home() / "runs").exists()
+    assert not records.engagement_dir("lab-001").exists() and not (paths.home() / "runs").exists()
     _pin(tmp_path, monkeypatch, owner[1])
     assert run.execute(dict(SCAN), verified, owner[1], dry_run=True).status == "dry_run"
 

@@ -431,7 +431,8 @@ def test_a_candidate_whose_call_cannot_be_hashed_stops_the_plan(home, tmp_path, 
         plan.make("lab-001", path, keys[1])
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1])]) != 0
     assert f"cannot hash what candidate {CRAWL} runs: drill" in capsys.readouterr().err
-    assert [e["kind"] for e in audit.read("lab-001")] == ["call"]
+    # No plan entry: the chain holds the scan's evidence key (decision 0022) and its call, as before planning.
+    assert [e["kind"] for e in audit.read("lab-001")] == ["evidence_key", "call"]
 
 
 

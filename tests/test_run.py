@@ -591,7 +591,7 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
     # subject_kind is the caller's, since an OSINT call carries it.
     assert seen["subject_kind"] == "host"
     # The run record says what ran, refused or not.
-    record = json.loads(result.record.read_text())
+    record = sealed.body(result.record)
     assert record["exec_sha256"] == want and record["call"]["exec_sha256"] == want
     # The dry run that batch signing and knight approve --call read carries the harness's hash too.
     dry = run.execute(dict(ZAP_SCAN, **FORGED), verified[0], verified[2], dry_run=True)
@@ -612,7 +612,7 @@ def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, 
     result = run.execute(dict(SCAN, exec_sha256="f" * 64), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["cannot read the catalog: drill"]
     assert "exec_sha256" not in result.call and docker.calls == []
-    assert json.loads(result.record.read_text())["status"] == "refused"
+    assert sealed.body(result.record)["status"] == "refused"
 
 
 # Slice 3.4/6: a standing approval binds the exec_sha256 of what it covers, so an edit to the profile, the catalog
@@ -658,7 +658,7 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
     ran = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified, public)
     assert ran.status == "done", ran.reasons
-    assert json.loads(ran.record.read_text())["approval_basis"] == "standing"
+    assert sealed.body(ran.record)["approval_basis"] == "standing"
     # The profile's memory changes after the plan record: the harness's hash for the call moves, and the entry names the old one.
     check_profile["memory"] = "2g"
     assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
@@ -829,7 +829,7 @@ def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
 # Slice 2.1 (each failed before its fix): the audit chain outlives the shred of an engagement's evidence, so no text
 # the tool wrote reaches it. The chain holds a fixed reason and its code; the full text is in the sealed run record.
 def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, docker, monkeypatch, capsys):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     # The nmap parser's message quotes the root tag of the output it refuses.
     docker.stdout = b"<KNIGHTCANARY21SEALME/>"
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -848,7 +848,7 @@ def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, doc
 
 
 def test_foreign_addresses_stay_in_the_sealed_record(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     # The gate approved 172.18.0.2; the output speaks for two other addresses.
     host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
     docker.stdout = b"<nmaprun>" + host.replace(b"172.18.0.2", b"172.18.0.9") + host.replace(b"172.18.0.2", b"172.18.0.7") + b"</nmaprun>"
@@ -867,7 +867,7 @@ def test_foreign_addresses_stay_in_the_sealed_record(verified, home, docker, mon
 def test_the_sealed_record_names_every_foreign_address(verified, home, docker, monkeypatch):
     # Failed before its fix: the sealed detail named the first three addresses only, and the chain
     # holds none, so the rest were named nowhere.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
     others = [f"172.18.0.{n}".encode() for n in (3, 4, 5, 6, 7)]
     docker.stdout = b"<nmaprun>" + b"".join(host.replace(b"172.18.0.2", other) for other in others) + b"</nmaprun>"
@@ -1753,7 +1753,7 @@ def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, st
     fake.answers["nmap.service_scan"] = lambda r: output
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == status, result.reasons
-    assert json.loads(result.record.read_text())["parser"] == "nmap_xml_v1"
+    assert sealed.body(result.record)["parser"] == "nmap_xml_v1"
     assert "parser" not in records.chain("lab-001")[-1]["data"]
 
 

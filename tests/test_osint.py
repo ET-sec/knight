@@ -898,7 +898,7 @@ def test_the_osint_record_names_the_parser_that_read_the_reply(signed, box, monk
     box.outputs = [envelope(question, fixture(body) if body else dns_answers()[question])]
     result = go(box, call(tool=tool), verified(signed))
     assert result.status == "done", result.reasons
-    assert json.loads(result.record.read_text())["parser"] == parser == osint.parser_name(tool)
+    assert sealed.body(result.record)["parser"] == parser == osint.parser_name(tool)
     # The facts entry covers the name through the record's hash and carries no key of its own for it.
     assert "parser" not in entries(osint.FACTS)[-1]
 

@@ -897,6 +897,9 @@ def test_a_planned_call_with_an_owners_proof_check_is_still_current(home, tmp_pa
     sc = {**yaml.safe_load(EXAMPLE.read_text())["scope"], "authorization": auth}
     world = ta.World({ta.rec("lab.test"): [ta.value(sc)]}, extra_zones=(ta.LAB,))
     monkeypatch.setattr(authorize, "Prover", functools.partial(authorize.Prover, fetch=world.web, now=lambda: world.clock[0], resolver_urls=[ta.R1, ta.R2], anchors=world.h.anchors()))
+    # A letter mode scope refuses file custody, so the engagement's key is made under passphrase custody first, as the
+    # operator would before its first run (decision 0022); the evidence_key entry changes no fact either.
+    sealed.key("lab-001", {"authorization": auth})
     path, doc, calls = planned(tmp_path, keys, capsys, authorization=auth)
     result = run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert result.status == "done", result.reasons

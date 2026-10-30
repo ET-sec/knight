@@ -112,8 +112,9 @@ def test_after_close_reads_fail_closed_and_other_engagements_verify(two, keys):
 
 
 def test_after_close_a_claim_and_a_standing_approved_call_are_refused(two, keys):
-    #  An approval signed before the close is still in its time.
-    call = {"engagement": ENGAGEMENT, "run_id": "r2", **SCAN}
+    #  An approval signed before the close is still in its time. It binds exec_sha256,
+    # as every approval does since approval/2 (decision 0021).
+    call = {"engagement": ENGAGEMENT, "run_id": "r2", **SCAN, "exec_sha256": "e" * 64}
     signed_call = approval.sign(dict(call), two[ENGAGEMENT]["operator"], keys[0])
     entry = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
     assert audit.halted(ENGAGEMENT) and audit.apply_halt(two[ENGAGEMENT])["halted"] is True

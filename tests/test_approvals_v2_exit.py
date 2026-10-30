@@ -27,6 +27,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import sealed
 import yaml
 from opabin import needs_opa
 
@@ -118,7 +119,7 @@ def test_exit_a_standing_approval_stops_covering_an_exploit_profile_once_an_edit
     audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified_scope), "chain_head": None, "candidates": [candidate]})
     ran = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified_scope, public)
     assert ran.status == "done", ran.reasons
-    assert json.loads(ran.record.read_text())["approval_basis"] == "standing"
+    assert sealed.body(ran.record)["approval_basis"] == "standing"
     # The edit lands after the plan record: the harness's hash for the call moves, and the entry names the old one.
     EDITS[edit](check_profile)
     assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
@@ -128,7 +129,7 @@ def test_exit_a_standing_approval_stops_covering_an_exploit_profile_once_an_edit
     assert refused.status == "refused" and not refused.gate_refused
     assert refused.failure_class == failure.POLICY
     assert f"the call differs from plan {sha[:12]} rank 1 in exec_sha256" in refused.reasons[0] and "plan again" in refused.reasons[0]
-    assert json.loads(refused.record.read_text())["claim_refused"] is True
+    assert sealed.body(refused.record)["claim_refused"] is True
     assert len(docker.calls) == started
     # The entry itself stopped covering the call: the same call off the plan reaches the gate, which finds no entry
     # for the new hash.
@@ -220,7 +221,7 @@ def test_exit_a_caller_value_is_replaced_by_the_harness_value_in_the_gate_input(
     ran = run.execute(dict(SCAN, **FORGED), verified[0], verified[2])
     assert ran.status == "done", ran.reasons
     assert asked and all(seen["exec_sha256"] == want and not HARNESS_ONLY & seen.keys() for seen in asked)
-    record = json.loads(ran.record.read_text())
+    record = sealed.body(ran.record)
     assert record["exec_sha256"] == want and record["call"]["exec_sha256"] == want
     assert not HARNESS_ONLY & record["call"].keys()
     # knight gate check hands the gate the same input from a call file that carries the forged values.
