@@ -338,3 +338,23 @@ def test_a_key_made_under_file_custody_is_refused_for_a_later_letter_mode_scope(
     assert kinds(ENGAGEMENT) == [keystore.KEY]
     # The scope the key was made under still gets its card.
     assert keystore.ensure(ENGAGEMENT, scope=own) == card
+
+
+@pytest.mark.parametrize("short", [b"a", b"1234", b"eleven char"])
+def test_a_new_root_is_never_wrapped_under_a_short_passphrase(monkeypatch, short) -> None:
+    # Failed before its fix: only an empty passphrase was refused, so a root wrapped under "a" fell to
+    # an offline guess at its copied root.wrapped in minutes.
+    with pytest.raises(keystore.KeystoreError, match=f"a new evidence key passphrase must be at least "
+                                                     f"{keystore.PASSPHRASE_MIN} characters long; this one has {len(short)}"):
+        keystore.create(ENGAGEMENT, passphrase(short), scope=SELF_OWNED)
+    assert not (records.keys_dir(ENGAGEMENT) / keystore.WRAPPED).exists() and kinds(ENGAGEMENT) == []
+    # The rule is for new roots only: a root wrapped before it still opens under its passphrase.
+    floor = keystore.PASSPHRASE_MIN
+    monkeypatch.setattr(keystore, "PASSPHRASE_MIN", 1)
+    card = keystore.create(ENGAGEMENT, passphrase(short), scope=SELF_OWNED)
+    monkeypatch.setattr(keystore, "PASSPHRASE_MIN", floor)
+    with keystore.unwrapped(ENGAGEMENT, passphrase(short)) as keys:
+        assert keys.card == card
+    # Twelve characters, here non-ASCII ones, are enough.
+    keystore.create(OTHER, passphrase("ünïcødé-pass".encode()), scope=SELF_OWNED)
+    assert kinds(OTHER) == [keystore.KEY]

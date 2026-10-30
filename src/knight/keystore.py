@@ -84,6 +84,9 @@ CARD = "writer.json"
 KEK = "kek.file"
 _VERSION = 1
 _PASSPHRASE_BYTES = 4096
+# The fewest characters a passphrase that wraps a new root may have, so a copied wrapped root does not fall to an
+# offline guess of every short passphrase. Never applied when a root is unwrapped, so roots wrapped before stay readable.
+PASSPHRASE_MIN = 12
 
 Ask = Callable[[bool], bytes]
 
@@ -319,7 +322,8 @@ class FileCustody(Custody):
 class PassphraseCustody(Custody):
     """A key encryption key derived from the operator's passphrase with Argon2id wraps the root.
 
-    `ask(new)` returns the passphrase; `new` is true when a root is being wrapped, so a prompt can ask twice.
+    `ask(new)` returns the passphrase; `new` is true when a root is being wrapped, so a prompt can ask twice, and then
+    a passphrase shorter than PASSPHRASE_MIN characters is refused.
     """
 
     kind = "passphrase"
@@ -335,6 +339,12 @@ class PassphraseCustody(Custody):
         value = bytearray(self._ask(new))
         if not value:
             raise KeystoreError("the passphrase is empty")
+        if new:
+            length = len(bytes(value).decode("utf-8", errors="replace"))
+            if length < PASSPHRASE_MIN:
+                _zero(value)
+                raise KeystoreError(f"a new evidence key passphrase must be at least {PASSPHRASE_MIN} characters long; "
+                                    f"this one has {length}, and nothing was made")
         return value
 
     @staticmethod
