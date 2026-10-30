@@ -609,9 +609,11 @@ def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut():
         # The tool must still run, so the failure below is the drop and never a container that is gone.
         assert livelab.ps("-q", "--filter", f"name=^{tool}$") != []
         cut = reach()
-        # busybox wget says its connection timed out; a docker error such as "No such container" would mean the
-        # exec never reached the tool's namespace.
-        assert cut.returncode != 0 and "timed out" in cut.stderr and "No such container" not in cut.stderr, (cut.returncode, cut.stderr)
+        # The cut shows as one of two wget errors: "timed out" while the guard's drop rules hold the packets, or "Network
+        # unreachable" once the guard container has exited and Docker took the shared namespace's interface with it, which
+        # is what the lab job saw. A docker error such as "No such container" would mean the exec never reached the
+        # tool's namespace, so it never counts as the cut.
+        assert cut.returncode != 0 and ("timed out" in cut.stderr or "Network unreachable" in cut.stderr) and "No such container" not in cut.stderr, (cut.returncode, cut.stderr)
     finally:
         livelab.docker("rm", "-f", tool)
         with contextlib.suppress(guard.GuardError):
