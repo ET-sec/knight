@@ -52,3 +52,4 @@ The system design names nine failure classes (section 14.1) and says which reade
 ## Notes
 
 - Note, 2026-10-29: slice 1.7 writes `unknown_outcome`, so eight of the nine classes may be written. `knight reconcile` writes it on the `abandoned` outcome of a call whose process died after its commit and before its outcome (`src/knight/reconcile.py`); no run credential counts it, and the injection pause does not. `operator` is still written by no code path, and `infra_disruption` is reserved for a later slice.
+- Note, 2026-10-30: slice 3.5 adds an `infra_fatal` site to the run loop. A record that breaks its parser's declared fields (`parsers.FieldError` in `src/knight/parsers.py`) fails the call with `failure: harness` in its run record and class `infra_fatal` (`src/knight/run.py`), so neither the injection pause nor a run credential counts it. Where the table in item 2 says `target_caused` for output the parser refused, read a `ParseError` other than `FieldError`.

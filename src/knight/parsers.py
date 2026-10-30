@@ -3,18 +3,20 @@
 An entry gives a parser's name, its kind, the function that reads the output,
 the run record field its records go to, the injection corpus family that
 tests it, or None while it has none, and the fields its records hold. The
-function bodies stay in parse.py and osint_parse.py; this module only names
-them. It imports parse and parse never imports it at load time, since
-osint_parse.py imports parse too and a back import would be circular.
+function bodies stay in parse.py; this module only names them. It imports
+parse, so parse imports it only inside parse.parse, since a load-time import
+back would be circular. The OSINT parsers in osint_parse.py are not in the
+table yet.
 
 Every record a tool parser returns is checked against its declared fields
 before anything else reads it: each key is declared, each declared key is
-there, and each value has its kind. A text value is within its cap and free
-of the characters parse.clean strips, which is ADR 0016's fourth property
-("every parsed field is free of control and override characters and within
-its cap") held for every call at run time. `basis` is a map whose keys are
-declared too; nothing is checked deeper, so a list is checked for its length
-and, for a list of text, each item's cap.
+there, and each value has its kind. Each top-level text value and each
+`basis` value is checked for its cap and for the control and override
+characters parse.clean strips, which holds the third property under point 4
+of ADR 0016 ("every parsed field is free of control and override characters
+and within its cap") for those values on every call at run time. A list is
+checked for its length, and a list of text for each item's length; the
+parsers clean list items themselves.
 
 For the confined parser child: each parser is a top-level
 function, so the child can import it by its module and name. replay_v1 reads

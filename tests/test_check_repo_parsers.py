@@ -72,8 +72,22 @@ def test_an_exception_list_entry_with_a_family_fails(monkeypatch):
     assert len(errors) == 1 and "zap_json_v1" in errors[0] and "drop it from the exception list" in errors[0]
 
 
+def test_an_exception_list_entry_that_is_not_registered_fails(monkeypatch):
+    mod = load()
+    monkeypatch.setattr(mod, "NO_FAMILY_YET", (*mod.NO_FAMILY_YET, "ghost_v1"))
+    errors = check(mod)
+    assert errors == ["parsers: NO_FAMILY_YET names ghost_v1, which is not a registered parser"]
+
+
 def test_a_family_with_no_tracked_corpus_file_fails(tree):
     mod = tree({"tests/injection/corpus/banners.yaml": "[]\n"})
+    errors = check(mod)
+    assert errors == ["parsers: scrapling_crawl_v1 names the family pages, but tests/injection/corpus/pages.yaml is not tracked"]
+
+
+def test_a_corpus_file_on_disk_that_is_not_tracked_fails(tree, tmp_path):
+    mod = tree({"tests/injection/corpus/banners.yaml": "[]\n"})
+    (tmp_path / "tests/injection/corpus/pages.yaml").write_text("[]\n")
     errors = check(mod)
     assert errors == ["parsers: scrapling_crawl_v1 names the family pages, but tests/injection/corpus/pages.yaml is not tracked"]
 
@@ -94,3 +108,11 @@ def test_a_tool_profile_naming_an_unregistered_parser_fails(tree):
     profiles = {"profiles/web/stray.yaml": "tool: stray\nparser: stray_json_v1\n", "profiles/osint/rdap.yaml": "tool: rdap\nparser: rdap_json_v1\n"}
     mod = tree(corpus | profiles)
     assert check(mod) == ["profiles/web/stray.yaml: parser 'stray_json_v1' is not a registered tool parser"]
+
+
+def test_a_tool_profile_naming_an_osint_kind_parser_fails(tree, monkeypatch):
+    planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="osint_planted_v1", kind="osint")
+    monkeypatch.setitem(parsers.REGISTRY, "osint_planted_v1", planted)
+    corpus = {f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages")}
+    mod = tree(corpus | {"profiles/scout/planted.yaml": "tool: planted\nparser: osint_planted_v1\n"})
+    assert check(mod) == ["profiles/scout/planted.yaml: parser 'osint_planted_v1' is not a registered tool parser"]

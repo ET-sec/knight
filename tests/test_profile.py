@@ -1,11 +1,12 @@
 """Typed profile inputs: the port list and the naabu profile."""
 
+import dataclasses
 from pathlib import Path
 
 import pytest
 import yaml
 
-from knight import profile
+from knight import parsers, profile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -61,6 +62,14 @@ def test_a_profile_naming_an_unregistered_parser_fails_validate():
             profile.validate(dict(data, parser=bad), "scout", "nmap")
     del data["parser"]
     profile.validate(data, "scout", "nmap")
+
+
+def test_a_tool_profile_naming_an_osint_kind_parser_fails_validate(monkeypatch):
+    planted = dataclasses.replace(parsers.REGISTRY["nmap_xml_v1"], name="osint_planted_v1", kind="osint")
+    monkeypatch.setitem(parsers.REGISTRY, "osint_planted_v1", planted)
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    with pytest.raises(profile.ProfileError, match="is not a registered tool parser"):
+        profile.validate(dict(data, parser="osint_planted_v1"), "scout", "nmap")
 
 
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])

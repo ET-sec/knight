@@ -184,6 +184,8 @@ Files you will touch:
 - `profiles/<lane>/<tool>.<profile>.yaml`, one per catalog profile
 - a build folder at the top of the repository, or a pinned upstream image
 - `src/knight/parse.py`
+- `src/knight/parsers.py`
+- `tests/injection/corpus/<family>.yaml`
 - `policy/gate_test.rego`
 - a test file, such as `tests/test_tools.py`
 - the CI `lab` job in `.github/workflows/ci.yml`

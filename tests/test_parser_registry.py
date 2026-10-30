@@ -65,6 +65,38 @@ def test_a_parser_that_emits_an_undeclared_field_fails_the_call(monkeypatch):
 # Each test below pins behavior this slice must keep.
 
 
+def test_every_record_and_every_value_rule_is_enforced(monkeypatch):
+    from knight import parsers
+
+    real = parsers.REGISTRY["naabu_json_v1"]
+    good = {"address": "192.0.2.10", "port": 80, "protocol": "tcp", "state": "open", "basis": {"state": "observed"}}
+
+    def emitting(*records):
+        monkeypatch.setitem(parsers.REGISTRY, "naabu_json_v1", dataclasses.replace(real, function=lambda data: list(records)))
+
+    for bad, text in (
+        ({"address": "192.0.2.10‮"}, "control or override character"),
+        ({"address": 7}, "is not text"),
+        ({"address": None}, "is None"),
+        ({"port": True}, "is not a whole number"),
+    ):
+        emitting({**good, **bad})
+        with pytest.raises(parsers.FieldError, match=text):
+            parsers.parse("naabu_json_v1", b"")
+    # Every record is checked, the second as much as the first.
+    emitting(good, {**good, "banner": "nginx"})
+    with pytest.raises(parsers.FieldError, match="record 1"):
+        parsers.parse("naabu_json_v1", b"")
+    parsers._value(None, parsers.Field("text", nullable=True), "w")
+    listed = parsers.Field("list", 2, item_cap=3)
+    parsers._value(["abc", "d"], listed, "w")
+    with pytest.raises(parsers.FieldError, match="of at most 2 items"):
+        parsers._value(["a"] * 3, listed, "w")
+    for value in (["a", 1], ["a" * 4]):
+        with pytest.raises(parsers.FieldError, match="not text of at most 3 characters"):
+            parsers._value(value, listed, "w")
+
+
 def _crawl(*pages):
     lines = [json.dumps({"kind": "page", **p}) for p in pages] + [json.dumps({"kind": "summary", "pages": len(pages)})]
     return "\n".join(lines).encode()
