@@ -409,7 +409,8 @@ def test_a_replay_call_under_passphrase_custody_never_asks_inside_the_run(verifi
     asked = []
     monkeypatch.setattr(keystore, "passphrase_prompt", conftest.REAL_PASSPHRASE_PROMPT)
     monkeypatch.setattr(keystore.getpass, "getpass", lambda prompt: asked.append(prompt) or conftest.TEST_PASSPHRASE.decode())
-    monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: False)
+    # A terminal is there to ask on, so a run that opened its own reader would reach getpass and show in `asked`.
+    monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: True)
     before = len(docker.calls)
     alone = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2])
     assert alone.status == "refused" and alone.failure_class == failure.INFRA_FATAL, (alone.failure_class, alone.reasons)
@@ -426,10 +427,15 @@ def test_a_replay_call_under_passphrase_custody_never_asks_inside_the_run(verifi
     served = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2], reader=reader)
     assert served.status == "done", served.reasons
     assert asked == []
-    # A reader for another engagement is no reader for this call.
-    other = records.open("lab-002")
+    # An unlocked reader for another engagement is no reader for this call.
+    sealed.key("lab-002")
+    other = records.open("lab-002").unlock()
+    assert other.unlocked
+    before = len(docker.calls)
     stranger = run.execute({**REPLAY, "inputs": {"finding": ftp["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2], reader=other)
-    assert stranger.status == "refused" and stranger.failure_class == failure.INFRA_FATAL
+    assert stranger.status == "refused" and stranger.failure_class == failure.INFRA_FATAL, (stranger.failure_class, stranger.reasons)
+    assert stranger.reasons == [run.NO_READER.format(engagement="lab-001")]
+    assert asked == [] and len(docker.calls) == before
 
 
 def test_a_call_for_an_engagement_its_scope_does_not_name_makes_no_key_and_writes_nothing(verified, home, docker):

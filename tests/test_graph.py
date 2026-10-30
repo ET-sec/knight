@@ -266,9 +266,9 @@ def test_a_missing_record_stops_the_build(home):
 
 def test_changed_or_missing_evidence_stops_the_build(home):
     path = record(nmap(port(80)))
-    evidence = sealed.evidence_file("lab-001", body_from(path)["evidence_sha256"])
-    evidence.write_bytes(b"swapped")
-    with pytest.raises(graph.GraphError, match="no longer matches its hash"):
+    # Sealed properly for this engagement, so only the hash check can catch the swap.
+    evidence = sealed.write_evidence("lab-001", body_from(path)["evidence_sha256"], b"swapped")
+    with pytest.raises(graph.GraphError, match=r"no longer matches its hash.*does not match its hash"):
         graph.build("lab-001")
     evidence.unlink()
     with pytest.raises(graph.GraphError, match="is missing"):

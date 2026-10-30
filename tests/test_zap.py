@@ -482,6 +482,25 @@ def test_a_report_about_another_host_is_not_used(verified, home, docker, monkeyp
 
 
 @needs_opa
+def test_a_report_naming_many_foreign_origins_seals_every_one_and_keeps_them_out_of_the_chain(verified, home, docker, monkeypatch):
+    # The sealed record names every origin the gate did not approve, however many there are, and the
+    # chain keeps only the count and the code, since each origin is the target's text.
+    places = [("bank.example", 80), ("mail.example", 25), ("shop.example", 8080), ("wiki.example", 8443), ("juice-shop.lab.test", 3001)]
+    sites = [report(alert(instances=[inst(uri=f"http://{host}:{port}/")]), host=host, port=port)["site"][0] for host, port in places]
+    body = raw({**report(), "site": sites})
+    result = scan_through_the_loop(verified, docker, monkeypatch, body=body)
+    assert result.status == "failed" and result.alerts is None and findings.collect("lab-001") == []
+    origins = [f"http://{host}:{port}" for host, port in places]
+    (detail,) = sealed.body(result.record)["detail"]
+    assert all(origin in detail for origin in origins), detail
+    assert result.reasons == ["the scanner's report names 5 origins the gate did not approve for this call; nothing from it is used"]
+    (entry,) = [e["data"] for e in audit.entries("lab-001") if e["kind"] == "call"]
+    assert entry["status"] == "failed" and entry["reason_code"] == run.FOREIGN_ORIGINS and entry["reasons"] == result.reasons
+    chain = audit.chain_path("lab-001").read_text()
+    assert not any(host in chain for host, _ in places if host != "juice-shop.lab.test") and "juice-shop.lab.test:3001" not in chain
+
+
+@needs_opa
 def test_a_hostile_report_fails_the_call_and_gives_no_findings(verified, home, docker, monkeypatch):
     result = scan_through_the_loop(verified, docker, monkeypatch, body=raw(report(alert(riskcode="7"))))
     assert result.status == "failed" and "parser refused" in result.reasons[0]

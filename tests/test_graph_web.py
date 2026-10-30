@@ -260,8 +260,9 @@ def test_a_crawl_record_that_breaks_the_parsers_shape_stops_the_build(home, muta
 
 def test_changed_crawl_evidence_stops_the_build(home):
     crawl(SHOP)
-    sealed.evidence_file("lab-001", run.store_evidence("lab-001", SHOP)).write_bytes(b"changed")
-    with pytest.raises(graph.GraphError, match="no longer matches its hash"):
+    # Sealed properly for this engagement, so only the hash check can catch the change.
+    sealed.write_evidence("lab-001", run.store_evidence("lab-001", SHOP), b"changed")
+    with pytest.raises(graph.GraphError, match=r"no longer matches its hash.*does not match its hash"):
         graph.build("lab-001")
 
 

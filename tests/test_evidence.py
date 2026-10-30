@@ -75,28 +75,31 @@ def test_a_cut_reordered_or_unterminated_stream_is_refused() -> None:
     flipped = bytearray(blob)
     flipped[prefix + 5] ^= 1
 
+    # Each case names the check that must catch it, so a stream check that stops working cannot hide behind the
+    # final hash check, which every cut or reordered stream also fails.
+    chunk = r"chunk \d+ of this sealed object is changed, out of order, or not the last one"
     cases = {
-        "the last chunk cut off": head + b"".join(parts[:3]),
-        "a middle chunk cut out": head + parts[0] + parts[2] + parts[3],
-        "two chunks swapped": head + parts[1] + parts[0] + parts[2] + parts[3],
-        "a chunk repeated": head + parts[0] + parts[0] + parts[1] + parts[2] + parts[3],
-        "one byte cut from the end": blob[:-1],
-        "bytes after the last chunk": blob + bytes(16),
-        "a changed byte": bytes(flipped),
-        "no body at all": head,
-        "the header alone": blob[:20],
-        "another magic": b"XNEV" + blob[4:],
-        "another version": blob[:4] + bytes([9]) + blob[5:],
-        "an unknown suite": blob[:5] + bytes([7]) + blob[6:],
+        "the last chunk cut off": (head + b"".join(parts[:3]), chunk),
+        "a middle chunk cut out": (head + parts[0] + parts[2] + parts[3], chunk),
+        "two chunks swapped": (head + parts[1] + parts[0] + parts[2] + parts[3], chunk),
+        "a chunk repeated": (head + parts[0] + parts[0] + parts[1] + parts[2] + parts[3], chunk),
+        "one byte cut from the end": (blob[:-1], chunk),
+        "bytes after the last chunk": (blob + bytes(16), chunk),
+        "a changed byte": (bytes(flipped), chunk),
+        "no body at all": (head, "cut short: its last chunk is missing"),
+        "the header alone": (blob[:20], "cut short"),
+        "another magic": (b"XNEV" + blob[4:], "does not start with KNEV"),
+        "another version": (blob[:4] + bytes([9]) + blob[5:], "format version 9"),
+        "an unknown suite": (blob[:5] + bytes([7]) + blob[6:], "names suite 7"),
     }
-    for case, bad in cases.items():
-        with pytest.raises(evidence.EvidenceError):
+    for case, (bad, reason) in cases.items():
+        with pytest.raises(evidence.EvidenceError, match=reason):
             evidence.open_(key, bad, header, digest)
             pytest.fail(f"{case}: opened")
     # Data that fills its chunks exactly still ends on a marked last chunk, so cutting that chunk is seen too.
     exact_parts = chunks(exact_blob, prefix)
     assert len(exact_parts) == 2 and evidence.open_(key, exact_blob, header, hashlib.sha256(exact).hexdigest()) == exact
-    with pytest.raises(evidence.EvidenceError):
+    with pytest.raises(evidence.EvidenceError, match=chunk):
         evidence.open_(key, head + exact_parts[0], header, hashlib.sha256(exact[:evidence.CHUNK]).hexdigest())
 
 
