@@ -65,6 +65,11 @@ A call that raises out of its lane is refused, and when it names an
 engagement and a run id it is recorded as a refused `call` or
 `osint_query` entry of class `infra_fatal`, which no run credential counts.
 
+Before any call, the run asks for the root-owned anchor (anchor.require,
+decision B2), so on a host with none it raises and nothing is recorded.
+Each call asks again as it starts; one refused there, because the anchor
+went away while the run went on, is recorded as above.
+
 A termination signal, a hangup or Ctrl+C stops the run. The command line turns
 SIGTERM and SIGHUP into the KeyboardInterrupt Ctrl+C raises (cli.main), unless
 the caller set one to be ignored, as nohup does for SIGHUP, and the interrupt
@@ -153,6 +158,13 @@ def execute_many(
         raise run.RunError(f"workers must be 1 to {MAX_WORKERS}")
     if not 1 <= per_target <= workers:
         raise run.RunError("per_target must be at least 1 and no more than workers")
+    if calls:
+        # Decision B2: every call knight run starts needs the anchor. Asked once before any call, so a run on a host with
+        # none is refused whole and writes nothing, as a single knight run --call is. Asked for recon, the class with the
+        # least reach, so a run is refused here only when no call in it could start. Each call asks again as it starts
+        # (run._execute, and `one` below for a lookup): an anchor removed while the run goes on refuses the calls after
+        # it, and each of those is recorded as refused, class infra_fatal.
+        anchor.require("recon")
     limits: dict[str, threading.Semaphore] = defaultdict(lambda: threading.Semaphore(per_target))
     guard = threading.Lock()
     stopped: dict[str, str] = {}

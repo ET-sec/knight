@@ -337,8 +337,9 @@ def require(tool_class: str) -> Anchor | None:
     """The installed anchor, which every call `knight run` starts needs; AnchorError when none is installed.
 
     run.py `_execute` asks it once the profile names the call's class, before a dry run returns and before any
-    lookup, claim or spend, so a plan batch's dry run asks it too. dispatch.py `execute_many` asks it for each osint
-    lane call before the lane starts; `knight osint run` does not ask it. A class in FREE_CLASSES (none) and a test with
+    lookup, claim or spend, so a plan batch's dry run asks it too. dispatch.py `execute_many` asks it once before any
+    call of a run, so a run on a host with none writes nothing, and again for each osint lane call before the lane
+    starts; `knight osint run` does not ask it. A class in FREE_CLASSES (none) and a test with
     ENFORCE off get None with no anchor installed. An anchor that is unsafe or not understood raises whatever the
     class: no call starts until it is fixed. The anchor is returned whether its admin mode is on or off, and the run
     records admin mode in the call's commit.

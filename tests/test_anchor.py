@@ -1544,22 +1544,54 @@ def test_every_class_needs_the_anchor(enforced):
             anchor.require(cls)
 
 
+LOOKUP = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"}
+
+
 def test_a_lookup_knight_run_starts_needs_the_anchor_too(tmp_path, monkeypatch, owner_and_agent, enforced, idle_daemons):
     # Failed before the fix: dispatch handed an osint lane call to osint.execute without asking the anchor,
     # so knight run --calls ran passive lookups on a host with none. knight osint run is not knight run, and stays free.
+    # The run asks once before any call, and each lookup asks again as it starts.
     from knight import dispatch, osint
 
     owner, _ = owner_and_agent
     ran = []
     monkeypatch.setattr(osint, "execute", lambda c, scope, **kw: ran.append(c) or osint.Result("done", dict(c)))
-    lookup = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"}
     verified = {"engagement": "lab-001", "osint": {"subjects": {"domains": ["example.com"]}}}
-    (result,) = dispatch.execute_many([dict(lookup)], verified, owner[1], workers=1)
-    assert ran == [] and result.status == "refused"
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"no anchor at {anchor.anchor_path()}")):
+        dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
+    assert ran == []
+    path = _pin(tmp_path, monkeypatch, owner[1])
+    (result,) = dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
+    assert ran == [LOOKUP] and result.status == "done"
+    # An anchor removed once the run has started refuses the lookups after it, each one recorded as refused.
+    read = anchor.require
+
+    def then_gone(tool_class):
+        found = read(tool_class)
+        path.unlink(missing_ok=True)
+        return found
+
+    monkeypatch.setattr(anchor, "require", then_gone)
+    (result,) = dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
+    assert ran == [LOOKUP] and result.status == "refused" and result.failure_class == "infra_fatal"
     assert any(f"no anchor at {anchor.anchor_path()}" in why for why in result.reasons)
-    _pin(tmp_path, monkeypatch, owner[1])
-    (result,) = dispatch.execute_many([dict(lookup)], verified, owner[1], workers=1)
-    assert ran == [lookup] and result.status == "done"
+
+
+def test_knight_run_calls_with_no_anchor_records_nothing(tmp_path, monkeypatch, owner_and_agent, enforced, capsys):
+    # Failed before the fix: knight run --calls on a host with no anchor refused each call inside the pool,
+    # where every refusal wrote a run record or a query and an infra_fatal entry in the chain. The run now asks the
+    # anchor once before any call, so nothing is written, as for a single knight run --call.
+    import json
+
+    owner, _ = owner_and_agent
+    lab = _owner_scope(tmp_path, owner)
+    calls = tmp_path / "calls.json"
+    calls.write_text(json.dumps([SCAN, LOOKUP]), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["run", "--scope", str(lab), "--pub", str(owner[1]), "--calls", str(calls)]) == 2
+    assert f"no anchor at {anchor.anchor_path()}" in capsys.readouterr().err
+    assert not audit.chain_path("lab-001").exists()
+    assert not (paths.home() / "runs").exists()
 
 
 def test_the_seam_is_off_only_in_the_tests():

@@ -7,7 +7,10 @@ Order matters, and every step fails closed:
    Once the profile loads, require the root-owned anchor (anchor.require,
    step 3B/7): with none installed the call is refused before any lookup,
    claim or spend and before a dry run returns, and nothing is written for
-   it. A grandfathered tool and a profile that does not load are refused
+   it. Under `knight run --calls` the dispatcher asks first, before any
+   call, so a run with no anchor writes nothing either; a call refused here
+   because the anchor went away while the run went on is recorded by the
+   dispatcher as refused, class infra_fatal. A grandfathered tool and a profile that does not load are refused
    before the anchor is asked, and those refusals are still recorded. Under
    the anchor's admin mode the call's commit in step 6 carries `anchor_admin`
    and `anchor_sha256`.
@@ -707,7 +710,8 @@ def _execute(
         return result
     # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
     # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
-    # recorded, as a call the harness cannot take at all.
+    # recorded, as a call the harness cannot take at all; dispatch.execute_many asks before any call of a run, and
+    # records as infra_fatal only a call refused here because the anchor went away while the run went on.
     try:
         pinned = anchor.require(prof.tool_class)
     except anchor.AnchorError as exc:
