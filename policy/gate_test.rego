@@ -187,6 +187,7 @@ exploit := {
 	"profile": "check",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
+	"exec_sha256": "eee",
 }
 
 signoff := {
@@ -199,6 +200,7 @@ signoff := {
 	"profile": "check",
 	"target": "juice-shop",
 	"args_sha256": "aaa",
+	"exec_sha256": "eee",
 	"expires": "2026-10-16T00:00:00Z",
 }
 
@@ -226,6 +228,22 @@ test_signoff_by_wrong_signer_rejected if {
 
 test_signoff_for_other_arguments_rejected if {
 	not allowed(object.union(with_approval(signoff), {"args_sha256": "bbb"}))
+}
+
+# Slice 3.4/3: an approval binds exec_sha256, so an edit to the profile, the catalog entry, the image or the limits
+# after signing leaves it unable to approve the call.
+test_signed_needs_exec_sha256 if {
+	not allowed(with_approval(object.remove(signoff, ["exec_sha256"])))
+	not allowed(object.remove(with_approval(object.remove(signoff, ["exec_sha256"])), ["exec_sha256"]))
+	not allowed(object.union(with_approval(object.union(signoff, {"exec_sha256": ""})), {"exec_sha256": ""}))
+	not allowed(object.union(with_approval(object.union(signoff, {"exec_sha256": null})), {"exec_sha256": null}))
+	not allowed(object.remove(with_approval(signoff), ["exec_sha256"]))
+}
+
+test_signed_refuses_another_exec_sha256 if {
+	not allowed(object.union(with_approval(signoff), {"exec_sha256": "fff"}))
+	not allowed(with_approval(object.union(signoff, {"exec_sha256": "fff"})))
+	"\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in reasons(object.union(with_approval(signoff), {"exec_sha256": "fff"}))
 }
 
 test_signoff_for_other_tool_rejected if {

@@ -2,9 +2,12 @@
 
 An exploit or capture class call needs the operator's approval for that exact
 call. `knight approve` signs the call's engagement, run, lane, tool, profile,
-target and argument hash, with an expiry, the operator's name and a one-time
-nonce. The signature covers a canonical JSON encoding of every field except
-the signature itself, so a field added after signing breaks it.
+target, argument hash and exec hash (binding.py: the profile file, the
+catalog entry, the images, the isolation, the network mode and the limits),
+with an expiry, the operator's name and a one-time nonce, so an edit to any of
+them after signing leaves the approval for another call. The signature covers
+a canonical JSON encoding of every field except the signature itself, so a
+field added after signing breaks it.
 
 As with the scope, the policy gate never checks the signature. It refuses an
 approval whose `signature_verified` is not true, and only `verify` here sets
@@ -52,8 +55,8 @@ from knight import anchor, passkey, paths
 from knight.scope import PasskeySigner, _private_key, _public_key
 
 # Fields copied from the call and checked against it again on verify.
-BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256")
-REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256")
+BOUND = ("engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+REQUIRED = ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "exec_sha256")
 # An approval only has to bridge the operator's signature and the job claim,
 # so it lives minutes. Verify enforces the cap too, so a longer expiry signed
 # by some other tool with the operator's key is still refused.
@@ -103,7 +106,8 @@ def summary(approval: dict[str, Any]) -> str:
     profile = f"/{approval['profile']}" if approval.get("profile") else ""
     return (
         f"approve {approval['lane']}/{approval['tool']}{profile} on {approval['target']} "
-        f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, until {approval['expires']}"
+        f"for run {approval['run_id']} of {approval['engagement']}, args {approval['args_sha256'][:12]}, "
+        f"exec {approval['exec_sha256'][:12]}, until {approval['expires']}"
     )
 
 

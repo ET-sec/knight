@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import approval, audit, cli, passkey, relay, scope
+from knight import approval, audit, cli, passkey, relay, run, scope
 from test_decision import keys  # noqa: F401 - fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,9 +52,11 @@ def test_enroll_sign_and_approve_through_a_real_browser(tmp_path, keys, browser,
     assert entry["name"] == "chromium" and entry["rp_id"] == "localhost" and entry["alg"] == passkey.ES256
     verified = scope.verify(path, keys[1])
     assert [e["kind"] for e in audit.read("lab-001")] == ["approver_added", "passkey_policy"]
-    call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+    # An nmap scan: knight approve --call dry-runs the call, and knight run refuses metasploit, a grandfathered tool.
+    scan = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}
+    call = run.execute(dict(scan), verified, keys[1], dry_run=True).call
     call_file = tmp_path / "call.json"
-    call_file.write_text(json.dumps(call))
+    call_file.write_text(json.dumps(scan | {"args_sha256": call["args_sha256"]}))
     out = tmp_path / "approval.json"
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call_file), "--out", str(out), "--authenticator", "browser"]) == 0
     assert len(browser) == 3

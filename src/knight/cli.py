@@ -420,6 +420,14 @@ def _approve(args: argparse.Namespace) -> int:
         if args.no_passkey:
             raise approval.ApprovalError("on a host with an anchor every approval needs a passkey signature, so this approval needs one; drop --no-passkey")
     call = approval.load_json(Path(args.call), "call")
+    # The exec hash is the harness's: a dry run sets it the way knight run will, as batch.sign does for a plan. A dry
+    # run returns before the gate and reads no key, so the scope as loaded serves. A value in the file must be the same.
+    dry = run.execute(dict(call), doc, Path(args.pub or ""), dry_run=True)
+    if dry.status != "dry_run":
+        raise approval.ApprovalError(f"the call does not run: {'; '.join(dry.reasons)}")
+    if "exec_sha256" in call and call["exec_sha256"] != dry.call["exec_sha256"]:
+        raise approval.ApprovalError(f"call exec_sha256 {call['exec_sha256']!r} does not match the harness's {dry.call['exec_sha256']!r} for this call")
+    call["exec_sha256"] = dry.call["exec_sha256"]
     listed = None if args.no_passkey else passkey.approvers(doc)
     signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None)
     out = Path(args.out)

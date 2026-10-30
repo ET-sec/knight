@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -6,9 +7,11 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, scope
+from knight import approval, audit, binding, cli, profile, run, scope
+from knight.gate import repo_root
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
+ROOT = repo_root()
 
 CALL = {
     "engagement": "lab-001",
@@ -18,6 +21,7 @@ CALL = {
     "profile": "check",
     "target": "juice-shop.lab.test",
     "args_sha256": "a" * 64,
+    "exec_sha256": "e" * 64,
 }
 
 
@@ -45,7 +49,7 @@ def test_every_approval_gets_its_own_nonce(keys):
     assert first["nonce"] != second["nonce"]
 
 
-@pytest.mark.parametrize("field", ["engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256"])
+@pytest.mark.parametrize("field", ["engagement", "run_id", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256"])
 def test_approval_for_another_call_is_refused(signed, keys, field):
     other = dict(CALL, **{field: "other"})
     with pytest.raises(approval.ApprovalError, match=f"approval {field}"):
@@ -147,6 +151,40 @@ def test_call_without_an_argument_hash_cannot_be_approved(keys):
         approval.sign({k: v for k, v in CALL.items() if k != "args_sha256"}, "operator-1", keys[0])
 
 
+# Slice 3.4/3: a per-call approval binds exec_sha256, the hash of everything that decides what the call runs.
+
+
+def test_call_without_an_exec_hash_cannot_be_approved(keys):
+    with pytest.raises(approval.ApprovalError, match="call is missing exec_sha256"):
+        approval.sign({k: v for k, v in CALL.items() if k != "exec_sha256"}, "operator-1", keys[0])
+
+
+def test_the_summary_names_the_exec_hash(signed):
+    assert signed["exec_sha256"] == "e" * 64
+    assert f"exec {'e' * 12}," in approval.summary(signed)
+
+
+def test_an_approval_signed_before_a_memory_edit_is_refused(tmp_path, keys, monkeypatch):
+    # A memory edit leaves the command line, and so args_sha256, alone; the approval still refuses the call.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "nmap", "zap"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    real = binding.exec_sha256
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **k, root=root))
+    lab_scope = scope.load(EXAMPLE)
+    before = run.execute(dict(ZAP_CALL), lab_scope, keys[1], dry_run=True)
+    signed = approval.sign(before.call, "operator-1", keys[0])
+    assert approval.verify(signed, before.call, "operator-1", keys[1])["signature_verified"] is True
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    text, n = re.subn(r"(?m)^memory: .*$", "memory: 2g", path.read_text(encoding="utf-8"))
+    path.write_text(text if n else text + "memory: 2g\n", encoding="utf-8")
+    after = run.execute(dict(ZAP_CALL), lab_scope, keys[1], dry_run=True)
+    assert after.call["args_sha256"] == before.call["args_sha256"]
+    assert after.call["exec_sha256"] != before.call["exec_sha256"]
+    with pytest.raises(approval.ApprovalError, match="approval exec_sha256"):
+        approval.verify(signed, after.call, "operator-1", keys[1])
+
+
 def test_a_nonce_is_spent_once(signed, tmp_path):
     ledger = approval.Ledger(tmp_path / "state" / "approvals.db")
     assert not ledger.is_spent(signed["nonce"])
@@ -179,9 +217,33 @@ def lab(tmp_path, keys):
 
 
 @pytest.fixture
-def files(tmp_path, lab, keys):
+def check_profile(monkeypatch):
+    """A profile file for metasploit's check profile, which the repository does not ship: nmap's, so this exploit class
+    call dry-runs and hashes the way knight approve --call and knight gate check need. knight run refuses a tool on the
+    catalog's grandfather list, metasploit among them, so the list is emptied too."""
+    nmap = ROOT / "profiles" / "scout" / "nmap.yaml"
+    data = profile.load("scout", "nmap").data
+    real = profile.read
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
+            return profile.Profile(dict(data)), "profiles/infra/metasploit.check.yaml", nmap.read_bytes()
+        return real(lane, tool, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+    monkeypatch.setattr(run.tools, "grandfathered", frozenset)
+
+
+def file_call(lab, keys, call):
+    """`call` as a call file holds it: the argument hash the harness takes, and no exec_sha256, which knight approve --call fills."""
+    body = {k: v for k, v in call.items() if k not in ("args_sha256", "exec_sha256")}
+    return body | {"args_sha256": run.execute(dict(body), scope.load(lab), keys[1], dry_run=True).call["args_sha256"]}
+
+
+@pytest.fixture
+def files(tmp_path, lab, keys, check_profile):
     call = tmp_path / "call.json"
-    call.write_text(json.dumps(CALL))
+    call.write_text(json.dumps(file_call(lab, keys, CALL)))
     signed = tmp_path / "approval.json"
     assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(signed)]) == 0
     return call, signed
@@ -212,6 +274,35 @@ def test_check_strips_and_sets_exec_sha256(lab, keys, tmp_path, monkeypatch, cap
     call.write_text(json.dumps(dict(CALL, **FORGED)))
     assert check(lab, keys, call) == 0
     assert not {"exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs"} & asked[1].keys()
+
+
+def test_approve_call_fills_exec_sha256_from_a_dry_run(lab, keys, tmp_path, capsys):
+    want = binding.exec_sha256("web", "zap", "baseline", ZAP_CALL["inputs"])
+    call, out = tmp_path / "zap.json", tmp_path / "approval.json"
+    body = file_call(lab, keys, ZAP_CALL)
+    call.write_text(json.dumps(body))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    signed = json.loads(out.read_text())
+    assert signed["exec_sha256"] == want
+    assert approval.verify(signed, body | {"exec_sha256": want}, "operator-1", keys[1])["signature_verified"] is True
+    # A value in the file is kept only when it is the harness's.
+    call.write_text(json.dumps(body | {"exec_sha256": want}))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
+    capsys.readouterr()
+    call.write_text(json.dumps(body | {"exec_sha256": "f" * 64}))
+    out.unlink()
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert f"call exec_sha256 {'f' * 64!r} does not match the harness's {want!r}" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, capsys):
+    # knight run refuses metasploit, a tool on the catalog's grandfather list, so there is no call to bind.
+    call, out = tmp_path / "call.json", tmp_path / "approval.json"
+    call.write_text(json.dumps({k: v for k, v in CALL.items() if k != "exec_sha256"}))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert "the call does not run: 'metasploit' is on the catalog's grandfather list" in capsys.readouterr().err
+    assert not out.exists()
 
 
 @needs_opa

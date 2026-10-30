@@ -235,7 +235,7 @@ def test_add_approver_to_an_empty_scope_mapping(tmp_path, owner):
 
 # --- approvals -------------------------------------------------------------------
 
-CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64}
 
 
 def test_approval_with_a_passkey(tmp_path, keys, owner):
@@ -432,14 +432,21 @@ def test_scope_sign_from_the_command_line(tmp_path, keys, soft, capsys):
     assert "passkey signature in" in capsys.readouterr().out
 
 
+def file_call(path, keys):
+    """A call knight approve --call can dry-run, as a call file holds it, and the call the harness makes of it."""
+    dry = run.execute(dict(SCAN), scope.load(path), keys[1], dry_run=True)
+    return SCAN | {"args_sha256": dry.call["args_sha256"]}, dry.call
+
+
 def test_approve_a_call_from_the_command_line(tmp_path, keys, soft, capsys):
     path = enrolled(tmp_path, keys, soft)
+    body, harness = file_call(path, keys)
     call = tmp_path / "call.json"
-    call.write_text(json.dumps(CALL))
+    call.write_text(json.dumps(body))
     out = tmp_path / "approval.json"
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 0
     signed = json.loads(out.read_text())
-    assert approval.verify(signed, CALL, "operator-1", keys[1], scope.verify(path, keys[1]))["signer"]["kind"] == "webauthn"
+    assert approval.verify(signed, harness, "operator-1", keys[1], scope.verify(path, keys[1]))["signer"]["kind"] == "webauthn"
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call), "--out", str(out), "--no-passkey"]) == 2
     assert "does not accept the key file alone" in capsys.readouterr().err
 
@@ -447,7 +454,7 @@ def test_approve_a_call_from_the_command_line(tmp_path, keys, soft, capsys):
 def test_approve_with_the_key_file_alone_when_allowed(tmp_path, keys, soft):
     path = enrolled(tmp_path, keys, soft, approval_signers=["webauthn", "ed25519"])
     call = tmp_path / "call.json"
-    call.write_text(json.dumps(CALL))
+    call.write_text(json.dumps(file_call(path, keys)[0]))
     out = tmp_path / "approval.json"
     assert cli.main(["approve", "--scope", str(path), "--key", str(keys[0]), "--call", str(call), "--out", str(out), "--no-passkey"]) == 0
     assert "passkey" not in json.loads(out.read_text())

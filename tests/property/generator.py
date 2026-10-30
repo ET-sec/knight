@@ -48,6 +48,7 @@ SEED = 20261026
 CASES = 5000
 NOW = "2027-03-01T12:00:00Z"
 ARGS = "ab" * 32
+EXEC = "ef" * 32
 
 
 def ns(stamp: str) -> int:
@@ -191,6 +192,7 @@ def approval(call: dict[str, Any], **change: Any) -> dict[str, Any]:
         "tool": call["tool"],
         "target": call.get("target"),
         "args_sha256": ARGS,
+        "exec_sha256": EXEC,
         "expires": "2027-06-01T00:00:00Z",
     }
     if "profile" in call:
@@ -201,11 +203,13 @@ def approval(call: dict[str, Any], **change: Any) -> dict[str, Any]:
 
 def _sign(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
     call["args_sha256"] = ARGS
+    call["exec_sha256"] = EXEC
     call["approval"] = approval(call)
 
 
 def _bad_approval(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:
     call["args_sha256"] = ARGS
+    call["exec_sha256"] = EXEC
     change = rng.choice([
         {"expires": "2027-02-01T00:00:00Z"},
         {"signed_by": "someone-else"},

@@ -27,7 +27,7 @@ garak_harmful := object.union(recon, {"lane": "ai", "tool": "garak", "profile": 
 
 garak_standing := object.union(level("standing"), {"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}]})
 
-jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "planned": true})
+jwt_live := object.union(recon, {"lane": "identity", "tool": "jwt_tool", "profile": "live", "args_sha256": "aaa", "exec_sha256": "eee", "planned": true})
 
 jwt_signoff := object.union(signoff, {"lane": "identity", "tool": "jwt_tool", "profile": "live"})
 
@@ -116,7 +116,7 @@ test_free_class_with_never_auto_effect_needs_signature if {
 
 test_free_class_with_never_auto_effect_and_signature_allowed if {
 	a := object.union(signoff, {"lane": "scout", "tool": "nmap", "profile": ""})
-	call := object.union(recon, {"args_sha256": "aaa", "approval": object.remove(a, ["profile"])})
+	call := object.union(recon, {"args_sha256": "aaa", "exec_sha256": "eee", "approval": object.remove(a, ["profile"])})
 	gate.allow with input as call with data.scope as scope with data.catalog.tools.nmap as nmap_changes_data with time.now_ns as noon
 }
 
