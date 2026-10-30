@@ -768,6 +768,27 @@ def test_lint_signed_refuses_a_signer_the_scope_policy_does_not_take(home, tmp_p
     assert f"the report_signed entry at audit chain entry {stranger['seq']} names a signer the scope's signer policy does not take" in lint_signed()
 
 
+def test_lint_signed_refuses_a_statement_signed_for_another_report(home, tmp_path, keys, signed):
+    # A valid signature over an earlier report's statement, recorded against a later report, vouches for nothing in it.
+    path, pub = signed
+    verified_csp()
+    one = render_both(path, pub, tmp_path / "one")
+    assert cli.main(sign_args(path, keys, *one)) == 0
+    (first,) = signatures()
+    scan("z2")
+    two = render_both(path, pub, tmp_path / "two")
+    report = importlib.import_module("knight.report")
+    rendered_two = {e["data"]["tier"]: e["data"] for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"
+                    and e["data"]["sha256"] in {hashlib.sha256(p.read_bytes()).hexdigest() for p in two}}
+    tiers = {tier: d["sha256"] for tier, d in rendered_two.items()}
+    replayed = audit.append(ENGAGEMENT, "report_signed", {**first["data"], "tiers": tiers, "at": rendered_two["full"]["at"]})
+    for kept in two:
+        problems = report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True)
+        assert (f"the report_signed entry at audit chain entry {replayed['seq']} signed a statement that names another engagement, head, "
+                "renderer, notes file or tier than this report") in problems, kept.name
+        assert not any("does not verify" in p for p in problems)
+
+
 def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch, capsys):
     from softauth import SoftAuthenticator
     from test_passkey_signing import enrolled, no_authenticator
