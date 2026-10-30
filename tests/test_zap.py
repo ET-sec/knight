@@ -561,7 +561,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
     assert next(f for f in found if f["standards"]["zap_plugin_id"] == 3)["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     # The record on disk is what the chain vouches for and is left as written.
     assert sealed.text(result.record) == record
-    assert len(list((home / "loot" / "lab-001").glob("L-*.json"))) == 6
+    assert len(list(records.loot_dir("lab-001").iterdir())) == 6
 
 
 def test_no_chain_no_findings(home):

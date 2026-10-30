@@ -243,6 +243,8 @@ def test_hostile_alert_text_renders_inert(home, signed):
 @needs_opa
 def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, signed, idle_daemons, capsys):
     path, pub = signed
+    # The sanitized tier keys its handles under the engagement's writer card, so the engagement has its key first.
+    sealed.key(ENGAGEMENT)
     assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
     (plan_record,) = sorted((home / "plans" / ENGAGEMENT).iterdir())
     plan_entry = audit.entries(ENGAGEMENT)[-1]
@@ -760,6 +762,8 @@ def test_sign_refuses_a_report_that_does_not_lint(home, tmp_path, keys, signed, 
 @needs_opa
 def test_report_signed_stales_no_plan(home, tmp_path, keys, signed, idle_daemons, capsys):
     path, pub = signed
+    # The sanitized tier keys its handles under the engagement's writer card, so the engagement has its key first.
+    sealed.key(ENGAGEMENT)
     assert cli.main(["plan", ENGAGEMENT, "--scope", str(path), "--pub", str(pub)]) == 0
     (plan_record,) = sorted((home / "plans" / ENGAGEMENT).iterdir())
     full, clean = render_both(path, pub, tmp_path / "out")

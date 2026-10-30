@@ -304,7 +304,7 @@ def test_a_zap_run_writes_handles_and_the_evidence_hash_still_matches_the_chain(
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
     assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
-    store = home / "loot" / "lab-001"
+    store = records.loot_dir("lab-001")
     assert store.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in store.iterdir())
 
@@ -4180,8 +4180,8 @@ def test_a_loot_store_that_cannot_be_written_fails_the_call_and_records_it(verif
     """A file where the loot folder belongs: the tool already ran, so the call must close with a failed record, not a traceback that leaves its start open."""
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = ZAP_SESSION_VALUES.read_bytes()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "loot").write_text("not a folder\n")
+    records.loot_dir("lab-001").parent.mkdir(parents=True, exist_ok=True)
+    records.loot_dir("lab-001").write_text("not a folder\n")
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "failed" and "loot store" in result.reasons[0], result.reasons
     record = json.loads(sealed.text(result.record))
