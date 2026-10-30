@@ -954,8 +954,9 @@ def check_document(doc: dict[str, Any], document: bytes, scope: dict[str, Any] |
     checked. With no approvers in the scope this changes nothing; with
     approvers, `approval_signers` says whether the key file alone may sign.
     `what` names the act in the refusal: "on every approval", "to lift a
-    halt" for `audit.resume`, "to lift a pause" for `audit.acknowledge`, or
-    "to reject a finding" for `findings.reject`.
+    halt" for `audit.resume`, "to lift a pause" for `audit.acknowledge`,
+    "to reject a finding" for `findings.reject`, or "to sign a report" for
+    `report.sign`.
     """
     scope = scope or {}
     listed = approvers(scope)
