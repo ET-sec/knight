@@ -911,6 +911,10 @@ BY_FIELD = ("host", "address", "path", "param", "url")
 # A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
+# The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes and the chain's times.
+KEPT_KINDS = ("hash", "time")
+# What sanitize keeps of a URL it rebuilt from handles: the scheme before the host handle and the port after it.
+KEPT_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([HA]-[0-9a-f]{12})(?::[0-9]+)?(?![A-Za-z0-9])")
 
 
 # A finding id inside free text, found whole so a hash or a handle around it is never cut.
@@ -1071,7 +1075,7 @@ def sanitize(model: Model, engagement: str) -> Model:
     scrub = _scrubber(model, handles)
 
     def clean(part: Part) -> Part:
-        if not isinstance(part, Value) or part.kind in ("hash", "time") or not part.text:
+        if not isinstance(part, Value) or part.kind in KEPT_KINDS or not part.text:
             return part
         if FINDING_ID.fullmatch(part.text):
             return Value(handles.finding(part.text), part.kind)
@@ -1645,9 +1649,11 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
 def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int, raw_ids: set[str]) -> list[str]:
     """Rule 7, sanitized tier only: no line holds a loot handle, a raw finding id or a link to a host that is not a
     handle, and no value a target wrote and no tester prose holds a host, address, path or parameter name of the full
-    model, or excerpt text."""
+    model, or excerpt text. It searches only what sanitize replaces: a value of a kind sanitize keeps (`KEPT_KINDS`) and
+    the scheme and port of a URL it rebuilt are not searched."""
     problems: list[str] = []
     _table, pattern = _token_table(model, _Handles(engagement))
+    kept = _kept(model)
     excerpts = [terminal(p.text) for sec in model.sections for line in sec.lines for p in line.parts
                 if isinstance(p, Value) and p.kind == "excerpt" and re.search(r"[A-Za-z0-9]", p.text)]
     for i, line in enumerate(lines):
@@ -1660,11 +1666,24 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if pattern is not None and any(not _own(t) and pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", ANY_FINDING_ID.sub(" ", t)))) for t in held):
+        if pattern is not None and any(t not in kept and not _own(t) and pattern.search(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems
+
+
+def _kept(model: Model) -> set[str]:
+    """The values of the full model the sanitized tier shows as they are, because sanitize never replaces their kind."""
+    return {p.text for sec in model.sections if not sec.full_only for line in sec.lines if not line.full_only
+            for p in line.parts if isinstance(p, Value) and p.kind in KEPT_KINDS}
+
+
+def _unkept(text: str) -> str:
+    """A code span of the sanitized tier with what sanitize made or kept taken out: finding ids, loot kinds, handles, and
+    the scheme and port of a URL it rebuilt. What is left is what sanitize searched and replaced."""
+    text = KEPT_URL.sub(lambda m: m.group(1), text)
+    return HANDLE.sub(" ", KIND_ONLY.sub(" ", ANY_FINDING_ID.sub(" ", text)))
 
 
 # An excerpt shorter than this, such as a word ZAP kept from a comment, counts in rule 7 only as a whole code span: as a

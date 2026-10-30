@@ -15,6 +15,7 @@ import importlib
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 from knight import cli, decision, findings, parse, records, run, scope
@@ -380,6 +381,20 @@ def test_a_one_letter_parameter_leaves_finding_ids_and_record_names_whole(home, 
     assert cli.main(sign_args(path, keys, full, clean)) == 0
     for kept in (full, clean):
         assert report().lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True) == [], kept.name
+
+
+@pytest.mark.parametrize("name", ["10", "http", "3000"])
+def test_a_query_parameter_named_like_a_time_scheme_or_port_lints(home, signed, name):
+    # Rule 7 searches only what sanitize replaces. A chain time and a URL's scheme and port pass into the sanitized tier
+    # unchanged, so a parameter a target named 10, http or 3000 is no leak there.
+    verified_csp()
+    scan_with_alert(path=f"/search?{name}=a", param=None)
+    assert any(f["location"]["url"].endswith(f"/search?{name}=a") for f in findings.collect(ENGAGEMENT))
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    shown = raw.decode("utf-8")
+    assert "Window\\: `" in shown and "http://H-" in shown
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
 
 
 def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
