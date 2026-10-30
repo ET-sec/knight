@@ -415,8 +415,10 @@ def ended(
     why the guard may still stand, or None once it is removed. A guard that may still stand never replaces what the
     run came to: a stop stays a stop, with the guard named, a failure keeps its message and its cause, so a tool
     killed at its timeout still reads as Knight's timeout, and a tool that finished keeps its output, with the guard
-    named in `cleanup`. Each way the call is marked unstopped, so the chain keeps its start open until a halt reaches
-    its daemon.
+    named in `cleanup`. Each way the call is marked unstopped. After its commit the chain keeps its start open until a
+    halt reaches its daemon or knight reconcile confirms the kill and writes a `slot_release`. Before the commit (a
+    name lookup, or a guard refused before its tool) no start exists, and a halt or knight reconcile's orphan sweep
+    finds the containers by their labels.
     """
     if left is not None:
         if failed is not None:

@@ -105,8 +105,11 @@ Order matters, and every step fails closed:
    end, while one whose own hard deadline passed first is refused as
    `infra_transient`. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
-   `unstopped`, and its start stays open for the next halt, or until
-   knight reconcile confirms the kill and closes it (reconcile.py). A tool that
+   `unstopped`. After its commit its start stays open for the next halt, or
+   until knight reconcile confirms the kill and writes a `slot_release`
+   (reconcile.py). Before the commit (a name lookup, or a guard refused
+   before its tool) no start exists, and a halt or knight reconcile's orphan
+   sweep finds the containers by their labels. A tool that
    finished keeps its output, parsed as usual, when only its guard's removal
    was not confirmed; the record and the chain entry name why in `cleanup`
    beside the `unstopped` mark. A chain whose
@@ -999,8 +1002,10 @@ def _execute(
             result.record = write_record(result, extra)
             return result
         except container.UnstoppedError as exc:
-            # The lookup's container or its guard may still run, so the start stays open until a halt reaches the
-            # daemon. A lookup stopped before it started is still refused; one that ran fails as a tool run does.
+            # The lookup's container or its guard may still run, and the call is marked unstopped. No commit was
+            # written, so no start, claim or address is held: a halt kills the containers by their labels, and once
+            # this process frees the call's lease knight reconcile removes them as orphans by their knight.call label.
+            # A lookup stopped before it started is still refused; one that ran fails as a tool run does.
             extra["unstopped"] = True
             if not exc.ran:
                 return refuse([str(exc)], failure.INFRA_TRANSIENT)
