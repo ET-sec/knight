@@ -39,7 +39,6 @@ from __future__ import annotations
 import base64
 import copy
 import json
-import os
 import secrets
 import sqlite3
 from collections.abc import Iterator
@@ -49,7 +48,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import passkey
+from knight import passkey, paths
 from knight.scope import PasskeySigner, _private_key, _public_key
 
 # Fields copied from the call and checked against it again on verify.
@@ -72,7 +71,7 @@ def _now() -> datetime:
 
 
 def default_ledger() -> Path:
-    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight")) / "approvals.db"
+    return paths.home() / "approvals.db"
 
 
 def unverified(approval: dict[str, Any]) -> dict[str, Any]:

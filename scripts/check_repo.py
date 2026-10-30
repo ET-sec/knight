@@ -1014,6 +1014,27 @@ def _names_evidence_folder(node: ast.AST) -> bool:
     return False
 
 
+HOME_VARIABLE = "KNIGHT_HOME"
+PATHS_MODULE = "src/knight/paths.py"
+
+
+def check_home_reads(errors: list[str]) -> None:
+    """Only src/knight/paths.py reads KNIGHT_HOME, so the Knight home is resolved in one place (step 3B/1).
+
+    The home holds the audit chains, the halts and the approvals ledger. A module that read the variable on its own
+    would follow the environment after `paths.home` is pinned. This finds the string "KNIGHT_HOME" as a whole literal
+    in the code of every tracked src/knight module but paths.py; a docstring or help text that names
+    `$KNIGHT_HOME/...` is a longer string and is left alone. Tests and the evals set the variable for a private home.
+    """
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        if name == PATHS_MODULE:
+            continue
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        lines = {node.lineno for node in ast.walk(tree) if isinstance(node, ast.Constant) and node.value == HOME_VARIABLE}
+        for line in sorted(lines):
+            errors.append(f"{name}:{line}: reads {HOME_VARIABLE} outside {PATHS_MODULE}; take the Knight home from paths.home so it is resolved in one place")
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -1213,6 +1234,7 @@ def run(args: argparse.Namespace) -> int:
     check_opa_versions(errors)
     check_container_logs(errors)
     check_evidence_paths(errors)
+    check_home_reads(errors)
     check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:

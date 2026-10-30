@@ -1,4 +1,9 @@
-"""Owner-only folders and files under the Knight home, and the one rule for an id that names one.
+"""The Knight home, owner-only folders and files under it, and the one rule for an id that names one.
+
+`home` is the one place that reads KNIGHT_HOME: every module takes the home
+from it, directly or through `passkey.home` and `approval.default_ledger`, and
+`scripts/check_repo.py` `check_home_reads` refuses a read in any other module
+under src/knight.
 
 Engagement and run ids become folder and file names, so every module that
 reads or writes by id checks it with `safe_id`: letters, digits, dot, dash
@@ -18,6 +23,11 @@ from pathlib import Path
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 # macOS's fcntl command that asks the drive to write out its cache; Python's fcntl module names it only on macOS.
 F_FULLFSYNC = 51
+
+
+def home() -> Path:
+    """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none."""
+    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
 
 
 def safe_id(value: str) -> bool:

@@ -54,6 +54,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
 from knight import mode as editions
+from knight import paths
 from knight.mode import MODES
 
 # Signer kinds a scope may name in `approval_signers`.
@@ -551,7 +552,7 @@ def verify_registration(registration: Any, challenge: bytes, name: str, roots: l
 
 
 def home() -> Path:
-    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+    return paths.home()
 
 
 def admin_path() -> Path:
