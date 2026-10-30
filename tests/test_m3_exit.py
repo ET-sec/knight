@@ -83,7 +83,7 @@ def replay_calls(eng: str, run_id: str) -> list[dict]:
 
 def responses_of(eng: str, run_id: str, seq: int) -> list[dict]:
     """The responses of the replay record the chain entry `seq` vouches for."""
-    _head, vouched = records.vouched_records(eng, run_id=run_id)
+    _head, vouched = records.open(eng).vouched_records(run_id=run_id)
     (body,) = [body for entry, _data, body in vouched if entry["seq"] == seq]
     return body["responses"]
 
