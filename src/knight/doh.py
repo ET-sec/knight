@@ -20,7 +20,8 @@ name's A or AAAA records, decision 0023) answer one of three ways:
 
 - the record is there and its signatures chain to the root (`validated`);
   `legacy` is true when a zone on that chain signed with SHA-1 (RSASHA1 or
-  RSASHA1NSEC3SHA1), which RFC 8624 still lets a validator accept and
+  RSASHA1NSEC3SHA1) or its parent's DS records match its keys only through
+  SHA-1 digests, both of which RFC 8624 still lets a validator accept and
   Knight's gate treats as a weak proof (decision 0030)
 - the record is there and the walk proved its zone unsigned (`unsigned`)
 - the record is not there (`found` is false); in a signed zone only with a
@@ -337,7 +338,7 @@ class Answer:
     found: bool
     strings: list[str] = field(default_factory=list)
     dnssec: str = "not_applicable"
-    legacy: bool = False    # validated, through a zone that signed with SHA-1 (RSASHA1 or RSASHA1NSEC3SHA1)
+    legacy: bool = False    # validated, through a zone that signed with SHA-1 (RSASHA1 or RSASHA1NSEC3SHA1) or a SHA-1 DS link
 
 
 @dataclass
@@ -384,7 +385,8 @@ class Validator:
         self._steps: dict[dns.name.Name, tuple[str, dns.rdataset.Rdataset | None]] = {}
         # name -> {address type: "alias" or "data"}, what each address walk found there, for the rule across types.
         self._held: dict[dns.name.Name, dict[dns.rdatatype.RdataType, str]] = {}
-        # Zones that signed a record set Knight checked with a SHA-1 algorithm, with a key of their own.
+        # Zones that signed a record set Knight checked with a SHA-1 algorithm, with a key of their own, and zones whose
+        # keys matched their parent's DS records only through SHA-1 digests.
         self._sha1: set[dns.name.Name] = set()
 
     @staticmethod
@@ -489,6 +491,11 @@ class Validator:
         if not matched:
             raise DnsError(f"no DNSKEY of {_shown(child)} matches its DS record at the parent")
         self._check(child_keys, self._find(kmsg.answer, child, dns.rdatatype.RRSIG, dns.rdatatype.DNSKEY), child, dns.rdataset.from_rdata_list(child_keys.ttl, matched))
+        # A link the parent holds only by SHA-1 digests is a SHA-1 link, as a SHA-1 signature is. The DS set is signed
+        # as a whole, so a resolver cannot drop a stronger digest from it to mark the zone, nor add one to clear it.
+        stronger = [d for d in usable if d.digest_type != _SHA1_DIGEST]
+        if not stronger or not _digested(child, matched, stronger):
+            self._sha1.add(child)
         return SECURE, child_keys.to_rdataset()
 
     def _denials(self, name: dns.name.Name, zone: dns.name.Name, keys: dns.rdataset.Rdataset, msg: dns.message.Message) -> tuple[list[dns.rrset.RRset], list[dns.rrset.RRset]]:
@@ -685,8 +692,10 @@ _SUPPORTED = {
     dns.dnssec.Algorithm.ED448,
 }
 
-# DS digests Knight can compute: SHA-1, SHA-256 and SHA-384.
-_DIGESTS = {1, 2, 4}
+# DS digests Knight can compute: SHA-1, SHA-256 and SHA-384. A zone its parent holds by SHA-1 digests alone is marked
+# legacy, as a zone that signs with SHA-1 is.
+_SHA1_DIGEST = 1
+_DIGESTS = {_SHA1_DIGEST, 2, 4}
 
 _RSA = {
     dns.dnssec.Algorithm.RSAMD5,

@@ -1783,6 +1783,15 @@ def test_each_proof_method_writes_its_strength():
     assert prover.proof(sc, LEGACY)["dnssec"] == "validated"
 
 
+def test_a_zone_its_parent_holds_only_by_a_sha1_digest_is_validated_legacy():
+    # The zone signs with Ed25519, and its parent's one DS record is a SHA-1 digest. The link is SHA-1,
+    # so the proof opens recon and scan only, as a zone signed with SHA-1 does.
+    sc = letter(targets=(LEGACY,))
+    world = World({rec(LEGACY): [value(sc)]}, extra_zones=[f.Zone(f"{LEGACY}.", ds_digests=("SHA1",))])
+    proof = world.prover().proof(sc, LEGACY)
+    assert (proof["dnssec"], proof["strength"]) == ("validated", "validated_legacy")
+
+
 def test_resolvers_that_disagree_about_sha1_on_the_chain_refuse(monkeypatch):
     # One resolver that strips the SHA-1 signatures from a zone signed with two algorithms reports it
     # validated with no SHA-1 on the chain. Taking the first answer would let it lift validated_legacy to validated.

@@ -50,8 +50,8 @@ the root with no SHA-1 signature on the chain is `validated`; a record in
 the reverse zone validated the same way, and the file served from the
 address, are `address_bound`; a private range's attestation is
 `attested_private`. Each of these opens every class. A record whose chain
-holds a SHA-1 signature (RSASHA1 or RSASHA1NSEC3SHA1) is
-`validated_legacy`, a record in an unsigned zone, forward or reverse, is
+holds a SHA-1 signature (RSASHA1 or RSASHA1NSEC3SHA1), or a link its
+parent holds only by a SHA-1 DS digest, is `validated_legacy`, a record in an unsigned zone, forward or reverse, is
 `unsigned`, and the file on one host is `well_known`: each opens recon and
 scan calls only. A proof the gate sees with no strength reads as the
 weakest.

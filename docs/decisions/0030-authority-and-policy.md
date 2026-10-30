@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-30. Supersedes in part [decision 0014](0014-proof-of-authorization.md), items 1 and 9. Slice 3A step 5 is built: the strength of each proof and the gate rule below. Step 6 is built: internal mode and the never-connect list, in the section of that name. Later steps of slice 3A add the rest of the authority controls (07 AUTHZ-05 to AUTHZ-07) to this record. Code: `src/knight/authorize.py`, `src/knight/doh.py`, `src/knight/ranges.py`, `src/knight/run.py`, `policy/gate.rego`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `tests/test_ranges.py`, `tests/test_run.py`, `policy/gate_strength_test.rego`, `policy/gate_internal_test.rego`.
 
-Acronyms: architecture decision record (ADR), Domain Name System (DNS), DNS Security Extensions (DNSSEC), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
+Acronyms: architecture decision record (ADR), Domain Name System (DNS), DNS Security Extensions (DNSSEC), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Secure Hash Algorithm 256 and 384 (SHA-256, SHA-384), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
 
 ## Context
 
@@ -16,16 +16,16 @@ Under decision 0014 every owner's proof that held opened every class of call. A 
 
    | `strength` | Written when | Opens |
    |---|---|---|
-   | `validated` | a TXT record in a zone Knight validated from the root, with no SHA-1 signature on the chain | every class |
+   | `validated` | a TXT record in a zone Knight validated from the root, with no SHA-1 signature or SHA-1-only DS link on the chain | every class |
    | `address_bound` | a record in the address's reverse zone validated the same way, or the file served from the address for one host (still limited to web calls that name the host) | every class |
    | `attested_private` | an attestation of a private, loopback, link local or carrier shared range | every class |
-   | `validated_legacy` | a validated record, forward or reverse, whose chain holds an RSASHA1 or RSASHA1NSEC3SHA1 signature | recon and scan |
+   | `validated_legacy` | a validated record, forward or reverse, whose chain holds an RSASHA1 or RSASHA1NSEC3SHA1 signature, or a zone whose keys match its parent's DS records only through SHA-1 digests | recon and scan |
    | `unsigned` | a record, forward or reverse, in an unsigned zone that every resolver agrees on | recon and scan |
    | `well_known` | the file on one host at `/.well-known/knight-authorization.txt` | recon and scan |
    | none | an old harness or a direct OPA caller | recon and scan |
 
    A strength the gate does not know opens no class.
-2. **SHA-1 is found by the validator.** `doh.Validator` marks a zone that signed an answer it checked with algorithm 5 or 7 using one of its own keys, and an answer is legacy when any zone from the root down to the one holding it is marked. A DS record with a SHA-1 digest is already unusable, so only signature algorithms count. Resolvers that disagree about it disagree about the answer, and the proof is refused.
+2. **SHA-1 is found by the validator.** `doh.Validator` marks a zone that signed an answer it checked with algorithm 5 or 7 using one of its own keys, and an answer is legacy when any zone from the root down to the one holding it is marked. RFC 8624 still lets a validator accept a DS record with a SHA-1 digest (digest type 1), so a zone whose keys match its parent's DS records only through SHA-1 digests is marked too; a SHA-1 digest beside a SHA-256 or SHA-384 one that also matches marks nothing. The DS set is signed as a whole, so a resolver can neither drop the stronger digest nor add one. Resolvers that disagree about it disagree about the answer, and the proof is refused.
 3. **The gate opens a call's class by the strength** (`proof_class_ok` in `policy/gate.rego`): a letter mode target is proven only by an entry whose proof holds and opens the call's class, and the same rule applies to the proof of the address a call reaches. The lists sit in the gate (`strong_proofs`, `weak_proofs`, `weak_classes`) and in `authorize.py` (`STRONG`, `WEAK`, `WEAK_CLASSES`), and a test holds them equal.
 4. **The refusal says why**: "the owner's proof for X is unsigned, which opens recon and scan only; this call is exploit class". It counts toward the injection pause as any refusal a target could steer, since a target could point Knight at an entry whose proof is weaker.
 5. **`knight authorize check` prints the strength** of each proof that holds and what it opens.

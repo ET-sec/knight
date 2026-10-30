@@ -57,8 +57,10 @@ def N(text: str) -> dns.name.Name:
 
 
 class Zone:
-    def __init__(self, origin: str, signed: bool = True, algorithm: int = dns.dnssec.Algorithm.ED25519, nsec3: bool = False, opt_out: bool = False, iterations: int = 1, nsec3_algorithm: int = 1) -> None:
+    def __init__(self, origin: str, signed: bool = True, algorithm: int = dns.dnssec.Algorithm.ED25519, nsec3: bool = False, opt_out: bool = False, iterations: int = 1, nsec3_algorithm: int = 1, ds_digests: tuple[str, ...] = ("SHA256",)) -> None:
         self.origin = N(origin)
+        # The digests of the DS records the parent publishes for this zone's key signing key, one record each.
+        self.ds_digests = ds_digests
         self.iterations = iterations
         self.nsec3_algorithm = nsec3_algorithm
         self.signed = signed
@@ -97,8 +99,9 @@ class Zone:
         self.delegations.add(child.origin)
         self.add(child.origin.to_text(), "NS", f"ns.{child.origin.to_text()}")
         if child.signed and ds:
-            rd = dns.dnssec.make_ds(child.origin, child.ksk_rd, "SHA256")
-            self.records[(child.origin, dns.rdatatype.DS)] = dns.rrset.from_rdata(child.origin, TTL, rd)
+            # validating=True: dnspython refuses to make a SHA-1 digest, though RFC 8624 lets a validator check one.
+            rds = [dns.dnssec.make_ds(child.origin, child.ksk_rd, d, validating=True) for d in child.ds_digests]
+            self.records[(child.origin, dns.rdatatype.DS)] = dns.rrset.from_rdata_list(child.origin, TTL, rds)
 
     def names(self) -> set[dns.name.Name]:
         found = {n for n, _ in self.records}

@@ -133,6 +133,33 @@ def test_a_sha1_signed_zone_is_marked_legacy(algorithm, where):
     assert v.txt(REC) == doh.Answer(True, ["x"], "validated", legacy=True)
 
 
+def ds_hierarchy(where: str, digests: tuple[str, ...]) -> f.Hierarchy:
+    """Root, `test.` and `example.test.`, all signed with Ed25519, the zone `where` names held by DS records of `digests`."""
+    h = f.Hierarchy()
+    root = h.add(f.Zone("."))
+    tld = h.add(f.Zone("test.", ds_digests=digests) if where == "tld" else f.Zone("test."))
+    owner = h.add(f.Zone("example.test.", ds_digests=digests) if where == "owner" else f.Zone("example.test."))
+    root.delegate(tld)
+    tld.delegate(owner)
+    owner.add(REC.to_text(), "TXT", '"x"')
+    return h.finish()
+
+
+@pytest.mark.parametrize("where", ["owner", "tld"])
+def test_a_zone_held_only_by_a_sha1_ds_digest_is_marked_legacy(where):
+    # RFC 8624 still lets a validator accept a SHA-1 DS digest, so a parent that publishes only digest
+    # type 1 linked a zone through SHA-1 while the answer read as unmarked, and the gate opened exploit and capture.
+    v, _ = validator(ds_hierarchy(where, ("SHA1",)))
+    assert v.txt(REC) == doh.Answer(True, ["x"], "validated", legacy=True)
+
+
+@pytest.mark.parametrize("where", ["owner", "tld"])
+def test_a_sha1_ds_digest_beside_a_sha256_one_leaves_the_answer_unmarked(where):
+    # Pins the other side: the key also matches a SHA-256 digest, so no link of the chain rests on SHA-1 alone.
+    v, _ = validator(ds_hierarchy(where, ("SHA1", "SHA256")))
+    assert v.txt(REC) == doh.Answer(True, ["x"], "validated")
+
+
 def test_a_sha1_zone_off_the_chain_leaves_the_answer_unmarked():
     # A sibling zone signed with SHA-1, asked first, says nothing about this record's chain.
     h = f.standard()
