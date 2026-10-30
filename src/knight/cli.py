@@ -9,7 +9,8 @@ authorization with `knight authorize token`, `record` and `check`,
 showing the attack graph, listing candidate findings with `knight findings`,
 replaying them and recording a verdict for each with `knight verify`,
 writing the findings report from the audit chain with `knight report
-render` (which records each report in the chain), ranking the next jobs with `knight plan` (which records each plan in the
+render` (which records each report in the chain) and checking one
+against the chain with `knight report lint`, ranking the next jobs with `knight plan` (which records each plan in the
 audit chain), the kill switch, settling the calls a dead process left open
 with `knight reconcile`, reading the audit chain with `knight
 audit verify`, `show`, `decisions` and `attempts`, and the osint lane's
@@ -772,6 +773,16 @@ def _report_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_lint(args: argparse.Namespace) -> int:
+    problems = report.lint(Path(args.file), args.engagement, pub=Path(args.pub), scope=Path(args.scope), notes=Path(args.notes))
+    for problem in problems:
+        print(f"{t(args.file)}: {t(problem)}")
+    if problems:
+        return 1
+    print(f"{t(args.file)}: the report lints; every claim resolves to an audit chain entry and its evidence")
+    return 0
+
+
 def _verify_findings(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     # One prover for the whole run, as knight run --calls keeps: owner proofs checked at the first call to each target.
@@ -1152,6 +1163,14 @@ def build_parser() -> argparse.ArgumentParser:
     rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="both", help="which tier to write (default both, from one model)")
     rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
     rrender.set_defaults(func=_report_render)
+    rlint = report_sub.add_parser("lint", help="check a report against the audit chain: render it again and compare, resolve every claim and hash its "
+                                  "evidence again, and check the sanitized tier for leaks; exit 1 with problems, 2 when the report, chain or records cannot be read")
+    rlint.add_argument("file")
+    rlint.add_argument("--engagement", required=True)
+    rlint.add_argument("--scope", required=True)
+    rlint.add_argument("--pub", required=True, help="the operator's public key")
+    rlint.add_argument("--notes", required=True, help="the notes file the report was rendered with; its SHA-256 must be the one recorded")
+    rlint.set_defaults(func=_report_lint)
 
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
     plan_cmd.add_argument("engagement", nargs="?")

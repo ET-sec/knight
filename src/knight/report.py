@@ -80,6 +80,39 @@ folder (records.write_report), copies them to an output folder when asked,
 and then appends a `report_rendered` entry naming the tier, the head, the
 file's SHA-256, the renderer, and the SHA-256 of the notes file, of the
 scope and of the by-design table. That entry changes no fact a plan rests on (decision.NO_FACT).
+
+`lint` checks one report file against the chain and returns its problems,
+none when every rule holds; `knight report lint` exits 0 when there are
+none, 1 when there are, and 2 when the file, the chain, the notes file or
+the scope cannot be read. The rules:
+
+1. The header names the engagement, the tier, the head the report is pinned
+   at and a renderer this version still renders (`RENDERERS`), and a
+   `report_rendered` entry names the file's SHA-256 with the same tier,
+   head, renderer, hashes and by-design table.
+2. The chain verifies, and the entry the report is pinned at is in it with
+   the hash the report gives.
+3. Rendered again from the chain at that head, with the recorded tier and
+   renderer and the notes file given (its SHA-256 equal to `notes_sha256`)
+   and the scope given (its SHA-256 equal to `scope_sha256`), every line
+   outside the `tester-prose` blocks is byte equal.
+4. Every fact line carries a claim marker the evidence index lists; every
+   entry a claim names is in the chain at the head with its hash; every
+   SHA-256 a claim names is one its entries hold; and every run record, OSINT
+   record and evidence file those entries name is read through records.py
+   and hashed again.
+5. Section 4 holds only findings verified at the head that no
+   `finding_rejected` entry names, so a candidate there fails.
+6. The tester's prose names no host, address, URL or path that no claim
+   holds, and in the sanitized tier none at all except handles.
+7. In the sanitized tier only: no value a target wrote and no tester prose
+   holds a host, address, path or parameter name of the full model (the
+   token table `sanitize` replaces from), no line holds a loot handle or a
+   link to a host that is not a handle, and no line holds the text of a
+   scanner's evidence excerpt or attack.
+
+A problem under rule 6 or 7 names the line and the kind of value it found,
+never the value.
 """
 
 from __future__ import annotations
@@ -98,6 +131,7 @@ import yaml
 
 from knight import audit, decision, failure, findings, loot, osint, paths, records, run, schema, tools
 from knight.gate import repo_root
+from knight.scope import verify as verify_scope
 from knight.verify import VerifyError
 from knight.verify import web as verify_web
 from knight.output import markdown_cell, markdown_code, markdown_text, terminal
@@ -886,9 +920,9 @@ def _bounded(token: str) -> str:
     return head + re.escape(token) + tail
 
 
-def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
-    """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
-    compared case insensitively and also in percent encoded form, and each loot handle cut to its kind."""
+def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], re.Pattern[str] | None]:
+    """Every host, address, path and parameter name the model holds, in lower case and in percent encoded form, each
+    with its handle, and one pattern that finds any of them whole, longest first and case insensitively."""
     table: dict[str, str] = {}
     pairs = [pair for sec in model.sections for line in sec.lines for p in line.parts
              if isinstance(p, Value) and p.kind in BY_FIELD for pair in handles.tokens(p)]
@@ -898,6 +932,13 @@ def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
             if re.search(r"[A-Za-z0-9]", form):
                 table.setdefault(form.lower(), made)
     pattern = re.compile("|".join(_bounded(t) for t in sorted(table, key=lambda t: (-len(t), t))), re.I) if table else None
+    return table, pattern
+
+
+def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
+    """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
+    compared case insensitively and also in percent encoded form, and each loot handle cut to its kind."""
+    table, pattern = _token_table(model, handles)
 
     def scrub(text: str) -> str:
         text = LOOT_HANDLE.sub(r"{loot:\1}", text)
@@ -1068,3 +1109,420 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "by_design_sha256": BY_DESIGN_SHA256,
     })
     return kept, entry
+
+
+# --- the linter -------------------------------------------------------------------
+
+
+# The renderer versions this version of Knight can render again, so it can lint a report any of them wrote.
+RENDERERS = (RENDERER,)
+PROSE_OPEN = re.compile(r"(`{3,})tester-prose")
+CLAIM_MARK = re.compile(r" <!--claim:(c[0-9]+)-->$")
+INDEX_HEADING = "## " + markdown_text("Evidence index")
+INDEX_ROW = re.compile(r"\| (c[0-9]+) \| ")
+# The handles the sanitized tier writes, and a loot handle cut to its kind, which it keeps.
+HANDLE = re.compile(r"[HAP]-[0-9a-f]{12}")
+KIND_ONLY = re.compile(r"\{loot:[a-z_]+\}")
+# A link whose host is not an H- or A- handle.
+REAL_LINK = re.compile(r"https?://(?![HA]-[0-9a-f]{12}(?![A-Za-z0-9]))", re.I)
+# What tester prose can name: a URL, an IPv4 or IPv6 address or range, a dotted host name, and a path. A dotted name
+# reads as a host whatever its last label, so prose names a file or a product with a dot in it only when a claim does.
+URL_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"'`]+")
+ADDRESS_TEXT = re.compile(r"(?<![\w.:])(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?:/[0-9]{1,2})?|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/[0-9]{1,3})?)(?![\w.:])")
+HOST_TEXT = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\.?(?![\w-])")
+PATH_TEXT = re.compile(r"(?<![\w/.:%-])/[A-Za-z0-9._~%!$&'()*+,;=:@/-]*[A-Za-z0-9_~%$&*+=@-]")
+HEADER = {
+    "engagement": re.compile(r"# Findings report for engagement (.+)"),
+    "tier": re.compile(r"Tier: ([a-z]+)\. Renderer: (.+)\."),
+    "at": re.compile(r"As of audit chain entry ([0-9]+), hash ([0-9a-f]{64})\. That entry was written .*\."),
+    "hashes": re.compile(r"Notes file SHA-256 ([0-9a-f]{64}), scope SHA-256 ([0-9a-f]{64})\."),
+}
+BODY, FENCE, PROSE = 0, 1, 2
+
+
+def _split(line: str) -> tuple[list[str], str]:
+    """The code spans of one rendered line, and the line as a reader sees it: spans opened and escapes read."""
+    spans: list[str] = []
+    plain: list[str] = []
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line):
+            plain.append(line[i + 1])
+            i += 2
+            continue
+        if ch == "`":
+            run_of = len(line) - len(line[i:].lstrip("`"))
+            ticks = line[i:run_of]
+            close = re.compile(rf"(?<!`){ticks}(?!`)").search(line, run_of)
+            if close is None:
+                plain.append(ticks)
+                i = run_of
+                continue
+            body = line[run_of:close.start()]
+            if len(body) >= 2 and body[0] == body[-1] == " " and not body.isspace():
+                body = body[1:-1]
+            spans.append(body)
+            plain.append(body)
+            i = close.end()
+            continue
+        plain.append(ch)
+        i += 1
+    return spans, "".join(plain)
+
+
+def _marks(lines: list[str]) -> list[int]:
+    """For each line, BODY, FENCE for a tester-prose block's opening or closing fence, or PROSE for a line inside one."""
+    out = [BODY] * len(lines)
+    fence: str | None = None
+    for i, line in enumerate(lines):
+        if fence is None:
+            m = PROSE_OPEN.fullmatch(line)
+            if m:
+                fence = m.group(1)
+                out[i] = FENCE
+        elif line == fence:
+            out[i] = FENCE
+            fence = None
+        else:
+            out[i] = PROSE
+    return out
+
+
+def _outside_prose(lines: list[str]) -> list[tuple[int, str]]:
+    """The lines outside tester-prose blocks with their line numbers, each block standing as one line in its place."""
+    out: list[tuple[int, str]] = []
+    for i, (line, mark) in enumerate(zip(lines, _marks(lines), strict=True)):
+        if mark == BODY:
+            out.append((i + 1, line))
+        elif mark == FENCE and PROSE_OPEN.fullmatch(line):
+            out.append((i + 1, "\x00tester-prose"))
+    return out
+
+
+def _header(lines: list[str]) -> dict[str, Any]:
+    """What the lines before the first section say: engagement, tier, renderer, head, and the notes and scope hashes."""
+    got: dict[str, Any] = {}
+    for line in lines:
+        if line.startswith("## "):
+            break
+        plain = _split(line)[1]
+        for key, pattern in HEADER.items():
+            m = pattern.fullmatch(plain)
+            if m and key not in got:
+                got[key] = m.groups()
+    return got
+
+
+def _name(text: str) -> str:
+    """A host as lint compares it: an address or a range in its canonical form, a name in lower case with no final dot."""
+    name = text.strip().rstrip(".").lower()
+    for parse_as in (ipaddress.ip_address, lambda n: ipaddress.ip_network(n, strict=False)):
+        try:
+            return str(parse_as(name))
+        except ValueError:
+            pass
+    return name
+
+
+def _claimed(model: Model) -> tuple[set[str], set[str]]:
+    """The hosts and addresses, and the paths and parameter names, that some fact line of the model holds."""
+    names: set[str] = set()
+    routes: set[str] = set()
+    for sec in model.sections:
+        for line in sec.lines:
+            for p in line.parts if line.style == "fact" else ():
+                if not isinstance(p, Value) or not p.text:
+                    continue
+                if p.kind in ("host", "address"):
+                    names.add(_name(p.text))
+                elif p.kind in ("path", "param"):
+                    routes.add(p.text)
+                elif p.kind == "url":
+                    u = urllib.parse.urlsplit(p.text)
+                    if u.scheme and u.netloc:
+                        names.add(_name(u.hostname or ""))
+                        routes.add(u.path)
+                    else:
+                        name, slash, rest = p.text.partition("/")
+                        names.add(_name(name))
+                        routes.add((slash + rest).partition("?")[0])
+    return names, routes
+
+
+def _named_in_prose(text: str) -> list[tuple[str, str]]:
+    """Each (kind, value) a line of tester prose names: URLs first, then addresses, host names and paths in what is left."""
+    out: list[tuple[str, str]] = []
+    for m in URL_TEXT.finditer(text):
+        out.append(("URL", m.group(0).rstrip(".,;:!?)]}")))
+    rest = URL_TEXT.sub(" ", text)
+    for m in ADDRESS_TEXT.finditer(rest):
+        try:
+            _name(m.group(0)) if "/" in m.group(0) else ipaddress.ip_address(m.group(0))
+            ipaddress.ip_network(m.group(0), strict=False)
+        except ValueError:
+            continue
+        out.append(("address", m.group(0)))
+    rest = ADDRESS_TEXT.sub(" ", rest)
+    out += [("host", m.group(0)) for m in HOST_TEXT.finditer(rest)]
+    out += [("path", m.group(0)) for m in PATH_TEXT.finditer(HOST_TEXT.sub(" ", rest))]
+    return out
+
+
+def _handle_path(path: str) -> bool:
+    return all(HANDLE.fullmatch(part) for part in path.split("/") if part)
+
+
+def _prose_problem(kind: str, value: str, sanitized: bool, names: set[str], routes: set[str]) -> bool:
+    """True when prose naming `value` adds a fact about a target: in the full tier a value no claim holds, in the
+    sanitized tier anything that is not a handle."""
+    if kind == "URL":
+        u = urllib.parse.urlsplit(value)
+        host, path = u.hostname or "", u.path
+        if sanitized:
+            return not re.fullmatch(r"[ha]-[0-9a-f]{12}", host) or not _handle_path(path)
+        return _name(host) not in names or (path not in ("", "/") and path not in routes)
+    if kind == "path":
+        return not _handle_path(value) if sanitized else value not in routes
+    return sanitized or _name(value) not in names
+
+
+def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path) -> list[str]:
+    """The problems that keep the report at `path` from linting; none when every rule holds.
+
+    Raises ReportError when the file, the chain or the notes file cannot be read, and scope.ScopeError when the scope's
+    signature does not verify with `pub`.
+    """
+    try:
+        raw = Path(path).read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReportError(f"report {path} cannot be read: {exc}") from exc
+    try:
+        chain = records.chain(engagement)
+    except records.RecordError as exc:
+        raise ReportError(str(exc)) from exc
+    loaded = load_notes(notes)
+    verified = verify_scope(Path(scope), Path(pub))
+    lines = text.split("\n")
+    problems: list[str] = []
+
+    # Rule 1: the header names the engagement, tier, renderer and head, and a report_rendered entry names this file.
+    head = _header(lines)
+    for key, what in (("engagement", "an engagement"), ("tier", "a tier and a renderer"), ("at", "the audit chain entry it is pinned at"),
+                      ("hashes", "the notes file's and the scope's SHA-256")):
+        if key not in head:
+            problems.append(f"the header does not name {what}")
+    if "engagement" in head and _split(lines[0])[0] != [engagement]:
+        problems.append(f"the header names another engagement than {engagement}")
+    sha = hashlib.sha256(raw).hexdigest()
+    named = [e for e in chain if e.get("kind") == RENDERED and isinstance(e.get("data"), dict) and e["data"].get("sha256") == sha]
+    said: dict[str, Any] = {}
+    if "tier" in head:
+        said.update(tier=head["tier"][0], renderer=head["tier"][1])
+    if "at" in head:
+        said["at"] = {"seq": int(head["at"][0]), "hash": head["at"][1]}
+    if "hashes" in head:
+        said.update(notes_sha256=head["hashes"][0], scope_sha256=head["hashes"][1])
+    if not named:
+        problems.append(f"no {RENDERED} entry in the audit chain names this file's SHA-256 {sha}")
+        recorded = said
+    else:
+        recorded = named[0]["data"]
+        for key in ("tier", "renderer", "at", "notes_sha256", "scope_sha256"):
+            if key in said and said[key] != recorded.get(key):
+                problems.append(f"the header's {key} is not the one the {RENDERED} entry at audit chain entry {named[0]['seq']} records")
+        if recorded.get("by_design_sha256") != BY_DESIGN_SHA256:
+            problems.append("the report was rendered with another table of what Knight does not test by design than this version holds")
+    tier, renderer, at = recorded.get("tier"), recorded.get("renderer"), recorded.get("at")
+    if tier not in TIERS:
+        problems.append(f"the report names no tier this version renders ({', '.join(TIERS)})")
+    if renderer not in RENDERERS:
+        problems.append(f"the report was rendered by {renderer!r}, which this version of Knight does not render ({', '.join(RENDERERS)})")
+    if not isinstance(at, dict) or type(at.get("seq")) is not int:
+        problems.append("the report names no audit chain entry it is pinned at")
+    if problems and (tier not in TIERS or renderer not in RENDERERS or not isinstance(at, dict) or type(at.get("seq")) is not int):
+        return problems
+    assert isinstance(at, dict) and isinstance(tier, str)
+
+    # Rule 2: the chain verified as it was read; the head the report is pinned at is in it with its hash.
+    seq = at["seq"]
+    by_seq = {e["seq"]: e for e in chain}
+    if seq not in by_seq:
+        return [*problems, f"the report is pinned at audit chain entry {seq}, which the chain does not hold"]
+    if by_seq[seq]["hash"] != at.get("hash"):
+        return [*problems, f"the report is pinned at audit chain entry {seq} with a hash the chain does not hold there"]
+    entries = [e for e in chain if e["seq"] <= seq]
+
+    # Rule 3: rendered again from the chain at the head with the recorded tier, renderer and notes, every line outside the
+    # tester's prose is the same.
+    scope_sha = decision.scope_sha256(verified)
+    if recorded.get("scope_sha256") != scope_sha:
+        problems.append("the scope given is not the one the report was rendered with: its SHA-256 differs")
+    if recorded.get("notes_sha256") != loaded.sha256:
+        problems.append("the notes file given is not the one the report was rendered with: its SHA-256 differs")
+    model: Model | None = None
+    try:
+        model = build(engagement, verified, seq, loaded)
+        again = render(sanitize(model, engagement) if tier == "sanitized" else model, tier)
+    except (ReportError, findings.FindingError, VerifyError) as exc:
+        problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")
+        model = None
+    if model is not None and recorded.get("notes_sha256") == loaded.sha256 and recorded.get("scope_sha256") == scope_sha:
+        ours, theirs = _outside_prose(lines), _outside_prose(again.decode("utf-8").split("\n"))
+        for (n, line), (_m, want) in zip(ours, theirs, strict=False):
+            if line != want:
+                problems.append(f"line {n} differs from the report rendered again at audit chain entry {seq}")
+                break
+        else:
+            if len(ours) != len(theirs):
+                problems.append(f"the report holds {len(ours)} lines outside the tester's prose, and rendered again at audit chain entry {seq} it holds {len(theirs)}")
+
+    marks = _marks(lines)
+    index_at = next((i for i, line in enumerate(lines) if line == INDEX_HEADING and marks[i] == BODY), None)
+    first = next((i for i, line in enumerate(lines) if line.startswith("## ") and marks[i] == BODY), len(lines))
+    body_end = index_at if index_at is not None else len(lines)
+    problems += _claims(engagement, lines, marks, first, body_end, index_at, by_seq, seq, scope_sha)
+    if model is None:
+        return problems
+
+    # Rule 5: section 4 holds only findings verified at the head that no rejection names.
+    try:
+        found = findings.collect(engagement, seq)
+    except (findings.FindingError, records.RecordError) as exc:
+        return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
+    verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
+    start = next((i for i in range(first, body_end) if lines[i].startswith("## " + markdown_text("4. "))), None)
+    if start is not None:
+        end = next((i for i in range(start + 1, body_end) if lines[i].startswith("## ") and marks[i] == BODY), body_end)
+        for fid in dict.fromkeys(FINDING_ID.findall("\n".join(lines[start:end]))):
+            if fid not in verified_ids:
+                problems.append(f"section 4 holds finding {fid}, which is not verified at audit chain entry {seq}")
+
+    # Rule 6: the tester's prose names no host, address, URL or path no claim holds, and in the sanitized tier none at all.
+    sanitized = tier == "sanitized"
+    names, routes = _claimed(model)
+    for i in range(first, body_end):
+        if marks[i] != PROSE:
+            continue
+        kinds = [kind for kind, value in _named_in_prose(lines[i]) if _prose_problem(kind, value, sanitized, names, routes)]
+        for kind in dict.fromkeys(kinds):
+            a = "an" if kind[0] in "aeiouAEIOU" else "a"
+            problems.append(f"line {i + 1}: tester prose names {a} {kind}, and the sanitized tier names none" if sanitized
+                            else f"line {i + 1}: tester prose names {a} {kind} that no claim holds")
+    if sanitized:
+        problems += _leaks(model, engagement, lines, marks, first, body_end)
+    return problems
+
+
+def _claims(engagement: str, lines: list[str], marks: list[int], first: int, body_end: int, index_at: int | None,
+            by_seq: dict[int, dict[str, Any]], seq: int, scope_sha: str) -> list[str]:
+    """Rule 4: every fact line carries a claim marker in the evidence index, every indexed entry is in the chain at the
+    head with its hash, every SHA-256 a claim names is one its entries hold, and every record, OSINT record and
+    evidence file its entries name still hashes to what the chain holds."""
+    problems: list[str] = []
+    cited: dict[str, int] = {}
+    for i in range(first, body_end):
+        if marks[i] != BODY or not lines[i].startswith("- "):
+            continue
+        m = CLAIM_MARK.search(lines[i])
+        if m is None:
+            problems.append(f"line {i + 1}: a fact line with no claim marker")
+        else:
+            cited.setdefault(m.group(1), i + 1)
+    if index_at is None:
+        return [*problems, "the report has no evidence index"]
+    rows: dict[str, list[str]] = {}
+    for line in lines[index_at + 1:]:
+        m = INDEX_ROW.match(line)
+        if not m:
+            continue
+        cells = line[2:-2].split(" | ") if line.endswith(" |") else []
+        if len(cells) != 5:
+            problems.append(f"the evidence index row for claim {m.group(1)} does not hold five cells")
+        elif m.group(1) in rows:
+            problems.append(f"the evidence index lists claim {m.group(1)} twice")
+        else:
+            rows[m.group(1)] = cells
+    for cid, n in cited.items():
+        if cid not in rows:
+            problems.append(f"line {n}: claim {cid} is not in the evidence index")
+    rehashed: dict[int, str | None] = {}
+    osint: list[str | int] = []
+    for cid, cells in rows.items():
+        spans = _split(cells[1])[0]
+        if len(spans) != 1:
+            problems.append(f"claim {cid} names no kind")
+        elif spans[0] not in CLAIM_KINDS:
+            problems.append(f"claim {cid} names kind {spans[0]!r}, which is not a claim kind")
+        seqs = [int(s) for s in re.findall(r"[0-9]+", _split(cells[2])[1])]
+        hashes = records.SHA256.findall(cells[3])
+        if len(seqs) != len(hashes):
+            problems.append(f"claim {cid} names {len(seqs)} audit entries and {len(hashes)} entry hashes")
+        held: set[str] = {scope_sha} if spans == ["scope"] else set()
+        for s, h in zip(seqs, hashes, strict=False):
+            entry = by_seq.get(s)
+            if entry is None or s > seq:
+                problems.append(f"claim {cid} names audit entry {s}, which is not in the chain at entry {seq}")
+                continue
+            if entry["hash"] != h:
+                problems.append(f"claim {cid} names audit entry {s} with a hash the chain does not hold there")
+                continue
+            data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+            held |= {v for v in (data.get("record_sha256"), data.get("evidence_sha256")) if isinstance(v, str)}
+            if s not in rehashed:
+                rehashed[s] = _rehash(engagement, entry, seq, osint)
+                if rehashed[s] is not None:
+                    problems.append(f"audit entry {s}, which claim {cid} rests on: {rehashed[s]}")
+        for named in records.SHA256.findall(cells[4]):
+            if named not in held:
+                problems.append(f"claim {cid} names SHA-256 {named}, which no entry it rests on holds")
+    return problems
+
+
+def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | int]) -> str | None:
+    """Read the record, OSINT record or evidence file one chain entry names through records.py and hash it again; what
+    is wrong, or None. `osint` keeps the OSINT records read at the head, or the reason they cannot be, for the next call."""
+    data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    name = data.get("record") if isinstance(data.get("record"), str) else f"of audit entry {entry['seq']}"
+    try:
+        if entry.get("kind") == records.OSINT_FACTS:
+            if not osint:
+                try:
+                    osint += [r["seq"] for r in records.vouched_osint(engagement, seq)] or [-1]
+                except records.RecordError as exc:
+                    osint.append(str(exc))
+            if isinstance(osint[0], str):
+                return osint[0]
+            return None if entry["seq"] in osint else f"the OSINT facts record it names is not one the chain vouches for at entry {seq}"
+        if entry.get("kind") == "call" and data.get("record") is not None:
+            body = records.read_record(engagement, data)
+            if body.get("evidence_sha256") is not None:
+                records.evidence_digest(body, str(name))
+        elif data.get("evidence_sha256") is not None:
+            records.evidence_digest(data, str(name))
+    except records.RecordError as exc:
+        return str(exc)
+    return None
+
+
+def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int) -> list[str]:
+    """Rule 7, sanitized tier only: no line holds a loot handle or a link to a host that is not a handle, and no value a
+    target wrote and no tester prose holds a host, address, path or parameter name of the full model, or excerpt text."""
+    problems: list[str] = []
+    _table, pattern = _token_table(model, _Handles(engagement))
+    excerpts = [terminal(p.text) for sec in model.sections for line in sec.lines for p in line.parts
+                if isinstance(p, Value) and p.kind == "excerpt" and re.search(r"[A-Za-z0-9]", p.text)]
+    for i, line in enumerate(lines):
+        if loot.HANDLE_TEXT.search(KIND_ONLY.sub(" ", line)):
+            problems.append(f"line {i + 1}: the sanitized tier holds a loot handle")
+        if REAL_LINK.search(line):
+            problems.append(f"line {i + 1}: the sanitized tier links to a host that is not a handle")
+        if not first <= i < body_end or marks[i] == FENCE:
+            continue
+        held = [line] if marks[i] == PROSE else _split(line)[0]
+        if pattern is not None and any(pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", t))) for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
+        if any(x in t for x in excerpts for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
+    return problems

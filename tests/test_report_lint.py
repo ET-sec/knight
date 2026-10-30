@@ -1,0 +1,205 @@
+"""`knight report lint`: a report passes only when the chain still vouches for every line of it.
+
+Lint finds the `report_rendered` entry that names the file's SHA-256, checks the chain to the head the report is
+pinned at, renders the report again from that head with the recorded tier and the notes file whose SHA-256 the entry
+holds, and compares every line outside the tester's prose. It then resolves every claim marker through the evidence
+index to a chain entry with its hash, reads each record and evidence file a claim names through records.py and hashes
+it again, checks that section 4 holds only verified findings, that the tester's prose names nothing no claim holds, and
+that the sanitized tier holds no token of the full model.
+
+A hand edit changes the file's SHA-256, so no `report_rendered` entry names it. Most tests below record the edited
+bytes through `report.write`, as the render command records a report, so the chain vouches for them and what fails
+is the rule each test is about."""
+
+import importlib
+import re
+from pathlib import Path
+
+import yaml
+
+from knight import cli, findings, records, scope
+from test_findings import ENGAGEMENT, scan
+from test_report import NOTES, keys, plant_osint, proof, refused_call, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
+from test_run import home  # noqa: F401 - fixture
+
+
+def report():
+    return importlib.import_module("knight.report")
+
+
+def lab():
+    """The bundled lab's engagement as the tests see it: a verified finding with its candidates, an OSINT record, a
+    proof Knight checked and a call the gate refused for a target outside the scope."""
+    verified_csp()
+    plant_osint()
+    proof("juice-shop.lab.test", verified=True, method="dns", name="_knight.juice-shop.lab.test")
+    refused_call(target="offscope.lab.test", run_id="off", reasons=('target "offscope.lab.test" is not in scope',))
+
+
+def models(signed, notes=NOTES):
+    """The full model at the current head and the sanitized one made from it."""
+    r = report()
+    full = r.build(ENGAGEMENT, scope.verify(*signed), None, r.load_notes(notes))
+    return full, r.sanitize(full, ENGAGEMENT)
+
+
+def recorded(model, tier, raw: bytes) -> Path:
+    """Keep `raw` as `tier` of `model` and append its `report_rendered` entry, so the chain vouches for exactly these bytes."""
+    kept, _entry = report().write(model, tier, raw)
+    return kept
+
+
+def lint(path, signed, notes=NOTES) -> list[str]:
+    return report().lint(Path(path), ENGAGEMENT, scope=signed[0], pub=signed[1], notes=Path(notes))
+
+
+def lines_of(raw: bytes) -> list[str]:
+    return raw.decode("utf-8").split("\n")
+
+
+def test_the_rendered_lab_report_lints(home, tmp_path, signed, capsys):
+    # Exit criterion of M3: a report that the linter passes, every claim resolving to evidence.
+    lab()
+    path, pub = signed
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
+    files = sorted(out.iterdir())
+    assert len(files) == 2
+    capsys.readouterr()
+    for kept in files:
+        assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 0, capsys.readouterr()
+        assert lint(kept, signed) == []
+    shown = capsys.readouterr().out
+    assert all(f.name in shown for f in files) and "every claim resolves" in shown
+    # A file that cannot be read stops lint with exit 2, as a chain that cannot be read does.
+    assert cli.main(["report", "lint", str(tmp_path / "missing.md"), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 2
+    assert cli.main(["report", "lint", str(files[0]), "--engagement", "lab-002", "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 2
+
+
+def test_a_fact_line_with_no_claim_fails(home, signed):
+    lab()
+    full, _clean = models(signed)
+    lines = lines_of(report().render(full, "full"))
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Finished calls" in line)
+    lines[n] = re.sub(r" <!--claim:c[0-9]+-->$", "", lines[n])
+    kept = recorded(full, "full", "\n".join(lines).encode("utf-8"))
+    problems = lint(kept, signed)
+    assert f"line {n + 1}: a fact line with no claim marker" in problems
+    assert not any("report_rendered" in p for p in problems)
+
+
+def test_a_claim_naming_a_missing_entry_fails(home, signed):
+    # 06 5.4 exit: one unresolvable claim fails lint.
+    lab()
+    full, _clean = models(signed)
+    raw = report().render(full, "full")
+    head = full.head["seq"]
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("| c1 |"))
+    cells = lines[n].split(" | ")
+    cells[2] = str(head + 50)
+    lines[n] = " | ".join(cells)
+    kept = recorded(full, "full", "\n".join(lines).encode("utf-8"))
+    problems = lint(kept, signed)
+    assert f"claim c1 names audit entry {head + 50}, which is not in the chain at entry {head}" in problems
+
+
+def test_one_flipped_evidence_byte_fails(home, tmp_path, signed, capsys):
+    # 06 5.4 exit: one flipped evidence byte fails lint, found by hashing the evidence again (records.evidence_digest).
+    lab()
+    path, pub = signed
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--tier", "full", "-o", str(out)]) == 0
+    (kept,) = out.iterdir()
+    assert lint(kept, signed) == []
+    digest = verified_csp_source()
+    stored = records.evidence_path(digest)
+    stored.chmod(0o600)
+    body = bytearray(stored.read_bytes())
+    body[len(body) // 2] ^= 0x01
+    stored.write_bytes(bytes(body))
+    problems = lint(kept, signed)
+    assert any(f"evidence {digest}" in p and "no longer matches its hash" in p for p in problems), problems
+    capsys.readouterr()
+    assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 1
+    assert "no longer matches its hash" in capsys.readouterr().out
+
+
+def verified_csp_source() -> str:
+    """The evidence SHA-256 of the scan the verified finding came from."""
+    (f,) = [f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified"]
+    return str(f["sources"][0]["evidence_sha256"])
+
+
+def test_a_hand_edited_value_fails_the_rerender(home, signed):
+    lab()
+    full, _clean = models(signed)
+    lines = lines_of(report().render(full, "full"))
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "ZAP risk" in line)
+    edited = lines[n].replace("`medium`", "`high`", 1)
+    assert edited != lines[n]
+    lines[n] = edited
+    kept = recorded(full, "full", "\n".join(lines).encode("utf-8"))
+    problems = lint(kept, signed)
+    assert f"line {n + 1} differs from the report rendered again at audit chain entry {full.head['seq']}" in problems
+    # The claim marker is still there and still resolves: only the re-render sees the changed value.
+    assert not any("claim marker" in p or "names audit entry" in p for p in problems)
+
+
+def test_tester_prose_naming_an_unclaimed_host_fails(home, tmp_path, signed):
+    lab()
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["summary"] = "The application at juice-shop.lab.test was scanned, and so was the one at elsewhere.test."
+    mine = tmp_path / "notes.yaml"
+    mine.write_text(yaml.safe_dump(notes))
+    full, clean = models(signed, mine)
+    r = report()
+    kept = recorded(full, "full", r.render(full, "full"))
+    problems = lint(kept, signed, mine)
+    # juice-shop.lab.test is a value some claim holds; elsewhere.test is not, so the prose adds a fact about a target.
+    assert [p for p in problems if "tester prose" in p] == [f"line {n}: tester prose names a host that no claim holds" for n in prose_lines(kept, "elsewhere")]
+    # In the sanitized tier the claimed host became a handle, and prose may name no host at all.
+    kept = recorded(clean, "sanitized", r.render(clean, "sanitized"))
+    problems = lint(kept, signed, mine)
+    assert [p for p in problems if "tester prose" in p] == [f"line {n}: tester prose names a host, and the sanitized tier names none" for n in prose_lines(kept, "elsewhere")]
+    assert "juice-shop" not in kept.read_text()
+
+
+def prose_lines(path: Path, word: str) -> list[int]:
+    return [i for i, line in enumerate(path.read_text().split("\n"), 1) if word in line]
+
+
+def test_a_candidate_in_section_4_fails(home, signed):
+    # KN-AGT-21, an_unverified_finding_is_not_exported: a finding still a candidate never reaches section 4.
+    scan()
+    candidate = findings.collect(ENGAGEMENT)[0]
+    assert candidate["status"] == "candidate"
+    full, _clean = models(signed)
+    raw = report().render(full, "full")
+    four = section(raw, 4)
+    planted = four + f"\n\n### Finding `{candidate['id']}`: a candidate\n"
+    kept = recorded(full, "full", raw.replace(four.encode("utf-8"), planted.encode("utf-8")))
+    problems = lint(kept, signed)
+    assert f"section 4 holds finding {candidate['id']}, which is not verified at audit chain entry {full.head['seq']}" in problems
+
+
+def test_a_sanitized_report_holding_a_target_fails(home, signed):
+    lab()
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized").decode("utf-8")
+    assert lint(recorded(clean, "sanitized", raw.encode("utf-8")), signed) == []
+    host = re.search(r"H-[0-9a-f]{12}", raw)[0]
+    lines = raw.split("\n")
+    n = next(i for i, line in enumerate(lines) if host in line and line.startswith("- "))
+    # The target name the gate's reason carried (P8), put back where its handle was.
+    lines[n] = lines[n].replace(host, "offscope.lab.test", 1)
+    kept = recorded(clean, "sanitized", "\n".join(lines).encode("utf-8"))
+    problems = lint(kept, signed)
+    assert f"line {n + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds" in problems
+    # A link to a real host and a loot handle fail on their own.
+    lines = raw.split("\n")
+    lines[n] = lines[n].replace(host, "http://198.51.100.7/", 1)
+    lines.insert(n + 1, "- {loot:cookie:L-0123456789ab}")
+    problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier links to a host that is not a handle" in problems
+    assert f"line {n + 2}: the sanitized tier holds a loot handle" in problems
