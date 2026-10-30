@@ -12,8 +12,13 @@ the span an `evidence_migrated` entry names, since plaintext written then may su
 close cut short after its entry is finished by running it again, which signs nothing and skips the checks a closed
 engagement can no longer pass. The chain is kept, so what was tested stays named after the shred.
 
-What close cannot reach is said, never claimed: UNREACHED, and the rendered reports, which are the operator's
-deliverable and stay where they are.
+The plaintext layout row deletes what a migration's sweep may have left (records.py, its last section): the
+engagement's OSINT folder whole, keys included, and the shared output and run records only its chain still needs. A
+shared file another chain needs is kept and named as a step by hand; `knight evidence migrate` on the closed
+engagement deletes it later (migrate.py).
+
+What close cannot reach is said, never claimed: UNREACHED, the rendered reports, which are the operator's deliverable
+and stay where they are, and the plans, which hold the graph a plan read in plaintext until slice 2.2 seals them.
 """
 from __future__ import annotations
 
@@ -97,19 +102,81 @@ def _loot(engagement: str) -> str | None:
     return None
 
 
+def _plaintext(engagement: str) -> list[str]:
+    """Delete the engagement's plaintext layout: its OSINT folder whole, and the output and run records its chain names
+    that no other chain still needs. Each file kept is a step by hand, naming the chain that needs it."""
+    shared = [item for item in records.plaintext_named(engagement, audit.entries(engagement))
+              if item.kind in (records.EVIDENCE, records.RUN)]
+    held = _still_named(engagement, shared)
+    steps = []
+    for item in shared:
+        if not (item.path.is_file() or item.path.is_symlink()):
+            continue
+        if item.path in held:
+            steps.append(f"{item.path} is still named by {'; and by '.join(held[item.path])}")
+            continue
+        records.plaintext_remove(item.path)
+    _remove_tree(records.plaintext_osint(engagement))
+    return steps
+
+
+def _still_named(engagement: str, items: list[records.Plaintext]) -> dict[Path, list[str]]:
+    """The other chains that still need each of `items` in plaintext, by path, each with what makes it let go.
+
+    A closed chain needs none of its plaintext, and a migrated one only what it holds no sealed copy of. A chain that
+    does not verify is read as text: it needs a file whose name appears anywhere in it.
+    """
+    wanted = {item.path: item for item in items}
+    held: dict[Path, list[str]] = {}
+    folder = audit.chain_path(engagement).parent
+    for chain in sorted(folder.glob("*.jsonl")) if folder.is_dir() else []:
+        name = chain.name.removesuffix(".jsonl")
+        if name == engagement or not paths.safe_id(name):
+            continue
+        try:
+            entries = audit.entries(name)
+            theirs = records.plaintext_named(name, entries)
+        except (audit.AuditError, records.RecordError):
+            try:
+                text: bytes | None = chain.read_bytes()
+            except OSError:
+                text = None
+            for path, item in wanted.items():
+                if text is None or item.name.encode() in text:
+                    held.setdefault(path, []).append(f"{name}, whose audit chain does not verify; once it does, run: "
+                                                     f"knight evidence migrate {name}")
+            continue
+        if audit.closed_entry(entries) is not None:
+            continue
+        card = None
+        if any(entry.get("kind") == records.MIGRATED for entry in entries):
+            try:
+                card = keystore.writer_card(name)
+            except keystore.KeystoreError:
+                card = None
+        for item in theirs:
+            if item.path not in wanted:
+                continue
+            if card is not None and records.sealed_twin(name, card.name_key, item).exists():
+                continue
+            held.setdefault(item.path, []).append(f"{name}; run: knight evidence migrate {name}")
+    return held
+
+
 def _knight_re(engagement: str) -> str | None:
     return (f"if {engagement} ran work on knight-re, recreate the knight-re VM by hand: close does not recreate it, "
             "and what the work left there survives until it is")
 
 
 # What close deletes, in order: the wrapped root first, so nothing on this disk opens what is sealed even when a later
-# row is cut short. Each row takes the engagement and returns a step left to do by hand, or None. Running a row again
+# row is cut short. Each row takes the engagement and returns the steps left to do by hand, or None. Running a row again
 # is harmless. Slice 2.3 adds its rows (payload store, queue rows, logs).
-PURGES: tuple[tuple[str, Callable[[str], str | None]], ...] = (
+PURGES: tuple[tuple[str, Callable[[str], str | list[str] | None]], ...] = (
     ("wrapped root", _wrapped_root),
     ("writer card", _writer_card),
     ("sealed store", _store),
     ("loot store", _loot),
+    ("plaintext layout", _plaintext),
     ("knight-re", _knight_re),
 )
 
@@ -124,6 +191,7 @@ class Outcome:
     failed: list[tuple[str, str]] = field(default_factory=list)
     manual: list[str] = field(default_factory=list)
     reports: Path | None = None
+    plans: Path | None = None
 
 
 def _head(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -176,12 +244,17 @@ def _purge(engagement: str, out: Outcome) -> Outcome:
             out.failed.append((name, str(exc)))
             continue
         out.purged.append(name)
-        if step:
+        if isinstance(step, list):
+            out.manual += step
+        elif step:
             out.manual.append(step)
     # Nothing this process unwrapped or was handed for the engagement outlives its key.
     records.forget()
     reports = records.report_dir(engagement)
     out.reports = reports if reports.exists() else None
+    # Plans hold the graph a plan read, in plaintext until slice 2.2 seals them: named as kept, never claimed shredded.
+    plans = records.home() / "plans" / engagement
+    out.plans = plans if plans.exists() else None
     return out
 
 

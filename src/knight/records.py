@@ -769,3 +769,9 @@ def plaintext_remove(path: Path) -> None:
 def plaintext_loot(engagement: str) -> Path:
     """The engagement's loot folder in the plaintext layout, with its handle key: close deletes it whole (close.py)."""
     return _plaintext_folder("loot", engagement)
+
+
+def plaintext_osint(engagement: str) -> Path:
+    """The engagement's OSINT folder in the plaintext layout (facts records, raw replies, raw.key, token.key): close
+    deletes it whole (close.py)."""
+    return _plaintext_folder("osint", engagement)

@@ -21,7 +21,8 @@ An older Knight kept tool output, run records, OSINT facts records, raw replies 
 
 A migration cut short is finished by running it again: the key is not made twice, a file already sealed is skipped by
 its name, and nothing is deleted before the entry. Until the entry is written, readers and runs refuse the engagement
-with this command. An engagement already migrated is sealed no further; running it again only deletes and excludes.
+with this command. An engagement already migrated, or closed, is sealed no further; running it again only deletes and
+excludes, and asks for no key.
 Deleting plaintext does not reach copies a backup made before.
 """
 from __future__ import annotations
@@ -53,6 +54,7 @@ class Outcome:
     missing: list[str] = field(default_factory=list)
     entry: dict[str, Any] | None = None
     migrated_before: bool = False
+    closed: bool = False
     deleted: list[Path] = field(default_factory=list)
     kept: list[tuple[Path, str]] = field(default_factory=list)
     orphans: list[Path] = field(default_factory=list)
@@ -132,6 +134,13 @@ def migrate(engagement: str, custody: keystore.Custody, *, scope: dict[str, Any]
     out = Outcome(engagement, custody.kind)
     entries = _entries(engagement)
     out.migrated_before = _has(entries, records.MIGRATED)
+    # A closed engagement has no key or card left and needs none of its plaintext: its rerun only deletes and excludes,
+    # so what close had to keep for another chain goes once that chain lets go.
+    out.closed = audit.closed_entry(entries) is not None
+    if out.closed:
+        _sweep(out)
+        _exclude(out)
+        return out
     try:
         pending = [] if out.migrated_before else records.plaintext_named(engagement, entries)
         card = _card(engagement, custody, scope, entries, out)

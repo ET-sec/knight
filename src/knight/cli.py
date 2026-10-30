@@ -1802,9 +1802,12 @@ def _engagement_close(args: argparse.Namespace) -> int:
     if shred.get("status") == "partial":
         print(f"shred partial: plaintext written from {t(str(shred.get('plaintext_from')))} to {t(str(shred.get('plaintext_to')))}, before its evidence was sealed, may survive in copies")
     else:
-        print("shred complete for what Knight kept on this disk")
+        print("shred complete for the rows purged above; what is kept below and what close cannot reach were not shredded")
     if out.reports is not None:
         print(f"kept: the rendered reports in {t(str(out.reports))}, the engagement's deliverable; delete them by hand when they are no longer needed")
+    if out.plans is not None:
+        print(f"kept: the plans in {t(str(out.plans))}, in plaintext until slice 2.2 seals them; they hold the graph each plan "
+              "read (hosts, services, pages, headers), so delete them by hand when they are no longer needed")
     print("close cannot reach:")
     for row in close.UNREACHED:
         print(f"  {row}")
@@ -1829,7 +1832,9 @@ def _evidence_migrate(args: argparse.Namespace) -> int:
     if out.made_key:
         carried = f"; carried its {' and '.join(out.carried)} keys into its writer card" if out.carried else ""
         print(f"made the evidence key of {args.engagement} under {out.custody} custody{carried}")
-    if out.entry is not None:
+    if out.closed:
+        print(f"{args.engagement} is closed; nothing to seal")
+    elif out.entry is not None:
         counts = ", ".join(f"{n} {kind}" for kind, n in out.entry["data"]["sealed"].items() if n)
         print(f"sealed {counts or 'nothing new'}; {out.already} already sealed; recorded evidence_migrated at entry {out.entry['seq']}")
     elif out.migrated_before:

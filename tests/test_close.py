@@ -287,3 +287,89 @@ def test_close_names_the_backups_tmutil_could_not_keep_the_key_out_of(home, tmp_
     assert out.manual[0] == (f"Time Machine was not kept out of {store}: tmutil exited 1: no Time Machine here; nor out of "
                           f"{kek}: tmutil exited 1: no Time Machine here; a backup made since the key was made holds the "
                           "wrapped root and what unwraps it, and close cannot reach it: delete those backups by hand")
+
+
+CANARY = b"canary-4b1d-plaintext-before-sealing"
+
+
+def plaintext_home(tmp_path, keys):
+    """lab-001 as it stood before sealing (a scan, a lookup, a raw reply, loot), migrated while another chain under
+    audit/ does not verify, so the migration's sweep deleted nothing; then halted. Its verified scope."""
+    import plaintext
+
+    from knight import migrate
+
+    verified = signed(tmp_path, keys)[1]
+    plaintext.call(ENGAGEMENT, "r1", "nmap", TARGET, NMAP + CANARY)
+    plaintext.facts(ENGAGEMENT, "o1", "example.com", [{"kind": "name", "value": CANARY.decode(), "candidate": True}])
+    plaintext.raw_reply(ENGAGEMENT, b"reply " + CANARY)
+    plaintext.secret(ENGAGEMENT, "password", CANARY.decode())
+    broken = audit.chain_path("lab-009")
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("this line is no audit entry\n")
+    out = migrate.migrate(ENGAGEMENT, keystore.FileCustody(), scope=verified)
+    assert out.entry is not None and out.unchecked and out.deleted == []
+    halted(ENGAGEMENT)
+    records.forget()
+    return verified
+
+
+def holding(home, needle):
+    return [p for p in files_under(home) if needle in p.read_bytes()]
+
+
+def test_close_after_a_migration_whose_sweep_deleted_nothing_leaves_no_plaintext_of_the_engagement(home, tmp_path, keys, idle_daemons):
+    # Failed before its fix: close removed the sealed store and the plaintext loot folder, and left the
+    # plaintext output, run record and facts record in clear, and raw.key beside the raw reply it opens.
+    verified = plaintext_home(tmp_path, keys)
+    assert holding(home, CANARY)
+    out = closed(ENGAGEMENT, keys, verified)
+    assert out.failed == []
+    assert holding(home, CANARY) == []
+    left = [p.name for p in files_under(home)]
+    for name in ("raw.key", "token.key", "handle.key"):
+        assert name not in left
+    assert not (home / "osint" / ENGAGEMENT).exists() and not (home / "loot" / ENGAGEMENT).exists()
+
+
+def test_close_keeps_plaintext_another_open_chain_still_names_and_says_which(home, tmp_path, keys, idle_daemons, capsys):
+    # Failed before its fix: output identical across engagements is one plaintext file, so close keeps
+    # what an unmigrated engagement still needs and names the command that seals it there.
+    import plaintext
+
+    plaintext.call(OTHER, "r2", "nmap", TARGET, NMAP + CANARY)
+    verified = plaintext_home(tmp_path, keys)
+    shared = home / "evidence" / audit.entries(OTHER)[-1]["data"]["evidence_sha256"]
+    out = closed(ENGAGEMENT, keys, verified)
+    assert shared.exists() and not (home / "runs" / "r1").exists() and (home / "runs" / "r2").exists()
+    assert f"{shared} is still named by {OTHER}; run: knight evidence migrate {OTHER}" in " ".join(out.manual)
+
+
+def test_migrate_on_a_closed_engagement_sweeps_without_its_card(home, tmp_path, keys, idle_daemons, capsys):
+    # Failed before its fix: migrate asked for the writer card first, which a closed engagement no
+    # longer has, so a rerun could never finish the cleanup close left.
+    verified = plaintext_home(tmp_path, keys)
+    closed(ENGAGEMENT, keys, verified)
+    audit.chain_path("lab-009").unlink()
+    capsys.readouterr()
+    code = cli.main(["evidence", "migrate", ENGAGEMENT, "--scope", str(tmp_path / f"{ENGAGEMENT}.yaml"), "--pub", str(keys[1])])
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    assert "refuse" not in captured.err and f"{ENGAGEMENT} is closed; nothing to seal" in captured.out
+
+
+def test_close_names_the_plans_it_keeps_and_claims_no_complete_shred(two, keys, tmp_path, capsys):
+    # Failed before its fix: plans/<engagement>/ holds the graph a plan read, in plaintext until slice
+    # 2.2, and close never named it while it said the shred was complete for everything Knight kept on this disk.
+    plans = records.home() / "plans" / ENGAGEMENT
+    plans.mkdir(parents=True)
+    (plans / "plan.json").write_text("{}")
+    out = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert out.plans == plans
+    capsys.readouterr()
+    path = tmp_path / f"{ENGAGEMENT}.yaml"
+    assert cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]) == 0
+    printed = capsys.readouterr().out
+    assert f"kept: the plans in {plans}" in printed
+    assert "shred complete for what Knight kept on this disk" not in printed
+
