@@ -192,13 +192,14 @@ def _key(engagement: str) -> bytes:
     return key
 
 
-def _handle(key: bytes, kind: str, value: str) -> str:
-    return "L-" + hmac.new(key, kind.encode() + b"\x00" + value.encode(), hashlib.sha256).hexdigest()[:12]
+def _handle(key: bytes, kind: str, value: str, length: int = 12) -> str:
+    return "L-" + hmac.new(key, kind.encode() + b"\x00" + value.encode(), hashlib.sha256).hexdigest()[:length]
 
 
-def handle(engagement: str, kind: str, value: str) -> str:
-    """The handle `value` gets in this engagement: the same secret gives the same handle here and another one elsewhere."""
-    return _handle(_key(engagement), kind, value)
+def handle(engagement: str, kind: str, value: str, length: int = 12) -> str:
+    """The handle `value` gets in this engagement: the same secret gives the same handle here and another one elsewhere.
+    `length` hexadecimal characters of it; report.keyed_id takes 24, the length of a finding id."""
+    return _handle(_key(engagement), kind, value, length)
 
 
 def _keep(engagement: str, run_id: str, tool: str, key: bytes, kind: str, value: str) -> str:

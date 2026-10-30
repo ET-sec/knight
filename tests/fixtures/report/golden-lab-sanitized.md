@@ -44,7 +44,7 @@ No knowledge base release \(ATT\&CK\, ATLAS\, CVE\, KEV\, EPSS\) was pinned for 
 
 Only findings a second tool reproduced appear here\.
 
-### Finding `F-0e6e1e0e138feb62a11c7b8b`\: `Content Security Policy (CSP) Header Not Set`
+### Finding `F-2edf676fe3c46cc870dff677`\: `Content Security Policy (CSP) Header Not Set`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-98945eb727af`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
@@ -60,7 +60,7 @@ Tester's severity: medium
 Reason: The application holds no payment data, so the tester keeps the scanner's medium.
 ```
 
-### Finding `F-18a7fa47f61899eb2cb6f20f`\: `Cross-Domain Misconfiguration`
+### Finding `F-8fa9e9ccc7bafa14b9733742`\: `Cross-Domain Misconfiguration`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-64c9ec1a1dfb`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
@@ -71,7 +71,7 @@ Reason: The application holds no payment data, so the tester keeps the scanner's
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-47426900c8e81143691457d2`\: `Cross-Domain Misconfiguration`
+### Finding `F-ef0b5f3e378d506cd0a9bd19`\: `Cross-Domain Misconfiguration`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-323c596168cb`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
@@ -82,7 +82,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-4a72dcbc505c2eedc6071191`\: `Cross-Domain Misconfiguration`
+### Finding `F-9789ed4269b52df67fa15f55`\: `Cross-Domain Misconfiguration`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-73682013d1c5`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
@@ -93,7 +93,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-9902535f468d328b1bd46f66`\: `Content Security Policy (CSP) Header Not Set`
+### Finding `F-ca69f98f44e41ca60ef47948`\: `Content Security Policy (CSP) Header Not Set`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-7b2f65518f4a`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
@@ -104,7 +104,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-b409519ef0cee141b57b1316`\: `Content Security Policy (CSP) Header Not Set`
+### Finding `F-29eeba619d14f022ca48b5bc`\: `Content Security Policy (CSP) Header Not Set`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-48cb598a12b2`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
@@ -115,7 +115,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-e119e400e68ea5ba2f9e5388`\: `Content Security Policy (CSP) Header Not Set`
+### Finding `F-f34fc77b7386774ddf02ae30`\: `Content Security Policy (CSP) Header Not Set`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-aee26089e9d6`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
@@ -126,7 +126,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-eced6115b05184b3f7b87b18`\: `Content Security Policy (CSP) Header Not Set`
+### Finding `F-26cb874697ba1c843b7bdb06`\: `Content Security Policy (CSP) Header Not Set`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-967fb2eb2ed1`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `high`\, as ZAP reported them\. <!--claim:c3-->
@@ -137,7 +137,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-f0ceacf0966df9640c87281d`\: `Cross-Domain Misconfiguration`
+### Finding `F-f6ee1d11e42565258cf5c5b4`\: `Cross-Domain Misconfiguration`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-48cb598a12b2`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
@@ -148,7 +148,7 @@ The tester\'s notes hold nothing for this finding\.
 
 The tester\'s notes hold nothing for this finding\.
 
-### Finding `F-fd336b06541a3f8e5663f986`\: `Cross-Domain Misconfiguration`
+### Finding `F-a4cf6c5ab04b5393daa55eb1`\: `Cross-Domain Misconfiguration`
 
 - Affected\: `H-7a5c54c12a49`\, `GET` `http://H-7a5c54c12a49:3000/P-98945eb727af`\. <!--claim:c3-->
 - ZAP risk `medium`\, confidence `medium`\, as ZAP reported them\. <!--claim:c3-->
@@ -167,11 +167,11 @@ Detection scoring comes in milestone M4\; this report holds no detection results
 
 Every finding a scanner reported that is not in section 4\, and why\. A finding the verifier could not reproduce is a record of what was tried\; it says nothing about whether the weakness is there\.
 
-- Not verified\: finding `F-36f3ce4c4444990329784a35`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-72d553389d24`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
-- Not verified\: finding `F-4c844c89cab4ded0794d14d6`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-48cb598a12b2`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
-- Not verified\: finding `F-6466746b480c213b3e69f98b`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-dfdc044a9591`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
-- Not verified\: finding `F-96c0fe7f4fda4c24378f358e`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-35f77d2bec9f`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
-- Not verified\: finding `F-ab01e18eb0b82ce40fdff9a6`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-98945eb727af`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
+- Not verified\: finding `F-396055b82fa8cf74e6e9feb0`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-72d553389d24`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
+- Not verified\: finding `F-f439967054e71150a1dcc6d8`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-48cb598a12b2`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
+- Not verified\: finding `F-e0671647d56fd874917368e5`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-dfdc044a9591`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
+- Not verified\: finding `F-9f7b3e453065402f2291cd44`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-35f77d2bec9f`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
+- Not verified\: finding `F-46e0966e4627b63a587d7b30`\, `Modern Web Application` at `http://H-7a5c54c12a49:3000/P-98945eb727af`\: the verifier cannot replay it\: `ZAP rule 10109 has no row in catalog/verification.yaml version 1, so no replay can judge it`\; criteria table `375d1cded909051bf82071587a9cc5910f4706389a69081003e39711d7f63737`\. <!--claim:c3-->
 
 ## 7\. Not tested and why
 

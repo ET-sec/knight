@@ -343,3 +343,41 @@ def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, mon
     problems = lint(kept, signed)
     assert "the report was rendered with another criteria table of the verifier than this tree holds" in problems
     assert not any("differs from the report rendered again" in p for p in problems)
+
+
+def test_the_sanitized_tier_keys_its_finding_ids(home, tmp_path, keys, signed):
+    # A finding id is a plain hash of the engagement, target, scheme, port, method, path, parameter and ZAP rule, and the
+    # sanitized tier shows all of them but the target and path. Shown raw, it would let a reader confirm a guess of the
+    # host and path behind a handle, so the sanitized tier and both signature files show an id keyed under the
+    # engagement's handle key instead.
+    import hashlib
+    import hmac
+    import json
+
+    from knight import loot
+    from test_report import render_both, sign_args, sig_of
+
+    lab()
+    found = findings.collect(ENGAGEMENT)
+    key = loot._key(ENGAGEMENT)
+    keyed = {f["id"]: "F-" + hmac.new(key, b"finding\x00" + f["id"].encode(), hashlib.sha256).hexdigest()[:24] for f in found}
+    path, pub = signed
+    full, clean = render_both(path, pub, tmp_path / "out")
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    for shown in (clean.read_text(), sig_of(clean).read_text(), sig_of(full).read_text()):
+        assert not [f["id"] for f in found if f["id"] in shown]
+    ids = re.compile(r"F-[0-9a-f]{24}")
+    assert [keyed[i] for i in ids.findall(section(full.read_bytes(), 4))] == ids.findall(section(clean.read_bytes(), 4))
+    assert set(ids.findall(clean.read_text())) <= set(keyed.values())
+    said = json.loads(json.loads(sig_of(full).read_text())["statement"])
+    assert said["verified"] == sorted(keyed[f["id"]] for f in found if f["status"] == "verified")
+    for kept in (full, clean):
+        assert report().lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True) == [], kept.name
+    # A raw finding id put back into the sanitized tier fails lint.
+    raw = clean.read_text()
+    first = ids.findall(section(clean.read_bytes(), 4))[0]
+    back = next(i for i, k in keyed.items() if k == first)
+    _full, model = models(signed)
+    problems = lint(recorded(model, "sanitized", raw.replace(first, back).encode("utf-8")), signed)
+    n = next(i for i, line in enumerate(raw.split("\n"), 1) if first in line)
+    assert f"line {n}: the sanitized tier holds a finding id that is not keyed" in problems

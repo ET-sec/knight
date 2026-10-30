@@ -639,8 +639,10 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
                          "tester", "operator", "time"}
     assert data["statement"] == json.dumps(said, sort_keys=True, separators=(",", ":"))
     assert (said["engagement"], said["at"], said["renderer"], said["tiers"]) == (ENGAGEMENT, rendered_at, "knight.report/1", sha)
-    assert said["verified"] == [f["id"]] and said["dropped"] == [others[0]["id"]]
-    assert said["candidates"] == sorted(g["id"] for g in others[1:])
+    # The statement names findings by their keyed ids, so neither signature file carries a raw id.
+    keyed = importlib.import_module("knight.report").keyed_id
+    assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
+    assert said["candidates"] == [keyed(ENGAGEMENT, i) for i in sorted(g["id"] for g in others[1:])]
     assert said["not_tested_sha256"] == hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest()
     assert said["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
     assert said["tester"] == {"name": "Avery Example", "organization": "Example Testing Ltd"} and said["operator"] == "operator-1"

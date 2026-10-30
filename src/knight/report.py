@@ -109,13 +109,14 @@ the scope cannot be read. The rules:
    record and evidence file those entries name is read through records.py
    and hashed again.
 5. Section 4 holds only findings verified at the head that no
-   `finding_rejected` entry names, so a candidate there fails.
+   `finding_rejected` entry names, so a candidate there fails; in the
+   sanitized tier by their keyed ids (`keyed_id`).
 6. The tester's prose names no host, address, URL or path that no claim
    holds, and in the sanitized tier none at all except handles.
 7. In the sanitized tier only: no value a target wrote and no tester prose
    holds a host, address, path or parameter name of the full model (the
-   token table `sanitize` replaces from), no line holds a loot handle or a
-   link to a host that is not a handle, and no line holds the text of a
+   token table `sanitize` replaces from), no line holds a loot handle, a
+   raw finding id or a link to a host that is not a handle, and no line holds the text of a
    scanner's evidence excerpt or attack, found whole: one shorter than
    `MIN_EXCERPT` only as a whole code span.
 8. With `--signed`: a `report_signed` entry names the file's SHA-256 for
@@ -133,7 +134,8 @@ tier of one render. It shows what is signed (the head, the verified
 findings with their titles, the dropped and candidate ids, the rows of
 section 7, both tiers' SHA-256 and the tester from the notes), then signs
 one canonical JSON statement over the engagement, the head, the renderer,
-both tiers' SHA-256, the verified, dropped and candidate ids at the head,
+both tiers' SHA-256, the keyed ids (`keyed_id`) of the verified, dropped
+and candidate findings at the head,
 the SHA-256 of the full tier's section 7, the notes file's SHA-256, the
 tester's name and organization, the operator and the time, with the
 operator's key and, when the scope lists approvers, a passkey under its
@@ -907,6 +909,21 @@ OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+# A finding id inside free text, found whole so a hash or a handle around it is never cut.
+ANY_FINDING_ID = re.compile(r"(?<![A-Za-z0-9])F-[0-9a-f]{24}(?![A-Za-z0-9])")
+
+
+def keyed_id(engagement: str, fid: str) -> str:
+    """The id the sanitized tier and the signed statement give finding `fid`: `F-` and 24 hexadecimal characters of an
+    HMAC with SHA-256 under the engagement's handle key. A raw finding id hashes the target, scheme, port, method, path,
+    parameter and rule, and the sanitized tier shows all of them but the target and path, so a reader could confirm a
+    guess of those two against it; the keyed id confirms nothing without the key."""
+    try:
+        return "F-" + loot.handle(engagement, "finding", fid, 24)[2:]
+    except loot.LootError as exc:
+        raise ReportError(f"the keyed finding ids cannot be made: {exc}") from exc
+
+
 def _own(text: str) -> bool:
     """True for text Knight makes itself and no target writes: a finding id, a SHA-256 or a record's file name. It holds no
     host, address, path or parameter, so the token replacement leaves it whole and rule 7 does not search it."""
@@ -928,6 +945,11 @@ class _Handles:
                 raise ReportError(f"the sanitized tier's handles cannot be made: {exc}") from exc
             self.made[(kind, value)] = HANDLE_PREFIX[kind] + made[2:]
         return self.made[(kind, value)]
+
+    def finding(self, fid: str) -> str:
+        if ("finding", fid) not in self.made:
+            self.made[("finding", fid)] = keyed_id(self.engagement, fid)
+        return self.made[("finding", fid)]
 
     def host(self, text: str) -> str:
         """An `A-` handle for an address or a range, an `H-` handle for a name; one host spelled two ways gets one handle."""
@@ -1010,12 +1032,20 @@ def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], re.Pa
 
 def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
     """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
-    compared case insensitively and also in percent encoded form, and each loot handle cut to its kind."""
+    compared case insensitively and also in percent encoded form, each loot handle cut to its kind, and each finding id
+    keyed (`keyed_id`). The text of a finding id is never searched for tokens, so a one-letter parameter cannot cut it."""
     table, pattern = _token_table(model, handles)
+
+    def tokens(text: str) -> str:
+        return pattern.sub(lambda m: table[m.group(0).lower()], text) if pattern else text
 
     def scrub(text: str) -> str:
         text = LOOT_HANDLE.sub(r"{loot:\1}", text)
-        return pattern.sub(lambda m: table[m.group(0).lower()], text) if pattern else text
+        out, last = [], 0
+        for m in ANY_FINDING_ID.finditer(text):
+            out += [tokens(text[last:m.start()]), handles.finding(m.group(0))]
+            last = m.end()
+        return "".join([*out, tokens(text[last:])])
 
     return scrub
 
@@ -1025,7 +1055,7 @@ def sanitize(model: Model, engagement: str) -> Model:
 
     Hosts, addresses and the scope's targets become `H-` and `A-` handles, paths and parameter names `P-` handles, and
     URLs are rebuilt from them; each handle is 12 hexadecimal characters of loot.handle under the engagement's key, with
-    the kinds host, address and path. Free text passes the exact token replacement of `_scrubber`. A line or section
+    the kinds host, address and path. Each finding id becomes its keyed id (`keyed_id`). Free text passes the exact token replacement of `_scrubber`. A line or section
     the full tier holds alone keeps its claim and loses its words, so the excerpts, attacks, reproduce block, image
     digests, scope entries, resolved addresses, OSINT names and section 10 are not in the model this returns.
     """
@@ -1037,7 +1067,11 @@ def sanitize(model: Model, engagement: str) -> Model:
     scrub = _scrubber(model, handles)
 
     def clean(part: Part) -> Part:
-        if not isinstance(part, Value) or part.kind in ("hash", "time") or not part.text or _own(part.text):
+        if not isinstance(part, Value) or part.kind in ("hash", "time") or not part.text:
+            return part
+        if FINDING_ID.fullmatch(part.text):
+            return Value(handles.finding(part.text), part.kind)
+        if _own(part.text):
             return part
         if part.kind in ("host", "address"):
             return Value(handles.host(part.text), part.kind)
@@ -1468,7 +1502,10 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
 
     # Rule 8, with --signed: a report_signed entry names this file, its signature verifies and it signed what section 4 holds.
     if signed:
-        problems += _signatures(engagement, chain, tier, sha, recorded, _section_ids(lines, marks, first, body_end, 4), Path(pub), verified)
+        held = _section_ids(lines, marks, first, body_end, 4)
+        if tier == "full":
+            held = [keyed_id(engagement, fid) for fid in held]
+        problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified)
     if model is None:
         return problems
 
@@ -1478,6 +1515,8 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     except (findings.FindingError, records.RecordError) as exc:
         return [*problems, f"the findings at audit chain entry {seq} cannot be read: {exc}"]
     verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
+    if tier == "sanitized":
+        verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
     start = next((i for i in range(first, body_end) if lines[i].startswith("## " + markdown_text("4. "))), None)
     if start is not None:
         end = next((i for i in range(start + 1, body_end) if lines[i].startswith("## ") and marks[i] == BODY), body_end)
@@ -1497,7 +1536,7 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
             problems.append(f"line {i + 1}: tester prose names {a} {kind}, and the sanitized tier names none" if sanitized
                             else f"line {i + 1}: tester prose names {a} {kind} that no claim holds")
     if sanitized:
-        problems += _leaks(model, engagement, lines, marks, first, body_end)
+        problems += _leaks(model, engagement, lines, marks, first, body_end, {f["id"] for f in found})
     return problems
 
 
@@ -1592,9 +1631,10 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
     return None
 
 
-def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int) -> list[str]:
-    """Rule 7, sanitized tier only: no line holds a loot handle or a link to a host that is not a handle, and no value a
-    target wrote and no tester prose holds a host, address, path or parameter name of the full model, or excerpt text."""
+def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], first: int, body_end: int, raw_ids: set[str]) -> list[str]:
+    """Rule 7, sanitized tier only: no line holds a loot handle, a raw finding id or a link to a host that is not a
+    handle, and no value a target wrote and no tester prose holds a host, address, path or parameter name of the full
+    model, or excerpt text."""
     problems: list[str] = []
     _table, pattern = _token_table(model, _Handles(engagement))
     excerpts = [terminal(p.text) for sec in model.sections for line in sec.lines for p in line.parts
@@ -1604,10 +1644,12 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
             problems.append(f"line {i + 1}: the sanitized tier holds a loot handle")
         if REAL_LINK.search(line):
             problems.append(f"line {i + 1}: the sanitized tier links to a host that is not a handle")
+        if any(m.group(0) in raw_ids for m in ANY_FINDING_ID.finditer(line)):
+            problems.append(f"line {i + 1}: the sanitized tier holds a finding id that is not keyed")
         if not first <= i < body_end or marks[i] == FENCE:
             continue
         held = [line] if marks[i] == PROSE else _split(line)[0]
-        if pattern is not None and any(not _own(t) and pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", t))) for t in held):
+        if pattern is not None and any(not _own(t) and pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", ANY_FINDING_ID.sub(" ", t)))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
@@ -1720,8 +1762,8 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     Both files must lint (rules 1 to 7), be the full and the sanitized tier
     of one render, pinned at one head with one notes file and scope. The
     statement, canonical JSON, names the engagement, the head, the renderer,
-    both tiers' SHA-256, the finding ids verified at the head (the set section
-    4 holds), dropped and still candidates, the SHA-256 of the full tier's
+    both tiers' SHA-256, the keyed ids of the findings verified at the head
+    (the set section 4 holds), dropped and still candidates, the SHA-256 of the full tier's
     section 7 (the not tested list), the notes file's SHA-256, the tester's
     name and organization from it, the operator and the time. `show` gets
     what is signed, line by line, before anything is signed. The statement
@@ -1787,9 +1829,9 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         "at": at,
         "renderer": one["renderer"],
         "tiers": tiers,
-        "verified": [str(f["id"]) for f in verified],
-        "dropped": dropped,
-        "candidates": candidates,
+        "verified": [keyed_id(engagement, str(f["id"])) for f in verified],
+        "dropped": [keyed_id(engagement, fid) for fid in dropped],
+        "candidates": [keyed_id(engagement, fid) for fid in candidates],
         "not_tested_sha256": hashlib.sha256("\n".join(not_tested).encode("utf-8")).hexdigest(),
         "notes_sha256": loaded.sha256,
         "tester": {"name": tester["name"], "organization": tester["organization"]},
