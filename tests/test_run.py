@@ -2474,6 +2474,39 @@ def test_the_command_line_puts_back_the_signal_handlers_it_found(home, monkeypat
             signal.signal(sig, handler)
 
 
+def test_a_hangup_the_caller_ignored_stays_ignored_during_a_command(home, monkeypatch, capsys):
+    # Failed before its fix: `nohup knight run` sets SIGHUP to SIG_IGN, and the command line replaced it
+    # with its own handler, so a closed terminal cut the batch short. An ignore the caller set now stands.
+    seen = []
+    monkeypatch.setattr(cli, "_reconcile", lambda args: seen.append([signal.getsignal(sig) for sig in cli.UNWINDING]) or 0)
+    before = {sig: signal.getsignal(sig) for sig in cli.UNWINDING}
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        assert cli.main(["reconcile", "lab-001"]) == 0
+        assert seen == [[cli._interrupt, signal.SIG_IGN]]
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
+def test_a_halt_takes_no_signal_handlers(home, monkeypatch, capsys):
+    # Failed before its fix: a signal turned into an interrupt cut the kill switch's sweep short, so
+    # the daemons it had not reached kept their containers. A halt keeps whatever handlers it was started with.
+    def mine(signum, frame):
+        pass
+
+    seen = []
+    monkeypatch.setattr(cli, "_halt", lambda args: seen.append([signal.getsignal(sig) for sig in cli.UNWINDING]) or 0)
+    before = {sig: signal.signal(sig, mine) for sig in cli.UNWINDING}
+    try:
+        assert cli.main(["halt", "lab-001", "--reason", "test"]) == 0
+        assert seen == [[mine, mine]]
+    finally:
+        for sig, handler in before.items():
+            signal.signal(sig, handler)
+
+
 # --- The lab's name lookup runs behind a guard open only to Docker's resolver ---------
 # Each test below failed before its fix.
 

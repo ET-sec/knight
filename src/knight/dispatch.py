@@ -66,7 +66,8 @@ engagement and a run id it is recorded as a refused `call` or
 `osint_query` entry of class `infra_fatal`, which no run credential counts.
 
 A termination signal, a hangup or Ctrl+C stops the run. The command line turns
-SIGTERM and SIGHUP into the KeyboardInterrupt Ctrl+C raises (cli.main), and it
+SIGTERM and SIGHUP into the KeyboardInterrupt Ctrl+C raises (cli.main), unless
+the caller set one to be ignored, as nohup does for SIGHUP, and the interrupt
 reaches the dispatcher's main thread while it waits on its workers, which are
 daemon threads the interrupt never reaches. The dispatcher sets the run stop,
 which each call asks before its guard and before its tool and which refuses

@@ -1258,17 +1258,20 @@ def _unwind_on_signals() -> dict[int, Any]:
     """Make a termination or hangup signal unwind the command as Ctrl+C does; return the handlers it replaced.
 
     A call's guard is then removed on the way out, and the dispatcher sets the run stop (dispatch.py). Only the main
-    thread can take a handler, so a command run on another thread changes none. No process group is made for the
-    docker commands Knight runs.
+    thread can take a handler, so a command run on another thread changes none. A signal the caller set to be ignored
+    stays ignored, so `nohup knight run` outlives a closed terminal as nohup means it to. No process group is made for
+    the docker commands Knight runs.
     """
     if threading.current_thread() is not threading.main_thread():
         return {}
-    return {sig: signal.signal(sig, _interrupt) for sig in UNWINDING}
+    return {sig: signal.signal(sig, _interrupt) for sig in UNWINDING if signal.getsignal(sig) != signal.SIG_IGN}
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    previous = _unwind_on_signals()
+    # The kill switch takes no handlers: a signal turned into an interrupt would cut its sweep short, and the daemons
+    # it had not reached yet would keep their containers.
+    previous = {} if args.command == "halt" else _unwind_on_signals()
     try:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
