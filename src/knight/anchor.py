@@ -378,6 +378,22 @@ def fingerprint_file(path: Path) -> str:
     return fingerprint(key)
 
 
+def certificate_hashes(path: Path) -> list[str]:
+    """The SHA-256 over the DER bytes of each certificate in the PEM file `path`, the form the anchor pins attestation roots in."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise AnchorError(f"cannot read {path}: {exc}") from exc
+    try:
+        certs = x509.load_pem_x509_certificates(data)
+    except ValueError as exc:
+        raise AnchorError(f"{path} is not a PEM certificate file") from exc
+    return [hashlib.sha256(c.public_bytes(serialization.Encoding.DER)).hexdigest() for c in certs]
+
+
 # --- the write side: text the owner reads, and the command the owner runs -----------------------------------------
 
 # The line that ends the here-document the install command carries the file in. A version 2 anchor gets a new word.

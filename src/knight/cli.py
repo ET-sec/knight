@@ -170,8 +170,12 @@ def _anchor_init(args: argparse.Namespace) -> int:
     # Read without the anchor, so a replacement can be printed while the installed anchor is unsafe or pins another folder.
     state = Path(os.path.abspath(args.state if args.state else paths.named_home()))
     group = args.group or anchor.default_group()
+    roots: dict[str, str] = {}
+    for where in args.attestation_root:
+        for digest in anchor.certificate_hashes(Path(where)):
+            roots.setdefault(digest, where)
     found = anchor.Anchor(path=anchor.REAL_PATH, state=state, operator_keys=tuple(k for k, _ in keys),
-                          approvers=tuple(a for a, _, _ in listed), admin=args.admin)
+                          approvers=tuple(a for a, _, _ in listed), attestation_roots=tuple(roots), admin=args.admin)
     text = anchor.render(found)
     command = anchor.install_command(text, group=group)
     mark = "# " if args.print_only else ""
@@ -189,6 +193,8 @@ def _anchor_init(args: argparse.Namespace) -> int:
         lines.append(f"                     key sha256 {a.key_sha256}")
     if not listed:
         lines.append("  approvers          none; name a scope that lists your passkeys with --scope to pin them")
+    for digest, where in roots.items():
+        lines.append(f"  attestation root   {digest}  from {t(where)}")
     lines.append("Check the key fingerprint against the one knight scope keygen printed when you made the key, and each passkey's")
     lines.append("name, credential ID and key sha256 against what knight approver add printed when you added it. Then paste the")
     lines.append("command below into your own terminal; sudo asks for your password once.")
@@ -1281,6 +1287,9 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--pub", required=True, help="the operator's public key; the private key is never read")
     init.add_argument("--also-key", help="a second operator public key, pinned beside --pub while a key is rotated")
     init.add_argument("--scope", action="append", default=[], help="a scope whose passkey approvers the anchor pins; repeat for more scopes")
+    init.add_argument("--attestation-root", action="append", default=[], metavar="PEM",
+                      help="a PEM file of vendor attestation root certificates the anchor pins by SHA-256; once it is installed only "
+                           "pinned roots in $KNIGHT_HOME/attestation-roots count. Repeat for more files")
     init.add_argument("--state", help="the folder that holds Knight's state (default: this machine's Knight home)")
     init.add_argument("--group", help=f"the group the installed file carries (default: {anchor.default_group()} here)")
     init.add_argument("--admin", action="store_true", help="write admin = true, the owner's admin mode, into the anchor; "

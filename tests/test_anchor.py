@@ -661,6 +661,36 @@ def test_anchor_init_with_an_unsafe_anchor_says_it_compared_no_passkey(tmp_path,
     assert "warning: the installed anchor could not be read" in err and "writable by its group or by everyone" in err
 
 
+def test_anchor_init_pins_the_attestation_roots_it_is_given(tmp_path, monkeypatch, capsys, terminal):
+    # Failed before the fix: init had no way to fill attestation_roots, so an anchored host dropped every root
+    # in the attestation-roots folder and a scope requiring attestation could never enroll a passkey.
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from softauth import certificate
+
+    pub = _keys(tmp_path)
+    certs = [certificate(f"root {n}", ec.generate_private_key(ec.SECP256R1()), ca=True) for n in (1, 2, 3)]
+    pem = [c.public_bytes(serialization.Encoding.PEM) for c in certs]
+    (tmp_path / "two.pem").write_bytes(pem[0] + pem[1])
+    (tmp_path / "one.pem").write_bytes(pem[2] + pem[0])
+    argv = ["anchor", "init", "--pub", str(pub), "--attestation-root", str(tmp_path / "two.pem"), "--attestation-root", str(tmp_path / "one.pem")]
+    assert cli.main(argv) == 0
+    out = capsys.readouterr().out
+    want = tuple(hashlib.sha256(c.public_bytes(serialization.Encoding.DER)).hexdigest() for c in certs)
+    table = out.split("/usr/bin/sudo /bin/sh", 1)[0]
+    assert all(f"attestation root   {digest}" in table for digest in want)
+    body = _heredoc(out)[0]
+    assert anchor.parse(body, anchor.REAL_PATH).attestation_roots == want
+    # Installed, the anchor lets those roots count again.
+    folder = paths.home() / "attestation-roots"
+    folder.mkdir(parents=True)
+    (folder / "roots.pem").write_bytes(b"".join(pem))
+    anchorfix.install(tmp_path, monkeypatch, body)
+    assert passkey.attestation_roots() == certs
+    (tmp_path / "bad.pem").write_text("not a certificate\n", encoding="utf-8")
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--attestation-root", str(tmp_path / "bad.pem")]) == 2
+    assert "is not a PEM certificate file" in capsys.readouterr().err
+
+
 def test_anchor_init_never_loads_the_private_key(tmp_path, capsys, monkeypatch, terminal):
     pub = _keys(tmp_path)
     monkeypatch.setattr(scope, "_private_key", lambda path: pytest.fail(f"anchor init loaded a private key, {path}"))
