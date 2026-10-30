@@ -1283,6 +1283,14 @@ def test_edition_reads_the_anchor_as_settings_does(tmp_path, monkeypatch, owner_
         with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
             read()
 
+    # edition's own read, apart from paths.home's: with the home answered by a plain folder that never asks the
+    # anchor, edition still refuses the anchor before it reads any settings file.
+    plain = tmp_path / "plain-home"
+    plain.mkdir()
+    monkeypatch.setattr(passkey, "home", lambda: plain)
+    with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
+        passkey.edition()
+
 
 def test_attestation_roots_load_only_the_roots_the_anchor_pins(tmp_path, monkeypatch, owner_and_agent):
     # Failed before 3B/6: every certificate in the user-writable attestation-roots folder was trusted.
