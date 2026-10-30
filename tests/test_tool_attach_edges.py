@@ -109,7 +109,10 @@ def test_ensure_builds_the_folder_under_its_tag_with_a_timeout(tmp_path, monkeyp
     full = images.source_sha256("box", tmp_path)
     assert dockerargv.args(seen[0][0])[:2] == ["image", "inspect"] and seen[0][0][-1] == tag and "knight.src" in seen[0][0][-2]
     cmd, kw = seen[1]
-    assert dockerargv.args(cmd) == ["build", "-q", "--label", f"knight.src={full}", "-t", tag, str(d)]
+    # Docker builds a private copy of the folder, the one whose hash was checked (images.ready), never the folder itself.
+    context = pathlib.Path(dockerargv.args(cmd)[-1])
+    assert dockerargv.args(cmd)[:-1] == ["build", "-q", "--label", f"knight.src={full}", "-t", tag]
+    assert context.name == d.name and context.parent.name.startswith("knight-build-") and context != d
     assert kw["timeout"] == 1800
 
 
