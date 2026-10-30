@@ -81,3 +81,7 @@ These are to verify. None is claimed.
 5. **Lease length.** How long a lease lasts, and how a job that reached a target before its runner died is handled, so a lease expiry never runs a scan twice against a fragile target without a record of the first attempt.
 6. **Where the watcher runs** so that a compromise of the control plane host does not also reach it.
 7. **The queue cap.** The default size, and how the refusal shows up for the operator.
+
+## Notes
+
+- 2026-10-30: item 13 is amended by [decision 0022](0022-evidence-sealed-per-engagement.md). In solo mode the engagement's root is wrapped under passphrase or file custody instead of the operating system keychain, and writers hold a public key that cannot read evidence back instead of the data key. Team mode keeps Vault's transit engine in its design; it is not built.

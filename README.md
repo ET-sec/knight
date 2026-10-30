@@ -98,6 +98,14 @@ knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml
 knight anchor check
 ```
 
+Each engagement's evidence is sealed to a key of its own ([decision 0022](docs/decisions/0022-evidence-sealed-per-engagement.md)). Under the default custody that key is wrapped under a passphrase, and a run never asks for one, so make the key once before the first run:
+
+```sh
+knight evidence migrate lab-001 --scope /tmp/lab.yaml --pub /tmp/operator.pub
+```
+
+It asks for a passphrase on the terminal, and so does each command that reads the engagement's evidence, such as `knight assets`, `knight graph` and `knight plan`. On a lab you own you can set `custody = "file"` under `[evidence]` in `$KNIGHT_HOME/knight.toml` instead; then the first run makes the key and nothing asks, but the key that unwraps it sits on the same disk, `knight doctor` warns, and a `letter` mode scope refuses it. `knight engagement close` destroys the key and the sealed records once the engagement is halted and no legal hold stands.
+
 To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, `args_sha256`, and its execution hash, `exec_sha256`, the two hashes `knight approve` signs for exploit class tools:
 
 ```sh

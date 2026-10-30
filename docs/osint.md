@@ -133,7 +133,7 @@ The egress guard today opens one address: the target's. An OSINT call has no tar
 
 ### Audit and evidence
 
-Each request is an audit entry with the fields in hard line 6. Responses go to the evidence store under their hash after redaction (hard line 2); with `keep_raw: true` the raw response (the source's full original reply) is stored encrypted under an engagement key. `knight engagement close` (planned) destroys the token key and the raw store and writes a purge entry to the chain.
+Each request is an audit entry with the fields in hard line 6. Responses go to the evidence store under their hash after redaction (hard line 2); with `keep_raw: true` the raw response (the source's full original reply) is sealed to the engagement's public key ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)). `knight engagement close` writes an `engagement_closed` entry listing its purges to the chain, then destroys the engagement's key, the token key with it, and the raw store ([decision 0033](decisions/0033-legal-hold-close-and-backups.md)).
 
 ## 7. Proposed catalog entries and profiles
 

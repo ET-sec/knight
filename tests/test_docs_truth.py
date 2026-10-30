@@ -5,25 +5,53 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_the_data_handling_template_says_evidence_is_plaintext_until_encryption_ships():
-    """DATA-06: evidence and run records are owner-only plaintext files; encryption per engagement is planned, not built."""
+def test_the_data_handling_template_says_what_sealing_covers_and_what_it_leaves():
+    """DATA-06: evidence, run records and loot are sealed per engagement and close shreds them; the audit
+    chain, plans and reports stay plaintext, and close cannot reach backups, snapshots or quoted text."""
     data = (ROOT / "templates" / "data-handling.md").read_text()
     roe = (ROOT / "templates" / "rules-of-engagement.md").read_text()
     for text in (data, roe):
-        assert "encrypted per engagement" not in text
-        assert "per-engagement key" not in text
-        assert "per-engagement encryption key" not in text
-    assert "encrypted with a per-engagement key" not in data
-    # The dated notice under section 3, and the retention and destruction rows that follow from it.
+        assert "encryption per engagement is planned" not in text
+        assert "encryption with a key per engagement is planned" not in text
+    # The dated notice under section 3 says what is sealed, what is not, and what close cannot reach.
     notice = data.split("## 3. Storage and access", 1)[1].split("## 4.", 1)[0]
-    assert "2026-10-29" in notice and "plaintext" in notice and "slice 2.1" in notice
-    assert "encrypted disk" in notice and "every backup" in notice
+    assert "2026-10-30" in notice and "sealed" in notice and "0022" in notice
+    assert "audit chain" in notice and "plaintext" in notice and "reports" in notice and "encrypted disk" in notice
+    assert "passphrase" in notice and "letter" in notice
+    assert "knight engagement close" in notice and "Time Machine" in notice and "agent client" in notice
+    assert "Access logging and the vault are planned" in notice
+    # Retention and destruction name close, and the copies close cannot reach are still deleted by hand.
     retention = data.split("## 6. Retention", 1)[1].split("## 7.", 1)[0]
     for item in ("Raw evidence", "Traffic captures"):
         row = next(line for line in retention.splitlines() if line.startswith(f"| {item} |"))
-        assert "deleted" in row.lower() and "key" not in row.lower(), row
-    assert "Method: deletion of the files and every backup" in data
-    assert "encryption per engagement is planned" in roe
+        assert "knight engagement close" in row and "backup" in row.lower(), row
+    destruction = data.split("## 8. Destruction", 1)[1].split("## 9.", 1)[0]
+    assert "Method: deletion of the files and every backup" not in destruction
+    assert "knight engagement close" in destruction and "audit chain" in destruction
+    # The legal hold is built: the chain sets it, close refuses under it, and a signed release lifts it.
+    hold = data.split("## 7. Legal hold", 1)[1].split("## 8.", 1)[0]
+    assert "not built" not in hold and "knight engagement hold release" in hold and "0033" in hold
+    assert "sealed with a key per engagement" in roe
     # The Loot row promises only the scrub that is built: detected secrets in ZAP alerts and crawl pages, nothing more.
     loot = next(line for line in data.splitlines() if line.startswith("| Loot | Credentials"))
     assert "never values" not in loot and "kept as found" in loot and "LIMITATIONS.md" in loot, loot
+
+
+def test_decisions_0022_and_0033_record_what_slice_2_1_built():
+    """Slice 2.1 takes the two numbers the research reserved for it, each with a status line and a row in the index."""
+    folder = ROOT / "docs" / "decisions"
+    index = (folder / "README.md").read_text()
+    for number, words in (("0022", ("writer card", "Argon2id", "0012")), ("0033", ("legal hold", "partial", "Time Machine"))):
+        found = sorted(folder.glob(f"{number}-*.md"))
+        assert len(found) == 1, f"decision {number}: {found}"
+        text = found[0].read_text()
+        assert text.startswith(f"# {number}: ") and "\nStatus: proposed, 2026-10-30" in text
+        for word in words:
+            assert word in text, f"decision {number} does not say {word!r}"
+        assert f"| [{number}]({found[0].name}) |" in index
+    # The amended item of 0012 points at the record that amends it, and the index row says so.
+    team = (folder / "0012-team-queue-and-runner-transport.md").read_text()
+    notes = team.split("## Notes", 1)
+    assert len(notes) == 2 and "0022" in notes[1]
+    row = next(line for line in index.splitlines() if line.startswith("| [0012]"))
+    assert "0022" in row

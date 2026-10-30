@@ -124,3 +124,25 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
     note = [line for line in notes.splitlines() if line.startswith("- Note, 2026-10-30:")]
     assert len(note) == 1, "ADR 0013's Notes hold no note of 2026-10-30"
     assert "`exec_sha256`" in note[0] and "0021-approval-2.md" in note[0]
+
+
+def test_limitations_says_what_sealed_evidence_leaves_open():
+    """No row says evidence is plaintext or that slice 2.1 will seal it; the rows say what sealing leaves."""
+    rows = _gap_rows()
+    for gap, effect, closed in rows:
+        assert gap != "Evidence is plaintext at rest", "the plaintext evidence row is still there"
+        assert "slice 2.1 encrypts" not in closed.lower(), f"{gap!r} still waits for slice 2.1: {closed!r}"
+    # The sealed store's own row: what the writer card allows, the passphrase on every read, keys in memory, and
+    # the plaintext copies made before migration.
+    gap, effect, closed = _row_with(rows, "writer card")
+    for phrase in ("sealed", "passphrase", "knight evidence migrate", "memory", "confirm"):
+        assert phrase in effect, f"the writer card row does not say {phrase!r}"
+    # What close cannot reach: backups and snapshots made before the exclusion, and agent client transcripts.
+    gap, effect, closed = _row_with(rows, "agent client transcripts")
+    assert "knight engagement close" in effect and "Time Machine" in effect
+    # The chain keeps targets and hashes after the shred, by design (KN-DATA-05).
+    gap, effect, closed = _row_with(rows, "audit retention")
+    assert "knight engagement close" in effect and "target" in effect and closed.startswith("By design")
+    # Reports stay plaintext and close leaves them; the row no longer waits for slice 2.1.
+    gap, effect, closed = _row_with(rows, "Reports are plaintext at rest")
+    assert "knight engagement close" in effect and "2.1" not in closed

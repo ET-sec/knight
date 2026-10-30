@@ -65,10 +65,14 @@ Terms used across Knight's docs, in plain English. Acronyms in this table: Domai
 | Inconclusive | A replay that cannot decide: a reply missing or cut short, replies that disagree, or a call refused, failed or halted. Recorded as a `finding_replay_inconclusive` entry and leaves the finding where it was |
 | Attempt log | Every step tried, including failures and findings the verifier could not reproduce: the `call` entries and the verdict entries, shown by `knight audit attempts` |
 | Failure class | Why a call did not run or did not finish, written into its audit chain entry: `target_caused`, `decoy`, `policy`, `infra_transient`, `infra_fatal`, `tool`, `operator` or `unknown_outcome`. All nine are defined and eight may be written; no code path writes `operator` yet, `knight reconcile` writes `unknown_outcome` on the `abandoned` outcome of a call whose process died after its commit, and `infra_disruption` is reserved for a later slice. The run credential counts only `target_caused` and `policy` refusals, and the injection pause only `target_caused` gate refusals, so a failure of Knight's own infrastructure never revokes a run ([decision 0039](decisions/0039-failure-classes.md)) |
-| Evidence store | Raw tool output stored under its hash, so every report claim resolves to evidence |
+| Evidence store | Raw tool output, sealed to the engagement's own public key under a keyed name, with its plaintext hash in the audit chain, so every report claim resolves to evidence ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)) |
+| Writer card | The file a run or a lookup reads to seal what it writes: the engagement's public key and the keys for names, person tokens and loot handles. Nothing on it opens evidence |
+| Key encryption key | The key that wraps an engagement's root: derived from the operator's passphrase under passphrase custody, or read from a file under file custody |
+| Crypto shred | Destroying an engagement's wrapped root, so nothing on the disk can open its sealed evidence again. `knight engagement close` does it first, then deletes the stores |
+| Legal hold | A stop on `knight engagement close` that the audit chain sets on its own, for example after a refusal the target caused; only a signed `knight engagement hold release` lifts it ([decision 0033](decisions/0033-legal-hold-close-and-backups.md)) |
 | Basis | How a field is known: observed, derived, inferred or unknown |
 | Crown jewel | An asset the scope marks as most valuable; the priority formula measures reach to it |
-| Loot | Credentials, tokens and keys Knight captures; held in the vault, never shown to a model |
+| Loot | Credentials, tokens and keys Knight captures; held in the engagement's sealed loot store (the vault in team mode), never shown to a model |
 | White cell | The client-side people who know about the test, hold the rules of engagement and can stop it |
 | Leg-up | Access the client gives the tester on purpose, recorded so the report shows what was given |
 | Adversary profile | A plan that emulates one named threat group (milestone M6) |

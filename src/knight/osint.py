@@ -65,9 +65,8 @@ lookup reads the writer card for it before its start (keystore.ensure); a
 lookup that cannot have one is refused `infra_fatal`. The token key that
 keys person tokens comes from the same writer card; no key file sits beside
 the data. Facts records and raw replies live under the engagement's folder,
-`records.osint_dir`. The planned `knight engagement close` destroys the
-engagement's keys; until it exists, deleting the engagement's folder is the
-purge.
+`records.osint_dir`. `knight engagement close` destroys the engagement's
+keys and purges that folder (close.py).
 """
 
 from __future__ import annotations

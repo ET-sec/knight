@@ -51,8 +51,8 @@ Knight is an open source red team agent that plans from threat intelligence. It 
 | Lanes | Run one family of tools | Their own tools only, short-lived credentials |
 | Verifier | Reproduces each finding with a second tool | Replay and read-only rights |
 | Reporter | Writes the report and Joust score from evidence | Read-only evidence access |
-| Vault | Run credentials and captured loot (an encrypted file store in solo mode, HashiCorp Vault in team mode) | Agents get handles, never secrets |
-| Evidence store | Raw artifacts by SHA-256, encrypted per engagement | |
+| Vault | Run credentials and captured loot (in solo mode a loot store sealed per engagement, built; HashiCorp Vault in team mode) | Agents get handles, never secrets |
+| Evidence store | Raw artifacts sealed to each engagement's own public key under keyed names, with the plaintext SHA-256 in the audit chain ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)) | Writers seal and cannot read back; one reader holds the engagement's key |
 | Audit chain | Hash-chained log of every decision and call | Append-only |
 
 **Decision review.** Before an exploit or capture step, the Skeptic and the Defender write notes into the decision record for the operator. They start as fixed checks in code ([decision 0017](decisions/0017-model-providers-and-advisor.md), `src/knight/notes.py`): the Skeptic names a crown jewel touched, no declared cleanup, a never-auto effect, a host known only by inferred facts, and first contact with a host; the Defender names a step ranked first, a standing approval that names it, and a declared cleanup with no lasting effect. Model-written notes come later. Either way they are advisory: they cannot change the gate, the priority formula, the ranking or the approval.
@@ -111,7 +111,7 @@ A per-call approval is a signature over `{engagement, run_id, lane, tool, profil
 | Target attacks back through crafted responses | Disposable lane containers, read-only root, seccomp, no shared volumes, fuzzed parsers, size limits |
 | RE lane opens hostile binaries | Disposable VM per run (Lima on macOS, KVM or Firecracker on Linux), destroyed afterward |
 | Stolen operator session | Signed approvals (ed25519 key in solo mode, with a passkey signature too once the scope lists approvers, unless the scope lets the key file approve alone; in the enterprise design an administrator's file can do the same, and the team design uses a hardware key); scope changes need a new signed authorization |
-| Evidence theft | Per-engagement data key (envelope encryption), access logged, crypto-shredding at end of retention |
+| Evidence theft | A key per engagement: writers seal to its public key and cannot read back, its root is kept wrapped under the operator's passphrase, and `knight engagement close` destroys it, which shreds the evidence ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md), [decision 0033](decisions/0033-legal-hold-close-and-backups.md)); access logging is planned |
 | Supply chain | Images pinned by digest, or built from a repository folder that pins its base by digest and tagged by the hash of its files, with the full hash checked in an image label before reuse (the crawler also pins its packages by hash, naabu its Go modules and nmap its source tarball, and the guard, naabu and nmap pin Alpine packages by version); origin and upstream recorded for every catalog tool; cosign verification, SBOM, SLSA provenance on releases, tool and template versions frozen per engagement |
 | Loot leakage into logs or prompts | Loot only in vault; redaction before traces, trace exports and model calls |
 | Reaching in from the target network | Runners pull over mTLS, expose no ports |
@@ -256,7 +256,7 @@ CI tests the Linux platform today. Multi-architecture images and CI on all three
 4. Cleanup: every change Knight made is reverted from its change log; cleanup attestation generated.
 5. Report: findings, evidence chain, Joust score, ATT&CK and ATLAS mapping, exports (Markdown, HTML, PDF, SARIF, JSON).
 6. Retest: rerun a single finding after the fix and close it with fresh evidence.
-7. Retention: evidence kept for the agreed period, then the data key is destroyed.
+7. Retention: evidence kept for the agreed period, then `knight engagement close` destroys the engagement's key and its sealed stores, refused while a legal hold stands ([decision 0033](decisions/0033-legal-hold-close-and-backups.md)).
 
 ## 14. Knight's own delivery pipeline
 
@@ -316,7 +316,7 @@ The harness renews a run credential only after it checks, each time: the scope s
 
 ### Solo mode
 
-Solo mode is designed to use a passkey, Knight's own certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Of these only the passkey is built ([passkeys.md](passkeys.md)); the certificate authority and the encrypted file store have no code. Section 23 lists each swap and what solo gives up.
+Solo mode is designed to use a passkey, Knight's own certificate authority and an encrypted file store in place of the IdP, SPIRE and Vault. Of these the passkey is built ([passkeys.md](passkeys.md)), and so is the encrypted file store for evidence and loot, sealed per engagement ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)); the certificate authority and a store for run credentials have no code. Section 23 lists each swap and what solo gives up.
 
 ## 18. Scale
 
@@ -466,7 +466,7 @@ Solo and team are the same codebase ([decision 0006](decisions/0006-solo-and-tea
 | Interface | Solo (default) | Team |
 |-----------|---------------|------|
 | Database | Postgres in one container | Postgres, managed or replicated |
-| Secrets and loot | Encrypted file store (age), key in the OS keychain | HashiCorp Vault |
+| Secrets and loot | Loot sealed per engagement in Knight's own format (the STREAM construction age uses), its key wrapped under the operator's passphrase, built ([decision 0022](decisions/0022-evidence-sealed-per-engagement.md)) | HashiCorp Vault |
 | Human identity | Optional local passkey (WebAuthn) for signing, built ([passkeys.md](passkeys.md)) | OIDC single sign-on, SCIM, group roles |
 | Workload identity | Knight's own certificate authority issuing short-lived certs (design, no code) | SPIFFE IDs from SPIRE |
 | Approvals | ed25519 key held by the operator, plus a passkey signature once the scope lists approvers (unless it allows the key file alone) | WebAuthn signatures, two-person rule |

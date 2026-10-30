@@ -26,9 +26,9 @@ Data protection roles under applicable law (for example controller and processor
 
 | Class | Examples | Where Knight keeps it |
 |-------|----------|----------------------|
-| Tool output | Scan results, HTTP exchanges, screenshots | Evidence store, under its SHA-256 hash, as owner-only files (see the notice in section 3) |
-| Traffic captures | Packet captures from segments the scope lists under `capture` | Evidence store, as owner-only files (see the notice in section 3) |
-| Loot | Credentials, tokens, keys found during testing | Loot store under the Knight home, owner-only files (see the notice in section 3). Secrets that Knight's detectors recognize in Zed Attack Proxy (ZAP) alerts and crawl pages are replaced in records and findings by a handle or a placeholder that names only their kind; other tools' output and secrets of other shapes are kept as found (see Knight's LIMITATIONS.md). A vault is planned |
+| Tool output | Scan results, HTTP exchanges, screenshots | The engagement's sealed evidence store, under a keyed name (see the notice in section 3) |
+| Traffic captures | Packet captures from segments the scope lists under `capture` | The engagement's sealed evidence store (see the notice in section 3) |
+| Loot | Credentials, tokens, keys found during testing | The engagement's sealed loot store under the Knight home (see the notice in section 3). Secrets that Knight's detectors recognize in Zed Attack Proxy (ZAP) alerts and crawl pages are replaced in records and findings by a handle or a placeholder that names only their kind; other tools' output and secrets of other shapes are kept as found (see Knight's LIMITATIONS.md). A vault is planned |
 | Audit records | Every gate decision, approval and call | Hash-chained audit log |
 | Reports | Full and sanitized reports | [location] |
 | Model call records | Which model saw which typed fields | Run records |
@@ -39,12 +39,12 @@ Data the Tester must not collect beyond proof: [for example cardholder data, hea
 
 ## 3. Storage and access
 
-- Evidence is kept as owner-only files on the Tester's machine; encryption with a key per engagement is planned. Location: [local disk / object storage, region].
+- Evidence is kept on the Tester's machine, sealed with a key of the engagement's own. Location: [local disk / object storage, region].
 - Who may read evidence: [names or roles]. Who may read loot: [names or roles].
 - Access to evidence is logged.
 - Evidence never leaves [location] except as agreed in section 4.
 
-**Notice (2026-10-29):** evidence, run records, the loot store and the audit chain are plaintext files under the Knight home, readable by their owner only; `knight doctor` warns when the disk holding them is not confirmed encrypted. Encryption per engagement is planned and not built. Until it ships, keep the Knight home (`KNIGHT_HOME`) on an encrypted disk, and destruction means deleting the files and every backup of them. Access logging and the vault are planned too; until they ship, those controls are commitments of the people involved, not of the software.
+**Notice (2026-10-30):** each engagement's evidence, run records, OSINT records and loot are sealed to a key of the engagement's own (Knight's decision 0022). A run seals what it writes and cannot read it back; reading needs the engagement's key, which Knight keeps wrapped under the operator's passphrase, or under a key file on the same disk, which a `letter` mode engagement refuses. The audit chain, plans and rendered reports stay plaintext, readable by their owner only: the chain keeps every target, decision and the SHA-256 of each piece of evidence, so keep the Knight home (`KNIGHT_HOME`) on an encrypted disk; `knight doctor` warns when the disk is not confirmed encrypted. `knight engagement close` destroys the engagement's key and its sealed stores. It cannot reach Time Machine backups made before the store was excluded from them, local snapshots of the disk, agent client transcripts that quoted tool output, or anything exported by hand, and it lists those on every close. Access logging and the vault are planned; until they ship, those controls are commitments of the people involved, not of the software.
 
 ## 4. Transfer
 
@@ -70,18 +70,18 @@ Set separate periods for the report and the raw evidence. Some regimes expect re
 |------|----------|---------------|------|
 | Full report | [period] | [report delivery] | [destroyed / returned] |
 | Sanitized report | [period] | [report delivery] | [destroyed / returned] |
-| Raw evidence | [period] | [engagement end] | Files deleted, with every backup |
-| Traffic captures | [period, ideally short] | [engagement end] | Files deleted, with every backup |
-| Loot | [period, ideally until cleanup is attested] | [engagement end] | Destroyed; the client rotates every exposed credential |
+| Raw evidence | [period] | [engagement end] | Destroyed by `knight engagement close`; any backup made before the store was excluded is deleted by hand |
+| Traffic captures | [period, ideally short] | [engagement end] | Destroyed by `knight engagement close`; any backup made before the store was excluded is deleted by hand |
+| Loot | [period, ideally until cleanup is attested] | [engagement end] | Destroyed by `knight engagement close`; the client rotates every exposed credential |
 | Audit log | [period] | [engagement end] | [destroyed / handed to client] |
 
 ## 7. Legal hold
 
-If either party receives notice of a dispute, investigation or legal process that concerns the engagement, it tells the other party within [period], and destruction of the affected items stops until the hold is lifted in writing. Knight's design includes a legal hold flag that blocks key destruction; it is not built yet.
+If either party receives notice of a dispute, investigation or legal process that concerns the engagement, it tells the other party within [period], and destruction of the affected items stops until the hold is lifted in writing. Knight also sets a hold on its own from the engagement's audit chain when a run sees suspected prompt injection, a decoy, a revoked authorization or credential, or a refusal the target caused, and `knight engagement close` refuses while any hold stands. Only a signed `knight engagement hold release`, naming a reason, lifts it (Knight's decision 0033). A hold from outside Knight is kept by not closing the engagement.
 
 ## 8. Destruction
 
-- Method: deletion of the files and every backup by [method]. Destroying an encryption key instead is planned for a later version, once evidence is encrypted with a key of its own for each engagement.
+- Method: `knight engagement close`, signed by the Tester, destroys the engagement's key and then deletes its sealed evidence and loot, and prints what it could not reach. The audit chain is kept, as the record of what was tested and who approved it. Backups, snapshots and exports close lists are deleted by [method].
 - Copies outside Knight (reports, notes, exports): [method].
 - Certificate of destruction delivered to [recipient] within [period] of destruction.
 
