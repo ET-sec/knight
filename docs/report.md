@@ -22,7 +22,7 @@ Knight writes the findings report from the engagement's audit chain and the run 
    knight report render <engagement> --scope <signed scope> --pub <operator public key> --notes <notes file> [--at SEQ] [--tier full|sanitized|both] [-o DIR]
    ```
 
-   `--at` pins the report at an earlier entry; the default is the current head. Both tiers come from one model and are rendered before either is written. Each file is kept owner only as `$KNIGHT_HOME/reports/<engagement>/at<head>-<tier>-<start of its SHA-256>.md`, and `-o` writes a copy into another folder. Each write appends a `report_rendered` entry naming the tier, the head, the file's SHA-256, the renderer, and the SHA-256 of the notes file, of the scope's signed fields and of the by-design table. That entry changes no fact a plan rests on, so it makes no plan stale.
+   `--at` pins the report at an earlier entry; the default is the current head. Both tiers come from one model and are rendered before either is written. Each file is kept owner only as `$KNIGHT_HOME/reports/<engagement>/at<head>-<tier>-<start of its SHA-256>.md`, and `-o` writes a copy into another folder. Each write appends a `report_rendered` entry naming the tier, the head, the file's SHA-256, the renderer, and the SHA-256 of the notes file, of the scope's signed fields, of the by-design table, of the risk classes section 9 read from the tool catalog and of the verifier's criteria table when section 6 printed it. Those last two come from the tree rather than the chain, so lint names a change to either after rendering instead of reporting a line that differs. That entry changes no fact a plan rests on, so it makes no plan stale.
 4. Lint each file:
 
    ```sh
@@ -82,7 +82,7 @@ Every string in it is the tester's prose and renders only inside a fenced `teste
 
 1. The header names the engagement, the tier, the head and a renderer this version still renders, and a `report_rendered` entry names the file's SHA-256 with the same tier, head, renderer and hashes.
 2. The chain verifies, and the head the report names is in it with the hash the report gives.
-3. Rendered again from the chain at that head, with the notes file and scope whose SHA-256 the entry recorded, every line outside the `tester-prose` blocks is byte equal. A hand edited value fails here.
+3. Rendered again from the chain at that head, with the notes file and scope whose SHA-256 the entry recorded and the same risk classes and criteria table, every line outside the `tester-prose` blocks is byte equal. A hand edited value fails here.
 4. Every fact line carries a claim the evidence index lists; every entry a claim names is in the chain at the head with its hash; every SHA-256 a claim names is one its entries hold; and every run record, OSINT record and evidence file those entries name is read and hashed again. One flipped evidence byte fails here.
 5. Section 4 holds only findings verified at the head that no rejection names, so a candidate there fails.
 6. The tester's prose names no host, address, URL or path that no claim holds, and in the sanitized tier none at all except handles.

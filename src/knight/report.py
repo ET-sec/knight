@@ -81,7 +81,10 @@ own people.
 folder (records.write_report), copies them to an output folder when asked,
 and then appends a `report_rendered` entry naming the tier, the head, the
 file's SHA-256, the renderer, and the SHA-256 of the notes file, of the
-scope and of the by-design table. That entry changes no fact a plan rests on (decision.NO_FACT).
+scope, of the by-design table, of the risk classes section 9 read from the
+tool catalog and of the verifier's criteria table when section 6 printed it.
+The last two are read from the tree, so lint names a change to either after
+rendering. That entry changes no fact a plan rests on (decision.NO_FACT).
 
 `lint` checks one report file against the chain and returns its problems,
 none when every rule holds; `knight report lint` exits 0 when there are
@@ -96,8 +99,10 @@ the scope cannot be read. The rules:
    the hash the report gives.
 3. Rendered again from the chain at that head, with the recorded tier and
    renderer and the notes file given (its SHA-256 equal to `notes_sha256`)
-   and the scope given (its SHA-256 equal to `scope_sha256`), every line
-   outside the `tester-prose` blocks is byte equal.
+   and the scope given (its SHA-256 equal to `scope_sha256`), and with the
+   same risk classes from the tool catalog and the same criteria table
+   (`catalog_sha256`, `criteria_sha256`), every line outside the
+   `tester-prose` blocks is byte equal.
 4. Every fact line carries a claim marker the evidence index lists; every
    entry a claim names is in the chain at the head with its hash; every
    SHA-256 a claim names is one its entries hold; and every run record, OSINT
@@ -237,6 +242,10 @@ class Model:
     notes_sha256: str
     sections: tuple[Section, ...]
     sanitized: bool = False
+    # What the render read from the tree besides the chain: the SHA-256 of the risk classes it took from the tool
+    # catalog, and of the verifier's criteria table when section 6 printed it (None when no line did).
+    catalog_sha256: str | None = None
+    criteria_sha256: str | None = None
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -332,20 +341,27 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
     scope_claim = Claim("scope", (), (scope_sha,))
     verified = [f for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)]
     candidates = [f for f in found if f["status"] == "candidate"]
+    six, criteria = _not_verified(chain, found, life)
+    nine, classes = _cleanup(chain, calls)
     sections = (
         _summary(chain, calls, verified, candidates, osint, notes),
         _scope(chain, verified_scope, scope_sha, scope_claim),
         _methodology(chain, calls),
         _findings(chain, verified, life, notes),
         Section(5, "Detection results", (_text("Detection scoring comes in milestone M4; this report holds no detection results."),)),
-        _not_verified(chain, found, life),
+        six,
         _not_tested(chain, verified_scope, calls, failed, notes),
         _stops(chain),
-        _cleanup(chain, calls),
+        nine,
         _machine_only(chain, calls, candidates, osint),
         _tester(notes),
     )
-    return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections)
+    return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria)
+
+
+def _canonical_sha256(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _rejected(fid: str, entries: list[dict[str, Any]]) -> bool:
@@ -556,7 +572,8 @@ def _risk_class(catalog: dict[str, Any], tool: str, prof: str | None) -> str:
     return str(named or t.get("class") or "not in the catalog")
 
 
-def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> Section:
+def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> tuple[Section, list[list[str | None]]]:
+    """Section 9, and the risk class it read from the tool catalog for each tool and profile, as `[tool, profile, class]`."""
     catalog = tools.catalog()
     lines: list[Line] = []
     groups: dict[tuple[str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
@@ -574,7 +591,8 @@ def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], di
         if data.get("unstopped"):
             lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256")]), f"The call at audit chain entry {entry['seq']} finished, and its daemon did not confirm its containers were removed: ",
                                _v(data.get("cleanup"), "text"), "."))
-    return Section(9, "Cleanup", tuple(lines))
+    read = [[tool, prof, _risk_class(catalog, tool, prof)] for tool, prof in sorted(groups, key=lambda k: (k[0], k[1] or ""))]
+    return Section(9, "Cleanup", tuple(lines)), read
 
 
 def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]], candidates: list[dict[str, Any]], osint: list[dict[str, Any]]) -> Section:
@@ -673,8 +691,9 @@ def _covers(entry: str, target: str) -> bool:
         return False
 
 
-def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]]) -> Section:
-    """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019)."""
+def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, list[dict[str, Any]]]) -> tuple[Section, str | None]:
+    """Section 6: every finding that was not verified, or was dropped after it, with the reason the chain gives (ADR 0019);
+    and the SHA-256 of the verifier's criteria table when a line printed it."""
     lines: list[Line] = [_text("Every finding a scanner reported that is not in section 4, and why. A finding the verifier could not reproduce is a "
                                "record of what was tried; it says nothing about whether the weakness is there.")]
     rows = [f for f in found if f["status"] != "verified" or _rejection(f["id"], chain.entries)]
@@ -684,6 +703,7 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
         table = verify_web.table().sha256
     except VerifyError as exc:
         raise ReportError(f"the verifier's criteria table cannot be read: {exc}") from exc
+    used = False
     for f in rows:
         named = life.get(f["id"], [])
         seqs = _finding_seqs([f])
@@ -701,8 +721,9 @@ def _not_verified(chain: _Chain, found: list[dict[str, Any]], life: dict[str, li
             said, more = _why_candidate(chain, f, named, table)
             said = ["Not verified:", *head, *said]
             seqs += more
+            used = used or Value(table, "hash") in said
         lines.append(_fact(chain.claim("finding", seqs, _finding_hashes([f])), *said))
-    return Section(6, "Attempts that did not produce a finding", tuple(lines))
+    return Section(6, "Attempts that did not produce a finding", tuple(lines)), (table if used else None)
 
 
 def _rejection(fid: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1037,7 +1058,8 @@ def sanitize(model: Model, engagement: str) -> Model:
             else:
                 lines.append(Line(line.style, tuple(clean(p) for p in line.parts), line.claim))
         sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
-    return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True)
+    return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True,
+                 catalog_sha256=model.catalog_sha256, criteria_sha256=model.criteria_sha256)
 
 
 # --- rendering --------------------------------------------------------------------
@@ -1159,6 +1181,8 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
         "notes_sha256": model.notes_sha256,
         "scope_sha256": model.scope_sha256,
         "by_design_sha256": BY_DESIGN_SHA256,
+        "catalog_sha256": model.catalog_sha256,
+        "criteria_sha256": model.criteria_sha256,
     })
     return kept, entry
 
@@ -1420,7 +1444,13 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     except (ReportError, findings.FindingError, VerifyError) as exc:
         problems.append(f"the report cannot be rendered again at audit chain entry {seq}: {exc}")
         model = None
-    if model is not None and recorded.get("notes_sha256") == loaded.sha256 and recorded.get("scope_sha256") == scope_sha:
+    same_tree = True
+    for key, what in (("catalog_sha256", "tool catalog than this tree holds: the risk classes it read differ"),
+                      ("criteria_sha256", "criteria table of the verifier than this tree holds")):
+        if model is not None and recorded.get(key) != getattr(model, key):
+            problems.append(f"the report was rendered with another {what}")
+            same_tree = False
+    if model is not None and same_tree and recorded.get("notes_sha256") == loaded.sha256 and recorded.get("scope_sha256") == scope_sha:
         ours, theirs = _outside_prose(lines), _outside_prose(again.decode("utf-8").split("\n"))
         for (n, line), (_m, want) in zip(ours, theirs, strict=False):
             if line != want:

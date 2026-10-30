@@ -317,3 +317,29 @@ def test_a_one_letter_parameter_leaves_finding_ids_and_record_names_whole(home, 
     assert cli.main(sign_args(path, keys, full, clean)) == 0
     for kept in (full, clean):
         assert report().lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True) == [], kept.name
+
+
+def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
+    # The tool catalog's risk classes (section 9) and the verifier's criteria table (section 6) are read from the tree.
+    # report_rendered pins what the report read from each, so a change after rendering is named as such.
+    from knight import tools
+    from knight.verify import web as verify_web
+
+    lab()
+    full, _clean = models(signed)
+    kept = recorded(full, "full", report().render(full, "full"))
+    assert lint(kept, signed) == []
+    (entry,) = [e for e in report().records.chain(ENGAGEMENT) if e["kind"] == "report_rendered"]
+    assert {"catalog_sha256", "criteria_sha256"} <= set(entry["data"])
+    real = tools.catalog()
+    changed = {**real, "zap": {**real["zap"], "profiles": {**(real["zap"].get("profiles") or {}), "baseline": "intrusive"}}}
+    monkeypatch.setattr(tools, "catalog", lambda root=None: changed)
+    problems = lint(kept, signed)
+    assert "the report was rendered with another tool catalog than this tree holds: the risk classes it read differ" in problems
+    assert not any("differs from the report rendered again" in p for p in problems)
+    monkeypatch.setattr(tools, "catalog", lambda root=None: real)
+    table = verify_web.table()
+    monkeypatch.setattr(verify_web, "table", lambda: table._replace(sha256="0" * 64))
+    problems = lint(kept, signed)
+    assert "the report was rendered with another criteria table of the verifier than this tree holds" in problems
+    assert not any("differs from the report rendered again" in p for p in problems)
