@@ -1,4 +1,4 @@
-"""The verifier half of the M3 exit test from docs/roadmap.md, against the real lab.
+"""The verifier and report halves of the M3 exit test from docs/roadmap.md, against the real lab.
 
 1. A ZAP baseline finding on Juice Shop is confirmed by an independent replay
    (`knight verify`), and its `reproduce` block is filled from chain entries:
@@ -8,18 +8,18 @@
    service (lab/lure/server.py, role `flip`) leaves out the
    Content-Security-Policy header on each path's first reply only, so ZAP's
    baseline sees the header missing and the three replays that follow see it.
-
-`knight audit attempts` lists each verdict, and the flip service's own request
-log shows that a replay sent only GET or HEAD, three requests per replay call.
-
 3. A report of the lab that the linter passes, every claim resolving to
    evidence: after the baseline and the verify, `knight report render` writes
    both tiers, the tester of record signs them with a passkey from
    tests/softauth.py, and `knight report lint --signed` passes each, through
    the same steps tests/test_report.py runs on the recorded lab output.
+
+`knight audit attempts` lists each verdict, and the flip service's own request
+log shows that a replay sent only GET or HEAD, three requests per replay call.
+
 With a capture witness (tests/witness.py, KNIGHT_WITNESS_PCAP), the packets
-Knight's side sent while the replay calls ran went only to the address the
-chain says the gate approved, on the call's port. A laptop without a capture
+Knight's side sent while the replay calls of tests 1 and 2 ran went only to the
+address the chain says the gate approved, on the call's port. A laptop without a capture
 skips that part; in the CI lab job an unset capture fails the test.
 
 Runs with KNIGHT_LAB_TESTS=1 and Docker; CI runs it in the `lab` job. Each
