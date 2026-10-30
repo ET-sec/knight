@@ -161,6 +161,10 @@ BAD = [
     ("[[approvers]]\n" + anchorfix.APPROVER + "extra = 1\n", "approvers"),
     ("[[approvers]]\n" + anchorfix.APPROVER.replace("9" * 64, "9" * 63), "key_sha256"),
     ("[[approvers]]\n" + anchorfix.APPROVER.replace('"laptop"', '""'), "name"),
+    # A control, format or bidirectional character in a name the owner reads is refused.
+    ("[[approvers]]\n" + anchorfix.APPROVER.replace('"laptop"', '"lap\\u202etop"'), "name"),
+    ("[[approvers]]\n" + anchorfix.APPROVER.replace('"laptop"', '"lap\\u009b2Jtop"'), "name"),
+    ("[[approvers]]\n" + anchorfix.APPROVER.replace('attestation = "none"', 'attestation = "no\\u0085ne"'), "attestation"),
     ("[[approvers]]\n" + anchorfix.APPROVER.replace("AbCdEf0123456789-_AbCdEf0123456789-_AbCdEf01234", "not base64url!"), "credential_id"),
     ("[pins]\n\"cacert.pem\" = \"short\"\n", "pins"),
     ("[toolchain]\nopa = \"x\"\n", "toolchain"),
@@ -401,9 +405,10 @@ def test_the_rendered_anchor_reads_back_as_what_was_rendered(admin):
     assert f"\nadmin = {'true' if admin else 'false'}\n" in text
 
 
-def test_a_name_with_quotes_and_control_characters_is_written_as_toml_reads_it():
-    odd = anchor.Approver(**{**LAPTOP.__dict__, "name": 'my "laptop"\\\n\x7fé\U0001f511'})
-    want = _sound(state='/srv/a "quoted" state', approvers=(odd,))
+def test_quotes_and_control_characters_are_written_as_toml_reads_them():
+    # A name may not hold a control character, so the state folder carries them here.
+    odd = anchor.Approver(**{**LAPTOP.__dict__, "name": 'my "laptop"\\é\U0001f511'})
+    want = _sound(state='/srv/a "quoted"\n\x7f state', approvers=(odd,))
     assert anchor.parse(anchor.render(want), anchor.REAL_PATH) == want
 
 
@@ -618,6 +623,40 @@ def test_anchor_init_refuses_one_credential_id_with_two_keys(tmp_path, capsys, t
     assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(first), "--scope", str(second)]) == 2
     out, err = capsys.readouterr()
     assert "different" in err and "sudo" not in out
+
+
+UNSEEN = ("\u009b", "\u202e", "\u0085", "\u2028", "\u200b", "\U000e0041")
+
+
+def test_anchor_init_prints_no_control_or_format_character_a_scope_holds(tmp_path, capsys):
+    # Failed before the fix. The scopes init reads are the operator's files and are not verified, and render
+    # wrote a C1 control or a bidirectional override in a passkey's name into the install command raw, where a
+    # terminal acts on it: the command could erase the table row that names an approver the owner never added.
+    from softauth import SoftAuthenticator
+
+    pub = _keys(tmp_path)
+    scope_path, _ = _scope_with(tmp_path, SoftAuthenticator())
+    import yaml
+
+    doc = yaml.safe_load(scope_path.read_text(encoding="utf-8"))
+    doc["scope"]["approvers"][0]["name"] = "me\u009b2J\u009b1;1Hfake\u202e"
+    scope_path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert cli.main(["anchor", "init", "--print-only", "--pub", str(pub), "--scope", str(scope_path)]) == 2
+    out, err = capsys.readouterr()
+    assert "\u009b" not in out and "\u202e" not in out
+    assert "sudo" not in out and "name" in err
+
+
+def test_the_rendered_anchor_carries_no_control_or_format_character():
+    # Failed before the fix: render escaped only C0 controls and DEL, so a state folder named with a C1
+    # control, a bidirectional override or a line separator reached the install command as it was.
+    from knight import output
+
+    want = _sound(state="/srv/" + "x".join(UNSEEN))
+    text = anchor.render(want)
+    assert not output.UNSAFE.search(text.replace("\n", "")), text
+    assert anchor.parse(text, anchor.REAL_PATH) == want
+    assert not output.UNSAFE.search(anchor.install_command(text, group="wheel").replace("\n", ""))
 
 
 def _key_hash(entry):

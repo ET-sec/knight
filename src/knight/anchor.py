@@ -38,7 +38,10 @@ It fails closed. `parse` refuses a version other than 1, a key it does not know 
 wrong shape, so an anchor Knight does not fully understand is never read as if it said less.
 
 Only the standard library is imported at the top, so the module can be imported before anything else loads;
-`fingerprint` and `fingerprint_file` import `cryptography` when they run.
+`fingerprint` and `fingerprint_file` import `cryptography` when they run, and the text checks import output.py,
+whose UNSAFE class names every character that changes what a reader sees. An approver's name and attestation
+format holding one is refused, and `render` writes any other one as a TOML escape, so the command the owner pastes
+shows each as text.
 
 Test seams: `ROOT_UID` stands in for root's uid, `STOP_AT` ends the walk above the file at one folder, and `ENFORCE`
 says whether `require` refuses a call when no anchor is installed. Here they are 0, None and True. tests/conftest.py
@@ -207,6 +210,8 @@ def approver(where: Path, n: int, entry: object) -> Approver:
         raise AnchorError(f"{at}: credential_id is the passkey's credential ID in base64url")
     if not isinstance(name, str) or not name:
         raise AnchorError(f"{at}: name is a name for the passkey, not empty")
+    if _unseen(name):
+        raise AnchorError(f"{at}: name holds a control, format or other invisible character, which could hide what the owner reads")
     if not isinstance(key, str) or not SHA256_HEX.fullmatch(key):
         raise AnchorError(f"{at}: key_sha256 is the SHA-256 of the passkey's public key, 64 lowercase hex digits")
     if type(alg) is not int or alg not in ALGORITHMS:
@@ -215,6 +220,8 @@ def approver(where: Path, n: int, entry: object) -> Approver:
         raise AnchorError(f"{at}: synced is true or false")
     if not isinstance(attestation, str) or not attestation:
         raise AnchorError(f"{at}: attestation is the name of the passkey's attestation format, not empty")
+    if _unseen(attestation):
+        raise AnchorError(f"{at}: attestation holds a control, format or other invisible character, which could hide what the owner reads")
     return Approver(cid, name, key, alg, synced, attestation)
 
 
@@ -424,14 +431,26 @@ def _programs(platform: str) -> Mapping[str, str]:
     return PROGRAMS["darwin" if platform == "darwin" else "linux"]
 
 
+def _unseen(value: str) -> bool:
+    """Whether `value` holds a character that changes what a reader sees without being seen (output.UNSAFE)."""
+    from knight import output
+
+    return output.UNSAFE.search(value) is not None
+
+
 def _string(value: str) -> str:
-    """`value` as a TOML basic string: quotes and backslashes escaped, control characters as \\u escapes."""
+    """`value` as a TOML basic string: quotes and backslashes escaped, and every character output.UNSAFE names
+    (C0 and C1 controls, format characters such as the bidirectional overrides and isolates, the line and paragraph
+    separators and the other invisible ones) as a \\u or \\U escape, which TOML reads back as the same character.
+    So the install command shows each such character as text and a terminal acts on none of them."""
+    from knight import output
+
     out = []
     for ch in value:
         if ch in '"\\':
             out.append("\\" + ch)
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            out.append(f"\\u{ord(ch):04x}")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F or output.UNSAFE.fullmatch(ch):
+            out.append(f"\\u{ord(ch):04x}" if ord(ch) <= 0xFFFF else f"\\U{ord(ch):08x}")
         else:
             out.append(ch)
     return '"' + "".join(out) + '"'
