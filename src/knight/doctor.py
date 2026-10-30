@@ -641,13 +641,20 @@ def _key_custody(entries: list[dict[str, Any]]) -> str | None:
     return None
 
 
+def _made_under(kind: str) -> list[str]:
+    """The engagements whose chain says their evidence key was made under custody `kind`, sorted."""
+    return sorted(name for name, entries, _ in _chains() if entries is not None and _key_custody(entries) == kind)
+
+
 def custody() -> Check:
     """The custody kind evidence keys are kept under (KEY-01), as `[evidence] custody` in knight.toml names it.
 
     Passphrase custody reads ok. File custody warns: its key encryption key sits on the same disk as the store, so it
     suits tests, CI and scopes the operator owns, and keystore.create refuses it for a letter mode scope. No scope is
-    kept under the Knight home, so the row cannot name one; under passphrase custody it names each engagement whose
-    chain says its key was made under file custody. A kind this version does not have fails: no key could be made.
+    kept under the Knight home, so the row cannot name one. A key never changes custody, so the row names each
+    engagement whose chain says its key was made under the other kind: under passphrase custody the keys file custody
+    wraps on this disk, and under file custody the keys a passphrase still wraps. A kind this version does not have
+    fails: no key could be made.
     """
     try:
         kind = keystore.configured().kind
@@ -655,14 +662,19 @@ def custody() -> Check:
         return Check("custody", FAIL, f"{exc}; no engagement can get an evidence key until it is fixed")
     kek = keystore.FileCustody.path()
     if kind == keystore.FileCustody.kind:
-        return Check("custody", WARN, f"file: evidence keys are wrapped under the key encryption key in {kek}, on the same "
-                                      "disk as the evidence; it suits tests, CI and scopes you own, and is refused for a "
-                                      "letter mode scope; set [evidence] custody = \"passphrase\" in knight.toml for client work")
+        detail = (f"file: evidence keys are wrapped under the key encryption key in {kek}, on the same disk as the "
+                  "evidence; it suits tests, CI and scopes you own, and is refused for a letter mode scope; set "
+                  "[evidence] custody = \"passphrase\" in knight.toml for client work")
+        on_passphrase = _made_under(keystore.PassphraseCustody.kind)
+        if on_passphrase:
+            keys = f"the key of {on_passphrase[0]} was" if len(on_passphrase) == 1 else f"the keys of {', '.join(on_passphrase)} were"
+            detail += f"; {keys} made under passphrase custody, and every command that reads them still asks for it"
+        return Check("custody", WARN, detail)
     passes, memory, lanes = keystore.ARGON2ID
     detail = (f"{kind}: each engagement's evidence key is wrapped under your passphrase with Argon2id ({passes} passes, "
-              f"{memory // 1024} MiB, {lanes} lanes); read commands ask for it, runs never do")
-    on_file = sorted(name for name, entries, _ in _chains()
-                     if entries is not None and _key_custody(entries) == keystore.FileCustody.kind)
+              f"{memory // 1024} MiB, {lanes} lanes); read commands and a run that replays a finding ask for it "
+              "(knight run with a replay call and knight verify, once before the first call); other runs never do")
+    on_file = _made_under(keystore.FileCustody.kind)
     if on_file:
         return Check("custody", WARN, f"{detail}; but the keys of {', '.join(on_file)} were made under file custody, and "
                                       f"{kek} unwraps them from this disk")

@@ -6,6 +6,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import conftest
 import gitrepo
 import plaintext
 import pytest
@@ -785,6 +786,21 @@ def test_doctor_names_the_kek_backend(home, real_configured, monkeypatch):
     for role in doctor.ROLES:
         rows = {c.name: c for c in doctor.run_all(role=role)}
         assert rows["custody"].status == doctor.WARN, (role, rows)
+
+
+def test_the_custody_row_says_which_runs_ask_and_names_passphrase_keys_under_file_custody(home, real_configured):
+    """The passphrase detail said runs never ask, while a run that replays a finding asks once before its
+    first call; and under file custody the row did not name engagements whose keys a passphrase wraps."""
+    row = doctor.custody()
+    assert row.status == doctor.OK and "read commands ask for it, runs never do" not in row.detail, row
+    assert ("read commands and a run that replays a finding ask for it (knight run with a replay call and knight verify, "
+            "once before the first call); other runs never do") in row.detail, row
+    keystore.create(SEALED_ENGAGEMENT, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope={})
+    home.mkdir(exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "file"\n')
+    row = doctor.custody()
+    assert row.status == doctor.WARN and row.detail.startswith("file"), row
+    assert f"the key of {SEALED_ENGAGEMENT} was made under passphrase custody" in row.detail, row
 
 
 def test_doctor_warns_when_the_store_is_backed_up(home, tmutil, monkeypatch):
