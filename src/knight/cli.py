@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import secrets
+import shlex
 import signal
 import sys
 import threading
@@ -303,10 +304,13 @@ def _reinit_hint(path: Path) -> str:
     """The anchor init command that keeps what the installed anchor pins and adds the scope `path`.
 
     Init writes only what it is given, so each flag the installed anchor needs is named, and the scopes and roots it
-    pins now are asked for again.
+    pins now are asked for again. The state folder is named as the anchor pins it, since init would otherwise pin
+    this machine's default Knight home.
     """
     found = anchor.load()
     words = ["knight anchor init --pub <your public key>"]
+    if found is not None:
+        words.append(f"--state {shlex.quote(str(found.state))}")
     if found is not None and len(found.operator_keys) > 1:
         words.append("--also-key <your second public key>")
     words.append(f"--scope {path}")

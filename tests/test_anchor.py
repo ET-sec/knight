@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import tomllib
 from pathlib import Path
 
@@ -1514,6 +1515,9 @@ def test_approver_add_names_every_flag_that_keeps_what_the_anchor_pins(tmp_path,
     assert f"--scope {lab}" in said and "--also-key" in said and "--attestation-root" in said
     assert "every scope that lists a passkey the anchor pins now" in said
     assert ("--admin" in said) is admin
+    # Failed before the fix: the hint left out --state, so init pinned this machine's default Knight home
+    # in place of the folder the installed anchor pins.
+    assert f"--state {shlex.quote(str(paths.home()))}" in said
 
 
 def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):
