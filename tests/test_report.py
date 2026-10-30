@@ -734,6 +734,40 @@ def test_report_signed_stales_no_plan(home, tmp_path, keys, signed, idle_daemons
     assert "stale" not in capsys.readouterr().out
 
 
+def test_lint_signed_refuses_a_signer_the_scope_policy_does_not_take(home, tmp_path, keys, monkeypatch):
+    # Rule 8 holds each report_signed entry's signer to the scope's policy, as sign does when it records one.
+    import base64
+
+    from softauth import SoftAuthenticator
+    from test_passkey_signing import enrolled
+
+    from knight import authenticator, passkey
+
+    owner = SoftAuthenticator()
+    (tmp_path / "a").mkdir()
+    path = enrolled(tmp_path / "a", keys, owner)
+    verified_csp()
+    full, clean = render_both(path, keys[1], tmp_path / "out")
+    monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    report = importlib.import_module("knight.report")
+
+    def lint_signed() -> list[str]:
+        return report.lint(full, ENGAGEMENT, scope=path, pub=keys[1], notes=NOTES, signed=True)
+
+    assert lint_signed() == []
+    (entry,) = signatures()
+    data = entry["data"]
+    # The same statement and key file signature, recorded as signed by the key file alone: this scope takes only passkeys.
+    signature = base64.b64encode(bytes.fromhex(data["signature"])).decode("ascii")
+    alone = audit.append(ENGAGEMENT, "report_signed", {**data, "signer": {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": signature})}})
+    problems = lint_signed()
+    assert problems == [f"the report_signed entry at audit chain entry {alone['seq']} names a signer the scope's signer policy does not take"]
+    # A passkey signer whose credential the scope does not list.
+    stranger = audit.append(ENGAGEMENT, "report_signed", {**data, "signer": {**data["signer"], "credential_id": "bm90LWVucm9sbGVk"}})
+    assert f"the report_signed entry at audit chain entry {stranger['seq']} names a signer the scope's signer policy does not take" in lint_signed()
+
+
 def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch, capsys):
     from softauth import SoftAuthenticator
     from test_passkey_signing import enrolled, no_authenticator
