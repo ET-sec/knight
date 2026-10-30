@@ -33,7 +33,9 @@ engagement at a time. The check counts the starts nothing has closed yet
 (addresses.canonical), and refuses the call at `per_target`, naming each
 commit that holds the address and what frees it. It never waits. A call
 whose kill its daemon did not confirm keeps its start open (`unstopped`),
-so it holds its address until a halt reaches its daemon. The refusal is
+so it holds its address until a halt reaches its daemon or knight reconcile
+settles it (an `abandoned` outcome, or a `slot_release` once the kill is
+confirmed). The refusal is
 class `infra_transient`: Knight's own scheduling, which no run credential
 counts (failure.counted). The slot reads one engagement's chain, so two
 engagements against one host do not see each other. The dispatcher's limit
