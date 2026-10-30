@@ -590,7 +590,7 @@ def source_lock(tool: str) -> Iterator[SourceLock]:
 def envelopes(stdout: bytes) -> list[dict[str, Any]]:
     """The fetcher's JSON lines, each checked for shape; the reply bodies decoded. Raises ParseError."""
     out = []
-    lines = stdout.decode("utf-8", "replace").splitlines()
+    lines = parse.utf8(stdout, "the fetcher's output").splitlines()
     if len(lines) > MAX_LINES:
         raise parse.ParseError(f"the fetcher wrote more than {MAX_LINES} lines")
     for line in lines:

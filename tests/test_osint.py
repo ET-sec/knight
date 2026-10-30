@@ -153,6 +153,14 @@ def test_crtsh_refuses_a_huge_reply():
         osint_parse.crtsh_json_v1(b"[" + b" " * parse.MAX_INPUT + b"]", "example.com", osint_parse.Redactor(KEY, "redact"))
 
 
+def test_an_osint_reply_in_utf16_is_refused():
+    # json.loads on bytes guesses UTF-16 or UTF-32 from the first bytes, so a reply in either was read.
+    body = fixture("crtsh_example.json")
+    assert osint_parse.crtsh_json_v1(body, "example.com", osint_parse.Redactor(KEY, "redact"))["facts"]
+    with pytest.raises(parse.ParseError, match="the crt.sh reply is not UTF-8: it starts with a UTF-16 or UTF-32 byte order mark"):
+        osint_parse.crtsh_json_v1(body.decode().encode("utf-16"), "example.com", osint_parse.Redactor(KEY, "redact"))
+
+
 def test_crtsh_caps_entries_and_names(monkeypatch):
     monkeypatch.setattr(osint_parse, "MAX_CERTS", 50)
     monkeypatch.setattr(osint_parse, "MAX_NAMES", 10)
@@ -707,6 +715,14 @@ def test_hostile_fetcher_output_is_refused(signed, box):
     assert go(box, call(run_id="r2"), verified(signed)).status == "failed"
     box.outputs = [envelope("q", b"[]") * (osint.MAX_LINES + 1)]
     assert go(box, call(run_id="r3"), verified(signed)).status == "failed"
+
+
+def test_a_fetcher_line_with_invalid_utf8_is_refused():
+    # The fetcher's lines were decoded with "replace", so a byte that is not UTF-8 became U+FFFD and the line was read.
+    line = envelope("certificates for %.example.com", b"[]")
+    assert [e["question"] for e in osint.envelopes(line)] == ["certificates for %.example.com"]
+    with pytest.raises(parse.ParseError, match="the fetcher's output is not UTF-8"):
+        osint.envelopes(line.replace(b"%.example", b"%.ex\xffample"))
 
 
 @needs_opa

@@ -39,7 +39,7 @@ import dns.name
 import dns.rcode
 import dns.rdatatype
 
-from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean
+from knight.parse import MAX_INPUT, MAX_ITEMS, ParseError, clean, utf8
 
 # Certificate entries read from one crt.sh reply, and distinct names kept from it.
 MAX_CERTS = 50_000
@@ -142,8 +142,10 @@ def _date(value: Any) -> str | None:
 def _json(body: bytes, what: str) -> Any:
     if len(body) > MAX_INPUT:
         raise ParseError(f"the {what} reply is larger than {MAX_INPUT} bytes")
+    # json.loads on bytes would guess UTF-16 or UTF-32 and pass a lone surrogate, so the reply is decoded strictly first.
+    text = utf8(body, f"the {what} reply")
     try:
-        return json.loads(body)
+        return json.loads(text)
     except (ValueError, RecursionError) as exc:
         raise ParseError(f"the {what} reply is not JSON") from exc
 

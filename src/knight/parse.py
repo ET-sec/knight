@@ -82,30 +82,44 @@ def _service_name(service: ET.Element | None) -> tuple[str | None, str | None]:
     return name, method
 
 
-# nmap writes its XML in UTF-8. In UTF-16 or UTF-32 "<!ENTITY" has NUL bytes between its letters, and a declared
-# encoding changes what expat reads the bytes as, so any other encoding is refused before a parser sees the document.
+# Every tool Knight parses writes UTF-8, and so does every source the OSINT fetcher asks. In UTF-16 or UTF-32
+# "<!ENTITY" has NUL bytes between its letters, and json.loads on bytes guesses UTF-16 or UTF-32 from the first
+# bytes, so any other encoding is refused before a parser sees the input.
 WIDE_BOMS = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")  # UTF-16 little endian (UTF-32's starts the same), UTF-16 and UTF-32 big endian
 UTF8_BOM = b"\xef\xbb\xbf"
 DECLARED_ENCODING = re.compile(rb"""<\?xml[ \t\r\n][^>]*?encoding[ \t\r\n]*=[ \t\r\n]*["']([^"']*)""")
 
 
-def _utf8(data: bytes) -> str:
-    """The document as text, refused unless it is UTF-8. One UTF-8 byte order mark is allowed and dropped."""
+def utf8(data: bytes, what: str) -> str:
+    """`data` as text, refused unless it is plain UTF-8. One leading UTF-8 byte order mark is allowed and dropped.
+
+    `what` names the input in the parser's own words ("nmap output", "the crt.sh reply") and starts every refusal.
+    A NUL byte is refused because neither XML nor JSON ever holds one, and a lone surrogate because it is not UTF-8.
+    """
     if data.startswith(WIDE_BOMS):
-        raise ParseError("nmap output starts with a UTF-16 or UTF-32 byte order mark; nmap writes UTF-8")
+        raise ParseError(f"{what} is not UTF-8: it starts with a UTF-16 or UTF-32 byte order mark")
     if b"\x00" in data:
-        raise ParseError("nmap output holds a NUL byte, which XML in UTF-8 never does")
+        raise ParseError(f"{what} holds a NUL byte")
     data = data.removeprefix(UTF8_BOM)
     if data.startswith(UTF8_BOM):
-        # expat would skip this second mark too and read the declaration behind it, which the check below never saw.
-        raise ParseError("nmap output starts with more than one byte order mark")
-    declared = DECLARED_ENCODING.match(data)
-    if declared and declared.group(1).lower() not in (b"utf-8", b"utf8"):
-        raise ParseError("nmap output declares an encoding other than UTF-8")
+        raise ParseError(f"{what} starts with more than one byte order mark")
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ParseError("nmap output is not UTF-8") from exc
+        raise ParseError(f"{what} is not UTF-8") from exc
+
+
+def _utf8(data: bytes) -> str:
+    """nmap's document as text: `utf8`, and a declared encoding other than UTF-8 is refused.
+
+    A declared encoding changes what expat reads the bytes as. expat would skip a second byte order mark too and read
+    the declaration behind it, which `utf8` refuses first, so the declaration is read after the one mark it allows.
+    """
+    text = utf8(data, "nmap output")
+    declared = DECLARED_ENCODING.match(data.removeprefix(UTF8_BOM))
+    if declared and declared.group(1).lower() not in (b"utf-8", b"utf8"):
+        raise ParseError("nmap output declares an encoding other than UTF-8")
+    return text
 
 
 def _refuse_dtd(name: str, sysid: str | None, pubid: str | None, has_internal_subset: int) -> None:
@@ -235,10 +249,7 @@ def scrapling_crawl_v1(data: bytes) -> list[dict[str, Any]]:
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"crawl output is larger than {MAX_INPUT} bytes")
-    try:
-        lines = data.decode("utf-8").splitlines()
-    except UnicodeDecodeError as exc:
-        raise ParseError("crawl output is not UTF-8") from exc
+    lines = utf8(data, "crawl output").splitlines()
     records: list[dict[str, Any]] = []
     summary = None
     for n, raw in enumerate(lines, 1):
@@ -322,10 +333,7 @@ def naabu_json_v1(data: bytes) -> list[dict[str, Any]]:
     """
     if len(data) > MAX_INPUT:
         raise ParseError("naabu output is larger than the input cap")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ParseError("naabu output is not UTF-8") from exc
+    text = utf8(data, "naabu output")
     seen: dict[tuple[str, int, str], dict[str, Any]] = {}
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -427,8 +435,12 @@ def zap_json_v1(data: bytes) -> list[dict[str, Any]]:
     if len(data) > MAX_INPUT:
         raise ParseError(f"ZAP report is larger than {MAX_INPUT} bytes")
     try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        text = utf8(data, "ZAP report")
+    except ParseError as exc:
+        raise ParseError(f"ZAP report is not UTF-8 JSON: {exc}") from exc
+    try:
+        doc = json.loads(text)
+    except (ValueError, RecursionError) as exc:
         raise ParseError("ZAP report is not UTF-8 JSON") from exc
     if not isinstance(doc, dict) or doc.get("@programName") != "ZAP" or not isinstance(doc.get("site", []), list):
         raise ParseError("not a ZAP traditional JSON report")
@@ -569,10 +581,7 @@ def replay_v1(data: bytes) -> list[dict[str, Any]]:
     """
     if len(data) > MAX_INPUT:
         raise ParseError(f"replay output is larger than {MAX_INPUT} bytes")
-    try:
-        lines = [x for x in data.decode("utf-8").splitlines() if x.strip()]
-    except UnicodeDecodeError as exc:
-        raise ParseError("replay output is not UTF-8") from exc
+    lines = [x for x in utf8(data, "replay output").splitlines() if x.strip()]
     if len(lines) > REPLAY_SENDS:
         raise ParseError(f"replay output holds more than {REPLAY_SENDS} lines")
     try:

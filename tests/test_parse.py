@@ -1,3 +1,5 @@
+import json
+import re
 import time
 import tracemalloc
 from pathlib import Path
@@ -5,9 +7,10 @@ from pathlib import Path
 import defusedxml
 import pytest
 
-from knight import parse
+from knight import osint_parse, parse
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
+OSINT_FIXTURES = Path(__file__).parent / "fixtures" / "osint"
 
 
 def nmap(ports: str, host_extra: str = "") -> bytes:
@@ -202,6 +205,67 @@ def test_utf8_may_be_declared_in_any_case_and_either_spelling(encoding):
 def test_a_utf8_byte_order_mark_changes_nothing():
     data = FIXTURE.read_bytes()
     assert parse.nmap_xml_v1(b"\xef\xbb\xbf" + data) == parse.nmap_xml_v1(data) == GOLDEN["juice-shop.xml"]
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"\xff\xfe" + "x".encode("utf-16-le"), "is not UTF-8: it starts with a UTF-16 or UTF-32 byte order mark"),
+        (b"\x00\x00\xfe\xff" + "x".encode("utf-32-be"), "is not UTF-8: it starts with a UTF-16 or UTF-32 byte order mark"),
+        (b"a\x00b", "holds a NUL byte"),
+        (b"\xef\xbb\xbf\xef\xbb\xbfx", "starts with more than one byte order mark"),
+        (b"caf\xe9", "is not UTF-8"),
+        (b"\xed\xa0\x80", "is not UTF-8"),
+    ],
+    ids=["utf16_bom", "utf32be_bom", "nul", "two_utf8_boms", "latin1_byte", "surrogate"],
+)
+def test_utf8_refuses_what_is_not_plain_utf8_and_names_what_it_read(data, reason):
+    with pytest.raises(parse.ParseError, match=f"^the sample {reason}$"):
+        parse.utf8(data, "the sample")
+
+
+def test_utf8_drops_one_leading_byte_order_mark_and_keeps_the_rest():
+    assert parse.utf8(b"\xef\xbb\xbfcaf\xc3\xa9 \xef\xbb\xbf", "the sample") == "café ﻿"
+    assert parse.utf8(b"", "the sample") == ""
+
+
+def bad_input_parsers():
+    """Each byte-decoding parser: a document it reads, holding PLACE in a string, and the words it names its input by."""
+    red = osint_parse.Redactor(b"k" * 32, "redact")
+    crtsh = (OSINT_FIXTURES / "crtsh_example.json").read_bytes().replace(b"Let's Encrypt", b"PLACE", 1)
+    rdap = (OSINT_FIXTURES / "rdap_domain_example.json").read_bytes().replace(b"client delete prohibited", b"PLACE", 1)
+    zap = json.dumps({"@programName": "ZAP", "@version": "PLACE", "site": []}).encode()
+    return {
+        "nmap_xml_v1": (parse.nmap_xml_v1, banner(b"PLACE"), "nmap output"),
+        "scrapling_crawl_v1": (parse.scrapling_crawl_v1, crawl_lines({"path": "/PLACE"}), "crawl output"),
+        "naabu_json_v1": (parse.naabu_json_v1, naabu('{"host":"PLACE","ip":"172.18.0.2","port":22}'), "naabu output"),
+        "zap_json_v1": (parse.zap_json_v1, zap, "ZAP report"),
+        "replay_v1": (parse.replay_v1, replay_lines({"headers": [["Server", "PLACE"]]}), "replay output"),
+        "crtsh_json_v1": (lambda b: osint_parse.crtsh_json_v1(b, "example.com", red), crtsh, "the crt.sh reply"),
+        "rdap_json_v1": (lambda b: osint_parse.rdap_json_v1(b, "example.com", "domain", red), rdap, "the RDAP reply"),
+    }
+
+
+BAD_BYTES = {
+    "utf16_bom": (lambda doc: b"\xff\xfe" + doc.decode().encode("utf-16-le"), "UTF-16 or UTF-32 byte order mark"),
+    "utf32_bom": (lambda doc: b"\x00\x00\xfe\xff" + doc.decode().encode("utf-32-be"), "UTF-16 or UTF-32 byte order mark"),
+    "nul": (lambda doc: doc.replace(b"PLACE", b"PL\x00ACE"), "NUL byte"),
+    "two_utf8_boms": (lambda doc: b"\xef\xbb\xbf" * 2 + doc, "more than one byte order mark"),
+    "ff": (lambda doc: doc.replace(b"PLACE", b"PL\xffACE"), "not UTF-8"),
+    "surrogate": (lambda doc: doc.replace(b"PLACE", b"PL\xed\xa0\x80ACE"), "not UTF-8"),
+}
+
+
+@pytest.mark.parametrize("bad", list(BAD_BYTES))
+@pytest.mark.parametrize("name", ["nmap_xml_v1", "scrapling_crawl_v1", "naabu_json_v1", "zap_json_v1", "replay_v1", "crtsh_json_v1", "rdap_json_v1"])
+def test_every_json_parser_refuses_the_same_bad_bytes_with_its_own_message(name, bad):
+    # Every parser that reads bytes decodes them with parse.utf8, so the same bytes are refused for the same reason.
+    # The document parses as it stands, so the refusal comes from the bad bytes alone.
+    read, doc, words = bad_input_parsers()[name]
+    read(doc)
+    damage, reason = BAD_BYTES[bad]
+    with pytest.raises(parse.ParseError, match=re.escape(words) + ".*" + re.escape(reason)):
+        read(damage(doc))
 
 
 def test_every_nmap_fixture_parses_to_the_records_it_did_before_defusedxml():
