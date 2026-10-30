@@ -1321,6 +1321,40 @@ def test_batch_sign_refuses_early_with_no_approvers_when_anchored(tmp_path, monk
         batch.sign({"engagement": "lab-001"}, verified, owner[1], owner[0], "r1")
 
 
+@pytest.mark.parametrize("admin", [False, True])
+def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers(tmp_path, monkeypatch, owner_and_agent, laptop, admin):
+    # With admin mode off, a scope that lists a passkey and accepts the key file alone still gets no
+    # batch signed by the key file alone on an anchored host; admin mode waives that, and the key file signs.
+    from types import SimpleNamespace
+
+    from knight import batch, decision, run
+
+    owner, _ = owner_and_agent
+    entry = laptop.approver("laptop")
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry, admin=admin)
+    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"])
+    scope.add_approver(lab, entry)
+    scope.sign(lab, owner[0], laptop.signer())
+    verified = scope.verify(lab, owner[1])
+    # The plan's replay, its chain record and the dry run stand in as passed; this test is about the signature.
+    target = "juice-shop.lab.test"
+    doc = {"engagement": "lab-001", "sha256": "b" * 64, "candidates": [{"rank": 1, "lane": "infra", "tool": "nmap", "target": target, "inputs": {}}]}
+    monkeypatch.setattr(batch.plan, "check", lambda d, pub: [])
+    monkeypatch.setattr(batch.plan, "against_chain", lambda d: {"problems": []})
+    monkeypatch.setattr(batch.audit, "halted", lambda engagement: False)
+    monkeypatch.setattr(batch.audit, "read_text", lambda engagement: "")
+    monkeypatch.setattr(batch.audit, "verified_entries", lambda text: [])
+    monkeypatch.setattr(decision, "current_record", lambda entries, plan_sha, scope_sha: ({"seq": 1}, None))
+    monkeypatch.setattr(run, "execute", lambda call, verified_scope, pub, dry_run=False: SimpleNamespace(
+        status="dry_run", reasons=[], call=dict(call, args_sha256="a" * 64)))
+    if admin:
+        signed = batch.sign(doc, verified, owner[1], owner[0], "r1", passkey_signer=None)
+        assert signed["signature"] and "passkey" not in signed
+    else:
+        with pytest.raises(batch.BatchError, match="on a host with an anchor every plan batch needs a passkey signature, so this batch needs one"):
+            batch.sign(doc, verified, owner[1], owner[0], "r1", passkey_signer=None)
+
+
 @pytest.fixture
 def soft_cli(monkeypatch, laptop):
     """The command line's authenticator is the software one; the signer fails the test if it is asked."""
