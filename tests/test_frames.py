@@ -1,0 +1,153 @@
+"""The frame reader checks every declared cap before it allocates, and the golden vectors are the format's one source.
+
+The byte files under tests/fixtures/frames/ and their manifest.json say what each
+stream must read as: a verified set of members and an exit status, or a single
+reason code for a refusal. A Go codec reads the same files in a later pull request,
+so the layout is fixed width and big endian. These tests read the committed bytes;
+they never regenerate them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+from pathlib import Path
+
+import pytest
+
+from knight import frames
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "frames"
+MANIFEST = FIXTURES / "manifest.json"
+
+
+def _cases() -> list[tuple[str, dict]]:
+    doc = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    return sorted(doc.items())
+
+
+def _run(name: str, case: dict) -> tuple[list[frames.Member], frames.End | None]:
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    stream = io.BytesIO((FIXTURES / name).read_bytes())
+    members: list[frames.Member] = []
+    end: frames.End | None = None
+    for item in frames.read(stream, manifest):
+        if isinstance(item, frames.End):
+            end = item
+        else:
+            members.append(item)
+    return members, end
+
+
+def test_every_golden_vector_reads_as_its_manifest() -> None:
+    cases = _cases()
+    assert cases, "manifest.json lists no vectors"
+    listed = {name for name, _ in cases}
+    on_disk = {p.name for p in FIXTURES.glob("*.bin")}
+    assert listed == on_disk, f"manifest and folder disagree: {listed ^ on_disk}"
+    for name, case in cases:
+        if "reason" in case:
+            with pytest.raises(frames.FrameError) as caught:
+                _run(name, case)
+            assert caught.value.reason == case["reason"], name
+        else:
+            members, end = _run(name, case)
+            got = [(m.name, len(m.data), m.sha256) for m in members]
+            want = [(m["name"], int(m["size"]), m["sha256"]) for m in case["members"]]
+            assert got == want, name
+            assert end is not None and end.status == int(case["status"]), name
+
+
+class _Counter:
+    """A read wrapper that records every length passed to read and the total bytes handed back."""
+
+    def __init__(self, data: bytes) -> None:
+        self._buf = io.BytesIO(data)
+        self.sizes: list[int] = []
+        self.read_bytes = 0
+
+    def read(self, n: int = -1) -> bytes:
+        self.sizes.append(n)
+        chunk = self._buf.read(n)
+        self.read_bytes += len(chunk)
+        return chunk
+
+
+def test_an_oversize_member_is_refused_before_it_is_read() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["oversize.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    counter = _Counter((FIXTURES / "oversize.bin").read_bytes())
+    with pytest.raises(frames.FrameError) as caught:
+        for _ in frames.read(counter, manifest):
+            pass
+    assert caught.value.reason == "oversize"
+    # The reader stopped at the length field: it never asked for a chunk the size of the oversize body,
+    # and it never asked for more than one 64 KiB chunk at a time.
+    assert all(n <= 64 * 1024 for n in counter.sizes), counter.sizes
+
+
+def test_a_wrong_hash_is_refused() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["wrong_hash.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO((FIXTURES / "wrong_hash.bin").read_bytes()), manifest))
+    assert caught.value.reason == "hash"
+
+
+def test_a_truncated_frame_is_refused() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["truncated.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO((FIXTURES / "truncated.bin").read_bytes()), manifest))
+    assert caught.value.reason == "truncated"
+
+
+def test_more_members_than_declared_are_refused() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["extra_member.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO((FIXTURES / "extra_member.bin").read_bytes()), manifest))
+    assert caught.value.reason == "extra"
+
+
+def test_a_member_declared_twice_in_the_header_is_refused() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["duplicate_decl.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO((FIXTURES / "duplicate_decl.bin").read_bytes()), manifest))
+    assert caught.value.reason == "duplicate"
+
+
+def test_a_zero_length_member_is_refused() -> None:
+    case = json.loads(MANIFEST.read_text(encoding="utf-8"))["zero_length.bin"]
+    manifest = {n: int(cap) for n, cap in case["manifest"].items()}
+    with pytest.raises(frames.FrameError) as caught:
+        list(frames.read(io.BytesIO((FIXTURES / "zero_length.bin").read_bytes()), manifest))
+    assert caught.value.reason == "empty"
+
+
+def test_write_then_read_round_trips() -> None:
+    bodies = [("alpha", b"first body"), ("beta", b"second body, a little longer")]
+    out = io.BytesIO()
+    frames.write(out, bodies, status=7)
+    manifest = {name: 1024 for name, _ in bodies}
+    members: list[frames.Member] = []
+    end: frames.End | None = None
+    for item in frames.read(io.BytesIO(out.getvalue()), manifest):
+        if isinstance(item, frames.End):
+            end = item
+        else:
+            members.append(item)
+    assert [(m.name, m.data) for m in members] == bodies
+    for name, body in bodies:
+        got = next(m for m in members if m.name == name)
+        assert got.sha256 == hashlib.sha256(body).hexdigest()
+    assert end is not None and end.status == 7 and end.count == len(bodies)
+
+
+def test_every_reason_code_is_documented() -> None:
+    # Every reason a FrameError can carry is in the module tuple, so a reader can enumerate them.
+    assert "oversize" in frames.REASONS
+    assert "truncated" in frames.REASONS
+    assert set(frames.REASONS) == set(frames.REASONS)

@@ -1,0 +1,253 @@
+"""A frame format for tool output and input, checked cap by cap before any buffer is allocated.
+
+The golden vectors under tests/fixtures/frames/ are this format's one source: a codec in
+another language reads the same bytes, so every field is fixed width and big endian, and
+no field is self describing beyond what is written here. All integers are unsigned big
+endian except the exit status, which is signed. "SHA-256" is the Secure Hash Algorithm
+256. "ASCII" is the American Standard Code for Information Interchange.
+
+Layout, byte by byte:
+
+Header frame (once, first):
+  - 4 bytes  magic b"KNF1".
+  - 2 bytes  member count N, 1 to 64.
+  - then N entries, each:
+      - 1 byte   name length L, 1 to 64.
+      - L bytes  name, ASCII matching [a-z0-9][a-z0-9_.-] after the first character.
+      - 8 bytes  the size cap in bytes for that member's body.
+
+Member frame (zero or more, after the header):
+  - 1 byte   type 0x01.
+  - 1 byte   name length L, 1 to 64.
+  - L bytes  name.
+  - 8 bytes  body length.
+  - body     the body length bytes.
+  - 32 bytes the raw SHA-256 of the body.
+
+Final frame (once, last):
+  - 1 byte   type 0x02.
+  - 4 bytes  the exit status, signed.
+  - 2 bytes  the writer's own member count.
+
+Any type byte other than 0x01 or 0x02 is refused. Nothing may follow the final frame.
+
+read(stream, manifest) is a generator over a binary stream, anything with read(n). It
+yields one verified Member at a time, each only after that member's hash matches, then a
+final End with the exit status and the writer's count. It reads a body in chunks of at
+most 64 KiB (65536 bytes), hashing as it goes, and never asks the stream for a body in one
+call; a body length over its cap is refused before the body is read or allocated. A
+FrameError at any point means the whole stream failed, so a caller collects every member
+before it acts on any.
+
+Every refusal carries a FrameError whose reason is one short lower case code from REASONS:
+  - header      bad magic, a malformed header, or an unknown frame type byte.
+  - name        a member name with a byte outside the allowed ASCII set, or an empty name.
+  - undeclared  a declared name absent from the manifest, or a member whose name the header did not declare.
+  - duplicate   a name declared twice in the header, or a member sent twice.
+  - extra       a member frame after the header's declared count was reached.
+  - oversize    a body length, or a declared cap, over the cap it is checked against; a length that would overflow.
+  - empty       a zero length body.
+  - hash        a body whose SHA-256 does not match the 32 bytes that follow it.
+  - truncated   the stream ended before a member or the final frame was complete.
+  - count       the final frame's count did not equal the members read.
+  - trailing    a byte after the final frame.
+
+This module reads no file and no Knight home; it names no evidence folder and imports no
+records. It is standard library only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import struct
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+MAGIC = b"KNF1"
+MEMBER = 0x01
+FINAL = 0x02
+MAX_MEMBERS = 64
+MAX_NAME = 64
+CHUNK = 64 * 1024
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+
+REASONS = (
+    "header",
+    "name",
+    "undeclared",
+    "duplicate",
+    "extra",
+    "oversize",
+    "empty",
+    "hash",
+    "truncated",
+    "count",
+    "trailing",
+)
+
+_U16 = struct.Struct(">H")
+_U64 = struct.Struct(">Q")
+_I32 = struct.Struct(">i")
+
+
+class Readable(Protocol):
+    def read(self, n: int = ...) -> bytes: ...
+
+
+class Writable(Protocol):
+    def write(self, b: bytes) -> int: ...
+
+
+class FrameError(Exception):
+    """A frame stream violated the format. `reason` is one code from REASONS."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"{reason}: {message}")
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Member:
+    """A verified member: its name, its body and the body's SHA-256 as a hex string."""
+
+    name: str
+    data: bytes
+    sha256: str
+
+
+@dataclass(frozen=True)
+class End:
+    """The final frame: the writer's exit status and its own member count."""
+
+    status: int
+    count: int
+
+
+def _exact(stream: Readable, n: int, reason: str) -> bytes:
+    """Read exactly n bytes or raise FrameError(reason) if the stream ends short."""
+    out = bytearray()
+    while len(out) < n:
+        chunk = stream.read(n - len(out))
+        if not chunk:
+            raise FrameError(reason, f"wanted {n} bytes, got {len(out)}")
+        out += chunk
+    return bytes(out)
+
+
+def _check_name(raw: bytes) -> str:
+    try:
+        name = raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise FrameError("name", "a name must be ASCII") from exc
+    if not NAME_RE.match(name):
+        raise FrameError("name", f"a name must match [a-z0-9][a-z0-9_.-]*, got {name!r}")
+    return name
+
+
+def _read_header(stream: Readable, manifest: Mapping[str, int]) -> dict[str, int]:
+    """Read and check the header frame; return the declared name to cap mapping."""
+    magic = _exact(stream, 4, "header")
+    if magic != MAGIC:
+        raise FrameError("header", f"bad magic {magic!r}")
+    (count,) = _U16.unpack(_exact(stream, 2, "header"))
+    if not 1 <= count <= MAX_MEMBERS:
+        raise FrameError("header", f"member count {count} is outside 1..{MAX_MEMBERS}")
+    if count > len(manifest):
+        raise FrameError("header", f"header declares {count} members, the manifest allows {len(manifest)}")
+    declared: dict[str, int] = {}
+    for _ in range(count):
+        (length,) = struct.unpack(">B", _exact(stream, 1, "header"))
+        if not 1 <= length <= MAX_NAME:
+            raise FrameError("header", f"name length {length} is outside 1..{MAX_NAME}")
+        name = _check_name(_exact(stream, length, "header"))
+        (cap,) = _U64.unpack(_exact(stream, 8, "header"))
+        if name in declared:
+            raise FrameError("duplicate", f"name {name!r} declared twice in the header")
+        if name not in manifest:
+            raise FrameError("undeclared", f"name {name!r} is not in the manifest")
+        if cap > manifest[name]:
+            raise FrameError("oversize", f"declared cap {cap} for {name!r} exceeds the manifest cap {manifest[name]}")
+        declared[name] = cap
+    return declared
+
+
+def read(stream: Readable, manifest: Mapping[str, int]) -> Iterator[Member | End]:
+    """Yield each verified Member, then a final End. See the module docstring for the layout and reasons."""
+    declared = _read_header(stream, manifest)
+    seen: set[str] = set()
+    while True:
+        head = stream.read(1)
+        if not head:
+            raise FrameError("truncated", "stream ended before the final frame")
+        kind = head[0]
+        if kind == FINAL:
+            (status,) = _I32.unpack(_exact(stream, 4, "truncated"))
+            (written,) = _U16.unpack(_exact(stream, 2, "truncated"))
+            if written != len(seen):
+                raise FrameError("count", f"final count {written} does not equal the {len(seen)} members read")
+            if stream.read(1):
+                raise FrameError("trailing", "a byte follows the final frame")
+            yield End(status, written)
+            return
+        if kind != MEMBER:
+            raise FrameError("header", f"unknown frame type byte {kind:#04x}")
+        if len(seen) >= len(declared):
+            raise FrameError("extra", f"a member frame beyond the {len(declared)} the header declared")
+        (length,) = struct.unpack(">B", _exact(stream, 1, "truncated"))
+        if not 1 <= length <= MAX_NAME:
+            raise FrameError("name", f"member name length {length} is outside 1..{MAX_NAME}")
+        name = _check_name(_exact(stream, length, "truncated"))
+        if name not in declared:
+            raise FrameError("undeclared", f"member {name!r} was not declared in the header")
+        if name in seen:
+            raise FrameError("duplicate", f"member {name!r} was sent twice")
+        (body_len,) = _U64.unpack(_exact(stream, 8, "truncated"))
+        # The cap is checked before any body byte is read or allocated.
+        if body_len > declared[name]:
+            raise FrameError("oversize", f"body of {name!r} is {body_len} bytes, over its cap {declared[name]}")
+        if body_len == 0:
+            raise FrameError("empty", f"member {name!r} has a zero length body")
+        digest = hashlib.sha256()
+        body = bytearray()
+        remaining = body_len
+        while remaining > 0:
+            chunk = _exact(stream, min(remaining, CHUNK), "truncated")
+            digest.update(chunk)
+            body += chunk
+            remaining -= len(chunk)
+        want = _exact(stream, 32, "truncated")
+        if digest.digest() != want:
+            raise FrameError("hash", f"body of {name!r} does not match its SHA-256")
+        seen.add(name)
+        yield Member(name, bytes(body), digest.hexdigest())
+
+
+def write(stream: Writable, members: Sequence[tuple[str, bytes]], status: int = 0,
+          caps: Mapping[str, int] | None = None) -> None:
+    """Write the header, one member frame per entry and the final frame.
+
+    members is a sequence of (name, body). Each member's cap is its own body length unless
+    caps gives a larger one. This is for the harness's input frames and for making vectors.
+    """
+    caps = caps or {}
+    stream.write(MAGIC)
+    stream.write(_U16.pack(len(members)))
+    for name, body in members:
+        raw = name.encode("ascii")
+        stream.write(struct.pack(">B", len(raw)))
+        stream.write(raw)
+        stream.write(_U64.pack(caps.get(name, len(body))))
+    for name, body in members:
+        raw = name.encode("ascii")
+        stream.write(struct.pack(">B", MEMBER))
+        stream.write(struct.pack(">B", len(raw)))
+        stream.write(raw)
+        stream.write(_U64.pack(len(body)))
+        stream.write(body)
+        stream.write(hashlib.sha256(body).digest())
+    stream.write(struct.pack(">B", FINAL))
+    stream.write(_I32.pack(status))
+    stream.write(_U16.pack(len(members)))

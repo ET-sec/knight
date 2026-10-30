@@ -1178,6 +1178,7 @@ SECURITY_MODULES = (
     "src/knight/trust.py",
     "src/knight/ranges.py",
 "src/knight/binding.py",
+    "src/knight/frames.py",
 )
 
 # The rule families CI's ruff checks, from 06-build-review slice 1.5. A selector covers each code it is a prefix of.

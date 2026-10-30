@@ -1,0 +1,58 @@
+{
+  "duplicate_decl.bin": {
+    "manifest": {
+      "alpha": 1024,
+      "beta": 1024
+    },
+    "reason": "duplicate"
+  },
+  "extra_member.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "extra"
+  },
+  "good.bin": {
+    "manifest": {
+      "alpha": 1024,
+      "beta": 1024
+    },
+    "members": [
+      {
+        "name": "alpha",
+        "sha256": "920de5214f0d1366297d417e04180cfe6939c853d544ddfeea9e9c030ced9c41",
+        "size": 10
+      },
+      {
+        "name": "beta",
+        "sha256": "526f93b6897a48f4874adb4b97aee664621d89e49d6818d09f96f993879e938e",
+        "size": 28
+      }
+    ],
+    "status": 0
+  },
+  "oversize.bin": {
+    "manifest": {
+      "alpha": 16
+    },
+    "reason": "oversize"
+  },
+  "truncated.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "truncated"
+  },
+  "wrong_hash.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "hash"
+  },
+  "zero_length.bin": {
+    "manifest": {
+      "alpha": 1024
+    },
+    "reason": "empty"
+  }
+}
