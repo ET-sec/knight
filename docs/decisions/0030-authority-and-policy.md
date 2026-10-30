@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-30. Supersedes in part [decision 0014](0014-proof-of-authorization.md), items 1 and 9. Slice 3A step 5 is built: the strength of each proof and the gate rule below. Step 6 is built: internal mode and the never-connect list, in the section of that name. Later steps of slice 3A add the rest of the authority controls (07 AUTHZ-05 to AUTHZ-07) to this record. Code: `src/knight/authorize.py`, `src/knight/doh.py`, `src/knight/ranges.py`, `src/knight/run.py`, `policy/gate.rego`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `tests/test_ranges.py`, `tests/test_run.py`, `policy/gate_strength_test.rego`, `policy/gate_internal_test.rego`.
 
-Acronyms: architecture decision record (ADR), Domain Name System (DNS), DNS Security Extensions (DNSSEC), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Secure Hash Algorithm 256 and 384 (SHA-256, SHA-384), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
+Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Delegation Signer (DS), Request for Comments (RFC), Internet Protocol version 4 and 6 (IPv4, IPv6), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Secure Hash Algorithm 256 and 384 (SHA-256, SHA-384), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
 
 ## Context
 

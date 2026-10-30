@@ -2,7 +2,7 @@
 
 Run this before every release and after any change to the gate, the harness, a lane, or a deployment file. Each item names how it is verified. An item with no automated check is reviewed by hand and signed off in the release notes.
 
-Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), Secure Hash Algorithm 1 (SHA-1), software bill of materials (SBOM), Zed Attack Proxy (ZAP).
+Acronyms used in this file: Domain Name System (DNS), DNS Security Extensions (DNSSEC), Hypertext Transfer Protocol Secure (HTTPS), Registration Data Access Protocol (RDAP), Open Policy Agent (OPA), continuous integration (CI), Transport Layer Security (TLS), single sign-on (SSO), application programming interface (API), Model Context Protocol (MCP), Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Classless Inter-Domain Routing (CIDR), Uniform Resource Locator (URL), HyperText Markup Language (HTML), comma-separated values (CSV), virtual machine (VM), security information and event management (SIEM), Secure Hash Algorithm (SHA), Secure Hash Algorithm 1 (SHA-1), software bill of materials (SBOM), Zed Attack Proxy (ZAP).
 
 Status key:
 
