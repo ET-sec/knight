@@ -1340,9 +1340,10 @@ scope_lists_a_name if {
 	not net_of(canonical(e))
 }
 
-# An address inside an attested range whose own proof does not hold (a
-# registry outage, an owner mismatch) fails for every address in that range;
-# the harness marks it `range_failed`. An address in no attested range counts.
+# An address inside an attested range whose own proof does not hold (one
+# wider than the widest range letter mode accepts, say) fails for every
+# address in that range; the harness marks it `range_failed`. An address in
+# no attested range counts.
 run_wide if {
 	auth.mode == "letter"
 	address_proof(resolved_address).range_failed == true

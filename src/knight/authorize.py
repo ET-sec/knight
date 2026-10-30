@@ -773,10 +773,11 @@ class Prover:
             if holds(proof):
                 return {"attested": True, "range": entry, "strength": "attested_private"}
             unknown = unknown and proof.get("unknown") is True
-            reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
-        # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
-        # every address in them fails alike, so the gate reports it as the run's problem, never the target's. When
-        # Knight could not check any of them, the proof is unknown (only_unknown).
+            reasons.append(f"{entry}: {proof.get('reason') or 'its attestation did not hold'}")
+        # The address sits in attested ranges whose own proof does not hold (one wider than the widest range letter
+        # mode accepts, say): every address in them fails alike, so the gate reports it as the run's problem, never the
+        # target's. A range inside the private, loopback, link local or carrier shared rows dials nothing, so the proof
+        # is unknown (only_unknown) only for a public range around the address whose reverse zone Knight could not ask.
         return {"attested": False, "range_failed": True, "reason": "; ".join(reasons), **({"unknown": True} if unknown else {})}
 
     def _public_address(self, scope: dict[str, Any], ip: ipaddress.IPv4Address | ipaddress.IPv6Address, ranges: list[str], host: Any) -> dict[str, Any]:
