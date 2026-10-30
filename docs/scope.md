@@ -146,10 +146,12 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 | `tool` | string | yes | Catalog tool id. |
 | `profile` | string | no | Catalog profile. Leave it out only for a tool without profiles. |
 | `target` | string | yes | Hostname, address or range the approval covers. |
-| `exec_sha256` | 64 lowercase hex characters | yes | The hash of what the call runs: its profile file, catalog entry, images, isolation, network mode and limits. `knight tools list` prints it for each profile. |
+| `exec_sha256` | 64 lowercase hex characters | yes | The hash of what the call runs: its profile file, catalog entry, images, isolation, network mode and limits. `knight tools list` prints it for each profile that can hash without inputs (below). |
 | `subject_kind` | `host` | no | What `target` names. Missing means `host`, the only kind so far. |
 
 It covers that lane, tool, profile and target for the whole engagement window, while what the call runs still hashes to `exec_sha256`. Editing the profile, its catalog entry, an image, the limits or anything else the hash covers ends the approval: the call then needs a signature until the entry names the new hash and the scope is signed again. A profile with one egress port hashes its port, so `knight tools list` names the default port its hash was taken with, and a call on another port has another hash. The call must still pass every other check, including exclusions, decoys and the kill switch.
+
+`knight tools list` prints an `exec_sha256` line for each runnable profile of a tool that is off the catalog's grandfather list and outside the osint lane, and `knight tools list --json` gives the same hashes under each tool's `exec_sha256` key. A profile that cannot hash without inputs, such as `web/replay/request`, which needs a finding, gets no hash and a line saying why. No exploit class or capture class profile has a file yet, so no hash it prints can stand in a standing approval today, and the hash in the example below is a placeholder.
 
 A scope with a standing approval that names no `exec_sha256`, written before entries carried one, fails the schema check, and the gate refuses every call under it: add the hash to each entry and sign the scope again.
 
@@ -160,7 +162,7 @@ autonomy:
   level: standing
   allow_never_auto: [data_change]   # ZAP active changes data on the target
 standing_approvals:
-  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <the web/zap/active hash knight tools list prints>}
+  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <placeholder: ZAP active has no profile file yet, so knight tools list prints no hash for it>}
 ```
 
 ### Autonomy and never-auto effects

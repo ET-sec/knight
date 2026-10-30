@@ -414,11 +414,11 @@ What runs without asking is fixed by risk class and by the scope's `autonomy` le
 
 ### Reducing approval prompts
 
-1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile, a target and the `exec_sha256` of what the call runs (`knight tools list` prints it; an edit to the profile, catalog entry, images or limits changes it and ends the approval until the scope is signed again). At autonomy level `standing` or `autonomous`, a matching planned exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check, and never for a never-auto effect the scope does not allow by name. An entry without a profile matches only calls that name no profile.
+1. **Standing approvals in the scope.** The signed scope can list `standing_approvals`, each naming a lane, a tool, an optional profile, a target and the `exec_sha256` of what the call runs (`knight tools list` prints it, and `--json` puts it under each tool's `exec_sha256` key, for each runnable profile of a tool off the catalog's grandfather list and outside the osint lane, and none for a profile that cannot hash without inputs; an edit to the profile, catalog entry, images or limits changes it and ends the approval until the scope is signed again). No exploit class or capture class profile has a file yet, so the entry below is a placeholder. At autonomy level `standing` or `autonomous`, a matching planned exploit-class or capture-class call is approved for the whole engagement, still inside the window and subject to every other gate check, and never for a never-auto effect the scope does not allow by name. An entry without a profile matches only calls that name no profile.
    ```yaml
    autonomy: {level: standing}
    standing_approvals:
-     - {lane: infra, tool: metasploit, profile: check, target: juice-shop.lab.test, exec_sha256: <the infra/metasploit/check hash knight tools list prints>}
+     - {lane: infra, tool: metasploit, profile: check, target: juice-shop.lab.test, exec_sha256: <placeholder: Metasploit is grandfathered until M6, so knight tools list prints no hash for it>}
    ```
 2. **Batch approval (built, M2).** `knight approve --scope S --key K --pub P --plan PLAN --run-id R [--ranks 1,3] [--ttl N] --out FILE` signs once over the chosen ranks of a plan: the plan hash, the plan record, the run, and each rank's lane, tool, profile, target, argument hash and `exec_sha256` (format `knight-batch-approval/2`; format 1 is refused).
    - Before signing, it checks that the plan reproduces, is recorded in the audit chain, comes from this scope and is not stale (see the [glossary](glossary.md)).

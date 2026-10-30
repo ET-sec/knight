@@ -939,9 +939,11 @@ def _pages(args: argparse.Namespace) -> int:
 
 
 def _exec_hashes(runnable: list[str]) -> dict[str, tuple[str | None, str]]:
-    """Each runnable lane/tool[/profile] the gate can need a signature for, with its exec_sha256 for a call that
-    names no inputs and a note to print after it. A standing approval names this hash. An OSINT lookup needs no
-    approval, so it binds none; a profile that cannot hash without inputs gets None and the reason."""
+    """Each runnable lane/tool[/profile] outside the osint lane, with its exec_sha256 for a call that names no inputs
+    and a note to print after it; the caller passes only tools off the grandfather list. A standing approval names
+    this hash. An OSINT lookup needs no approval, so it binds none; a profile that cannot hash without inputs gets None
+    and the reason. Whether the gate would ask for a signature plays no part: no exploit or capture class profile has
+    a file yet."""
     out: dict[str, tuple[str | None, str]] = {}
     for name in runnable:
         lane, tool, *rest = name.split("/")
@@ -1505,7 +1507,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     tools_cmd = sub.add_parser("tools", help="list the tools Knight can run and where each comes from, or build their images")
     tools_sub = tools_cmd.add_subparsers(dest="action", required=True)
-    tools_list = tools_sub.add_parser("list", help="every catalog tool: status, origin, upstream, wrapper and runnable profiles")
+    tools_list = tools_sub.add_parser("list", help="every catalog tool: status, origin, upstream, wrapper, runnable profiles and the exec_sha256 of each one outside the osint lane that hashes without inputs")
     tools_list.add_argument("--json", action="store_true")
     tools_list.set_defaults(func=_tools_list)
     tools_build = tools_sub.add_parser("build", help="build every tool image Knight builds from this repository")

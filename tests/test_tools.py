@@ -222,6 +222,10 @@ def test_tools_list_prints_each_profiles_exec_sha256(capsys):
     assert rows["zap"]["exec_sha256"] == {"web/zap/baseline": zap}
     assert rows["replay"]["exec_sha256"] == {"web/replay/request": None}
     assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
+    # docs/scope.md, docs/architecture.md and decision 0021 mark their standing-entry hashes as placeholders because
+    # no profile tools list hashes is exploit or capture class; the first one that is should replace them.
+    classes = {name: profile.load(*name.split("/")[:2], catalog_profile=(name.split("/")[2:] or [None])[0]).data["class"] for r in rows.values() for name in r["exec_sha256"]}
+    assert classes and not {"exploit", "capture"} & set(classes.values())
 
 
 def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeypatch):
