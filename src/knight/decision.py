@@ -81,9 +81,12 @@ MAX_RANK = 1_000_000
 # (report.RENDERED) and the tester's signature over one (report.SIGNED) only read the chain and move no finding.
 NO_FACT = ("plan", "advisor_call", "advisor_reply", "credential_issue", "credential_renew", "approver_added", "passkey_policy", "passkey_policy_changed", "passkey_fresh_engagement", "passkey_pin_moved", "passkey_pin_dropped", "authorization_check", "contact_check", "image_waiver", "image_scan_stale", "pause_acknowledged", "proof_unknown", "credential_renew_failed", "slot_release", "orphan_killed", "report_rendered", "report_signed")
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule", "exec_sha256")
-# What a planned call must share with its candidate, compared as JSON: by the claim, and by the check that a rank waits
-# for a signature, so the two never disagree. exec_sha256 is what the call runs (binding.py), as the harness computes it.
+# What a planned call must share with its candidate, compared as JSON, by the claim. exec_sha256 is what the call runs
+# (binding.py), as the harness computes it. Before the gate, exec_drift asks the hash alone and awaiting_signature the
+# rest, so the two checks never overlap and neither disagrees with the claim.
 COMPARED = ("lane", "tool", "profile", "target", "inputs", "exec_sha256")
+# COMPARED less the harness's hash: what the call's author chose, so what a made-up or altered plan reference cannot match.
+CHOSEN = ("lane", "tool", "profile", "target", "inputs")
 
 
 class DecisionError(Exception):
@@ -335,21 +338,31 @@ def current_record(entries: list[dict[str, Any]], sha: str, scope_sha: str) -> t
     return entry, None
 
 
-def _differs(candidate: dict[str, Any], call: dict[str, Any]) -> list[str]:
-    """The `COMPARED` fields in which a call is not its candidate, compared as JSON; a call with no inputs has `{}`."""
-    return [f for f in COMPARED if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
+def _differs(candidate: dict[str, Any], call: dict[str, Any], fields: tuple[str, ...] = COMPARED) -> list[str]:
+    """The `fields` in which a call is not its candidate, compared as JSON; a call with no inputs has `{}`."""
+    return [f for f in fields if not _same(candidate.get(f), call.get(f) or ({} if f == "inputs" else None))]
 
 
-def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
-    """Why this unsigned call is a rank its recorded plan lists as waiting for a signature, or None.
+def _drift_reason(sha: str, rank: int, candidate: dict[str, Any], differs: list[str]) -> str:
+    """The claim's refusal for a call that is not its candidate, with the "plan again" advice when exec_sha256 moved."""
+    why = f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
+    if "exec_sha256" in differs:
+        if not candidate.get("exec_sha256"):
+            why += f"; plan {sha[:12]} records no exec_sha256, so it was made before plans bound what a call runs: plan again"
+        else:
+            why += "; the profile, catalog entry, images or limits changed since the plan was made: plan again"
+    return why
 
-    Read only. The newest record of the plan in this chain must agree with
-    every other record of it and come from this scope, the call must match
-    its candidate in every field a claim compares, and that record must list
-    the rank under `needs_signature`. Freshness is not asked: the record match
-    is what a made-up reference cannot meet, and a plan gone stale since still
-    lists the same waiting ranks, which no target caused. A made-up plan
-    reference matches nothing here and goes on to the gate like any call.
+
+def _recorded_candidate(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The newest record of the call's plan and its candidate at the call's rank, read only, or None.
+
+    The record must come from this scope, agree with every other record of
+    the same plan in a verified chain, and hold a candidate at the rank, and
+    the call must match that candidate in lane, tool, profile, target and
+    inputs. Freshness is not asked. A made-up plan reference, or a real one
+    with any of those fields changed, matches nothing, so it goes on to the
+    gate like any call.
     """
     try:
         entries = audit.verified_entries(audit.read_text(call["engagement"]) or "")
@@ -362,11 +375,48 @@ def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope
         od = other.get("data") if isinstance(other.get("data"), dict) else {}
         if other.get("kind") == PLAN and od.get("sha256") == ref["sha256"] and not all(_same(od.get(k), entry["data"].get(k)) for k in ("candidates", "scope_sha256", "selected")):
             return None
-    waiting = entry["data"].get("needs_signature")
-    if not isinstance(waiting, list) or ref["rank"] not in waiting:
-        return None
     candidate = next((c for c in entry["data"].get("candidates") or [] if isinstance(c, dict) and c.get("rank") == ref["rank"]), None)
-    if candidate is None or _differs(candidate, call):
+    if candidate is None or _differs(candidate, call, CHOSEN):
+        return None
+    return entry, candidate
+
+
+def exec_drift(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """The claim's refusal for a planned call whose exec_sha256 is not its candidate's, or None.
+
+    Asked before the gate, so a call whose profile, catalog entry, images or
+    limits moved since planning, or whose plan was recorded before candidates
+    carried the hash, is refused as plan bookkeeping with the text the claim
+    gives ("plan again"), and neither the run credential nor the injection
+    pause counts it. Only a call that matches its recorded candidate in every
+    other compared field qualifies (`_recorded_candidate`): the harness
+    computes exec_sha256 from this machine's files, so no target can steer it,
+    while a call with a changed target or inputs goes on to the gate.
+    """
+    found = _recorded_candidate(call, ref, verified_scope)
+    if found is None or not _differs(found[1], call, ("exec_sha256",)):
+        return None
+    return _drift_reason(ref["sha256"], ref["rank"], found[1], ["exec_sha256"])
+
+
+def awaiting_signature(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
+    """Why this unsigned call is a rank its recorded plan lists as waiting for a signature, or None.
+
+    Read only. The newest record of the plan in this chain must agree with
+    every other record of it and come from this scope, the call must match
+    its candidate in lane, tool, profile, target and inputs
+    (`_recorded_candidate`; a moved exec_sha256 is `exec_drift`'s, asked
+    first), and that record must list the rank under `needs_signature`.
+    Freshness is not asked: the record match is what a made-up reference
+    cannot meet, and a plan gone stale since still lists the same waiting
+    ranks, which no target caused. A made-up plan reference matches nothing
+    here and goes on to the gate like any call.
+    """
+    found = _recorded_candidate(call, ref, verified_scope)
+    if found is None:
+        return None
+    waiting = found[0]["data"].get("needs_signature")
+    if not isinstance(waiting, list) or ref["rank"] not in waiting:
         return None
     return f"plan {ref['sha256'][:12]} rank {ref['rank']} waits for your signature: sign it with knight approve --plan and run it with --batch"
 
@@ -397,13 +447,7 @@ def claim_check(entries: list[dict[str, Any]], call: dict[str, Any], ref: dict[s
     # recomputed by the harness for this call, so what runs may not have changed since the plan was made.
     differs = _differs(candidate, call)
     if differs:
-        why = f"the call differs from plan {sha[:12]} rank {rank} in {', '.join(differs)}"
-        if "exec_sha256" in differs:
-            if not candidate.get("exec_sha256"):
-                why += f"; plan {sha[:12]} records no exec_sha256, so it was made before plans bound what a call runs: plan again"
-            else:
-                why += "; the profile, catalog entry, images or limits changed since the plan was made: plan again"
-        return why, claim_data
+        return _drift_reason(sha, rank, candidate, differs), claim_data
     for c in claims(entries):
         d = c.get("data") if isinstance(c.get("data"), dict) else {}
         if d.get("plan_entry") == entry["seq"] and d.get("rank") == rank:

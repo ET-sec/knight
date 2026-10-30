@@ -5,7 +5,7 @@ import gitrepo
 import pytest
 from opabin import needs_opa
 
-from knight import cli, gate, plan, scope
+from knight import binding, cli, gate, plan, scope
 from test_plan import TARGET, home, keys, signed  # noqa: F401 - fixtures
 
 pytestmark = needs_opa
@@ -126,6 +126,60 @@ def test_a_rank_waiting_for_a_signature_is_plan_bookkeeping_and_a_forged_one_is_
     assert forged.paused is not None and all(r.gate_refused for r in forged)
 
 
+def with_hash(call):
+    """The call with the exec_sha256 the harness computes for it, as run.execute sets it before these checks."""
+    return call | {"exec_sha256": binding.exec_sha256(call["lane"], call["tool"], call.get("profile"), call["inputs"])}
+
+
+def test_a_waiting_rank_whose_exec_hash_moved_is_refused_at_claim_and_never_counted(home, tmp_path, keys, capsys, monkeypatch):
+    import json
+
+    from knight import audit, credential, dispatch, run
+
+    lab_with_effect(tmp_path, monkeypatch)
+    path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    calls = json.loads(out.read_text())
+    verified = scope.verify(path, keys[1])
+    # After planning, a limit the hash covers moves: the harness's hash for the waiting rank is no longer its candidate's.
+    monkeypatch.setattr(binding, "CPUS", "2")
+    drifted = run.execute(dict(calls[0]), verified, keys[1])
+    assert drifted.status == "refused" and not drifted.gate_refused
+    assert drifted.failure_class == "policy"
+    assert "in exec_sha256" in drifted.reasons[0] and "plan again" in drifted.reasons[0]
+    assert [e["data"]["claim_refused"] for e in audit.read("lab-001") if e["kind"] == "call"] == [True]
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified, verified)
+    results = dispatch.execute_many([dict(calls[0]) for _ in range(4)], verified, keys[1], workers=1)
+    assert results.paused is None and all("plan again" in r.reasons[0] and not r.gate_refused for r in results)
+    assert cred._refused_since_renewal() == 0
+
+
+def test_exec_drift_answers_only_a_call_its_plan_chose(home, tmp_path, keys, capsys, monkeypatch):
+    import json
+
+    from knight import audit, decision
+
+    lab_with_effect(tmp_path, monkeypatch)
+    path = signed(tmp_path, keys)
+    out = tmp_path / "calls.json"
+    assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
+    call = with_hash(json.loads(out.read_text())[0])
+    verified = scope.verify(path, keys[1])
+    ref = {"sha256": call["plan_sha256"], "rank": call["rank"]}
+    assert decision.exec_drift(call, ref, verified) is None
+    moved = dict(call, exec_sha256="0" * 64)
+    assert "in exec_sha256; the profile, catalog entry, images or limits changed since the plan was made: plan again" in decision.exec_drift(moved, ref, verified)
+    # A call that is not the candidate in what its author chose goes on to the gate, whatever its hash.
+    assert decision.exec_drift(dict(moved, target="other.lab.test"), ref, verified) is None
+    # A plan recorded before candidates carried the hash: plan again.
+    entries = audit.read("lab-001")
+    for c in next(e for e in entries if e["kind"] == decision.PLAN)["data"]["candidates"]:
+        c.pop("exec_sha256")
+    monkeypatch.setattr(audit, "verified_entries", lambda text: entries)
+    assert "records no exec_sha256, so it was made before plans bound what a call runs: plan again" in decision.exec_drift(call, ref, verified)
+
+
 def test_a_waiting_list_that_is_not_a_list_matches_nothing(home, tmp_path, keys, capsys, monkeypatch):
     import json
 
@@ -135,12 +189,14 @@ def test_a_waiting_list_that_is_not_a_list_matches_nothing(home, tmp_path, keys,
     path = signed(tmp_path, keys)
     out = tmp_path / "calls.json"
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
-    call = json.loads(out.read_text())[0]
+    call = with_hash(json.loads(out.read_text())[0])
     entries = audit.read("lab-001")
     plan_entry = next(e for e in entries if e["kind"] == decision.PLAN)
+    ref = {"sha256": call["plan_sha256"], "rank": call["rank"]}
+    # The control: the record as written lists the rank, so the None below comes from the changed list alone.
+    assert "waits for your signature" in decision.awaiting_signature(call, ref, scope.verify(path, keys[1]))
     plan_entry["data"]["needs_signature"] = "1"
     monkeypatch.setattr(audit, "verified_entries", lambda text: entries)
-    ref = {"sha256": call["plan_sha256"], "rank": call["rank"]}
     assert decision.awaiting_signature(call, ref, scope.verify(path, keys[1])) is None
     # Another scope's record matches nothing either.
     other = signed(tmp_path, keys, targets=["juice-shop.lab.test", "other.lab.test"])
@@ -157,14 +213,20 @@ def test_records_of_one_plan_that_disagree_match_nothing(home, tmp_path, keys, c
     path = signed(tmp_path, keys)
     out = tmp_path / "calls.json"
     assert cli.main(["plan", "lab-001", "--scope", str(path), "--pub", str(keys[1]), "--calls-out", str(out), "--run-id", "r1"]) == 0
-    call = json.loads(out.read_text())[0]
+    call = with_hash(json.loads(out.read_text())[0])
     entries = audit.read("lab-001")
     first = next(e for e in entries if e["kind"] == decision.PLAN)
+    ref = {"sha256": call["plan_sha256"], "rank": call["rank"]}
+    # The control: an identical second record still matches, so the None below comes from the disagreement alone.
+    same = copy.deepcopy(first)
+    same["seq"] = first["seq"] + 100
+    monkeypatch.setattr(audit, "verified_entries", lambda text: [*entries, same])
+    assert "waits for your signature" in decision.awaiting_signature(call, ref, scope.verify(path, keys[1]))
     forged = copy.deepcopy(first)
     forged["seq"] = first["seq"] + 100
     forged["data"]["selected"] = "something else"
     monkeypatch.setattr(audit, "verified_entries", lambda text: [*entries, forged])
-    assert decision.awaiting_signature(call, {"sha256": call["plan_sha256"], "rank": call["rank"]}, scope.verify(path, keys[1])) is None
+    assert decision.awaiting_signature(call, ref, scope.verify(path, keys[1])) is None
 
 
 def test_awaiting_signature_reads_only_a_verified_chain(home, tmp_path, keys, monkeypatch):

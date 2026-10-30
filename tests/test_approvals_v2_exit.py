@@ -2,7 +2,9 @@
 
 1. An approval signed before a profile `memory` edit is refused.
 2. A standing approval stops covering an exploit profile once a memory or an
-   image edit lands after its plan record. No epoch profile exists before
+   image edit lands after its plan record: the planned call is refused at
+   claim, before the gate, so no run pauses for it, and the same call off
+   the plan finds no entry at the gate. No epoch profile exists before
    Phase 5, so the test drives a test-only exploit profile (tests/test_run.py
    `check_profile`); the real epoch profile gets the same test when it lands.
 3. A planned call whose recomputed `exec_sha256` differs from its candidate
@@ -28,7 +30,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import approval, audit, binding, cli, decision, profile, run, scope
+from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, profile, run, scope
 from test_decision import planned
 from test_run import CHECK, EXAMPLE, SCAN, check_profile, docker, home, verified  # noqa: F401 - fixtures
 
@@ -121,9 +123,36 @@ def test_exit_a_standing_approval_stops_covering_an_exploit_profile_once_an_edit
     assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, run_id="s2", plan_sha256=sha, rank=1), verified_scope, public)
-    assert refused.status == "refused" and refused.gate_refused
-    assert NEEDS_SIGNATURE in refused.reasons
+    # Refused at claim, before the gate, as plan bookkeeping: the operator's edit never reads as injection.
+    assert refused.status == "refused" and not refused.gate_refused
+    assert refused.failure_class == failure.POLICY
+    assert f"the call differs from plan {sha[:12]} rank 1 in exec_sha256" in refused.reasons[0] and "plan again" in refused.reasons[0]
+    assert json.loads(refused.record.read_text())["claim_refused"] is True
     assert len(docker.calls) == started
+    # The entry itself stopped covering the call: the same call off the plan reaches the gate, which finds no entry
+    # for the new hash.
+    off_plan = run.execute(dict(CHECK, run_id="s3"), verified_scope, public)
+    assert off_plan.status == "refused" and off_plan.gate_refused
+    assert NEEDS_SIGNATURE in off_plan.reasons
+    assert len(docker.calls) == started
+
+
+@needs_opa
+def test_drifted_standing_calls_never_pause_the_run(tmp_path, home, docker, check_profile, rootless_daemon):
+    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    verified_scope, _, public = standing_scope(tmp_path, signed_hash)
+    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    sha = "5" * 64
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified_scope), "chain_head": None, "candidates": [candidate]})
+    check_profile["memory"] = "2g"
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: verified_scope, verified_scope)
+    calls = [dict(CHECK, run_id="r1", plan_sha256=sha, rank=1) for _ in range(dispatch.PAUSE_AFTER_REFUSALS + 1)]
+    results = dispatch.execute_many(calls, verified_scope, public, workers=1)
+    assert results.paused is None
+    assert all(r.status == "refused" and not r.gate_refused and "plan again" in r.reasons[0] for r in results)
+    assert not [e for e in audit.read("lab-001") if e["kind"] == "injection_suspected"]
+    assert cred._refused_since_renewal() == 0
+    assert docker.calls == []
 
 
 # 3 ---------------------------------------------------------------------------------------------------------------------

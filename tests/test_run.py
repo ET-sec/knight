@@ -611,8 +611,14 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
     started = len(docker.calls)
     refused = run.execute(dict(CHECK, run_id="s2", plan_sha256=sha, rank=1), verified, public)
-    assert refused.status == "refused" and refused.gate_refused
-    assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in refused.reasons
+    # The claim's refusal, given before the gate, so no injection pause or run credential counts it.
+    assert refused.status == "refused" and not refused.gate_refused and refused.failure_class == "policy"
+    assert "in exec_sha256" in refused.reasons[0] and "plan again" in refused.reasons[0]
+    assert len(docker.calls) == started
+    # Off the plan, the same call reaches the gate, and the entry naming the old hash no longer covers it.
+    off_plan = run.execute(dict(CHECK, run_id="s3"), verified, public)
+    assert off_plan.status == "refused" and off_plan.gate_refused
+    assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in off_plan.reasons
     assert len(docker.calls) == started
 
 

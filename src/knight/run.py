@@ -874,6 +874,12 @@ def _execute(
         if ref is not None:
             # Set here and nowhere else; the claim below refuses a call its plan did not choose.
             call["planned"] = True
+            # What the call runs moved since its plan was made, or the plan predates the hash: the claim's own refusal,
+            # given before the gate, so the operator's profile edit never reads as injection.
+            drifted = decision.exec_drift(call, ref, verified_scope)
+            if drifted:
+                extra["claim_refused"] = True
+                return refuse([drifted], failure.POLICY)
             if "approval" not in call:
                 # A rank its recorded plan lists as waiting for a signature, checked against the audit chain:
                 # plan bookkeeping, refused before the gate like a claim, so it never reads as injection.
