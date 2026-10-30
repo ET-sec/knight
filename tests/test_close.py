@@ -540,3 +540,52 @@ def test_the_chain_takes_no_call_or_query_after_engagement_closed(two, keys, sta
     with pytest.raises(audit.AuditError, match=audit.closed_refusal(ENGAGEMENT, entry)):
         osint._query(lookup, call_id="b" * 32 if started else None, status="refused")
     assert audit.chain_path(ENGAGEMENT).read_bytes() == before
+
+
+def enrolled(tmp_path, keys):
+    """The lab scope with a passkey approver pinned and signed: the authenticator, and the verified scope."""
+    import shutil
+
+    from softauth import SoftAuthenticator
+
+    owner = SoftAuthenticator()
+    path = tmp_path / "enrolled.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", path)
+    scope.add_approver(path, owner.approver("laptop"))
+    scope.sign(path, keys[0], owner.signer())
+    return owner, scope.verify(path, keys[1])
+
+
+@pytest.mark.parametrize("lands", ["legal hold", "second halt"])
+def test_an_entry_that_lands_while_a_close_is_signed_refuses_it(home, tmp_path, keys, idle_daemons, lands):
+    # Failed before its fix: with the recheck under the chain's lock removed every close test passed,
+    # and an entry that refused nothing landed under an engagement_closed whose head was not the one its signature named.
+    owner, verified = enrolled(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    store = files_under(records.engagement_dir(ENGAGEMENT))
+    landed = []
+
+    def late(document, approvers, summary):
+        if lands == "legal hold":
+            landed.append(audit.append(ENGAGEMENT, "call", {"status": "refused", "run_id": "r2", "target": "192.0.2.10",
+                                                            "reasons": ["fixed"], "failure_class": "target_caused"}))
+        else:
+            audit.halt(ENGAGEMENT, "again", "operator")
+            landed.append(audit.read(ENGAGEMENT)[-1])
+        return owner.signer()(document, approvers, summary)
+
+    signing = audit.chain_path(ENGAGEMENT).read_bytes()
+    said = (f"a legal hold stands on engagement {ENGAGEMENT}" if lands == "legal hold" else
+            f"the audit chain of {ENGAGEMENT} moved while this close was signed")
+    with pytest.raises(audit.AuditError, match=said):
+        close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, passkey_signer=late)
+    after = audit.chain_path(ENGAGEMENT).read_bytes()
+    assert after.startswith(signing) and after.count(b"\n") == signing.count(b"\n") + 1
+    assert audit.CLOSED not in kinds(ENGAGEMENT) and files_under(records.engagement_dir(ENGAGEMENT)) == store
+    if lands == "second halt":
+        # Signed again over the head that now stands, the close goes through and records the head its signature names.
+        out = close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified,
+                          passkey_signer=owner.signer())
+        assert out.entry["data"]["head"] == json.loads(out.entry["data"]["statement"])["head"]
+        assert out.entry["data"]["head"]["seq"] == landed[0]["seq"]

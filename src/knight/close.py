@@ -5,7 +5,8 @@ open claim, no process holds the lease of one of its calls (reconcile.lease), no
 is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
 passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
 
-Under the chain's lock, where those checks are made again, `engagement_closed` is appended: a fact, so every plan
+Under the chain's lock, where those checks are made again and the head the statement names must still be the
+chain's head, `engagement_closed` is appended: a fact, so every plan
 made before it is stale. It records the head, the purge rows, and the shred status: `complete`, or `partial` with
 the span an `evidence_migrated` entry names, since plaintext written then may survive in copies (map 2.1, question
 14). Then the `closed/<engagement>` marker is written (audit.closed_path), and the rows of PURGES run in order. A
@@ -346,7 +347,14 @@ def close(
         refused = _refusal(engagement, locked, public_key)
         if refused:
             return refused
-        data["head"], data["shred"] = _head(locked), _shred(locked)
+        # The signed statement names the head read before signing; an entry that landed since, even one that refuses
+        # nothing, leaves that head stale, so the close is signed again over the head that stands.
+        head = _head(locked)
+        if head != seen:
+            return (f"the audit chain of {engagement} moved while this close was signed: its head is now entry "
+                    f"{head['seq'] if head else None}, and the statement names entry {seen['seq'] if seen else None}; "
+                    "run the close again")
+        data["shred"] = _shred(locked)
         return None
 
     entry = audit.append(engagement, audit.CLOSED, data, check=still)
