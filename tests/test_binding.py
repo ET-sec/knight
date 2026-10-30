@@ -20,8 +20,8 @@ HEX = re.compile(r"[0-9a-f]{64}")
 
 @pytest.fixture
 def root(tmp_path):
-    """A copy of the parts of the repository the hash reads: the catalog, the profiles and two build folders."""
-    for name in ("catalog", "profiles", "guard", "nmap", "zap"):
+    """A copy of the parts of the repository the hash reads: the catalog, the profiles and three build folders."""
+    for name in ("catalog", "profiles", "guard", "nmap", "zap", "osint"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
 
@@ -72,9 +72,14 @@ def test_the_members_name_what_runs_and_never_the_address(root):
     assert members["guard_image"].startswith("build:guard@")
     assert members["limits"]["max_output_mb"] == 64
     assert members["catalog"]["class"] == "scan" and members["catalog"]["single_port"] is True
+    # The projection holds these keys and no others: a key added to it has to get a row in EDITS below.
+    assert set(members["catalog"]) == CATALOG_KEYS
     # A many-port profile opens the whole address, which the gate approves later and the hash never holds.
     assert binding.members("scout", "nmap", None, {}, root=root)["network_mode"] == {"kind": "guarded", "port": None}
 
+
+# Every key of the catalog projection; each has a row in EDITS that moves the hash by editing it alone.
+CATALOG_KEYS = {"class", "status", "lanes", "isolation_min", "capabilities_allowed", "single_port", "never_auto", "profile_never_auto", "egress_port"}
 
 EDITS = {
     "profile_byte": lambda root, mp: append(root / "profiles" / "web" / "zap.baseline.yaml", "# a comment\n"),
@@ -91,7 +96,30 @@ EDITS = {
     "catalog_status": lambda root, mp: set_entry(root, "zap", "status", "deprecated"),
     "catalog_never_auto": lambda root, mp: set_entry(root, "zap", "never_auto", ["data_change"]),
     "catalog_capabilities_allowed": lambda root, mp: set_entry(root, "zap", "capabilities_allowed", ["NET_BIND_SERVICE"]),
+    "catalog_lanes": lambda root, mp: set_entry(root, "zap", "lanes", ["web", "scout"]),
+    "catalog_isolation_min": lambda root, mp: set_entry(root, "zap", "isolation_min", "gvisor"),
+    "catalog_single_port": lambda root, mp: set_entry(root, "zap", "single_port", []),
+    "catalog_profile_never_auto": lambda root, mp: set_entry(root, "zap", "profile_never_auto", {"baseline": ["data_change"]}),
 }
+
+
+def test_every_catalog_key_the_hash_holds_has_an_edit_that_moves_it():
+    # zap is no osint source, so egress_port has its own test on crtsh below.
+    assert {k.removeprefix("catalog_") for k in EDITS if k.startswith("catalog_")} | {"egress_port"} == CATALOG_KEYS
+
+
+def osint_port(root: Path, port: int) -> None:
+    path = root / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"]["crtsh"]["osint"]["egress_port"] = port
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+def test_an_osint_sources_egress_port_moves_the_hash(root):
+    before = binding.members("osint", "crtsh", None, {}, root=root)
+    assert set(before["catalog"]) == CATALOG_KEYS and before["catalog"]["egress_port"] == 443
+    osint_port(root, 8443)
+    assert binding.exec_sha256("osint", "crtsh", None, {}, root=root) != binding.digest(before)
 
 
 @pytest.mark.parametrize("edit", sorted(EDITS))
