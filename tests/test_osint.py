@@ -544,6 +544,33 @@ def test_a_private_destination_address_is_refused(signed, box):
     assert box.cmds == [] and box.guards == []
 
 
+def test_a_lookup_with_no_writer_card_is_refused_infra_fatal_before_its_start(signed, box, monkeypatch):
+    # Only knight run had this test. Passphrase custody makes no key inside a lookup, which never asks
+    # for one, so the lookup is refused before its start and its fetch; the refusal is a query entry, as every refused
+    # lookup is, with a class renewal never counts.
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(True, []))
+    home = records.home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    result = go(box, call(), verified(signed))
+    assert result.status == "refused" and result.failure_class == "infra_fatal"
+    assert "has no evidence key" in result.reasons[0] and "knight evidence migrate lab-001" in result.reasons[0]
+    assert box.cmds == [] and box.guards == []
+    assert [e["kind"] for e in audit.read("lab-001")] == [osint.QUERY]
+    (q,) = entries(osint.QUERY)
+    assert (q["status"], q["failure_class"], q["reasons"]) == ("refused", "infra_fatal", result.reasons)
+
+
+@needs_opa
+def test_a_lookup_the_gate_refuses_sets_a_legal_hold(signed, box):
+    # The legal hold tests shaped their own entries. A real gate refusal of a lookup, here for a
+    # destination in a private block, writes a query entry classed target_caused, and that entry sets the hold.
+    result = go(box, call(), verified(signed), address="10.0.0.5")
+    assert result.status == "refused" and result.failure_class == "target_caused" and result.gate_refused
+    (refused,) = [e for e in audit.entries("lab-001") if e["kind"] == osint.QUERY]
+    assert audit.legal_hold(audit.entries("lab-001"), signed[1]) == refused
+
+
 @needs_opa
 def test_a_public_suffix_is_never_a_subject(signed, box):
     result = go(box, call(kind="hostname", subject="co.uk"), verified(signed))
@@ -684,6 +711,8 @@ def test_a_raw_reply_is_sealed_to_the_public_key(signed, box, monkeypatch):
                                     mlkem768=mlkem.MLKEM768PrivateKey.from_seed_bytes((value * 2)[:64]))
         with pytest.raises(evidence.EvidenceError, match="does not open with this key"):
             evidence.open_(guess, blob, header, digest)
+    # The guess above holds both halves from one value; each half is checked on its own as well.
+    sealed.assert_card_opens_nothing("lab-001")
     assert osint.read_raw("lab-001", digest) == body
 
 

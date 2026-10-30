@@ -5,14 +5,18 @@ the engagement's first `knight run` would. A letter mode scope refuses file cust
 custody in knight.toml and makes the key with the test passphrase, as the operator would before the first run. `raw`, `text` and `body` open a run record or an OSINT facts record the
 way records.py does: the audit chain names the record, so the hash it is checked against is the chain's. `write`
 puts plaintext in a sealed file under the engagement's own key, as someone holding the writer card could: a record
-planted or changed after the call, for a test of what a reader does with one that opens.
+planted or changed after the call, for a test of what a reader does with one that opens. `assert_card_opens_nothing`
+checks that no value the writer card holds is, or opens as, either half of the private key.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric import x25519
 
 from knight import audit, evidence, keystore, paths, records
 
@@ -65,6 +69,35 @@ def _where(path: Path) -> tuple[str, str, str]:
 def _private(engagement: str) -> evidence.PrivateKey:
     with keystore.unwrapped(engagement, keystore.configured(keystore.passphrase_prompt())) as keys:
         return keys.private_key
+
+
+def assert_card_opens_nothing(engagement: str) -> None:
+    """No value the engagement's writer card holds is either half of its private key, and none opens an object sealed to
+    the X25519 half alone: each half is checked on its own, so a card that leaked one half fails here."""
+    card = keystore.writer_card(engagement)
+    values = [card.name_key, card.token_key, card.loot_key, card.x25519, card.mlkem768]
+    private = _private(engagement)
+    assert private.mlkem768 is not None
+    classical, seed = private.x25519.private_bytes_raw(), private.mlkem768.private_bytes_raw()
+    for value in values:
+        for half in (classical, seed, seed[:32], seed[32:]):
+            assert half not in value
+    raw_card = (records.keys_dir(engagement) / keystore.CARD).read_bytes()
+    for half in (classical, seed, seed[:32], seed[32:]):
+        assert half.hex().encode() not in raw_card
+    header = evidence.Header(engagement, records.EVIDENCE)
+    data = b"sealed to the X25519 half alone"
+    blob = evidence.seal(evidence.PublicKey(private.x25519.public_key()), header, data, suite=evidence.X25519)
+    digest = hashlib.sha256(data).hexdigest()
+    for value in values:
+        for start in range(0, len(value) - 31, 32):
+            guess = evidence.PrivateKey(x25519=x25519.X25519PrivateKey.from_private_bytes(value[start:start + 32]))
+            try:
+                evidence.open_(guess, blob, header, digest)
+            except evidence.EvidenceError:
+                continue
+            raise AssertionError(f"a value of the writer card of {engagement} opens what is sealed to its X25519 half")
+    assert evidence.open_(evidence.PrivateKey(private.x25519), blob, header, digest) == data
 
 
 def raw(path: Path) -> bytes:

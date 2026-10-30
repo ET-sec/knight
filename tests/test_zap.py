@@ -465,6 +465,10 @@ def test_an_out_of_scope_scan_is_refused_and_gives_no_findings(verified, home, d
     assert result.status == "refused" and any("not in scope" in r for r in result.reasons)
     assert not any("knight-zap:test" in c for c in docker.calls)
     assert findings.collect("lab-001") == []
+    # The legal hold tests shaped their own entries. The entry a real gate refusal writes sets a hold,
+    # so close is refused until a signed release lifts it.
+    (refused,) = [e for e in audit.entries("lab-001") if e["kind"] == "call"]
+    assert audit.legal_hold(audit.entries("lab-001"), verified[2]) == refused
 
 
 @needs_opa

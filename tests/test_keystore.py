@@ -16,6 +16,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 
 import conftest
+import sealed
 from knight import audit, decision, evidence, keystore, paths, records
 
 ENGAGEMENT = "keystore-unit-001"
@@ -77,6 +78,13 @@ def test_the_writer_card_holds_no_key_that_opens_evidence() -> None:
         assert evidence.open_(keys.private_key, blob, header, digest) == data
 
 
+def test_no_writer_card_value_is_either_half_of_the_private_key() -> None:
+    # The test above guessed both halves from one value, so a card value equal to the X25519 private
+    # key still failed the hybrid open and passed. Each half is checked on its own here, and against an X25519-only seal.
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    sealed.assert_card_opens_nothing(ENGAGEMENT)
+
+
 def test_a_planted_writer_card_is_refused() -> None:
     keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
     keystore.create(OTHER, keystore.FileCustody(), scope=SELF_OWNED)
@@ -134,10 +142,30 @@ def test_file_custody_is_refused_for_a_letter_mode_scope() -> None:
     assert keystore.writer_card(ENGAGEMENT) == card
 
 
-def test_core_dumps_are_off_while_a_root_is_unwrapped() -> None:
+def test_core_dumps_are_off_while_a_root_is_unwrapped(monkeypatch) -> None:
     keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
     with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
         assert resource.getrlimit(resource.RLIMIT_CORE) == (0, 0)
+    # The limit stays (0, 0) for the rest of the process once any test unwrapped a root, so the check
+    # above holds whatever this unwrap does. The calls are recorded instead: the limit is set before custody unwraps.
+    said: list[object] = []
+    real_unwrap = keystore.FileCustody.unwrap
+    monkeypatch.setattr(keystore.resource, "setrlimit", lambda which, limits: said.append((which, limits)))
+    monkeypatch.setattr(keystore.FileCustody, "unwrap", lambda self, *a: said.append("unwrap") or real_unwrap(self, *a))
+    with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
+        pass
+    assert said == [(resource.RLIMIT_CORE, (0, 0)), "unwrap"]
+    # A process that cannot switch them off unwraps nothing.
+    said.clear()
+
+    def refused(which, limits):
+        raise ValueError("not allowed")
+
+    monkeypatch.setattr(keystore.resource, "setrlimit", refused)
+    with pytest.raises(keystore.KeystoreError, match=r"core dumps could not be switched off \(not allowed\), so no root is unwrapped"):
+        with keystore.unwrapped(ENGAGEMENT, keystore.FileCustody()):
+            pass
+    assert said == []
 
 
 def test_passphrase_custody_wraps_with_argon2id_and_refuses_another_passphrase() -> None:

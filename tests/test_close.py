@@ -373,3 +373,81 @@ def test_close_names_the_plans_it_keeps_and_claims_no_complete_shred(two, keys, 
     assert f"kept: the plans in {plans}" in printed
     assert "shred complete for what Knight kept on this disk" not in printed
 
+
+
+def test_close_needs_the_signer_policy_of_the_scope(home, tmp_path, keys, idle_daemons, monkeypatch, capsys):
+    # With passkey approvers pinned, the key file alone shreds nothing, as for a hold release; no
+    # close test had a scope with approvers.
+    import shutil
+
+    from softauth import SoftAuthenticator
+
+    from knight import authenticator, passkey
+
+    owner = SoftAuthenticator()
+    path = tmp_path / "enrolled.yaml"
+    shutil.copy(ROOT / "examples" / "scope" / "lab.yaml", path)
+    scope.add_approver(path, owner.approver("laptop"))
+    scope.sign(path, keys[0], owner.signer())
+    verified = scope.verify(path, keys[1])
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+
+    def no_authenticator(method):
+        def sign(document, approvers, summary):
+            raise passkey.PasskeyError("no authenticator answered")
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    args = ["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])]
+    assert cli.main(args) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main([*args, "--no-passkey"]) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(audit.AuditError, match="needs a passkey signature from a listed approver to close an engagement"):
+        closed(ENGAGEMENT, keys, verified)
+    other = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(*other)
+    with pytest.raises(audit.AuditError, match="the private key does not match the operator's public key"):
+        close.close(ENGAGEMENT, verified["operator"], other[0], keys[1], verified_scope=verified, passkey_signer=owner.signer())
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
+    out = close.close(ENGAGEMENT, verified["operator"], keys[0], keys[1], verified_scope=verified, passkey_signer=owner.signer())
+    assert out.entry["data"]["signer"]["kind"] == passkey.WEBAUTHN and not records.engagement_dir(ENGAGEMENT).exists()
+
+
+def test_close_refuses_an_engagement_whose_records_were_never_sealed(home, tmp_path, keys, idle_daemons):
+    # No test reached this refusal. A chain naming plaintext records with no migration is refused with
+    # the command that seals them, and nothing changes.
+    import plaintext
+
+    verified = signed(tmp_path, keys)[1]
+    plaintext.call(ENGAGEMENT, "r1", "nmap", TARGET, NMAP)
+    halted(ENGAGEMENT)
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), plaintext.files()
+    with pytest.raises(audit.AuditError, match=f"run: knight evidence migrate {ENGAGEMENT}"):
+        closed(ENGAGEMENT, keys, verified)
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), plaintext.files()) == before
+
+
+@pytest.mark.parametrize("kind", ["keychain", "file"])
+def test_close_refuses_a_key_kept_under_a_custody_that_cannot_destroy_it(home, tmp_path, keys, idle_daemons, monkeypatch, kind):
+    # No test reached this refusal. A custody kind this version does not have, or one that cannot
+    # destroy its root, would let close claim a shred while the root survives.
+    verified = signed(tmp_path, keys)[1]
+    if kind == "file":
+        class Kept(keystore.FileCustody):
+            can_destroy = False
+
+        scanned(ENGAGEMENT, verified)
+        monkeypatch.setitem(close.CUSTODIES, "file", Kept)
+    else:
+        # A key entry from a build that had a keychain kind: this version has none, so it cannot destroy the root.
+        audit.append(ENGAGEMENT, keystore.KEY, {"custody": "keychain", "suite": 1, "fingerprint": "0" * 64})
+    halted(ENGAGEMENT)
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+    with pytest.raises(audit.AuditError, match=f"the evidence key of {ENGAGEMENT} is kept under '{kind}' custody, which cannot destroy it"):
+        closed(ENGAGEMENT, keys, verified)
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
+    assert (records.keys_dir(ENGAGEMENT) / keystore.WRAPPED).exists() == (kind == "file")
