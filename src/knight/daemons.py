@@ -68,7 +68,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from knight import confine, parse, passkey
+from knight import confine, parse, paths
 
 KNIGHT_RE = confine.NAME
 # Docker's own rule for a context name (docker/cli, cli/context/store/store.go).
@@ -178,8 +178,12 @@ def lanes_env() -> dict[str, str]:
 
 
 def config_path() -> Path:
-    """The operator's settings file, the same one passkey.py reads the setup mode from (docs/passkeys.md)."""
-    return passkey.home() / "knight.toml"
+    """The operator's settings file, the same one passkey.py reads the setup mode from (docs/passkeys.md).
+
+    A halt's sweep reads the docker context from it and never raises, so it takes the home as the kill switch does
+    (paths.py `home`, strict=False): the pinned folder whatever the environment names.
+    """
+    return paths.home(strict=False) / "knight.toml"
 
 
 def context_name(path: Path | None = None) -> str | None:

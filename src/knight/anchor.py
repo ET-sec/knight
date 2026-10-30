@@ -4,8 +4,10 @@ This is the read side. Knight reads the anchor and never writes it: the owner in
 typed by hand. The file pins the operator's public keys by fingerprint, the passkeys that may approve, the folder
 that holds Knight's state, the attestation roots, the hashes of data files and of the toolchain, and whether the
 owner's admin mode is on (`admin`, decision B10 of the 3B plan). `knight anchor show`, `knight anchor check` and
-`knight doctor` read it. The operator key is the one pin acted on so far: `check_key` refuses any other key wherever
-Knight signs or verifies with the operator's key (scope.py `_private_key` and `_public_key`).
+`knight doctor` read it. Two pins are acted on so far. `check_key` refuses any other key wherever Knight signs or
+verifies with the operator's key (scope.py `_private_key` and `_public_key`). The state folder is the Knight home:
+paths.py `home` refuses a home the environment names elsewhere, and `check_ledger` refuses a spent-approval ledger
+other than the pinned folder's (approval.py `Ledger`).
 
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
@@ -59,6 +61,8 @@ ROOT_UID = 0
 STOP_AT: Path | None = None
 # One operator key per host, and two while a key is being rotated.
 MAX_OPERATOR_KEYS = 2
+# The spent-approval ledger's name in the state folder; approval.py `default_ledger` names the same file.
+LEDGER = "approvals.db"
 # The COSE algorithm numbers passkey.py verifies: ES256, RS256, and EdDSA under its old and new number.
 # tests/test_anchor.py holds this to passkey.ALGORITHMS, which this module cannot import (it imports cryptography).
 ALGORITHMS = (-7, -257, -8, -19)
@@ -299,6 +303,29 @@ def check_key(public_key: Ed25519PublicKey) -> None:
     got = fingerprint(public_key)
     if got not in found.operator_keys:
         raise AnchorError(f"operator key {got} is not the key the anchor pins: {found.path} pins {', '.join(found.operator_keys)}")
+
+
+def same_path(a: Path, b: Path) -> bool:
+    """Whether `a` and `b` name one file or folder: the same file when both exist, else the same path once links are followed."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def check_ledger(path: Path) -> None:
+    """Refuse a spent-approval ledger other than LEDGER in the pinned state folder. With no anchor installed, any path passes.
+
+    approval.Ledger calls it before it creates anything, so `--ledger` on `knight check` and the run loop's ledger both
+    ask it. A ledger of an agent's own would be empty, and a nonce spent in the real one would pass there. An anchor
+    that is unsafe or not understood raises here too: no ledger opens until it is fixed.
+    """
+    found = load()
+    if found is None:
+        return
+    pinned = found.state / LEDGER
+    if not same_path(path, pinned):
+        raise AnchorError(f"the ledger {path} is not the ledger the anchor pins: {found.path} pins the state folder {found.state}, so the ledger is {pinned}")
 
 
 def fingerprint_file(path: Path) -> str:

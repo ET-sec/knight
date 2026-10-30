@@ -126,7 +126,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from knight import approval, failure, paths
+from knight import failure, paths
 from knight.anchor import AnchorError
 
 GENESIS = "0" * 64
@@ -169,8 +169,9 @@ def wait_lock(fd: int, operation: int, seconds: float, what: str) -> None:
         pause = min(pause * 2, 0.05)
 
 
-def _home() -> Path:
-    return approval.default_ledger().parent
+def _home(strict: bool = True) -> Path:
+    """The Knight home the chains and halt files live in. The kill switch alone reads it with strict=False (paths.py `home`)."""
+    return paths.home(strict=strict)
 
 
 def _safe(name: str) -> str:
@@ -179,14 +180,14 @@ def _safe(name: str) -> str:
     return name
 
 
-def _one_case(name: str) -> str:
+def _one_case(name: str, strict: bool = True) -> str:
     """Refuse an engagement ID that differs from an existing one only by case.
 
     On macOS and Windows the two IDs would share one chain file and one halt
     file, so one engagement could write into the other's record.
     """
     for folder, suffix in (("audit", ".jsonl"), ("halt", ".json")):
-        place = _home() / folder
+        place = _home(strict) / folder
         if not place.is_dir():
             continue
         for entry in place.iterdir():
@@ -196,8 +197,8 @@ def _one_case(name: str) -> str:
     return name
 
 
-def chain_path(engagement: str) -> Path:
-    return _home() / "audit" / f"{_one_case(_safe(engagement))}.jsonl"
+def chain_path(engagement: str, strict: bool = True) -> Path:
+    return _home(strict) / "audit" / f"{_one_case(_safe(engagement), strict)}.jsonl"
 
 
 def _digest(entry: dict[str, Any]) -> str:
@@ -300,9 +301,11 @@ def append(
     chained onto an edit, a missing line or a line cut short.
     `follow_broken_tail` is for the halt alone: it writes on top of a last line
     that parses as an entry but does not verify, so the halt is recorded where
-    it can be, and still refuses a torn last line (LIMITATIONS.md).
+    it can be, and still refuses a torn last line (LIMITATIONS.md). It also
+    finds the chain as the kill switch does, in the pinned state folder whatever
+    the environment names (paths.py `home`, strict=False).
     """
-    path = chain_path(engagement)
+    path = chain_path(engagement, strict=not follow_broken_tail)
     paths.private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "r+", encoding="utf-8") as fh:
@@ -388,14 +391,14 @@ def verified_entries(text: str) -> list[dict[str, Any]]:
     return entries
 
 
-def read_text(engagement: str, errors: str = "strict") -> str | None:
+def read_text(engagement: str, errors: str = "strict", strict: bool = True) -> str | None:
     """The chain's text, read under a shared lock so a write in progress is never seen half done. None if there is no chain.
 
     `errors` is how bytes that are not UTF-8 are decoded; a halt reads with "replace", so such a byte breaks the
-    chain's verification instead of the halt.
+    chain's verification instead of the halt. A sweep reads with strict=False, so it finds the chain as the halt does.
     """
     try:
-        fd = os.open(chain_path(engagement), os.O_RDONLY)
+        fd = os.open(chain_path(engagement, strict), os.O_RDONLY)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, "r", encoding="utf-8", errors=errors) as fh:
@@ -426,8 +429,8 @@ def read(engagement: str) -> list[dict[str, Any]]:
 # --- runtime halt ------------------------------------------------------------
 
 
-def halt_path(engagement: str) -> Path:
-    return _home() / "halt" / f"{_one_case(_safe(engagement))}.json"
+def halt_path(engagement: str, strict: bool = True) -> Path:
+    return _home(strict) / "halt" / f"{_one_case(_safe(engagement), strict)}.json"
 
 
 def halted(engagement: str) -> bool:
@@ -512,7 +515,7 @@ def _sweep_entries(engagement: str) -> tuple[list[dict[str, Any]], str | None]:
     are not UTF-8, a line nested past Python's recursion limit and a value of the wrong type all count as broken.
     """
     try:
-        text = read_text(engagement, errors="replace")
+        text = read_text(engagement, errors="replace", strict=False)
     except (AuditError, OSError, ValueError) as exc:
         return [], str(exc)
     if text is None:
@@ -789,7 +792,9 @@ def halt(engagement: str, reason: str, by: str) -> dict[str, Any]:
     written. A halt file that cannot be written (a full disk) never stops the sweep; the halt is then incomplete,
     since nothing refuses new calls.
     """
-    path = halt_path(engagement)
+    # The pinned state folder whatever the environment names, and the named one when the anchor cannot be trusted:
+    # the halt never waits on the anchor (paths.py `home`, strict=False).
+    path = halt_path(engagement, strict=False)
     doc = {"engagement": engagement, "halted": True, "reason": reason, "by": by, "time": _now()}
     unwritten = None
     try:

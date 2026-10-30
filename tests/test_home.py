@@ -31,7 +31,7 @@ def test_every_folder_knight_keeps_comes_from_the_one_home(tmp_path, monkeypatch
     # them reads the variable itself.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "environment"))
     # raising=False lets this run on a tree with no paths.home, where it fails on the first resolver instead.
-    monkeypatch.setattr(paths, "home", lambda: tmp_path / "one", raising=False)
+    monkeypatch.setattr(paths, "home", lambda strict=True: tmp_path / "one", raising=False)
     one = tmp_path / "one"
     assert passkey.home() == one
     assert approval.default_ledger() == one / "approvals.db"

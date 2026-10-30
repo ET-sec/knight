@@ -15,7 +15,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import anchorfix
-from knight import anchor, approval, audit, cli, doctor, passkey, paths, scope
+from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -285,13 +285,16 @@ def test_anchor_show_and_check_with_no_anchor_exit_1(tmp_path, monkeypatch, caps
 
 
 def test_anchor_check_compares_the_state_folder_with_this_machine(tmp_path, monkeypatch, capsys):
-    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
+    pinned = paths.home()
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(pinned))
     assert cli.main(["anchor", "check"]) == 0
     assert "state" in capsys.readouterr().out
+    # Since step 3B/5 a home other than the pinned folder is refused by every command but halt and doctor, so the
+    # command refuses it before it compares, and the refusal names both folders.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
-    assert cli.main(["anchor", "check"]) == 1
-    out = capsys.readouterr().out
-    assert str(tmp_path / "elsewhere") in out and "differs" in out
+    assert cli.main(["anchor", "check"]) == 2
+    err = capsys.readouterr().err
+    assert str(tmp_path / "elsewhere") in err and str(pinned) in err and "not the state folder the anchor pins" in err
 
 
 def test_an_unsafe_anchor_is_refused_on_the_command_line(tmp_path, monkeypatch, capsys):
@@ -804,3 +807,137 @@ def test_only_the_choke_point_loads_an_operator_key():
                         found.append(f"{path.name}:{fn.name}:{node.attr}")
     assert found == ["anchor.py:fingerprint_file:load_pem_public_key", "scope.py:_private_key:load_pem_private_key",
                      "scope.py:_public_key:load_pem_public_key"]
+
+
+# --- the state folder and the ledger are the pinned ones (step 3B/5) --------------------------------------------
+#
+# The anchor pins the folder that holds Knight's state. Every folder Knight keeps comes from paths.home (step 3B/1),
+# so a KNIGHT_HOME or a HOME that names another folder is refused there, and a ledger outside the pinned folder is
+# refused where it is opened. The kill switch never depends on the anchor: a halt writes to the pinned folder
+# whatever the environment says, and to the environment's folder when the anchor itself is unsafe. Each test below
+# marked as failing before step 3B/5 did so because every folder followed the environment, whatever the anchor
+# pinned, and any ledger path opened.
+
+ENGAGEMENT = "eng-anchored-home"
+
+
+def _pin_state(tmp_path, monkeypatch, state):
+    """Install a stand-in anchor that pins `state` as the folder that holds Knight's state."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return anchorfix.install(tmp_path, monkeypatch, anchorfix.text(state))
+
+
+def test_relocated_knight_home_is_refused_above_recon(tmp_path, monkeypatch):
+    # 07's MODE-04 and T-107: an agent that names a fresh home gets an empty chain and ledger, so a spent nonce
+    # would replay there. With the home pinned, the chain refuses the write and names both folders.
+    pinned, elsewhere = tmp_path / "pinned", tmp_path / "elsewhere"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(elsewhere))
+    with pytest.raises(anchor.AnchorError, match=re.escape(str(elsewhere))) as exc:
+        audit.append(ENGAGEMENT, "call", {"n": 0})
+    assert str(pinned) in str(exc.value)
+    for resolve in (paths.home, approval.default_ledger, passkey.home, lambda: audit.chain_path(ENGAGEMENT)):
+        with pytest.raises(anchor.AnchorError, match="not the state folder the anchor pins"):
+            resolve()
+    assert not elsewhere.exists()
+
+
+def test_a_home_from_the_user_folder_is_held_to_the_pin_too(tmp_path, monkeypatch):
+    # With KNIGHT_HOME unset the home is ~/.knight, so a changed HOME is a relocated home as well.
+    _pin_state(tmp_path, monkeypatch, tmp_path / "pinned")
+    monkeypatch.delenv("KNIGHT_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    with pytest.raises(anchor.AnchorError, match=re.escape(str(tmp_path / "user" / ".knight"))):
+        paths.home()
+
+
+def test_the_pinned_folder_named_through_a_link_is_the_pinned_folder(tmp_path, monkeypatch):
+    # A pin, true before and after: the same folder by another name is not a relocation.
+    pinned = tmp_path / "pinned"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    (tmp_path / "linked").symlink_to(pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "linked"))
+    entry = audit.append(ENGAGEMENT, "call", {"n": 0})
+    assert entry["seq"] == 0 and (pinned / "audit" / f"{ENGAGEMENT}.jsonl").exists()
+
+
+def test_a_ledger_outside_the_pinned_state_is_refused(tmp_path, monkeypatch):
+    # --ledger names the spent-approval ledger on `knight check` and in the run loop; both open it through Ledger.
+    pinned = tmp_path / "pinned"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(pinned))
+    other = tmp_path / "other" / "approvals.db"
+    with pytest.raises(anchor.AnchorError, match=re.escape(str(other))) as exc:
+        approval.Ledger(other)
+    assert str(pinned / "approvals.db") in str(exc.value)
+    assert not other.parent.exists()
+    with pytest.raises(anchor.AnchorError, match="not the ledger the anchor pins"):
+        approval.Ledger(pinned / "spent.db")
+    approval.Ledger(pinned / "approvals.db").close()
+
+
+def test_an_unsafe_anchor_opens_no_ledger(tmp_path, monkeypatch):
+    # Fails closed, as the key pin does: nothing is spent until the anchor is fixed.
+    pinned = tmp_path / "pinned"
+    _pin_state(tmp_path, monkeypatch, pinned).chmod(0o666)
+    with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
+        approval.Ledger(pinned / "approvals.db")
+
+
+def test_halt_still_lands_in_the_pinned_state_when_the_environment_names_another_home(tmp_path, monkeypatch, idle_daemons, capsys):
+    # The kill switch answers with the pinned folder: the halt file and the halt entry land where every other
+    # command reads them, never in the folder an agent named.
+    pinned, elsewhere = tmp_path / "pinned", tmp_path / "elsewhere"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(elsewhere))
+    assert cli.main(["halt", ENGAGEMENT, "--reason", "drill"]) == 0, capsys.readouterr().err
+    assert (pinned / "halt" / f"{ENGAGEMENT}.json").exists()
+    chain = (pinned / "audit" / f"{ENGAGEMENT}.jsonl").read_text(encoding="utf-8")
+    assert '"kind": "halt"' in chain
+    assert not elsewhere.exists()
+    monkeypatch.setenv("KNIGHT_HOME", str(pinned))
+    assert audit.halted(ENGAGEMENT)
+
+
+def test_the_docker_config_is_read_from_the_pinned_home_whatever_the_environment_says(tmp_path, monkeypatch):
+    # The halt's sweep reads the docker context from this file and never raises, so it follows the pinned home.
+    pinned = tmp_path / "pinned"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
+    assert daemons.config_path() == pinned / "knight.toml"
+
+
+def test_halt_works_when_the_anchor_is_unsafe(tmp_path, monkeypatch, idle_daemons, capsys):
+    # A pin, true before and after: an anchor anyone can write pins nothing, and the halt goes to the environment's
+    # folder instead of failing, so the kill switch never waits on the anchor being fixed.
+    home = paths.home()
+    _pin_state(tmp_path, monkeypatch, tmp_path / "pinned").chmod(0o666)
+    assert cli.main(["halt", ENGAGEMENT, "--reason", "drill"]) == 0, capsys.readouterr().err
+    assert (home / "halt" / f"{ENGAGEMENT}.json").exists()
+    assert '"kind": "halt"' in (home / "audit" / f"{ENGAGEMENT}.jsonl").read_text(encoding="utf-8")
+
+
+def test_doctor_state_row_fails_when_the_home_is_not_the_pinned_one(tmp_path, monkeypatch):
+    pinned, elsewhere = tmp_path / "pinned", tmp_path / "elsewhere"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(pinned))
+    assert doctor.state_dir().status == doctor.OK
+    monkeypatch.setenv("KNIGHT_HOME", str(elsewhere))
+    row = doctor.state_dir()
+    assert row.status == doctor.FAIL and str(pinned) in row.detail and str(elsewhere) in row.detail
+
+
+def test_doctor_shows_every_row_when_the_home_is_not_the_pinned_one(tmp_path, monkeypatch):
+    # doctor runs whatever the edition and the anchor say, to show what is wrong: a row that reads the home and is
+    # refused fails with the reason, and the rows after it still run.
+    pinned, elsewhere = tmp_path / "pinned", tmp_path / "elsewhere"
+    _pin_state(tmp_path, monkeypatch, pinned)
+    monkeypatch.setenv("KNIGHT_HOME", str(elsewhere))
+    for _, _, name in doctor.ROWS:
+        if name != "state_dir":
+            monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
+    monkeypatch.setattr(doctor, "disk_encryption", lambda: doctor.Check("disk encryption", doctor.OK, str(paths.home())))
+    rows = {c.name: c for c in doctor.run_all()}
+    assert len(rows) == len(doctor.ROWS)
+    for name in ("state", "disk encryption"):
+        assert rows[name].status == doctor.FAIL and str(pinned) in rows[name].detail and str(elsewhere) in rows[name].detail

@@ -289,8 +289,11 @@ def _private(path: Path) -> bool:
 
 
 def state_dir() -> Check:
-    """Knight's state (spent approvals today) must be readable by its owner only."""
-    ledger = approval.default_ledger()
+    """Knight's state (spent approvals today) must be readable by its owner only, and be the folder the anchor pins when one is installed."""
+    try:
+        ledger = approval.default_ledger()
+    except anchor_file.AnchorError as exc:
+        return Check("state", FAIL, str(exc))
     home = ledger.parent
     if not home.exists():
         return Check("state", OK, f"{home} will be created owner-only on first use")
@@ -553,7 +556,12 @@ def run_all(key: Path | None = None, role: str = "all") -> list[Check]:
             checks.append(Check(name, SKIP, f"not checked: this session runs the {role} role"))
             continue
         row: Callable[[], Check] = getattr(module, function)
-        checks.append(row())
+        try:
+            checks.append(row())
+        except anchor_file.AnchorError as exc:
+            # A row that reads the Knight home fails when the anchor refuses it (a home it does not pin, or an anchor
+            # that cannot be trusted), and the rows after it still run, so doctor shows what is wrong.
+            checks.append(Check(name, FAIL, str(exc)))
     if key is not None:
         checks.append(signing_key(key))
     return checks

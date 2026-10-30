@@ -3,7 +3,9 @@
 `home` is the one place that reads KNIGHT_HOME: every module takes the home
 from it, directly or through `passkey.home` and `approval.default_ledger`, and
 `scripts/check_repo.py` `check_home_reads` refuses a read in any other module
-under src/knight.
+under src/knight. With the root-owned anchor installed (anchor.py), the home
+is the state folder it pins: `home` refuses another, and only the kill switch
+asks it not to (`strict=False`).
 
 Engagement and run ids become folder and file names, so every module that
 reads or writes by id checks it with `safe_id`: letters, digits, dot, dash
@@ -20,14 +22,35 @@ import sys
 import tempfile
 from pathlib import Path
 
+from knight import anchor
+
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 # macOS's fcntl command that asks the drive to write out its cache; Python's fcntl module names it only on macOS.
 F_FULLFSYNC = 51
 
 
-def home() -> Path:
-    """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none."""
-    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+def home(strict: bool = True) -> Path:
+    """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none, held to the state folder the root-owned anchor pins when one is installed.
+
+    Strict, the default, it raises AnchorError when the environment names another folder, naming both, and when the
+    anchor is unsafe or not understood, so nothing reads or writes state in a folder an agent chose. The kill switch
+    alone asks with `strict=False` (audit.py `halt` and its sweep, daemons.py `config_path`): it gets the pinned
+    folder when the environment names another, and the named folder when the anchor cannot be trusted, so a halt
+    never waits on the anchor and never raises because of it.
+    """
+    named = Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+    try:
+        found = anchor.load()
+    except anchor.AnchorError:
+        if strict:
+            raise
+        return named
+    if found is None or anchor.same_path(named, found.state):
+        return named
+    if strict:
+        raise anchor.AnchorError(f"the Knight home {named} is not the state folder the anchor pins: {found.path} pins {found.state}; "
+                                 f"set KNIGHT_HOME to {found.state}")
+    return found.state
 
 
 def safe_id(value: str) -> bool:

@@ -48,7 +48,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 
-from knight import passkey, paths
+from knight import anchor, passkey, paths
 from knight.scope import PasskeySigner, _private_key, _public_key
 
 # Fields copied from the call and checked against it again on verify.
@@ -216,6 +216,8 @@ class Ledger:
     """
 
     def __init__(self, path: Path) -> None:
+        # Asked before anything is created: with an anchor installed, only the pinned state folder's ledger opens.
+        anchor.check_ledger(path)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         path.touch(mode=0o600, exist_ok=True)
         # Wait for another writer instead of failing at once when runs overlap.
