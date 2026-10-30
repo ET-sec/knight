@@ -1032,9 +1032,10 @@ def test_a_profile_parser_typo_costs_no_tool_run(verified, home, tmp_path, monke
     # the name. profile.validate now checks it against the registry, and the call is refused before any container.
     data = dict(profile.load("scout", "nmap").data, parser="nmap_xlm_v1")
     root = _write(tmp_path, data)
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, r=None, catalog_profile=None: real_load(lane, tool, root, catalog_profile))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    real_read = profile.read
+    # The run loop reads the profile through profile.read (the bytes exec_sha256 covers), so that is the read redirected.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, r=None, catalog_profile=None: real_read(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -1625,7 +1626,7 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     # fails as the harness's and nothing that counts refusals counts it.
     real = parsers.REGISTRY["nmap_xml_v1"]
     monkeypatch.setitem(parsers.REGISTRY, "nmap_xml_v1", dataclasses.replace(real, function=lambda data: [{**r, "banner": "nginx"} for r in real.function(data)]))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -1641,7 +1642,7 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
 def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, status):
     # The record names the parser that read the output, a call whose parse failed included; the chain entry covers it
     # through the record's hash and carries no key of its own for it.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers["nmap.service_scan"] = lambda r: output
     result = run.execute(dict(SCAN), verified[0], verified[2])
@@ -3552,7 +3553,7 @@ def never_refused(target: str, kind: str) -> str:
 def allow_every_call(monkeypatch) -> None:
     """The gate refuses the never-connect list too (policy/gate_internal_test.rego); stubbed to allow, the harness's
     own refusal is shown to stand without it."""
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
 
 
 @pytest.mark.parametrize("target", ["169.254.169.254", "169.254.1.1"])
