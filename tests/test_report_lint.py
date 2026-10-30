@@ -542,3 +542,83 @@ def test_lint_with_another_notes_file_or_scope_names_it(home, tmp_path, keys, si
     other.write_text(yaml.safe_dump(doc))
     scope.sign(other, keys[0])
     assert "the scope given is not the one the report was rendered with: its SHA-256 differs" in lint(kept, (other, pub))
+
+
+def edited_full(signed, change) -> tuple[Path, list[str]]:
+    """The lab's full tier with `change` applied to its lines, recorded so the chain vouches for the edited bytes."""
+    lab()
+    full, _clean = models(signed)
+    lines = lines_of(report().render(full, "full"))
+    change(lines)
+    return recorded(full, "full", "\n".join(lines).encode("utf-8")), lines
+
+
+def index_row(lines: list[str], cid: str) -> tuple[int, list[str]]:
+    n = next(i for i, line in enumerate(lines) if line.startswith(f"| {cid} |"))
+    return n, lines[n].split(" | ")
+
+
+def test_a_claim_naming_a_wrong_entry_hash_fails(home, signed):
+    held: dict[str, str] = {}
+
+    def change(lines):
+        n, cells = index_row(lines, "c1")
+        held["seq"] = cells[2].split("\\,")[0]
+        first = re.search(r"`([0-9a-f]{64})`", cells[3])
+        held["hash"] = first.group(1)
+        cells[3] = cells[3].replace(first.group(1), "0" * 64, 1)
+        lines[n] = " | ".join(cells)
+
+    kept, _lines = edited_full(signed, change)
+    assert f"claim c1 names audit entry {held['seq']} with a hash the chain does not hold there" in lint(kept, signed)
+
+
+def test_a_claim_naming_an_unrelated_sha256_fails(home, signed):
+    unrelated = "ab" * 32
+
+    def change(lines):
+        n, cells = index_row(lines, "c1")
+        cells[4] = f"`{unrelated}` |"
+        lines[n] = " | ".join(cells)
+
+    kept, _lines = edited_full(signed, change)
+    assert f"claim c1 names SHA-256 {unrelated}, which no entry it rests on holds" in lint(kept, signed)
+
+
+def test_a_marker_the_index_does_not_list_fails(home, signed):
+    held: dict[str, int] = {}
+
+    def change(lines):
+        n, _cells = index_row(lines, "c2")
+        del lines[n]
+        held["line"] = next(i for i, line in enumerate(lines) if line.endswith(" <!--claim:c2-->")) + 1
+
+    kept, _lines = edited_full(signed, change)
+    assert f"line {held['line']}: claim c2 is not in the evidence index" in lint(kept, signed)
+
+
+def test_a_header_naming_another_engagement_fails(home, signed):
+    def change(lines):
+        assert f"`{ENGAGEMENT}`" in lines[0]
+        lines[0] = lines[0].replace(f"`{ENGAGEMENT}`", "`lab-002`")
+
+    kept, _lines = edited_full(signed, change)
+    assert f"the header names another engagement than {ENGAGEMENT}" in lint(kept, signed)
+
+
+def test_a_report_rendered_with_another_by_design_table_fails(home, signed, monkeypatch):
+    lab()
+    full, _clean = models(signed)
+    r = report()
+    raw = r.render(full, "full")
+    with monkeypatch.context() as m:
+        m.setattr(r, "BY_DESIGN_SHA256", "0" * 64)
+        kept = recorded(full, "full", raw)
+    assert "the report was rendered with another table of what Knight does not test by design than this version holds" in lint(kept, signed)
+
+
+def test_a_report_missing_its_last_lines_fails_the_line_count(home, signed):
+    kept, _lines = edited_full(signed, lambda lines: lines.__delitem__(slice(-3, None)))
+    problems = lint(kept, signed)
+    assert [p for p in problems if re.fullmatch(r"the report holds ([0-9]+) lines outside the tester's prose, and rendered again at audit chain entry [0-9]+ it holds ([0-9]+)", p)
+            and int(p.split(" holds ")[1].split()[0]) + 3 == int(p.rsplit(" holds ", 1)[1])], problems
