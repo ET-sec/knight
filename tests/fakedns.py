@@ -5,12 +5,15 @@ real keys, and route Knight's DNS over HTTPS requests to `Resolver.fetch`.
 Each resolver can rewrite answers through `tamper`, to play a resolver that
 lies, strips signatures or disagrees with the others. `World` puts two
 resolvers, some web pages and a clock over that hierarchy, for the prover's
-tests and for target name lookups.
+tests and for target name lookups. `reverse_zones` builds the chain of
+reverse DNS zones (`arpa.` down to an address's /24 or /48) that a World
+delegates from the root.
 """
 
 from __future__ import annotations
 
 import base64
+import copy
 import ipaddress
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -70,6 +73,14 @@ class Zone:
         self.add(origin, "NS", f"ns.{host}" if host else "ns.")
         self.sigs: dict[tuple[dns.name.Name, int], dns.rrset.RRset] = {}
         self.denials: dict[dns.name.Name, list[dns.rrset.RRset]] = {}
+
+    def clone(self) -> Zone:
+        """The same zone, keys included, with records of its own, for a second resolver's hierarchy."""
+        twin = copy.copy(self)
+        twin.records = dict(self.records)
+        twin.delegations = set(self.delegations)
+        twin.sigs, twin.denials = {}, {}
+        return twin
 
     def add(self, name: str, rdtype: str, *texts: str) -> None:
         owner = N(name)
@@ -313,13 +324,27 @@ def standard(owner_signed: bool = True, tld_nsec3: bool = False, tld_opt_out: bo
     return h
 
 
+def reverse_zones(network: str, signed: bool = True) -> tuple[Zone, ...]:
+    """`arpa.`, `in-addr.arpa.` or `ip6.arpa.`, and the reverse zone of the /24 (IPv4) or /48 (IPv6) holding `network`.
+
+    The chain is signed down to the last zone, which `signed` decides. Pass them, in this order, as a World's
+    `extra_zones`; each is delegated from the zone above it.
+    """
+    net = ipaddress.ip_network(network, strict=False)
+    parent, step = (24, 8) if net.version == 4 else (48, 4)
+    labels = net.supernet(new_prefix=parent).network_address.reverse_pointer.split(".")
+    last = ".".join(labels[(net.max_prefixlen - parent) // step:]) + "."
+    return (Zone("arpa."), Zone("in-addr.arpa." if net.version == 4 else "ip6.arpa."), Zone(last, signed=signed))
+
+
 class World:
     """A fake internet: a signed hierarchy, two resolvers and some web pages, with a clock tests can move."""
 
     def __init__(self, records: dict[str, list[str]] | None = None, pages=None, tampers=(None, None), extra_zones=(), second: dict[str, list[str]] | None = None) -> None:
         """`second`, when given, is what the second resolver sees instead: a resolver with other, validly signed data."""
         self.h = self._hierarchy(extra_zones)
-        self.h2 = self._hierarchy(extra_zones) if second is not None else self.h
+        # A second resolver's view gets zones of its own, so what it is told to publish never reaches the first.
+        self.h2 = self._hierarchy([z.clone() for z in extra_zones]) if second is not None else self.h
         self.records = records or {}
         self.second = second
         self.clock = [NOW]
@@ -329,10 +354,16 @@ class World:
 
     @staticmethod
     def _hierarchy(extra_zones) -> Hierarchy:
+        """The standard hierarchy plus `extra_zones`, each delegated from the deepest zone already above it.
+
+        `lab.test.` hangs from `test.`, and a reverse chain from the root: `arpa.`, then `in-addr.arpa.`, then the
+        address's own reverse zone, given parent first.
+        """
         h = standard()
         for zone in extra_zones:
+            parent = h.holding(zone.origin.parent())
             h.add(zone)
-            h.zones[N("test.")].delegate(zone)
+            parent.delegate(zone)
         return h
 
     def publish(self) -> None:

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
@@ -584,7 +585,19 @@ def _authorize_record(args: argparse.Namespace) -> int:
     print(f"authorization summary SHA-256: {authorize.summary_sha256(sc)}")
     for entry in sc.get("targets") or []:
         if authorize.is_address(entry):
-            print(f"\n{t(entry)}: an address has no DNS record to check. For a private, loopback, link local or carrier shared range, attest it under authorization.attested. A public range needs proof tied to its addresses; an attestation of it, which Knight looks up over RDAP, is kept as supporting evidence only.")
+            net = ipaddress.ip_network(authorize._canonical(entry), strict=False)
+            names = authorize.reverse_names(entry)
+            if authorize._attest_only(net):
+                print(f"\n{t(entry)}: a private, loopback, link local or carrier shared range has no DNS record to check; attest it under authorization.attested.")
+            elif authorize._translated(net):
+                print(f"\n{t(entry)}: carries or translates other addresses (IPv4-mapped, 6to4, Teredo or NAT64), which letter mode refuses; list the range of the host behind it.")
+            elif not names:
+                print(f"\n{t(entry)}: wider than /{authorize.REVERSE_PARENT[net.version]}, the widest range one reverse DNS zone record proves; list the client's blocks one by one.")
+            else:
+                print(f"\n{t(entry)}: the owner publishes this TXT record in the reverse DNS zone (at the first name, or at the second for the whole zone). An attestation of a public range is kept as supporting evidence only.")
+                for name in names:
+                    print(f"  name:  {authorize.record_name(token, name)}")
+                print(f"  value: {value}")
         elif authorize._canonical(entry) in well_known:
             print(f"\n{t(entry)}: the owner serves this one line at https://{t(authorize._canonical(entry))}/.well-known/knight-authorization.txt")
             print(f"  {value}")
@@ -593,7 +606,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
     if auth.get("mode") == "letter":
-        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs proof tied to it, a record in its reverse DNS zone or this record served from it.")
+        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs this record in its reverse DNS zone, at _<token>._knight-authorization.<reverse name> for the address or its /24 (IPv4) or /48 (IPv6).")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")

@@ -20,6 +20,14 @@ way only the owner can:
 - **A file on one host.** For a host listed under `authorization.well_known`,
   the same value at `https://<host>/.well-known/knight-authorization.txt`,
   over HTTPS with a valid certificate. It covers that host only.
+- **A record in the reverse DNS zone, for a public address.** The same
+  record at `_<token>._knight-authorization.<reverse name>`, where the
+  reverse name is the address's own (for 203.0.113.5, `5.` before
+  `113.0.203.in-addr.arpa`) or that of the /24 for IPv4 or the /48 for IPv6 holding it, never wider
+  (`reverse_names`). Whoever holds the reverse zone holds the address, so
+  the proof is `bound` to the address and opens any call to it. It is read
+  as the DNS record is, through every resolver with DNSSEC validated, and an
+  alias on the way (RFC 2317 classless delegation) refuses it.
 - **An attestation, for a private address.** A private, loopback, link
   local or carrier shared range has no registry owner, so the operator's
   attestation stands alone for it, marked `attested`; `verified` stays for
@@ -32,7 +40,11 @@ A name proves nothing about the address it points to, so in `letter` mode
 the address Knight connects to (the lowest address every resolver returned
 for the name) needs its owner's proof too (`authorization.address_proofs`),
 or the gate refuses the call: an attested range for a private address, and
-proof tied to the address for a public one.
+the reverse zone record for a public one. A public address or range named
+as a target is proven by its reverse zone record the same way. An address
+proof is remembered under the scope's summary hash and `address:<address>`,
+so the run credential's recheck asks again for it as for any entry, and a
+deleted record stops the run.
 
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
@@ -171,6 +183,11 @@ PUBLIC_PROOF = "a public address needs proof tied to it"
 # gate's own list (NAT64, the local NAT64 prefix, 6to4, Teredo, IPv4-compatible) and IPv4-mapped. Letter mode refuses
 # them as ranges and as addresses, but for `::` and `::1`, which carry nothing (_translated).
 TRANSLATED = (*addresses.CARRYING, addresses.MAPPED)
+# The widest network one reverse DNS zone record proves: the /24 (IPv4) or /48 (IPv6) zone an address sits in.
+REVERSE_PARENT = {4: 24, 6: 48}
+# Prover memory and audit entries key an address's own proof as `address:<address>`, apart from a scope entry.
+ADDRESS_KEY = "address:"
+REVERSE_CHECKED = "Knight checked the reverse zone: "
 # No lookup request for a target name off the lab starts after this many seconds, the list scan's old timeout; a
 # request already sent still ends within doh.DEADLINE_SECONDS.
 RESOLVE_SECONDS = 60
@@ -273,6 +290,24 @@ def is_address(entry: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def reverse_names(entry: str) -> list[str]:
+    """The reverse DNS names whose record proves `entry`, the most specific first. Empty when it is wider than one zone.
+
+    A single address has its own name (for 203.0.113.5, `5.` before `113.0.203.in-addr.arpa`); every address or range inside a /24 (IPv4) or a
+    /48 (IPv6) has that zone's name (`113.0.203.in-addr.arpa`). A wider range spans several zones, and no record in
+    one of them speaks for the others.
+    """
+    net = ipaddress.ip_network(_canonical(entry), strict=False)
+    parent = REVERSE_PARENT[net.version]
+    if net.prefixlen < parent:
+        return []
+    names = [net.network_address.reverse_pointer] if net.num_addresses == 1 else []
+    labels = net.supernet(new_prefix=parent).network_address.reverse_pointer.split(".")
+    # in-addr.arpa has one label per octet, ip6.arpa one per nibble.
+    names.append(".".join(labels[(net.max_prefixlen - parent) // (8 if net.version == 4 else 4):]))
+    return names
 
 
 # --- Public Suffix List ---------------------------------------------------------
@@ -584,36 +619,50 @@ class Prover:
                     ranges.append(att["range"])
             except ValueError:
                 continue
-        private = _attest_only(ipaddress.ip_network(ip))
-        if not ranges and private:
-            return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the private range that hosts it under authorization.attested"}
-        # A public address stands on no attestation (decision 0014, OQ2): it needs proof tied to it.
-        name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
-        public = (f"the address {ip} is public, and {ATTEST_LIMIT}; {PUBLIC_PROOF}: a TXT record holding the scope's record value in its "
-                  f"reverse DNS zone, or that record served over HTTPS from it for {name or 'the host a call names'}")
+        if not _attest_only(ipaddress.ip_network(ip)):
+            # A public address stands on no attestation (decision 0014, OQ2): it needs proof tied to it.
+            return self._public_address(scope, ip, ranges, host)
         if not ranges:
-            return {"attested": False, "reason": public}
+            return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the private range that hosts it under authorization.attested"}
         reasons = []
-        supporting = []
         unknown = True
         for entry in ranges:
             proof = self.proof(scope, entry)
-            # A range that stands on the operator's word covers only an address inside the attest-only list.
-            if holds(proof) and private:
+            if holds(proof):
                 return {"attested": True, "range": entry}
-            if isinstance(proof.get("supporting"), dict):
-                supporting.append({"range": entry, **proof["supporting"]})
-                continue
             unknown = unknown and proof.get("unknown") is True
             reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
-        if supporting:
-            # The registry agrees with the operator about the range, which is evidence about who holds it and never
-            # the owner's agreement to this scope. The refusal counts: the address lacks its own proof.
-            return {"attested": False, "supporting": supporting, "reason": f"{public}. The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"}
         # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
         # every address in them fails alike, so the gate reports it as the run's problem, never the target's. When
         # Knight could not check any of them, the proof is unknown (only_unknown).
         return {"attested": False, "range_failed": True, "reason": "; ".join(reasons), **({"unknown": True} if unknown else {})}
+
+    def _public_address(self, scope: dict[str, Any], ip: ipaddress.IPv4Address | ipaddress.IPv6Address, ranges: list[str], host: Any) -> dict[str, Any]:
+        """A public address's own proof: a record in its reverse DNS zone, remembered as `address:<address>`.
+
+        An attested range around it gives supporting evidence only, whatever its own proof says, so a range the
+        operator's word or the registry stands behind never opens the address. The verdict rests on the reverse zone
+        alone: a refusal counts against the target, and it is unknown only when Knight could not ask the resolvers.
+        """
+        supporting = []
+        for entry in ranges:
+            proof = self.proof(scope, entry)
+            if isinstance(proof.get("supporting"), dict):
+                # The registry agrees with the operator about the range: evidence about who holds it, never the
+                # owner's agreement to this scope.
+                supporting.append({"range": entry, **proof["supporting"]})
+        kept = {"supporting": supporting} if supporting else {}
+        reverse = self.proof(scope, ADDRESS_KEY + str(ip))
+        # Only a proof Knight verified and bound to the address: an attested answer here never stands for one.
+        if reverse.get("verified") is True and reverse.get("bound") == "address":
+            return {**reverse, **kept}
+        name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
+        reason = (f"the address {ip} is public, and {ATTEST_LIMIT}; {PUBLIC_PROOF}: a TXT record holding the scope's record value in its "
+                  f"reverse DNS zone, or that record served over HTTPS from it for {name or 'the host a call names'}. "
+                  f"{REVERSE_CHECKED}{reverse.get('reason') or 'it gave no proof Knight verified'}")
+        if supporting:
+            reason += f". The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"
+        return {"attested": False, **kept, "reason": reason, **({"unknown": True} if reverse.get("unknown") is True else {})}
 
     def proof(self, scope: dict[str, Any], entry: str, fresh: bool = False) -> dict[str, Any]:
         """The proof for one scope entry, from this run's memory if checked within `recheck_after`.
@@ -899,7 +948,10 @@ class Prover:
         """Check one entry now and record the result, with every lookup, in the audit chain."""
         lookups: list[dict[str, Any]] = []
         now = self._now()
-        if is_address(entry):
+        if entry.startswith(ADDRESS_KEY):
+            # An address's own proof (_public_address); recheck reaches it here through the key it is remembered under.
+            method, how = "reverse_zone", self._address_reverse
+        elif is_address(entry):
             method, how = "attested", self._attested
         elif _canonical(entry) in {_canonical(h) for h in self._well_known(scope)}:
             method, how = "well_known", self._well_known_file
@@ -1002,14 +1054,16 @@ class Prover:
 
         return asker
 
-    def _dns(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
-        token = self._token(scope)
+    def _owner_record(self, scope: dict[str, Any], token: str, domains: list[str], now: datetime, validators: dict[str, doh.Validator], where: str) -> tuple[str, str, doh.Answer, str | None]:
+        """(domain, record name, answer, expiry) for the first of `domains` whose owner's record answers, most specific first.
+
+        A record there that does not match this scope refuses, and so does finding none, named with `where`.
+        """
         expect = summary_sha256(scope)
-        validators = self._validators(now, lookups)
         tried = []
         # The first name some resolver could not be asked about: a refusal still stands, a pass waits for it.
         unknown: ProofUnknown | None = None
-        for domain in candidates(entry):
+        for domain in domains:
             name = record_name(token, domain)
             tried.append(name)
             try:
@@ -1025,10 +1079,36 @@ class Prover:
                 raise AuthorizationError(f"the record at {name} does not authorize this scope: {why}")
             if unknown is not None:
                 raise unknown
-            result = {"verified": True, "method": "dns", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
-            result["cosignature"] = self._cosignature(scope, token, domain, now, lookups, validators)
-            return result
-        raise AuthorizationError("no owner's record at " + ", ".join(tried) + "; the owner publishes the record knight authorize record prints")
+            return domain, name, answer, expires
+        raise AuthorizationError(f"no owner's record {where}" + ", ".join(tried) + "; the owner publishes the record knight authorize record prints")
+
+    def _dns(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        token = self._token(scope)
+        validators = self._validators(now, lookups)
+        domain, name, answer, expires = self._owner_record(scope, token, candidates(entry), now, validators, "at ")
+        result = {"verified": True, "method": "dns", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
+        result["cosignature"] = self._cosignature(scope, token, domain, now, lookups, validators)
+        return result
+
+    def _reverse_zone(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        """The owner's record in the reverse DNS zone of a public address or range (decision 0014, OQ2).
+
+        Read as the forward record is: every resolver must agree, DNSSEC validated from the root where the zone is
+        signed and recorded unsigned where it is not, and an alias on the way refuses (doh.Validator.txt), so an RFC
+        2317 classless delegation never proves anything. The proof is bound to the address: whoever holds the reverse
+        zone holds every address in it, whichever host a call names.
+        """
+        names = reverse_names(entry)
+        if not names:
+            widest = REVERSE_PARENT[ipaddress.ip_network(_canonical(entry), strict=False).version]
+            raise AuthorizationError(f"{entry} is wider than /{widest}, the widest range one reverse DNS zone record proves; list the client's blocks one by one")
+        token = self._token(scope)
+        validators = self._validators(now, lookups)
+        _, name, answer, expires = self._owner_record(scope, token, names, now, validators, "in the reverse DNS zone at ")
+        return {"verified": True, "method": "reverse_zone", "bound": "address", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
+
+    def _address_reverse(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._reverse_zone(scope, entry.removeprefix(ADDRESS_KEY), now, lookups)
 
     def _well_known_file(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         url = f"https://{_canonical(entry)}/.well-known/knight-authorization.txt"
@@ -1051,11 +1131,36 @@ class Prover:
         return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "expires": expires}
 
     def _attested(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
+        """A scope entry that is an address or range: its reverse zone record when public, else the operator's attestation.
+
+        A public entry is proven by its reverse zone record (OQ2). When that refuses, an attestation of the entry is
+        still looked up over RDAP for supporting evidence, and the refusal names both; an RDAP outage then changes
+        nothing, since the registry never decides. When Knight could not ask the resolvers, the proof is unknown.
+        """
+        net = ipaddress.ip_network(_canonical(entry), strict=False)
+        refused = ""
+        if not _attest_only(net) and not _translated(net):
+            try:
+                return self._reverse_zone(scope, entry, now, lookups)
+            except ProofUnknown:
+                raise
+            except (AuthorizationError, doh.DnsError) as exc:
+                refused = str(exc)
         found = [a for a in (scope.get("authorization") or {}).get("attested") or [] if isinstance(a, dict) and isinstance(a.get("range"), str) and _canonical(a["range"]) == _canonical(entry)]
         if not found:
+            if refused:
+                raise AuthorizationError(refused)
             raise AuthorizationError(f"{entry} is an address with no DNS record to check; letter mode needs an attestation for it under authorization.attested")
-        att = found[0]
-        net = ipaddress.ip_network(_canonical(entry), strict=False)
+        try:
+            return self._attestation(entry, net, found[0], lookups, refused)
+        except AuthorizationError as exc:
+            if not refused:
+                raise
+            # A registry that cannot be reached is no reason to wait: the reverse zone, which decides, said no.
+            raise AuthorizationError(f"{exc}. {REVERSE_CHECKED}{refused}") from exc
+
+    def _attestation(self, entry: str, net: ipaddress.IPv4Network | ipaddress.IPv6Network, att: dict[str, Any], lookups: list[dict[str, Any]], refused: str) -> dict[str, Any]:
+        """The operator's attestation of `entry`: alone for an attest-only range, and supporting evidence for a public one."""
         widest = ATTEST_MIN_PREFIX_V4 if net.version == 4 else ATTEST_MIN_PREFIX_V6
         if net.prefixlen < widest:
             raise AuthorizationError(f"{entry} is wider than /{widest}, the widest range letter mode accepts for IPv{net.version}; attest the client's blocks one by one")
@@ -1079,7 +1184,8 @@ class Prover:
         # a provider's block and its owner. It is kept as supporting evidence; the address needs its own proof.
         supporting = {"name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
         return {**base, "attested": False, "supporting": supporting,
-                "reason": f"{entry} is a public range: RDAP lists {', '.join(names)} as its owner, which supports the attestation and proves nothing alone; {PUBLIC_PROOF}, a record in its reverse DNS zone or the scope's record served from it"}
+                "reason": f"{entry} is a public range: RDAP lists {', '.join(names)} as its owner, which supports the attestation and proves nothing alone; {PUBLIC_PROOF}, a record in its reverse DNS zone or the scope's record served from it"
+                          + (f". {REVERSE_CHECKED}{refused}" if refused else "")}
 
     def _cosignature(self, scope: dict[str, Any], token: str, domain: str, now: datetime, lookups: list[dict[str, Any]], validators: dict[str, doh.Validator]) -> dict[str, Any]:
         """Verify the client's OpenSSH signature over the summary, if one sits next to the scope. Recorded, never required.

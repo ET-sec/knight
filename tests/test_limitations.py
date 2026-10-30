@@ -61,10 +61,11 @@ def test_each_open_critical_bypass_has_a_row_that_names_its_closing_slice():
         gap, effect, closed = _row_with(rows, phrase)
         assert closing.lower() in closed.lower(), f"{gap!r} is closed by {closed!r}, which does not name {closing}"
     # An attestation no longer proves a public address (OQ2), so no row says one is authorized by it; the row says in
-    # plain words that the proofs a public address needs are not built yet.
+    # plain words which proof a public address can use today and which is not built yet.
     assert not any("attestation alone" in " ".join(row) for row in rows)
     gap, effect, closed = _row_with(rows, "need proof tied to them")
-    assert "never authorizes alone" in effect and "Knight checks neither proof yet" in effect
+    assert "never authorizes alone" in effect and "Knight checks the reverse zone record now" in effect
+    assert "The served record is not checked yet" in effect
     gap, effect, closed = _row_with(rows, "`opa` binary")
     assert "PATH" in effect
 

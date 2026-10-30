@@ -89,6 +89,15 @@ def rec(domain: str) -> str:
     return authorize.record_name(LABEL, domain)
 
 
+def reverse_of(address: str) -> str:
+    """An IPv4 address's own reverse DNS name, its octets reversed under in-addr.arpa."""
+    return ".".join(reversed(address.split("."))) + ".in-addr.arpa"
+
+
+# A public range wider than one reverse zone: benchmark space, which no registry assigns to anyone.
+WIDE = "198.18.0.0/23"
+
+
 def proofs_for(world: World, sc: dict, target: str = "app.example.test", path: Path | None = None) -> dict:
     return world.prover(path).attach(sc, target)["authorization"]["domain_proofs"]
 
@@ -664,8 +673,10 @@ def test_only_a_check_knight_could_not_make_is_unknown():
     wk = letter(well_known=["app.example.test"])
     assert _outage_prover(World(), {WK}).check(wk, "app.example.test")["unknown"] is True
     assert "unknown" not in _outage_prover(World(pages={WK: (503, {}, b"")}), set()).check(wk, "app.example.test")
-    assert _outage_prover(World(), {RDAP}).check(attested(), "203.0.113.0/28")["unknown"] is True
-    assert "unknown" not in _outage_prover(World(pages={RDAP: (503, {}, b"")}), set()).check(attested(), "203.0.113.0/28")
+    # A public range: its reverse zone decides (3A/3). Resolvers that cannot be asked leave it unknown; a registry that
+    # cannot be reached does not, since the registry's answer is supporting evidence only.
+    assert _outage_prover(World(), {R1, R2}).check(attested(), "203.0.113.0/28")["unknown"] is True
+    assert "unknown" not in _outage_prover(World(), {RDAP}).check(attested(), "203.0.113.0/28")
 
 
 def _strip_txt_signatures(query, resp):
@@ -890,14 +901,15 @@ def test_a_run_that_ends_during_the_last_retry_kills_and_revokes_nothing(monkeyp
 
 
 def test_an_unknown_proof_beside_a_refused_one_is_not_only_unknown():
-    # A target under two scope entries, one proof unknown (the registry cannot be reached) and one
-    # a validated negative (no attestation), read as only unknown, so the gate's one owner reason went uncounted.
-    both = letter(targets=("203.0.113.0/28", "203.0.113.0/24"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "the letter names this owner"}])
-    attached = _outage_prover(World(), {RDAP}).attach(both, "203.0.113.5")
+    # A target under two scope entries, one proof unknown (the resolvers cannot be reached) and one
+    # a validated negative (a range wider than one reverse zone), read as only unknown, so the gate's one owner reason
+    # went uncounted.
+    both = letter(targets=("198.18.0.0/28", WIDE))
+    attached = _outage_prover(World(), {R1, R2}).attach(both, "198.18.0.5")
     proofs = attached["authorization"]["domain_proofs"]
-    assert proofs["203.0.113.0/28"]["unknown"] is True and "unknown" not in proofs["203.0.113.0/24"]
+    assert proofs["198.18.0.0/28"]["unknown"] is True and "unknown" not in proofs[WIDE]
     assert authorize.only_unknown(attached) is False
-    alone = _outage_prover(World(), {RDAP}).attach(attested(), "203.0.113.5")
+    alone = _outage_prover(World(), {R1, R2}).attach(attested(), "203.0.113.5")
     assert authorize.only_unknown(alone) is True
 
 # --- the file on one host ----------------------------------------------------------------
@@ -968,7 +980,8 @@ def test_an_attested_range_is_checked_against_the_registry():
 @pytest.mark.parametrize(
     ("sc", "pages", "reason"),
     [
-        (letter(targets=("203.0.113.0/28",)), {}, "letter mode needs an attestation for it"),
+        # A public range with no attestation: its reverse zone record is what it needs (3A/3).
+        (letter(targets=("203.0.113.0/28",)), {}, "no owner's record in the reverse DNS zone at"),
         (attested("Someone Else"), {RDAP: (200, {}, rdap_doc())}, "names 'Someone Else', but RDAP lists EXAMPLE-NET"),
         (attested(), {RDAP: (404, {}, b"")}, f"RDAP lookup {RDAP} answered HTTP 404"),
         (attested(), {RDAP: (200, {}, b"<html>")}, "did not return JSON"),
@@ -1028,6 +1041,11 @@ def test_a_range_wider_than_the_letter_mode_cap_is_refused():
         assert not authorize.holds(proof) and "the widest range letter mode accepts" in proof["reason"]
 
 
+def test_a_private_range_with_no_attestation_is_told_to_attest_it():
+    proof = proofs_for(World(), letter(targets=("10.20.0.0/24",)), "10.20.0.5")["10.20.0.0/24"]
+    assert not authorize.holds(proof) and "letter mode needs an attestation for it" in proof["reason"]
+
+
 def test_a_private_range_is_attested_without_a_registry():
     sc = letter(targets=("10.20.0.0/24",), attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
     world = World()
@@ -1066,9 +1084,11 @@ def test_a_range_on_the_operators_word_never_covers_a_public_address(monkeypatch
     # Defence in depth: even if a range without a registry record held, a public address inside it is refused.
     sc = letter(attested=[{"range": "203.0.113.0/28", "owner": "Client", "statement": "s"}])
     prover = World().prover()
+    # An attested answer for the address's own reverse zone key never stands for a proof Knight verified either.
     monkeypatch.setattr(prover, "proof", lambda scope, entry: {"attested": True, "registry": "none"})
     got = prover.attach_address(sc, "203.0.113.5")["authorization"]["address_proofs"]["203.0.113.5"]
-    assert got == {"attested": False, "range_failed": True, "reason": "203.0.113.0/28: covers this address only with a registry record"}
+    assert got["attested"] is False and "verified" not in got and "range_failed" not in got
+    assert got["reason"].startswith("the address 203.0.113.5 is public") and got["reason"].endswith("Knight checked the reverse zone: it gave no proof Knight verified")
 
 
 def test_a_registry_redirect_to_another_registry_is_followed():
@@ -1097,16 +1117,20 @@ def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_name
     sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}, {"range": "not a range", "owner": "x", "statement": "s"}])
     prover = World().prover()
     assert prover.attach_address(sc, "10.20.0.9")["authorization"]["address_proofs"]["10.20.0.9"] == {"attested": True, "range": "10.20.0.0/24"}
-    bad = attested("Someone Else")
-    got = World(pages={RDAP: (200, {}, rdap_doc())}).prover().attach_address(bad, "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
-    assert not got["attested"] and got["reason"].startswith("203.0.113.0/28: the attestation for 203.0.113.0/28 names 'Someone Else'")
+    wide = letter(attested=[{"range": "10.0.0.0/15", "owner": "Client", "statement": "s"}])
+    got = World().prover().attach_address(wide, "10.0.0.9")["authorization"]["address_proofs"]["10.0.0.9"]
+    assert not got["attested"] and got["reason"].startswith("10.0.0.0/15: 10.0.0.0/15 is wider than /16")
     # The range's own proof failed, so every address in it fails alike: the gate reports it as the run's problem.
     assert got["range_failed"] is True
 
 
-def test_a_registry_outage_marks_the_range_failed_and_no_range_does_not():
-    down = World(pages={RDAP: (503, {}, b"")}).prover().attach_address(attested(), "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
-    assert down["attested"] is False and down["range_failed"] is True
+def test_a_public_address_is_decided_by_its_reverse_zone_whatever_its_range_says():
+    # 3A/3: a public address's verdict rests on its own proof, so an attested range that fails (another owner, a
+    # registry that cannot be reached) is no longer the run's problem, and no registry outage leaves it unknown.
+    for world, sc in ((World(pages={RDAP: (200, {}, rdap_doc())}), attested("Someone Else")), (World(pages={RDAP: doh.DnsTransportError("registry down")}), attested()), (World(), attested())):
+        got = world.prover().attach_address(sc, "203.0.113.3")["authorization"]["address_proofs"]["203.0.113.3"]
+        assert got["attested"] is False and "range_failed" not in got and "unknown" not in got and "supporting" not in got
+        assert "Knight checked the reverse zone: no owner's record in the reverse DNS zone" in got["reason"]
     none = World().prover().attach_address(attested(), "198.51.100.7")["authorization"]["address_proofs"]["198.51.100.7"]
     assert none["attested"] is False and "range_failed" not in none
 
@@ -1118,6 +1142,8 @@ PUBLIC_REASON = (
     "the address 203.0.113.3 is public, and an attestation proves only a private, loopback, link local or carrier "
     "shared address; a public address needs proof tied to it: a TXT record holding the scope's record value in its "
     "reverse DNS zone, or that record served over HTTPS from it for shop.example.test. "
+    f"Knight checked the reverse zone: no owner's record in the reverse DNS zone at {rec(reverse_of('203.0.113.3'))}, "
+    f"{rec('113.0.203.in-addr.arpa')}; the owner publishes the record knight authorize record prints. "
     "The registry match on 203.0.113.0/28 is kept as supporting evidence"
 )
 
@@ -1131,7 +1157,8 @@ def test_a_public_attested_range_is_supporting_evidence_only():
     assert proof["reason"] == (
         "203.0.113.0/28 is a public range: RDAP lists EXAMPLE-NET, Example Hosting Inc. as its owner, which supports the "
         "attestation and proves nothing alone; a public address needs proof tied to it, a record in its reverse DNS zone "
-        "or the scope's record served from it"
+        "or the scope's record served from it. Knight checked the reverse zone: no owner's record in the reverse DNS zone "
+        f"at {rec('113.0.203.in-addr.arpa')}; the owner publishes the record knight authorize record prints"
     )
 
 
@@ -1150,7 +1177,9 @@ def test_a_public_address_in_no_attested_range_is_told_what_to_publish():
     assert got == {"attested": False, "reason": (
         "the address 198.51.100.7 is public, and an attestation proves only a private, loopback, link local or carrier "
         "shared address; a public address needs proof tied to it: a TXT record holding the scope's record value in its "
-        "reverse DNS zone, or that record served over HTTPS from it for the host a call names"
+        "reverse DNS zone, or that record served over HTTPS from it for the host a call names. Knight checked the "
+        f"reverse zone: no owner's record in the reverse DNS zone at {rec(reverse_of('198.51.100.7'))}, "
+        f"{rec('100.51.198.in-addr.arpa')}; the owner publishes the record knight authorize record prints"
     )}
 
 
@@ -1199,6 +1228,202 @@ def test_address_proofs_only_in_letter_mode_and_never_from_the_file():
 
 def test_an_ipv6_address_uses_the_ipv6_bootstrap():
     assert authorize._rdap_base("2001:db8::1").startswith("https://")
+
+
+# --- 3A/3: a record in its reverse DNS zone proves a public address (OQ2) ----------------------------------
+# Each test below failed before the reverse zone proof was built.
+
+ADDR = "203.0.113.5"
+ZONE24 = "113.0.203.in-addr.arpa"
+PTR = f"5.{ZONE24}"
+# The /48 2001:db8:1::/48, its twelve nibbles reversed under ip6.arpa.
+ZONE48 = ".".join(reversed("20010db80001")) + ".ip6.arpa"
+
+
+def reverse_world(records=None, network=ADDR, signed=True, **kw) -> World:
+    """A World whose root delegates `arpa.` down to the /24 or /48 reverse zone holding `network`."""
+    return World(records, extra_zones=f.reverse_zones(network, signed), **kw)
+
+
+def address_proof(world: World, sc: dict, address: str = ADDR, host: str = "app.example.test", prover=None) -> dict:
+    return (prover or world.prover()).attach_address(sc, address, host=host)["authorization"]["address_proofs"][address]
+
+
+def test_reverse_names_are_the_address_then_its_24_or_48_and_never_wider():
+    assert authorize.reverse_names(ADDR) == [PTR, ZONE24]
+    assert authorize.reverse_names("203.0.113.0/28") == authorize.reverse_names("203.0.113.0/24") == [ZONE24]
+    assert authorize.reverse_names(WIDE) == []
+    v6 = "2001:db8:1::5"
+    assert authorize.reverse_names(v6) == [ipaddress.ip_address(v6).reverse_pointer, ZONE48]
+    assert authorize.reverse_names("2001:db8:1:200::/56") == [ZONE48]
+    assert authorize.reverse_names("2001:db8::/47") == []
+
+
+def test_a_public_address_with_a_reverse_zone_record_is_proven():
+    sc = letter()
+    world = reverse_world({rec(PTR): [value(sc)]})
+    proof = address_proof(world, sc)
+    assert proof["verified"] is True and proof["method"] == "reverse_zone" and proof["bound"] == "address"
+    assert proof["name"] == rec(PTR) and proof["dnssec"] == "validated" and proof["expires"] == "2026-10-20T00:00:00Z"
+    assert proof["resolvers"] == [R1, R2] and "reason" not in proof and "attested" not in proof
+    (check,) = [e["data"] for e in audit.read("eng-1") if e["kind"] == "authorization_check"]
+    assert check["entry"] == f"address:{ADDR}" and check["method"] == "reverse_zone"
+    assert {(q["name"], q["type"]) for q in check["lookups"]} >= {(rec(PTR) + ".", "TXT")}
+
+
+def test_one_record_in_the_24_or_48_zone_covers_every_address_in_it():
+    sc = letter()
+    world = reverse_world({rec(ZONE24): [value(sc)]})
+    proof = address_proof(world, sc, "203.0.113.200")
+    assert proof["verified"] is True and proof["name"] == rec(ZONE24)
+    six = reverse_world({rec(ZONE48): [value(sc)]}, network="2001:db8:1::")
+    proof = address_proof(six, sc, "2001:db8:1:ff::9")
+    assert proof["verified"] is True and proof["name"] == rec(ZONE48) and proof["bound"] == "address"
+
+
+def test_an_unsigned_reverse_zone_is_recorded_as_unsigned():
+    # As a forward record in an unsigned zone is: accepted, and written so the gate can tell it apart (3A/5).
+    sc = letter()
+    proof = address_proof(reverse_world({rec(PTR): [value(sc)]}, signed=False), sc)
+    assert proof["verified"] is True and proof["dnssec"] == "unsigned"
+
+
+def _cname_at_the_address(world: World) -> World:
+    # RFC 2317 classless delegation: the address's name is an alias into a zone the /24's holder hands out.
+    world.alias(PTR, f"5.0-26.{ZONE24}")
+    return world
+
+
+@pytest.mark.parametrize(
+    ("make", "reason"),
+    [
+        (lambda sc: reverse_world(), f"no owner's record in the reverse DNS zone at {rec(PTR)}, {rec(ZONE24)}"),
+        (lambda sc: reverse_world({rec(PTR): [value(letter(("other.example.test",)))]}), f"the record at {rec(PTR)} does not authorize this scope: it is for a different scope"),
+        (lambda sc: reverse_world({rec(PTR): [value(sc, "2026-10-15T11:00:00Z")]}), "it expired at 2026-10-15T11:00:00Z"),
+        (lambda sc: reverse_world({rec(PTR): [value(sc)]}, second={}), f"resolvers disagree about {rec(PTR)}"),
+        (lambda sc: reverse_world({rec(PTR): [value(sc)]}, tampers=(_strip_txt_signatures, _strip_txt_signatures)), rec(PTR)),
+        (lambda sc: _cname_at_the_address(reverse_world({rec(ZONE24): [value(sc)]})), "is an alias (CNAME)"),
+        # No reverse zone at all: the root's signed denial answers.
+        (lambda sc: World(), "no owner's record in the reverse DNS zone"),
+    ],
+    ids=["none", "another scope", "expired", "disagreeing", "bad signatures", "classless alias", "no zone"],
+)
+def test_a_reverse_zone_record_for_another_scope_expired_disagreeing_or_unsound_is_refused(make, reason):
+    sc = letter()
+    proof = address_proof(make(sc), sc)
+    assert proof.get("verified") is not True and proof["attested"] is False and "unknown" not in proof
+    assert reason in proof["reason"] and proof["reason"].startswith(f"the address {ADDR} is public")
+
+
+def test_a_translated_address_is_never_asked_in_the_reverse_zone():
+    sc = letter()
+    world = reverse_world()
+    proof = address_proof(world, sc, "2002:cb00:7105::1")
+    assert "carries or translates another address" in proof["reason"] and world.queries() == 0
+
+
+def test_a_reverse_zone_outage_is_unknown_and_never_counted():
+    sc = letter()
+    world = reverse_world({rec(PTR): [value(sc)]})
+    proof = address_proof(world, sc, prover=_outage_prover(world, {R1, R2}))
+    assert proof["unknown"] is True and proof["attested"] is False and "range_failed" not in proof
+
+
+def test_a_reverse_proof_is_remembered_by_scope_and_address():
+    sc = letter()
+    world = reverse_world({rec(PTR): [value(sc)]})
+    prover = world.prover()
+    assert address_proof(world, sc, prover=prover)["verified"] is True
+    asked = world.queries()
+    # Another call naming another host reaches the same address: the same proof, asked once for the run.
+    assert address_proof(world, sc, host="www.example.test", prover=prover)["verified"] is True
+    assert world.queries() == asked
+    # Another scope is another key, and is asked again.
+    other = letter(("www.example.test",))
+    assert address_proof(world, other, prover=prover).get("verified") is not True and world.queries() > asked
+
+
+def test_an_attested_public_range_with_a_reverse_record_keeps_the_registry_as_supporting():
+    # The record sits at the address's own name, so the /28's own proof (the /24 zone's name) refuses and keeps RDAP.
+    sc = attested()
+    world = reverse_world({rec(PTR): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc())})
+    proof = address_proof(world, sc)
+    assert proof["verified"] is True and proof["method"] == "reverse_zone"
+    assert [s["range"] for s in proof["supporting"]] == ["203.0.113.0/28"]
+
+
+def test_a_public_scope_entry_is_proven_by_its_reverse_zone():
+    # The range's own domain proof: the /24's zone speaks for a /28 in it, with or without an attestation.
+    for sc in (letter(targets=("203.0.113.0/28",)), attested()):
+        world = reverse_world({rec(ZONE24): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc())})
+        proof = proofs_for(world, sc, "203.0.113.5")["203.0.113.0/28"]
+        assert proof["verified"] is True and proof["method"] == "reverse_zone" and proof["name"] == rec(ZONE24)
+        assert world.web.fetched.count(RDAP) == 0
+    # A range wider than one reverse zone needs its own proof, and says so.
+    wide = letter(targets=(WIDE,))
+    proof = proofs_for(reverse_world({rec("0.18.198.in-addr.arpa"): [value(wide)]}, network="198.18.0.5"), wide, "198.18.0.5")[WIDE]
+    assert not authorize.holds(proof) and "is wider than /24, the widest range one reverse DNS zone record proves" in proof["reason"]
+
+
+def test_a_deleted_reverse_record_stops_a_batch(monkeypatch):
+    killed = []
+    monkeypatch.setattr(audit, "stop_containers", lambda engagement, lane=None: killed.append(engagement) or [])
+    sc = letter()
+    world = reverse_world({rec(PTR): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    assert address_proof(world, sc, prover=prover)["verified"] is True
+    cred = credential.RunCredential("eng-1", {"r1"}, lambda: prover.recheck(sc))
+    prover.on_revoke = cred.revoke
+    world.records = {}
+    world.publish()
+    deleted = world.clock[0]
+    renewals = 0
+    while cred.revoked_reason is None and renewals < 20:
+        renewals += 1
+        world.clock[0] = deleted + renewals * credential.RENEW_EVERY
+        cred.renew()
+    assert world.clock[0] - deleted <= prover.recheck_after + credential.RENEW_EVERY
+    assert f"the owner's proof for address:{ADDR} no longer holds: no owner's record in the reverse DNS zone" in cred.revoked_reason
+    assert killed == ["eng-1"]
+    assert [e["entry"] for e in _kinds("authorization_revoked")] == [f"address:{ADDR}"]
+
+
+def test_cli_record_prints_the_reverse_zone_record_for_a_public_entry(tmp_path, capsys):
+    sc = letter(targets=(ADDR, "203.0.113.0/28", WIDE, "10.20.0.0/24"))
+    path, _ = write_scope(tmp_path, sc)
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert f"name:  {rec(PTR)}" in out and f"name:  {rec(ZONE24)}" in out and f"value: {value(sc)}" in out
+    assert f"{WIDE}: wider than /24" in out
+    assert "10.20.0.0/24: a private" in out
+
+
+def test_cli_check_reports_a_reverse_zone_proof(tmp_path, capsys, world_cli):
+    sc = letter(targets=(ADDR,))
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(reverse_world({rec(PTR): [value(sc)]}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    assert f"{ADDR}: verified by Knight (reverse_zone, DNSSEC validated) at {rec(PTR)} until 2026-10-20T00:00:00Z" in capsys.readouterr().out
+
+
+@needs_opa
+def test_a_reverse_zone_proof_opens_a_scan_of_the_address(tmp_path, monkeypatch):
+    # The address half of OQ2 end to end: the gate accepts a proof bound to the address for any call to it. The scope
+    # names the address too, since 203.0.113.0/24 is documentation space the gate opens only when a target covers it.
+    sc = letter(targets=("app.example.test", ADDR))
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = reverse_world({rec("app.example.test"): [value(sc)], rec(PTR): [value(sc)]})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    call = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "app.example.test", "resolved_address": ADDR, "inputs": {"port_profile": "top100"}}
+    decision = gate.ask(call, prover.attach_address(prover.attach(verified, "app.example.test"), ADDR, host="app.example.test"))
+    assert decision.allow, decision.reasons
+    # Without the record the same call is refused, and the refusal says what the address needs.
+    bare = World({rec("app.example.test"): [value(sc)]}).prover()
+    decision = gate.ask(call, bare.attach_address(bare.attach(verified, "app.example.test"), ADDR, host="app.example.test"))
+    assert not decision.allow and any("no owner's record in the reverse DNS zone" in r for r in decision.reasons), decision.reasons
 
 
 # --- client co-signature -----------------------------------------------------------------
@@ -1386,7 +1611,7 @@ def test_cli_record_prints_every_kind_of_target(tmp_path, capsys):
     out = capsys.readouterr().out
     assert f"name:  {rec('app.example.test')}" in out and f"value: {value(sc)}" in out
     assert "https://www.example.test/.well-known/knight-authorization.txt" in out
-    assert "203.0.113.0/28: an address has no DNS record" in out
+    assert "203.0.113.0/28: the owner publishes this TXT record in the reverse DNS zone" in out
     assert out_file.read_bytes() == authorize.summary_bytes(sc)
     assert "-n knight-scope" in out
 
@@ -1728,8 +1953,10 @@ def test_a_default_prover_asks_through_doh_https_at_request_time(monkeypatch, pa
     else:
         sc = {"dns": letter(), "well_known": letter(well_known=[NAME]), "attested": attested()}[path]
         prover.attach(sc, "203.0.113.5" if path == "attested" else NAME)
-    first = {"dns": "https://cloudflare-dns.com/dns-query", "target": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": RDAP}[path]
+    # A public range asks its reverse zone first and then the registry, for supporting evidence (3A/3).
+    first = {"dns": "https://cloudflare-dns.com/dns-query", "target": "https://cloudflare-dns.com/dns-query", "well_known": WK, "attested": "https://cloudflare-dns.com/dns-query"}[path]
     assert asked[:1] == [first]
+    assert path != "attested" or RDAP in asked
 
 
 def test_the_non_global_ranges_match_the_gates_special_ranges():
