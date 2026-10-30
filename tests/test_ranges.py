@@ -182,6 +182,25 @@ def test_the_list_in_force_is_recorded_once_per_change(admin):
     assert recorded()[1:] == [{"ranges": [], "sha256": ranges.sha256([]), "path": str(admin), "previous": first}]
 
 
+def test_a_list_refused_whole_is_recorded_as_the_empty_list_in_force_with_its_reason(admin):
+    # A list refused whole returned [] before ranges.record, so the chain's last internal_ranges entry
+    # still showed the earlier list and an auditor read the wrong reach for every later call.
+    prover = World().prover()
+    sc = internal()
+    admin.write_text(listing("198.51.100.0/24"))
+    prover.attach(sc, "198.51.100.7")
+    first = ranges.sha256(["198.51.100.0/24"])
+    admin.write_text(listing("198.51.100.0/24", "198.51.100.0/21"))
+    assert prover.attach(sc, "198.51.100.7")["authorization"]["admin_ranges"] == []
+    last = recorded()[-1]
+    assert {k: last[k] for k in ("ranges", "sha256", "path", "previous")} == {"ranges": [], "sha256": ranges.sha256([]), "path": str(admin), "previous": first}
+    assert "wider than a /22" in last["refused"]
+    # The same refusal is not written again, by this prover or a fresh one.
+    prover.attach(sc, "198.51.100.7")
+    World().prover().attach(sc, "198.51.100.7")
+    assert len(recorded()) == 2
+
+
 def test_a_list_that_cannot_be_read_or_recorded_opens_nothing(admin, monkeypatch):
     admin.write_text(listing("198.51.100.0/24"))
     admin.chmod(0o666)

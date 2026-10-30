@@ -647,19 +647,23 @@ class Prover:
         """The administrator's list in force, recorded in the engagement's chain when it changed. Never raises.
 
         A file that cannot be trusted or read, or a chain that cannot take the record, gives no list: internal mode
-        then reaches the private ranges only, and an address on the list needs its owner's proof.
+        then reaches the private ranges only, and an address on the list needs its owner's proof. A file refused whole
+        is recorded as the empty list in force with the reason, so the chain never shows an earlier list as the reach.
         """
         engagement = str(scope.get("engagement", ""))
         try:
-            listed = internal_ranges.admin_ranges()
+            try:
+                listed, refused = internal_ranges.admin_ranges(), None
+            except internal_ranges.RangesError as exc:
+                listed, refused = [], str(exc)
             digest = internal_ranges.sha256(listed)
             with self._lock:
                 seen = self._recorded_ranges.get(engagement)
             if seen != digest:
-                internal_ranges.record(engagement, listed)
+                internal_ranges.record(engagement, listed, refused=refused)
                 with self._lock:
                     self._recorded_ranges[engagement] = digest
-        except (internal_ranges.RangesError, audit.AuditError, OSError, UnicodeDecodeError, ValueError):
+        except (audit.AuditError, OSError, UnicodeDecodeError, ValueError):
             return []
         return listed
 

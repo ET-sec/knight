@@ -16,7 +16,8 @@ It now reaches two kinds of range with no proof from the owner:
 Any other address needs the proof letter mode needs. The harness writes the
 list under `authorization.admin_ranges` (scope.HARNESS_FIELDS, so a value in
 the scope file is discarded) and writes it to the engagement's audit chain
-each time it changes, so the chain shows what internal mode could reach.
+each time it changes, so the chain shows what internal mode could reach. A
+file refused whole is written as the empty list in force with the reason.
 
 The never-connect list (`NEVER`) is addresses.NEVER_V4 and NEVER_V6 without
 loopback, the gate's `never_connect_ranges`: the gate refuses it in every
@@ -138,10 +139,11 @@ def sha256(listed: list[str]) -> str:
     return passkey.digest_json(listed)
 
 
-def record(engagement: str, listed: list[str], path: Path | None = None) -> None:
+def record(engagement: str, listed: list[str], path: Path | None = None, refused: str | None = None) -> None:
     """Write the list in force into the engagement's chain when it differs from the last one recorded.
 
     An empty list is written only once a list was recorded, so an engagement that never had one gets no entry.
+    `refused` is the reason a file was refused whole; its entry records the empty list in force with that reason.
     Raises audit.AuditError when the chain cannot be read or written.
     """
     text = audit.read_text(engagement)
@@ -154,4 +156,7 @@ def record(engagement: str, listed: list[str], path: Path | None = None) -> None
     if last is not None and last["data"].get("sha256") == digest:
         return
     where = path if path is not None else passkey.admin_path()
-    audit.append(engagement, KIND, {"ranges": listed, "sha256": digest, "path": str(where), "previous": last["data"].get("sha256") if last else None})
+    data = {"ranges": listed, "sha256": digest, "path": str(where), "previous": last["data"].get("sha256") if last else None}
+    if refused is not None:
+        data["refused"] = refused
+    audit.append(engagement, KIND, data)
