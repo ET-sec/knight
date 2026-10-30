@@ -24,7 +24,7 @@ loop refuses a loopback target off the lab itself. tests/test_ranges.py holds
 each list equal to the gate's.
 
 The administrator's file stops an agent running as the operator's user from
-widening the list; it does not stop anyone with root (docs/LIMITATIONS.md).
+widening the list; it does not stop anyone with root (LIMITATIONS.md).
 
 Acronyms: Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Request
 for Comments (RFC).

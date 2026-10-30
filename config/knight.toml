@@ -43,7 +43,8 @@ low = "1"
 # signed, and refuses unless the answers agree.
 # List at least two run by different operators (Knight can only check that the hosts differ);
 # each sees every target name. Each must be one Knight ships in config/authorization/resolvers.toml,
-# a file pinned by SHA-256, so an edit here can drop a resolver but never add one.
+# a file pinned by SHA-256, so this list can never name a resolver that file does not ship. Knight
+# ships two and needs two, so both stay listed: drop either and every lookup off the lab is refused.
 # OpenDNS was the third until 2026-10-30. It filters names by category and answers a block page
 # address in place of the zone's answer, which the others do not return, so the lookup is refused,
 # or a wrong address reaches a proof. Knight speaks HTTP/1.1, so a resolver that only answers

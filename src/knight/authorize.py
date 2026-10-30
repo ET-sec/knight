@@ -603,7 +603,7 @@ class Prover:
 
     @staticmethod
     def wanted(scope: dict[str, Any]) -> bool:
-        """Letter mode, and internal mode for an address outside the free ranges (decision 0030)."""
+        """Letter and internal mode; in internal mode, attach and attach_address skip free entries and addresses (decision 0030)."""
         auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
         return auth.get("mode") in ("letter", "internal")
 
