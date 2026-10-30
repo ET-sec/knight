@@ -366,6 +366,8 @@ class World:
         self.clock = [NOW]
         self.resolvers = [Resolver(R1, self.h, tampers[0]), Resolver(R2, self.h2, tampers[1])]
         self.web = Web(self.resolvers, pages, served)
+        # Bound once, so a test that swaps `web` for a plain function keeps the served-file client it was built with.
+        self._served_at = self.web.at
         self.publish()
 
     @staticmethod
@@ -424,7 +426,7 @@ class World:
     def prover(self, scope_path: Path | None = None, recheck: int | None = None, monotonic: Callable[[], float] | None = None) -> authorize.Prover:
         # The lookup budget's clock is passed only when a test brings one, so every other prover keeps its own default.
         clock = {} if monotonic is None else {"monotonic": monotonic}
-        return authorize.Prover(scope_path, fetch=self.web, fetch_at=self.web.at, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
+        return authorize.Prover(scope_path, fetch=self.web, fetch_at=self._served_at, now=lambda: self.clock[0], resolver_urls=[R1, R2], anchors=self.h.anchors(), recheck=recheck, **clock)
 
     def queries(self) -> int:
         return sum(len(r.queries) for r in self.resolvers)
