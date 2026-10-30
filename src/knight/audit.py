@@ -52,6 +52,16 @@ a `pause_acknowledged` entry naming that pause's seq and hash with the
 operator's key, and a passkey when the scope's `approval_signers` ask for
 one, as for a resume (`acknowledge`, decision 0016).
 
+Legal hold. An injection pause, a lane stopped at a decoy, a revoked
+owner's proof, a revoked run credential, and a call or lookup refused with
+class `target_caused` each set a legal hold on the engagement
+(`legal_hold`), which closing it will refuse. The chain is the only record
+of a hold, so deleting a file lifts nothing. The operator lifts it with a
+signed `legal_hold_released` entry naming the hold and the newest trigger it
+covers, with a passkey when the scope's `approval_signers` ask for one, as
+for a resume (`release_hold`); a trigger written later sets a new hold.
+Nothing keeps evidence for a minimum time: only a hold delays close.
+
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. It is written to a temp file, flushed, renamed, and then its
@@ -1171,3 +1181,143 @@ def repair(
         _write_entry(fh.fileno(), (json.dumps(entry, sort_keys=True) + "\n").encode("utf-8"), cut, None)
     passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
     return entry
+
+
+# --- the legal hold ------------------------------------------------------
+
+# Entries that set a legal hold whatever they carry: an injection pause, a lane stopped at a decoy, a revoked owner's
+# proof and a revoked run credential (map 2.1, question 9). A refused call or lookup of class target_caused sets one
+# too (`_holds`).
+HOLDS = ("injection_suspected", "lane_stopped", "authorization_revoked", "credential_revoke")
+HOLD_RELEASED = "legal_hold_released"
+
+
+def _holds(entry: dict[str, Any]) -> bool:
+    kind = entry.get("kind")
+    if kind in HOLDS:
+        return True
+    data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    return kind in ("call", "osint_query") and data.get("status") == "refused" and failure.of(data) == failure.TARGET_CAUSED
+
+
+def _named(entry: dict[str, Any]) -> dict[str, Any]:
+    return {"seq": entry.get("seq"), "hash": entry.get("hash")}
+
+
+def _release_through(entry: dict[str, Any], standing: list[dict[str, Any]], key: Any) -> int | None:
+    """How many of `standing`, oldest first, a `legal_hold_released` entry lifts: none unless the operator's key signed it.
+
+    It counts only when its statement names this engagement, the oldest trigger still standing and a trigger after it
+    that still stands, and its own fields say the same; it then lifts the triggers from the first through that one.
+    """
+    data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
+    try:
+        statement = data["statement"]
+        key.verify(bytes.fromhex(data["signature"]), statement.encode())
+        said = json.loads(statement)
+    except Exception:  # noqa: BLE001 - a release that does not verify lifts nothing
+        return None
+    if not standing or not isinstance(said, dict):
+        return None
+    if said.get("engagement") != standing[0].get("engagement") or said.get("release") != "legal_hold":
+        return None
+    if said.get("hold_entry") != _named(standing[0]) or data.get("hold_entry") != said.get("hold_entry") or data.get("through") != said.get("through"):
+        return None
+    for n, trigger in enumerate(standing):
+        if said.get("through") == _named(trigger):
+            return n + 1
+    return None
+
+
+def _standing(entries: list[dict[str, Any]], public_key: Path | None) -> list[dict[str, Any]]:
+    """Every hold trigger no signed release has lifted, oldest first."""
+    from knight.scope import _public_key
+
+    key = None
+    if public_key is not None:
+        try:
+            key = _public_key(public_key)
+        except Exception:  # noqa: BLE001 - without the operator's key no release can count
+            key = None
+    standing: list[dict[str, Any]] = []
+    for entry in entries:
+        if _holds(entry):
+            standing.append(entry)
+        elif entry.get("kind") == HOLD_RELEASED and key is not None:
+            lifted = _release_through(entry, standing, key)
+            if lifted:
+                standing = standing[lifted:]
+    return standing
+
+
+def legal_hold(entries: list[dict[str, Any]], public_key: Path | None) -> dict[str, Any] | None:
+    """The entry that set the legal hold standing on the engagement, or None: the oldest trigger no release lifted.
+
+    `entries` must come from a verified read of the chain. The chain is the only record of a hold, so no file sets or
+    lifts one. A release lifts the triggers it names, from the hold through the newest one standing when it was
+    signed, so a trigger written after that sets a new hold. Without the operator's key (None, or a file that cannot
+    be read) no release counts.
+    """
+    standing = _standing(entries, public_key)
+    return standing[0] if standing else None
+
+
+def release_hold(
+    engagement: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    reason: str,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """Lift the legal hold standing, signed as the scope's signer policy asks; return the `legal_hold_released` entry.
+
+    The operator signs a statement naming the hold entry, the newest trigger standing and a reason. As for a resume,
+    when the scope lists passkey approvers `passkey_signer` is asked for an assertion over the same statement, and
+    `passkey.check_document` holds the pair to the scope's `approval_signers`: with approvers pinned, the key file
+    alone lifts no hold unless the scope says so. Under the chain's write lock the entry is refused when the triggers
+    standing changed while the statement was signed, so a release never covers a trigger its signer did not see.
+    """
+    from knight import passkey
+    from knight.scope import _private_key, _public_key
+
+    if verified_scope.get("engagement") != engagement:
+        raise AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    if not reason.strip():
+        raise AuditError("a hold release needs a reason")
+    standing = _standing(entries(engagement), public_key)
+    if not standing:
+        raise AuditError(f"engagement {engagement!r} is under no legal hold")
+    hold, through = _named(standing[0]), _named(standing[-1])
+    statement = json.dumps({"engagement": engagement, "release": "legal_hold", "hold_entry": hold, "through": through, "reason": reason, "operator": operator, "time": _now()}, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise AuditError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"release the legal hold set at audit chain entry {hold['seq']} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to release a legal hold")
+        # The settings in force, recorded again when they changed since the last record, as at an approval spend.
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise AuditError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+
+    def same_hold(chain: list[dict[str, Any]]) -> str | None:
+        now = _standing(chain, public_key)
+        if not now or _named(now[0]) != hold:
+            return "the legal hold this release names was released while it was signed"
+        if _named(now[-1]) != through:
+            return f"a new legal hold trigger landed at audit chain entry {now[-1]['seq']} while this release was signed; run knight engagement hold release again"
+        return None
+
+    data = {"operator": operator, "reason": reason, "hold_entry": hold, "through": through, "held": len(standing), "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+    return append(engagement, HOLD_RELEASED, data, same_hold)

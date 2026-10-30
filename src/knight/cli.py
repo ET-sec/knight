@@ -1710,7 +1710,38 @@ def build_parser() -> argparse.ArgumentParser:
     ev_migrate.add_argument("--pub", required=True, help="the operator's public key")
     ev_migrate.add_argument("--passphrase-fd", type=int, help="under passphrase custody, read the passphrase from this file descriptor (its first line) instead of asking on the terminal")
     ev_migrate.set_defaults(func=_evidence_migrate)
+    engagement_cmd = sub.add_parser("engagement", help="an engagement's legal hold")
+    engagement_sub = engagement_cmd.add_subparsers(dest="action", required=True)
+    hold_cmd = engagement_sub.add_parser("hold", help="the legal hold the audit chain sets on an engagement")
+    hold_sub = hold_cmd.add_subparsers(dest="hold_action", required=True)
+    hold_release = hold_sub.add_parser("release", help="lift the legal hold standing, naming its triggers and a reason; needs the operator's key, and a passkey when the scope lists approvers")
+    hold_release.add_argument("engagement")
+    hold_release.add_argument("--reason", required=True, help="why the hold may be lifted; it is kept in the audit chain")
+    hold_release.add_argument("--scope", required=True)
+    hold_release.add_argument("--key", required=True, help="the operator's private key")
+    hold_release.add_argument("--pub", required=True, help="the operator's public key")
+    hold_release.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    hold_release.set_defaults(func=_engagement_hold_release)
     return parser
+
+
+def _engagement_hold_release(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = audit.release_hold(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), reason=args.reason, verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    data, signer = entry["data"], entry["data"]["signer"]
+    later = data["held"] - 1
+    more = f" and the {later} later trigger{'s' if later != 1 else ''} through entry {data['through']['seq']}" if later else ""
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"released the legal hold set at audit chain entry {data['hold_entry']['seq']}{more} on {args.engagement}, signed with {by}; recorded as entry {entry['seq']}")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 0
 
 
 def _evidence_migrate(args: argparse.Namespace) -> int:

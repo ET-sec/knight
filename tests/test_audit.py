@@ -594,6 +594,182 @@ def test_an_acknowledgement_that_is_wrong_in_any_way_leaves_the_pause(keys, tmp_
     assert audit.paused(chain, "r1", public) is pause
 
 
+# --- the legal hold ----------------------------------------------------
+# A hold refuses close until a signed release names it (07 IR-05, GA-030). The chain sets it, so no file lifts it.
+
+
+def refused_call(cls, kind="call", status="refused"):
+    return {"status": status, "run_id": "r1", "target": "192.0.2.10", "reasons": ["fixed"], "failure_class": cls} if kind == "call" else {"status": status, "source": "crtsh", "failure_class": cls}
+
+
+def test_an_out_of_scope_refusal_sets_a_legal_hold(home, keys):
+    # Slice 2.1 (failed before its fix: audit had no legal_hold, so nothing held an engagement a target steered).
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "target": "192.0.2.10", "reasons": []})
+    audit.append("lab-001", "call", refused_call("policy"))
+    audit.append("lab-001", "call", refused_call("target_caused", status="failed"))
+    audit.append("lab-001", "osint_query", refused_call("decoy", kind="osint_query"))
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
+    audit.append("lab-001", "call", refused_call("target_caused"))
+    audit.append("lab-001", "osint_query", refused_call("target_caused", kind="osint_query"))
+    hold = audit.legal_hold(audit.entries("lab-001"), keys[1])
+    assert hold["seq"] == 4 and hold["kind"] == "call"
+    # A target_caused refusal of a lookup holds as well.
+    assert audit.legal_hold(audit.entries("lab-001")[5:], keys[1])["kind"] == "osint_query"
+
+
+@pytest.mark.parametrize(
+    ("kind", "data"),
+    [
+        ("injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []}),
+        ("lane_stopped", {"lane": "recon", "call": 1, "run_id": "r1", "target": "192.0.2.10", "reasons": ["decoy"]}),
+        ("authorization_revoked", {"entry": {"host": "192.0.2.10"}, "reason": "the record is gone"}),
+        ("credential_revoke", {"run_id": "r1", "token_id": "abcdefgh", "reason": "engagement halted"}),
+    ],
+)
+def test_each_trigger_sets_a_legal_hold(home, keys, kind, data):
+    # Failed before its fix: no legal_hold. The triggers of map 2.1 question 9.
+    audit.append("lab-001", "credential_issue", {"run_id": "r1", "token_id": "abcdefgh"})
+    audit.append("lab-001", kind, data)
+    hold = audit.legal_hold(audit.entries("lab-001"), keys[1])
+    assert hold["seq"] == 1 and hold["kind"] == kind
+
+
+def hold_args(lab, keys, *extra, reason="the client confirmed no dispute"):
+    return ["engagement", "hold", "release", "lab-001", "--reason", reason, "--scope", str(lab), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def test_a_signed_release_lifts_the_hold_and_a_later_trigger_sets_a_new_one(home, keys, tmp_path, capsys):
+    # Slice 2.1 (failed before its fix: knight engagement hold release did not exist).
+    lab = signed_lab(tmp_path, keys)
+    assert cli.main(hold_args(lab, keys)) == 2
+    assert "engagement 'lab-001' is under no legal hold" in capsys.readouterr().err
+    audit.append("lab-001", "call", refused_call("target_caused"))
+    audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    first, second = audit.entries("lab-001")
+    # An entry that only says so lifts nothing, and a release signed by another key is refused.
+    audit.append("lab-001", audit.HOLD_RELEASED, {"hold_entry": {"seq": 0, "hash": first["hash"]}, "through": {"seq": 1, "hash": second["hash"]}, "statement": "{}", "signature": "00"})
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1])["seq"] == 0
+    other_private, other_public = tmp_path / "x.key", tmp_path / "x.pub"
+    scope.generate_key(other_private, other_public)
+    with pytest.raises(audit.AuditError, match="does not match"):
+        audit.release_hold("lab-001", "operator-1", other_private, keys[1], reason="r", verified_scope=scope.verify(lab, keys[1]))
+    assert cli.main(hold_args(lab, keys, reason=" ")) == 2
+    assert "a hold release needs a reason" in capsys.readouterr().err
+    assert cli.main(hold_args(lab, keys)) == 0
+    out = capsys.readouterr().out
+    assert "released the legal hold set at audit chain entry 0 and the 1 later trigger through entry 1" in out and "signed with the key file" in out
+    entry = audit.read("lab-001")[-1]
+    assert entry["kind"] == "legal_hold_released" and entry["data"]["operator"] == "operator-1"
+    assert entry["data"]["hold_entry"] == {"seq": 0, "hash": first["hash"]} and entry["data"]["through"] == {"seq": 1, "hash": second["hash"]}
+    assert entry["data"]["reason"] == "the client confirmed no dispute" and entry["data"]["signer"]["kind"] == "ed25519"
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
+    # Without the operator's key no release counts, so the hold stands.
+    assert audit.legal_hold(audit.entries("lab-001"), None)["seq"] == 0
+    # A release changes no fact a plan was made from.
+    assert audit.HOLD_RELEASED in decision.NO_FACT
+    # A trigger after the release sets a new hold, which needs a release of its own.
+    audit.append("lab-001", "credential_revoke", {"run_id": "r2", "token_id": "abcdefgh", "reason": "engagement halted"})
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1])["kind"] == "credential_revoke"
+    assert cli.main(hold_args(lab, keys)) == 0
+    assert "released the legal hold set at audit chain entry 4" in capsys.readouterr().out
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) is None
+
+
+def test_a_hold_release_needs_the_signer_policy(home, keys, tmp_path, monkeypatch, capsys):
+    # Failed before its fix: no release command. With passkey approvers pinned, the key file alone
+    # releases nothing, as for a resume.
+    from knight import authenticator, passkey
+
+    lab = enrolled_lab(tmp_path, keys, SoftAuthenticator())
+    verified = scope.verify(lab, keys[1])
+    hold = audit.append("lab-001", "authorization_revoked", {"entry": {"host": "192.0.2.10"}, "reason": "the record is gone"})
+    before = audit.chain_path("lab-001").read_bytes()
+
+    def no_authenticator(method):
+        def sign(document, approvers, summary):
+            raise passkey.PasskeyError("no authenticator answered")
+
+        return sign
+
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(hold_args(lab, keys)) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main(hold_args(lab, keys, "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(audit.AuditError, match="needs a passkey signature from a listed approver to release a legal hold"):
+        audit.release_hold("lab-001", "operator-1", keys[0], keys[1], reason="r", verified_scope=verified)
+    assert audit.chain_path("lab-001").read_bytes() == before
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) == hold
+
+
+def test_a_trigger_that_lands_while_a_release_is_signed_refuses_it(home, keys, tmp_path):
+    # Failed before its fix: no release. A release covers the triggers it names and no others.
+    owner = SoftAuthenticator()
+    lab = enrolled_lab(tmp_path, keys, owner)
+    verified = scope.verify(lab, keys[1])
+    hold = audit.append("lab-001", "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    landed = []
+
+    def late(document, approvers, summary):
+        landed.append(audit.append("lab-001", "call", refused_call("target_caused")))
+        return owner.signer()(document, approvers, summary)
+
+    with pytest.raises(audit.AuditError, match="a new legal hold trigger landed at audit chain entry (\\d+) while this release was signed") as refused:
+        audit.release_hold("lab-001", "operator-1", keys[0], keys[1], reason="r", verified_scope=verified, passkey_signer=late)
+    assert f"entry {landed[0]['seq']} while" in str(refused.value)
+    assert audit.HOLD_RELEASED not in [e["kind"] for e in audit.read("lab-001")]
+    assert audit.legal_hold(audit.entries("lab-001"), keys[1]) == hold
+
+
+HOLD_HASH, LATER_HASH = "d" * 64, "e" * 64
+HAND_HOLD = {"seq": 0, "engagement": "lab-001", "kind": "lane_stopped", "data": {"lane": "recon"}, "hash": HOLD_HASH}
+HAND_LATER = {"seq": 1, "engagement": "lab-001", "kind": "credential_revoke", "data": {"run_id": "r1"}, "hash": LATER_HASH}
+
+
+def hand_release(private, seq=2, statement=None, data=None, **said):
+    named, through = {"seq": 0, "hash": HOLD_HASH}, {"seq": 1, "hash": LATER_HASH}
+    body = {"engagement": "lab-001", "release": "legal_hold", "hold_entry": named, "through": through, "reason": "r", "operator": "operator-1", "time": "2026-10-30T00:00:00Z", **said}
+    text = statement if statement is not None else json.dumps(body, sort_keys=True)
+    fields = {"operator": "operator-1", "reason": "r", "hold_entry": named, "through": through, "statement": text, "signature": scope._private_key(private).sign(text.encode()).hex(), "signer": {"kind": "ed25519"}}
+    return {"seq": seq, "engagement": "lab-001", "kind": audit.HOLD_RELEASED, "data": {**fields, **(data or {})}, "hash": "f" * 64}
+
+
+def test_a_hand_built_release_lifts_the_hold_it_names(keys):
+    assert audit.legal_hold([HAND_HOLD, HAND_LATER, hand_release(keys[0])], keys[1]) is None
+
+
+def _release_by_other_key(keys, tmp_path):
+    private, public = tmp_path / "other.key", tmp_path / "other.pub"
+    scope.generate_key(private, public)
+    return [HAND_HOLD, HAND_LATER, hand_release(private)], keys[1]
+
+
+WRONG_RELEASES = {
+    "signed by another key": _release_by_other_key,
+    "another engagement": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], engagement="lab-002")], keys[1]),
+    "not a release": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], release="pause")], keys[1]),
+    "a stale hold hash": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], hold_entry={"seq": 0, "hash": LATER_HASH}, data={"hold_entry": {"seq": 0, "hash": LATER_HASH}})], keys[1]),
+    "a through that names no trigger": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], through={"seq": 7, "hash": LATER_HASH}, data={"through": {"seq": 7, "hash": LATER_HASH}})], keys[1]),
+    "a statement that is not a mapping": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], statement="[]")], keys[1]),
+    "entry names another hold than it signed": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0], data={"hold_entry": {"seq": 0, "hash": LATER_HASH}})], keys[1]),
+    "written before the hold": lambda keys, tmp: ([hand_release(keys[0], seq=-1), HAND_HOLD, HAND_LATER], keys[1]),
+    "no public key": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0])], None),
+    "a public key file that is missing": lambda keys, tmp: ([HAND_HOLD, HAND_LATER, hand_release(keys[0])], tmp / "missing.pub"),
+}
+
+
+@pytest.mark.parametrize("wrong", WRONG_RELEASES.values(), ids=WRONG_RELEASES.keys())
+def test_a_release_that_is_wrong_in_any_way_leaves_the_hold(keys, tmp_path, wrong):
+    chain, public = wrong(keys, tmp_path)
+    assert audit.legal_hold(chain, public) is HAND_HOLD
+
+
+def test_a_release_through_an_earlier_trigger_leaves_the_later_one_holding(keys):
+    # A release lifts the triggers from its hold through the one it names; a trigger after that still holds.
+    release = hand_release(keys[0], through={"seq": 0, "hash": HOLD_HASH}, data={"through": {"seq": 0, "hash": HOLD_HASH}})
+    assert audit.legal_hold([HAND_HOLD, HAND_LATER, release], keys[1]) is HAND_LATER
+
+
 # --- command line ---------------------------------------------------------------
 
 
