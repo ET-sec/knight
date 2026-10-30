@@ -300,7 +300,9 @@ def doc_with(candidates, **scope_fields):
 
 NMAP = candidate(1, "scout", "nmap", {"port_profile": "top100"})
 CRAWL = candidate(2, "web", "scrapling", {"scheme": "http", "port": 80, "max_pages": 50}, "fetch")
-JWT_LIVE = candidate(3, "identity", "jwt_tool", prof="live")
+# The exec_sha256 a plan records for the candidate; a standing entry covers it only by naming the same hash.
+EXEC = "e" * 64
+JWT_LIVE = candidate(3, "identity", "jwt_tool", prof="live") | {"exec_sha256": EXEC}
 JWT_OFFLINE = candidate(3, "identity", "jwt_tool", prof="offline")
 ZAP_ACTIVE = candidate(4, "web", "zap", prof="active")
 ZAP_BASELINE = candidate(4, "web", "zap", prof="baseline")
@@ -325,19 +327,19 @@ def approval_of(c, **scope_fields):
         (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}, "signature", "exploit class under autonomy level standing"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]},
             "standing",
             "a standing approval in the signed scope",
         ),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "offline", "target": TARGET, "exec_sha256": EXEC}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test"}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "other.lab.test", "exec_sha256": EXEC}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -345,7 +347,7 @@ def approval_of(c, **scope_fields):
         # The gate names a standing approval before the autonomous level.
         (
             JWT_LIVE,
-            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]},
+            {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]},
             "standing",
             "a standing approval in the signed scope",
         ),
@@ -353,7 +355,7 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["fe80::1%eth0"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0"}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "fe80::1%eth0", "exec_sha256": EXEC}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -371,7 +373,7 @@ def approval_of(c, **scope_fields):
         (TSHARK, {"capture": ["bücher.example"]}, "refused", "capture needs a segment"),
         (
             JWT_LIVE,
-            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example"}]},
+            {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": "bücher.example", "exec_sha256": EXEC}]},
             "signature",
             "exploit class under autonomy level standing",
         ),
@@ -386,14 +388,32 @@ def test_standing_approvals_that_are_not_mappings_are_ignored():
     assert approval_of(JWT_LIVE, autonomy={"level": "standing", "allow_never_auto": ["credential_use"]}, standing_approvals=["identity/jwt_tool"])["basis"] == "signature"
 
 
+# Slice 3.4/6: as in the gate, a standing entry covers a candidate only for the exec_sha256 it names and its subject kind.
+def test_a_standing_entry_counts_only_for_its_exec_sha256_and_subject_kind():
+    level = {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}}
+    entry = {"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}
+
+    def basis(c, e):
+        return approval_of(c, **level, standing_approvals=[e])["basis"]
+
+    assert basis(JWT_LIVE, entry) == "standing"
+    assert basis(JWT_LIVE, entry | {"exec_sha256": "f" * 64}) == "signature"
+    assert basis(JWT_LIVE, {k: v for k, v in entry.items() if k != "exec_sha256"}) == "signature"
+    # A candidate from a plan that bound no hash is covered by no entry.
+    assert basis(JWT_LIVE | {"exec_sha256": None}, entry | {"exec_sha256": None}) == "signature"
+    assert basis({k: v for k, v in JWT_LIVE.items() if k != "exec_sha256"}, entry) == "signature"
+    assert basis(JWT_LIVE, entry | {"subject_kind": "host"}) == "standing"
+    assert basis(JWT_LIVE, entry | {"subject_kind": "artifact"}) == "signature"
+
+
 @pytest.mark.parametrize(
     "c, fields",
     [
         (JWT_LIVE, {}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}}),
         (JWT_LIVE, {"autonomy": {"level": "autonomous"}}),
-        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}),
-        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}),
+        (JWT_LIVE, {"autonomy": {"level": "standing", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]}),
+        (JWT_LIVE, {"autonomy": {"level": "autonomous", "allow_never_auto": ["credential_use"]}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]}),
         (JWT_OFFLINE, {}),
         (ZAP_BASELINE, {}),
         (ZAP_ACTIVE, {"autonomy": {"level": "autonomous"}}),
@@ -408,6 +428,8 @@ def test_the_basis_agrees_with_the_real_gate(home, tmp_path, keys, c, fields):
     """The estimate reads the gate's rules the way the planner does; the gate itself is the check."""
     verified = scope.verify(signed(tmp_path, keys, **fields), keys[1])
     call = {"engagement": "lab-001", "run_id": "est", "lane": c["lane"], "tool": c["tool"], "target": c["target"], "inputs": c["inputs"], "planned": True} | ({"profile": c["profile"]} if c.get("profile") else {})
+    # The hash the harness sets on the call; the plan records the same one on the candidate.
+    call |= {"exec_sha256": c["exec_sha256"]} if c.get("exec_sha256") else {}
     # The run loop hands the gate a one-port profile's port; the gate check here does the same.
     call |= profile.egress_fields(c["lane"], c["tool"], c.get("profile"), c["inputs"])
     decision = gate.ask(call, verified)

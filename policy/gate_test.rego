@@ -442,18 +442,22 @@ test_caller_cannot_set_class if not allowed(object.union(zap, {"profile": "activ
 # --- standing approvals ----------------------------------------------------
 
 # Standing approvals count at the standing level, for planned calls. ZAP's
-# active profile changes data, so the scope must also lift data_change.
+# active profile changes data, so the scope must also lift data_change. Each
+# entry names the exec_sha256 of what it covers, as the harness sets it on
+# the call.
+zap_entry := {"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop", "exec_sha256": "eee"}
+
 standing := object.union(scope, {
-	"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop"}],
+	"standing_approvals": [zap_entry],
 	"autonomy": {"level": "standing", "allow_never_auto": ["data_change"]},
 })
 
-zap_active := object.union(zap, {"profile": "active", "planned": true})
+zap_active := object.union(zap, {"profile": "active", "planned": true, "exec_sha256": "eee"})
 
 test_standing_approval_allows_listed_profile if allowed_with(zap_active, standing)
 
 test_standing_approval_is_profile_specific if {
-	s := object.union(standing, {"standing_approvals": [{"lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop"}]})
+	s := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"profile": "baseline"})]})
 	not allowed_with(zap_active, s)
 }
 
@@ -462,12 +466,71 @@ test_standing_approval_is_target_specific if {
 	not allowed_with(object.union(zap_active, {"target": "dvwa"}), s)
 }
 
+# Slice 3.4/6: a standing entry binds exec_sha256, so an edit to the profile,
+# the catalog entry, the image or the limits after the scope was signed
+# leaves the entry covering nothing.
+zap_needs_approval := "\"zap\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan"
+
+test_standing_needs_exec_sha256 if {
+	not allowed_with(object.remove(zap_active, ["exec_sha256"]), standing)
+	not allowed_with(object.union(zap_active, {"exec_sha256": ""}), standing)
+	not allowed_with(object.union(zap_active, {"exec_sha256": null}), standing)
+	zap_needs_approval in reasons_with(object.remove(zap_active, ["exec_sha256"]), standing)
+}
+
+# The harness's hash for the call moves with the profile's memory; the entry still names the hash it was signed with.
+test_standing_stops_after_a_memory_edit if {
+	edited := object.union(zap_active, {"exec_sha256": "fff"})
+	not allowed_with(edited, standing)
+	not gate.standing_ok with input as edited with data.scope as standing with time.now_ns as noon
+	zap_needs_approval in reasons_with(edited, standing)
+}
+
+# One entry per hash: a scope used on two hosts lists one for each.
+test_standing_entries_one_per_hash if {
+	s := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"exec_sha256": "ddd"}), zap_entry]})
+	allowed_with(zap_active, s)
+	allowed_with(object.union(zap_active, {"exec_sha256": "ddd"}), s)
+	not allowed_with(object.union(zap_active, {"exec_sha256": "fff"}), s)
+}
+
+# An entry with no subject_kind covers a host, the only kind a target lane call names.
+test_standing_entry_binds_the_subject_kind if {
+	host := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"subject_kind": "host"})]})
+	allowed_with(zap_active, host)
+	allowed_with(object.union(zap_active, {"subject_kind": "host"}), standing)
+	not allowed_with(object.union(zap_active, {"subject_kind": "artifact"}), standing)
+	other := object.union(standing, {"standing_approvals": [object.union(zap_entry, {"subject_kind": "artifact"})]})
+	not allowed_with(zap_active, other)
+}
+
+# An entry from before entries bound what a call runs refuses the scope until it is listed with its hash and re-signed.
+legacy_standing := "every standing approval needs the exec_sha256 of what it covers, which knight tools list prints; add it to each entry and re-sign the scope"
+
+test_legacy_standing_entry_is_refused if {
+	legacy := object.union(standing, {"standing_approvals": [object.remove(zap_entry, ["exec_sha256"])]})
+	not allowed_with(zap_active, legacy)
+	not allowed_with(recon, legacy)
+	legacy_standing in reasons_with(recon, legacy)
+	count([r | some r in reasons_with(recon, legacy); contains(r, "malformed")]) == 0
+	gate.run_wide with input as recon with data.scope as legacy with time.now_ns as noon
+}
+
+test_legacy_standing_entry_is_refused_beside_a_bound_one if {
+	s := object.union(standing, {"standing_approvals": [zap_entry, object.union(zap_entry, {"exec_sha256": " "})]})
+	not allowed_with(zap_active, s)
+	legacy_standing in reasons_with(zap_active, s)
+	autonomous := object.union(s, {"autonomy": {"level": "autonomous", "allow_never_auto": ["data_change"]}})
+	not allowed_with(zap_active, autonomous)
+	not allowed_with(recon, object.union(s, {"standing_approvals": ["web/zap/active"]}))
+}
+
 # --- capture ---------------------------------------------------------------
 
-capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5"}
+capture := {"engagement": "lab-001", "run_id": "r1", "lane": "capture", "tool": "tshark", "target": "10.20.0.5", "exec_sha256": "eee"}
 
 capture_scope := object.union(scope, {
-	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24"}],
+	"standing_approvals": [{"lane": "capture", "tool": "tshark", "target": "10.20.0.0/24", "exec_sha256": "eee"}],
 	"autonomy": {"level": "standing"},
 })
 
@@ -581,10 +644,10 @@ test_garak_without_profile_denied if not allowed(garak)
 
 test_garak_harmful_content_with_standing_approval_allowed if {
 	s := object.union(scope, {
-		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop"}],
+		"standing_approvals": [{"lane": "ai", "tool": "garak", "profile": "harmful-content", "target": "juice-shop", "exec_sha256": "eee"}],
 		"autonomy": {"level": "standing"},
 	})
-	allowed_with(object.union(garak, {"profile": "harmful-content", "planned": true}), s)
+	allowed_with(object.union(garak, {"profile": "harmful-content", "planned": true, "exec_sha256": "eee"}), s)
 }
 
 # --- address forms -----------------------------------------------------------
@@ -750,6 +813,7 @@ test_a_private_answer_for_a_name_off_the_lab_is_refused_without_a_covering_entry
 		not allowed_with(resolved(a), attested(a))
 		reasons_with(resolved(a), attested(a)) == {special_msg(a, row)}
 	}
+
 	# A range around the block covers the answer but does not lie inside the block.
 	wide := object.union(with_auth(internal_auth), {"targets": ["juice-shop", "192.0.0.0/2"]})
 	reasons_with(resolved("192.168.1.10"), wide) == {special_msg("192.168.1.10", "192.168.0.0/16")}
@@ -761,6 +825,7 @@ test_a_private_answer_inside_a_covering_scope_entry_passes if {
 		s := object.union(attested("192.168.1.10"), {"targets": ["juice-shop", e]})
 		allowed_with(resolved("192.168.1.10"), s)
 	}
+
 	# The scope's own 10.20.0.0/24 covers its answers, and a lab name or an address target is not screened.
 	allowed_with(resolved("10.20.0.5"), with_auth(internal_auth))
 	lab := object.union(with_auth(internal_auth), {"targets": ["juice-shop.lab.test", "10.20.0.0/24"]})

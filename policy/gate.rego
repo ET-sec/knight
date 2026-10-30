@@ -954,8 +954,12 @@ uncovered contains e if {
 }
 
 # A standing approval is written into the signed scope: this lane may run
-# this tool profile against this target for the whole engagement. It counts
-# at the standing and autonomous levels, and never for a never-auto effect.
+# this tool profile against this target for the whole engagement, as long as
+# what the call runs still hashes to the entry's exec_sha256 (the profile
+# file, catalog entry, images, isolation, network mode and limits, which
+# the harness hashes). An entry with no subject_kind covers a host. It
+# counts at the standing and autonomous levels, and never for a never-auto
+# effect.
 standing_ok if {
 	call_class in gated_classes
 	autonomy_level in {"standing", "autonomous"}
@@ -965,6 +969,8 @@ standing_ok if {
 	s.tool == input.tool
 	object.get(s, "profile", "") == object.get(input, "profile", "")
 	matches(s.target)
+	s.exec_sha256 == input.exec_sha256
+	object.get(s, "subject_kind", "host") == object.get(input, "subject_kind", "host")
 }
 
 autonomous_ok if {
@@ -997,8 +1003,8 @@ approval_basis := "autonomous" if {
 }
 
 # An autonomy block the gate cannot read refuses every call, and so do
-# standing approvals the level would ignore, so the scope never says more
-# than the gate does.
+# standing approvals the level would ignore and standing approvals that bind
+# no exec_sha256, so the scope never says more than the gate does.
 autonomy_sound if {
 	is_object(autonomy)
 	every k in object.keys(autonomy) {
@@ -1010,11 +1016,26 @@ autonomy_sound if {
 		e in never_auto
 	}
 	not standing_ignored
+	not standing_unbound
 }
 
 standing_ignored if {
 	autonomy_level == "ask"
 	count(object.get(data.scope, "standing_approvals", [])) > 0
+}
+
+# An entry from before standing approvals bound what a call runs names no
+# exec_sha256. The scope is refused until it lists one and is signed again,
+# rather than the entry being skipped, so a dead approval never sits in a
+# signed scope unseen. An entry that is not an object binds nothing either.
+standing_unbound if {
+	some s in object.get(data.scope, "standing_approvals", [])
+	not standing_bound(s)
+}
+
+standing_bound(s) if {
+	is_object(s)
+	nonempty(s.exec_sha256)
 }
 
 # --- reasons, for the decision record --------------------------------------
@@ -1465,10 +1486,13 @@ deny contains "scope autonomy is malformed: only level and allow_never_auto are 
 	is_object(autonomy)
 	autonomy_level in autonomy_levels
 	not standing_ignored
+	not standing_unbound
 	not autonomy_sound
 }
 
 deny contains "the scope lists standing approvals but its autonomy level is ask, which ignores them; set autonomy.level to standing to use them, or remove them; then re-sign the scope" if standing_ignored
+
+deny contains "every standing approval needs the exec_sha256 of what it covers, which knight tools list prints; add it to each entry and re-sign the scope" if standing_unbound
 
 deny contains msg if {
 	call_class == "capture"

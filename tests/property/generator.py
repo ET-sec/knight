@@ -234,10 +234,12 @@ def _autonomy(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> N
     if rng.random() < 0.8:
         call["planned"] = rng.choice([True, True, True, False, "true"])
     if rng.random() < 0.6:
-        s = {"lane": call["lane"], "tool": call["tool"], "target": rng.choice([call.get("target"), "10.20.30.0/24", "other.lab.test"])}
+        # A standing entry binds the exec_sha256 of what the call runs; the call carries it as the harness sets it.
+        s = {"lane": call["lane"], "tool": call["tool"], "target": rng.choice([call.get("target"), "10.20.30.0/24", "other.lab.test"]), "exec_sha256": EXEC}
         if "profile" in call:
             s["profile"] = call["profile"]
         sc["standing_approvals"] = [s]
+        call["exec_sha256"] = EXEC
 
 
 def _halt(rng: random.Random, sc: dict[str, Any], call: dict[str, Any]) -> None:

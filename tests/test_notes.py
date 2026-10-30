@@ -27,6 +27,7 @@ def checks(n, side):
 
 
 METASPLOIT = {"lane": "infra", "tool": "metasploit", "profile": "check"}
+EXEC = "e" * 64
 JWT = {"lane": "identity", "tool": "jwt_tool", "profile": "live"}
 ZAP = {"lane": "web", "tool": "zap", "profile": "active"}
 
@@ -79,8 +80,8 @@ def test_a_probed_service_is_not_inferred_only(home, tmp_path, keys):
 
 
 def test_the_defender_names_rank_one_and_a_standing_approval(home, tmp_path, keys):
-    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET}]
-    doc = with_candidate(lab_plan(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing), rank=1, **METASPLOIT)
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": EXEC}]
+    doc = with_candidate(lab_plan(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing), rank=1, exec_sha256=EXEC, **METASPLOIT)
     n = notes.for_plan(doc)["1"]
     assert checks(n, "defender") == ["ranked_first", "named_in_scope"]
 
@@ -94,10 +95,13 @@ def test_the_defender_names_rank_one_and_a_standing_approval(home, tmp_path, key
         {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "bücher.example"},
         {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "fe80::1%eth0"},
         {"lane": "infra", "tool": "metasploit", "profile": "check", "target": 7},
+        {"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET},
+        {"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": "0" * 64},
     ],
 )
 def test_a_standing_approval_for_something_else_names_nothing(home, tmp_path, keys, entry):
-    doc = with_candidate(lab_plan(tmp_path, keys), **METASPLOIT)
+    doc = with_candidate(lab_plan(tmp_path, keys), exec_sha256=EXEC, **METASPLOIT)
+    doc["recorded"]["scope"]["autonomy"] = {"level": "standing"}
     doc["recorded"]["scope"]["standing_approvals"] = [entry]
     assert "named_in_scope" not in checks(notes.for_plan(doc)["2"], "defender")
 
@@ -166,14 +170,14 @@ def test_a_profiles_key_of_any_other_shape_gives_no_class_as_in_the_gate(profile
 
 
 def test_a_standing_approval_the_gate_would_ignore_names_nothing(home, tmp_path, keys):
-    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET}]
-    doc = with_candidate(lab_plan(tmp_path, keys), **METASPLOIT)
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": EXEC}]
+    doc = with_candidate(lab_plan(tmp_path, keys), exec_sha256=EXEC, **METASPLOIT)
     # Level ask ignores standing approvals.
     doc["recorded"]["scope"]["standing_approvals"] = standing
     assert "named_in_scope" not in checks(notes.for_plan(doc)["2"], "defender")
     # A never-auto effect the scope does not lift is never covered by one.
-    jwt = with_candidate(lab_plan(tmp_path, keys), **JWT)
-    jwt["recorded"]["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET}]}
+    jwt = with_candidate(lab_plan(tmp_path, keys), exec_sha256=EXEC, **JWT)
+    jwt["recorded"]["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [{"lane": "identity", "tool": "jwt_tool", "profile": "live", "target": TARGET, "exec_sha256": EXEC}]}
     assert "named_in_scope" not in checks(notes.for_plan(jwt)["2"], "defender")
 
 

@@ -146,8 +146,12 @@ Exploit and capture class calls need an approval. A per-call approval travels wi
 | `tool` | string | yes | Catalog tool id. |
 | `profile` | string | no | Catalog profile. Leave it out only for a tool without profiles. |
 | `target` | string | yes | Hostname, address or range the approval covers. |
+| `exec_sha256` | 64 lowercase hex characters | yes | The hash of what the call runs: its profile file, catalog entry, images, isolation, network mode and limits. `knight tools list` prints it for each profile. |
+| `subject_kind` | `host` | no | What `target` names. Missing means `host`, the only kind so far. |
 
-It covers that lane, tool, profile and target for the whole engagement window. The call must still pass every other check, including exclusions, decoys and the kill switch.
+It covers that lane, tool, profile and target for the whole engagement window, while what the call runs still hashes to `exec_sha256`. Editing the profile, its catalog entry, an image, the limits or anything else the hash covers ends the approval: the call then needs a signature until the entry names the new hash and the scope is signed again. A profile with one egress port hashes its port, so `knight tools list` names the default port its hash was taken with, and a call on another port has another hash. The call must still pass every other check, including exclusions, decoys and the kill switch.
+
+A scope with a standing approval that names no `exec_sha256`, written before entries carried one, fails the schema check, and the gate refuses every call under it: add the hash to each entry and sign the scope again.
 
 A standing approval counts only when `autonomy.level` is `standing` or `autonomous`, only for a planned call (one that names a recorded plan and rank), and never for a never-auto effect the scope does not allow by name. A scope that lists standing approvals at level `ask` is refused, so a scope cannot list approvals the gate would quietly ignore. Set `autonomy.level: standing` or remove them, then re-sign. `autonomy` is explained below.
 
@@ -156,7 +160,7 @@ autonomy:
   level: standing
   allow_never_auto: [data_change]   # ZAP active changes data on the target
 standing_approvals:
-  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test}
+  - {lane: web, tool: zap, profile: active, target: juice-shop.lab.test, exec_sha256: <the web/zap/active hash knight tools list prints>}
 ```
 
 ### Autonomy and never-auto effects

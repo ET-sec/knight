@@ -562,6 +562,60 @@ def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, 
     assert json.loads(result.record.read_text())["status"] == "refused"
 
 
+# Slice 3.4/6: a standing approval binds the exec_sha256 of what it covers, so an edit to the profile, the catalog
+# entry, the images or the limits after the scope was signed leaves the entry covering nothing.
+CHECK = {"engagement": "lab-001", "run_id": "s1", "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "inputs": {}}
+
+
+@pytest.fixture
+def check_profile(monkeypatch):
+    """A test-only exploit profile for metasploit's check profile, which the repository does not ship: nmap's, held as
+    a mapping the test edits, read back as the bytes a file of it would hold. knight run refuses a tool on the
+    catalog's grandfather list, metasploit among them, so the list is emptied too."""
+    data = dict(profile.load("scout", "nmap").data)
+    real = profile.read
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
+            return profile.Profile(dict(data)), "profiles/infra/metasploit.check.yaml", yaml.safe_dump(data).encode()
+        return real(lane, tool, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+    monkeypatch.setattr(run.tools, "grandfathered", frozenset)
+    return data
+
+
+@needs_opa
+def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_after_the_plan_record(tmp_path, home, docker, check_profile, rootless_daemon):
+    from knight import decision
+
+    signed_hash = binding.exec_sha256("infra", "metasploit", "check", {})
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": signed_hash}
+    path = tmp_path / "standing.yaml"
+    doc = yaml.safe_load(EXAMPLE.read_text())
+    doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": [entry]}
+    path.write_text(yaml.safe_dump(doc))
+    private, public = tmp_path / "standing.key", tmp_path / "standing.pub"
+    scope.generate_key(private, public)
+    scope.sign(path, private)
+    verified = scope.verify(path, public)
+    # The plan record: one candidate, the check, with the hash the plan bound.
+    candidate = {"rank": 1, "key": f"infra/metasploit/check/{CHECK['target']}", **{k: CHECK[k] for k in ("lane", "tool", "profile", "target", "inputs")}, "exec_sha256": signed_hash}
+    sha = "5" * 64
+    audit.append("lab-001", "plan", {"sha256": sha, "scope_sha256": decision.scope_sha256(verified), "chain_head": None, "candidates": [candidate]})
+    ran = run.execute(dict(CHECK, plan_sha256=sha, rank=1), verified, public)
+    assert ran.status == "done", ran.reasons
+    assert json.loads(ran.record.read_text())["approval_basis"] == "standing"
+    # The profile's memory changes after the plan record: the harness's hash for the call moves, and the entry names the old one.
+    check_profile["memory"] = "2g"
+    assert binding.exec_sha256("infra", "metasploit", "check", {}) != signed_hash
+    started = len(docker.calls)
+    refused = run.execute(dict(CHECK, run_id="s2", plan_sha256=sha, rank=1), verified, public)
+    assert refused.status == "refused" and refused.gate_refused
+    assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in refused.reasons
+    assert len(docker.calls) == started
+
+
 def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.gate, "ask", lambda call, scope: pytest.fail("a dry run never asks the gate"))
     body = zap_report(("GET", "/a"), ("GET", "/b"))

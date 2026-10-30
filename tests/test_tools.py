@@ -14,7 +14,7 @@ from opabin import needs_opa
 
 import dockerargv
 import livelab
-from knight import cli, daemons, images, parse, profile, run, tools
+from knight import binding, cli, daemons, images, parse, profile, run, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -202,6 +202,26 @@ def test_tools_list_shows_origin_and_runnable_profiles(capsys):
     assert rows["nmap"]["wrapper"] == "nmap/" and rows["naabu"]["wrapper"] == "naabu/"
     assert rows["mcp-fuzz"]["origin"] == "in_house"
     assert rows["crtsh"]["builds"] == ["osint"] and rows["crtsh"]["runnable"] == ["osint/crtsh"]
+
+
+# Slice 3.4/6: a standing entry names the exec_sha256 of what it covers, and knight tools list is where an operator reads it.
+def test_tools_list_prints_each_profiles_exec_sha256(capsys):
+    assert cli.main(["tools", "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    nmap = binding.exec_sha256("scout", "nmap")
+    zap = binding.exec_sha256("web", "zap", "baseline")
+    assert f"{'':<15} exec_sha256 scout/nmap: {nmap}" in lines
+    # A one-port profile's hash holds its port, so the line names the default it was taken with.
+    assert f"{'':<15} exec_sha256 web/zap/baseline: {zap} (port 80, its default; another port has another hash)" in lines
+    assert f"{'':<15} exec_sha256 web/replay/request: none until a call names its inputs (finding None is not a finding id: F- and 24 lower-case hex digits)" in lines
+    # An OSINT lookup needs no approval, so it binds no hash.
+    assert not [line for line in lines if "exec_sha256 osint/" in line]
+    assert cli.main(["tools", "list", "--json"]) == 0
+    rows = {r["tool"]: r for r in json.loads(capsys.readouterr().out)}
+    assert rows["nmap"]["exec_sha256"] == {"scout/nmap": nmap}
+    assert rows["zap"]["exec_sha256"] == {"web/zap/baseline": zap}
+    assert rows["replay"]["exec_sha256"] == {"web/replay/request": None}
+    assert rows["crtsh"]["exec_sha256"] == {} and rows["burp"]["exec_sha256"] == {}
 
 
 def test_knight_tools_list_names_a_grandfathered_tools_milestone(capsys, monkeypatch):

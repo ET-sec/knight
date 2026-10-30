@@ -410,7 +410,7 @@ def test_a_plan_candidate_carries_exec_sha256_and_check_replays_it(home, tmp_pat
 
 @needs_opa
 def test_preflight_lists_a_standing_matching_candidate_as_allowed(home, tmp_path, keys, monkeypatch):
-    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET}]
+    standing = [{"lane": "infra", "tool": "metasploit", "profile": "check", "target": TARGET, "exec_sha256": "e" * 64}]
     path = signed(tmp_path, keys, autonomy={"level": "standing"}, standing_approvals=standing)
     doc = plan.make("lab-001", path, keys[1])
     # Exploit work no rule plans yet, added the way a rule set that plans it would, with the hash its plan records.

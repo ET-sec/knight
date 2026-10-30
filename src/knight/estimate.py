@@ -350,12 +350,16 @@ def _matches(target: str, entry: Any) -> bool:
 
 
 def _standing(s: Any, c: dict[str, Any]) -> bool:
+    """The gate's `standing_ok` match: an entry covers a candidate only for the exec_sha256 it names and its subject kind, host when missing."""
     return (
         isinstance(s, dict)
         and s.get("lane") == c["lane"]
         and s.get("tool") == c["tool"]
         and s.get("profile", "") == (c.get("profile") or "")
         and _matches(c["target"], s.get("target"))
+        and isinstance(s.get("exec_sha256"), str)
+        and s["exec_sha256"] == c.get("exec_sha256")
+        and s.get("subject_kind", "host") == c.get("subject_kind", "host")
     )
 
 

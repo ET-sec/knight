@@ -938,12 +938,33 @@ def _pages(args: argparse.Namespace) -> int:
     return 0
 
 
+def _exec_hashes(runnable: list[str]) -> dict[str, tuple[str | None, str]]:
+    """Each runnable lane/tool[/profile] the gate can need a signature for, with its exec_sha256 for a call that
+    names no inputs and a note to print after it. A standing approval names this hash. An OSINT lookup needs no
+    approval, so it binds none; a profile that cannot hash without inputs gets None and the reason."""
+    out: dict[str, tuple[str | None, str]] = {}
+    for name in runnable:
+        lane, tool, *rest = name.split("/")
+        if lane == "osint":
+            continue
+        try:
+            members = binding.members(lane, tool, rest[0] if rest else None, {})
+        except binding.BindingError as exc:
+            out[name] = (None, f"none until a call names its inputs ({exc})")
+            continue
+        port = members["network_mode"]["port"]
+        note = f" (port {port}, its default; another port has another hash)" if port is not None else ""
+        out[name] = (hashlib.sha256(binding.canonical_bytes(members)).hexdigest(), note)
+    return out
+
+
 def _tools_list(args: argparse.Namespace) -> int:
     rows = tools.rows()
+    hashes = [_exec_hashes(r["runnable"]) if r["grandfathered"] is None else {} for r in rows]
     if args.json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps([r | {"exec_sha256": {k: h for k, (h, _) in found.items()}} for r, found in zip(rows, hashes, strict=True)], indent=2))
         return 0
-    for r in rows:
+    for r, found in zip(rows, hashes, strict=True):
         where = "in house" if r["origin"] == "in_house" else f"third party, {r['upstream']}"
         wrap = f", wrapped by {r['wrapper']}" if r["wrapper"] else ""
         if r["grandfathered"] is not None:
@@ -952,6 +973,8 @@ def _tools_list(args: argparse.Namespace) -> int:
             ready = ", ".join(r["runnable"]) or "nothing yet (no profile file)"
         print(f"{t(r['tool']):<15} {t(r['status']):<10} {t(where)}{t(wrap)}")
         print(f"{'':<15} runs as: {t(ready)}")
+        for name, (h, note) in found.items():
+            print(f"{'':<15} exec_sha256 {t(name)}: {h}{t(note)}" if h else f"{'':<15} exec_sha256 {t(name)}: {t(note)}")
     return 0
 
 

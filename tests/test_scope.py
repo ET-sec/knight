@@ -331,6 +331,40 @@ def test_a_signed_scope_that_breaks_the_schema_is_refused(lab, keys):
         scope.verify(lab, keys[1])
 
 
+# Slice 3.4/6: a standing entry binds the exec_sha256 of what it covers; one without it is refused until it is re-signed.
+ENTRY = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64}
+
+
+def with_standing(lab, *entries):
+    doc = yaml.safe_load(lab.read_text())
+    doc["scope"] |= {"autonomy": {"level": "standing"}, "standing_approvals": list(entries)}
+    lab.write_text(yaml.safe_dump(doc))
+
+
+def test_a_standing_entry_with_its_exec_sha256_verifies(lab, keys):
+    with_standing(lab, ENTRY, ENTRY | {"exec_sha256": "d" * 64, "subject_kind": "host"})
+    scope.sign(lab, keys[0])
+    assert scope.verify(lab, keys[1])["standing_approvals"][1]["subject_kind"] == "host"
+
+
+@pytest.mark.parametrize(
+    "entry, problem",
+    [
+        ({k: v for k, v in ENTRY.items() if k != "exec_sha256"}, "standing_approvals[0]: missing required field 'exec_sha256'"),
+        (ENTRY | {"exec_sha256": "E" * 64}, f"standing_approvals[0].exec_sha256: {'E' * 64!r} does not match"),
+        (ENTRY | {"exec_sha256": "e" * 63}, f"standing_approvals[0].exec_sha256: {'e' * 63!r} does not match"),
+        (ENTRY | {"exec_sha256": None}, "standing_approvals[0].exec_sha256: expected string"),
+        (ENTRY | {"subject_kind": "artifact"}, "standing_approvals[0].subject_kind: 'artifact' is not one of ['host']"),
+    ],
+)
+def test_a_standing_entry_without_a_well_formed_exec_sha256_is_refused(lab, keys, entry, problem):
+    with_standing(lab, entry)
+    scope.sign(lab, keys[0])
+    with pytest.raises(scope.ScopeError, match="does not match the scope schema") as refused:
+        scope.verify(lab, keys[1])
+    assert problem in str(refused.value)
+
+
 def test_an_unquoted_window_time_is_refused(lab, keys):
     lab.write_text(lab.read_text().replace('"2026-10-13T00:00:00Z"', "2026-10-13T00:00:00Z"))
     with pytest.raises(scope.ScopeError, match="quote timestamps"):

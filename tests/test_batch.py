@@ -389,8 +389,9 @@ def test_the_gate_reports_autonomous_work(home, tmp_path, keys):
 
 
 def test_the_gate_reports_standing_work_and_free_work(home, tmp_path, keys):
-    s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "standing"}, standing_approvals=[{"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test"}])
-    assert gate.ask(dict(EXPLOIT, planned=True), s).approval_basis == "standing"
+    entry = {"lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64}
+    s = lab_scope(signed(tmp_path, keys), keys, autonomy={"level": "standing"}, standing_approvals=[entry])
+    assert gate.ask(dict(EXPLOIT, planned=True, exec_sha256="e" * 64), s).approval_basis == "standing"
     recon = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
     assert gate.ask(recon, s).approval_basis == "none"
 
