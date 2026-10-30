@@ -232,14 +232,16 @@ Stopped = Callable[[bool], str | None]
 class Backend(Protocol):
     """A place to run tool containers. Docker is the only one."""
 
-    def image(self, prof: profile.Profile, engagement: str | None = None) -> str:
+    def image(self, prof: profile.Profile, engagement: str | None = None, *, bound: str | None = None) -> str:
         """The tool's image, built or found, and refused when its scan flags it and no waiver covers it (images.vet).
-        A waiver applied goes into `engagement`'s audit chain. Raises images.ImageError, profile.ProfileError or
-        daemons.DaemonError."""
+        A waiver applied goes into `engagement`'s audit chain. `bound` is the image as the call's exec_sha256 names it
+        (binding.py): a folder that hashes to anything else raises images.SourceMoved before anything is built.
+        Raises images.ImageError, profile.ProfileError or daemons.DaemonError."""
         ...
 
-    def guard_image(self, engagement: str | None = None) -> str:
-        """The egress guard's image, built or found and vetted as `image` is. Raises guard.GuardError or daemons.DaemonError."""
+    def guard_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
+        """The egress guard's image, built or found and vetted as `image` is, with `bound` as there. Raises
+        images.SourceMoved, guard.GuardError or daemons.DaemonError."""
         ...
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
@@ -442,13 +444,13 @@ class Docker:
     def __init__(self, daemon: daemons.Daemon) -> None:
         self.daemon = daemon
 
-    def image(self, prof: profile.Profile, engagement: str | None = None) -> str:
+    def image(self, prof: profile.Profile, engagement: str | None = None, *, bound: str | None = None) -> str:
         if "build" in prof.data:
-            return images.ensure(prof.data["build"], daemon=self.daemon, engagement=engagement)
+            return images.ensure(prof.data["build"], daemon=self.daemon, engagement=engagement, bound=bound)
         return prof.data["image"]
 
-    def guard_image(self, engagement: str | None = None) -> str:
-        return guard.ensure_image(daemon=self.daemon, engagement=engagement)
+    def guard_image(self, engagement: str | None = None, *, bound: str | None = None) -> str:
+        return guard.ensure_image(daemon=self.daemon, engagement=engagement, bound=bound)
 
     def lab_subnets(self) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
         return self._subnets(lab.NETWORK, "the lab network")

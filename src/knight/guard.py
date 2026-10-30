@@ -102,9 +102,12 @@ def image_tag(root: Path | None = None) -> str:
     return images.tag("guard", root)
 
 
-def ensure_image(*, daemon: daemons.Daemon, engagement: str | None = None) -> str:
+def ensure_image(*, daemon: daemons.Daemon, engagement: str | None = None, bound: str | None = None) -> str:
+    """The guard's image tag; `bound` is as for images.ready, and a moved folder raises images.SourceMoved itself."""
     try:
-        return images.ensure("guard", daemon=daemon, engagement=engagement)
+        return images.ensure("guard", daemon=daemon, engagement=engagement, bound=bound)
+    except images.SourceMoved:
+        raise
     except images.ImageError as exc:
         raise GuardError(f"cannot build the egress guard: {exc}") from exc
 

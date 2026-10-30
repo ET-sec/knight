@@ -706,7 +706,8 @@ def _execute(
     slots = {"target": call["target"], "limits.requests_per_second_per_target": str(rate)}
     try:
         # The file for the catalog profile the gate classes, so the command that runs is the one the gate judged.
-        prof = profile.load(call["lane"], call["tool"], catalog_profile=call.get("profile"))
+        # Read once: the command line, the container's limits and exec_sha256 all come from these bytes.
+        prof, _, raw = profile.read(call["lane"], call["tool"], catalog_profile=call.get("profile"))
         values = prof.values(inputs)
         # A one-port profile reaches the port its typed input names, and only that port: the gate checks it and the guard opens it.
         egress_port = prof.egress_port(inputs)
@@ -737,7 +738,8 @@ def _execute(
     call["args_sha256"] = digest
     try:
         # Set before the dry run returns, so batch signing and knight approve --call read it, and before the gate.
-        call["exec_sha256"] = binding.exec_sha256(call["lane"], call["tool"], call.get("profile"), inputs)
+        bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw))
+        call["exec_sha256"] = binding.digest(bound)
     except binding.BindingError as exc:
         result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
         if not dry_run:
@@ -912,15 +914,23 @@ def _execute(
         # A lab name is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
         # step of its own), and nmap is built from a folder too, so that image is ready here as well. A name
         # off the lab is looked up over DNS over HTTPS below and needs no image.
+        # Each image is checked against the one exec_sha256 bound: a build folder that changed since the hash was
+        # taken is refused before anything is built (images.ready), and a pinned image must be the string hashed.
         try:
-            image = box.image(prof, call["engagement"])
+            image = box.image(prof, call["engagement"], bound=bound["image"])
+            if "build" not in prof.data and image != bound["image"]:
+                raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
             resolve_image = None
             if network == lab.NETWORK and not gate.is_ip_literal(target):
                 lookup_prof = resolver(prof)
                 resolve_image = image if lookup_prof is prof else box.image(lookup_prof, call["engagement"])
-            guard_image = box.guard_image(call["engagement"])
+            guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
+        except images.SourceMoved as exc:
+            # What runs is not what the approval, the batch or the standing entry was given for: refused before any
+            # claim or spend. No target caused it.
+            return refuse([str(exc)], failure.POLICY)
         except (images.ImageError, guard.GuardError, profile.ProfileError) as exc:
             # An image that cannot be built fails the same way on the next try.
             return refuse([str(exc)], failure.INFRA_FATAL)

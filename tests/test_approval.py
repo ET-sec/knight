@@ -9,6 +9,7 @@ from opabin import needs_opa
 
 from knight import approval, audit, binding, cli, profile, run, scope
 from knight.gate import repo_root
+from test_binding import read_from
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 ROOT = repo_root()
@@ -169,8 +170,7 @@ def test_an_approval_signed_before_a_memory_edit_is_refused(tmp_path, keys, monk
     root = tmp_path / "repo"
     for name in ("catalog", "profiles", "guard", "nmap", "zap"):
         shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
-    real = binding.exec_sha256
-    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **k, root=root))
+    read_from(root, monkeypatch)
     lab_scope = scope.load(EXAMPLE)
     before = run.execute(dict(ZAP_CALL), lab_scope, keys[1], dry_run=True)
     signed = approval.sign(before.call, "operator-1", keys[0])

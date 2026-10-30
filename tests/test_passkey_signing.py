@@ -289,8 +289,9 @@ def exploit_scan(monkeypatch, rootless_daemon):
     from knight import profile
 
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
+    real_read = profile.read
+    # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
     monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, [], approval_basis="signed"))
 
 

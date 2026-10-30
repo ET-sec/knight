@@ -51,6 +51,10 @@ class ImageError(Exception):
     """The folder is missing or unsafe, or Docker could not build it."""
 
 
+class SourceMoved(ImageError):
+    """The folder no longer hashes to the one a call's exec_sha256 bound (binding.py), so nothing is built for it."""
+
+
 def _folder(name: str, root: Path | None = None) -> Path:
     if not FOLDER.fullmatch(name):
         raise ImageError(f"build folder {name!r} must be one folder name")
@@ -76,29 +80,41 @@ def source_sha256(name: str, root: Path | None = None) -> str:
     return digest.hexdigest()
 
 
+def build_ref(name: str, full: str) -> str:
+    """`build:<folder>@<full hash>`: how exec_sha256 names an image Knight builds from a folder (binding.py)."""
+    return f"build:{name}@{full}"
+
+
 def tag(name: str, root: Path | None = None) -> str:
     """`knight-<folder>:<first 16 hex of the folder hash>`; the full hash goes in the image's `knight.src` label."""
     return f"knight-{name}:{source_sha256(name, root)[:16]}"
 
 
-def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engagement: str | None = None) -> str:
+def ensure(name: str, root: Path | None = None, *, daemon: daemons.Daemon, engagement: str | None = None, bound: str | None = None) -> str:
     """The image tag for this folder, building it first if `daemon` does not have it, and refusing it when its
     scan record lists a fixable Critical or High finding that no waiver covers (`vet`).
 
-    A waiver applied for a call is written to `engagement`'s audit chain. Raises daemons.DaemonError when no
-    docker command line can be found.
+    A waiver applied for a call is written to `engagement`'s audit chain. `bound` is as for `ready`. Raises
+    daemons.DaemonError when no docker command line can be found.
     """
-    wanted = ready(name, root, daemon=daemon)
+    wanted = ready(name, root, daemon=daemon, bound=bound)
     vet(wanted, daemon=daemon, engagement=engagement)
     return wanted
 
 
-def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
-    """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read."""
+def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound: str | None = None) -> str:
+    """The image tag for this folder, building it first if `daemon` does not have it; no scan record is read.
+
+    `bound` is the image as a call's exec_sha256 names it (`build_ref`). When the folder hashes to anything else now,
+    it changed after the hash was taken, and SourceMoved is raised before Docker is asked anything, so an approval or
+    a standing entry over one folder never builds or runs another.
+    """
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
         raise ImageError("image builds on knight-re wait for the bake path (slice 3.6); docs/runtime.md section 7")
     full = source_sha256(name, root)
+    if bound is not None and build_ref(name, full) != bound:
+        raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
     # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
     # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;

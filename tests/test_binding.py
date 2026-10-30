@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from knight import binding, container, daemons, profile, tools
+from knight import binding, container, daemons, images, profile, tools
 from knight.gate import repo_root
 
 ROOT = repo_root()
@@ -24,6 +24,13 @@ def root(tmp_path):
     for name in ("catalog", "profiles", "guard", "nmap", "zap"):
         shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
     return tmp_path
+
+
+def read_from(root: Path, monkeypatch) -> None:
+    """Every read of the catalog, a profile or a build folder, by the hash and by the harness that runs the call alike,
+    reads `root` in place of the checkout. The gate's own catalog and rules still come from the checkout."""
+    for module in (profile, tools, images):
+        monkeypatch.setattr(module, "repo_root", lambda: root)
 
 
 def append(path: Path, text: str) -> None:

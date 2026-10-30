@@ -31,6 +31,7 @@ import yaml
 from opabin import needs_opa
 
 from knight import approval, audit, binding, cli, credential, decision, dispatch, failure, profile, run, scope
+from test_binding import read_from
 from test_decision import planned
 from test_run import CHECK, EXAMPLE, SCAN, check_profile, docker, home, verified  # noqa: F401 - fixtures
 
@@ -51,9 +52,9 @@ def copy_root(tmp_path: Path) -> Path:
 
 
 def hash_from(root: Path, monkeypatch) -> None:
-    """Every exec_sha256 the harness, the planner and the CLI compute reads `root` in place of the checkout."""
-    real = binding.exec_sha256
-    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **(k | {"root": root})))
+    """Every exec_sha256 the harness, the planner and the CLI compute, and every profile the harness runs, reads `root`
+    in place of the checkout."""
+    read_from(root, monkeypatch)
 
 
 def set_memory(path: Path, value: str) -> None:

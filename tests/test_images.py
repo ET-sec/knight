@@ -46,6 +46,24 @@ def test_inspecting_an_image_on_a_hung_daemon_is_an_image_error(tmp_path, monkey
     assert calls == [("image", daemons.INSPECT_SECONDS)]
 
 
+def test_a_folder_that_moved_since_its_hash_was_bound_is_never_built(tmp_path, monkeypatch):
+    _box(tmp_path)
+    bound = images.build_ref("box", images.source_sha256("box", tmp_path))
+    (tmp_path / "box" / "Dockerfile").write_text("FROM scratch\nLABEL edited=1\n")
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **kw: pytest.fail(f"docker {dockerargv.sub(cmd)} ran for a moved folder"))
+    with pytest.raises(images.SourceMoved, match=r"^build folder box changed after the call's exec_sha256 was taken: it hashes to [0-9a-f]{12} now"):
+        images.ready("box", tmp_path, daemon=daemons.lanes(), bound=bound)
+    with pytest.raises(images.SourceMoved):
+        images.ensure("box", tmp_path, daemon=daemons.lanes(), bound=bound)
+
+
+def test_the_guard_passes_a_moved_folder_through_as_itself(monkeypatch):
+    # run.py refuses a moved folder as policy, and any other guard build failure as Knight's own, so the guard keeps the class.
+    monkeypatch.setattr(images, "ensure", lambda *a, **k: (_ for _ in ()).throw(images.SourceMoved("moved")))
+    with pytest.raises(images.SourceMoved, match="^moved$"):
+        guard.ensure_image(daemon=daemons.lanes(), bound="build:guard@" + "0" * 64)
+
+
 # --- the local scan record and the waiver ---------------------------------------------------------------
 
 

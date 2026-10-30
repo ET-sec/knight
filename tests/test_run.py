@@ -555,7 +555,7 @@ def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, 
     def unreadable(*args, **kwargs):
         raise binding.BindingError("cannot read the catalog: drill")
 
-    monkeypatch.setattr(run.binding, "exec_sha256", unreadable)
+    monkeypatch.setattr(run.binding, "members", unreadable)
     result = run.execute(dict(SCAN, exec_sha256="f" * 64), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["cannot read the catalog: drill"]
     assert "exec_sha256" not in result.call and docker.calls == []
@@ -620,6 +620,70 @@ def test_a_standing_approval_stops_covering_its_call_once_a_memory_edit_lands_af
     assert off_plan.status == "refused" and off_plan.gate_refused
     assert "\"metasploit\" is exploit class and needs a signed approval: knight approve --call for this call, or knight approve --plan for its plan" in off_plan.reasons
     assert len(docker.calls) == started
+
+
+@needs_opa
+def test_the_hash_covers_the_profile_read_that_runs(verified, home, docker, check_profile, rootless_daemon, monkeypatch):
+    # The profile is read once: if the file is B when the harness builds the command line and the container, and A
+    # again by the time a second read would hash it, the call is hashed as B and an approval over A refuses it.
+    signed = approval.sign(run.execute(dict(CHECK), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    swapped = dict(check_profile, memory="2g")
+    reads = []
+    real = profile.read
+
+    def read(lane, tool, root=None, catalog_profile=None):
+        if (lane, tool, catalog_profile) == ("infra", "metasploit", "check"):
+            reads.append(1)
+            if len(reads) == 1:
+                return profile.Profile(dict(swapped)), "profiles/infra/metasploit.check.yaml", yaml.safe_dump(swapped).encode()
+        return real(lane, tool, root, catalog_profile)
+
+    monkeypatch.setattr(profile, "read", read)
+    refused = run.execute(dict(CHECK), verified[0], verified[2], approval_doc=signed)
+    assert refused.status == "refused" and any("approval exec_sha256" in r for r in refused.reasons), refused.reasons
+    assert refused.call["exec_sha256"] == binding.digest(binding.members("infra", "metasploit", "check", {}, read=(profile.Profile(dict(swapped)), yaml.safe_dump(swapped).encode())))
+    assert docker.calls == []
+
+
+def moved_after_the_gate(monkeypatch, folder):
+    """`folder` hashes to another value once the gate has been asked: an edit in the window between the hash and the build."""
+    asked = []
+    real_ask, real_source = run.gate.ask, run.images.source_sha256
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(1) or real_ask(call, s))
+    monkeypatch.setattr(run.images, "source_sha256", lambda name, root=None: "0" * 64 if asked and name == folder else real_source(name, root))
+    # The real image path for that folder, down to images.ready, which checks it against the bound hash before Docker
+    # is asked; every other folder keeps the fixture's stand-in tag.
+    monkeypatch.setattr(run.images, "ensure", lambda name, root=None, **k: images_ensure(name, root, **k) if name == folder else f"knight-{name}:test")
+    monkeypatch.setattr(run.guard, "ensure_image", guard_ensure_image)
+
+
+images_ensure = run.images.ensure
+guard_ensure_image = run.guard.ensure_image
+
+
+@needs_opa
+@pytest.mark.parametrize("folder", ["nmap", "guard"])
+def test_a_build_folder_edited_after_the_hash_is_never_built_or_run(verified, home, docker, monkeypatch, folder):
+    moved_after_the_gate(monkeypatch, folder)
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and not result.gate_refused, result.reasons
+    assert result.failure_class == "policy"
+    assert f"build folder {folder} changed after the call's exec_sha256 was taken" in result.reasons[0]
+    assert docker.calls == []
+    assert "call_started" not in [e["kind"] for e in audit.read("lab-001")]
+
+
+@needs_opa
+def test_a_pinned_image_other_than_the_one_hashed_is_never_run(verified, home, docker, check_profile, rootless_daemon, monkeypatch):
+    check_profile.pop("build", None)
+    check_profile["image"] = "example.test/check@sha256:" + "a" * 64
+    signed = approval.sign(run.execute(dict(CHECK), verified[0], verified[2], dry_run=True).call, "operator-1", verified[1])
+    monkeypatch.setattr(run.container.Docker, "image", lambda self, prof, engagement=None, **_: "example.test/check@sha256:" + "b" * 64)
+    result = run.execute(dict(CHECK), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused" and not result.gate_refused and result.failure_class == "policy"
+    assert "is not 'example.test/check@sha256:" + "a" * 64 + "'" in result.reasons[0]
+    assert docker.calls == []
+    assert approval.spent_at(audit.entries("lab-001"), signed["nonce"]) is None
 
 
 def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monkeypatch):
@@ -1060,8 +1124,9 @@ def test_a_hung_tool_is_killed(verified, home, monkeypatch):
 def exploit_profile(tmp_path, monkeypatch):
     """A scout-shaped profile marked exploit class, to drive the approval path."""
     data = dict(profile.load("scout", "nmap").data, **{"class": "exploit"})
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
+    real_read = profile.read
+    # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
 
 
 def _approve(verified, call):
@@ -1590,7 +1655,7 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
     # The records carry exec_sha256. It is held still like the image tags above, so an edit to the nmap
     # folder, its profile or the catalog never reads as a change in what a call leaves behind; tests/test_binding.py
     # checks its value.
-    monkeypatch.setattr(run.binding, "exec_sha256", lambda *args, **kwargs: "e" * 64)
+    monkeypatch.setattr(run.binding, "digest", lambda bound: "e" * 64)
     fake = run.subprocess.run
 
     def answer(cmd, **kwargs):
@@ -1652,10 +1717,10 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
         def __init__(self):
             self.runs = []
 
-        def image(self, prof, engagement=None):
+        def image(self, prof, engagement=None, *, bound=None):
             return f"img-{prof.binary.rsplit('/', 1)[-1]}"
 
-        def guard_image(self, engagement=None):
+        def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
 
         def lab_subnets(self):
@@ -2045,10 +2110,12 @@ def test_a_refusal_at_the_address_gate_spends_no_plan_rank_and_writes_no_start(v
 def test_a_rootless_refusal_spends_no_plan_rank(verified, home, docker, monkeypatch):
     # The claim came before the rootless check, so a call refused on a rootful daemon had spent its plan rank, and the
     # same job run again with the operator's override was refused as already claimed.
-    _, call = _planned_sweep(verified, monkeypatch)
     data = dict(profile.load("scout", "naabu").data, **{"class": "exploit"})
-    real_load = profile.load
-    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "naabu" else real_load(lane, tool, root, catalog_profile))
+    real_read = profile.read
+    # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`,
+    # in place before the plan is made so the plan's exec_sha256 is the one the call runs with.
+    monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "naabu" else real_read(lane, tool, root, catalog_profile))
+    _, call = _planned_sweep(verified, monkeypatch)
     refused = run.execute(dict(call), verified[0], verified[2])
     assert refused.status == "refused" and "needs a rootless runtime" in refused.reasons[0]
     assert _claims() == [] and "call_started" not in [e["kind"] for e in audit.read("lab-001")]
@@ -3373,10 +3440,10 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
         def __init__(self):
             self.runs = []
 
-        def image(self, prof, engagement=None):
+        def image(self, prof, engagement=None, *, bound=None):
             return f"img-{prof.binary.rsplit('/', 1)[-1]}"
 
-        def guard_image(self, engagement=None):
+        def guard_image(self, engagement=None, *, bound=None):
             return "guard-img"
 
         def lab_subnets(self):

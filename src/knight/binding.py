@@ -69,14 +69,29 @@ def canonical_bytes(members: dict[str, Any]) -> bytes:
 
 def exec_sha256(lane: str, tool: str, catalog_profile: str | None = None, inputs: dict[str, Any] | None = None, root: Path | None = None) -> str:
     """The SHA-256 of the call's members (`members`), in lower-case hex."""
-    return hashlib.sha256(canonical_bytes(members(lane, tool, catalog_profile, inputs, root))).hexdigest()
+    return digest(members(lane, tool, catalog_profile, inputs, root))
 
 
-def members(lane: str, tool: str, catalog_profile: str | None = None, inputs: dict[str, Any] | None = None, root: Path | None = None) -> dict[str, Any]:
+def digest(bound: dict[str, Any]) -> str:
+    """The exec_sha256 of a mapping `members` returned, in lower-case hex."""
+    return hashlib.sha256(canonical_bytes(bound)).hexdigest()
+
+
+def members(
+    lane: str,
+    tool: str,
+    catalog_profile: str | None = None,
+    inputs: dict[str, Any] | None = None,
+    root: Path | None = None,
+    read: tuple[profile.Profile, bytes] | None = None,
+) -> dict[str, Any]:
     """The mapping `exec_sha256` hashes, for a call to this lane, tool and catalog profile with these inputs.
 
-    Reads the repository under `root` (the checkout by default) and runs nothing. Raises BindingError for a tool
-    the catalog does not list, a profile file that cannot be read, or inputs the profile refuses.
+    Reads the repository under `root` (the checkout by default) and runs nothing. `read` is the parsed profile and
+    the exact bytes it was parsed from, as the caller read them once (profile.read) to build the command line and
+    the container from; the hash then covers that one read, and without it the file is read here. Raises
+    BindingError for a tool the catalog does not list, a profile file that cannot be read, or inputs the profile
+    refuses.
     """
     entry = _entry(tool, root)
     if inputs is None:
@@ -84,7 +99,10 @@ def members(lane: str, tool: str, catalog_profile: str | None = None, inputs: di
     if not isinstance(inputs, dict):
         raise BindingError("call inputs must be a mapping")
     try:
-        prof, _, raw = profile.read(lane, tool, root, catalog_profile)
+        if read is None:
+            prof, _, raw = profile.read(lane, tool, root, catalog_profile)
+        else:
+            prof, raw = read
         prof.values(inputs)
         port = prof.egress_port(inputs)
         image = _image(prof, root)
@@ -151,4 +169,4 @@ def _image(prof: profile.Profile, root: Path | None) -> str:
 
 def _build_ref(folder: str, root: Path | None) -> str:
     """`build:<folder>@<full hash>`: the image Knight would build from the folder, named without building it."""
-    return f"build:{folder}@{images.source_sha256(folder, root)}"
+    return images.build_ref(folder, images.source_sha256(folder, root))

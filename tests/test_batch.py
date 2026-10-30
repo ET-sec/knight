@@ -6,8 +6,9 @@ from datetime import timedelta
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, batch, binding, cli, dispatch, gate, run, scope
+from knight import approval, audit, batch, cli, dispatch, gate, run, scope
 from knight.gate import repo_root
+from test_binding import read_from
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 
 pytestmark = needs_opa
@@ -157,12 +158,11 @@ def test_a_batch_v1_is_refused_and_v2_binds_each_item(home, tmp_path, keys, caps
 
 
 def copied_repo(tmp_path, monkeypatch):
-    """A copy of what the hash reads, which every exec_sha256 then reads in place of the checkout."""
+    """A copy of what the hash reads, which every exec_sha256 and every profile the harness runs then read in place of the checkout."""
     root = tmp_path / "repo"
     for name in ("catalog", "profiles", "guard", "naabu", "nmap"):
         shutil.copytree(repo_root() / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
-    real = binding.exec_sha256
-    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **k, root=root))
+    read_from(root, monkeypatch)
     return root
 
 
@@ -321,7 +321,7 @@ def test_a_plan_without_candidates_cannot_be_batched():
 
 def test_a_candidate_the_runner_refuses_is_never_signed(home, tmp_path, keys, capsys, monkeypatch):
     path, doc, _ = planned(tmp_path, keys, capsys)
-    monkeypatch.setattr(run.profile, "load", lambda lane, tool, root=None, catalog_profile=None: (_ for _ in ()).throw(run.profile.ProfileError("no profile")))
+    monkeypatch.setattr(run.profile, "read", lambda lane, tool, root=None, catalog_profile=None: (_ for _ in ()).throw(run.profile.ProfileError("no profile")))
     with pytest.raises(batch.BatchError, match="rank 1: no profile"):
         batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9")
 
