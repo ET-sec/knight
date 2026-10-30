@@ -1542,6 +1542,17 @@ def test_an_unsafe_anchor_refuses_the_run_even_with_the_seam_off(tmp_path, monke
             run.execute(dict(SCAN), verified, owner[1], dry_run=dry_run)
 
 
+@pytest.mark.parametrize("tool_class", ["recon", "exploit"])
+def test_require_refuses_an_unsafe_anchor_with_the_seam_off(tmp_path, monkeypatch, owner_and_agent, tool_class):
+    # Require's own promise, apart from the home check that the run test above may meet first. With
+    # ENFORCE off, as the other tests run, an anchor anyone can write still raises whatever the class.
+    owner, _ = owner_and_agent
+    assert anchor.ENFORCE is False
+    _pin(tmp_path, monkeypatch, owner[1]).chmod(0o666)
+    with pytest.raises(anchor.AnchorError, match="writable by its group or by everyone"):
+        anchor.require(tool_class)
+
+
 @pytest.mark.parametrize("admin", [False, True])
 def test_a_call_under_admin_mode_says_so_in_its_commit(tmp_path, monkeypatch, owner_and_agent, enforced, admin):
     # Decision B10: admin mode lets the call through as any anchor does, and its call_started entry carries
