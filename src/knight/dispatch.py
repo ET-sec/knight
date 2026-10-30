@@ -94,7 +94,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from knight import audit, authorize, credential, failure, osint, run
+from knight import anchor, audit, authorize, credential, failure, osint, run
 
 MAX_WORKERS = 32
 DEFAULT_WORKERS = 4
@@ -228,6 +228,9 @@ def execute_many(
                     return refused(call, str(exc), run_stopped=True)
             if call.get("lane") == osint.LANE:
                 try:
+                    # Decision B2: every call knight run starts needs the anchor, a lookup too. Every osint source is
+                    # recon class (catalog, check_repo and gate). knight osint run never comes here, and stays free.
+                    anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
                     return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch

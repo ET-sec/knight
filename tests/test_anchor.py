@@ -1458,6 +1458,24 @@ def test_every_class_needs_the_anchor(enforced):
             anchor.require(cls)
 
 
+def test_a_lookup_knight_run_starts_needs_the_anchor_too(tmp_path, monkeypatch, owner_and_agent, enforced, idle_daemons):
+    # Failed before the fix: dispatch handed an osint lane call to osint.execute without asking the anchor,
+    # so knight run --calls ran passive lookups on a host with none. knight osint run is not knight run, and stays free.
+    from knight import dispatch, osint
+
+    owner, _ = owner_and_agent
+    ran = []
+    monkeypatch.setattr(osint, "execute", lambda c, scope, **kw: ran.append(c) or osint.Result("done", dict(c)))
+    lookup = {"engagement": "lab-001", "run_id": "r1", "lane": "osint", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com"}
+    verified = {"engagement": "lab-001", "osint": {"subjects": {"domains": ["example.com"]}}}
+    (result,) = dispatch.execute_many([dict(lookup)], verified, owner[1], workers=1)
+    assert ran == [] and result.status == "refused"
+    assert any(f"no anchor at {anchor.anchor_path()}" in why for why in result.reasons)
+    _pin(tmp_path, monkeypatch, owner[1])
+    (result,) = dispatch.execute_many([dict(lookup)], verified, owner[1], workers=1)
+    assert ran == [lookup] and result.status == "done"
+
+
 def test_the_seam_is_off_only_in_the_tests():
     # A pin: the module says ENFORCE = True, and only tests/conftest.py turns it off; check_repo holds the source to it.
     import ast
