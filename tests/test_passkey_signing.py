@@ -292,7 +292,7 @@ def exploit_scan(monkeypatch, rootless_daemon):
     real_read = profile.read
     # The harness reads a profile once (profile.read) and hashes those bytes, so the stand-in is the bytes of `data`.
     monkeypatch.setattr(profile, "read", lambda lane, tool, root=None, catalog_profile=None: (profile.Profile(data), f"profiles/{lane}/{tool}.yaml", yaml.safe_dump(data).encode()) if tool == "nmap" else real_read(lane, tool, root, catalog_profile))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, [], approval_basis="signed"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, [], approval_basis="signed"))
 
 
 def test_a_spent_passkey_approval_names_its_signer_in_the_chain(tmp_path, home, keys, owner, docker, exploit_scan):

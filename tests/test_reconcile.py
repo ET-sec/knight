@@ -136,7 +136,7 @@ def _planned_sweep(verified, monkeypatch):
 
     doc = plan.make(ENGAGEMENT, verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     return doc, dict(SCAN, plan_sha256=doc["sha256"], rank=1)
 
 

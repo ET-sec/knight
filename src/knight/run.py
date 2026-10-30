@@ -738,7 +738,9 @@ def _execute(
     call["args_sha256"] = digest
     try:
         # Set before the dry run returns, so batch signing and knight approve --call read it, and before the gate.
-        bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw))
+        # The catalog is read once too: the hash covers these bytes, and the gate judges the call against them.
+        catalog_raw = binding.read_catalog()
+        bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw)
         call["exec_sha256"] = binding.digest(bound)
     except binding.BindingError as exc:
         result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
@@ -892,7 +894,7 @@ def _execute(
                 if waiting:
                     extra["claim_refused"] = True
                     return refuse([waiting], failure.POLICY)
-        verdict = gate.ask(call, verified_scope)
+        verdict = gate.ask(call, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         try:
@@ -1081,7 +1083,7 @@ def _execute(
         call["resolved_address"] = address
         # A name's owner can point it anywhere, so in letter mode, and in internal mode outside the free ranges, the address needs its owner's proof too.
         verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
-        verdict = gate.ask(call, verified_scope)
+        verdict = gate.ask(call, verified_scope, catalog=catalog_raw)
         if not verdict.allow:
             return refuse_gate(verdict)
         # What let the call through, so the attempt log lists work that ran without a signature for it.

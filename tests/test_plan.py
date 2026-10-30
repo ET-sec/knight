@@ -1292,7 +1292,7 @@ def test_every_plan_names_the_gate_that_approved_its_candidates(home, tmp_path, 
 def test_a_gate_that_refuses_a_candidate_stops_planning(home, tmp_path, keys, monkeypatch):
     from knight import gate
 
-    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: gate.Decision(False, ["a rule the planner does not know"]))
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: gate.Decision(False, ["a rule the planner does not know"]))
     with pytest.raises(plan.PlanError, match=f"the gate refuses candidate scout/naabu/top100/{TARGET}, so the planner and the gate disagree and no plan is made: a rule the planner does not know"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert not (home / "plans").exists()
@@ -1328,7 +1328,7 @@ def test_the_preflight_asks_with_the_candidate_exactly(home, tmp_path, keys, mon
     from knight import gate
 
     asked = []
-    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: asked.append((call, verified["authorization"].get("signature_verified"))) or gate.Decision(True, []))
     plan.make("lab-001", signed(tmp_path, keys), keys[1])
     exec_sha256 = binding.exec_sha256("scout", "naabu", None, {"port_profile": "top100"})
     assert asked == [({"engagement": "lab-001", "run_id": "plan-preflight", "lane": "scout", "tool": "naabu", "target": TARGET, "inputs": {"port_profile": "top100"}, "planned": True, "exec_sha256": exec_sha256}, True)]
@@ -1341,7 +1341,7 @@ def test_a_gate_opa_that_cannot_be_named_stops_the_plan(home, tmp_path, keys, mo
     def unnamed():
         raise plan.opa.OpaError("no OPA 1.21.2 is installed; run knight opa install")
 
-    monkeypatch.setattr(plan.gate, "ask", lambda call, verified: gate.Decision(True, []))
+    monkeypatch.setattr(plan.gate, "ask", lambda call, verified, **k: gate.Decision(True, []))
     monkeypatch.setattr(plan.opa, "identity", unnamed)
     with pytest.raises(plan.PlanError, match="the gate's OPA cannot be named: no OPA 1.21.2 is installed"):
         plan.make("lab-001", signed(tmp_path, keys), keys[1])

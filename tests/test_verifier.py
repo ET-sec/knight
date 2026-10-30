@@ -153,7 +153,7 @@ def test_a_failed_or_refused_replay_drops_nothing(verified, home, docker, idle_d
     inconclusive("failed", "tool_exit")
     # The gate refuses the replay.
     real = gate.ask
-    monkeypatch.setattr(run.gate, "ask", lambda call, sc, root=None: gate.Decision(False, ["refused for this test"]) if call.get("tool") == "replay" else real(call, sc))
+    monkeypatch.setattr(run.gate, "ask", lambda call, sc, root=None, **k: gate.Decision(False, ["refused for this test"]) if call.get("tool") == "replay" else real(call, sc, root, **k))
     sent = answer(docker, monkeypatch, CLOSED)
     assert verify(verified, *one) == 1
     assert sent == []

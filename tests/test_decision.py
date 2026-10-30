@@ -204,7 +204,7 @@ def test_the_gate_never_sees_the_plan_reference(home, tmp_path, keys, capsys, do
     path, _, calls = planned(tmp_path, keys, capsys)
     seen = []
     real = gate.ask
-    monkeypatch.setattr(gate, "ask", lambda call, sc: seen.append(dict(call)) or real(call, sc))
+    monkeypatch.setattr(gate, "ask", lambda call, sc, **k: seen.append(dict(call)) or real(call, sc, **k))
     run.execute(calls[0], scope.verify(path, keys[1]), keys[1])
     assert seen and all("plan_sha256" not in c and "rank" not in c for c in seen)
 
@@ -509,7 +509,7 @@ def test_a_call_the_gate_refuses_spends_no_claim(home, tmp_path, keys, capsys, d
     path, doc, calls = planned(tmp_path, keys, capsys)
     verified = scope.verify(path, keys[1])
     with monkeypatch.context() as m:
-        m.setattr(gate, "ask", lambda call, sc: gate.Decision(False, ["closed for the test"]))
+        m.setattr(gate, "ask", lambda call, sc, **k: gate.Decision(False, ["closed for the test"]))
         assert run.execute(calls[0], verified, keys[1]).reasons == ["closed for the test"]
     assert "plan_claim" not in kinds()
     assert audit.read("lab-001")[-1]["data"]["plan"] == {"sha256": doc["sha256"], "rank": 1}

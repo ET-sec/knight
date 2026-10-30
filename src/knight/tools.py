@@ -20,8 +20,17 @@ from knight import daemons, images, profile
 from knight.gate import repo_root
 
 
+def catalog_path(root: Path | None = None) -> Path:
+    return (root or repo_root()) / "catalog" / "tools.yaml"
+
+
 def catalog(root: Path | None = None) -> dict[str, Any]:
-    return yaml.safe_load(((root or repo_root()) / "catalog" / "tools.yaml").read_text(encoding="utf-8"))["catalog"]["tools"]
+    return parse_catalog(catalog_path(root).read_bytes())
+
+
+def parse_catalog(raw: bytes) -> dict[str, Any]:
+    """The tools of a catalog/tools.yaml given as its bytes."""
+    return yaml.safe_load(raw.decode("utf-8"))["catalog"]["tools"]
 
 
 def grandfathered(root: Path | None = None) -> frozenset[str]:

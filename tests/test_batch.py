@@ -411,7 +411,7 @@ def test_only_the_harness_marks_a_call_planned(home, tmp_path, keys, capsys, doc
     path, _, calls = planned(tmp_path, keys, capsys)
     seen = []
     real = gate.ask
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: seen.append(dict(call)) or real(call, s))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: seen.append(dict(call)) or real(call, s, **k))
     off = {k: v for k, v in calls[0].items() if k not in ("plan_sha256", "rank")}
     run.execute(dict(off, planned=True), verified(path, keys), keys[1])
     assert seen and all("planned" not in c for c in seen)
@@ -575,7 +575,7 @@ def test_a_rule_that_names_a_profile_carries_it_into_calls_preflight_and_the_rec
     doc = {"engagement": "lab-001", "sha256": "a" * 64, "candidates": [{"rank": 1, "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test", "inputs": {}, "key": "web/zap"}]}
     assert plan.calls(doc, "r9")[0]["profile"] == "baseline"
     seen = []
-    monkeypatch.setattr(plan.gate, "ask", lambda call, s: seen.append(call) or gate.Decision(True, []))
+    monkeypatch.setattr(plan.gate, "ask", lambda call, s, **k: seen.append(call) or gate.Decision(True, []))
     plan.preflight(doc, {})
     assert seen[0]["profile"] == "baseline"
     assert plan._profile({"profile": ""}) == {}

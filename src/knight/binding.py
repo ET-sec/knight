@@ -12,7 +12,10 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   profile, and an osint source's `egress_port`. Freshness and provenance
   keys (`last_reviewed`, `notes`, `license`, `upstream`, `origin`,
   `wrapper`, `code`, `planned_profiles`, `grandfathered`) are left out, so a
-  review bump leaves the hash alone;
+  review bump leaves the hash alone. The harness reads catalog/tools.yaml
+  once per call (`read_catalog`), hashes the entry from those bytes and hands
+  the same bytes to the gate (gate.ask), so the gate judges the catalog the
+  hash covers;
 - `image` and `guard_image`: the tool's image pinned by digest, or
   `build:<folder>@<hash of every file in the folder>` (images.source_sha256)
   for one Knight builds, and the egress guard's the same way, read from the
@@ -91,16 +94,19 @@ def members(
     inputs: dict[str, Any] | None = None,
     root: Path | None = None,
     read: tuple[profile.Profile, bytes] | None = None,
+    catalog_raw: bytes | None = None,
 ) -> dict[str, Any]:
     """The mapping `exec_sha256` hashes, for a call to this lane, tool and catalog profile with these inputs.
 
     Reads the repository under `root` (the checkout by default) and runs nothing. `read` is the parsed profile and
     the exact bytes it was parsed from, as the caller read them once (profile.read) to build the command line and
-    the container from; the hash then covers that one read, and without it the file is read here. Raises
+    the container from; the hash then covers that one read, and without it the file is read here. `catalog_raw` is
+    the bytes of catalog/tools.yaml the caller read once (`read_catalog`) and hands the gate too; without it the
+    catalog is read here. Raises
     BindingError for a tool the catalog does not list, a profile file that cannot be read, or inputs the profile
     refuses.
     """
-    entry = _entry(tool, root)
+    entry = _entry(tool, root, catalog_raw)
     if inputs is None:
         inputs = {}
     if not isinstance(inputs, dict):
@@ -158,9 +164,17 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
     }
 
 
-def _entry(tool: str, root: Path | None) -> dict[str, Any]:
+def read_catalog(root: Path | None = None) -> bytes:
+    """The exact bytes of catalog/tools.yaml under `root` (the checkout by default), for one call's hash and gate alike."""
     try:
-        entry = tools.catalog(root).get(tool)
+        return tools.catalog_path(root).read_bytes()
+    except OSError as exc:
+        raise BindingError(f"cannot read the catalog: {exc}") from exc
+
+
+def _entry(tool: str, root: Path | None, raw: bytes | None = None) -> dict[str, Any]:
+    try:
+        entry = (tools.catalog(root) if raw is None else tools.parse_catalog(raw)).get(tool)
     except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError) as exc:
         raise BindingError(f"cannot read the catalog: {exc}") from exc
     if not isinstance(entry, dict):

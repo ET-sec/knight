@@ -894,7 +894,7 @@ def test_two_names_for_one_address_do_not_run_at_once_at_per_target_1(monkeypatc
     verified = _signed_lab(tmp_path)
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2", "shop.lab.test": "172.18.0.2"}))
     # Only the address is under test: the gate says yes to both names.
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     lock = threading.Lock()
     running: list[str] = []
     peak: list[int] = []

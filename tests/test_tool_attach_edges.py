@@ -347,7 +347,7 @@ def test_the_summary_page_count_must_be_an_int(pages):
 @pytest.fixture
 def allow_all(monkeypatch, rootless_daemon, idle_daemons):
     asked = []
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(True, []))
     return asked
 
 
@@ -378,7 +378,7 @@ def test_a_failing_build_refuses_after_the_gate_and_before_any_claim_or_spend(ve
 def test_the_image_is_built_only_after_the_gate_says_yes(verified, home, docker, allow_all, monkeypatch):
     order = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: order.append(f"build {folder}") or f"knight-{folder}:x")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: order.append("gate") or run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: order.append("gate") or run.gate.Decision(True, []))
     docker.stdout = jsonl(page())
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "done", result.reasons

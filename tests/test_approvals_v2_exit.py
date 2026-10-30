@@ -216,7 +216,7 @@ def test_exit_a_caller_value_is_replaced_by_the_harness_value_in_the_gate_input(
     want = binding.exec_sha256("scout", "nmap", None, SCAN["inputs"])
     asked = []
     real_ask = run.gate.ask
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or real_ask(call, s))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or real_ask(call, s, **k))
     ran = run.execute(dict(SCAN, **FORGED), verified[0], verified[2])
     assert ran.status == "done", ran.reasons
     assert asked and all(seen["exec_sha256"] == want and not HARNESS_ONLY & seen.keys() for seen in asked)

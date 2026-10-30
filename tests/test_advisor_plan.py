@@ -538,7 +538,7 @@ def test_a_proposal_the_gate_refuses_is_dropped_alone_and_the_plan_is_made(tmp_p
 
 def test_a_rule_candidate_the_gate_refuses_still_stops_the_plan_before_any_model_call(tmp_path, keys, monkeypatch):
     sweep()
-    monkeypatch.setattr(plan.gate, "ask", lambda call, sc: gate.Decision(allow=False, reasons=["no"], needs_signature=False))
+    monkeypatch.setattr(plan.gate, "ask", lambda call, sc, **k: gate.Decision(allow=False, reasons=["no"], needs_signature=False))
     fake = Fake()
     with pytest.raises(plan.PlanError, match="the planner and the gate disagree"):
         make(tmp_path, keys, fake)

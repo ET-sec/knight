@@ -35,6 +35,7 @@ from knight import failure, opa
 # The only files the gate loads, relative to its root. Loading a whole folder would let one planted rule file in the
 # gate's package change every decision, so each file is named here and must be one git tracks.
 RULE_FILES = ("policy/gate.rego", "catalog/tools.yaml")
+CATALOG = "catalog/tools.yaml"
 
 # How long `opa` gets to answer one question, the health question included, so a gate that hangs refuses a call
 # within twice this. One `opa eval` takes well under a second.
@@ -181,18 +182,25 @@ def colon_refusal(root: Path) -> str | None:
     return None
 
 
-def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_scope: dict[str, Any]) -> Decision:
+def _evaluate(command: list[str], root: Path, call: dict[str, Any], verified_scope: dict[str, Any], catalog: bytes | None = None) -> Decision:
     """One question to `opa`, read into a Decision. Raises _NoAnswer when it times out, fails or prints no decision.
 
     `command` is opa.argv(), the checked binary; ask resolves it once, so the call and the health question run the
-    same file.
+    same file. `catalog` is the bytes of catalog/tools.yaml the caller already read; OPA then loads those from the
+    private folder in place of the file under `root`.
     """
     with tempfile.TemporaryDirectory() as tmp:
         data_file = Path(tmp) / "scope.json"
         input_file = Path(tmp) / "input.json"
         data_file.write_text(json.dumps({"scope": verified_scope}), encoding="utf-8")
         input_file.write_text(json.dumps(call), encoding="utf-8")
-        loads = [arg for rel in RULE_FILES for arg in ("-d", str(root / rel))]
+        loads = []
+        for rel in RULE_FILES:
+            path = root / rel
+            if rel == CATALOG and catalog is not None:
+                path = Path(tmp) / "tools.yaml"
+                path.write_bytes(catalog)
+            loads += ["-d", str(path)]
         try:
             proc = subprocess.run(
                 [
@@ -241,8 +249,12 @@ def healthy(command: list[str], root: Path) -> bool:
         return False
 
 
-def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None) -> Decision:
+def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None = None, *, catalog: bytes | None = None) -> Decision:
     """Run the gate for one call. Any failure to get an answer is a refusal; infrastructure only if the health question fails too.
+
+    `catalog`, when given, is the catalog the gate judges the call against: the exact bytes of catalog/tools.yaml the
+    harness read once for the call and hashed into its exec_sha256 (run._execute), so an edit that lands between the
+    hash and the gate is not what the gate reads. The file under the root must still be one git tracks.
 
     With no checked OPA installed this raises opa.OpaError, a ScopeError. cli.main reports it as a refusal and runs
     nothing; the run loops do not catch it.
@@ -260,7 +272,7 @@ def ask(call: dict[str, Any], verified_scope: dict[str, Any], root: Path | None 
     # Resolved once, so the call and the health question run the same checked file (opa.verified).
     command = opa.argv()
     try:
-        return _evaluate(command, root, call, verified_scope)
+        return _evaluate(command, root, call, verified_scope, catalog)
     except _NoAnswer as exc:
         why = str(exc)
     if healthy(command, root):

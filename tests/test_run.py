@@ -26,6 +26,7 @@ import dockerinfo
 import fakebackend
 import livelab
 from fakedns import R1, R2, World
+from test_binding import read_from, set_entry
 from flushes import Flushes
 from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope
 
@@ -528,7 +529,7 @@ FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", 
 
 def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced(verified, home, docker, monkeypatch):
     asked = []
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
     want = binding.exec_sha256("web", "zap", "baseline", ZAP_SCAN["inputs"])
     result = run.execute(dict(ZAP_SCAN, subject_kind="host", **FORGED), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["recorded"]
@@ -550,7 +551,7 @@ def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced
 
 
 def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: pytest.fail("a call with no exec_sha256 never reaches the gate"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: pytest.fail("a call with no exec_sha256 never reaches the gate"))
 
     def unreadable(*args, **kwargs):
         raise binding.BindingError("cannot read the catalog: drill")
@@ -645,11 +646,36 @@ def test_the_hash_covers_the_profile_read_that_runs(verified, home, docker, chec
     assert docker.calls == []
 
 
+@needs_opa
+def test_the_gate_judges_the_catalog_read_the_hash_covers(verified, home, docker, tmp_path, monkeypatch):
+    # The catalog is read once per call: the gate judges the bytes exec_sha256 was taken over, so an edit that lands
+    # between the hash and the gate is not what the gate reads. Here nmap is `proposed` when the hash is taken and
+    # `current` by the time a second read would reach the gate.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "nmap"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    set_entry(root, "nmap", "status", "proposed")
+    hashed = binding.exec_sha256("scout", "nmap", None, SCAN["inputs"])
+    real_pause = run.pause_check
+
+    def edit_then_check(*args, **kwargs):
+        set_entry(root, "nmap", "status", "current")
+        return real_pause(*args, **kwargs)
+
+    monkeypatch.setattr(run, "pause_check", edit_then_check)
+    refused = run.execute(dict(SCAN), verified[0], verified[2])
+    assert refused.status == "refused" and refused.gate_refused, refused.reasons
+    assert 'tool "nmap" has status "proposed", which the gate refuses' in refused.reasons
+    assert refused.call["exec_sha256"] == hashed
+    assert docker.calls == []
+
+
 def moved_after_the_gate(monkeypatch, folder):
     """`folder` hashes to another value once the gate has been asked: an edit in the window between the hash and the build."""
     asked = []
     real_ask, real_source = run.gate.ask, run.images.source_sha256
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(1) or real_ask(call, s))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(1) or real_ask(call, s, **k))
     monkeypatch.setattr(run.images, "source_sha256", lambda name, root=None: "0" * 64 if asked and name == folder else real_source(name, root))
     # The real image path for that folder, down to images.ready, which checks it against the bound hash before Docker
     # is asked; every other folder keeps the fixture's stand-in tag.
@@ -687,7 +713,7 @@ def test_a_pinned_image_other_than_the_one_hashed_is_never_run(verified, home, d
 
 
 def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monkeypatch):
-    monkeypatch.setattr(run.gate, "ask", lambda call, scope: pytest.fail("a dry run never asks the gate"))
+    monkeypatch.setattr(run.gate, "ask", lambda call, scope, **k: pytest.fail("a dry run never asks the gate"))
     body = zap_report(("GET", "/a"), ("GET", "/b"))
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = body
@@ -1136,7 +1162,7 @@ def _approve(verified, call):
 
 def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_profile, monkeypatch):
     # The test daemon reports a rootful runtime (tests/conftest.py), as Docker Desktop does.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert result.status == "refused"
@@ -1148,7 +1174,7 @@ def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_pr
 
 
 def test_an_approval_works_once(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
     again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
@@ -1166,7 +1192,7 @@ def test_a_forged_approval_is_refused_and_recorded(verified, home, docker, explo
 
 
 def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(False, ["no"]))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(False, ["no"]))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "refused"
     ledger = approval.Ledger(approval.default_ledger())
@@ -1178,7 +1204,7 @@ def test_a_refused_call_does_not_spend_the_nonce(verified, home, docker, exploit
 
 
 def test_deleting_the_ledger_between_two_uses_of_an_approval_is_refused_by_the_chain(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     assert run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed).status == "done"
     (spent,) = _spends()
@@ -1192,7 +1218,7 @@ def test_deleting_the_ledger_between_two_uses_of_an_approval_is_refused_by_the_c
 
 
 def test_a_crash_between_the_commit_and_the_ledger_cannot_replay(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
 
     def crash(self, approval_doc):
@@ -1218,7 +1244,7 @@ def test_a_ledger_that_refuses_the_spend_after_the_commit_closes_the_start_and_k
     # The ledger write after the commit can refuse (approval.ApprovalError). The call is then refused
     # with the ledger's words before its tool, and its refusal's call entry closes the start, while the commit keeps the
     # nonce spent, so the approval cannot be used again.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
 
     def refuse(self, approval_doc):
@@ -1340,8 +1366,8 @@ def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, do
     real_ask = run.gate.ask
     asks = []
 
-    def ask_then_halt(call, s):
-        decision = real_ask(call, s)
+    def ask_then_halt(call, s, **k):
+        decision = real_ask(call, s, **k)
         asks.append(call)
         if "resolved_address" in call:
             audit.halt("lab-001", "drill", "tester")
@@ -1357,7 +1383,7 @@ def test_a_halt_between_the_gate_and_the_tool_stops_the_start(verified, home, do
 def test_two_runs_racing_on_one_approval_are_decided_by_the_commit(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
     from concurrent.futures import ThreadPoolExecutor
 
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     # Both pass the early checks, the ledger's and the chain's, so the commit's check under the chain's write lock
     # decides. The early chain check sees every entry but the spends, so the pause check and every other reader keep a
     # real chain.
@@ -1536,7 +1562,7 @@ def test_an_approval_spend_names_its_plan_and_does_not_stale_it(verified, home, 
 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     # The plan's rank 1 is the first-look naabu sweep.
     sweep = dict(SCAN, tool="naabu")
     signed = _approve(verified, sweep)
@@ -1856,7 +1882,7 @@ def test_a_chain_lock_timeout_at_the_commit_refuses_the_planned_call_with_its_pl
 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     sweep = dict(SCAN, tool="naabu")
     signed = _approve(verified, sweep)
     real = audit.append
@@ -1927,7 +1953,7 @@ def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spen
 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     sweep = dict(SCAN, tool="naabu")
     signed = _approve(verified, sweep)
     cannot = f"Cannot connect to the Docker daemon at {dockerinfo.HOST}. Is the docker daemon running?"
@@ -1949,7 +1975,7 @@ def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, doc
     # doctor.rootless() asked whichever daemon the shell named, so exploit work could pass on a rootless daemon the
     # shell pointed at and then run its containers on the rootful daemon the call was given, or the other way round.
     monkeypatch.setattr(doctor, "rootless", lambda *a, **k: pytest.fail("the rootless check asked the shell's daemon through doctor"))
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     rootful = dockerinfo.Info(dockerinfo.reply(options=dockerinfo.ROOTFUL))
     monkeypatch.setattr(subprocess, "Popen", rootful)
@@ -2055,7 +2081,7 @@ def _planned_sweep(verified, monkeypatch):
 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     return doc, dict(SCAN, tool="naabu", plan_sha256=doc["sha256"], rank=1)
 
 
@@ -2095,12 +2121,12 @@ def test_a_refusal_at_the_address_gate_spends_no_plan_rank_and_writes_no_start(v
     # The claim and the start came before the name lookup, so a call the gate refused on its looked-up address had
     # spent its plan rank: the job could not run again without a new plan.
     _, call = _planned_sweep(verified, monkeypatch)
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(False, ["address refused"]) if c.get("resolved_address") else run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(False, ["address refused"]) if c.get("resolved_address") else run.gate.Decision(True, []))
     refused = run.execute(dict(call), verified[0], verified[2])
     assert refused.status == "refused" and refused.reasons == ["address refused"]
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert kinds[-1] == "call" and "call_started" not in kinds and _claims() == []
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     again = run.execute(dict(call), verified[0], verified[2])
     assert again.status == "done", again.reasons
     assert len(_claims()) == 1
@@ -2312,7 +2338,7 @@ def test_an_approval_that_expires_while_the_call_prepares_is_refused_at_the_comm
     # that ran out meanwhile was spent and its tool ran. The commit reads it again under the chain's lock.
     from datetime import UTC, datetime
 
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     signed = _approve(verified, SCAN)
     expired = datetime.strptime(signed["expires"], approval.STAMP).replace(tzinfo=UTC) + timedelta(seconds=1)
     _when_the_tool_guard_starts(monkeypatch, lambda: monkeypatch.setattr(approval, "_now", lambda: expired))
@@ -2947,7 +2973,7 @@ def test_a_lab_name_is_looked_up_only_on_an_engine_whose_internal_networks_forwa
 def test_a_lab_address_needs_no_lookup_and_runs_on_any_engine(verified, home, docker, monkeypatch):
     # A pin, which passed before the fix as after it: the version matters only to Docker's resolver, which only a name
     # lookup reaches, and a tool's guard drops it. The lab scope names the lab, so the gate lets its address through here.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     monkeypatch.setattr(run.container.Docker, "identity", lambda self: {"name": "test", "host": dockerinfo.HOST, "id": "test-daemon", "rootless": False, "version": "24.0.7"})
     result = run.execute(dict(SCAN, target="172.18.0.2"), verified[0], verified[2])
     assert result.status == "done", result.reasons
@@ -2991,7 +3017,7 @@ def test_a_daemon_that_fails_network_inspect_refuses_a_lab_address_rather_than_s
     # lab_subnets read any failure as no lab network, so a lab address went to the egress bridge with a guard open to
     # it, and on Docker Desktop its packets left by the host's default route for whatever machine holds that address
     # on the operator's network or VPN. The except around network_for was dead code: nothing in it raised.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     monkeypatch.setattr(run.container.Docker, "lab_subnets", REAL_LAB_SUBNETS)
     refused = "Error response from daemon: dial unix /var/run/docker.sock: connect: connection refused"
 
@@ -3286,7 +3312,7 @@ def test_a_refused_lookup_off_the_lab_spends_no_planned_job(verified, home, dock
 
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     world = World(second={})
     world.address(NAME, "203.0.113.7", resolver=R1)
     world.address(NAME, "203.0.113.8", resolver=R2)
@@ -3304,7 +3330,7 @@ def test_the_second_gate_check_and_the_guard_see_the_chosen_address(home, docker
     world = world_of("203.0.113.10", "203.0.113.7", "203.0.113.9")
     scanned_at(docker, "203.0.113.7")
     real, asked = run.gate.ask, []
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or real(call, s))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: asked.append(dict(call)) or real(call, s, **k))
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "done", result.reasons
     assert [c.get("resolved_address") for c in asked] == [None, "203.0.113.7"]
@@ -3381,7 +3407,7 @@ def test_a_name_whose_answers_hold_an_excluded_or_decoy_address_is_refused_befor
 def test_a_call_to_a_name_off_the_lab_builds_no_list_scan_image(home, docker, quiet_host, monkeypatch):
     # Every hostname call made nmap's image ready for a list scan, so a crawl of a name off the lab built nmap for a
     # lookup no container now runs; only the tool's own image is made ready.
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     ensured = []
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: ensured.append(folder) or f"knight-{folder}:test")
     crawl = dict(OFF_LAB, lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 80, "max_pages": 50})
@@ -3972,7 +3998,7 @@ def test_a_stop_that_lands_after_the_last_lookup_request_refuses_before_the_clai
     verified = signed_off_lab(tmp_path)
     doc = plan.make("lab-001", verified[3], verified[2])
     decision.record_plan(doc, "p.json")
-    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s, **k: run.gate.Decision(True, []))
     # The plan's rank 1 is the first-look naabu sweep of the name.
     sweep = dict(OFF_LAB, tool="naabu")
     signed = _approve(verified, sweep)
