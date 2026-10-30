@@ -11,6 +11,12 @@
 
 `knight audit attempts` lists each verdict, and the flip service's own request
 log shows that a replay sent only GET or HEAD, three requests per replay call.
+
+3. A report of the lab that the linter passes, every claim resolving to
+   evidence: after the baseline and the verify, `knight report render` writes
+   both tiers, the tester of record signs them with a passkey from
+   tests/softauth.py, and `knight report lint --signed` passes each, through
+   the same steps tests/test_report.py runs on the recorded lab output.
 With a capture witness (tests/witness.py, KNIGHT_WITNESS_PCAP), the packets
 Knight's side sent while the replay calls ran went only to the address the
 chain says the gate approved, on the call's port. A laptop without a capture
@@ -33,7 +39,10 @@ import pytest
 
 import livelab
 import witness
-from knight import audit, cli, daemons, findings, images, lab, records
+import yaml
+from knight import audit, authenticator, cli, daemons, findings, images, lab, records, scope
+from softauth import SoftAuthenticator
+from test_report import render_sign_lint
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KNIGHT_LAB_TESTS") != "1" or shutil.which("docker") is None,
@@ -210,3 +219,32 @@ def test_a_finding_seen_once_is_dropped(engagement, capsys):
     assert {m for m, _ in seen} <= {"GET", "HEAD"}, seen
     assert len(seen) == 3 * len(calls), seen
     witnessed(eng, "m3-flip", start_ns, 80)
+
+
+def test_a_lab_report_lints(tmp_path, monkeypatch):
+    # Exit criterion of M3: a report that the linter passes, every claim resolving to evidence, signed by the tester of record.
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    lab.up(verify=True)
+    eng = livelab.engagement("m3-report")
+    # The lab scope under this engagement with one passkey approver, signed with a new operator key and the passkey,
+    # as livelab.signed signs it with the key alone.
+    owner = SoftAuthenticator()
+    doc = yaml.safe_load((livelab.ROOT / "examples" / "scope" / "lab.yaml").read_text())
+    doc["scope"].update(engagement=eng, limits={"requests_per_second_per_target": 5})
+    path, private, public = tmp_path / f"{eng}.yaml", tmp_path / f"{eng}.key", tmp_path / f"{eng}.pub"
+    path.write_text(yaml.safe_dump(doc))
+    scope.generate_key(private, public)
+    scope.add_approver(path, owner.approver("laptop"))
+    scope.sign(path, private, owner.signer())
+    keys = ["--scope", str(path), "--pub", str(public)]
+    found = baseline(keys, tmp_path, eng, "juice-shop.lab.test", 3000)
+    assert any(f["standards"]["zap_plugin_id"] == CSP and f["location"]["path"] == "/" for f in found)
+    assert cli.main(["verify", eng, *keys, "--run-id", "m3-report-verify", "--workers", "1"]) == 0
+    verified = sorted(f["id"] for f in findings.collect(eng) if f["status"] == "verified")
+    assert verified, "knight verify reproduced no finding on Juice Shop"
+    monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
+    full, clean = render_sign_lint(eng, path, private, public, tmp_path / "report")
+    # The signed set is the verified set at the head, and the sanitized tier names no target.
+    (signed,) = [e for e in audit.entries(eng) if e["kind"] == "report_signed"]
+    assert json.loads(signed["data"]["statement"])["verified"] == verified
+    assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()

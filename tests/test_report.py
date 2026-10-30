@@ -9,6 +9,7 @@ import hashlib
 import html
 import importlib
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -18,7 +19,7 @@ import yaml
 from markdown_it import MarkdownIt
 from opabin import needs_opa
 
-from knight import audit, cli, decision, findings, parse, records, run, scope
+from knight import audit, cli, credential, decision, findings, parse, records, run, scope
 from knight.verify import web as verify_web
 from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, verdict
 from test_run import docker, home  # noqa: F401 - fixtures
@@ -720,3 +721,96 @@ def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch,
     full, clean = render_both(both, keys[1], tmp_path / "out-b")
     assert cli.main(sign_args(both, keys, full, clean, "--no-passkey")) == 0
     assert signatures()[-1]["data"]["signer"]["kind"] == "ed25519"
+
+
+# --- the golden lab report pair ----------------------------------------------------------------------------------------
+
+GOLDEN = ROOT / "tests" / "fixtures" / "report"
+NMAP_LAB = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
+NAABU_LAB = ROOT / "tests" / "fixtures" / "naabu" / "connect-scan.jsonl"
+
+
+def held_clock(monkeypatch) -> None:
+    """parity.freeze, with a wall clock that moves one millisecond at each reading, so each run record keeps a name of its own."""
+    import itertools
+    from datetime import datetime, timedelta
+
+    import parity
+
+    parity.freeze(monkeypatch)
+    tick = itertools.count()
+
+    class Ticking(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN206 - the signature datetime.now has
+            return datetime(2026, 10, 29, 10, 0, 0, tzinfo=tz) + timedelta(milliseconds=next(tick))
+
+    for module in (audit, credential, run):
+        monkeypatch.setattr(module, "datetime", Ticking)
+
+
+def golden(name: str, raw: bytes) -> None:
+    """Compare `raw` with the committed golden file `name`, or write it when KNIGHT_PARITY_WRITE=1, as tests/parity.py does."""
+    import parity
+
+    path = GOLDEN / name
+    if os.environ.get(parity.WRITE) == "1":
+        if "CI" in os.environ:
+            raise AssertionError(f"{parity.WRITE}=1 is refused while CI is set: a golden report is rewritten on a developer's machine and its diff reviewed")
+        path.write_bytes(raw)
+        return
+    assert raw == path.read_bytes(), f"{name} differs from the report rendered now; rerun with {parity.WRITE}=1 and review the diff"
+
+
+def lab_engagement(signed, docker, monkeypatch) -> None:
+    """The bundled lab's engagement, end to end on the fake Docker: nmap, naabu and ZAP's baseline on Juice Shop from
+    their recorded output, then `knight verify` replaying every replayable candidate with replies that meet the criteria."""
+    from test_verifier import OPEN, answer
+
+    path, pub = signed
+    verified = scope.verify(path, pub)
+    # naabu's recording comes from a lab run that put Juice Shop at another address; the call here reads it at the
+    # address the fake Docker resolves, as nmap's recording and ZAP's run do.
+    naabu = NAABU_LAB.read_bytes().replace(b"172.21.0.2", APPROVED.encode())
+    # The fake Docker answers any naabu run with test_run.NAABU_JSON, and any other tool run with its stdout.
+    monkeypatch.setattr("test_run.NAABU_JSON", naabu)
+    scout = {k: v for k, v in SCAN.items() if k != "profile"}
+    for call, out in (({**scout, "run_id": "s1", "lane": "scout", "tool": "nmap", "inputs": {"port_profile": "top100"}}, NMAP_LAB.read_bytes()),
+                      ({**scout, "run_id": "s2", "lane": "scout", "tool": "naabu", "inputs": {"port_profile": "top100"}}, b""),
+                      (dict(SCAN), ZAP_JUICE_SHOP.read_bytes())):
+        docker.stdout = out
+        result = run.execute(call, verified, pub)
+        assert result.status == "done", result.reasons
+    answer(docker, monkeypatch, OPEN)
+    assert cli.main(["verify", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--run-id", "v1", "--workers", "1"]) == 0
+
+
+def render_sign_lint(engagement: str, path: Path, private: Path, pub: Path, out: Path, notes: Path = NOTES) -> tuple[Path, Path]:
+    """Render both tiers with the command, sign them as the tester of record and lint each as signed; the full and the
+    sanitized file. The M3 exit test in tests/test_m3_exit.py runs this same sequence on a report of the real lab."""
+    common = ["--scope", str(path), "--pub", str(pub), "--notes", str(notes)]
+    assert cli.main(["report", "render", engagement, *common, "-o", str(out)]) == 0
+    files = sorted(out.iterdir())
+    (full,) = [p for p in files if "-full-" in p.name]
+    (clean,) = [p for p in files if "-sanitized-" in p.name]
+    assert cli.main(["report", "sign", engagement, "--full", str(full), "--sanitized", str(clean), *common, "--key", str(private)]) == 0
+    for kept in (full, clean):
+        assert cli.main(["report", "lint", str(kept), "--engagement", engagement, *common, "--signed"]) == 0, kept.name
+    return full, clean
+
+
+@needs_opa
+def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monkeypatch):
+    # 06-build-review 6.3's exit, unit half: the recorded golden report is committed, and the report rendered from the
+    # lab's recorded output under a held clock is byte equal to it in both tiers, signs and lints as signed.
+    held_clock(monkeypatch)
+    lab_engagement(signed, docker, monkeypatch)
+    found = findings.collect(ENGAGEMENT)
+    assert {f["status"] for f in found} == {"verified", "candidate"}
+    path, pub = signed
+    full, clean = render_sign_lint(ENGAGEMENT, path, keys[0], pub, tmp_path / "out")
+    golden("golden-lab-full.md", full.read_bytes())
+    golden("golden-lab-sanitized.md", clean.read_bytes())
+    # The sanitized golden names no target, address or path the full one does.
+    assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
+    assert APPROVED.encode() not in clean.read_bytes() and b"/ftp" not in clean.read_bytes()
