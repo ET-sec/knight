@@ -8,7 +8,8 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `policy`: the scope, the window, the halt, an approval, a plan claim, a pause or a run-wide gate refusal.
 - `infra_transient`: a Docker daemon that does not answer, an `opa` that cannot answer even a fixed question, a
   resolver Knight could not reach, or an owner's proof it could not check.
-- `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane.
+- `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane,
+  or a `sha256` input member or an output member cap the harness refuses before anything is claimed (failure `harness`).
 - `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
   (`output_manifest`), or a source that stopped answering.
