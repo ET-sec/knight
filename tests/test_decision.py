@@ -702,6 +702,23 @@ def test_a_rank_claimed_in_either_shape_cannot_be_claimed_again(home, tmp_path, 
         decision.claim({**calls[0], "run_id": "r2"}, ref, verified)
 
 
+def test_a_call_refused_on_a_rank_leaves_the_commit_that_holds_it_open(home):
+    # Failed before its fix: open_claims closed a claim on any `call` naming its plan entry and rank, so
+    # a call refused at the commit, after the call that won the rank committed, closed the winner's claim while its tool
+    # still ran. A claim inside a start closes only by the outcome or the slot release naming that start; a plan_claim
+    # keeps the plan entry and rank rule its calls have always met.
+    start = committed("e" * 64, 9, 1)
+    audit.append("lab-001", "call", {"status": "refused", "run_id": "r2", "plan": {"sha256": "e" * 64, "rank": 1, "entry": 9}, "start_entry": None, "claim_refused": True})
+    assert [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [start["seq"]]
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": {"sha256": "e" * 64, "rank": 1, "entry": 9}, "start_entry": start["seq"]})
+    assert decision.open_claims(audit.read("lab-001")) == []
+    audit.append("lab-001", "plan_claim", {"plan_sha256": "e" * 64, "plan_entry": 9, "rank": 2, "run_id": "r9", "daemon": DAEMON})
+    legacy = audit.append("lab-001", "call_started", {"run_id": "r9", "lane": "scout", "tool": "naabu", "plan": {"sha256": "e" * 64, "rank": 2, "entry": 9}, "daemon": DAEMON})
+    assert [c["data"]["rank"] for c in decision.open_claims(audit.read("lab-001"))] == [2]
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r9", "plan": {"sha256": "e" * 64, "rank": 2, "entry": 9}, "start_entry": legacy["seq"]})
+    assert decision.open_claims(audit.read("lab-001")) == []
+
+
 def _story(shape):
     """One story in either chain shape: rank 1 claimed, spent, started and done; rank 2 claimed, spent and still running."""
     sha = "a" * 64

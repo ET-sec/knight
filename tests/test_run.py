@@ -1629,7 +1629,8 @@ def test_a_chain_lock_timeout_at_the_commit_refuses_the_planned_call_with_its_pl
     assert result.status == "refused" and result.failure_class == "infra_transient" and "still locked" in result.reasons[0]
     entry = _calls()[-1]
     assert entry["failure_class"] == "infra_transient"
-    assert json.loads(result.record.read_text())["plan"] == {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+    # The plan the call named, with no plan entry: the commit that would have claimed the rank was never written.
+    assert json.loads(result.record.read_text())["plan"] == {"sha256": doc["sha256"], "rank": 1}
     assert _claims() == [] and _spends() == []
 
 
@@ -1929,6 +1930,39 @@ def test_a_commit_the_chain_refuses_starts_no_tool_and_removes_the_guard(verifie
     assert result.status == "refused" and result.reasons == [words]
     entry = _calls()[-1]
     assert entry["start_entry"] is None and entry["status"] == "refused" and _open_starts() == []
+
+
+@needs_opa
+def test_a_call_refused_at_the_commit_leaves_the_claim_of_the_call_that_won_its_rank_open(verified, home, monkeypatch):
+    # Failed before its fix: the read-only claim check before the lookup wrote the plan record it read
+    # into the call's plan, so a call that passed it and then lost its rank at the commit recorded a refused `call`
+    # naming the plan entry and rank. open_claims closed the winner's claim on it while the winner's tool still ran,
+    # and planning, and after a new record of the plan the same rank, could run again beside it.
+    from knight import commit, decision, plan
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(default_address="172.18.0.2"))
+    fake.answers = {"naabu.port_discovery": lambda r: NAABU_JSON}
+    doc, call = _planned_sweep(verified, monkeypatch)
+    won = []
+
+    def another_process_commits(r):
+        # Another process ran the same planned call: it passed its checks too and committed rank 1 while this call's
+        # guard came up, and its tool still runs.
+        if not r.resolving and not won:
+            ref = {"sha256": doc["sha256"], "rank": 1, "entry": 0}
+            claim = {"plan_sha256": doc["sha256"], "plan_entry": 0, "rank": 1, "key": "scout/naabu", "target": "juice-shop.lab.test"}
+            data = commit.entry_data(dict(call, run_id="r2"), daemon=DAEMON, plan=ref, address="172.18.0.9", claim=claim, call_id="b" * 32)
+            won.append(audit.append("lab-001", audit.CALL_STARTED, data))
+
+    fake.on_guard_start = another_process_commits
+    lost = run.execute(dict(call), verified[0], verified[2])
+    assert lost.status == "refused", lost.reasons
+    assert lost.reasons == [f"plan {doc['sha256'][:12]} rank 1 was already claimed at entry {won[0]['seq']} by run r2; plan again to retry"]
+    entry = _calls()[-1]
+    assert entry["claim_refused"] is True and entry["start_entry"] is None and entry["plan"] == {"sha256": doc["sha256"], "rank": 1}
+    assert fake.tools == [] and [c["seq"] for c in decision.open_claims(audit.read("lab-001"))] == [won[0]["seq"]]
+    with pytest.raises(decision.DecisionError, match=f"claimed work is still running \\(entry {won[0]['seq']}\\)"):
+        decision.record_plan(plan.make("lab-001", verified[3], verified[2]), "p2.json")
 
 
 # --- Every call carries a call id in its names and labels, and one commit takes one outcome ---------

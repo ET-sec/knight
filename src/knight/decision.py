@@ -156,7 +156,8 @@ def claims(entries: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
 def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
     """Claims whose job may still be running: no call has finished them and no halt has reached them since.
 
-    A call entry that says a container of the call may still run
+    A claim inside a call start closes when a `call` entry names that start as its `start_entry`; a `plan_claim`
+    entry, the older shape, when a `call` entry names its plan entry and rank. A call entry that says a container of the call may still run
     (`unstopped`) leaves its claim open, as it leaves its call start open
     (audit.open_starts), so planning stays refused until a halt reaches
     that daemon or a `slot_release` names the start that holds the claim
@@ -184,10 +185,16 @@ def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> lis
             claimed = key(held.get("plan_entry"), held.get("rank"))
             if claimed is not None and (sha256 is None or held.get("plan_sha256") == sha256):
                 open_[claimed] = found
-        elif kind == "call" and "entry" in ref and data.get("unstopped") is not True:
-            finished = key(ref.get("entry"), ref.get("rank"))
-            if finished is not None:
-                open_.pop(finished, None)
+        elif kind == "call" and data.get("unstopped") is not True:
+            start = data.get("start_entry")
+            if type(start) is int:
+                # A claim inside a start closes only by the outcome that names that start, so a call refused on the
+                # same rank, which committed nothing, never closes the claim of the call that holds it.
+                open_ = {k: c for k, c in open_.items() if not (c.get("kind") == audit.CALL_STARTED and c.get("seq") == start)}
+            finished = key(ref.get("entry"), ref.get("rank")) if "entry" in ref else None
+            if finished is not None and open_.get(finished, {}).get("kind") == CLAIM:
+                # A `plan_claim`, the older shape, closes by the plan entry and rank its call names.
+                open_.pop(finished)
         elif kind == audit.SLOT_RELEASE and type(data.get("start_entry")) is int:
             open_ = {k: c for k, c in open_.items() if c.get("seq") != data["start_entry"]}
         elif kind == "halt":

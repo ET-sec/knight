@@ -951,10 +951,8 @@ def _execute(
             if early.reason is not None:
                 extra["claim_refused"] = True
                 return refuse([early.reason], failure.POLICY)
-            if early.claim is not None:
-                # The plan record the claim was checked against, so a refusal before the commit still names it; the
-                # commit names the record it checked under the lock.
-                extra["plan"] = {**ref, "entry": early.claim["plan_entry"]}
+            # The plan record this check read stays out of the call's record: only a commit that went through names a
+            # plan entry (commit_call), so a call refused later never reads as the work that held that rank.
         refused, overridden = rootless_refusal(prof, ident, allow_rootful)
         if refused:
             return refuse([refused], failure.POLICY)
