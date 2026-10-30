@@ -663,6 +663,42 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
         assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "--signed"]) == 0
 
 
+def test_sign_does_not_follow_a_link_planted_at_the_temp_name(home, tmp_path, keys, signed):
+    # A signature file used to be written through `<name>.tmp` beside it, opened without O_EXCL, so another local user
+    # who could write the folder could plant a link there and have Knight write through it.
+    path, pub = signed
+    verified_csp()
+    full, clean = render_both(path, pub, tmp_path / "out")
+    victim = tmp_path / "victim"
+    victim.write_text("kept\n")
+    for tier in (full, clean):
+        sig_of(tier).with_suffix(".tmp").symlink_to(victim)
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    assert victim.read_text() == "kept\n"
+    assert json.loads(sig_of(full).read_text())["statement"]
+    assert not sig_of(full).is_symlink() and sig_of(full).stat().st_mode & 0o777 == 0o600
+
+
+def test_render_and_sign_refuse_a_folder_other_users_can_write(home, tmp_path, keys, signed, capsys):
+    path, pub = signed
+    verified_csp()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    capsys.readouterr()
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(shared)]) == 2
+    assert "other users can write" in capsys.readouterr().err
+    assert list(shared.iterdir()) == []
+    full, clean = render_both(path, pub, tmp_path / "out")
+    for tier in (full, clean):
+        tier.rename(shared / tier.name)
+    capsys.readouterr()
+    seqs = len(records.chain(ENGAGEMENT))
+    assert cli.main(sign_args(path, keys, shared / full.name, shared / clean.name)) == 2
+    assert "other users can write" in capsys.readouterr().err
+    assert len(records.chain(ENGAGEMENT)) == seqs and not sig_of(shared / full.name).exists()
+
+
 def test_sign_refuses_a_report_that_does_not_lint(home, tmp_path, keys, signed, capsys):
     path, pub = signed
     verified_csp()

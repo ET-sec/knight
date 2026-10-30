@@ -12,6 +12,7 @@ import fcntl
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
@@ -76,15 +77,26 @@ def write_private(path: Path, data: bytes) -> None:
 
 
 def replace_private(path: Path, data: bytes) -> None:
-    """Replace `path` with `data`, owner-only, through a temp file beside it that is flushed before it takes the name; then flush the folder."""
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Replace `path` with `data`, owner-only, through a temp file beside it that is flushed before it takes the name; then flush the folder.
+
+    The temp file is new, with a name nobody can predict (tempfile.mkstemp opens it with O_CREAT and O_EXCL, mode 0600),
+    so a link planted beside `path` is never followed. A temp file a failed write leaves is removed.
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
     try:
-        # A temp file left by an earlier writer keeps the mode it had; the name it takes is owner-only.
-        os.fchmod(fd, 0o600)
-        _write_all(fd, data)
-        flush(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        try:
+            _write_all(fd, data)
+            flush(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     fsync_dir(path.parent)
+
+
+def shared(folder: Path) -> bool:
+    """True when users other than the owner can write `folder`: its group or others hold the write bit."""
+    return folder.stat().st_mode & 0o022 != 0

@@ -1191,6 +1191,13 @@ def render(model: Model, tier: str) -> bytes:
 # --- writing ----------------------------------------------------------------------
 
 
+def _owner_only(folder: Path, what: str) -> None:
+    """Refuse a folder other users can write: one of them could swap the report or its signature file under it."""
+    if paths.shared(folder):
+        raise ReportError(f"{what} {folder} is one other users can write (mode {folder.stat().st_mode & 0o777:o}); "
+                          "give a folder only you can write")
+
+
 def name_for(model: Model, tier: str, raw: bytes) -> str:
     return f"at{model.head['seq']}-{tier}-{hashlib.sha256(raw).hexdigest()[:12]}.md"
 
@@ -1204,6 +1211,7 @@ def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple
     if out is not None:
         try:
             paths.private_dir(Path(out))
+            _owner_only(Path(out), "the output folder")
             paths.replace_private(Path(out) / name, raw)
         except OSError as exc:
             raise ReportError(f"cannot write the copy into {out}: {exc}") from exc
@@ -1785,6 +1793,10 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     raws: dict[str, bytes] = {}
     rendered: dict[str, dict[str, Any]] = {}
     for tier, path in (("full", Path(full)), ("sanitized", Path(sanitized))):
+        try:
+            _owner_only(path.parent, f"the folder of the {tier} report")
+        except OSError as exc:
+            raise ReportError(f"report {path} cannot be read: {exc}") from exc
         problems = lint(path, engagement, pub=Path(pub), scope=Path(scope), notes=Path(notes))
         if problems:
             raise ReportError(f"the {tier} report {path} does not lint, so it is not signed: {problems[0]}; knight report lint lists every problem")
