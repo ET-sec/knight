@@ -1070,8 +1070,9 @@ def test_doctor_shows_every_row_when_the_home_is_not_the_pinned_one(tmp_path, mo
 # takes an approval, is no longer signable with the key file alone. A scope that lets exploit or capture work run
 # without a per-call approval (capture segments, standing approvals, autonomy other than ask, or allow_never_auto:
 # decision B5's default) must list a passkey approver and must not accept the key file alone. Recon and scan scopes
-# stay signable with the key file. Admin mode (decision B10) waives the passkey requirement and nothing else: the
-# anchor's approver list still holds. Each test below marked as failing before step 3B/6 did so because the passkey
+# stay signable with the key file. Admin mode (decision B10) waives the passkey requirement, and the anchor's approver
+# list still holds. B10's second waiver, the owner's proof lookups in letter mode, is not built (authorize.py waits on
+# the owner), so no test here waives them. Each test below marked as failing before step 3B/6 did so because the passkey
 # rules read no anchor.
 
 

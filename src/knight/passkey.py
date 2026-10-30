@@ -40,8 +40,11 @@ read no longer approves. An exploit or capture scope (`gated_scope`,
 decision B5's default) must list a passkey approver and must not take the
 key file alone; recon and scan scopes stay signable with the key file.
 Admin mode (`admin = true` in the anchor, decision B10) waives that passkey
-requirement and nothing else: the anchor's approver list, the scope, the
-gate and the approvals' nonces all still apply.
+requirement. Decision B10 names a second waiver, the owner authorization
+lookups for a scope in letter mode, and that half is not built: it changes
+authorize.py, a protected control, and waits on the owner. The anchor's
+approver list, the scope, the gate, the owner's proof lookups and the
+approvals' nonces all still apply.
 """
 
 from __future__ import annotations

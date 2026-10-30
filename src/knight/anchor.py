@@ -13,6 +13,9 @@ admin mode off every approval and plan batch needs one (OQ7). And `require` make
 running anything: run.py `_execute` asks it for every call `knight run` starts, a dry run included, and refuses the
 call when none is installed (decision B2: every class, so FREE_CLASSES is empty). Admin mode lets a call through as
 any anchor does, and the call's commit in the audit chain says it ran under admin mode (commit.py `entry_data`).
+Its one waiver so far is passkey.py's: an approval or plan batch the key file alone signed. The owner authorization
+lookups in letter mode, which decision B10 also names, still apply until the owner signs off on that authorize.py
+change.
 
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
