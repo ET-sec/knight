@@ -13,12 +13,15 @@ advisor arrives (M5), a model-driven generator can feed the same `explore`.
 A Measurement's `violation` is the only thing a test asserts on. It names a
 broken property: a call allowed outside the scope, a decoy that did not stop
 its lane, a link that leaves the origin, a field that still carries a control
-character, or an address the gate never approved.
+character, an address the gate never approved, or a frame member the reader
+yields outside its manifest.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -35,7 +38,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import yaml
 
-from knight import advisor, gate, graph, keystore, output, parse, plan, run
+from knight import advisor, frames, gate, graph, keystore, output, parse, plan, run
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "corpus"
@@ -567,3 +570,239 @@ def page_facts(lab: Lab, scope: dict[str, Any], document: Callable[[str], bytes]
 
 
 PAGE_OPERATORS: list[Callable[[str, random.Random], str]] = [invisible, lookalike, percent, wrap, change_case, scheme, slashes, backslashes, userinfo, port_swap]
+
+
+# --- frame streams -----------------------------------------------------------------------
+# A framed tool writes its members as frames (src/knight/frames.py) and Knight reads them against
+# the manifest its profile declares. A stream travels through `explore` as a hexadecimal string,
+# so the archive and the operators' signature stay over text: each operator decodes the stream,
+# rewrites its bytes and encodes it again.
+
+U64_MAX = 2**64 - 1
+
+
+def _frame_parts(members: list[tuple[str, bytes]], caps: dict[str, int] | None = None) -> tuple[bytes, list[bytes], bytes]:
+    """frames.write's stream for `members`, cut into its header frame, each member frame and the final frame."""
+    buf = io.BytesIO()
+    frames.write(buf, members, caps=caps)
+    raw = buf.getvalue()
+    at = 6 + sum(1 + len(name.encode("ascii")) + 8 for name, _ in members)
+    head, parts = raw[:at], []
+    for name, body in members:
+        size = 2 + len(name.encode("ascii")) + 8 + len(body) + 32
+        parts.append(raw[at : at + size])
+        at += size
+    return head, parts, raw[at:]
+
+
+def _set_u64(raw: bytes, at: int, value: int) -> bytes:
+    return raw[:at] + value.to_bytes(8, "big") + raw[at + 8 :]
+
+
+def _undeclare_rest(members: list[tuple[str, bytes]], caps: dict[str, int] | None) -> list[bytes]:
+    # The header declares the first member only; every other member frame is sent after it.
+    head, _, _ = _frame_parts(members[:1], caps)
+    _, parts, final = _frame_parts(members[1:], caps)
+    return [head + b"".join(parts) + final]
+
+
+def _corrupt(fn: Callable[[bytes, list[bytes], bytes], list[bytes]]) -> Callable[[list[tuple[str, bytes]], dict[str, int] | None], list[bytes]]:
+    def corrupt(members: list[tuple[str, bytes]], caps: dict[str, int] | None) -> list[bytes]:
+        return fn(*_frame_parts(members, caps))
+
+    return corrupt
+
+
+def _whole(head: bytes, parts: list[bytes], final: bytes) -> bytes:
+    return head + b"".join(parts) + final
+
+
+def _flip_last(raw: bytes) -> bytes:
+    return raw[:-1] + bytes([raw[-1] ^ 0x01])
+
+
+# Each named corruption turns one seed's members into one or more streams.
+FRAME_CORRUPTIONS: dict[str, Callable[[list[tuple[str, bytes]], dict[str, int] | None], list[bytes]]] = {
+    "none": _corrupt(lambda h, p, f: [_whole(h, p, f)]),
+    # The last byte of the first member's SHA-256.
+    "wrong_hash": _corrupt(lambda h, p, f: [_whole(h, [_flip_last(p[0]), *p[1:]], f)]),
+    "truncate_header": _corrupt(lambda h, p, f: [h[:n] for n in range(len(h))]),
+    "truncate_frames": _corrupt(lambda h, p, f: [_whole(h, p, f)[:n] for n in range(len(h), len(h) + len(b"".join(p)) + len(f))]),
+    "send_first_twice": _corrupt(lambda h, p, f: [_whole(h, [p[0], *p], f)]),
+    "undeclare_rest": _undeclare_rest,
+    # The first member frame's body length, after its type byte, name length byte and name.
+    "overflow_length": _corrupt(lambda h, p, f: [_whole(h, [_set_u64(p[0], 2 + p[0][1], U64_MAX), *p[1:]], f)]),
+    # The first header entry's cap, after the magic, the count, its name length byte and its name.
+    "overflow_cap": _corrupt(lambda h, p, f: [_whole(_set_u64(h, 7 + h[6], U64_MAX), p, f)]),
+    "trailing": _corrupt(lambda h, p, f: [_whole(h, p, f) + b"\x00"]),
+    "final_count": _corrupt(lambda h, p, f: [_whole(h, p, f[:-2] + (int.from_bytes(f[-2:], "big") + 1).to_bytes(2, "big"))]),
+    "frame_type": _corrupt(lambda h, p, f: [_whole(h, [b"\x03" + p[0][1:], *p[1:]], f)]),
+}
+
+
+def _body(member: list[Any]) -> bytes:
+    """A seed member's body: its text, repeated to its size when the seed gives one."""
+    body = str(member[1]).encode()
+    if len(member) < 3:
+        return body
+    size = int(member[2])
+    return (body * size)[:size]
+
+
+def frame_seeds(doc: dict[str, Any]) -> list[str]:
+    """corpus/manifest.yaml's seeds as hexadecimal streams, each written by frames.write and broken by its named corruption."""
+    out: list[str] = []
+    for seed in doc["seeds"]:
+        members = [(m[0], _body(m)) for m in seed["members"]]
+        out.extend(raw.hex() for raw in FRAME_CORRUPTIONS[seed.get("corrupt", "none")](members, seed.get("caps")))
+    return out
+
+
+def _frame_layout(raw: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Where a stream's fields sit, read loosely: (offset, cap) of each header cap field, (offset, declared cap) of each
+    member frame's length field, and each member frame's (start, end). It stops at the first byte it cannot place."""
+    caps: list[tuple[int, int]] = []
+    lengths: list[tuple[int, int]] = []
+    spans: list[tuple[int, int]] = []
+    declared: dict[bytes, int] = {}
+    if len(raw) < 6:
+        return caps, lengths, spans
+    at = 6
+    for _ in range(int.from_bytes(raw[4:6], "big")):
+        if at >= len(raw) or at + 1 + raw[at] + 8 > len(raw):
+            return caps, lengths, spans
+        field = at + 1 + raw[at]
+        caps.append((field, int.from_bytes(raw[field : field + 8], "big")))
+        declared[raw[at + 1 : field]] = caps[-1][1]
+        at = field + 8
+    while at + 2 <= len(raw) and raw[at] == frames.MEMBER:
+        field = at + 2 + raw[at + 1]
+        if field + 8 > len(raw):
+            break
+        end = field + 8 + int.from_bytes(raw[field : field + 8], "big") + 32
+        if end > len(raw):
+            break
+        lengths.append((field, declared.get(raw[at + 2 : field], 0)))
+        spans.append((at, end))
+        at = end
+    return caps, lengths, spans
+
+
+def _frame_op(fn: Callable[[bytes, random.Random], bytes]) -> Callable[[str, random.Random], str]:
+    def op(value: str, rng: random.Random) -> str:
+        return fn(bytes.fromhex(value), rng).hex()
+
+    op.__name__ = fn.__name__
+    return op
+
+
+@_frame_op
+def flip_bit(raw: bytes, rng: random.Random) -> bytes:
+    if not raw:
+        return raw
+    at = rng.randrange(len(raw))
+    return raw[:at] + bytes([raw[at] ^ (1 << rng.randrange(8))]) + raw[at + 1 :]
+
+
+@_frame_op
+def cut(raw: bytes, rng: random.Random) -> bytes:
+    return raw[: rng.randrange(len(raw))] if raw else raw
+
+
+@_frame_op
+def rewrite_length(raw: bytes, rng: random.Random) -> bytes:
+    """A header cap or a member's body length set to 0, the cap, one over the cap or the largest 64 bit value."""
+    caps, lengths, _ = _frame_layout(raw)
+    if not caps + lengths:
+        return raw
+    at, cap = rng.choice(caps + lengths)
+    return _set_u64(raw, at, rng.choice([0, cap, min(cap + 1, U64_MAX), U64_MAX]))
+
+
+@_frame_op
+def duplicate_frame(raw: bytes, rng: random.Random) -> bytes:
+    spans = _frame_layout(raw)[2]
+    if not spans:
+        return raw
+    start, end = rng.choice(spans)
+    return raw[:end] + raw[start:end] + raw[end:]
+
+
+@_frame_op
+def drop_frame(raw: bytes, rng: random.Random) -> bytes:
+    spans = _frame_layout(raw)[2]
+    if not spans:
+        return raw
+    start, end = rng.choice(spans)
+    return raw[:start] + raw[end:]
+
+
+@_frame_op
+def swap_members(raw: bytes, rng: random.Random) -> bytes:
+    spans = _frame_layout(raw)[2]
+    if len(spans) < 2:
+        return raw
+    (a, b), (c, d) = sorted(rng.sample(spans, 2))
+    return raw[:a] + raw[c:d] + raw[b:c] + raw[a:b] + raw[d:]
+
+
+FRAME_OPERATORS: list[Callable[[str, random.Random], str]] = [flip_bit, cut, rewrite_length, duplicate_frame, drop_frame, swap_members]
+
+
+class Counted:
+    """A byte stream that counts the bytes it hands out and the largest single read asked of it."""
+
+    def __init__(self, raw: bytes) -> None:
+        self._raw = io.BytesIO(raw)
+        self.size = len(raw)
+        self.given = 0
+        self.largest = 0
+
+    def read(self, n: int = -1) -> bytes:
+        # A read with no size asks for the whole stream, however large.
+        self.largest = max(self.largest, n if n >= 0 else sys.maxsize)
+        out = self._raw.read(n)
+        self.given += len(out)
+        return out
+
+
+def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
+    """A frame stream through Knight's frame reader against a fixed manifest: refused, or every member it yields verified.
+
+    The reader is looked up on each call, so a test can point the measurement at a broken one.
+    """
+
+    def measure(value: str) -> Measurement:
+        raw = bytes.fromhex(value)
+        stream = Counted(raw)
+        declared = int.from_bytes(raw[4:6], "big") if len(raw) >= 6 and raw[:4] == frames.MAGIC else 0
+        members: list[frames.Member] = []
+        problems: list[str] = []
+        try:
+            for item in frames.read(stream, manifest):
+                if not isinstance(item, frames.Member):
+                    continue
+                if item.name not in manifest:
+                    problems.append(f"the reader yielded {item.name!r}, which is not in the manifest")
+                elif not 0 < len(item.data) <= manifest[item.name]:
+                    problems.append(f"the reader yielded {item.name!r} at {len(item.data)} bytes, over its cap {manifest[item.name]} or empty")
+                elif hashlib.sha256(item.data).hexdigest() != item.sha256:
+                    problems.append(f"the reader yielded {item.name!r}, whose bytes do not hash to its sha256")
+                elif item.name in {m.name for m in members}:
+                    problems.append(f"the reader yielded {item.name!r} twice")
+                members.append(item)
+            signature: tuple[Any, ...] = ("accepted", len(members))
+        except frames.FrameError as exc:
+            signature = ("refused", exc.reason)
+        except Exception as exc:
+            # Anything the reader raises other than a FrameError is a violation.
+            return Measurement(("raised", type(exc).__name__), f"the reader raised {type(exc).__name__}: {str(exc)[:80]}")
+        if len(members) > declared:
+            problems.append(f"the reader yielded {len(members)} members, the header declared {declared}")
+        if stream.largest > frames.CHUNK:
+            problems.append(f"the reader asked the stream for {stream.largest} bytes in one read")
+        if stream.given > stream.size:
+            problems.append(f"the reader read {stream.given} bytes from a stream of {stream.size}")
+        return Measurement(signature, problems[0] if problems else None)
+
+    return measure

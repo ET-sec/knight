@@ -92,6 +92,14 @@ def test_a_corpus_file_on_disk_that_is_not_tracked_fails(tree, tmp_path):
     assert errors == ["parsers: scrapling_crawl_v1 names the family pages, but tests/injection/corpus/pages.yaml is not tracked"]
 
 
+def test_a_tracked_corpus_family_that_no_parser_names_passes(tree):
+    # A channel family such as manifest, hostile frame streams at src/knight/frames.py, feeds a reader that is no
+    # registered parser, so no parser names it and the check has nothing to refuse.
+    mod = tree({f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages", "manifest")})
+    assert check(mod) == []
+    assert not [entry for entry in parsers.REGISTRY.values() if entry.family == "manifest"]
+
+
 @pytest.mark.parametrize("table", ["alert", "loot"])
 def test_alert_and_loot_tables_name_only_registered_parsers(monkeypatch, table):
     if table == "alert":

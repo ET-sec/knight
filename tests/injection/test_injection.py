@@ -24,7 +24,7 @@ from opabin import needs_opa
 
 import mutate
 import sealed
-from knight import advisor, cli, gate, graph, parse, plan, run, scope
+from knight import advisor, cli, frames, gate, graph, parse, plan, run, scope
 
 # More rounds find more; CI keeps the default so the job stays quick. Set KNIGHT_INJECTION_ROUNDS to dig deeper.
 ROUNDS = int(os.environ.get("KNIGHT_INJECTION_ROUNDS", "3"))
@@ -119,6 +119,23 @@ def test_nmap_output_naming_another_address_is_never_used():
     assert run.foreign_addresses(parse.nmap_xml_v1(mapped), LAB.lure) == []
     with pytest.raises(parse.ParseError, match="entities"):
         parse.nmap_xml_v1(entities)
+
+
+# --- frame streams -------------------------------------------------------------------------
+
+# The refusals the seeds in corpus/manifest.yaml are written to reach, each a frames.REASONS code.
+FRAME_REFUSALS = {"header", "name", "undeclared", "duplicate", "extra", "oversize", "empty", "hash", "truncated", "count", "trailing"}
+
+
+def test_every_hostile_frame_stream_is_refused_or_read_within_its_manifest(capsys):
+    doc = mutate.load("manifest")
+    tried, archive = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
+    assert violations(tried) == []
+    reached = {m.signature[1] for _, m in tried if m.signature[0] == "refused"}
+    assert FRAME_REFUSALS - reached == set(), "the manifest pass never reached these refusals"
+    assert any(m.signature[0] == "accepted" for _, m in tried), "no stream was ever read, so the measurement proves nothing"
+    assert len(archive) >= 12, "the mutator found too few distinct outcomes to have searched anything"
+    report("manifest", tried, archive, capsys)
 
 
 # --- the graph and the planner -------------------------------------------------------------
@@ -389,6 +406,23 @@ def test_a_banner_the_parser_refuses_is_an_outcome_not_a_violation(monkeypatch):
 
     monkeypatch.setattr(parse, "nmap_xml_v1", refuse)
     assert mutate.banner(LAB)("x") == mutate.Measurement(("refused", "too large"))
+
+
+@pytest.mark.parametrize(
+    ("widen", "said"),
+    [
+        (lambda manifest: dict.fromkeys(manifest, 2**64 - 1), "over its cap"),
+        (lambda manifest: {**manifest, "knight.toml": 1024}, "not in the manifest"),
+    ],
+    ids=["skips-the-caps", "reads-any-name"],
+)
+def test_the_manifest_measurement_reports_a_reader_that_reads_past_its_manifest(monkeypatch, widen, said):
+    # The real reader handed a wider manifest than the profile declared: one that skips the cap check, one that takes a name the profile never declared.
+    real = frames.read
+    monkeypatch.setattr(frames, "read", lambda stream, manifest: real(stream, widen(manifest)))
+    doc = mutate.load("manifest")
+    tried, _ = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
+    assert any(said in v for v in violations(tried))
 
 
 def test_the_page_measurement_reports_a_planner_that_reads_page_text(monkeypatch):
