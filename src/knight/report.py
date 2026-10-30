@@ -906,13 +906,15 @@ HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-"}
 # A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
 # session value across findings.
 LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
-# The value kinds the sanitizer replaces whole, by field; every other kind is free text, except what Knight makes (`_own`).
+# The value kinds the sanitizer replaces whole, by field; every other kind is free text, except what Knight makes (`_own`)
+# and the kinds it keeps (`KEPT_KINDS`).
 BY_FIELD = ("host", "address", "path", "param", "url")
 # A run or OSINT record's file name as Knight makes it: the time stamp, then a tool or source part with no dot.
 OWN_RECORD = re.compile(r"[0-9]{8}T[0-9]+Z-[A-Za-z0-9_-]+\.json")
 OWN_SHA256 = re.compile(r"[0-9a-f]{64}")
-# The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes and the chain's times.
-KEPT_KINDS = ("hash", "time")
+# The value kinds sanitize passes into the sanitized tier unchanged: Knight's hashes, the chain's times, and the names
+# Knight, the catalog or the operator write, such as a lane, tool, profile, ZAP risk, result, basis or failure class.
+KEPT_KINDS = ("hash", "time", "name")
 # What sanitize keeps of a URL it rebuilt from handles: the scheme before the host handle and the port after it.
 KEPT_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://([HA]-[0-9a-f]{12})(?::[0-9]+)?(?![A-Za-z0-9])")
 

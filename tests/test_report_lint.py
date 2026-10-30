@@ -413,6 +413,18 @@ def test_a_long_s_in_a_title_is_replaced_and_lints(home, tmp_path, signed, capsy
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(tmp_path / "out")]) == 0
 
 
+def test_parameters_named_like_a_lane_or_tool_leave_knight_names_whole(home, signed):
+    # Lane, tool, profile, risk, result and basis are names Knight or the catalog writes. A target that links to a query
+    # whose parameters are named zap and web changes none of them in the sanitized tier, and the tier still lints.
+    verified_csp()
+    scan_with_alert(path="/search?zap=a&web=b", param=None)
+    _full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    assert "Lane `web`, tool `zap`, profile `baseline`" in section(raw, 3).replace("\\", "")
+    assert "reported by lane `web`, tool `zap`" in section(raw, 4).replace("\\", "")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+
+
 def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
     # The tool catalog's risk classes (section 9) and the verifier's criteria table (section 6) are read from the tree.
     # report_rendered pins what the report read from each, so a change after rendering is named as such.
