@@ -105,9 +105,12 @@ def test_alert_and_loot_tables_name_only_registered_parsers(monkeypatch, table):
 def test_a_tool_profile_naming_an_unregistered_parser_fails(tree):
     corpus = {f"tests/injection/corpus/{family}.yaml": "[]\n" for family in ("banners", "pages")}
     # An osint profile names a parser from osint_parse.py, which the registry does not hold yet, as profile.validate allows.
-    profiles = {"profiles/web/stray.yaml": "tool: stray\nparser: stray_json_v1\n", "profiles/osint/rdap.yaml": "tool: rdap\nparser: rdap_json_v1\n"}
+    profiles = {"profiles/web/stray.yaml": "tool: stray\nparser: stray_json_v1\n", "profiles/osint/rdap.yaml": "tool: rdap\nparser: rdap_json_v1\n", "profiles/web/listed.yaml": "tool: listed\nparser: [nmap_xml_v1]\n"}
     mod = tree(corpus | profiles)
-    assert check(mod) == ["profiles/web/stray.yaml: parser 'stray_json_v1' is not a registered tool parser"]
+    assert check(mod) == [
+        "profiles/web/listed.yaml: parser ['nmap_xml_v1'] is not a registered tool parser",
+        "profiles/web/stray.yaml: parser 'stray_json_v1' is not a registered tool parser",
+    ]
 
 
 def test_a_tool_profile_naming_an_osint_kind_parser_fails(tree, monkeypatch):

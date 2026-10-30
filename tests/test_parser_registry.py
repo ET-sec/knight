@@ -88,6 +88,13 @@ def test_every_record_and_every_value_rule_is_enforced(monkeypatch):
     with pytest.raises(parsers.FieldError, match="record 1"):
         parsers.parse("naabu_json_v1", b"")
     parsers._value(None, parsers.Field("text", nullable=True), "w")
+    for value in (1, "false"):
+        with pytest.raises(parsers.FieldError, match="not true or false"):
+            parsers._value(value, parsers.BOOL, "w")
+    for record in (None, {**good, "basis": 7}):
+        emitting(record)
+        with pytest.raises(parsers.FieldError, match="is not a mapping"):
+            parsers.parse("naabu_json_v1", b"")
     listed = parsers.Field("list", 2, item_cap=3)
     parsers._value(["abc", "d"], listed, "w")
     with pytest.raises(parsers.FieldError, match="of at most 2 items"):

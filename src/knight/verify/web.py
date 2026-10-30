@@ -336,7 +336,8 @@ def fixture_problems(folder: Path) -> list[str]:
 
     The repository checker runs this, so a judge that confirms everything, or
     one that drops everything, fails the build. The fixtures are replay tool
-    output, read through parse.replay_v1 as the run loop reads it.
+    output, read through the registry's replay_v1 entry and its field check,
+    as the run loop reads it.
     """
     from knight import parse
 
@@ -351,7 +352,7 @@ def fixture_problems(folder: Path) -> list[str]:
         for kind, want in (("positive", "reproduced"), ("negative", "not_reproduced")):
             name = f"{plugin}-{kind}.jsonl"
             try:
-                responses = parse.replay_v1((folder / name).read_bytes())
+                responses = parse.parse("replay_v1", (folder / name).read_bytes())
             except (OSError, parse.ParseError) as exc:
                 problems.append(f"{name}: cannot read the fixture for row {plugin}: {exc}")
                 continue

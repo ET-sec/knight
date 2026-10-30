@@ -67,6 +67,23 @@ def test_a_judge_that_always_confirms_is_caught(monkeypatch):
     assert sorted(p.split(":")[0] for p in problems) == sorted(f"{plugin}-negative.jsonl" for plugin in ROWS), problems
 
 
+def test_the_fixture_check_reads_fixtures_through_the_registry_field_check(monkeypatch):
+    import dataclasses
+
+    from knight import parsers
+
+    real = parsers.REGISTRY["replay_v1"]
+
+    def undeclared(data):
+        return [{**record, "stray": 1} for record in real.function(data)]
+
+    monkeypatch.setitem(parsers.REGISTRY, "replay_v1", dataclasses.replace(real, function=undeclared))
+    problems = web.fixture_problems(FIXTURES)
+    want = sorted(f"{plugin}-{kind}.jsonl" for plugin in ROWS for kind in ("positive", "negative"))
+    assert sorted(p.split(":")[0] for p in problems) == want, problems
+    assert all("no declaration names: 'stray'" in p for p in problems), problems
+
+
 def test_replies_that_disagree_or_fail_are_inconclusive_never_dropped():
     f = row_finding(10038)
     mixed = web.judge(f, replies("mixed.jsonl"))

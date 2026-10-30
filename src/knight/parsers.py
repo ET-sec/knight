@@ -15,8 +15,10 @@ there, and each value has its kind. Each top-level text value and each
 characters parse.clean strips, which holds the third property under point 4
 of ADR 0016 ("every parsed field is free of control and override characters
 and within its cap") for those values on every call at run time. A list is
-checked for its length, and a list of text for each item's length; the
-parsers clean list items themselves.
+checked for its length where its declaration gives one, and a list of text
+for each item's length. The parsers clean list items themselves, except
+replay_v1's markers, which are Knight's own criteria table values, checked
+only for item length.
 
 For the confined parser child: each parser is a top-level
 function, so the child can import it by its module and name. replay_v1 reads
