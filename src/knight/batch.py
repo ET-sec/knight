@@ -145,6 +145,12 @@ def sign(
             raise BatchError(f"rank {c['rank']}: {exc}") from exc
         if dry.status != "dry_run":
             raise BatchError(f"rank {c['rank']}: {'; '.join(dry.reasons)}")
+        # The plan reproduces from its recorded hashes, but what the call runs is read now: an item over a hash the
+        # candidate never held could only be refused at claim, so it is never offered for a signature.
+        now, recorded = dry.call.get("exec_sha256"), c.get("exec_sha256")
+        if now != recorded:
+            held = f"{recorded[:12]} in the plan" if isinstance(recorded, str) and recorded else "none in the plan"
+            raise BatchError(f"rank {c['rank']}: what the call runs changed since the plan was made (exec_sha256 {str(now)[:12]} now, {held}); plan again")
         item = {"rank": c["rank"], **{f: dry.call[f] for f in BOUND if f in dry.call}}
         items.append(item)
     if before_signing is not None:

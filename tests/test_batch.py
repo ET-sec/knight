@@ -156,23 +156,48 @@ def test_a_batch_v1_is_refused_and_v2_binds_each_item(home, tmp_path, keys, caps
     assert docker == []
 
 
-def test_a_batch_signed_before_a_memory_edit_is_refused(home, tmp_path, keys, capsys, docker, monkeypatch):
-    # A memory edit leaves every argument alone; the batch item's exec_sha256 still refuses the call.
+def copied_repo(tmp_path, monkeypatch):
+    """A copy of what the hash reads, which every exec_sha256 then reads in place of the checkout."""
     root = tmp_path / "repo"
     for name in ("catalog", "profiles", "guard", "naabu", "nmap"):
         shutil.copytree(repo_root() / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     real = binding.exec_sha256
     monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **k, root=root))
+    return root
+
+
+def edit_memory(root, call):
+    edited = root / "profiles" / call["lane"] / f"{call['tool']}.yaml"
+    text, n = re.subn(r"(?m)^memory: .*$", "memory: 2g", edited.read_text(encoding="utf-8"))
+    edited.write_text(text if n else text + "memory: 2g\n", encoding="utf-8")
+
+
+def test_a_batch_signed_before_a_memory_edit_is_refused(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # A memory edit leaves every argument alone; the batch item's exec_sha256 still refuses the call.
+    root = copied_repo(tmp_path, monkeypatch)
     code, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
     assert code == 0
     signed_batch = json.loads(out.read_text())
-    edited = root / "profiles" / calls[0]["lane"] / f"{calls[0]['tool']}.yaml"
-    text, n = re.subn(r"(?m)^memory: .*$", "memory: 2g", edited.read_text(encoding="utf-8"))
-    edited.write_text(text if n else text + "memory: 2g\n", encoding="utf-8")
+    edit_memory(root, calls[0])
     result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=signed_batch)
     assert result.status == "refused"
     assert "exec_sha256" in result.reasons[0]
     assert docker == []
+
+
+def test_a_batch_is_never_signed_over_a_hash_the_plan_did_not_record(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # The profile moves after planning: the plan still reproduces and matches the chain, but a dry run now hashes
+    # the call to a value its candidate never held, so the batch could only be refused at claim.
+    root = copied_repo(tmp_path, monkeypatch)
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    edit_memory(root, calls[0])
+    asked = []
+    with pytest.raises(batch.BatchError, match=rf"rank {calls[0]['rank']}: what the call runs changed since the plan was made \(exec_sha256 [0-9a-f]{{12}} now, [0-9a-f]{{12}} in the plan\); plan again"):
+        batch.sign(doc, verified(path, keys), keys[1], keys[0], "r9", before_signing=asked.append)
+    assert asked == []
+    capsys.readouterr()
+    code, *_ = sign_batch(tmp_path, keys, capsys, path=path, doc=doc)
+    assert code != 0 and "plan again" in capsys.readouterr().err
 
 
 def test_a_rank_listed_twice_is_refused(home, tmp_path, keys, capsys, docker):
