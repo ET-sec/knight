@@ -31,7 +31,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 
 from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, tools, trust
 from knight import opa as installed_opa
-from knight import audit, keystore, migrate, records
+from knight import audit, keystore, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -701,7 +701,7 @@ def backups() -> Check:
     predates a migration.
 
     Close cannot reach a copy a backup made, so the store and the key encryption key of file custody are kept out of
-    Time Machine (`knight evidence migrate` excludes them). A local snapshot taken before an engagement was migrated
+    Time Machine (keystore.create excludes them when it makes a key, and `knight evidence migrate` again). A local snapshot taken before an engagement was migrated
     holds the plaintext the migration replaced. Read with `tmutil isexcluded` and `tmutil listlocalsnapshotdates /`;
     doctor excludes nothing itself. Off macOS there is no Time Machine, and other backups cannot be told.
     """
@@ -710,7 +710,7 @@ def backups() -> Check:
     moved = _migrations()
     if not held and not moved:
         return Check("backups", OK, f"no sealed store under {store.parent} yet")
-    tmutil = migrate.TMUTIL
+    tmutil = keystore.TMUTIL
     if tmutil is None:
         return Check("backups", WARN, f"cannot tell whether a backup copies {store}: Knight checks Time Machine on macOS "
                                       "only; keep it and any key encryption key out of every backup, since close cannot "

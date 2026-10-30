@@ -271,3 +271,19 @@ def test_the_closed_entry_records_a_partial_shred_after_a_migration(two, keys):
     data = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry["data"]
     assert data["shred"] == {"status": "partial", "plaintext_from": stamp, "plaintext_to": stamp}
     assert json.loads(data["statement"])["engagement"] == ENGAGEMENT
+
+
+def test_close_names_the_backups_tmutil_could_not_keep_the_key_out_of(home, tmp_path, keys, idle_daemons, monkeypatch, capsys):
+    # Failed before its fix: nothing excluded a store a run keyed, and close said nothing of it.
+    fake = tmp_path / "tmutil"
+    fake.write_text("#!/bin/sh\necho 'no Time Machine here' >&2\nexit 1\n")
+    fake.chmod(0o755)
+    monkeypatch.setattr(keystore, "TMUTIL", str(fake))
+    path, verified = signed(tmp_path, keys)
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    out = closed(ENGAGEMENT, keys, verified)
+    store, kek = records.engagements_dir(), keystore.FileCustody.path()
+    assert out.manual[0] == (f"Time Machine was not kept out of {store}: tmutil exited 1: no Time Machine here; nor out of "
+                          f"{kek}: tmutil exited 1: no Time Machine here; a backup made since the key was made holds the "
+                          "wrapped root and what unwraps it, and close cannot reach it: delete those backups by hand")

@@ -230,6 +230,9 @@ def _test_prompt() -> keystore.Ask:
 def _test_custody(monkeypatch):
     monkeypatch.setattr(keystore, "configured", _file_custody_by_default)
     monkeypatch.setattr(keystore, "passphrase_prompt", _test_prompt)
+    # Making a key runs tmutil addexclusion on macOS; no test reaches the machine's Time Machine, and one that checks
+    # the exclusion points TMUTIL at a fake.
+    monkeypatch.setattr(keystore, "TMUTIL", None)
     yield
     records.forget()
 

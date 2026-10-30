@@ -16,7 +16,7 @@ import yaml
 from opabin import needs_opa
 
 import plaintext
-from knight import audit, cli, decision, evidence, findings, graph, keystore, loot, migrate, osint, parse, plan, records, scope
+from knight import audit, cli, decision, evidence, findings, graph, keystore, loot, osint, parse, plan, records, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -40,7 +40,7 @@ def tmutil(tmp_path, monkeypatch):
     fake = tmp_path / "tmutil"
     fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\n')
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setattr(migrate, "TMUTIL", str(fake))
+    monkeypatch.setattr(keystore, "TMUTIL", str(fake))
     return log
 
 
@@ -188,7 +188,19 @@ def test_migration_excludes_the_store_from_time_machine(home, tmp_path, keys, tm
     assert migrated(tmp_path, keys) == 0
     folder = records.engagement_dir(ENGAGEMENT)
     assert folder.is_dir() and folder.name == f"{ENGAGEMENT}.noindex"
-    assert tmutil.read_text().splitlines() == [f"addexclusion {folder.parent}", f"addexclusion {keystore.FileCustody.path()}"]
+    # Once when the migration makes the key (keystore.create), and once more as it finishes.
+    assert tmutil.read_text().splitlines() == [f"addexclusion {folder.parent}", f"addexclusion {keystore.FileCustody.path()}"] * 2
+
+
+def test_migration_excludes_the_key_encryption_key_file_whatever_knight_toml_names_now(home, tmp_path, keys, tmutil):
+    # Failed before its fix: _exclude chose the key encryption key by the custody knight.toml names
+    # now, so a home that moved to passphrase custody left the kek.file older roots are wrapped under in backups.
+    nmap_scan()
+    assert migrated(tmp_path, keys) == 0
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    tmutil.unlink()
+    assert migrated(tmp_path, keys) == 0
+    assert tmutil.read_text().splitlines() == [f"addexclusion {records.engagements_dir()}", f"addexclusion {keystore.FileCustody.path()}"]
 
 
 def test_tokens_and_loot_handles_made_before_migration_still_link(home, tmp_path, keys):

@@ -104,7 +104,7 @@ Each engagement's evidence is sealed to a key of its own ([decision 0022](docs/d
 knight evidence migrate lab-001 --scope /tmp/lab.yaml --pub /tmp/operator.pub
 ```
 
-It asks for a passphrase on the terminal, and so does each command that reads the engagement's evidence, such as `knight assets`, `knight graph` and `knight plan`. On a lab you own you can set `custody = "file"` under `[evidence]` in `$KNIGHT_HOME/knight.toml` instead; then the first run makes the key and nothing asks, but the key that unwraps it sits on the same disk, `knight doctor` warns, and a `letter` mode scope refuses it. `knight engagement close` destroys the key and the sealed records once the engagement is halted and no legal hold stands.
+It asks for a passphrase on the terminal, and so does each command that reads the engagement's evidence, such as `knight assets`, `knight graph` and `knight plan`. On a lab you own you can set `custody = "file"` under `[evidence]` in `$KNIGHT_HOME/knight.toml` instead; then the first run makes the key and nothing asks, and making it keeps the store and that key out of Time Machine, but the key that unwraps it sits on the same disk, `knight doctor` warns, and a `letter` mode scope refuses it. `knight engagement close` destroys the key and the sealed records once the engagement is halted and no legal hold stands.
 
 To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, `args_sha256`, and its execution hash, `exec_sha256`, the two hashes `knight approve` signs for exploit class tools:
 

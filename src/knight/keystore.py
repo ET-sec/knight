@@ -46,6 +46,7 @@ import os
 import resource
 import secrets
 import stat
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -486,6 +487,44 @@ def _anchor(entries: list[dict[str, Any]], engagement: str) -> dict[str, Any]:
     return data
 
 
+# Time Machine's command line; None where there is no Time Machine. Tests point it at a fake, or at None.
+TMUTIL: str | None = "/usr/bin/tmutil" if sys.platform == "darwin" else None
+
+
+def backup_targets() -> list[Path]:
+    """What a backup must not copy: the sealed store, and the file custody key encryption key when there is one.
+
+    The key encryption key is named by whether its file exists, never by the kind knight.toml names now, so a home
+    that moved to passphrase custody still keeps the file older engagements' roots are wrapped under out of backups.
+    """
+    return [records.engagements_dir(), *([FileCustody.path()] if FileCustody.path().exists() else [])]
+
+
+def exclude_from_backups(targets: list[Path]) -> tuple[list[Path], list[str]]:
+    """Keep each existing path in `targets` out of Time Machine (`tmutil addexclusion`).
+
+    Returns the paths excluded and, for each other one, why not. Off macOS there is no Time Machine, and nothing is
+    done. An exclusion that already holds is set again, which tmutil accepts.
+    """
+    if TMUTIL is None:
+        return [], []
+    excluded: list[Path] = []
+    missed: list[str] = []
+    for path in targets:
+        if not path.exists():
+            continue
+        try:
+            done = subprocess.run([TMUTIL, "addexclusion", str(path)], capture_output=True, text=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            missed.append(f"{path}: {exc}")
+            continue
+        if done.returncode == 0:
+            excluded.append(path)
+        else:
+            missed.append(f"{path}: tmutil exited {done.returncode}: {done.stderr.strip()[:200]}")
+    return excluded, missed
+
+
 def _letter(scope: dict[str, Any]) -> bool:
     """True for a letter mode scope, read as authorize.py reads it."""
     auth = scope.get("authorization") if isinstance(scope.get("authorization"), dict) else {}
@@ -529,6 +568,13 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
     data = {"fingerprint": card.fingerprint(), "card_sha256": card.sha256(), "suite": suite, "custody": custody.kind}
     if carried:
         data["carried"] = sorted(carried)
+    # The store and the key encryption key leave Time Machine before the first object is sealed, whether a run or a
+    # migration makes the key: a backup holding the wrapped root and what unwraps it outlives the shred at close. An
+    # exclusion tmutil refused is named in the entry, so close names the backups it cannot reach.
+    paths.private_dir(records.engagements_dir())
+    _excluded, missed = exclude_from_backups(backup_targets())
+    if missed:
+        data["not_excluded"] = missed
 
     def install(entries: list[dict[str, Any]]) -> str | None:
         # Under the chain's lock: nothing can anchor another key between this check and the entry.

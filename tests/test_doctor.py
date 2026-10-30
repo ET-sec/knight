@@ -744,7 +744,7 @@ case "$1" in
 esac
 """)
     fake.chmod(0o755)
-    monkeypatch.setattr(migrate, "TMUTIL", str(fake))
+    monkeypatch.setattr(keystore, "TMUTIL", str(fake))
     return state
 
 
@@ -793,6 +793,8 @@ def test_doctor_warns_when_the_store_is_backed_up(home, tmutil, monkeypatch):
     row = doctor.backups()
     assert row.name == "backups" and row.status == doctor.OK and "no sealed store" in row.detail, row
     sealed.key(SEALED_ENGAGEMENT)
+    # Making the key asked tmutil to exclude both, and this fake refuses; doctor only reads from here on.
+    made = (tmutil / "log").read_text()
     store, kek = records.engagement_dir(SEALED_ENGAGEMENT).parent, keystore.FileCustody.path()
     row = doctor.backups()
     assert row.status == doctor.WARN and "Time Machine" in row.detail, row
@@ -805,9 +807,9 @@ def test_doctor_warns_when_the_store_is_backed_up(home, tmutil, monkeypatch):
     (tmutil / "snapshots").write_text(_snapshot(datetime.now(UTC) - timedelta(hours=1)) + "\n")
     row = doctor.backups()
     assert row.status == doctor.OK and str(store) in row.detail, row
-    assert "addexclusion" not in (tmutil / "log").read_text()
+    assert "addexclusion" not in (tmutil / "log").read_text().removeprefix(made)
     # Off macOS there is no Time Machine, and other backups cannot be told.
-    monkeypatch.setattr(migrate, "TMUTIL", None)
+    monkeypatch.setattr(keystore, "TMUTIL", None)
     row = doctor.backups()
     assert row.status == doctor.WARN and "cannot tell" in row.detail and str(store) in row.detail, row
 

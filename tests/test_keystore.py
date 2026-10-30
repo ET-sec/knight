@@ -255,3 +255,37 @@ def test_ensure_refuses_an_engagement_its_scope_does_not_name() -> None:
     # The scope's own engagement gets its key.
     card = keystore.ensure(ENGAGEMENT, scope={"engagement": ENGAGEMENT, **SELF_OWNED})
     assert kinds(ENGAGEMENT) == [keystore.KEY] and card == keystore.writer_card(ENGAGEMENT)
+
+
+def fake_tmutil(tmp_path, monkeypatch, status: int = 0):
+    """A tmutil that logs its arguments, one call a line, and exits with `status`; the log's path."""
+    log = tmp_path / "tmutil.log"
+    fake = tmp_path / "tmutil"
+    fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\necho "tmutil said no" >&2\nexit {status}\n')
+    fake.chmod(0o755)
+    monkeypatch.setattr(keystore, "TMUTIL", str(fake))
+    return log
+
+
+def test_making_a_key_keeps_the_store_and_the_key_encryption_key_out_of_time_machine(tmp_path, monkeypatch) -> None:
+    # Failed before its fix: only knight evidence migrate ran tmutil addexclusion, so an engagement
+    # whose first run made its key under file custody left the store and kek.file, which unwraps it, in every backup.
+    log = fake_tmutil(tmp_path, monkeypatch)
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    assert log.read_text().splitlines() == [f"addexclusion {records.engagements_dir()}", f"addexclusion {keystore.FileCustody.path()}"]
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == keystore.KEY]
+    assert "not_excluded" not in entry["data"]
+    # Under passphrase custody there is no key encryption key file to exclude.
+    log.unlink()
+    keystore.FileCustody.path().unlink()
+    keystore.create(OTHER, passphrase(), scope=SELF_OWNED)
+    assert log.read_text().splitlines() == [f"addexclusion {records.engagements_dir()}"]
+
+
+def test_a_store_tmutil_could_not_exclude_is_named_in_the_key_entry(tmp_path, monkeypatch) -> None:
+    # Failed before its fix: nothing excluded the store, and nothing recorded that it was not.
+    fake_tmutil(tmp_path, monkeypatch, status=1)
+    keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=SELF_OWNED)
+    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == keystore.KEY]
+    assert entry["data"]["not_excluded"] == [f"{records.engagements_dir()}: tmutil exited 1: tmutil said no",
+                                             f"{keystore.FileCustody.path()}: tmutil exited 1: tmutil said no"]

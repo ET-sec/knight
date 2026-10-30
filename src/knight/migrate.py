@@ -15,8 +15,9 @@ An older Knight kept tool output, run records, OSINT facts records, raw replies 
    chain's command; a file no chain names is listed with the command to delete it by hand. A closed engagement
    (close.py) needs none of its plaintext, so a file only closed chains name is deleted. When any chain does not
    verify, nothing is deleted;
-5. keeps the sealed store and, under file custody, the key encryption key out of Time Machine (`tmutil addexclusion`);
-   the store's folder name already keeps Spotlight out (records.engagement_dir).
+5. keeps the sealed store and, when its file exists, the file custody key encryption key out of Time Machine
+   (keystore.exclude_from_backups, which keystore.create also runs when it makes a key); the store's folder name
+   already keeps Spotlight out (records.engagement_dir).
 
 A migration cut short is finished by running it again: the key is not made twice, a file already sealed is skipped by
 its name, and nothing is deleted before the entry. Until the entry is written, readers and runs refuse the engagement
@@ -25,16 +26,12 @@ Deleting plaintext does not reach copies a backup made before.
 """
 from __future__ import annotations
 
-import subprocess
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from knight import audit, keystore, paths, records
 
-# Time Machine's command line; None where there is no Time Machine. Tests point it at a fake.
-TMUTIL: str | None = "/usr/bin/tmutil" if sys.platform == "darwin" else None
 # The kinds of plaintext file a migration seals, in the order the entry counts them.
 KINDS = (records.EVIDENCE, records.RUN, records.FACTS, records.RAW, records.LOOT)
 
@@ -151,7 +148,7 @@ def migrate(engagement: str, custody: keystore.Custody, *, scope: dict[str, Any]
     if pending or records.unmigrated(entries):
         out.entry = _record(engagement, out, entries)
     _sweep(out)
-    _exclude(out, custody)
+    _exclude(out)
     return out
 
 
@@ -210,22 +207,8 @@ def _sweep(out: Outcome) -> None:
     out.orphans = [path for path in records.plaintext_files() if path not in named]
 
 
-def _exclude(out: Outcome, custody: keystore.Custody) -> None:
-    """Keep the sealed store, and the key encryption key under file custody, out of Time Machine."""
-    if TMUTIL is None:
-        return
-    targets = [records.engagement_dir(out.engagement).parent]
-    if custody.kind == keystore.FileCustody.kind:
-        targets.append(keystore.FileCustody.path())
-    for path in targets:
-        if not path.exists():
-            continue
-        try:
-            done = subprocess.run([TMUTIL, "addexclusion", str(path)], capture_output=True, text=True, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            out.not_excluded.append(f"{path}: {exc}")
-            continue
-        if done.returncode == 0:
-            out.excluded.append(path)
-        else:
-            out.not_excluded.append(f"{path}: tmutil exited {done.returncode}: {done.stderr.strip()[:200]}")
+def _exclude(out: Outcome) -> None:
+    """Keep the sealed store, and the file custody key encryption key when its file exists, out of Time Machine."""
+    excluded, missed = keystore.exclude_from_backups(keystore.backup_targets())
+    out.excluded += excluded
+    out.not_excluded += missed

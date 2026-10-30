@@ -61,8 +61,20 @@ def _remove_tree(folder: Path) -> None:
 
 
 def _wrapped_root(engagement: str) -> str | None:
-    kind = _custody_kind(audit.entries(engagement)) or keystore.FileCustody.kind
+    entries = audit.entries(engagement)
+    kind = _custody_kind(entries) or keystore.FileCustody.kind
     CUSTODIES.get(kind, keystore.FileCustody)().destroy(engagement)
+    return _not_excluded(entries)
+
+
+def _not_excluded(entries: list[dict[str, Any]]) -> str | None:
+    """The backups step the `evidence_key` entry calls for: the paths tmutil would not exclude when the key was made."""
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == keystore.KEY and isinstance(data, dict) and data.get("not_excluded"):
+            missed = [str(why) for why in data["not_excluded"]]
+            return (f"Time Machine was not kept out of {'; nor out of '.join(missed)}; a backup made since the key was "
+                    "made holds the wrapped root and what unwraps it, and close cannot reach it: delete those backups by hand")
     return None
 
 
