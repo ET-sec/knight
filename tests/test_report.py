@@ -399,6 +399,17 @@ def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemon
     assert {index_rows(raw)[cid][1] for _s, cid in rows} == {"`stop`"}
 
 
+def test_a_call_with_no_profile_reads_empty_in_methodology_and_cleanup(home, signed):
+    # A scout call records `profile: null`; sections 3 and 9 show no profile, as section 10 does, and never the word None.
+    scout = {k: v for k, v in SCAN.items() if k not in ("profile", "inputs")}
+    run.write_record(run.Result("done", {**scout, "run_id": "n1", "lane": "scout", "tool": "nmap", "resolved_address": APPROVED}, assets=[]), {})
+    assert last_call()["data"].get("profile") is None
+    raw = rendered(signed)
+    assert "None" not in section(raw, 3) and "None" not in section(raw, 9)
+    assert [r[0] for r in rows_with(raw, 3, "tool nmap")] == ["Lane scout, tool nmap, profile (empty): 1 finished call."]
+    assert [r[0] for r in rows_with(raw, 9, "Tool nmap")] == ["Tool nmap, profile (empty): risk class recon, 1 run."]
+
+
 def test_a_refusal_shows_its_failure_class_and_an_old_entry_reads_unclassified(home, signed):
     scan()
     classed = refused_call(reasons=("not approved",), failure_class="policy", run_id="r1")

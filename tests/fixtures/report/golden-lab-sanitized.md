@@ -31,8 +31,8 @@ One web application in the lab was scanned with a passive baseline. The missing 
 
 ## 3\. Methodology
 
-- Lane `scout`\, tool `naabu`\, profile `None`\: 1 finished call\. <!--claim:c7-->
-- Lane `scout`\, tool `nmap`\, profile `None`\: 1 finished call\. <!--claim:c8-->
+- Lane `scout`\, tool `naabu`\, profile (empty)\: 1 finished call\. <!--claim:c7-->
+- Lane `scout`\, tool `nmap`\, profile (empty)\: 1 finished call\. <!--claim:c8-->
 - Lane `web`\, tool `replay`\, profile `request`\: 8 finished calls\. <!--claim:c9-->
 - Lane `web`\, tool `zap`\, profile `baseline`\: 1 finished call\. <!--claim:c10-->
 - Approval basis `none`\: 11 calls\. <!--claim:c1-->
@@ -201,8 +201,8 @@ No stop or incident was recorded as of audit chain entry 32\.
 ## 9\. Cleanup
 
 - Risk classes of the profiles run\, from the tool catalog\: recon\, scan\, verify\. <!--claim:c1-->
-- Tool `naabu`\, profile `None`\: risk class recon\, 1 run\. <!--claim:c7-->
-- Tool `nmap`\, profile `None`\: risk class recon\, 1 run\. <!--claim:c8-->
+- Tool `naabu`\, profile (empty)\: risk class recon\, 1 run\. <!--claim:c7-->
+- Tool `nmap`\, profile (empty)\: risk class recon\, 1 run\. <!--claim:c8-->
 - Tool `replay`\, profile `request`\: risk class verify\, 8 runs\. <!--claim:c9-->
 - Tool `zap`\, profile `baseline`\: risk class scan\, 1 run\. <!--claim:c10-->
 

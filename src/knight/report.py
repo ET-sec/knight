@@ -436,13 +436,13 @@ def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> S
 
 def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> Section:
     lines: list[Line] = []
-    groups: dict[tuple[str, str, str], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
+    groups: dict[tuple[str, str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     for c in calls:
         _entry, data, _body = c
-        groups.setdefault((str(data.get("lane")), str(data.get("tool")), str(data.get("profile"))), []).append(c)
+        groups.setdefault((str(data.get("lane")), str(data.get("tool")), _profile(data)), []).append(c)
     if not calls:
         lines.append(_fact(chain.claim("call", []), "No call finished as of this head."))
-    for (lane, tool, prof), group in sorted(groups.items()):
+    for (lane, tool, prof), group in sorted(groups.items(), key=_by_name):
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Lane ", _v(lane, "name"), ", tool ", _v(tool, "name"), ", profile ",
                            _v(prof, "name"), f": {_plural(len(group), 'finished call', 'finished calls')}."))
     images: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
@@ -539,7 +539,18 @@ def _record_sha(chain: _Chain, seq: int) -> str | None:
     return sha if isinstance(sha, str) else None
 
 
-def _risk_class(catalog: dict[str, Any], tool: str, prof: str) -> str:
+def _profile(data: dict[str, Any]) -> str | None:
+    """The profile a call entry names, None when it names none (a scout call writes `profile: null`)."""
+    prof = data.get("profile")
+    return None if prof is None else str(prof)
+
+
+def _by_name(item: tuple[tuple[str | None, ...], Any]) -> tuple[str, ...]:
+    """A sort key for groups keyed by names, one of which may be None."""
+    return tuple("" if n is None else n for n in item[0])
+
+
+def _risk_class(catalog: dict[str, Any], tool: str, prof: str | None) -> str:
     t = catalog.get(tool) or {}
     named = (t.get("profiles") or {}).get(prof) if isinstance(t.get("profiles"), dict) else None
     return str(named or t.get("class") or "not in the catalog")
@@ -548,15 +559,15 @@ def _risk_class(catalog: dict[str, Any], tool: str, prof: str) -> str:
 def _cleanup(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]) -> Section:
     catalog = tools.catalog()
     lines: list[Line] = []
-    groups: dict[tuple[str, str], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
+    groups: dict[tuple[str, str | None], list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     for c in calls:
-        groups.setdefault((str(c[1].get("tool")), str(c[1].get("profile"))), []).append(c)
+        groups.setdefault((str(c[1].get("tool")), _profile(c[1])), []).append(c)
     classes = sorted({_risk_class(catalog, tool, prof) for tool, prof in groups})
     if not calls:
         lines.append(_fact(chain.claim("call", []), "No profile ran, so nothing was left to clean up."))
     else:
         lines.append(_fact(chain.claim("call", _done(calls), _call_hashes(calls)), "Risk classes of the profiles run, from the tool catalog: ", ", ".join(classes), "."))
-    for (tool, prof), group in sorted(groups.items()):
+    for (tool, prof), group in sorted(groups.items(), key=_by_name):
         lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Tool ", _v(tool, "name"), ", profile ", _v(prof, "name"),
                            f": risk class {_risk_class(catalog, tool, prof)}, {_plural(len(group), 'run', 'runs')}."))
     for entry, data, _body in calls:
