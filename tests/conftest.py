@@ -64,7 +64,9 @@ No test reads this machine's root-owned anchor, /etc/knight/anchor.toml
 that does not exist, so installing one on the machine changes no test. It
 also ends the anchor's root check, which walks every folder above the file,
 at pytest's base temporary folder, so a test's own folder can stand in for
-/etc/knight; tests/anchorfix.py writes such a stand-in.
+/etc/knight; tests/anchorfix.py writes such a stand-in. It turns
+`anchor.ENFORCE` off too, so `knight run` takes calls with no anchor
+installed, as every test that runs a call needs.
 The one exception is tests/test_anchor_real.py with KNIGHT_REAL_ANCHOR_TESTS=1,
 which only CI's policy job sets after it installs a real anchor.
 """
@@ -151,6 +153,9 @@ def _no_anchor(request, tmp_path_factory, monkeypatch):
     base = tmp_path_factory.getbasetemp()
     monkeypatch.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
     monkeypatch.setattr(anchor, "STOP_AT", base)
+    # knight run refuses every call with no anchor installed (step 3B/7); the tests that run calls install none.
+    # tests/test_anchor.py turns it back on for the tests of that refusal.
+    monkeypatch.setattr(anchor, "ENFORCE", False)
 
 
 @pytest.fixture(autouse=True)

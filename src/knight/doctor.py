@@ -306,7 +306,7 @@ def state_dir() -> Check:
 def anchor() -> Check:
     """The root-owned anchor (src/knight/anchor.py): none, sound, or refused with the reason.
 
-    No command in this version requires an anchor, so none installed reads ok.
+    `knight run` refuses every call with no anchor installed (anchor.require), so none installed is a warning.
     """
     path = anchor_file.anchor_path()
     try:
@@ -314,7 +314,7 @@ def anchor() -> Check:
     except anchor_file.AnchorError as exc:
         return Check("anchor", FAIL, str(exc))
     if found is None:
-        return Check("anchor", OK, f"no anchor at {path}; no command in this version of Knight requires one")
+        return Check("anchor", WARN, f"no anchor at {path}; knight run refuses every call until you run knight anchor init in your own terminal and install what it prints")
     return Check("anchor", OK, f"{path} is root-owned: {len(found.operator_keys)} operator key(s), state {found.state}, "
                                f"{len(found.approvers)} approver(s), admin {'true' if found.admin else 'false'}")
 

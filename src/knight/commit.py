@@ -323,6 +323,7 @@ def entry_data(
     spend: dict[str, Any] | None = None,
     call_id: str | None = None,
     deadline: datetime | None = None,
+    anchor_admin: bool = False,
 ) -> dict[str, Any]:
     """The commit's `call_started` data. `claim` and `spend` are present only for a planned and an approved call.
 
@@ -330,6 +331,8 @@ def entry_data(
     plan; `spend` is the approval's `nonce`, its `batch` nonce or None, and the `signer`. `call_id` is the id
     run.execute minted for this attempt, which its `call` entry, its run record and its containers' names carry too.
     `deadline` is the call's hard deadline (`hard_deadline`), recorded in UTC as its containers' label carries it.
+    `anchor_admin` is true when the root-owned anchor's admin mode was on as the call was checked (decision B10), and
+    only then is it recorded, so each call that ran under the waiver says so and every other entry keeps its shape.
     """
     data: dict[str, Any] = {
         "call_id": call_id,
@@ -347,4 +350,6 @@ def entry_data(
         data["claim"] = claim
     if spend is not None:
         data["spend"] = spend
+    if anchor_admin:
+        data["anchor_admin"] = True
     return data

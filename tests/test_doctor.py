@@ -489,7 +489,8 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     for name in ("python", "opa", "gate tests", "state", "disk encryption", "passkeys", "vm neighbours", "knight-re", "re runtimes"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
-    assert "0 failed, 0 warnings, 6 not checked" in out
+    assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
+    assert "0 failed, 1 warnings, 6 not checked" in out
 
 
 def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
@@ -501,7 +502,8 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
         assert status_of(out, name) == "not checked", (name, out)
     assert status_of(out, "vm neighbours") == "ok"  # the machine group runs in every role
     assert "this session runs the lanes role" in out
-    assert "3 failed, 1 warnings, 2 not checked" in out
+    assert status_of(out, "anchor") == "warn"
+    assert "3 failed, 2 warnings, 2 not checked" in out
 
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):

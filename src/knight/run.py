@@ -4,6 +4,10 @@ Order matters, and every step fails closed:
 
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
+   Then require the root-owned anchor (anchor.require, step 3B/7): with none
+   installed every call is refused, a dry run included, before anything is
+   written. Under the anchor's admin mode the call's commit in step 6 carries
+   `anchor_admin`.
 2. Refuse a run id the verified audit chain names in an
    `injection_suspected` or `credential_revoke` entry that no
    `pause_acknowledged` entry signed with the operator's key answers
@@ -138,7 +142,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
+from knight import addresses, anchor, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -698,6 +702,14 @@ def _execute(
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
+    # No anchor, no knight run: the call's class is known now, and nothing has been looked up, claimed or spent. A dry
+    # run asks too, so a plan batch is never signed for calls this host would refuse. The refusal is raised, not
+    # recorded, as a call the harness cannot take at all.
+    try:
+        pinned = anchor.require(prof.tool_class)
+    except anchor.AnchorError as exc:
+        raise RunError(str(exc)) from exc
+    anchor_admin = pinned is not None and pinned.admin
     digest = profile.args_sha256(template)
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
@@ -1068,7 +1080,7 @@ def _execute(
                     return verdict.reason
                 # The plan record the claim was checked against, so the attempt log ties the call to it.
                 plan = {**ref, "entry": verdict.claim["plan_entry"]} if ref is not None and verdict.claim is not None else None
-                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard))
+                data.update(commit.entry_data(call, daemon=extra["daemon"], plan=plan, address=address, claim=verdict.claim, spend=spent_by, call_id=call_id, deadline=hard, anchor_admin=anchor_admin))
                 return None
 
             try:

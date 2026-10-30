@@ -91,6 +91,13 @@ knight doctor --role lanes    # a web or scout session: the Docker daemon, the l
 knight doctor --role re       # a reverse engineering session: knight-re and its runtimes
 ```
 
+`knight run` starts no call, a dry run included, until a root-owned anchor at `/etc/knight/anchor.toml` pins your operator key and your state folder; `knight gate check` and `knight scope verify` work without one. `knight anchor init` prints what the anchor will pin and the one sudo command that installs it. It runs nothing itself, so read the table, paste the command into your own terminal, then check what got installed:
+
+```sh
+knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml
+knight anchor check
+```
+
 To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, which is what `knight approve` signs for exploit class tools:
 
 ```sh

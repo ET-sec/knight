@@ -1035,6 +1035,63 @@ def check_home_reads(errors: list[str]) -> None:
             errors.append(f"{name}:{line}: reads {HOME_VARIABLE} outside {PATHS_MODULE}; take the Knight home from paths.home so it is resolved in one place")
 
 
+ANCHOR_MODULE = "src/knight/anchor.py"
+ANCHOR_SEAM = ("ENFORCE", "FREE_CLASSES")
+
+
+def _seam_bindings(tree: ast.AST, own: bool) -> list[tuple[int, str]]:
+    """Every place in `tree` that binds ENFORCE or FREE_CLASSES: as an attribute or a namespace key anywhere, through
+    setattr or delattr, and, in the anchor module itself (`own`), as a name or in a `global` statement."""
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.attr in ANCHOR_SEAM:
+            found.append((node.lineno, node.attr))
+        elif (isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)) and isinstance(node.slice, ast.Constant)
+              and node.slice.value in ANCHOR_SEAM):
+            found.append((node.lineno, node.slice.value))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("setattr", "delattr") and len(node.args) >= 2
+              and isinstance(node.args[1], ast.Constant) and node.args[1].value in ANCHOR_SEAM):
+            found.append((node.lineno, node.args[1].value))
+        elif own and isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in ANCHOR_SEAM:
+            found.append((node.lineno, node.id))
+        elif own and isinstance(node, (ast.Global, ast.Nonlocal)):
+            found += [(node.lineno, n) for n in node.names if n in ANCHOR_SEAM]
+    return found
+
+
+def check_anchor_enforce(errors: list[str]) -> None:
+    """The anchor's run seam is bound once, in src/knight/anchor.py, with ENFORCE on (step 3B/7).
+
+    `anchor.ENFORCE` and `anchor.FREE_CLASSES` decide whether `knight run` needs the root-owned anchor. anchor.py
+    defines each once at module level, ENFORCE as True, and binds neither again: no `global`, no second assignment.
+    No other tracked src/knight module binds either as an attribute, through setattr or delattr, or as a key of a
+    namespace. Only tests/conftest.py turns the seam off, and tests are not checked. A module may still name a
+    constant of its own FREE_CLASSES, as estimate.py does.
+    """
+    why = "binds {name} outside its one definition in src/knight/anchor.py; the seam is set there and only the tests turn it off"
+    for name in [n for n in tracked.files(ROOT) if n.startswith("src/knight/") and n.endswith(".py")]:
+        tree = ast.parse((ROOT / name).read_text(encoding="utf-8"), filename=name)
+        own = name == ANCHOR_MODULE
+        found = _seam_bindings(tree, own)
+        if own:
+            first: dict[str, ast.Assign | ast.AnnAssign] = {}
+            for node in tree.body:
+                target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else node.target if isinstance(node, ast.AnnAssign) else None
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(target, ast.Name) and target.id in ANCHOR_SEAM:
+                    first.setdefault(target.id, node)
+            for seam in ANCHOR_SEAM:
+                if seam not in first:
+                    errors.append(f"{name}: defines no {seam} at module level")
+            enforce = first.get("ENFORCE")
+            if enforce is not None and not (isinstance(enforce.value, ast.Constant) and enforce.value.value is True):
+                shown = ast.unparse(enforce.value) if enforce.value is not None else "nothing"
+                errors.append(f"{name}:{enforce.lineno}: ENFORCE is defined as {shown}; it must be True, and only the tests turn it off")
+            for seam, node in first.items():
+                found.remove((node.lineno, seam))
+        for line, seam in sorted(set(found)):
+            errors.append(f"{name}:{line}: {why.format(name=seam)}")
+
+
 # The modules that decide what Knight trusts. Each one git tracks must be in pyproject.toml [tool.mypy] files.
 SECURITY_MODULES = (
     "src/knight/records.py",
@@ -1236,6 +1293,7 @@ def run(args: argparse.Namespace) -> int:
     check_container_logs(errors)
     check_evidence_paths(errors)
     check_home_reads(errors)
+    check_anchor_enforce(errors)
     check_quality_gates(errors)
     check_pins(errors)
     for w in warnings:

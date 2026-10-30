@@ -9,7 +9,10 @@ verifies with the operator's key (scope.py `_private_key` and `_public_key`). Th
 paths.py `home` refuses a home the environment names elsewhere, and `check_ledger` refuses a spent-approval ledger
 other than the pinned folder's (approval.py `Ledger`). The approvers and the attestation roots are read by passkey.py
 `settings` and `attestation_roots`: only a passkey the anchor lists, with the public key it pins, approves, and with
-admin mode off every approval and plan batch needs one (OQ7).
+admin mode off every approval and plan batch needs one (OQ7). And `require` makes the anchor itself a condition of
+running anything: run.py `_execute` asks it for every call `knight run` starts, a dry run included, and refuses the
+call when none is installed (decision B2: every class, so FREE_CLASSES is empty). Admin mode lets a call through as
+any anchor does, and the call's commit in the audit chain says it ran under admin mode (commit.py `entry_data`).
 
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
@@ -33,9 +36,13 @@ wrong shape, so an anchor Knight does not fully understand is never read as if i
 Only the standard library is imported at the top, so the module can be imported before anything else loads;
 `fingerprint` and `fingerprint_file` import `cryptography` when they run.
 
-Test seams: `ROOT_UID` stands in for root's uid and `STOP_AT` ends the walk above the file at one folder. Here they
-are 0 and None. tests/conftest.py `_no_anchor` points `anchor_path` at a file that does not exist and sets
-`STOP_AT` to pytest's base temporary folder, so no test reads this machine's anchor.
+Test seams: `ROOT_UID` stands in for root's uid, `STOP_AT` ends the walk above the file at one folder, and `ENFORCE`
+says whether `require` refuses a call when no anchor is installed. Here they are 0, None and True. tests/conftest.py
+`_no_anchor` points `anchor_path` at a file that does not exist, sets `STOP_AT` to pytest's base temporary folder
+and turns `ENFORCE` off, so no test reads this machine's anchor and the tests that run calls need none. They are
+module constants, never an environment variable or a file, so no process outside Knight can switch them; an edit of
+Knight's own code is the residual the anchor does not close. scripts/check_repo.py `check_anchor_enforce` fails
+when any module binds `ENFORCE` or `FREE_CLASSES` again, or when `ENFORCE` is defined as anything but True.
 """
 
 from __future__ import annotations
@@ -65,6 +72,10 @@ STOP_AT: Path | None = None
 MAX_OPERATOR_KEYS = 2
 # The spent-approval ledger's name in the state folder; approval.py `default_ledger` names the same file.
 LEDGER = "approvals.db"
+# Whether `require` refuses a call when no anchor is installed. Only tests/conftest.py turns it off.
+ENFORCE = True
+# The tool classes `knight run` starts with no anchor installed. Empty: every call needs one (decision B2).
+FREE_CLASSES: frozenset[str] = frozenset()
 # The COSE algorithm numbers passkey.py verifies: ES256, RS256, and EdDSA under its old and new number.
 # tests/test_anchor.py holds this to passkey.ALGORITHMS, which this module cannot import (it imports cryptography).
 ALGORITHMS = (-7, -257, -8, -19)
@@ -309,6 +320,22 @@ def check_key(public_key: Ed25519PublicKey) -> None:
     got = fingerprint(public_key)
     if got not in found.operator_keys:
         raise AnchorError(f"operator key {got} is not the key the anchor pins: {found.path} pins {', '.join(found.operator_keys)}")
+
+
+def require(tool_class: str) -> Anchor | None:
+    """The installed anchor, which every call `knight run` starts needs; AnchorError when none is installed.
+
+    run.py `_execute` asks it once the profile names the call's class, before a dry run returns and before any
+    lookup, claim or spend, so a plan batch's dry run asks it too. A class in FREE_CLASSES (none) and a test with
+    ENFORCE off get None with no anchor installed. An anchor that is unsafe or not understood raises whatever the
+    class: no call starts until it is fixed. The anchor is returned whether its admin mode is on or off, and the run
+    records admin mode in the call's commit.
+    """
+    found = load()
+    if found is None and ENFORCE and tool_class not in FREE_CLASSES:
+        raise AnchorError(f"no anchor at {anchor_path()}: knight run starts no {tool_class} call until the owner installs one; "
+                          "run knight anchor init in your own terminal and install what it prints")
+    return found
 
 
 def same_path(a: Path, b: Path) -> bool:

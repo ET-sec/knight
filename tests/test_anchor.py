@@ -309,8 +309,10 @@ def test_an_unsafe_anchor_is_refused_on_the_command_line(tmp_path, monkeypatch, 
 
 
 def test_doctor_anchor_row(tmp_path, monkeypatch):
+    # The absent row warned nothing before step 3B/7, when no command required an anchor.
     absent = doctor.anchor()
-    assert absent.name == "anchor" and absent.status == doctor.OK and "no anchor" in absent.detail
+    assert absent.name == "anchor" and absent.status == doctor.WARN
+    assert absent.detail == f"no anchor at {anchor.anchor_path()}; knight run refuses every call until you run knight anchor init in your own terminal and install what it prints"
     path = anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
     sound = doctor.anchor()
     assert sound.status == doctor.OK, sound
@@ -1245,3 +1247,142 @@ def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monk
     assert row.status == doctor.WARN and "every approval and plan batch needs a passkey" in row.detail
     _anchor_passkeys(tmp_path, monkeypatch, owner[1], admin=True)
     assert "Knight works fully without it" in doctor.passkeys().detail
+
+
+# --- no anchor, no knight run (step 3B/7) ---------------------------------------------------------------------
+#
+# Every call knight run starts needs an installed anchor (decision B2: every class; anchor.FREE_CLASSES is empty).
+# The check sits in run._execute once the profile names the call's class and before a dry run returns, so a dry
+# run, a plan batch's dry run and the run loop all ask it, and it refuses before any lookup, claim or spend.
+# tests/conftest.py `_no_anchor` turns anchor.ENFORCE off for every other test; these turn it back on. Admin mode
+# (decision B10) lets the call through as any anchor does, and its commit carries `anchor_admin`, so each call that
+# ran under the waiver says so in the chain. Each test below marked as failing before step 3B/7 did so because
+# knight run read no anchor before it started a call.
+
+SCAN = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test",
+        "inputs": {"port_profile": "top100"}}
+
+
+@pytest.fixture
+def enforced(monkeypatch):
+    """anchor.ENFORCE as it is outside the tests: a call with no anchor installed is refused."""
+    monkeypatch.setattr(anchor, "ENFORCE", True, raising=False)
+
+
+def _owner_scope(tmp_path, owner, name="lab.yaml"):
+    lab = _lab(tmp_path, name)
+    scope.sign(lab, owner[0])
+    return lab
+
+
+def test_run_execute_with_no_anchor_installed_is_refused(tmp_path, monkeypatch, owner_and_agent, enforced):
+    # Failed before 3B/7: the dry run and the run both went ahead with no anchor installed.
+    from knight import run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+    for dry_run in (True, False):
+        with pytest.raises(run.RunError, match=re.escape(f"no anchor at {anchor.anchor_path()}")):
+            run.execute(dict(SCAN), verified, owner[1], dry_run=dry_run)
+    # Refused before anything is written: no chain entry and no run record.
+    assert not audit.chain_path("lab-001").exists()
+    assert not (paths.home() / "runs").exists()
+    _pin(tmp_path, monkeypatch, owner[1])
+    assert run.execute(dict(SCAN), verified, owner[1], dry_run=True).status == "dry_run"
+
+
+def test_every_class_needs_the_anchor(enforced):
+    # Decision B2: the anchor is required for every call knight run starts, recon included.
+    assert anchor.FREE_CLASSES == frozenset()
+    for cls in ("recon", "scan", "analyze", "verify", "exploit", "capture"):
+        with pytest.raises(anchor.AnchorError, match="no anchor at"):
+            anchor.require(cls)
+
+
+def test_the_seam_is_off_only_in_the_tests():
+    # A pin: the module says ENFORCE = True, and only tests/conftest.py turns it off; check_repo holds the source to it.
+    import ast
+
+    tree = ast.parse((ROOT / "src" / "knight" / "anchor.py").read_text(encoding="utf-8"))
+    (value,) = [n.value for n in tree.body if isinstance(n, ast.Assign) and [getattr(t, "id", None) for t in n.targets] == ["ENFORCE"]]
+    assert isinstance(value, ast.Constant) and value.value is True
+    assert anchor.ENFORCE is False
+
+
+def test_an_unsafe_anchor_refuses_the_run_even_with_the_seam_off(tmp_path, monkeypatch, owner_and_agent):
+    # A pin, true before and after: an anchor anyone can write lets no call start, dry runs included, whatever the
+    # seam says. The home's own check (step 3B/5) may refuse first; either way the reason is the anchor's.
+    from knight import run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+    _pin(tmp_path, monkeypatch, owner[1]).chmod(0o666)
+    for dry_run in (True, False):
+        with pytest.raises((run.RunError, anchor.AnchorError), match="writable by its group or by everyone"):
+            run.execute(dict(SCAN), verified, owner[1], dry_run=dry_run)
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_a_call_under_admin_mode_says_so_in_its_commit(tmp_path, monkeypatch, owner_and_agent, enforced, admin):
+    # Decision B10: admin mode lets the call through as any anchor does, and its call_started entry carries
+    # anchor_admin, so every call that ran under the waiver is visible in the chain. With admin mode off the entry
+    # keeps the shape it had, so the recorded parity chains do not move. Failed before 3B/7 for admin mode on: the
+    # entry had no anchor_admin.
+    import fakebackend
+    from knight import run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin)
+    anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
+    # Only the anchor is under test: the gate says yes.
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    result = run.execute(dict(SCAN), verified, owner[1])
+    assert result.status == "done", result.reasons
+    (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    if admin:
+        assert start["anchor_admin"] is True
+    else:
+        assert "anchor_admin" not in start
+
+
+def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, owner_and_agent, enforced, capsys):
+    # The ES3 exit, through the command line. Before the anchor every step below ran; with it, the agent's own key
+    # signs nothing, the scope it signed earlier no longer verifies, the owner's key in a fresh home and a ledger of
+    # the agent's own are refused, and only the owner's own call in the pinned home goes ahead. Failed before 3B/7 at
+    # its first step: with no anchor installed, knight run took the call.
+    import json
+
+    owner, agent = owner_and_agent
+    mine = _owner_scope(tmp_path, owner)
+    theirs = _lab(tmp_path, "theirs.yaml")
+    assert cli.main(["scope", "sign", str(theirs), "--key", str(agent[0])]) == 0
+    call = tmp_path / "scan.json"
+    call.write_text(json.dumps(SCAN), encoding="utf-8")
+    dry = ["run", "--scope", str(mine), "--pub", str(owner[1]), "--call", str(call), "--dry-run"]
+    capsys.readouterr()
+
+    # No anchor installed: knight run starts nothing, a dry run included.
+    assert cli.main(dry) == 2
+    assert f"no anchor at {anchor.anchor_path()}" in capsys.readouterr().err
+
+    _pin(tmp_path, monkeypatch, owner[1])
+    pinned_home = paths.home()
+    steps = {
+        "the agent's key cannot sign": ["scope", "sign", str(_lab(tmp_path, "fresh.yaml")), "--key", str(agent[0])],
+        "its earlier scope does not verify": ["scope", "verify", str(theirs), "--pub", str(agent[1])],
+        "its dry run under that scope is refused": ["run", "--scope", str(theirs), "--pub", str(agent[1]), "--call", str(call), "--dry-run"],
+        "a ledger of its own is refused": ["run", "--scope", str(mine), "--pub", str(owner[1]), "--call", str(call), "--ledger", str(tmp_path / "own.db")],
+    }
+    for step, argv in steps.items():
+        assert cli.main(argv) == 2, step
+        assert "refuse:" in capsys.readouterr().err, step
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "fresh-home"))
+    assert cli.main(dry) == 2, "the owner's key in a fresh home"
+    assert "refuse:" in capsys.readouterr().err
+
+    monkeypatch.setenv("KNIGHT_HOME", str(pinned_home))
+    assert cli.main(dry) == 0, capsys.readouterr().err
+    assert '"args_sha256"' in capsys.readouterr().out
