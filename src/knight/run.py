@@ -4,10 +4,13 @@ Order matters, and every step fails closed:
 
 1. Load the tool profile and build the argument template. The approval binds
    the hash of that template, so the command that runs is the one approved.
-   Then require the root-owned anchor (anchor.require, step 3B/7): with none
-   installed every call is refused, a dry run included, before anything is
-   written. Under the anchor's admin mode the call's commit in step 6 carries
-   `anchor_admin`.
+   Once the profile loads, require the root-owned anchor (anchor.require,
+   step 3B/7): with none installed the call is refused before any lookup,
+   claim or spend and before a dry run returns, and nothing is written for
+   it. A grandfathered tool and a profile that does not load are refused
+   before the anchor is asked, and those refusals are still recorded. Under
+   the anchor's admin mode the call's commit in step 6 carries `anchor_admin`
+   and `anchor_sha256`.
 2. Refuse a run id the verified audit chain names in an
    `injection_suspected` or `credential_revoke` entry that no
    `pause_acknowledged` entry signed with the operator's key answers

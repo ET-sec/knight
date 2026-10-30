@@ -10,8 +10,9 @@ paths.py `home` refuses a home the environment names elsewhere, and `check_ledge
 other than the pinned folder's (approval.py `Ledger`). The approvers and the attestation roots are read by passkey.py
 `settings` and `attestation_roots`: only a passkey the anchor lists, with the public key it pins, approves, and with
 admin mode off every approval and plan batch needs one (OQ7). And `require` makes the anchor itself a condition of
-running anything: run.py `_execute` asks it for every call `knight run` starts, a dry run included, and refuses the
-call when none is installed (decision B2: every class, so FREE_CLASSES is empty). Admin mode lets a call through as
+running anything: run.py `_execute` asks it for every call `knight run` starts once the call's profile loads, a dry
+run included, dispatch.py asks it for each osint lane lookup `knight run` starts, and each refuses the call when none
+is installed (decision B2: every class, so FREE_CLASSES is empty). Admin mode lets a call through as
 any anchor does, and the call's commit in the audit chain says it ran under admin mode (commit.py `entry_data`).
 Its one waiver so far is passkey.py's: an approval or plan batch the key file alone signed. The owner authorization
 lookups in letter mode, which decision B10 also names, still apply until the owner signs off on that authorize.py
