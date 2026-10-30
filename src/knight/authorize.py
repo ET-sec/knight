@@ -35,7 +35,9 @@ way only the owner can:
   for the host). Whoever serves it holds the address only for that name, so
   the proof is `bound` to the host and the gate opens with it a one port
   web call that names the host, never a scan. Knight asks the reverse zone
-  first and fetches the file only when that gives no proof.
+  first and fetches the file when that gives no proof or a weak one (an
+  unsigned zone, or one held through SHA-1); the gate then takes whichever
+  of the two proofs opens the call.
 - **An attestation, for a private address.** A private, loopback, link
   local or carrier shared range has no registry owner, so the operator's
   attestation stands alone for it, marked `attested`; `verified` stays for
@@ -128,8 +130,8 @@ refusal of the screen's own still count.
 
 Acronyms: Domain Name System (DNS), DNS Security Extensions (DNSSEC),
 Hypertext Transfer Protocol Secure (HTTPS), DNS over HTTPS (DoH),
-Registration Data Access Protocol (RDAP), Secure Hash Algorithm 256
-(SHA-256), Coordinated Universal Time (UTC), Internet Protocol (IP), IP
+Registration Data Access Protocol (RDAP), Secure Hash Algorithm 1 (SHA-1),
+Secure Hash Algorithm 256 (SHA-256), Coordinated Universal Time (UTC), Internet Protocol (IP), IP
 version 4 and 6 (IPv4, IPv6), text record (TXT), address record (A), IPv6
 address record (AAAA), canonical name record (CNAME), Delegation Signer
 (DS), DNS public key record (DNSKEY).
