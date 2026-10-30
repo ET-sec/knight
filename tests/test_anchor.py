@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import tomllib
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -1769,6 +1770,80 @@ def test_a_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, monkey
     result = run.execute(dict(call), verified, owner[1], approval_doc=signed)
     assert result.status == "refused" and "needs a passkey signature" in " ".join(result.reasons)
     assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+
+
+def _flip_after_require(monkeypatch, path, text):
+    """Make anchor.require return its read and then rewrite the installed anchor to `text`, as root could mid-call."""
+    read = anchor.require
+
+    def then_flip(tool_class):
+        found = read(tool_class)
+        path.write_text(text, encoding="utf-8")
+        return found
+
+    monkeypatch.setattr(anchor, "require", then_flip)
+
+
+def test_a_batch_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, monkeypatch, owner_and_agent, enforced):
+    # The plan batch half of the test above. The run reads the anchor once and hands that read to
+    # batch.expand, so an anchor turned to admin mode after the read does not let a key-file-only batch through.
+    # Checked by mutation: with batch.expand reading the anchor again, the batch got past its passkey check.
+    import base64
+
+    from knight import batch, run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+
+    def body(admin):
+        return anchor.render(anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin))
+
+    path = anchorfix.install(tmp_path, monkeypatch, body(False))
+    args = run.execute(dict(SCAN), verified, owner[1], dry_run=True).call["args_sha256"]
+    plan_sha = "b" * 64
+    doc = {
+        "format": batch.FORMAT, "engagement": "lab-001", "run_id": "r1", "plan_sha256": plan_sha, "plan_entry": 1,
+        "items": [{"rank": 1, "lane": SCAN["lane"], "tool": SCAN["tool"], "target": SCAN["target"], "args_sha256": args}],
+        "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=5)).strftime(approval.STAMP), "nonce": "n" * 22,
+    }
+    doc["signature"] = base64.b64encode(batch._private_key(owner[0]).sign(batch.canonical_bytes(doc))).decode("ascii")
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    _flip_after_require(monkeypatch, path, body(True))
+    result = run.execute(dict(SCAN, plan_sha256=plan_sha, rank=1), verified, owner[1], batch_doc=doc)
+    assert result.status == "refused" and "needs a passkey signature" in " ".join(result.reasons), result.reasons
+    assert not [e for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+
+
+def test_a_call_keeps_the_admin_mode_its_anchor_read_found_when_it_is_turned_off(tmp_path, monkeypatch, owner_and_agent, enforced):
+    # The reverse flip. Admin mode was on when the run read the anchor and is turned off after; the
+    # call goes ahead under the read it was held to, and the chain names that read: its call_started carries
+    # anchor_admin and the hash of the anchor text read, and the passkey settings recorded say admin mode was on.
+    # Checked by mutation: with approval.verify or the policy record reading the anchor again, the call was refused
+    # or the record said admin mode was off.
+    import fakebackend
+    from knight import run
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+
+    def body(admin):
+        return anchor.render(anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin))
+
+    first = body(True)
+    path = anchorfix.install(tmp_path, monkeypatch, first)
+    call = dict(SCAN, args_sha256=run.execute(dict(SCAN), verified, owner[1], dry_run=True).call["args_sha256"])
+    signed = approval.sign(dict(call), "operator-1", owner[0])
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
+    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    _flip_after_require(monkeypatch, path, body(False))
+    result = run.execute(dict(call), verified, owner[1], approval_doc=signed)
+    assert result.status == "done", result.reasons
+    entries = audit.read("lab-001")
+    (start,) = [e["data"] for e in entries if e["kind"] == audit.CALL_STARTED]
+    assert start["anchor_admin"] is True and start["anchor_sha256"] == hashlib.sha256(first.encode("utf-8")).hexdigest()
+    policy = [e["data"] for e in entries if e["kind"] in ("passkey_policy", "passkey_policy_changed")]
+    assert policy and policy[-1]["settings"]["anchor_admin"] is True and policy[-1]["settings"]["anchor_sha256"] == start["anchor_sha256"]
 
 
 def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, owner_and_agent, enforced, capsys):
