@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, batch, cli, dispatch, gate, run, scope
+from knight import approval, audit, batch, cli, dispatch, failure, gate, run, scope
 from knight.gate import repo_root
 from test_binding import read_from
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
@@ -172,19 +172,39 @@ def edit_memory(root, call):
     edited.write_text(text if n else text + "memory: 2g\n", encoding="utf-8")
 
 
+def plan_again(result, call, doc):
+    """The claim's own refusal of a planned call whose exec_sha256 moved: "plan again", marked, and counted by no run credential."""
+    assert result.status == "refused" and not result.gate_refused
+    assert result.reasons[0].startswith(f"the call differs from plan {doc['sha256'][:12]} rank {call['rank']} in exec_sha256"), result.reasons
+    assert "plan again" in result.reasons[0]
+    last = audit.read("lab-001")[-1]
+    assert last["kind"] == "call" and last["data"]["claim_refused"] is True
+    assert not failure.counted(last["data"])
+
+
 def test_a_batch_signed_before_a_memory_edit_is_refused(home, tmp_path, keys, capsys, docker, monkeypatch):
-    # A memory edit leaves every argument alone; the batch item's exec_sha256 still refuses the call.
+    # A memory edit leaves every argument alone; the planned call's moved exec_sha256 refuses it at claim, before the
+    # batch item is compared, so the operator reads "plan again" and the run credential counts nothing.
     root = copied_repo(tmp_path, monkeypatch)
-    code, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys)
     assert code == 0
     signed_batch = json.loads(out.read_text())
     edit_memory(root, calls[0])
     result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=signed_batch)
-    assert result.status == "refused"
-    # The batch item's own refusal (batch.expand), not the claim's.
-    assert result.reasons[0].startswith(f"batch rank {calls[0]['rank']} exec_sha256"), result.reasons
-    last = audit.read("lab-001")[-1]
-    assert last["kind"] == "call" and last["data"]["claim_refused"] is False
+    plan_again(result, calls[0], doc)
+    assert docker == []
+
+
+def test_an_approved_planned_call_after_a_memory_edit_reads_plan_again(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # The per-call approval path gives the same claim refusal as the batch path, before approval.verify compares the hash.
+    root = copied_repo(tmp_path, monkeypatch)
+    path, doc, calls = planned(tmp_path, keys, capsys)
+    signed_call = approval.sign(run.execute(dict(calls[0]), verified(path, keys), keys[1], dry_run=True).call, "operator-1", keys[0])
+    edit_memory(root, calls[0])
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], approval_doc=signed_call)
+    plan_again(result, calls[0], doc)
+    # Refused before its spend: the nonce stays unspent.
+    assert approval.spent_at(audit.entries("lab-001"), signed_call["nonce"]) is None
     assert docker == []
 
 

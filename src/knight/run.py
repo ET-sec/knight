@@ -844,6 +844,15 @@ def _execute(
             extra["run_stopped"] = True
         return refuse([held[0]], held[2])
 
+    if ref is not None:
+        # What the call runs moved since its plan was made, or the plan predates the hash: the claim's own refusal,
+        # given before the approval, the batch and the gate, so a signed or batched planned call after a profile edit
+        # reads "plan again" like an unsigned one, and the operator's edit never reads as injection or counts.
+        drifted = decision.exec_drift(call, ref, verified_scope)
+        if drifted:
+            extra["claim_refused"] = True
+            return refuse([drifted], failure.POLICY)
+
     ledger = approval.Ledger(ledger_path or approval.default_ledger())
     spend: dict[str, Any] | None = None
     from_batch = False
@@ -876,12 +885,6 @@ def _execute(
         if ref is not None:
             # Set here and nowhere else; the claim below refuses a call its plan did not choose.
             call["planned"] = True
-            # What the call runs moved since its plan was made, or the plan predates the hash: the claim's own refusal,
-            # given before the gate, so the operator's profile edit never reads as injection.
-            drifted = decision.exec_drift(call, ref, verified_scope)
-            if drifted:
-                extra["claim_refused"] = True
-                return refuse([drifted], failure.POLICY)
             if "approval" not in call:
                 # A rank its recorded plan lists as waiting for a signature, checked against the audit chain:
                 # plan bookkeeping, refused before the gate like a claim, so it never reads as injection.

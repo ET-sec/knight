@@ -384,11 +384,11 @@ def _recorded_candidate(call: dict[str, Any], ref: dict[str, Any], verified_scop
 def exec_drift(call: dict[str, Any], ref: dict[str, Any], verified_scope: dict[str, Any]) -> str | None:
     """The claim's refusal for a planned call whose exec_sha256 is not its candidate's, or None.
 
-    Asked before the gate, so a call whose profile, catalog entry, images or
-    limits moved since planning, or whose plan was recorded before candidates
-    carried the hash, is refused as plan bookkeeping with the text the claim
-    gives ("plan again"), and neither the run credential nor the injection
-    pause counts it. Only a call that matches its recorded candidate in every
+    Asked before the call's approval or batch item and before the gate, so a
+    call whose profile, catalog entry, images or limits moved since planning,
+    or whose plan was recorded before candidates carried the hash, is refused
+    as plan bookkeeping with the text the claim gives ("plan again"), signed
+    or not, and neither the run credential nor the injection pause counts it. Only a call that matches its recorded candidate in every
     other compared field qualifies (`_recorded_candidate`): the harness
     computes exec_sha256 from this machine's files, so no target can steer it,
     while a call with a changed target or inputs goes on to the gate.
