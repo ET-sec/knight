@@ -28,7 +28,7 @@ from typing import Any
 
 import yaml
 
-from knight import parsers
+from knight import frames, parsers
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -44,6 +44,9 @@ NAME = re.compile(r"[a-z0-9_-]+")
 # A finding input names a finding by its id (findings.finding_id), and nothing else.
 INPUT_TYPES = {"enum", "port", "int", "port_list", "finding"}
 FINDING_ID = re.compile(r"F-[0-9a-f]{24}")  # matched in full, so a trailing newline never passes
+# A sha256 input pins the SHA-256 of a member the call hands the tool; the harness checks the member against it (run.py).
+INPUT_TYPES |= {"sha256"}
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")  # matched in full, so upper case or a trailing newline never passes
 DIGEST = re.compile(r"^[^@\s]+@sha256:[0-9a-f]{64}$")
 DEFAULT_RATE = 50
 DEFAULT_TIMEOUT_SECONDS = 1800
@@ -115,6 +118,8 @@ class Profile:
                     raise ProfileError(f"{name} {value!r} is not a whole number from {low} to {high}")
             if kind == "finding" and not (isinstance(value, str) and FINDING_ID.fullmatch(value)):
                 raise ProfileError(f"{name} {value!r} is not a finding id: F- and 24 lower-case hex digits")
+            if kind == "sha256" and not (isinstance(value, str) and SHA256_HEX.fullmatch(value)):
+                raise ProfileError(f"{name} {value!r} is not a SHA-256: 64 lower-case hex digits")
             if kind == "port_list":
                 value = [] if value is None else value
                 if not isinstance(value, list) or not all(type(p) is int and 1 <= p <= 65535 for p in value):
@@ -136,6 +141,12 @@ class Profile:
                 if out[name] and not used:
                     raise ProfileError(f"{name} is only for a mode that scans the ports it lists")
         return out
+
+    @property
+    def output_manifest(self) -> dict[str, int] | None:
+        """The output members the tool declares, name to size cap in bytes, or None for a tool whose whole output is one blob."""
+        output = self.data.get("output")
+        return None if output is None else {name: spec["max_bytes"] for name, spec in output.items()}
 
     def mode(self, inputs: dict[str, Any]) -> str:
         return self.values(inputs)[self.data.get("mode_input", "port_profile")]
@@ -259,6 +270,14 @@ def validate(data: Any, lane: str, tool: str) -> None:
         # A finding is looked up by the harness, so a profile gives none by default and the call must name one.
         if spec["type"] == "finding" and "default" in spec and not (isinstance(spec["default"], str) and FINDING_ID.fullmatch(spec["default"])):
             raise ProfileError(f"finding input {name} has a default that is not a finding id")
+        if spec["type"] == "sha256":
+            if not (type(spec.get("max_bytes")) is int and spec["max_bytes"] >= 1):
+                raise ProfileError(f"sha256 input {name} needs a whole-number max_bytes of at least 1")
+            # The call names the hash of the member it hands over, so args_sha256 binds that member and no other.
+            if "default" in spec:
+                raise ProfileError(f"sha256 input {name} takes no default; the call names the hash")
+            if not all("{inputs." + name + "}" in argv for argv in data["argv_by_profile"].values()):
+                raise ProfileError(f"sha256 input {name} must be passed in every argument template, so args_sha256 binds it")
     # Go and GNU style tools read -flag and --flag alike, so a flag is forbidden in either spelling.
     forbidden = {str(f).lstrip("-") for f in data["forbidden_flags"]}
     if "" in forbidden:
@@ -288,6 +307,8 @@ def validate(data: Any, lane: str, tool: str) -> None:
         parser = data["parser"]
         if not (isinstance(parser, str) and parser in parsers.REGISTRY and parsers.REGISTRY[parser].kind == "tool"):
             raise ProfileError(f"parser {parser!r} is not a registered tool parser")
+    if "output" in data:
+        _validate_output(data["output"], "parser" in data)
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])
@@ -312,6 +333,23 @@ def validate(data: Any, lane: str, tool: str) -> None:
     timeout = data.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     if type(timeout) is not int or timeout < 1:
         raise ProfileError(f"timeout_seconds {timeout!r} must be a whole number of seconds, at least 1")
+
+
+def _validate_output(output: Any, parsed: bool) -> None:
+    """The output manifest: member name to `{max_bytes: N}`, each name by the frame name rule (frames.py).
+
+    container.MAX_OUTPUT is the ceiling on each cap; run.py checks it, since container.py imports this module.
+    """
+    if not isinstance(output, dict) or not 1 <= len(output) <= frames.MAX_MEMBERS:
+        raise ProfileError(f"output must map from 1 to {frames.MAX_MEMBERS} member names to their caps")
+    for name, spec in output.items():
+        if not (isinstance(name, str) and len(name) <= frames.MAX_NAME and frames.NAME_RE.fullmatch(name)):
+            raise ProfileError(f"output member {name!r} must be at most {frames.MAX_NAME} characters matching {frames.NAME_RE.pattern}")
+        if not (isinstance(spec, dict) and set(spec) == {"max_bytes"} and type(spec["max_bytes"]) is int and spec["max_bytes"] >= 1):
+            raise ProfileError(f"output member {name} needs only a whole-number max_bytes of at least 1")
+    # The parser reads the one verified member, so no rule has to choose among several.
+    if parsed and len(output) != 1:
+        raise ProfileError("a profile with a parser declares exactly one output member")
 
 
 def _validate_estimate(est: Any, specs: dict[str, Any], templates: dict[str, Any]) -> None:

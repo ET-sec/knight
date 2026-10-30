@@ -1744,6 +1744,73 @@ def test_an_undeclared_field_is_a_harness_failure_not_a_target_one(verified, hom
     assert result.failure_class not in (None, failure.TARGET_CAUSED) and result.failure_class not in failure.COUNTED
 
 
+WORDS = b"admin\nroot\n"
+
+
+def _hashed_nmap(monkeypatch, cap=16, output=None):
+    """nmap's profile with a sha256 input, `wordlist`, in every template; the fake backend answers its scan."""
+    data = profile.load("scout", "nmap").data
+    data = dict(data, inputs=dict(data["inputs"], wordlist={"type": "sha256", "max_bytes": cap}))
+    data["argv_by_profile"] = {mode: [*argv[:-1], "{inputs.wordlist}", argv[-1]] for mode, argv in data["argv_by_profile"].items()}
+    if output is not None:
+        data["output"] = output
+    profile.validate(data, "scout", "nmap")
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, root=None, catalog_profile=None: profile.Profile(data) if tool == "nmap" else real_load(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    return fake
+
+
+@pytest.mark.parametrize(
+    ("held", "pinned", "said"),
+    [
+        (b"other words\n", WORDS, "does not hash to its pinned value"),
+        (None, WORDS, "no member file"),
+        (b"x" * 17, b"x" * 17, "larger than its 16 byte cap"),
+    ],
+    ids=["wrong-hash", "missing", "over-cap"],
+)
+def test_an_input_member_with_a_wrong_hash_never_starts_the_tool(verified, home, monkeypatch, held, pinned, said):
+    # The member the call hands over is checked against the hash args_sha256 binds before anything is looked up,
+    # claimed or started; a mismatch is Knight's own refusal, and nothing that counts refusals counts it.
+    fake = _hashed_nmap(monkeypatch)
+    pin = hashlib.sha256(pinned).hexdigest()
+    if held is not None:
+        (home / "inputs").mkdir(parents=True, exist_ok=True)
+        (home / "inputs" / pin).write_bytes(held)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed", result.reasons
+    assert said in result.reasons[0] and "wordlist" in result.reasons[0]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert result.failure_class not in failure.COUNTED
+    assert records.chain("lab-001")[-1]["data"]["args_sha256"] == result.call["args_sha256"]
+    assert fake.runs == [] and fake.events == []
+
+
+def test_an_input_member_that_matches_its_hash_reaches_the_tool(verified, home, monkeypatch):
+    fake = _hashed_nmap(monkeypatch, cap=len(WORDS))
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(WORDS)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert len(fake.tools) == 1 and pin in fake.tools[0].argv
+
+
+def test_an_output_cap_over_the_ceiling_never_starts_the_tool(verified, home, monkeypatch):
+    # The ceiling is container.MAX_OUTPUT, which profile.py cannot import (container imports profile), so run.py checks it.
+    fake = _hashed_nmap(monkeypatch, cap=len(WORDS), output={"scan.xml": {"max_bytes": container.MAX_OUTPUT + 1}})
+    pin = hashlib.sha256(WORDS).hexdigest()
+    (home / "inputs").mkdir(parents=True)
+    (home / "inputs" / pin).write_bytes(WORDS)
+    result = run.execute(dict(SCAN, inputs={"port_profile": "top100", "wordlist": pin}), verified[0], verified[2])
+    assert result.status == "failed" and "scan.xml" in result.reasons[0] and str(container.MAX_OUTPUT) in result.reasons[0]
+    assert _failure(result) == "harness" and result.failure_class == failure.INFRA_FATAL
+    assert fake.runs == [] and fake.events == []
+
+
 @pytest.mark.parametrize(("output", "status"), [(NMAP_XML, "done"), (b"<not-nmap/>", "failed")], ids=["parsed", "refused"])
 def test_the_run_record_names_the_parser(verified, home, monkeypatch, output, status):
     # The record names the parser that read the output, a call whose parse failed included; the chain entry covers it

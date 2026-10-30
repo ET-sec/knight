@@ -143,3 +143,121 @@ def test_profile_egress_fields_gives_an_osint_call_its_port(tmp_path):
     doc["catalog"]["tools"]["crtsh"]["osint"].pop("egress_port", None)
     (root / "catalog" / "tools.yaml").write_text(yaml.safe_dump(doc))
     assert profile.egress_fields("osint", "crtsh", None, {}, root=root) == {}
+
+
+# --- the sha256 input and the output manifest -----------------------------------
+
+PIN = "a" * 64
+
+
+def _nmap():
+    return yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+
+
+def _hashed(cap=4096):
+    """nmap's profile with a sha256 input, `wordlist`, passed in every template so args_sha256 binds it."""
+    data = _nmap()
+    data["inputs"]["wordlist"] = {"type": "sha256", "max_bytes": cap}
+    for argv in data["argv_by_profile"].values():
+        argv.insert(-1, "{inputs.wordlist}")
+    return data
+
+
+def test_a_sha256_input_needs_a_cap():
+    for cap in (None, 0, -1, True, "10", 1.5):
+        data = _hashed()
+        data["inputs"]["wordlist"] = {"type": "sha256"} | ({} if cap is None else {"max_bytes": cap})
+        with pytest.raises(profile.ProfileError, match="sha256 input wordlist needs a whole-number max_bytes of at least 1"):
+            profile.validate(data, "scout", "nmap")
+    profile.validate(_hashed(1), "scout", "nmap")
+
+
+def test_a_sha256_input_takes_no_default():
+    # The call names the hash of the member it hands over; a profile cannot pin one for it.
+    data = _hashed()
+    data["inputs"]["wordlist"]["default"] = PIN
+    with pytest.raises(profile.ProfileError, match="sha256 input wordlist takes no default"):
+        profile.validate(data, "scout", "nmap")
+
+
+def test_a_sha256_input_must_be_passed_in_every_template():
+    data = _hashed()
+    data["argv_by_profile"]["top1000"].remove("{inputs.wordlist}")
+    with pytest.raises(profile.ProfileError, match=r"sha256 input wordlist must be passed in every argument template"):
+        profile.validate(data, "scout", "nmap")
+
+
+@pytest.mark.parametrize("value", [PIN.upper(), PIN[:63], PIN + "\n", PIN + "a", "g" * 64, None, 7, [PIN]], ids=["upper", "short", "newline", "long", "not-hex", "missing", "int", "list"])
+def test_a_sha256_value_is_64_lower_case_hex_in_full(value):
+    data = _hashed()
+    profile.validate(data, "scout", "nmap")
+    inputs = {"port_profile": "top100"} | ({} if value is None else {"wordlist": value})
+    with pytest.raises(profile.ProfileError, match="wordlist .* is not a SHA-256: 64 lower-case hex digits"):
+        profile.Profile(data).values(inputs)
+    assert profile.Profile(data).values({"port_profile": "top100", "wordlist": PIN})["wordlist"] == PIN
+
+
+def test_args_sha256_changes_with_the_pinned_hash():
+    data = _hashed()
+    profile.validate(data, "scout", "nmap")
+    prof = profile.Profile(data)
+    # The slots run.py fills before it hashes: everything but the resolved address.
+    slots = {"target": "juice-shop.lab.test", "limits.requests_per_second_per_target": "50"}
+    digests = []
+    for pin in (PIN, "b" * 64):
+        argv = prof.argv({"port_profile": "top100", "wordlist": pin}, slots)
+        assert pin in argv and "{resolved_ip}" in argv
+        digests.append(profile.args_sha256(argv))
+    assert digests[0] != digests[1]
+
+
+def test_a_profile_may_declare_its_output_members():
+    data = _nmap()
+    assert profile.Profile(data).output_manifest is None
+    data["output"] = {"scan.xml": {"max_bytes": 1024}}
+    profile.validate(data, "scout", "nmap")
+    assert profile.Profile(data).output_manifest == {"scan.xml": 1024}
+    # Without a parser a tool may declare several members.
+    del data["parser"]
+    data["output"] = {"a": {"max_bytes": 1}, "b-2.txt": {"max_bytes": 2}}
+    profile.validate(data, "scout", "nmap")
+    assert profile.Profile(data).output_manifest == {"a": 1, "b-2.txt": 2}
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        {},
+        [],
+        "scan.xml",
+        {"Scan.xml": {"max_bytes": 1}},
+        {".scan": {"max_bytes": 1}},
+        {"-scan": {"max_bytes": 1}},
+        {"scan/xml": {"max_bytes": 1}},
+        {"scan\n": {"max_bytes": 1}},
+        {"": {"max_bytes": 1}},
+        {"a" * 65: {"max_bytes": 1}},
+        {"scan.xml": {"max_bytes": 0}},
+        {"scan.xml": {"max_bytes": -1}},
+        {"scan.xml": {"max_bytes": True}},
+        {"scan.xml": {"max_bytes": "10"}},
+        {"scan.xml": {}},
+        {"scan.xml": 10},
+        {"scan.xml": {"max_bytes": 1, "kind": "xml"}},
+        {f"m{i}": {"max_bytes": 1} for i in range(65)},
+    ],
+)
+def test_a_bad_output_manifest_is_refused(output):
+    data = _nmap()
+    del data["parser"]
+    data["output"] = output
+    with pytest.raises(profile.ProfileError, match="output"):
+        profile.validate(data, "scout", "nmap")
+
+
+def test_a_parsed_profile_declares_one_output_member():
+    # The parser gets the one verified member, so no rule picks among several.
+    data = _nmap()
+    data["output"] = {"a": {"max_bytes": 1}, "b": {"max_bytes": 1}}
+    with pytest.raises(profile.ProfileError, match="a profile with a parser declares exactly one output member"):
+        profile.validate(data, "scout", "nmap")

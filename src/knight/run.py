@@ -151,9 +151,12 @@ command of one call goes to the one daemon its backend names with `--host`
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 import shlex
 import subprocess
 from dataclasses import dataclass, field
@@ -231,6 +234,48 @@ def knight_home() -> Path:
 def store_evidence(engagement: str, data: bytes) -> str:
     """Keep tool output sealed to the engagement's key; returns its SHA-256. Identical output is kept once (records.store_evidence)."""
     return records.store_evidence(engagement, data)
+
+
+def check_input_members(prof: profile.Profile, values: dict[str, Any]) -> str | None:
+    """Why a member the call hands the tool does not match the hash its sha256 input pins, or None when each one does.
+
+    A member lives under the Knight home at `inputs/<its pinned hex>`. Its size is read from the open file before
+    any byte is, and at most its input's max_bytes plus one bytes are read and hashed, so a large file is never held.
+    """
+    for name, spec in prof.data["inputs"].items():
+        if spec["type"] != "sha256":
+            continue
+        pin, cap = values[name], spec["max_bytes"]
+        try:
+            # Nonblocking, so a pipe planted in the file's place is refused below instead of hanging the open.
+            fd = os.open(paths.home() / "inputs" / pin, os.O_RDONLY | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return f"input {name}: no member file inputs/{pin} under the Knight home for its pinned hash"
+        except OSError as exc:
+            return f"input {name}: the member file inputs/{pin} could not be opened: {exc}"
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return f"input {name}: the member inputs/{pin} is not a regular file"
+            if info.st_size > cap:
+                return f"input {name}: the member inputs/{pin} is {info.st_size} bytes, larger than its {cap} byte cap"
+            data = handle.read(cap + 1)
+        if len(data) > cap:
+            return f"input {name}: the member inputs/{pin} grew past its {cap} byte cap while it was read"
+        if hashlib.sha256(data).hexdigest() != pin:
+            return f"input {name}: the member inputs/{pin} does not hash to its pinned value"
+    return None
+
+
+def check_output_manifest(prof: profile.Profile) -> str | None:
+    """Why an output member's cap is over container.MAX_OUTPUT, the most Knight reads of a tool's output, or None.
+
+    profile.validate checks the rest of the manifest; container.py imports profile.py, so the ceiling is checked here.
+    """
+    for name, cap in (prof.output_manifest or {}).items():
+        if cap > container.MAX_OUTPUT:
+            return f"output member {name}: its {cap} byte cap is over the {container.MAX_OUTPUT} bytes Knight reads of a tool's output"
+    return None
 
 
 # The longest run record file name write_record makes.
@@ -856,6 +901,14 @@ def _execute(
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
     if dry_run:
         return Result("dry_run", call, argv=template)
+    # The members the call hands over, checked against their pinned hashes before anything is looked up, claimed or
+    # started. A mismatch is Knight's own refusal: the call's inputs are the harness's, never the target's.
+    member_refusal = check_output_manifest(prof) or check_input_members(prof, values)
+    if member_refusal is not None:
+        refused = Result("failed", call, reasons=[member_refusal], argv=template, failure_class=failure.INFRA_FATAL)
+        extra["failure"] = "harness"
+        refused.record = write_record(refused, extra)
+        return refused
     # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
     # no approval (the one path that never reads passkey.settings) is refused and the refusal recorded before anything
     # reaches the network, the owner's proof lookups below included.
