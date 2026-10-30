@@ -77,8 +77,9 @@ def _anchor_check(args: argparse.Namespace) -> int:
     if found is None:
         print(f"no anchor at {path}")
         return 1
-    here = paths.home()
-    if os.path.realpath(found.state) != os.path.realpath(here):
+    # The environment's folder, read without the anchor's refusal, so a difference is reported rather than refused.
+    here = paths.named_home()
+    if not anchor.same_path(here, found.state):
         print(f"state differs: the anchor at {path} pins {found.state}, and this machine's Knight home is {here}")
         return 1
     print(f"anchor {path} is root-owned, and the state folder it pins is this machine's Knight home, {here}")
@@ -136,7 +137,8 @@ def _anchor_init(args: argparse.Namespace) -> int:
     if args.also_key:
         keys.append((anchor.fingerprint_file(Path(args.also_key)), args.also_key))
     listed = _scope_approvers([Path(s) for s in args.scope])
-    state = Path(os.path.abspath(args.state if args.state else paths.home()))
+    # Read without the anchor, so a replacement can be printed while the installed anchor is unsafe or pins another folder.
+    state = Path(os.path.abspath(args.state if args.state else paths.named_home()))
     group = args.group or anchor.default_group()
     found = anchor.Anchor(path=anchor.REAL_PATH, state=state, operator_keys=tuple(k for k, _ in keys),
                           approvers=tuple(a for a, _, _ in listed), admin=args.admin)
@@ -1547,7 +1549,9 @@ def main(argv: list[str] | None = None) -> int:
     # it had not reached yet would keep their containers.
     previous = {} if getattr(args, "command", None) == "halt" else _unwind_on_signals()
     try:
-        if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
+        # MODE-01: an unbuilt edition refuses every command but the kill switch, doctor, which shows the row, and the
+        # anchor commands, which read the anchor themselves and must run while it pins another folder or is unsafe.
+        if args.command not in ("halt", "doctor", "anchor"):
             passkey.edition()
         return args.func(args)
     except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:

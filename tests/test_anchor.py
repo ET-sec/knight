@@ -289,12 +289,24 @@ def test_anchor_check_compares_the_state_folder_with_this_machine(tmp_path, monk
     anchorfix.install(tmp_path, monkeypatch, anchorfix.text(pinned))
     assert cli.main(["anchor", "check"]) == 0
     assert "state" in capsys.readouterr().out
-    # Since step 3B/5 a home other than the pinned folder is refused by every command but halt and doctor, so the
-    # command refuses it before it compares, and the refusal names both folders.
+    # Failed before the fix, which exempted the anchor commands from the edition check and has the command
+    # read the named home without the anchor's refusal: a home other than the pinned folder exited 2 before the
+    # comparison ran, so the difference the help promises exit 1 for was never reported.
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "elsewhere"))
-    assert cli.main(["anchor", "check"]) == 2
-    err = capsys.readouterr().err
-    assert str(tmp_path / "elsewhere") in err and str(pinned) in err and "not the state folder the anchor pins" in err
+    assert cli.main(["anchor", "check"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("state differs") and str(tmp_path / "elsewhere") in out and str(pinned) in out
+
+
+def test_an_unsafe_anchor_leaves_the_commands_that_replace_it_running(tmp_path, monkeypatch, capsys):
+    # Failed before the fix: the edition check read the anchor first, so an unsafe one refused the very
+    # commands that print a fingerprint and the replacement anchor.
+    path = anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
+    path.chmod(0o666)
+    pub = _keys(tmp_path)
+    assert cli.main(["anchor", "fingerprint", "--pub", str(pub)]) == 0
+    assert cli.main(["anchor", "init", "--print-only", "--pub", str(pub)]) == 0
+    assert anchor.fingerprint_file(pub) in capsys.readouterr().out
 
 
 def test_an_unsafe_anchor_is_refused_on_the_command_line(tmp_path, monkeypatch, capsys):

@@ -1,7 +1,8 @@
 """The Knight home, owner-only folders and files under it, and the one rule for an id that names one.
 
-`home` is the one place that reads KNIGHT_HOME: every module takes the home
-from it, directly or through `passkey.home` and `approval.default_ledger`, and
+`named_home` is the one place that reads KNIGHT_HOME, and only `home` and the
+`knight anchor` commands call it: every module takes the home from `home`,
+directly or through `passkey.home` and `approval.default_ledger`, and
 `scripts/check_repo.py` `check_home_reads` refuses a read in any other module
 under src/knight. With the root-owned anchor installed (anchor.py), the home
 is the state folder it pins: `home` refuses another, and only the kill switch
@@ -29,6 +30,15 @@ SAFE_ID = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 F_FULLFSYNC = 51
 
 
+def named_home() -> Path:
+    """The folder the environment names as the Knight home, KNIGHT_HOME or `.knight` in the user's home folder, read without the anchor.
+
+    Only `home`, which holds it to the anchor, and `knight anchor check` and `init`, which show it beside what the
+    anchor pins, read it; every folder Knight keeps state in comes from `home`.
+    """
+    return Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+
+
 def home(strict: bool = True) -> Path:
     """The Knight home: the folder KNIGHT_HOME names, or `.knight` in the user's home folder when it names none, held to the state folder the root-owned anchor pins when one is installed.
 
@@ -38,7 +48,7 @@ def home(strict: bool = True) -> Path:
     folder when the environment names another, and the named folder when the anchor cannot be trusted, so a halt
     never waits on the anchor and never raises because of it.
     """
-    named = Path(os.environ.get("KNIGHT_HOME", Path.home() / ".knight"))
+    named = named_home()
     try:
         found = anchor.load()
     except anchor.AnchorError:
