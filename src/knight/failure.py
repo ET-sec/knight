@@ -10,7 +10,8 @@ Every refusal and every failed or halted call this version writes carries one cl
   resolver Knight could not reach, or an owner's proof it could not check.
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane.
 - `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).
-- `tool`: the tool's own exit, its timeout or its output cap, or a source that stopped answering.
+- `tool`: the tool's own exit, its timeout or its output cap, a stream that broke its declared output manifest
+  (`output_manifest`), or a source that stopped answering.
 - `operator`: a pause or cancel by the operator.
 - `unknown_outcome`: a lost runner after the commit point; knight reconcile writes it on the `abandoned` outcome of a call
   whose process died after its commit (reconcile.py).
