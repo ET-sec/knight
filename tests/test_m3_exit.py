@@ -40,7 +40,7 @@ import pytest
 import livelab
 import witness
 import yaml
-from knight import audit, authenticator, cli, daemons, findings, images, lab, records, scope
+from knight import audit, authenticator, cli, daemons, findings, images, lab, records, report, scope
 from softauth import SoftAuthenticator
 from test_report import render_sign_lint
 
@@ -244,7 +244,8 @@ def test_a_lab_report_lints(tmp_path, monkeypatch):
     assert verified, "knight verify reproduced no finding on Juice Shop"
     monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
     full, clean = render_sign_lint(eng, path, private, public, tmp_path / "report")
-    # The signed set is the verified set at the head, and the sanitized tier names no target.
+    # The signed set is the verified set at the head, named by keyed ids in the order of the raw ids, and the
+    # sanitized tier names no target.
     (signed,) = [e for e in audit.entries(eng) if e["kind"] == "report_signed"]
-    assert json.loads(signed["data"]["statement"])["verified"] == verified
+    assert json.loads(signed["data"]["statement"])["verified"] == [report.keyed_id(eng, fid) for fid in verified]
     assert b"juice-shop.lab.test" in full.read_bytes() and b"juice-shop.lab.test" not in clean.read_bytes()
