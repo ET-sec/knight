@@ -106,7 +106,7 @@ Tests: `test_sign_records_report_signed_with_both_hashes_and_the_set`, `test_sig
 ## Limits
 
 - The head behind a report, signed or not, is not anchored outside the machine that wrote the chain, so the report is self attested: someone who can rewrite the chain there can change what a new render says. A report for a real client waits for the outside anchor ([LIMITATIONS.md](../LIMITATIONS.md)).
-- Report files are plaintext, owner only, under `$KNIGHT_HOME/reports/` until engagement data is encrypted at rest ([LIMITATIONS.md](../LIMITATIONS.md)). A copy written with `-o` is the owner's to protect.
+- Report files stay plaintext and owner only under `$KNIGHT_HOME/reports/<engagement>/`, by design for now ([decision 0033](decisions/0033-legal-hold-close-and-backups.md), [LIMITATIONS.md](../LIMITATIONS.md)). `knight engagement close` leaves them and names the folder, and sealing reports is not yet scheduled. A copy written with `-o` is the owner's to protect.
 - Any change to the rendered bytes takes a new renderer version, and the old renderer stays so older reports still lint.
 
 ## HTML and PDF, named and not built
