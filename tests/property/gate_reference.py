@@ -650,6 +650,7 @@ def address_proven(scope: dict[str, Any], call: dict[str, Any], a: str, cls: str
         bound = q.get("bound") == "address" or (
             q.get("bound") == "host" and call.get("lane") == "web" and one_port_profile(tools, call) and t is not None
             and not is_ip(t) and isinstance(q.get("host"), str) and canonical(q["host"]) == t
+            and "port" in q and "egress_port" in call and q["port"] == call["egress_port"]
         )
         holds = (_attest_only(a) and q.get("attested") is True) or (q.get("verified") is True and bound)
         if holds and proof_class_ok(q, cls):

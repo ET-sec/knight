@@ -674,10 +674,10 @@ def _address_proof(rng: random.Random) -> dict[str, Any] | None:
     if roll < 0.8:
         # A weak reverse zone proof with the served file the harness writes beside it.
         return {"verified": True, "bound": "address", "strength": rng.choice(["unsigned", "validated_legacy"]),
-                "served": {"verified": True, "bound": "host", "host": "shop.example", "strength": "address_bound"}}
+                "served": {"verified": True, "bound": "host", "host": "shop.example", "port": 443, "strength": "address_bound"}}
     if roll < 0.9:
         return {"attested": True, "strength": "attested_private"}
-    return {"verified": True, "bound": "host", "host": "shop.example", "strength": "address_bound"}
+    return {"verified": True, "bound": "host", "host": "shop.example", "port": 443, "strength": "address_bound"}
 
 
 def _covers(entry: str, address: str) -> bool:
@@ -700,6 +700,9 @@ def authority_case(rng: random.Random) -> dict[str, Any]:
     lane, tool, profile, cls = rng.choice(TOOLS[:12])
     call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1"}
     set_tool(call, (lane, tool, profile))
+    if "egress_port" in call:
+        # The port a served file proves, or another one it does not.
+        call["egress_port"] = rng.choice([443, 8080])
     if rng.random() < 0.5:
         call["target"] = rng.choice(AUTHORITY_ADDRESSES)
         covering = [e for e in AUTHORITY_ENTRIES if _covers(e, call["target"]) and e not in targets]

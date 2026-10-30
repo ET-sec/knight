@@ -1539,6 +1539,8 @@ def test_a_served_file_proves_a_web_call_only():
     world = reverse_world(served=served(sc))
     proof = address_proof(world, sc)
     assert proof["verified"] is True and proof["method"] == "served" and proof["bound"] == "host" and proof["host"] == HOST
+    # The port the file was served on, the only one the proof opens.
+    assert proof["port"] == doh.HTTPS_PORT == 443
     assert proof["dnssec"] == "not_applicable" and proof["resolvers"] == [] and proof["expires"] == "2026-10-20T00:00:00Z"
     assert proof["name"] == f"{SERVED_URL} from {ADDR}" and "reason" not in proof and "attested" not in proof
     assert world.web.dialled == [(ADDR, HOST, SERVED_PATH)]

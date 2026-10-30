@@ -1281,7 +1281,8 @@ class Prover:
         """The scope's file fetched from one address for one host listed under well_known (OQ2): bound to that host.
 
         Knight dials the address and names the host in TLS and the Host header, so the server at the address must
-        hold a certificate valid for the host and serve the owner's record. It opens web calls that name the host.
+        hold a certificate valid for the host and serve the owner's record. It opens web calls that name the host on
+        the port it was served on, 443.
         """
         address, _, host = entry.removeprefix(ADDRESS_KEY).partition(SERVED_SEPARATOR)
         if host not in {_canonical(h) for h in self._well_known(scope)}:
@@ -1289,8 +1290,9 @@ class Prover:
         url = f"https://{host}{WELL_KNOWN_PATH}"
         expires = self._owner_file(scope, f"{url} from {address}", lambda: self._fetcher_at()(address, host, WELL_KNOWN_PATH, {"accept": "text/plain"}),
                                    now, lookups, {"name": url, "address": address})
-        return {"verified": True, "method": "served", "bound": "host", "host": host, "name": f"{url} from {address}", "resolvers": [], "dnssec": "not_applicable",
-                "strength": "address_bound", "expires": expires}
+        # The port it was served on is the only one it opens: another port on a shared address is someone else's service.
+        return {"verified": True, "method": "served", "bound": "host", "host": host, "port": doh.HTTPS_PORT, "name": f"{url} from {address}", "resolvers": [],
+                "dnssec": "not_applicable", "strength": "address_bound", "expires": expires}
 
     def _owner_file(self, scope: dict[str, Any], shown: str, get: Callable[[], tuple[int, dict[str, str], bytes]], now: datetime,
                     lookups: list[dict[str, Any]], lookup: dict[str, Any]) -> str:

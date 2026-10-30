@@ -371,8 +371,8 @@ proof_for(e) := p if {
 # on an attested range. Any other address needs a proof Knight verified and
 # bound to it: `bound` "address" (a record in the address's reverse zone)
 # opens any call to it, and `bound` "host" (the scope's record served from the
-# address for one name) opens only a web call to one port that names that
-# host, since other tenants can share the address. A call asked about by name
+# address for one name) opens only a web call that names that host to the
+# one port the file was served on, since other tenants can share the address. A call asked about by name
 # alone, before resolution, has no address yet; the harness always asks again
 # with it before the tool starts. A proof that holds opens the call's class
 # only when its strength does, as for a scope entry.
@@ -431,6 +431,7 @@ address_scope_ok(p) if {
 	not is_ip(target)
 	is_string(p.host)
 	canonical(p.host) == target
+	input.egress_port == p.port
 }
 
 # The resolved address's proof, and the file served from it for the host when
@@ -1036,6 +1037,15 @@ address_reason := r if {
 } else := class_reason(resolved_address, p) if {
 	p := address_proof(resolved_address)
 	address_proof_holds(p)
+} else := sprintf("a token served from the address for %q opens web calls to port %v only; this call reaches port %v", [p.host, p.port, input.egress_port]) if {
+	p := address_proof(resolved_address)
+	p.verified == true
+	p.bound == "host"
+	is_string(p.host)
+	canonical(p.host) == target
+	input.lane == "web"
+	one_port_profile
+	p.port != input.egress_port
 } else := sprintf("a token served from the address opens web calls that name %q only", [address_proof(resolved_address).host]) if {
 	p := address_proof(resolved_address)
 	p.verified == true

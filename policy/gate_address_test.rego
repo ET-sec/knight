@@ -38,7 +38,7 @@ run_wide(i, p) if gate.run_wide with input as i with data.scope as with_address_
 
 address_bound := {"verified": true, "method": "reverse_zone", "bound": "address"}
 
-host_bound(h) := {"verified": true, "method": "served", "bound": "host", "host": h}
+host_bound(h) := {"verified": true, "method": "served", "bound": "host", "host": h, "port": 443}
 
 address_msg(a, why) := sprintf("letter mode needs the address %q proven by its owner: %s", [a, why])
 
@@ -117,6 +117,16 @@ test_served_token_never_opens_a_web_call_to_every_port if {
 	whole := object.union(object.remove(fetch, ["egress_port"]), {"tool": "playwright", "profile": ""})
 	allowed(whole, {public: address_bound})
 	not allowed(whole, {public: host_bound(name)})
+}
+
+# The file proves the HTTPS service it was served from, so another
+# port on a shared address, a control panel or another tenant, stays shut.
+test_served_token_opens_only_the_port_it_was_served_on if {
+	other := object.union(fetch, {"egress_port": 2083})
+	allowed(other, {public: address_bound})
+	not allowed(other, {public: host_bound(name)})
+	reasons(other, {public: host_bound(name)}) == {address_msg(public, "a token served from the address for \"shop.example.test\" opens web calls to port 443 only; this call reaches port 2083")}
+	not allowed(fetch, {public: object.remove(host_bound(name), ["port"])})
 }
 
 test_served_token_for_another_host_opens_nothing if {
