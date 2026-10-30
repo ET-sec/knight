@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from knight import approval, authorize, confine, daemons, doh, gate, images, lab, passkey, tools
+from knight import anchor as anchor_file
 from knight import opa as installed_opa
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
@@ -53,6 +54,7 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (LANES, "image scans", "image_scans"),
     (LANES, "lab", "lab_health"),
     (MACHINE, "state", "state_dir"),
+    (MACHINE, "anchor", "anchor"),
     (MACHINE, "disk encryption", "disk_encryption"),
     (MACHINE, "passkeys", "passkeys"),
     (MACHINE, "vm neighbours", "vm_neighbours"),
@@ -294,6 +296,22 @@ def state_dir() -> Check:
     if loose:
         return Check("state", FAIL, f"readable by others: {', '.join(loose)}; run chmod go-rwx on each")
     return Check("state", OK, f"{home} is owner-only")
+
+
+def anchor() -> Check:
+    """The root-owned anchor (src/knight/anchor.py): none, sound, or refused with the reason.
+
+    No command in this version requires an anchor, so none installed reads ok.
+    """
+    path = anchor_file.anchor_path()
+    try:
+        found = anchor_file.load()
+    except anchor_file.AnchorError as exc:
+        return Check("anchor", FAIL, str(exc))
+    if found is None:
+        return Check("anchor", OK, f"no anchor at {path}; no command in this version of Knight requires one")
+    return Check("anchor", OK, f"{path} is root-owned: {len(found.operator_keys)} operator key(s), state {found.state}, "
+                               f"{len(found.approvers)} approver(s), admin {'true' if found.admin else 'false'}")
 
 
 # The macOS boot volume group: the system volume at / and the data volume at /System/Volumes/Data share one device

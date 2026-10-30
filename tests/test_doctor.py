@@ -443,7 +443,7 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 # --- Rows run by role, so a reverse engineering session checks only its own rows ----------------
 # Each test below failed before its fix.
 
-MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "disk_encryption", "passkeys", "vm_neighbours")
+MACHINE_ROWS = ("python", "opa", "gate_tests", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
@@ -510,7 +510,7 @@ def test_role_all_is_todays_output(monkeypatch, tmp_path):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
     assert names == ["python", "opa", "gate_tests", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
-                     "lab_health", "state_dir", "disk_encryption", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
+                     "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "vm_neighbours", "re_vm", "re_runtimes"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 

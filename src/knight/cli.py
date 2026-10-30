@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import secrets
 import signal
 import sys
@@ -32,7 +33,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, plan, profile, reconcile, records, report, run, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -40,6 +41,51 @@ from knight.verify import VerifyError
 def _keygen(args: argparse.Namespace) -> int:
     scope.generate_key(Path(args.private), Path(args.public))
     print(f"wrote {args.private} (keep it private) and {args.public}")
+    print(f"operator key fingerprint {anchor.fingerprint_file(Path(args.public))}; record it, so you can tell this key when the anchor names it")
+    return 0
+
+
+def _anchor_show(args: argparse.Namespace) -> int:
+    path = anchor.anchor_path()
+    found = anchor.load()
+    if found is None:
+        print(f"no anchor at {path}")
+        return 1
+    print(f"anchor {path}: version {anchor.VERSION}, root-owned")
+    print(f"  state              {found.state}")
+    print(f"  admin              {'true' if found.admin else 'false'}")
+    for key in found.operator_keys:
+        print(f"  operator key       {key}")
+    for a in found.approvers:
+        print(f"  approver           {t(a.name)}  credential ID {t(a.credential_id[:12])}  alg {a.alg}  "
+              f"{'synced' if a.synced else 'device-bound'}  attestation {t(a.attestation)}  key {a.key_sha256}")
+    for root in found.attestation_roots:
+        print(f"  attestation root   {root}")
+    for name, digest in sorted(found.pins.items()):
+        print(f"  pin                {t(name)}  {digest}")
+    if found.toolchain.opa is not None:
+        print(f"  opa                {found.toolchain.opa}")
+    for entry in found.toolchain.site_files:
+        print(f"  startup file       {t(entry)}")
+    return 0
+
+
+def _anchor_check(args: argparse.Namespace) -> int:
+    path = anchor.anchor_path()
+    found = anchor.load()
+    if found is None:
+        print(f"no anchor at {path}")
+        return 1
+    here = paths.home()
+    if os.path.realpath(found.state) != os.path.realpath(here):
+        print(f"state differs: the anchor at {path} pins {found.state}, and this machine's Knight home is {here}")
+        return 1
+    print(f"anchor {path} is root-owned, and the state folder it pins is this machine's Knight home, {here}")
+    return 0
+
+
+def _anchor_fingerprint(args: argparse.Namespace) -> int:
+    print(anchor.fingerprint_file(Path(args.pub)))
     return 0
 
 
@@ -1095,6 +1141,15 @@ def build_parser() -> argparse.ArgumentParser:
     sign.add_argument("--change-approvers", action="store_true", help="confirm that this scope adds or removes pinned passkey approvers")
     sign.set_defaults(func=_sign)
 
+    anchor_cmd = sub.add_parser("anchor", help=f"read the root-owned anchor, {anchor.REAL_PATH}, which Knight never writes")
+    anchor_sub = anchor_cmd.add_subparsers(dest="action", required=True)
+    anchor_sub.add_parser("show", help="print what the installed anchor pins; exit 1 when none is installed").set_defaults(func=_anchor_show)
+    anchor_sub.add_parser("check", help="compare the installed anchor with this machine: the state folder it pins and the Knight home; "
+                          "exit 1 on a difference or when none is installed").set_defaults(func=_anchor_check)
+    anchor_fp = anchor_sub.add_parser("fingerprint", help="print an operator public key's fingerprint, the form the anchor pins it in")
+    anchor_fp.add_argument("--pub", required=True, help="the operator's public key")
+    anchor_fp.set_defaults(func=_anchor_fingerprint)
+
     approver_cmd = sub.add_parser("approver", help="add or list the passkeys that sign an engagement's scope and approvals")
     approver_sub = approver_cmd.add_subparsers(dest="action", required=True)
     add = approver_sub.add_parser("add", help="enroll a passkey and sign the scope with it; optional in solo and team mode")
@@ -1396,7 +1451,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()
         return args.func(args)
-    except (scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
+    except (anchor.AnchorError, scope.ScopeError, approval.ApprovalError, lab.LabError, profile.ProfileError, run.RunError, parse.ParseError, audit.AuditError, graph.GraphError, findings.FindingError, plan.PlanError, decision.DecisionError, batch.BatchError, images.ImageError, passkey.PasskeyError, authorize.AuthorizationError, estimate.EstimateError, osint.OsintError, daemons.DaemonError, guard.GuardError, records.RecordError, verifier.VerifierError, VerifyError, reconcile.ReconcileError, report.ReportError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     finally:

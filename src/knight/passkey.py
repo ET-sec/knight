@@ -53,6 +53,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from cryptography.x509.oid import NameOID
 
+from knight import anchor
 from knight import mode as editions
 from knight import paths
 from knight.mode import MODES
@@ -567,16 +568,15 @@ ROOT_UID = 0
 
 
 def _admin_secure(path: Path) -> str | None:
-    """Why the administrator's file cannot be trusted, or None. On Windows ownership is not checked (documented)."""
+    """Why the administrator's file cannot be trusted, or None. On Windows ownership is not checked (documented).
+
+    It is the anchor's root check (`anchor.root_owned_problem`), with this module's ROOT_UID: a regular file, not a
+    link, and it and every folder above it by real path owned by root and writable by no group and no one else.
+    `settings` and `edition` both read the file only after it passes.
+    """
     if os.name == "nt":  # pragma: no cover - Windows runs are manual
         return None
-    for level in (path, path.parent):
-        st = level.stat()
-        if st.st_uid != ROOT_UID:
-            return f"{level} is not owned by root"
-        if st.st_mode & 0o022:
-            return f"{level} is writable by its group or by everyone"
-    return None
+    return anchor.root_owned_problem(path, owner=ROOT_UID)
 
 
 @dataclass(frozen=True)

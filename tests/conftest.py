@@ -58,6 +58,13 @@ HTTPS client itself asks for `real_https` and talks to a TLS server on this
 machine. Only the tests in tests/test_doh_live.py, run with
 KNIGHT_LIVE_DNS=1, reach the real client, each through its own skipif
 marker.
+
+No test reads this machine's root-owned anchor, /etc/knight/anchor.toml
+(src/knight/anchor.py): `_no_anchor` points `anchor.anchor_path` at a file
+that does not exist, so installing one on the machine changes no test. It
+also ends the anchor's root check, which walks every folder above the file,
+at pytest's base temporary folder, so a test's own folder can stand in for
+/etc/knight; tests/anchorfix.py writes such a stand-in.
 """
 
 import hashlib
@@ -70,7 +77,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, container, daemons, doh, guard, mode, opa, providers
+from knight import anchor, audit, container, daemons, doh, guard, mode, opa, providers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -124,6 +131,13 @@ def _unstubbed(module, name, what="a Docker daemon", hint="stub it, ask for idle
 @pytest.fixture(autouse=True)
 def _private_knight_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path_factory.mktemp("knight-home")))
+
+
+@pytest.fixture(autouse=True)
+def _no_anchor(tmp_path_factory, monkeypatch):
+    base = tmp_path_factory.getbasetemp()
+    monkeypatch.setattr(anchor, "anchor_path", lambda: base / "no-anchor" / "anchor.toml")
+    monkeypatch.setattr(anchor, "STOP_AT", base)
 
 
 @pytest.fixture(autouse=True)
