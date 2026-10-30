@@ -5,8 +5,11 @@ to the head the caller names or the current one, and every other reader it
 uses (`findings.collect`, `findings.lifecycle`, `records.vouched_records`,
 `records.vouched_osint`) stops at that same entry. A report is therefore
 pinned at its head: later scans and verdicts change nothing in it, and the
-same head, scope, notes and renderer give the same bytes. The report never
-reads the clock; every time it shows is a chain entry's.
+same head, scope, notes file, renderer, tool catalog risk classes and
+verifier criteria table give the same bytes. The last two come from the tree
+rather than the chain; docs/report.md, step 3, explains how lint names a
+change to either. The report never reads the clock; every time it shows is a
+chain entry's.
 
 Every line that states a fact ends with a claim marker, `<!--claim:cN-->`,
 and the evidence index at the end lists each claim: its kind, the chain

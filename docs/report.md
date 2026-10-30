@@ -4,7 +4,7 @@ Status: built for milestone M3 as `knight report render`, `lint` and `sign`, tes
 
 Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP), Zed Attack Proxy (ZAP), YAML Ain't Markup Language (YAML).
 
-Knight writes the findings report from the engagement's audit chain and the run records, OSINT records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file and renderer give the same bytes. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
+Knight writes the findings report from the engagement's audit chain and the run records, OSINT records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file, renderer, tool catalog risk classes and verifier criteria table give the same bytes. The last two come from the tree rather than the chain, and step 3 below explains how lint names a change to either. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
 
 ## The steps
 
