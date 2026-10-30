@@ -188,16 +188,23 @@ def test_a_hand_edited_value_fails_the_rerender(home, signed):
 
 def test_tester_prose_naming_an_unclaimed_host_fails(home, tmp_path, signed):
     lab()
+    (verified,) = [f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified"]
     notes = yaml.safe_load(NOTES.read_text())
-    notes["summary"] = "The application at juice-shop.lab.test was scanned, and so was the one at elsewhere.test."
+    # The claimed host is in the summary and the unclaimed one in a finding's why, so each sits on its own line.
+    notes["summary"] = "The application at juice-shop.lab.test was scanned with a passive baseline."
+    notes["findings"][verified["id"]]["why"] = "The same header is missing at elsewhere.test, which the tester saw by hand."
     mine = tmp_path / "notes.yaml"
     mine.write_text(yaml.safe_dump(notes))
     full, clean = models(signed, mine)
     r = report()
     kept = recorded(full, "full", r.render(full, "full"))
     problems = lint(kept, signed, mine)
-    # juice-shop.lab.test is a value some claim holds; elsewhere.test is not, so the prose adds a fact about a target.
-    assert [p for p in problems if "tester prose" in p] == [f"line {n}: tester prose names a host that no claim holds" for n in prose_lines(kept, "elsewhere")]
+    (claimed,) = prose_lines(kept, "juice-shop.lab.test was scanned")
+    (unclaimed,) = prose_lines(kept, "elsewhere.test")
+    # juice-shop.lab.test is a value some claim holds; elsewhere.test is not, so that prose adds a fact about a target.
+    assert not [p for p in problems if p.startswith(f"line {claimed}:")]
+    assert [p for p in problems if p.startswith(f"line {unclaimed}:")] == [f"line {unclaimed}: tester prose names a host that no claim holds"]
+    assert [p for p in problems if "tester prose" in p] == [f"line {unclaimed}: tester prose names a host that no claim holds"]
     # In the sanitized tier the claimed host became a handle, and prose may name no host at all.
     kept = recorded(clean, "sanitized", r.render(clean, "sanitized"))
     problems = lint(kept, signed, mine)
