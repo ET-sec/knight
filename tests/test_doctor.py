@@ -3,13 +3,16 @@ import os
 import re
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import gitrepo
+import plaintext
 import pytest
+import sealed
 from opabin import needs_opa
 
-from knight import approval, authorize, cli, doctor, gate, lab, opa
+from knight import approval, audit, authorize, cli, doctor, gate, keystore, lab, migrate, opa, records
 
 
 def proc(stdout="", returncode=0):
@@ -351,7 +354,7 @@ def test_run_all_includes_the_key_only_when_asked(monkeypatch, tmp_path):
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     names = [c.name for c in doctor.run_all()]
     # 10b: the resolver list and anchors every hostname call off the lab reads are checked too.
-    assert names[-1] == "re_runtimes" and "resolvers" in names
+    assert names[-1] == "evidence_sealed" and "resolvers" in names
     # GA-257: every row is in the table once, under one of the three groups, and the key row comes last in every role.
     assert len({name for _, _, name in doctor.ROWS}) == len(doctor.ROWS)
     assert {group for group, _, _ in doctor.ROWS} == {doctor.MACHINE, doctor.LANES, doctor.RE}
@@ -472,10 +475,10 @@ def test_doctor_reports_a_suffix_list_that_cannot_be_read(monkeypatch, tmp_path,
 MACHINE_ROWS = ("python", "opa", "gate_tests", "trust_pins", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours")
 LANES_ROWS = ("resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health")
 RE_ROWS = ("re_vm", "re_runtimes")
+EVIDENCE_ROWS = ("custody", "backups", "evidence_sealed")
 # Every machine row the role tests count is a stand-in, so the totals depend on the role logic and never on this host:
 # no opa on PATH, or an administrator file under /etc/knight, would otherwise change them.
-STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re",
-                  "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption"}
+STAND_IN_NAMES = {"python": "python", "opa": "opa", "gate_tests": "gate tests", "trust_pins": "trust", "passkeys": "passkeys", "internal_ranges": "internal ranges", "resolvers": "resolvers", "re_vm": "knight-re", "re_runtimes": "re runtimes", "vm_neighbours": "vm neighbours", "disk_encryption": "disk encryption", "custody": "custody", "backups": "backups", "evidence_sealed": "evidence"}
 
 
 def _raise(exc):
@@ -512,7 +515,7 @@ def test_role_re_skips_the_lanes_rows_and_exits_zero(no_daemon, capsys):
     out = capsys.readouterr().out
     for name in ("resolvers", "docker", "docker variables", "rootless runtime", "image scans", "lab"):
         assert status_of(out, name) == "not checked", (name, out)
-    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes"):
+    for name in ("python", "opa", "gate tests", "trust", "state", "disk encryption", "passkeys", "internal ranges", "vm neighbours", "knight-re", "re runtimes", "custody", "backups", "evidence"):
         assert status_of(out, name) == "ok", (name, out)
     assert "this session runs the re role" in out
     assert status_of(out, "anchor") == "warn"  # no anchor installed: knight run refuses every call (3B/7)
@@ -534,11 +537,10 @@ def test_role_lanes_skips_the_re_rows(no_daemon, capsys):
 
 def test_role_all_is_todays_output(monkeypatch, tmp_path):
     """`all`, the default, runs every row in today's order, the vm neighbours row after passkeys, and skips none."""
-    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS:
+    for name in MACHINE_ROWS + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""), raising=False)
     names = [c.name for c in doctor.run_all()]
-    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans",
-                     "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes"]
+    assert names == ["python", "opa", "gate_tests", "trust_pins", "resolvers", "docker", "docker_variables", "rootless", "image_scans", "lab_health", "state_dir", "anchor", "disk_encryption", "passkeys", "internal_ranges", "vm_neighbours", "re_vm", "re_runtimes", "custody", "backups", "evidence_sealed"]
     assert doctor.run_all(role="all") == doctor.run_all()
     assert doctor.run_all(tmp_path / "k", "all")[-1].name == "signing key"
 
@@ -555,7 +557,7 @@ def test_a_skipped_row_prints_not_checked_and_is_counted(monkeypatch, capsys):
 @pytest.mark.parametrize("role", ["all", "lanes", "re"])
 def test_vm_neighbours_fails_in_every_role_when_both_vms_run(monkeypatch, role):
     # Only re_vm noticed Docker Desktop's VM beside knight-re, and a lanes session skips re_vm; both do not fit in memory.
-    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS:
+    for name in MACHINE_ROWS[:-1] + LANES_ROWS + RE_ROWS + EVIDENCE_ROWS:
         monkeypatch.setattr(doctor, name, lambda n=name: doctor.Check(n, doctor.OK, ""))
     monkeypatch.setattr(doctor.sys, "platform", "darwin")
     monkeypatch.setattr(doctor.shutil, "which", lambda name: "/bin/limactl")
@@ -606,7 +608,9 @@ def test_doctor_warns_without_disk_encryption(home, monkeypatch, platform, verdi
     assert phrase in row.detail and str(home) in row.detail, row
     assert "is not encrypted" not in row.detail, row
     if verdict is not True:
-        assert "plaintext at rest until slice 2.1" in row.detail and "encrypted disk" in row.detail, row
+        # Slice 2.1 seals evidence, so the row no longer says it waits for it; the chains, plans and reports stay plaintext.
+        assert "plaintext at rest" in row.detail and "encrypted disk" in row.detail, row
+        assert "slice 2.1" not in row.detail and "evidence under" not in row.detail, row
     # The row sits in the machine group, so every role runs it.
     for _, name, function in doctor.ROWS:
         if function != "disk_encryption":
@@ -713,3 +717,130 @@ def test_doctor_names_a_changed_pinned_file(monkeypatch, tmp_path):
     assert check.status == doctor.FAIL and "root-anchors.xml" in check.detail, check
     # The row runs in every role, beside the other machine rows.
     assert (doctor.MACHINE, "trust", "trust_pins") in doctor.ROWS
+
+
+# --- The evidence key's custody, the store's backups and the engagements not yet sealed ------------------
+# Each test below failed before its fix: doctor had no custody, backups or evidence row.
+
+SEALED_ENGAGEMENT = "eng-doctor-sealed"
+PLAIN_ENGAGEMENT = "eng-doctor-plain"
+
+
+@pytest.fixture
+def tmutil(tmp_path, monkeypatch):
+    """A Time Machine command line that logs what it was asked and answers from two files: the paths it excludes, and
+    the local snapshot dates. Nothing reaches the real one."""
+    state = tmp_path / "tmutil"
+    state.mkdir()
+    (state / "excluded").write_text("")
+    (state / "snapshots").write_text("")
+    fake = state / "tmutil"
+    fake.write_text(f"""#!/bin/sh
+printf '%s\\n' "$*" >> '{state}/log'
+case "$1" in
+  isexcluded) if grep -qxF "$2" '{state}/excluded'; then printf '[Excluded]    %s\\n' "$2"; else printf '[Included]    %s\\n' "$2"; fi ;;
+  listlocalsnapshotdates) printf 'Snapshot dates for all disks:\\n'; cat '{state}/snapshots' ;;
+  *) exit 64 ;;
+esac
+""")
+    fake.chmod(0o755)
+    monkeypatch.setattr(migrate, "TMUTIL", str(fake))
+    return state
+
+
+def _plain_call(engagement):
+    """A call recorded before Knight sealed evidence: its output and run record in plaintext, then its chain entry."""
+    plaintext.call(engagement, "r1", "nmap", "juice-shop.lab.test", b"<nmaprun/>", inputs={"port_profile": "top100"})
+
+
+def _snapshot(moment):
+    """A local snapshot date as tmutil prints it: local time, to the second."""
+    return moment.astimezone().strftime("%Y-%m-%d-%H%M%S")
+
+
+def test_doctor_names_the_kek_backend(home, real_configured, monkeypatch):
+    """Slice 2.1, exit criterion: doctor names the custody kind evidence keys are kept under, warns on file custody, whose
+    key encryption key sits beside the store, and fails on a kind this version does not have."""
+    row = doctor.custody()
+    assert row.name == "custody" and row.status == doctor.OK and row.detail.startswith("passphrase"), row
+    assert "Argon2id" in row.detail, row
+    home.mkdir()
+    settings = home / "knight.toml"
+    settings.write_text('[evidence]\ncustody = "file"\n')
+    row = doctor.custody()
+    assert row.status == doctor.WARN and row.detail.startswith("file"), row
+    assert str(keystore.FileCustody.path()) in row.detail and "refused for a letter mode scope" in row.detail, row
+    settings.write_text('[evidence]\ncustody = "keychain"\n')
+    row = doctor.custody()
+    assert row.status == doctor.FAIL and "'keychain'" in row.detail, row
+    # Passphrase named, but an engagement's key was made under file custody: its key encryption key is on this disk.
+    settings.write_text('[evidence]\ncustody = "passphrase"\n')
+    keystore.create(SEALED_ENGAGEMENT, keystore.FileCustody(), scope={})
+    row = doctor.custody()
+    assert row.status == doctor.WARN and row.detail.startswith("passphrase") and SEALED_ENGAGEMENT in row.detail, row
+    # The row sits in the machine group, so every role runs it.
+    for _, name, function in doctor.ROWS:
+        if function != "custody":
+            monkeypatch.setattr(doctor, function, lambda n=name: doctor.Check(n, doctor.OK, ""))
+    for role in doctor.ROLES:
+        rows = {c.name: c for c in doctor.run_all(role=role)}
+        assert rows["custody"].status == doctor.WARN, (role, rows)
+
+
+def test_doctor_warns_when_the_store_is_backed_up(home, tmutil, monkeypatch):
+    """Slice 2.1 (probe P11: the state row read ok on a home Time Machine copies). The sealed store and the key
+    encryption key of file custody are read with tmutil isexcluded; doctor excludes nothing itself."""
+    row = doctor.backups()
+    assert row.name == "backups" and row.status == doctor.OK and "no sealed store" in row.detail, row
+    sealed.key(SEALED_ENGAGEMENT)
+    store, kek = records.engagement_dir(SEALED_ENGAGEMENT).parent, keystore.FileCustody.path()
+    row = doctor.backups()
+    assert row.status == doctor.WARN and "Time Machine" in row.detail, row
+    assert f"tmutil addexclusion {store}" in row.detail and f"tmutil addexclusion {kek}" in row.detail, row
+    (tmutil / "excluded").write_text(f"{store}\n")
+    row = doctor.backups()
+    assert row.status == doctor.WARN and str(kek) in row.detail and f"addexclusion {store}" not in row.detail, row
+    # An engagement sealed from its first call has no plaintext a snapshot could hold.
+    (tmutil / "excluded").write_text(f"{store}\n{kek}\n")
+    (tmutil / "snapshots").write_text(_snapshot(datetime.now(UTC) - timedelta(hours=1)) + "\n")
+    row = doctor.backups()
+    assert row.status == doctor.OK and str(store) in row.detail, row
+    assert "addexclusion" not in (tmutil / "log").read_text()
+    # Off macOS there is no Time Machine, and other backups cannot be told.
+    monkeypatch.setattr(migrate, "TMUTIL", None)
+    row = doctor.backups()
+    assert row.status == doctor.WARN and "cannot tell" in row.detail and str(store) in row.detail, row
+
+
+def test_doctor_warns_on_a_snapshot_older_than_the_migration(home, tmutil):
+    """Slice 2.1: a local snapshot taken before an engagement was migrated holds the plaintext the migration replaced."""
+    _plain_call(PLAIN_ENGAGEMENT)
+    migrate.migrate(PLAIN_ENGAGEMENT, keystore.FileCustody(), scope={})
+    store, kek = records.engagement_dir(PLAIN_ENGAGEMENT).parent, keystore.FileCustody.path()
+    (tmutil / "excluded").write_text(f"{store}\n{kek}\n")
+    moved = next(e for e in audit.read(PLAIN_ENGAGEMENT) if e["kind"] == records.MIGRATED)
+    when = datetime.strptime(moved["time"], "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    (tmutil / "snapshots").write_text(_snapshot(when + timedelta(hours=1)) + "\n")
+    assert doctor.backups().status == doctor.OK
+    older = _snapshot(when - timedelta(minutes=1))
+    (tmutil / "snapshots").write_text(f"{older}\n{_snapshot(when + timedelta(hours=1))}\n")
+    row = doctor.backups()
+    assert row.status == doctor.WARN and older in row.detail and PLAIN_ENGAGEMENT in row.detail, row
+
+
+def test_doctor_names_the_engagements_whose_evidence_is_not_sealed(home, tmutil):
+    """Slice 2.1: an engagement whose chain names records written before sealing is refused by runs and reads until it
+    is migrated, so doctor names each one with its command; a chain that does not verify is named too."""
+    row = doctor.evidence_sealed()
+    assert row.name == "evidence" and row.status == doctor.OK, row
+    _plain_call(PLAIN_ENGAGEMENT)
+    sealed.key(SEALED_ENGAGEMENT)
+    row = doctor.evidence_sealed()
+    assert row.status == doctor.WARN and f"knight evidence migrate {PLAIN_ENGAGEMENT}" in row.detail, row
+    assert SEALED_ENGAGEMENT not in row.detail, row
+    migrate.migrate(PLAIN_ENGAGEMENT, keystore.FileCustody(), scope={})
+    row = doctor.evidence_sealed()
+    assert row.status == doctor.OK and "2 engagements" in row.detail, row
+    audit.chain_path("eng-doctor-broken").write_text("not a chain\n")
+    row = doctor.evidence_sealed()
+    assert row.status == doctor.WARN and "eng-doctor-broken" in row.detail and "does not verify" in row.detail, row

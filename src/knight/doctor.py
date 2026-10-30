@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -24,11 +25,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from cryptography.exceptions import UnsupportedAlgorithm
 
 from knight import anchor as anchor_file, approval, authorize, confine, daemons, doh, gate, images, lab, passkey, ranges, scope, tools, trust
 from knight import opa as installed_opa
+from knight import audit, keystore, migrate, records
 from knight.gate import RULE_FILES, colon_refusal, repo_root
 
 OK, WARN, FAIL = "ok", "warn", "fail"
@@ -63,6 +66,9 @@ ROWS: tuple[tuple[str, str, str], ...] = (
     (MACHINE, "vm neighbours", "vm_neighbours"),
     (RE, "knight-re", "re_vm"),
     (RE, "re runtimes", "re_runtimes"),
+    (MACHINE, "custody", "custody"),
+    (MACHINE, "backups", "backups"),
+    (MACHINE, "evidence", "evidence_sealed"),
 )
 
 
@@ -409,13 +415,15 @@ def volume_encryption(path: Path) -> tuple[Path, bool | None]:
 
 
 def disk_encryption() -> Check:
-    """The volume holding Knight's home should be encrypted: evidence and run records are plaintext files until slice 2.1 (DATA-06).
+    """The volume holding Knight's home should be encrypted: evidence and run records are sealed, but the audit chains,
+    plans and reports are plaintext files, and so is the key encryption key of file custody (DATA-06).
 
     OK only when the volume is confirmed encrypted; otherwise WARN, never FAIL, since the files are the operator's own.
     """
     home = approval.default_ledger().parent
     mount, encrypted = volume_encryption(home)
-    plaintext = f"evidence under {home} is plaintext at rest until slice 2.1 encrypts it; keep KNIGHT_HOME on an encrypted disk"
+    plaintext = (f"the audit chains, plans and reports under {home} are plaintext at rest, and so is the key encryption "
+                 "key of file custody; keep KNIGHT_HOME on an encrypted disk")
     if encrypted is True:
         return Check("disk encryption", OK, f"{mount}, which holds {home}, is encrypted")
     if encrypted is False:
@@ -603,3 +611,152 @@ def run_all(key: Path | None = None, role: str = "all") -> list[Check]:
     if key is not None:
         checks.append(signing_key(key))
     return checks
+
+
+# --- The evidence key's custody, the store's backups, and the engagements not yet sealed -----------------
+
+
+def _chains() -> list[tuple[str, list[dict[str, Any]] | None, str]]:
+    """Every audit chain under the Knight home, by engagement: its verified entries, or None and why it cannot be read.
+
+    Each chain is read under its shared lock, as every reader does, and nothing is written.
+    """
+    folder = approval.default_ledger().parent / "audit"
+    names = sorted(p.name.removesuffix(".jsonl") for p in folder.glob("*.jsonl")) if folder.is_dir() else []
+    chains: list[tuple[str, list[dict[str, Any]] | None, str]] = []
+    for name in names:
+        try:
+            chains.append((name, audit.entries(name), ""))
+        except audit.AuditError as exc:
+            chains.append((name, None, str(exc)))
+    return chains
+
+
+def _key_custody(entries: list[dict[str, Any]]) -> str | None:
+    """The custody kind the chain's `evidence_key` entry names, or None when the engagement has no key."""
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == keystore.KEY and isinstance(data, dict):
+            return str(data.get("custody"))
+    return None
+
+
+def custody() -> Check:
+    """The custody kind evidence keys are kept under (KEY-01), as `[evidence] custody` in knight.toml names it.
+
+    Passphrase custody reads ok. File custody warns: its key encryption key sits on the same disk as the store, so it
+    suits tests, CI and scopes the operator owns, and keystore.create refuses it for a letter mode scope. No scope is
+    kept under the Knight home, so the row cannot name one; under passphrase custody it names each engagement whose
+    chain says its key was made under file custody. A kind this version does not have fails: no key could be made.
+    """
+    try:
+        kind = keystore.configured().kind
+    except keystore.KeystoreError as exc:
+        return Check("custody", FAIL, f"{exc}; no engagement can get an evidence key until it is fixed")
+    kek = keystore.FileCustody.path()
+    if kind == keystore.FileCustody.kind:
+        return Check("custody", WARN, f"file: evidence keys are wrapped under the key encryption key in {kek}, on the same "
+                                      "disk as the evidence; it suits tests, CI and scopes you own, and is refused for a "
+                                      "letter mode scope; set [evidence] custody = \"passphrase\" in knight.toml for client work")
+    passes, memory, lanes = keystore.ARGON2ID
+    detail = (f"{kind}: each engagement's evidence key is wrapped under your passphrase with Argon2id ({passes} passes, "
+              f"{memory // 1024} MiB, {lanes} lanes); read commands ask for it, runs never do")
+    on_file = sorted(name for name, entries, _ in _chains()
+                     if entries is not None and _key_custody(entries) == keystore.FileCustody.kind)
+    if on_file:
+        return Check("custody", WARN, f"{detail}; but the keys of {', '.join(on_file)} were made under file custody, and "
+                                      f"{kek} unwraps them from this disk")
+    return Check("custody", OK, detail)
+
+
+SNAPSHOT_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}")
+
+
+def _migrations() -> list[tuple[str, datetime]]:
+    """Each engagement whose chain records a migration, with the time of its `evidence_migrated` entry."""
+    found: list[tuple[str, datetime]] = []
+    for name, entries, _ in _chains():
+        for entry in entries or []:
+            if entry.get("kind") != records.MIGRATED:
+                continue
+            try:
+                found.append((name, datetime.strptime(str(entry.get("time")), "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)))
+            except ValueError:
+                pass
+            break
+    return found
+
+
+def _snapshots(tmutil: str) -> list[tuple[str, datetime]] | None:
+    """The local snapshots of /, by the date tmutil prints in local time; None when tmutil cannot list them."""
+    proc = _run([tmutil, "listlocalsnapshotdates", "/"])
+    if proc is None or proc.returncode != 0:
+        return None
+    dates = [line.strip() for line in proc.stdout.splitlines() if SNAPSHOT_DATE.fullmatch(line.strip())]
+    return [(date, datetime.strptime(date, "%Y-%m-%d-%H%M%S").astimezone()) for date in dates]
+
+
+def backups() -> Check:
+    """Whether Time Machine copies the sealed store or the key encryption key, and whether a local snapshot of the disk
+    predates a migration.
+
+    Close cannot reach a copy a backup made, so the store and the key encryption key of file custody are kept out of
+    Time Machine (`knight evidence migrate` excludes them). A local snapshot taken before an engagement was migrated
+    holds the plaintext the migration replaced. Read with `tmutil isexcluded` and `tmutil listlocalsnapshotdates /`;
+    doctor excludes nothing itself. Off macOS there is no Time Machine, and other backups cannot be told.
+    """
+    store, kek = records.engagements_dir(), keystore.FileCustody.path()
+    held = [path for path in (store, kek) if path.exists()]
+    moved = _migrations()
+    if not held and not moved:
+        return Check("backups", OK, f"no sealed store under {store.parent} yet")
+    tmutil = migrate.TMUTIL
+    if tmutil is None:
+        return Check("backups", WARN, f"cannot tell whether a backup copies {store}: Knight checks Time Machine on macOS "
+                                      "only; keep it and any key encryption key out of every backup, since close cannot "
+                                      "reach a copy")
+    problems: list[str] = []
+    for path in held:
+        proc = _run([tmutil, "isexcluded", str(path)])
+        said = proc.stdout if proc is not None and proc.returncode == 0 else ""
+        if "[Excluded]" in said:
+            continue
+        if "[Included]" in said:
+            problems.append(f"Time Machine copies {path}, and close cannot reach a copy; run: tmutil addexclusion {path}")
+        else:
+            problems.append(f"cannot tell whether Time Machine copies {path}")
+    if moved:
+        snapshots = _snapshots(tmutil)
+        if snapshots is None:
+            problems.append("cannot list the local snapshots of /, which may hold plaintext from before a migration")
+        else:
+            for name, when in moved:
+                older = [date for date, taken in snapshots if taken < when]
+                if older:
+                    problems.append(f"the local snapshots of / from {', '.join(older)} predate the migration of {name} "
+                                    "and hold the plaintext it replaced until macOS removes them")
+    if problems:
+        return Check("backups", WARN, "; ".join(problems))
+    snapshot_note = "; no local snapshot predates a migration" if moved else ""
+    return Check("backups", OK, f"Time Machine skips {', '.join(str(path) for path in held)}{snapshot_note}")
+
+
+def evidence_sealed() -> Check:
+    """Whether every engagement's records are sealed. An engagement whose chain names records written before sealing is
+    refused by runs and read commands until `knight evidence migrate` seals them; a chain that does not verify is named,
+    since nothing can be told about it."""
+    chains = _chains()
+    pending = [name for name, entries, _ in chains if entries is not None and records.unmigrated(entries)]
+    broken = [f"{name} ({why})" for name, entries, why in chains if entries is None]
+    problems: list[str] = []
+    if pending:
+        problems.append("records written before evidence was sealed stay plaintext, and runs and reads refuse them, until "
+                        "you run: " + "; ".join(f"knight evidence migrate {name}" for name in pending))
+    if broken:
+        problems.append(f"the audit chain of {', '.join(broken)} does not verify; run knight audit verify on it")
+    if problems:
+        return Check("evidence", WARN, "; ".join(problems))
+    if not chains:
+        return Check("evidence", OK, f"no engagement under {approval.default_ledger().parent} yet")
+    count = f"{len(chains)} engagement{'' if len(chains) == 1 else 's'}"
+    return Check("evidence", OK, f"every engagement's records are sealed ({count})")

@@ -150,6 +150,11 @@ def keys_dir(engagement: str) -> Path:
     return engagement_dir(engagement) / "keys"
 
 
+def engagements_dir() -> Path:
+    """The folder that holds every engagement's sealed store, which migrate keeps out of Time Machine and doctor checks."""
+    return home() / "engagements"
+
+
 # --- writers ----------------------------------------------------------------------
 
 
