@@ -8,7 +8,7 @@ Acronyms: Internet Protocol (IP), IP version 4 and 6 (IPv4, IPv6), Domain Name S
 
 A hostname can point at anyone's server, and a registry record says who holds an address block, not who agreed to a test. So a public address a call reaches, as a target or as the address a name resolves to, needs a proof the address's owner publishes. There are two:
 
-- **A record in the address's reverse DNS zone.** The same TXT value as the [DNS record](owner-dns-record.md), at `_<token>._knight-authorization.` under the address's reverse name, or under its /24 zone for IPv4 or /48 zone for IPv6, where one record covers every address in the zone. Whoever runs the reverse zone controls the address: the hosting provider for most cloud and shared addresses, the client for their own allocation.
+- **A record in the address's reverse DNS zone.** The same TXT value as the [DNS record](owner-dns-record.md), at `_<token>._knight-authorization.` under the address's reverse name, or under its /24<!--fact:reverse_zone_prefix_v4--> zone for IPv4 or /48<!--fact:reverse_zone_prefix_v6--> zone for IPv6, where one record covers every address in the zone. Whoever runs the reverse zone controls the address: the hosting provider for most cloud and shared addresses, the client for their own allocation.
 - **The scope's file served from the address.** For a host the scope lists under `well_known`, Knight connects to the address itself and asks for the [owner's file](owner-well-known-file.md), naming the host in TLS and in the Host header.
 
 ## How Knight verifies it

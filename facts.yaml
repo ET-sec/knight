@@ -68,6 +68,30 @@ facts:
     source: {python: src/knight/authorize.py, name: MIN_RESOLVERS}
     untagged:
       - 'at least (\d+) (?:DNS over HTTPS )?resolvers'
+  # The reverse DNS zone whose one record proves every address in it (OQ2, decision 0014 note of 2026-10-30)
+  reverse_zone_prefix_v4:
+    source: {python: src/knight/authorize.py, name: REVERSE_PARENT_V4}
+    untagged:
+      - '/(\d+) zone for IPv4'
+      - '/(\d+) \(IPv4\) or /\d+ \(IPv6\) zone'
+      - 'no wider than /(\d+) or /\d+'
+      - 'the /(\d+) zone, or under'
+  reverse_zone_prefix_v6:
+    source: {python: src/knight/authorize.py, name: REVERSE_PARENT_V6}
+    untagged:
+      - 'IPv4 or /(\d+) zone for IPv6'
+      - '\(IPv4\) or /(\d+) \(IPv6\) zone'
+      - 'no wider than /\d+ or /(\d+)'
+  # The widest range the administrator may list for internal mode (decision 0030 item 6)
+  admin_min_prefix:
+    source: {python: src/knight/ranges.py, name: ADMIN_MIN_PREFIX}
+    untagged:
+      - 'a /(\d+) or smaller'
+      - 'wider than a /(\d+)'
+      - 'within the /(\d+) limit'
+      - 'a /(\d+) to a /32'
+      - 'ranges, /(\d+) to /32'
+      - 'a /(\d+) keeps the list'
 
   # Target names off the lab, looked up by the harness over DNS over HTTPS (decision 0023)
   target_lookup_seconds:

@@ -49,6 +49,9 @@ To add a fact, give it a source in `facts.yaml`, add an `untagged` pattern narro
 | `attest_min_prefix_v4` | 16 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V4` |
 | `attest_min_prefix_v6` | 48 | `src/knight/authorize.py` `ATTEST_MIN_PREFIX_V6` |
 | `proof_min_resolvers` | 2 | `src/knight/authorize.py` `MIN_RESOLVERS` |
+| `reverse_zone_prefix_v4` | 24 | `src/knight/authorize.py` `REVERSE_PARENT_V4` |
+| `reverse_zone_prefix_v6` | 48 | `src/knight/authorize.py` `REVERSE_PARENT_V6` |
+| `admin_min_prefix` | 22 | `src/knight/ranges.py` `ADMIN_MIN_PREFIX` |
 | `target_lookup_seconds` | 60 | `src/knight/authorize.py` `RESOLVE_SECONDS` |
 | `cname_hop_limit` | 8 | `src/knight/doh.py` `MAX_ALIASES` |
 | `doh_request_deadline_seconds` | 20 | `src/knight/doh.py` `DEADLINE_SECONDS` |
