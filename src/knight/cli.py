@@ -397,6 +397,13 @@ def _approve(args: argparse.Namespace) -> int:
         raise scope.ScopeError(f"{args.scope} names no operator")
     if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(doc):
         raise approval.ApprovalError("this scope does not accept the key file alone; drop --no-passkey")
+    # On a host with an anchor and admin mode off, every approval needs a passkey (OQ7 (a)): refuse before anything is
+    # signed, as batch.sign does for a plan batch, so no approval the gate would refuse is written.
+    if passkey.approvals_need_passkey(passkey.settings()):
+        if not passkey.approvers(doc):
+            raise approval.ApprovalError("the scope lists no passkey approver, and on a host with an anchor every approval needs a passkey signature; add one with knight approver add")
+        if args.no_passkey:
+            raise approval.ApprovalError("on a host with an anchor every approval needs a passkey signature, so this approval needs one; drop --no-passkey")
     call = approval.load_json(Path(args.call), "call")
     listed = None if args.no_passkey else passkey.approvers(doc)
     signed = approval.sign(call, operator, Path(args.key), args.ttl, listed, _signer(args) if listed else None)

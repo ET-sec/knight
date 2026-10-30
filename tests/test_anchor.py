@@ -10,6 +10,7 @@ fixes, as its comment says.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tomllib
@@ -1398,6 +1399,37 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
             batch.sign(doc, verified, owner[1], owner[0], "r1", passkey_signer=None)
 
 
+@pytest.mark.parametrize("admin", [False, True])
+@pytest.mark.parametrize("listed", [False, True])
+def test_approve_call_refuses_a_key_file_only_approval_when_anchored(tmp_path, monkeypatch, owner_and_agent, laptop, admin, listed, capsys):
+    # knight approve --call on an anchored host with admin mode off wrote an approval the key file alone
+    # signed, one the gate then refuses, when the scope listed no approver or --no-passkey was given. It now refuses
+    # before signing anything, as batch.sign does for a plan batch. Admin mode waives that, and the key file signs.
+    owner, _ = owner_and_agent
+    entry = laptop.approver("laptop")
+    _anchor_passkeys(tmp_path, monkeypatch, owner[1], entry, admin=admin)
+    lab = _scope_doc(tmp_path, approval_signers=["webauthn", "ed25519"] if listed else ["ed25519"])
+    if listed:
+        scope.add_approver(lab, entry)
+        scope.sign(lab, owner[0], laptop.signer())
+    else:
+        scope.sign(lab, owner[0])
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps(CALL), encoding="utf-8")
+    out = tmp_path / "approval.json"
+    monkeypatch.setattr(cli, "_signer", lambda args: pytest.fail("approve asked for a passkey under --no-passkey"))
+    argv = ["approve", "--scope", str(lab), "--key", str(owner[0]), "--call", str(call), "--out", str(out), "--no-passkey"]
+    if admin:
+        assert cli.main(argv) == 0
+        assert "passkey" not in json.loads(out.read_text(encoding="utf-8"))
+        return
+    assert cli.main(argv) == 2
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert "on a host with an anchor every approval needs a passkey signature" in err
+    assert ("drop --no-passkey" if listed else "add one with knight approver add") in err
+
+
 @pytest.fixture
 def soft_cli(monkeypatch, laptop):
     """The command line's authenticator is the software one; the signer fails the test if it is asked."""
@@ -1583,7 +1615,6 @@ def test_a_lookup_under_admin_mode_says_so_in_its_start(tmp_path, monkeypatch, o
     # read, and osint.execute wrote its call_started with no anchor_admin, so a lookup knight run started under the
     # waiver did not say so in the chain. With admin mode off the entry keeps the shape it had.
     import base64
-    import json
 
     import fakebackend
     from knight import dispatch, osint
@@ -1615,7 +1646,6 @@ def test_knight_run_calls_with_no_anchor_records_nothing(tmp_path, monkeypatch, 
     # Failed before the fix: knight run --calls on a host with no anchor refused each call inside the pool,
     # where every refusal wrote a run record or a query and an infra_fatal entry in the chain. The run now asks the
     # anchor once before any call, so nothing is written, as for a single knight run --call.
-    import json
 
     owner, _ = owner_and_agent
     lab = _owner_scope(tmp_path, owner)
@@ -1726,7 +1756,6 @@ def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, own
     # signs nothing, the scope it signed earlier no longer verifies, the owner's key in a fresh home and a ledger of
     # the agent's own are refused, and only the owner's own call in the pinned home goes ahead. Failed before 3B/7 at
     # its first step: with no anchor installed, knight run took the call.
-    import json
 
     owner, agent = owner_and_agent
     mine = _owner_scope(tmp_path, owner)
