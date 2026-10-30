@@ -616,6 +616,51 @@ def test_anchor_init_refuses_one_credential_id_with_two_keys(tmp_path, capsys, t
     assert "different" in err and "sudo" not in out
 
 
+def _key_hash(entry):
+    return hashlib.sha256(passkey.unb64url(entry["public_key"], "public key")).hexdigest()
+
+
+def test_anchor_init_shows_each_passkeys_whole_key_hash(tmp_path, capsys, terminal):
+    # Failed before the fix: the table showed fields copied from the scope and never the key it would pin.
+    from softauth import SoftAuthenticator
+
+    pub = _keys(tmp_path)
+    scope_path, listed = _scope_with(tmp_path, SoftAuthenticator())
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(scope_path)]) == 0
+    table = capsys.readouterr().out.split("/usr/bin/sudo /bin/sh", 1)[0]
+    assert f"key sha256 {_key_hash(listed[0])}" in table
+
+
+def test_anchor_init_refuses_a_new_key_for_a_credential_id_the_anchor_pins(tmp_path, monkeypatch, capsys, terminal):
+    # Failed before the fix. A credential ID is public and the scope is the operator's file, so a process
+    # running as the operator could put its own key under the owner's passkey ID, and a re-init pinned it.
+    from softauth import SoftAuthenticator
+
+    pub = _keys(tmp_path)
+    owner, clone = SoftAuthenticator(), SoftAuthenticator()
+    clone.credential_id = owner.credential_id
+    mine, (entry,) = _scope_with(tmp_path, owner, name="mine.yaml")
+    _anchor_passkeys(tmp_path, monkeypatch, pub, entry)
+    swapped, _ = _scope_with(tmp_path, clone, name="swapped.yaml")
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(swapped)]) == 2
+    out, err = capsys.readouterr()
+    assert "the installed anchor pins credential ID" in err and _key_hash(entry) in err and "sudo" not in out
+    # The key the anchor already pins passes, so the owner can still install again.
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(mine)]) == 0
+    capsys.readouterr()
+
+
+def test_anchor_init_with_an_unsafe_anchor_says_it_compared_no_passkey(tmp_path, monkeypatch, capsys, terminal):
+    from softauth import SoftAuthenticator
+
+    pub = _keys(tmp_path)
+    scope_path, _ = _scope_with(tmp_path, SoftAuthenticator())
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home())).chmod(0o666)
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(scope_path)]) == 0
+    err = capsys.readouterr().err
+    assert "warning: the installed anchor could not be read" in err and "writable by its group or by everyone" in err
+
+
 def test_anchor_init_never_loads_the_private_key(tmp_path, capsys, monkeypatch, terminal):
     pub = _keys(tmp_path)
     monkeypatch.setattr(scope, "_private_key", lambda path: pytest.fail(f"anchor init loaded a private key, {path}"))
@@ -1278,6 +1323,19 @@ def test_approver_add_on_an_anchored_host_stops_before_signing(tmp_path, monkeyp
     assert [a["name"] for a in scope.load(lab)["approvers"]] == ["laptop"]
     assert scope.signature_path(lab).read_text(encoding="ascii") == sig
     assert passkey.pinned("lab-001") is None
+
+
+def test_approver_add_and_list_print_the_new_passkeys_key_hash(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys):
+    # Failed before the fix: the owner had no value to hold the key hash in the anchor init table against.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    lab = _lab(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop"]) == 0, capsys.readouterr().err
+    (entry,) = scope.load(lab)["approvers"]
+    assert f"key sha256 {_key_hash(entry)}" in capsys.readouterr().out
+    assert cli.main(["approver", "list", str(lab)]) == 0
+    assert f"key sha256 {_key_hash(entry)}" in capsys.readouterr().out
 
 
 def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):

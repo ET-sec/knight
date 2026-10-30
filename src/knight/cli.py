@@ -96,11 +96,17 @@ def _at_a_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _key_sha256(public_key: Any) -> str:
+    """The SHA-256 of a passkey's public key, the value the anchor pins it by and the one approver add prints."""
+    return hashlib.sha256(passkey.unb64url(public_key, "approver public key")).hexdigest()
+
+
 def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str, Path]]:
     """Each passkey the scopes list, once, with its model identifier and the scope that names it first.
 
     The scopes are read and not verified: `knight approver add` on an anchored host leaves a new passkey in an
-    unsigned scope, and the owner checks each passkey by its name and credential ID in the table.
+    unsigned scope, and the owner checks each passkey by its name, credential ID and key hash in the table, against
+    what approver add printed.
     """
     found: dict[str, tuple[anchor.Approver, str, Path]] = {}
     for where in paths_given:
@@ -111,7 +117,7 @@ def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str
             fields = {
                 "credential_id": entry.get("credential_id"),
                 "name": entry.get("name"),
-                "key_sha256": hashlib.sha256(passkey.unb64url(entry.get("public_key"), "approver public key")).hexdigest(),
+                "key_sha256": _key_sha256(entry.get("public_key")),
                 "alg": entry.get("alg"),
                 "synced": entry.get("synced"),
                 "attestation": attestation.get("format") if isinstance(attestation, dict) else None,
@@ -123,6 +129,29 @@ def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str
                                          "keys or fields; one passkey has one key, so check which scope was changed")
             found.setdefault(one.credential_id, (one, str(entry.get("aaguid") or "unknown"), where))
     return list(found.values())
+
+
+def _held_to_the_installed_anchor(listed: list[tuple[anchor.Approver, str, Path]]) -> None:
+    """Refuse a passkey whose credential ID the installed anchor pins with another key.
+
+    A credential ID is public and the scopes are the operator's files, so a key put under the owner's passkey ID
+    there would otherwise be pinned by the next install. An anchor that cannot be read is said so on standard error,
+    and the init goes on, since printing a replacement is how an unsafe anchor gets fixed.
+    """
+    try:
+        installed = anchor.load()
+    except anchor.AnchorError as exc:
+        print(f"warning: the installed anchor could not be read ({t(exc)}), so no passkey was compared with the key it pins", file=sys.stderr)
+        return
+    if installed is None:
+        return
+    pinned = {a.credential_id: a.key_sha256 for a in installed.approvers}
+    for a, _, where in listed:
+        held = pinned.get(a.credential_id)
+        if held is not None and held != a.key_sha256:
+            raise anchor.AnchorError(
+                f"the installed anchor pins credential ID {a.credential_id[:12]} with key sha256 {held}, and {where} gives it "
+                f"key sha256 {a.key_sha256}; one passkey has one key, so check who changed that scope before installing anything")
 
 
 def _anchor_init(args: argparse.Namespace) -> int:
@@ -137,6 +166,7 @@ def _anchor_init(args: argparse.Namespace) -> int:
     if args.also_key:
         keys.append((anchor.fingerprint_file(Path(args.also_key)), args.also_key))
     listed = _scope_approvers([Path(s) for s in args.scope])
+    _held_to_the_installed_anchor(listed)
     # Read without the anchor, so a replacement can be printed while the installed anchor is unsafe or pins another folder.
     state = Path(os.path.abspath(args.state if args.state else paths.named_home()))
     group = args.group or anchor.default_group()
@@ -156,10 +186,12 @@ def _anchor_init(args: argparse.Namespace) -> int:
     for a, model, where in listed:
         lines.append(f"  approver           {t(a.name)}  credential ID {t(a.credential_id[:12])}  model {t(model)}  "
                      f"{'synced' if a.synced else 'device-bound'}  attestation {t(a.attestation)}  from {t(where)}")
+        lines.append(f"                     key sha256 {a.key_sha256}")
     if not listed:
         lines.append("  approvers          none; name a scope that lists your passkeys with --scope to pin them")
     lines.append("Check the key fingerprint against the one knight scope keygen printed when you made the key, and each passkey's")
-    lines.append("name and credential ID against your own. Then paste the command below into your own terminal; sudo asks for your password once.")
+    lines.append("name, credential ID and key sha256 against what knight approver add printed when you added it. Then paste the")
+    lines.append("command below into your own terminal; sudo asks for your password once.")
     if args.admin:
         lines.append("To turn admin mode off later, run knight anchor init again without --admin and install what it prints.")
     print("\n".join(mark + line for line in lines))
@@ -216,7 +248,8 @@ def _approver_add(args: argparse.Namespace) -> int:
     # Whoever answered the page first created this passkey, so the person checks it is theirs before it is pinned.
     print(
         f"new passkey: model {entry.get('aaguid')}, {'synced' if entry['synced'] else 'device-bound'}, "
-        f"attestation {t(entry['attestation']['format'])}, credential ID {entry['credential_id'][:12]}"
+        f"attestation {t(entry['attestation']['format'])}, credential ID {entry['credential_id'][:12]}, "
+        f"key sha256 {_key_sha256(entry['public_key'])}; record the key sha256, so you can tell this passkey when the anchor names it"
     )
     if entry["synced"] and device_bound:
         why = "you asked for --device-bound" if args.device_bound else f"{current.mode} mode takes device-bound passkeys only"
@@ -262,7 +295,11 @@ def _approver_list(args: argparse.Namespace) -> int:
     listed = passkey.approvers(doc)
     print(f"mode {passkey.settings().mode}; approval signers {', '.join(sorted(passkey.approval_signers(doc)))}; {'pinned' if pin is not None else 'not pinned yet'}")
     for a in listed:
-        print(f"  {t(str(a.get('name')))}  {'synced' if a.get('synced') else 'device-bound'}  alg {a.get('alg')}  {t(str(a.get('credential_id')))[:16]}")
+        try:
+            key = _key_sha256(a.get("public_key"))
+        except passkey.PasskeyError:
+            key = "unreadable"
+        print(f"  {t(str(a.get('name')))}  {'synced' if a.get('synced') else 'device-bound'}  alg {a.get('alg')}  {t(str(a.get('credential_id')))[:16]}  key sha256 {key}")
     if not listed:
         print("  no passkey approvers; the key file alone signs (knight approver add sets one up)")
     return 0
