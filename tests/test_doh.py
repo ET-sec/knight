@@ -133,12 +133,13 @@ def test_a_sha1_signed_zone_is_marked_legacy(algorithm, where):
     assert v.txt(REC) == doh.Answer(True, ["x"], "validated", legacy=True)
 
 
-def ds_hierarchy(where: str, digests: tuple[str, ...]) -> f.Hierarchy:
-    """Root, `test.` and `example.test.`, all signed with Ed25519, the zone `where` names held by DS records of `digests`."""
+def ds_hierarchy(where: str, digests: tuple[str, ...], unserved: tuple[str, ...] = ()) -> f.Hierarchy:
+    """Root, `test.` and `example.test.`, all signed with Ed25519, the zone `where` names held by DS records of `digests`,
+    beside DS records of `unserved` for a key the zone does not serve."""
     h = f.Hierarchy()
     root = h.add(f.Zone("."))
-    tld = h.add(f.Zone("test.", ds_digests=digests) if where == "tld" else f.Zone("test."))
-    owner = h.add(f.Zone("example.test.", ds_digests=digests) if where == "owner" else f.Zone("example.test."))
+    tld = h.add(f.Zone("test.", ds_digests=digests, unserved_ds_digests=unserved) if where == "tld" else f.Zone("test."))
+    owner = h.add(f.Zone("example.test.", ds_digests=digests, unserved_ds_digests=unserved) if where == "owner" else f.Zone("example.test."))
     root.delegate(tld)
     tld.delegate(owner)
     owner.add(REC.to_text(), "TXT", '"x"')
@@ -158,6 +159,14 @@ def test_a_sha1_ds_digest_beside_a_sha256_one_leaves_the_answer_unmarked(where):
     # Pins the other side: the key also matches a SHA-256 digest, so no link of the chain rests on SHA-1 alone.
     v, _ = validator(ds_hierarchy(where, ("SHA1", "SHA256")))
     assert v.txt(REC) == doh.Answer(True, ["x"], "validated")
+
+
+@pytest.mark.parametrize("where", ["owner", "tld"])
+def test_a_sha256_ds_digest_of_a_key_the_zone_does_not_serve_leaves_the_link_on_sha1(where):
+    # mid-rollover the parent publishes a SHA-1 digest of the live key and a SHA-256 digest of a retired
+    # one. A stronger digest is published, but no live key matches it, so the link rests on SHA-1 alone.
+    v, _ = validator(ds_hierarchy(where, ("SHA1",), unserved=("SHA256",)))
+    assert v.txt(REC) == doh.Answer(True, ["x"], "validated", legacy=True)
 
 
 def test_a_sha1_zone_off_the_chain_leaves_the_answer_unmarked():

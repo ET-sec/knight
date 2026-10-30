@@ -1792,6 +1792,14 @@ def test_a_zone_its_parent_holds_only_by_a_sha1_digest_is_validated_legacy():
     assert (proof["dnssec"], proof["strength"]) == ("validated", "validated_legacy")
 
 
+def test_a_sha256_digest_of_a_key_the_zone_does_not_serve_leaves_the_proof_validated_legacy():
+    # The parent's SHA-256 record names a retired key, so only its SHA-1 record links the live one.
+    sc = letter(targets=(LEGACY,))
+    world = World({rec(LEGACY): [value(sc)]}, extra_zones=[f.Zone(f"{LEGACY}.", ds_digests=("SHA1",), unserved_ds_digests=("SHA256",))])
+    proof = world.prover().proof(sc, LEGACY)
+    assert (proof["dnssec"], proof["strength"]) == ("validated", "validated_legacy")
+
+
 def test_resolvers_that_disagree_about_sha1_on_the_chain_refuse(monkeypatch):
     # One resolver that strips the SHA-1 signatures from a zone signed with two algorithms reports it
     # validated with no SHA-1 on the chain. Taking the first answer would let it lift validated_legacy to validated.

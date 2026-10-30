@@ -57,10 +57,12 @@ def N(text: str) -> dns.name.Name:
 
 
 class Zone:
-    def __init__(self, origin: str, signed: bool = True, algorithm: int = dns.dnssec.Algorithm.ED25519, nsec3: bool = False, opt_out: bool = False, iterations: int = 1, nsec3_algorithm: int = 1, ds_digests: tuple[str, ...] = ("SHA256",)) -> None:
+    def __init__(self, origin: str, signed: bool = True, algorithm: int = dns.dnssec.Algorithm.ED25519, nsec3: bool = False, opt_out: bool = False, iterations: int = 1, nsec3_algorithm: int = 1, ds_digests: tuple[str, ...] = ("SHA256",), unserved_ds_digests: tuple[str, ...] = ()) -> None:
         self.origin = N(origin)
         # The digests of the DS records the parent publishes for this zone's key signing key, one record each.
         self.ds_digests = ds_digests
+        # The digests the parent also publishes for a key signing key this zone does not serve, as mid-rollover.
+        self.unserved_ds_digests = unserved_ds_digests
         self.iterations = iterations
         self.nsec3_algorithm = nsec3_algorithm
         self.signed = signed
@@ -101,6 +103,9 @@ class Zone:
         if child.signed and ds:
             # validating=True: dnspython refuses to make a SHA-1 digest, though RFC 8624 lets a validator check one.
             rds = [dns.dnssec.make_ds(child.origin, child.ksk_rd, d, validating=True) for d in child.ds_digests]
+            if child.unserved_ds_digests:
+                retired = dns.dnssec.make_dnskey(_key(f"retired.{child.origin}", child.algorithm, 257).public_key(), child.algorithm, flags=257)
+                rds += [dns.dnssec.make_ds(child.origin, retired, d, validating=True) for d in child.unserved_ds_digests]
             self.records[(child.origin, dns.rdatatype.DS)] = dns.rrset.from_rdata_list(child.origin, TTL, rds)
 
     def names(self) -> set[dns.name.Name]:
