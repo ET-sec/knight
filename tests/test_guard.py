@@ -593,7 +593,7 @@ def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut():
     tool = f"knight-test-until-tool-{eng}"
 
     def reach():
-        return livelab.docker("exec", tool, "wget", "-q", "-T", "5", "-O", "/dev/null", f"http://{address}:3000/").returncode
+        return livelab.docker("exec", tool, "wget", "-q", "-T", "5", "-O", "/dev/null", f"http://{address}:3000/")
 
     try:
         held = livelab.docker(
@@ -601,12 +601,17 @@ def test_real_guard_cuts_its_tool_off_at_its_deadline_and_stays_cut():
             "--read-only", "--entrypoint", "sleep", guard.image_tag(), "300",
         )
         assert held.returncode == 0, held.stderr
-        assert reach() == 0
+        assert reach().returncode == 0
         while datetime.now(UTC) < until + timedelta(seconds=10):
             time.sleep(1)
         # The guard ran its drop and exited, and --rm took it away; the tool kept the namespace it shared.
         assert livelab.ps("-q", "--filter", f"name=^{name}$") == []
-        assert reach() != 0
+        # The tool must still run, so the failure below is the drop and never a container that is gone.
+        assert livelab.ps("-q", "--filter", f"name=^{tool}$") != []
+        cut = reach()
+        # busybox wget says its connection timed out; a docker error such as "No such container" would mean the
+        # exec never reached the tool's namespace.
+        assert cut.returncode != 0 and "timed out" in cut.stderr and "No such container" not in cut.stderr, (cut.returncode, cut.stderr)
     finally:
         livelab.docker("rm", "-f", tool)
         with contextlib.suppress(guard.GuardError):
