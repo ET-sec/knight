@@ -48,3 +48,7 @@ The system design names nine failure classes (section 14.1) and says which reade
 - A run against a daemon that stays down, or a gate that stays down, refuses every call and keeps its credential until the operator stops it ([LIMITATIONS.md](../../LIMITATIONS.md)). Dispatch that stops itself on repeated infrastructure failures comes with slice 2.3.
 - A change to the gate's rules that changes the health question's answer fails `tests/test_gate.py`, and the pin is updated with the rules.
 - The parity fixtures gained `failure_class` on their refused, failed and halted entries.
+
+## Notes
+
+- Note, 2026-10-29: slice 1.7 writes `unknown_outcome`, so eight of the nine classes may be written. `knight reconcile` writes it on the `abandoned` outcome of a call whose process died after its commit and before its outcome (`src/knight/reconcile.py`); no run credential counts it, and the injection pause does not. `operator` is still written by no code path, and `infra_disruption` is reserved for a later slice.

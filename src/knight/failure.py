@@ -9,7 +9,7 @@ Every refusal and every failed or halted call this version writes carries one cl
 - `infra_transient`: a Docker daemon that does not answer, an `opa` that cannot answer even a fixed question, a
   resolver Knight could not reach, or an owner's proof it could not check.
 - `infra_fatal`: an image that cannot be built, a lookup Knight will not make, a call that raised out of its lane.
-- `infra_disruption`: reserved for slice 1.7 and later (a container disrupted after the commit point).
+- `infra_disruption`: reserved for a later slice (a container disrupted after the commit point).
 - `tool`: the tool's own exit, its timeout or its output cap, or a source that stopped answering.
 - `operator`: a pause or cancel by the operator.
 - `unknown_outcome`: a lost runner after the commit point; knight reconcile writes it on the `abandoned` outcome of a call
@@ -40,7 +40,7 @@ UNKNOWN_OUTCOME = "unknown_outcome"
 
 # The nine classes of system-design section 14.1, in its order.
 NAMES = (TARGET_CAUSED, DECOY, POLICY, INFRA_TRANSIENT, INFRA_FATAL, INFRA_DISRUPTION, TOOL, OPERATOR, UNKNOWN_OUTCOME)
-# Reserved: no code writes it until the slice that needs it (1.7 and later).
+# Reserved: no code writes it until the slice that needs it, a later one.
 RESERVED = (INFRA_DISRUPTION,)
 WRITTEN = tuple(name for name in NAMES if name not in RESERVED)
 # The classes a run credential may count, unless an uncounted mark says otherwise.
