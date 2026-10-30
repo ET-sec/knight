@@ -69,9 +69,9 @@ model's own host, address, path and parameter values and the target side
 values the chain holds up to the head (`_hidden`), longest first, case
 insensitive and in percent encoded form; a value outside the tester's prose
 then has each address and dotted host name left turned into a handle by its
-shape (`_shapes`). What Knight makes itself, finding
-ids, SHA-256 values, record file names and chain times, holds no target value
-and passes unchanged. Section 2 gives the scope's targets
+shape (`_shapes`). What Knight makes itself, SHA-256
+values, record file names and chain times, holds no target value and passes
+unchanged; each finding id becomes its keyed id (`keyed_id`). Section 2 gives the scope's targets
 and excluded entries as a count. The sanitized tier drops the scanner's
 evidence excerpts and attacks, the reproduce block and its criteria, the
 image digests, the scope entries, resolved addresses and open ports, the
@@ -971,7 +971,8 @@ def keyed_id(engagement: str, fid: str) -> str:
 
 def _own(text: str) -> bool:
     """True for text Knight makes itself and no target writes: a finding id, a SHA-256 or a record's file name. It holds no
-    host, address, path or parameter, so the token replacement leaves it whole and rule 7 does not search it."""
+    host, address, path or parameter, so the token replacement leaves it whole and rule 7 does not search it. A finding id
+    reaches it already keyed: sanitize makes each one its keyed id (`keyed_id`) before `_own` is reached."""
     return any(p.fullmatch(text) for p in (FINDING_ID, OWN_SHA256, OWN_RECORD))
 
 
