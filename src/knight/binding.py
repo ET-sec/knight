@@ -20,6 +20,11 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   `build:<folder>@<hash of every file in the folder>` (images.source_sha256)
   for one Knight builds, and the egress guard's the same way, read from the
   files with no build and no Docker daemon;
+- `resolver`: for a profile with no `resolve_argv` of its own, the scout
+  lane's nmap profile bytes and its image, named as `image` is, since a lab
+  name the call targets is looked up with that profile's list scan in that
+  image; None for a profile that resolves with its own. The harness reads the
+  resolver profile once (`resolver_read`) and runs the lookup from that read;
 - `isolation`: the isolation class the call runs under;
 - `network_mode`: the mode's kind and, for a one-port profile, the port its
   typed input names; never the address, which the gate approves later;
@@ -66,6 +71,8 @@ CPUS = "1"
 MIB = 1024 * 1024
 # The egress guard's build folder (guard.image_tag).
 GUARD_FOLDER = "guard"
+# The profile whose list scan looks a lab name up for a profile with no resolve step of its own (run.resolver).
+RESOLVER = ("scout", "nmap")
 
 
 class BindingError(Exception):
@@ -95,6 +102,7 @@ def members(
     root: Path | None = None,
     read: tuple[profile.Profile, bytes] | None = None,
     catalog_raw: bytes | None = None,
+    resolver: tuple[profile.Profile, bytes] | None = None,
 ) -> dict[str, Any]:
     """The mapping `exec_sha256` hashes, for a call to this lane, tool and catalog profile with these inputs.
 
@@ -102,7 +110,8 @@ def members(
     the exact bytes it was parsed from, as the caller read them once (profile.read) to build the command line and
     the container from; the hash then covers that one read, and without it the file is read here. `catalog_raw` is
     the bytes of catalog/tools.yaml the caller read once (`read_catalog`) and hands the gate too; without it the
-    catalog is read here. Raises
+    catalog is read here. `resolver` is the resolver profile and its bytes as `resolver_read` returned them for this
+    profile; without it they are read here. Raises
     BindingError for a tool the catalog does not list, a profile file that cannot be read, or inputs the profile
     refuses.
     """
@@ -120,6 +129,11 @@ def members(
         port = prof.egress_port(inputs)
         image = _image(prof, root)
         guard_image = _build_ref(GUARD_FOLDER, root)
+        if "resolve_argv" in prof.data:
+            lookup = None
+        else:
+            lookup_prof, lookup_raw = resolver if resolver is not None else _read_resolver(root)
+            lookup = {"profile": lookup_raw.decode("utf-8"), "image": _image(lookup_prof, root)}
     except (profile.ProfileError, images.ImageError) as exc:
         raise BindingError(str(exc)) from exc
     return {
@@ -128,6 +142,7 @@ def members(
         "catalog": projection(tool, entry, catalog_profile),
         "image": image,
         "guard_image": guard_image,
+        "resolver": lookup,
         "isolation": ISOLATION,
         "network_mode": {"kind": NETWORK_MODE, "port": port},
         "limits": {
@@ -162,6 +177,22 @@ def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) ->
         "profile_never_auto": list((entry.get("profile_never_auto") or {}).get(catalog_profile) or []) if catalog_profile is not None else [],
         "egress_port": osint.get("egress_port") if isinstance(osint, dict) else None,
     }
+
+
+def resolver_read(prof: profile.Profile, root: Path | None = None) -> tuple[profile.Profile, bytes] | None:
+    """The profile that looks a lab name up for `prof` and the exact bytes it was parsed from, read once for one call's
+    hash and lookup alike; None when `prof` resolves with its own resolve step. Raises BindingError when it cannot be read."""
+    if "resolve_argv" in prof.data:
+        return None
+    try:
+        return _read_resolver(root)
+    except profile.ProfileError as exc:
+        raise BindingError(str(exc)) from exc
+
+
+def _read_resolver(root: Path | None) -> tuple[profile.Profile, bytes]:
+    lookup_prof, _, raw = profile.read(*RESOLVER, root)
+    return lookup_prof, raw
 
 
 def read_catalog(root: Path | None = None) -> bytes:

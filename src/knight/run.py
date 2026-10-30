@@ -525,7 +525,7 @@ def literal_refusal(call_target: str, target: str) -> tuple[str | None, bool]:
 
 def resolver(prof: profile.Profile) -> profile.Profile:
     """The profile whose list scan resolves names for this one: its own, or the scout lane's nmap."""
-    return prof if "resolve_argv" in prof.data else profile.load("scout", "nmap")
+    return prof if "resolve_argv" in prof.data else profile.load(*binding.RESOLVER)
 
 
 def resolve(
@@ -546,10 +546,12 @@ def resolve(
     budget: commit.Deadline | None = None,
     deadline: datetime | None = None,
     window_end: datetime | None = None,
+    lookup: profile.Profile | None = None,
 ) -> str:
     """Look a lab hostname up with a list scan, which sends nothing to the target, behind a guard open only to Docker's resolver.
 
-    A profile without its own resolve step resolves with the scout lane's nmap list scan. `image` is the
+    A profile without its own resolve step resolves with the scout lane's nmap list scan; `lookup` is that profile
+    as the caller read it once for the call's exec_sha256 (binding.resolver_read), and without it it is read here. `image` is the
     resolver's image when the caller already built or found it, `backend` the one the call runs on, and
     `guard_image` the guard image it made ready. The lookup's container and its guard carry the call's `lane`, so
     a lane stop kills them, and `stopped` is asked before the guard starts and once it is up, as for the tool.
@@ -569,7 +571,7 @@ def resolve(
     if network != lab.NETWORK:
         # On the egress network Docker's resolver forwards a lookup from the daemon's own namespace, past any guard.
         raise RunError(f"{target!r} is off the lab, and Knight looks names off the lab up only over DNS over HTTPS, never in a container")
-    prof = resolver(prof)
+    prof = lookup if lookup is not None else resolver(prof)
     name = name or (f"knight-{call_id}-{attempt}-resolve" if call_id is not None else f"knight-resolve-{secrets.token_hex(4)}")
     box = backend or container.backend()
     # execute() passes the image it built or found before any claim, so resolving never starts a build; without
@@ -739,14 +741,17 @@ def _execute(
     try:
         # Set before the dry run returns, so batch signing and knight approve --call read it, and before the gate.
         # The catalog is read once too: the hash covers these bytes, and the gate judges the call against them.
+        # So is the profile a lab name is looked up with when this one has no resolve step: the lookup runs that read.
         catalog_raw = binding.read_catalog()
-        bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw)
+        lookup_read = binding.resolver_read(prof)
+        bound = binding.members(call["lane"], call["tool"], call.get("profile"), inputs, read=(prof, raw), catalog_raw=catalog_raw, resolver=lookup_read)
         call["exec_sha256"] = binding.digest(bound)
     except binding.BindingError as exc:
         result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
         if not dry_run:
             result.record = write_record(result, {"plan": ref, "call_id": call_id})
         return result
+    lookup_prof = lookup_read[0] if lookup_read is not None else prof
     if egress_port is not None:
         call["egress_port"] = egress_port
     extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
@@ -919,16 +924,23 @@ def _execute(
         # A lab name is resolved by a list scan in the resolver's image (nmap's for a profile with no resolve
         # step of its own), and nmap is built from a folder too, so that image is ready here as well. A name
         # off the lab is looked up over DNS over HTTPS below and needs no image.
-        # Each image is checked against the one exec_sha256 bound: a build folder that changed since the hash was
-        # taken is refused before anything is built (images.ready), and a pinned image must be the string hashed.
+        # Each image is checked against the one exec_sha256 bound, the resolver's too: a build folder that changed
+        # since the hash was taken is refused before anything is built (images.ready), and a pinned image must be the
+        # string hashed.
         try:
             image = box.image(prof, call["engagement"], bound=bound["image"])
             if "build" not in prof.data and image != bound["image"]:
                 raise images.SourceMoved(f"the image {image!r} is not {bound['image']!r}, the one the call's exec_sha256 is bound to; nothing was run")
             resolve_image = None
             if network == lab.NETWORK and not gate.is_ip_literal(target):
-                lookup_prof = resolver(prof)
-                resolve_image = image if lookup_prof is prof else box.image(lookup_prof, call["engagement"])
+                if lookup_prof is prof:
+                    resolve_image = image
+                else:
+                    resolve_image = box.image(lookup_prof, call["engagement"], bound=bound["resolver"]["image"])
+                    if "build" not in lookup_prof.data and resolve_image != bound["resolver"]["image"]:
+                        raise images.SourceMoved(
+                            f"the resolver image {resolve_image!r} is not {bound['resolver']['image']!r}, the one the call's exec_sha256 is bound to; nothing was run"
+                        )
             guard_image = box.guard_image(call["engagement"], bound=bound["guard_image"])
         except daemons.DaemonError as exc:
             return refuse([str(exc)], failure.INFRA_TRANSIENT)
@@ -1053,6 +1065,7 @@ def _execute(
                 address = resolve(
                     prof, target, network, call["run_id"], call["engagement"], resolve_image, backend=box, lane=call["lane"], guard_image=guard_image,
                     stopped=stopped, name=lookup, call_id=call_id, attempt=attempt, budget=budget, deadline=hard, window_end=window_end,
+                    lookup=lookup_prof,
                 )
         except NotResolvedError as exc:
             # The lookup carries the call's lane, so a halt or a lane stop kills it in flight as it kills a tool, and a

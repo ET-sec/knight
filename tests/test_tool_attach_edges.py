@@ -11,9 +11,13 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
-from knight import approval, audit, cli, daemons, images, parse, profile, run, tools
-from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, only_docker, verified  # noqa: F401 - fixtures
+from knight import approval, audit, binding, cli, daemons, images, parse, profile, run, tools
+from knight.gate import repo_root
+from test_binding import read_from
+from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, moved_after_the_gate, only_docker, verified  # noqa: F401 - fixtures
 from test_tools import CRAWL, jsonl, page
+
+ROOT = repo_root()
 
 
 def scrapling_data():
@@ -413,6 +417,42 @@ def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_a
     result = run.execute(dict(CRAWL, target="172.18.0.2"), verified[0], verified[2])
     assert result.status == "done", result.reasons
     assert built == ["crawler"] and not any("-sL" in c for c in docker.calls)
+
+
+def test_a_resolver_folder_edited_after_the_hash_is_never_built_or_run(verified, home, docker, allow_all, monkeypatch):
+    # A crawl of a lab name is looked up in nmap's image, and nmap/ is part of the call's exec_sha256: a folder that
+    # moved after the hash is refused before the build, as the tool's own folder is.
+    moved_after_the_gate(monkeypatch, "nmap")
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "refused" and not result.gate_refused, result.reasons
+    assert result.failure_class == "policy"
+    assert "build folder nmap changed after the call's exec_sha256 was taken" in result.reasons[0]
+    assert docker.calls == [] and docker.guards == []
+
+
+def test_the_lookup_runs_the_resolver_profile_the_hash_covers(verified, home, docker, allow_all, tmp_path, monkeypatch):
+    # The scout lane's nmap profile is read once, before the hash: an edit to its resolve step after the gate is not
+    # what the lookup runs.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "nmap", "crawler"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    read_from(root, monkeypatch)
+    hashed = binding.exec_sha256("web", "scrapling", "fetch", CRAWL["inputs"])
+    nmap_yaml = root / "profiles" / "scout" / "nmap.yaml"
+    real_ask = run.gate.ask
+
+    def ask_then_edit(call, s, **k):
+        nmap_yaml.write_text(nmap_yaml.read_text(encoding="utf-8").replace("resolve_argv: [nmap, -sL, -n,", "resolve_argv: [nmap, -sL, -n, -v,"), encoding="utf-8")
+        return real_ask(call, s, **k)
+
+    monkeypatch.setattr(run.gate, "ask", ask_then_edit)
+    monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:x")
+    docker.stdout = jsonl(page())
+    result = run.execute(dict(CRAWL), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    assert result.call["exec_sha256"] == hashed
+    lookup = next(c for c in docker.calls if "-sL" in c)
+    assert "-v" not in lookup
 
 
 def test_a_halt_during_the_build_stops_the_tool_before_the_guard_starts(verified, home, docker, allow_all, monkeypatch):

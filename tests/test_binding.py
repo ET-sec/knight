@@ -66,7 +66,7 @@ def test_the_hash_is_canonical_json_with_a_format_member(root):
 
 def test_the_members_name_what_runs_and_never_the_address(root):
     members = binding.members("web", "zap", "baseline", {"port": 8080}, root=root)
-    assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "isolation", "network_mode", "limits", "capabilities"}
+    assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "resolver", "isolation", "network_mode", "limits", "capabilities"}
     assert members["network_mode"] == {"kind": "guarded", "port": 8080}
     assert members["image"].startswith("build:zap@") and HEX.fullmatch(members["image"].split("@", 1)[1])
     assert members["guard_image"].startswith("build:guard@")
@@ -76,6 +76,13 @@ def test_the_members_name_what_runs_and_never_the_address(root):
     assert set(members["catalog"]) == CATALOG_KEYS
     # A many-port profile opens the whole address, which the gate approves later and the hash never holds.
     assert binding.members("scout", "nmap", None, {}, root=root)["network_mode"] == {"kind": "guarded", "port": None}
+    # The resolver a lab name is looked up with: the scout lane's nmap profile and its image, for a profile with no
+    # resolve step of its own, and nothing for one that resolves with its own.
+    assert members["resolver"] == {
+        "profile": (root / "profiles" / "scout" / "nmap.yaml").read_bytes().decode("utf-8"),
+        "image": images.build_ref("nmap", images.source_sha256("nmap", root)),
+    }
+    assert binding.members("scout", "nmap", None, {}, root=root)["resolver"] is None
 
 
 # Every key of the catalog projection; each has a row in EDITS that moves the hash by editing it alone.
@@ -89,6 +96,10 @@ EDITS = {
     "capability": lambda root, mp: profile_key(root, "capabilities", "[NET_BIND_SERVICE]"),
     "image_build_file": lambda root, mp: append(root / "zap" / "Dockerfile", "# rebuilt\n"),
     "guard_image": lambda root, mp: append(root / "guard" / "guard.sh", "# rebuilt\n"),
+    # zap has no resolve step of its own: a lab name it targets is looked up with the scout lane's nmap list scan,
+    # in nmap's image, so both are part of what the call runs.
+    "resolver_profile_byte": lambda root, mp: append(root / "profiles" / "scout" / "nmap.yaml", "# a comment\n"),
+    "resolver_image_build_file": lambda root, mp: append(root / "nmap" / "Dockerfile", "# rebuilt\n"),
     "max_output_mb": lambda root, mp: mp.setattr(container, "MAX_OUTPUT", 32 * 1024 * 1024),
     "isolation_class": lambda root, mp: mp.setattr(binding, "ISOLATION", "gvisor"),
     "network_mode_kind": lambda root, mp: mp.setattr(binding, "NETWORK_MODE", "none"),
@@ -163,7 +174,7 @@ def test_each_input_gives_one_hash_of_its_own(root, tmp_path):
     hashes = {"start": zap(root)}
     for name, edit in MATRIX.items():
         copy = tmp_path / "edits" / name
-        for folder in ("catalog", "profiles", "guard", "zap"):
+        for folder in ("catalog", "profiles", "guard", "nmap", "zap"):
             shutil.copytree(root / folder, copy / folder)
         with pytest.MonkeyPatch.context() as mp:
             edit(copy, mp)
