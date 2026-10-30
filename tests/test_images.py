@@ -470,3 +470,164 @@ def test_a_scan_writes_the_record_under_the_image_id(tmp_path, monkeypatch):
     assert folder == "box"
     assert json.loads((_home() / "freshness" / f"{'a' * 64}.json").read_text()) == wrote == record | {"image": images.tag("box", tmp_path), "folder": "box"}
     assert saved and saved[0][-1] == IMAGE_ID and ["image", "inspect", "--format", "{{.Id}}", images.tag("box", tmp_path)] in seen
+
+
+# --- the bake path: a COPY only Dockerfile on knight-re ------------------------------------------------
+
+BASE = "alpine@sha256:" + "c" * 64
+RE_DAEMON = "unix:///x/knight-re/sock/docker.sock"
+
+
+def _bake_box(tmp_path, dockerfile=None):
+    """A folder with a pinned base, one script and a COPY only Dockerfile, unless `dockerfile` replaces it."""
+    folder = tmp_path / "box"
+    folder.mkdir(exist_ok=True)
+    (folder / "tool.sh").write_text("#!/bin/sh\nexec cat\n")
+    (folder / "Dockerfile").write_text(dockerfile if dockerfile is not None else (
+        f"# a bake: nothing runs and nothing is fetched\nFROM {BASE}\nCOPY tool.sh /usr/local/bin/tool\nUSER 65534\n"
+        'LABEL org.example.purpose="test"\nENTRYPOINT ["/usr/local/bin/tool"]\n'))
+    return folder
+
+
+def _re_daemon(monkeypatch, base_present=True, built_id=IMAGE_ID, onbuild="null"):
+    """knight-re's daemon, faked: it holds the base only when `base_present`, and the box image only once built."""
+    seen = []
+    built = []
+
+    def fake(cmd, **kw):
+        args = dockerargv.args(cmd)
+        seen.append(args)
+        assert kw.get("timeout"), f"docker {args} has no time limit"
+        assert kw.get("env", {}).get("DOCKER_CONFIG"), f"docker {args} ran without the empty DOCKER_CONFIG"
+        if args[:2] == ["image", "inspect"] and args[-1] == BASE:
+            if not base_present:
+                return subprocess.CompletedProcess(cmd, 1, "", f"Error: No such image: {BASE}\n")
+            return subprocess.CompletedProcess(cmd, 0, onbuild + "\n", "")
+        if args[:2] == ["image", "inspect"]:
+            if not built:
+                return subprocess.CompletedProcess(cmd, 1, "", "Error: No such image\n")
+            return subprocess.CompletedProcess(cmd, 0, (built_id if args[3] == "{{.Id}}" else built[0]) + "\n", "")
+        if args[0] == "build":
+            built.append(args[args.index("--label") + 1].removeprefix("knight.src="))
+            return subprocess.CompletedProcess(cmd, 0, built_id + "\n", "")
+        raise AssertionError(f"unexpected docker {args}")
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", fake)
+    return seen, daemons.Daemon("knight-re", RE_DAEMON)
+
+
+def test_a_bake_with_a_run_line_is_refused(tmp_path, monkeypatch):
+    _bake_box(tmp_path, f"FROM {BASE}\nRUN apk add curl\nCOPY tool.sh /tool\n")
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    with pytest.raises(images.ImageError, match=r"^cannot bake box: line 2, 'RUN apk add curl': RUN is refused; "):
+        images.bake("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+
+
+@pytest.mark.parametrize(("body", "line", "why"), [
+    (f"FROM {BASE}\nADD https://example.com/x /x\n", 2, "ADD is refused"),
+    ("FROM alpine:3.24\n", 1, "FROM must name its base as <name>@sha256:<64 hexadecimal characters>"),
+    ("FROM scratch\n", 1, "FROM must name its base"),
+    (f"FROM {BASE} AS x\n", 1, "FROM must name its base"),
+    (f"FROM --platform=linux/arm64 {BASE}\n", 1, "FROM must name its base"),
+    (f"FROM {BASE}\nFROM {BASE}\n", 2, "a bake has exactly one FROM"),
+    ("COPY tool.sh /tool\n", 1, "the first instruction must be FROM"),
+    (f"FROM {BASE}\nCOPY --from=x /bin/sh /sh\n", 2, "COPY takes no flag"),
+    (f"FROM {BASE}\nCOPY --chown=0:0 tool.sh /tool\n", 2, "COPY takes no flag"),
+    (f"FROM {BASE}\nCOPY ../x /x\n", 2, "a source must stay inside the folder"),
+    (f"FROM {BASE}\nCOPY /etc/passwd /x\n", 2, "a source must be a relative path"),
+    (f"FROM {BASE}\nCOPY missing.sh /x\n", 2, "missing.sh is not a file in the folder"),
+    (f"FROM {BASE}\nCOPY *.sh /x/\n", 2, "a source must be a plain file name"),
+    (f"FROM {BASE}\nCOPY https://example.com/x /x\n", 2, "a source must be a plain file name"),
+    (f"FROM {BASE}\nCOPY tool.sh\n", 2, "COPY needs a source and a destination"),
+    (f"# syntax=docker/dockerfile:1\nFROM {BASE}\n", 1, "parser directives are refused"),
+    (f"#  Syntax = docker/dockerfile:1\nFROM {BASE}\n", 1, "parser directives are refused"),
+    (f"# escape=`\nFROM {BASE}\n", 1, "parser directives are refused"),
+    (f"FROM {BASE}\nCOPY tool.sh \\\n  /tool\n", 2, "line continuations are refused"),
+    (f"FROM {BASE}\nCOPY <<EOF /x\nhi\nEOF\n", 2, "heredocs are refused"),
+    (f"FROM {BASE}\nENTRYPOINT /usr/local/bin/tool\n", 2, "ENTRYPOINT must be a JSON array of strings"),
+    (f"FROM {BASE}\nENTRYPOINT []\n", 2, "ENTRYPOINT must be a JSON array of strings"),
+    (f"FROM {BASE}\nLABEL knight.src=abc\n", 2, "the knight.src label is Knight's own"),
+    (f"FROM {BASE}\nUSER $UID\n", 2, "USER takes one user name or id"),
+    (f"FROM {BASE}\nENV A=b\n", 2, "ENV is refused"),
+    (f"FROM {BASE}\nARG X\n", 2, "ARG is refused"),
+    (f"FROM {BASE}\nonbuild RUN id\n", 2, "ONBUILD is refused"),
+    (f"FROM {BASE}\nCMD [\"x\"]\n", 2, "CMD is refused"),
+    (f"FROM {BASE}\nWORKDIR /x\n", 2, "WORKDIR is refused"),
+    ("# nothing here\n", None, "the Dockerfile has no FROM line"),
+])
+def test_a_bake_outside_the_copy_only_rules_is_refused_with_the_line(tmp_path, body, line, why):
+    folder = _bake_box(tmp_path, body)
+    refusal = images.bake_refusal(body, folder)
+    assert refusal is not None and why in refusal, refusal
+    if line is not None:
+        assert refusal.startswith(f"line {line}, {body.splitlines()[line - 1].strip()!r}: "), refusal
+
+
+def test_the_copy_only_rules_accept_the_bake_folder(tmp_path):
+    folder = _bake_box(tmp_path)
+    assert images.bake_refusal((folder / "Dockerfile").read_text(), folder) is None
+    (folder / "sub").mkdir()
+    (folder / "sub" / "conf").write_text("x\n")
+    assert images.bake_refusal(f"from {BASE}\n\ncopy tool.sh sub/conf ./Dockerfile /opt/\n", folder) is None
+
+
+def test_a_bake_source_that_is_a_folder_is_refused(tmp_path):
+    folder = _bake_box(tmp_path)
+    (folder / "sub").mkdir()
+    (folder / "sub" / "conf").write_text("x\n")
+    assert "sub is not a file in the folder" in images.bake_refusal(f"FROM {BASE}\nCOPY sub /opt/\n", folder)
+
+
+def test_a_bake_of_copy_only_builds(tmp_path, monkeypatch):
+    _bake_box(tmp_path)
+    seen, daemon = _re_daemon(monkeypatch)
+    full = images.source_sha256("box", tmp_path)
+    wanted = images.bake("box", tmp_path, daemon=daemon)
+    assert wanted == f"knight-box:{full[:16]}" == images.tag("box", tmp_path)
+    [build] = [a for a in seen if a[0] == "build"]
+    assert build == ["build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={full}", "-t", wanted, str(tmp_path / "box")]
+    assert ["image", "inspect", "--format", "{{json .Config.OnBuild}}", BASE] in seen
+    assert not [a for a in seen if "pull" in a]
+    assert images.image_id(wanted, daemon=daemon) == IMAGE_ID
+    # A second bake finds the image under its full hash and builds nothing.
+    seen.clear()
+    assert images.bake("box", tmp_path, daemon=daemon) == wanted
+    assert [a[0] for a in seen] == ["image"]
+
+
+def test_a_bake_on_a_base_with_onbuild_triggers_is_refused(tmp_path, monkeypatch):
+    # A base image's ONBUILD triggers run inside the child's build, so a base that carries one would bake a RUN or an ADD.
+    _bake_box(tmp_path)
+    seen, daemon = _re_daemon(monkeypatch, onbuild='["ADD https://example.com/x /x"]')
+    with pytest.raises(images.ImageError, match=rf"^cannot bake box: the base {BASE} carries ONBUILD triggers"):
+        images.bake("box", tmp_path, daemon=daemon)
+    assert not [a for a in seen if a[0] in ("build", "pull")]
+
+
+def test_a_plain_build_on_knight_re_still_refuses(tmp_path, monkeypatch):
+    _bake_box(tmp_path)
+    monkeypatch.setattr(images.subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
+    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused; .*images\.bake"):
+        images.ready("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+
+
+def test_a_bake_whose_base_is_not_on_the_daemon_fetches_nothing(tmp_path, monkeypatch):
+    _bake_box(tmp_path)
+    seen, daemon = _re_daemon(monkeypatch, base_present=False)
+    with pytest.raises(images.ImageError, match=rf"^cannot bake box: the base {BASE} is not on the knight-re daemon; it must already be there, since Knight fetches nothing"):
+        images.bake("box", tmp_path, daemon=daemon)
+    assert seen and not [a for a in seen if a[0] in ("build", "pull")]
+
+
+def test_a_bake_on_a_hung_daemon_is_an_image_error(tmp_path, monkeypatch):
+    _bake_box(tmp_path)
+
+    def hung(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+
+    monkeypatch.setattr(shutil, "which", lambda n: "/usr/bin/docker")
+    monkeypatch.setattr(images.subprocess, "run", hung)
+    with pytest.raises(images.ImageError, match=rf"took longer than {daemons.INSPECT_SECONDS} seconds") as caught:
+        images.bake("box", tmp_path, daemon=daemons.Daemon("knight-re", RE_DAEMON))
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)

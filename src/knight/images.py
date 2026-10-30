@@ -8,7 +8,9 @@ build is never reused by mistake. The folder pins its own base image by
 digest and its packages by hash; `knight tools build` builds every one ahead
 of time. The egress guard is built the same way. Each image is looked up and
 built on the daemon the caller names (daemons.py), the one its containers
-will run on; nothing is built on knight-re until slice 3.6's bake path.
+will run on. A plain build never runs on knight-re: `bake` makes its images
+from a Dockerfile that only copies files the folder hash covers onto a base
+already on the daemon, so the build has nothing to run and nothing to fetch.
 
 `knight tools scan` (imagescan.py) scans a built image with Grype and keeps
 the fixable Critical and High findings in `$KNIGHT_HOME/freshness/`, under
@@ -50,6 +52,15 @@ STALE = "image_scan_stale"
 # The first bytes of every folder hash. Its version names the length-prefixed encoding, which keeps these hashes
 # apart from those of the older NUL-separated one.
 TREE = b"knight-tree/2\n"
+# The instructions a bake allows; every other one, RUN and ADD first, is refused (bake_refusal).
+BAKE_INSTRUCTIONS = ("FROM", "COPY", "USER", "LABEL", "ENTRYPOINT")
+# A bake's base: one image name pinned by digest, the whole FROM argument, with no flag, stage name or variable.
+BAKE_BASE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]*@sha256:[0-9a-f]{64}")
+# A COPY source: a relative path of plain characters, so no flag, glob, variable, URL or JSON form gets through.
+BAKE_SOURCE = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./+-]*")
+# `# syntax=` makes BuildKit fetch a frontend image; `escape` and `check` change how the file is read.
+DIRECTIVE = re.compile(r"#\s*(syntax|escape|check)\s*=", re.IGNORECASE)
+USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(:[A-Za-z0-9_][A-Za-z0-9_.-]*)?")
 
 
 class ImageError(Exception):
@@ -124,20 +135,13 @@ def ready(name: str, root: Path | None = None, *, daemon: daemons.Daemon, bound:
     """
     if daemon.on_knight_re:
         # BuildKit fetches whatever token URL a hostile registry names, and VM root controls knight-re's daemon.
-        raise ImageError("image builds on knight-re wait for the bake path (slice 3.6); docs/runtime.md section 7")
+        raise ImageError("plain image builds on knight-re are refused; bake the image with images.bake (a COPY only Dockerfile on a base already on the daemon); docs/runtime.md section 7")
     full = source_sha256(name, root)
     if bound is not None and build_ref(name, full) != bound:
         raise SourceMoved(f"build folder {name} changed after the call's exec_sha256 was taken: it hashes to {full[:12]} now, and the call is bound to {bound}; nothing was built or run, so run the call again, and sign it again if it needs a signature")
     wanted = f"knight-{name}:{full[:16]}"
-    # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
-    # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
-    # Docker access is root on this machine, which the threat model treats as already compromised.
     env = daemon.env()
-    try:
-        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
-    if have.returncode != 0 or have.stdout.strip() != full:
+    if not _labelled(wanted, full, daemon=daemon):
         _build(name, root, full, wanted, daemon, env)
     return wanted
 
@@ -160,6 +164,140 @@ def _build(name: str, root: Path | None, full: str, wanted: str, daemon: daemons
             raise ImageError(f"building {name} took longer than {BUILD_SECONDS} seconds; check network access to the base image registry, then run knight tools build") from exc
     if built.returncode != 0:
         raise ImageError(f"cannot build {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
+
+
+def _labelled(wanted: str, full: str, *, daemon: daemons.Daemon) -> bool:
+    """Whether `daemon` holds `wanted` with the full folder hash in its `knight.src` label."""
+    # A local image under this tag counts only if its label carries the full hash, so a short-tag collision or
+    # a stale build is rebuilt. Anyone who can run Docker here can still plant an image with a matching label;
+    # Docker access is root on this machine, which the threat model treats as already compromised.
+    try:
+        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{index .Config.Labels \"knight.src\"}}", wanted), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=daemon.env())
+    except subprocess.TimeoutExpired as exc:
+        raise ImageError(f"inspecting {wanted} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+    return have.returncode == 0 and have.stdout.strip() == full
+
+
+def _instructions(text: str) -> list[tuple[int, str]]:
+    """Each line of a Dockerfile that is not blank, with its number, stripped; a leading byte order mark is dropped."""
+    lines = enumerate(text.removeprefix("﻿").splitlines(), start=1)
+    return [(number, raw.strip()) for number, raw in lines if raw.strip()]
+
+
+def _bake_source(source: str, folder: Path) -> str | None:
+    """Why one COPY source is refused, or None when it is a regular file inside the folder."""
+    if source.startswith("/"):
+        return f"{source} is an absolute path; a source must be a relative path inside the folder"
+    if ".." in source.split("/"):
+        return f"{source} names a parent folder; a source must stay inside the folder"
+    if not BAKE_SOURCE.fullmatch(source):
+        return f"{source} holds a character a bake refuses; a source must be a plain file name, with no glob, variable or URL"
+    path = folder / source
+    if path.is_symlink() or not path.is_file():
+        return f"{source} is not a file in the folder; COPY only files the folder hash covers"
+    return None
+
+
+def _bake_line(keyword: str, rest: str, folder: Path) -> str | None:
+    """Why one COPY, USER, LABEL or ENTRYPOINT instruction is refused, or None."""
+    if keyword == "COPY":
+        parts = rest.split()
+        if any(part.startswith("-") for part in parts):
+            return "COPY takes no flag, so no --from, --chown, --chmod or --link"
+        if len(parts) < 2:
+            return "COPY needs a source and a destination"
+        for source in parts[:-1]:
+            why = _bake_source(source, folder)
+            if why:
+                return why
+    elif keyword == "USER":
+        if not USER_NAME.fullmatch(rest):
+            return "USER takes one user name or id, with an optional group"
+    elif keyword == "LABEL":
+        if "knight.src" in rest:
+            return "the knight.src label is Knight's own; the bake sets it from the folder hash"
+    elif keyword == "ENTRYPOINT":
+        try:
+            command = json.loads(rest)
+        except ValueError:
+            command = None
+        if not (isinstance(command, list) and command and all(isinstance(part, str) for part in command)):
+            return "ENTRYPOINT must be a JSON array of strings, the exec form"
+    return None
+
+
+def bake_refusal(text: str, folder: Path) -> str | None:
+    """Why the Dockerfile `text` is no bake, naming the line, or None when it only copies files in `folder` onto a pinned base.
+
+    A bake is one `FROM <name>@sha256:<64 hex>` first, then only `COPY` of regular files inside the folder,
+    `USER`, `LABEL` and `ENTRYPOINT` in exec form, with comments and blank lines between. Parser directives,
+    line continuations, heredocs and every flag are refused, so the build has nothing to run and nothing to fetch.
+    """
+    seen_from = False
+    for number, line in _instructions(text):
+        why = None
+        if DIRECTIVE.match(line):
+            why = "parser directives are refused; `syntax` makes BuildKit fetch a frontend image"
+        elif line.endswith("\\"):
+            why = "line continuations are refused; write each instruction on one line"
+        elif line.startswith("#"):
+            continue
+        elif "<<" in line:
+            why = "heredocs are refused; COPY a file from the folder instead"
+        else:
+            word, *more = line.split(None, 1)
+            keyword, rest = word.upper(), (more[0].strip() if more else "")
+            if keyword not in BAKE_INSTRUCTIONS:
+                why = f"{keyword} is refused; a bake takes only {', '.join(BAKE_INSTRUCTIONS)}"
+            elif keyword == "FROM":
+                if seen_from:
+                    why = "a bake has exactly one FROM"
+                elif not BAKE_BASE.fullmatch(rest):
+                    why = "FROM must name its base as <name>@sha256:<64 hexadecimal characters>, with no flag or stage name"
+                seen_from = True
+            elif not seen_from:
+                why = "the first instruction must be FROM"
+            else:
+                why = _bake_line(keyword, rest, folder)
+        if why:
+            return f"line {number}, {line[:120]!r}: {why}"
+    return None if seen_from else "the Dockerfile has no FROM line"
+
+
+def bake(name: str, root: Path | None = None, *, daemon: daemons.Daemon) -> str:
+    """The image tag for this folder, baked first if `daemon` does not have it: how an image is made on knight-re.
+
+    The Dockerfile must pass `bake_refusal`, its base must already be on the daemon, and the build runs with
+    `--pull=false` and no network, so nothing is fetched. The tag and the `knight.src` label are `ready`'s.
+    """
+    full = source_sha256(name, root)
+    folder = _folder(name, root)
+    text = (folder / "Dockerfile").read_text(encoding="utf-8", errors="replace")
+    why = bake_refusal(text, folder)
+    if why:
+        raise ImageError(f"cannot bake {name}: {why}; docs/runtime.md section 7")
+    wanted = f"knight-{name}:{full[:16]}"
+    if _labelled(wanted, full, daemon=daemon):
+        return wanted
+    # bake_refusal passed, so the first line that is not a comment is the one FROM, and its argument is the base.
+    base = next(line for _, line in _instructions(text) if not line.startswith("#")).split()[1]
+    env = daemon.env()
+    try:
+        # A base's ONBUILD triggers run inside the child's build, so a base that carries one would bake a RUN or an ADD.
+        have = subprocess.run(daemon.argv("image", "inspect", "--format", "{{json .Config.OnBuild}}", base), capture_output=True, text=True, timeout=daemons.INSPECT_SECONDS, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise ImageError(f"inspecting {base} took longer than {daemons.INSPECT_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+    if have.returncode != 0:
+        raise ImageError(f"cannot bake {name}: the base {base} is not on the {daemon.name} daemon; it must already be there, since Knight fetches nothing; docs/runtime.md section 7")
+    if have.stdout.strip() not in ("null", "[]"):
+        raise ImageError(f"cannot bake {name}: the base {base} carries ONBUILD triggers, which would run inside the bake; use a base without them")
+    try:
+        built = subprocess.run(daemon.argv("build", "-q", "--pull=false", "--network", "none", "--label", f"knight.src={full}", "-t", wanted, str(folder)), capture_output=True, text=True, timeout=BUILD_SECONDS, check=False, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise ImageError(f"baking {name} took longer than {BUILD_SECONDS} seconds; check that the Docker daemon answers, then run knight doctor") from exc
+    if built.returncode != 0:
+        raise ImageError(f"cannot bake {name}: {built.stderr.strip()[-300:]}; run docker build on the folder for the full log")
+    return wanted
 
 
 def home() -> Path:

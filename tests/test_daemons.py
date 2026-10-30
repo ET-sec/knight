@@ -387,11 +387,12 @@ def test_doctor_reads_knight_res_docker_info_only_to_its_cap(monkeypatch, tmp_pa
     assert procs[0].killed is (hang or len(out) > container.MAX_INFO) and procs[0].waited == confine.DOCKER_INFO_SECONDS == 20
 
 
-def test_an_image_build_on_knight_re_is_refused_until_the_bake_path(monkeypatch):
-    # BuildKit fetches whatever token URL a hostile registry names (docs/runtime.md section 7), so
-    # nothing is built on knight-re until slice 3.6's bake path; the refusal comes before any docker command.
+def test_a_plain_image_build_on_knight_re_is_refused_and_the_bake_is_the_path(monkeypatch):
+    # BuildKit fetches whatever token URL a hostile registry names (docs/runtime.md section 7), so a plain
+    # build never runs on knight-re and images.bake is the only way to make an image there; the refusal comes
+    # before any docker command.
     monkeypatch.setattr(subprocess, "run", lambda cmd, **k: pytest.fail(f"a docker command ran: {cmd!r}"))
-    with pytest.raises(images.ImageError, match=r"^image builds on knight-re wait for the bake path \(slice 3\.6\); docs/runtime\.md section 7$"):
+    with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused; bake the image with images\.bake \(a COPY only Dockerfile on a base already on the daemon\); docs/runtime\.md section 7$"):
         images.ensure("guard", daemon=daemons.Daemon("knight-re", "unix:///x/knight-re/sock/docker.sock"))
 
 
@@ -429,7 +430,7 @@ def test_a_daemon_at_knight_res_socket_is_knight_re_whatever_its_name(re_socket,
     for sock in re_socket:
         other = daemons.Daemon("lima-knight-re", f"unix://{sock}")
         assert other.on_knight_re and other.env() == confine.docker_env()
-        with pytest.raises(images.ImageError, match=r"^image builds on knight-re wait for the bake path"):
+        with pytest.raises(images.ImageError, match=r"^plain image builds on knight-re are refused"):
             images.ensure("guard", daemon=other)
     assert not daemons.Daemon("desktop-linux", "unix:///run/knight-test/desktop.sock").on_knight_re
 
