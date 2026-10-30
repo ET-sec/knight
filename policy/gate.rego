@@ -524,11 +524,13 @@ free_address(a) if {
 }
 
 # The addresses no target can be in any mode, an administrator's range
-# included: the harness's addresses.NEVER_V4 without loopback, in its order
-# (tests/test_ranges.py holds the two equal). The run loop refuses a loopback
-# target off the lab itself, and a self_owned scope reaches loopback. A
-# literal target in one is the target's doing, so its refusal counts toward
-# the injection pause. The rows never overlap, so an address sits in at most one.
+# included: the harness's addresses.NEVER_V4 and NEVER_V6 without loopback, in
+# their order (tests/test_ranges.py holds the two equal). The run loop refuses
+# a loopback target off the lab itself, and a self_owned scope reaches
+# loopback. The IPv6 cloud metadata rows sit inside fc00::/7, so free_address
+# must exclude them as it does the IPv4 rows. A literal target in one is the
+# target's doing, so its refusal counts toward the injection pause. The rows
+# never overlap, so an address sits in at most one.
 never_connect_ranges := [
 	"0.0.0.0/8",
 	"169.254.0.0/16",
@@ -539,6 +541,17 @@ never_connect_ranges := [
 	"192.31.196.0/24",
 	"192.175.48.0/24",
 	"192.88.99.0/24",
+	"::/128",
+	"fe80::/10",
+	"fec0::/10",
+	"ff00::/8",
+	"fd00:ec2::/32",
+	"fd20:ce::254/128",
+	"fd00:c1::a9fe:a9fe/128",
+	"fd00:a9fe:a9fe::1/128",
+	"fd00:42::42/128",
+	"2620:4f:8000::/48",
+	"2001:4:112::/48",
 ]
 
 never_connect_row(a) := r if {

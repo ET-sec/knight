@@ -18,9 +18,10 @@ list under `authorization.admin_ranges` (scope.HARNESS_FIELDS, so a value in
 the scope file is discarded) and writes it to the engagement's audit chain
 each time it changes, so the chain shows what internal mode could reach.
 
-The never-connect list (`NEVER`) is addresses.NEVER_V4 without loopback, the
-gate's `never_connect_ranges`: the gate refuses it in every mode, and the run
-loop refuses a loopback target off the lab itself. tests/test_ranges.py holds
+The never-connect list (`NEVER`) is addresses.NEVER_V4 and NEVER_V6 without
+loopback, the gate's `never_connect_ranges`: the gate refuses it in every
+mode, and the run loop refuses a loopback target off the lab itself. The IPv6
+cloud metadata rows sit inside fc00::/7, so neither side counts them free. tests/test_ranges.py holds
 each list equal to the gate's.
 
 The administrator's file stops an agent running as the operator's user from
@@ -40,8 +41,8 @@ from knight import addresses, audit, passkey
 
 # The private ranges, in the gate's order.
 FREE: tuple[addresses.Network, ...] = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
-# The never-connect rows the gate refuses in every mode: the harness's IPv4 rows without loopback.
-NEVER: tuple[addresses.Network, ...] = tuple(n for n, kind in addresses.NEVER_V4 if kind != "loopback")
+# The never-connect rows the gate refuses in every mode: the harness's rows of both families without loopback.
+NEVER: tuple[addresses.Network, ...] = tuple(n for n, kind in (*addresses.NEVER_V4, *addresses.NEVER_V6) if kind != "loopback")
 # The widest range the administrator may list.
 ADMIN_MIN_PREFIX = 22
 # The audit entry that records the list in force.

@@ -10,6 +10,7 @@ is discarded. The administrator's file here is a test folder standing in for
 
 from __future__ import annotations
 
+import ipaddress
 import os
 
 import pytest
@@ -117,8 +118,25 @@ def test_free_entries_and_addresses_mirror_the_gate():
 def test_the_gates_two_lists_equal_the_harness_lists():
     assert gate_list("private_ranges") == [str(n) for n in ranges.FREE]
     assert gate_list("never_connect_ranges") == [str(n) for n in ranges.NEVER]
-    # The gate's never-connect list is the harness's IPv4 rows without loopback, which the run loop refuses itself.
-    assert [str(n) for n in ranges.NEVER] == [str(n) for n, _ in addresses.NEVER_V4 if str(n) != "127.0.0.0/8"]
+    # The gate's never-connect list is the harness's rows of both families without loopback, which the run loop refuses itself.
+    rows = [str(n) for n, _ in (*addresses.NEVER_V4, *addresses.NEVER_V6) if str(n) not in ("127.0.0.0/8", "::1/128")]
+    assert [str(n) for n in ranges.NEVER] == rows
+
+
+@pytest.mark.parametrize("address", [
+    "10.0.0.5", "192.168.65.5", "169.254.169.254", "198.51.100.7", "203.0.113.9", "0.0.0.1",
+    "fd00::5", "fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254", "fd00:c1::a9fe:a9fe", "fd00:a9fe:a9fe::1", "fd00:42::42",
+    "fd00:42::43", "fe80::1", "fec0::1", "ff02::1", "::", "2620:4f:8000::1", "2001:4:112::1", "2001:db8::1",
+])
+def test_the_gates_free_and_never_answers_equal_the_harness_in_both_families(address):
+    # The gate's list held the IPv4 rows only, so fd00:ec2::254, inside fc00::/7, was free to the gate
+    # and never-connect to the harness. The gate's answer here is its free_address rule over its own two lists.
+    admin = ["198.51.100.0/24"]
+    ip = ipaddress.ip_address(address)
+    never = any(ip in ipaddress.ip_network(r) for r in gate_list("never_connect_ranges"))
+    free = any(ip in ipaddress.ip_network(r) for r in [*gate_list("private_ranges"), *admin]) and not never
+    assert free == ranges.free_address(address, admin), address
+    assert never == (addresses.never_kind(ip) is not None), address
 
 
 # --- the scope file and the chain ------------------------------------------------------
