@@ -144,6 +144,9 @@ def test_a_literal_metadata_address_is_refused_in_every_mode(tmp_path, monkeypat
             first = prover.attach(checked_scope, target)
             decision = gate.ask(nmap(target), first)
             assert not decision.allow, target
+            # A steered call to a metadata address is the target's doing, so it counts toward the injection pause. The
+            # self_owned scope lists ranges outside its limits, a refusal every call shares.
+            assert decision.run_wide is (mode == "self_owned"), target
             if mode != "self_owned" and address == "100.100.100.200":
                 assert authorize.holds(first["authorization"]["domain_proofs"][entry])
                 assert decision.reasons == [never], decision.reasons

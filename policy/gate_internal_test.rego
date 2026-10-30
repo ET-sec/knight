@@ -215,6 +215,23 @@ test_a_literal_metadata_address_is_refused_in_every_mode if {
 	not run_wide(scan("169.254.169.254"), internal_never)
 }
 
+# The scopes above each hold a free or proven entry, so they
+# passed with the never-connect clauses dropped from run_wide. These scopes have
+# neither, and a steered call to a metadata address still counts.
+test_a_never_connect_refusal_counts_when_no_entry_is_free_or_proven if {
+	only_metadata := in_scope(["169.254.169.0/24"], {})
+	not allowed(scan("169.254.169.254"), only_metadata)
+	not run_wide(scan("169.254.169.254"), only_metadata)
+	not allowed(at("juice-shop", "169.254.169.254"), only_metadata)
+	not run_wide(at("juice-shop", "169.254.169.254"), only_metadata)
+	letter_only := object.union(g.scope, {
+		"targets": ["169.254.169.0/24"],
+		"authorization": object.union(object.remove(g.scope.authorization, ["domain_proofs"]), {"domain_proofs": {}}),
+	})
+	not allowed(scan("169.254.169.254"), letter_only)
+	not run_wide(scan("169.254.169.254"), letter_only)
+}
+
 test_an_ipv4_mapped_metadata_address_is_refused if {
 	not allowed(scan("::ffff:169.254.169.254"), internal_never)
 	never_target_msg("::ffff:169.254.169.254", "169.254.0.0/16") in reasons(scan("::ffff:169.254.169.254"), internal_never)
