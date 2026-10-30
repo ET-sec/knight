@@ -708,7 +708,7 @@ def test_a_batch_with_the_key_file_alone_when_allowed(tmp_path, home, keys, soft
     verified = scope.verify(path, keys[1])
     signed = batch.sign(doc, verified, keys[1], keys[0], "r9")
     assert "passkey" not in signed
-    expanded = batch.expand(signed, dict(json.loads(calls_file.read_text())[0], args_sha256=signed["items"][0]["args_sha256"]), {"sha256": doc["sha256"], "rank": 1}, "operator-1", keys[1], verified)
+    expanded = batch.expand(signed, dict(json.loads(calls_file.read_text())[0], args_sha256=signed["items"][0]["args_sha256"], exec_sha256=signed["items"][0]["exec_sha256"]), {"sha256": doc["sha256"], "rank": 1}, "operator-1", keys[1], verified)
     assert expanded["signer"]["kind"] == "ed25519"
 
 

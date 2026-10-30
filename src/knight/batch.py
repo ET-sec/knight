@@ -2,9 +2,13 @@
 
 `knight approve --plan` signs a batch: the plan's hash and the plan record
 it was checked against, the run it is for, and for each chosen rank the
-lane, tool, profile, target and argument hash of that planned call, with an
-expiry, the operator's name and a nonce. The signature covers a canonical
-JSON encoding of every field except the signature itself, as for a single
+lane, tool, profile, target, argument hash and exec hash of that planned
+call, with an expiry, the operator's name and a nonce. The exec hash,
+`exec_sha256`, is the one a dry run of the call sets (binding.py): it covers
+the profile file, the catalog entry, the images, the isolation class, the
+network mode, the limits and the capabilities, so an edit to any of them
+after signing refuses the call. The signature covers a canonical JSON
+encoding of every field except the signature itself, as for a single
 approval.
 
 Before signing, the plan must reproduce from its own recorded inputs, be
@@ -21,7 +25,8 @@ ledger spends it once. The claim then refuses the call unless the plan
 record the batch was signed against is still the newest record of its plan.
 
 An expired batch approves nothing, and a rank the batch does not list
-needs its own approval.
+needs its own approval. A batch in format 1, which bound no exec hash, is
+refused: sign the plan again.
 
 When the scope lists passkey approvers, the batch also carries a passkey
 assertion under `passkey`, over the same canonical bytes, so one touch
@@ -45,9 +50,9 @@ from cryptography.exceptions import InvalidSignature
 from knight import anchor, approval, audit, decision, passkey, plan
 from knight.scope import PasskeySigner, _private_key, _public_key
 
-FORMAT = "knight-batch-approval/1"
-ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256")
-BOUND = ("lane", "tool", "profile", "target", "args_sha256")
+FORMAT = "knight-batch-approval/2"
+ITEM_FIELDS = ("rank", "lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
+BOUND = ("lane", "tool", "profile", "target", "args_sha256", "exec_sha256")
 
 
 class BatchError(Exception):
@@ -183,7 +188,8 @@ def expand(batch: dict[str, Any], call: dict[str, Any], ref: dict[str, Any] | No
     if ref is None:
         raise BatchError("a batch approval covers only calls from its plan; run the calls file knight plan --calls-out wrote")
     if batch.get("format") != FORMAT:
-        raise BatchError(f"not a {FORMAT} document")
+        # Format 1 bound no exec hash, so it is refused rather than read.
+        raise BatchError(f"not a {FORMAT} document; sign the plan again with knight approve --plan")
     try:
         signature = base64.b64decode(str(batch.get("signature", "")), validate=True)
     except ValueError as exc:

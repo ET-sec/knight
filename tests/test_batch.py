@@ -1,10 +1,13 @@
 import json
+import re
+import shutil
 from datetime import timedelta
 
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, batch, cli, dispatch, gate, run, scope
+from knight import approval, audit, batch, binding, cli, dispatch, gate, run, scope
+from knight.gate import repo_root
 from test_decision import EXAMPLE, docker, home, keys, planned, signed  # noqa: F401 - fixtures
 
 pytestmark = needs_opa
@@ -79,7 +82,7 @@ def test_a_batch_covers_only_the_ranks_it_lists(home, tmp_path, keys, capsys, do
         (lambda b: b["items"][0].update(target="other.lab.test"), "does not match its contents"),
         (lambda b: b.update(signature=""), "has no signature"),
         (lambda b: b.update(signature="!!"), "not valid base64"),
-        (lambda b: b.update(format="other"), "not a knight-batch-approval/1 document"),
+        (lambda b: b.update(format="other"), "not a knight-batch-approval/2 document"),
     ],
 )
 def test_a_tampered_batch_is_refused(home, tmp_path, keys, capsys, docker, change, reason):
@@ -127,6 +130,49 @@ def test_an_item_that_differs_from_the_call_is_refused(home, tmp_path, keys, cap
     result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=doc)
     assert result.status == "refused"
     assert "args_sha256" in result.reasons[0]
+
+
+def test_a_batch_v1_is_refused_and_v2_binds_each_item(home, tmp_path, keys, capsys, docker):
+    code, path, doc, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    said = capsys.readouterr().out
+    signed_batch = json.loads(out.read_text())
+    assert signed_batch["format"] == "knight-batch-approval/2"
+    for item, c in zip(signed_batch["items"], doc["candidates"], strict=True):
+        # Each item carries the hash knight run sets for its call, and the operator sees its first 12 characters.
+        dry = run.execute(dict(calls[c["rank"] - 1]), verified(path, keys), keys[1], dry_run=True)
+        assert item["exec_sha256"] == dry.call["exec_sha256"]
+        assert f"exec {item['exec_sha256'][:12]}" in said
+    # A format 1 batch, even one that verifies, is refused with what to do next.
+    old = resign(signed_batch, keys, format="knight-batch-approval/1", items=[{k: v for k, v in i.items() if k != "exec_sha256"} for i in signed_batch["items"]])
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=old)
+    assert result.status == "refused"
+    assert "sign the plan again with knight approve --plan" in result.reasons[0]
+    # An item whose hash differs from the call's is refused, and so is an item with none.
+    for items in ([dict(signed_batch["items"][0], exec_sha256="0" * 64)], [{k: v for k, v in signed_batch["items"][0].items() if k != "exec_sha256"}]):
+        result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=resign(signed_batch, keys, items=items))
+        assert result.status == "refused"
+        assert "exec_sha256" in result.reasons[0]
+    assert docker == []
+
+
+def test_a_batch_signed_before_a_memory_edit_is_refused(home, tmp_path, keys, capsys, docker, monkeypatch):
+    # A memory edit leaves every argument alone; the batch item's exec_sha256 still refuses the call.
+    root = tmp_path / "repo"
+    for name in ("catalog", "profiles", "guard", "naabu", "nmap"):
+        shutil.copytree(repo_root() / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
+    real = binding.exec_sha256
+    monkeypatch.setattr(binding, "exec_sha256", lambda *a, **k: real(*a, **k, root=root))
+    code, path, _, calls, out = sign_batch(tmp_path, keys, capsys)
+    assert code == 0
+    signed_batch = json.loads(out.read_text())
+    edited = root / "profiles" / calls[0]["lane"] / f"{calls[0]['tool']}.yaml"
+    text, n = re.subn(r"(?m)^memory: .*$", "memory: 2g", edited.read_text(encoding="utf-8"))
+    edited.write_text(text if n else text + "memory: 2g\n", encoding="utf-8")
+    result = run.execute(dict(calls[0]), verified(path, keys), keys[1], batch_doc=signed_batch)
+    assert result.status == "refused"
+    assert "exec_sha256" in result.reasons[0]
+    assert docker == []
 
 
 def test_a_rank_listed_twice_is_refused(home, tmp_path, keys, capsys, docker):
@@ -519,11 +565,11 @@ def test_a_hand_signed_approval_claiming_a_batch_is_logged_as_signed(home, tmp_p
 
 
 def test_the_approval_lists_a_profiled_rank_with_its_profile(home, tmp_path, keys, capsys, monkeypatch):
-    item = {"rank": 1, "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+    item = {"rank": 1, "lane": "infra", "tool": "metasploit", "profile": "check", "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64}
     monkeypatch.setattr(batch, "sign", lambda *a, **k: {"items": [item], "plan_sha256": "b" * 64, "plan_entry": 1, "expires": "2026-01-01T00:00:00Z"})
     code, *_ = sign_batch(tmp_path, keys, capsys)
     assert code == 0
-    assert "rank 1: infra/metasploit/check on juice-shop.lab.test" in capsys.readouterr().out
+    assert f"rank 1: infra/metasploit/check on juice-shop.lab.test  args {'a' * 12}  exec {'e' * 12}" in capsys.readouterr().out
 
 
 def test_a_batch_the_gate_did_not_honor_is_not_logged_as_batch(home, tmp_path, keys, capsys, docker, monkeypatch):

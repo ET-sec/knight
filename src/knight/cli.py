@@ -401,7 +401,7 @@ def _approve(args: argparse.Namespace) -> int:
         for i in signed["items"]:
             ports = ((planned.get(i["rank"]) or {}).get("inputs") or {}).get("ports")
             named = f"  ports {','.join(str(p) for p in ports)}" if isinstance(ports, list) and ports else ""
-            print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}{t(named)}")
+            print(f"  rank {i['rank']}: {t(i['lane'])}/{t(i['tool'])}{'/' + t(i['profile']) if i.get('profile') else ''} on {t(i['target'])}  args {i['args_sha256'][:12]}  exec {i['exec_sha256'][:12]}{t(named)}")
         print(f"approved plan {signed['plan_sha256'][:12]} (record {signed['plan_entry']}) ranks {ranks} for run {t(args.run_id)} until {signed['expires']}; wrote {out}")
         return 0
     if args.ranks or args.run_id:
