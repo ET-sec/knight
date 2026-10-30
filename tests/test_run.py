@@ -2434,6 +2434,50 @@ def test_sigterm_unwinds_a_call_and_removes_the_guard(verified, home, monkeypatc
 
 
 @needs_opa
+def test_a_run_call_holds_its_lease_from_before_its_guard_until_it_returns(verified, home, monkeypatch):
+    # Only the osint lane had a test that its call holds its lease while it runs. Were run.execute to
+    # drop the lease once its commit is written, knight reconcile would take it while the tool runs, kill the live
+    # tool and write `abandoned`. Here a reconcile runs while the tool's guard comes up and again while the tool runs.
+    from knight import reconcile
+
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    seen = []
+
+    def held(when):
+        def ask(r):
+            if r.resolving:
+                return
+            found = re.fullmatch(r"knight-([0-9a-f]{32})-1", r.name)
+            if found is None:
+                seen.append((when, f"no call id in {r.name}"))
+                return
+            with reconcile.try_lease("lab-001", found.group(1)) as free:
+                seen.append((when, free))
+            before = audit.read("lab-001")
+            report = reconcile.reconcile("lab-001")
+            starts = [e["seq"] for e in before if e["kind"] == audit.CALL_STARTED]
+            seen.append((when, report["done"], report["entries"], audit.read("lab-001") == before, starts, [(b.role, b.state) for b in fake.boxes if b.name in (r.name, f"{r.name}-guard")]))
+
+        return ask
+
+    fake.on_guard_start = held("guard")
+    fake.on_tool = held("tool")
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "done", result.reasons
+    (start,) = _starts()
+    # Before the commit no start exists, so only the lease keeps the orphan sweep off the guard; once the tool runs,
+    # its open start is left alone. Neither reconcile removed a container or wrote an entry.
+    assert seen == [
+        ("guard", False), ("guard", [], [], True, [], [("guard", "running")]),
+        ("tool", False), ("tool", [], [], True, [start["seq"]], [("guard", "running"), ("tool", "running")]),
+    ]
+    assert _calls()[-1]["start_entry"] == start["seq"] and _open_starts() == []
+    leases = records.home() / "leases" / "lab-001"
+    assert not leases.exists() or list(leases.iterdir()) == []
+
+
+@needs_opa
 def test_a_termination_signal_in_a_single_calls_tool_removes_its_guard_and_frees_its_lease(verified, home, monkeypatch, tmp_path, capsys):
     # `knight run --call` runs its call on the main thread, so the interrupt unwinds the call itself: the `finally`
     # around the tool removes its guard and the call's lease goes with the process. The start stays open with no
