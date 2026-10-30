@@ -32,8 +32,9 @@ process, so a passphrase is asked at most once per command; a reader that
 opens nothing asks for nothing. Each object is decrypted, then its plaintext
 checked against the hash the verified chain holds. Without the key the reader
 raises RecordError naming the evidence key as unavailable. An engagement whose
-chain names records written before it had a key, and holds no
-`evidence_migrated` entry, is refused with the command that seals them,
+chain names records written before it had a key, or whose own folders of the
+plaintext layout still hold raw replies, loot or key files, and whose chain
+holds no `evidence_migrated` entry, is refused with the command that seals them,
 `knight evidence migrate`: no reader opens the plaintext layout, and only the
 functions that seal it for the migration (the last section here) read it.
 
@@ -321,14 +322,18 @@ def counted(engagement: str, upto: int | None = None) -> tuple[dict[str, Any] | 
     return head, entries
 
 
-def unmigrated(entries: list[dict[str, Any]]) -> bool:
-    """True when the chain names a record written before the engagement had its evidence key, and no migration sealed it.
+def unmigrated(entries: list[dict[str, Any]], engagement: str) -> bool:
+    """True when no migration sealed what the engagement wrote before its evidence key: a record its chain names from
+    before that key, or any file still in its own folders of the plaintext layout (raw replies, loot, and the token,
+    raw reply and loot handle keys), which no chain entry need name.
 
-    Such a record is a plaintext file in the layout before sealing; `knight evidence migrate` seals it and appends
+    Such a file is plaintext in the layout before sealing; `knight evidence migrate` seals it and appends
     `evidence_migrated`.
     """
     if any(entry.get("kind") == MIGRATED for entry in entries):
         return False
+    if _plaintext_left(engagement):
+        return True
     for entry in entries:
         if entry.get("kind") == keystore.KEY:
             return False
@@ -396,7 +401,7 @@ class Reader:
         if held is not None:
             return held
         entries = chain(self.engagement)
-        if unmigrated(entries):
+        if unmigrated(entries, self.engagement):
             raise RecordError(migrate_refusal(self.engagement))
         prefix = f"the evidence key for {self.engagement} is unavailable"
         try:
@@ -695,6 +700,16 @@ def plaintext_named(engagement: str, entries: list[dict[str, Any]]) -> list[Plai
         if path.suffix == ".json" and LOOT_HANDLE.fullmatch(path.stem):
             add(Plaintext(LOOT, path, path.stem, None))
     return list(found.values())
+
+
+def _plaintext_left(engagement: str) -> bool:
+    """Whether the engagement's own folders of the plaintext layout still hold a file, a link counted as one."""
+    for folder in (_plaintext_folder("osint", engagement), _plaintext_folder("loot", engagement)):
+        if folder.is_symlink():
+            return True
+        if folder.is_dir() and any(path.is_symlink() or path.is_file() for path in folder.rglob("*")):
+            return True
+    return False
 
 
 def plaintext_key_files(engagement: str) -> list[Path]:

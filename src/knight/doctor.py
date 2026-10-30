@@ -746,7 +746,7 @@ def evidence_sealed() -> Check:
     refused by runs and read commands until `knight evidence migrate` seals them; a chain that does not verify is named,
     since nothing can be told about it."""
     chains = _chains()
-    pending = [name for name, entries, _ in chains if entries is not None and records.unmigrated(entries)]
+    pending = [name for name, entries, _ in chains if entries is not None and records.unmigrated(entries, name)]
     broken = [f"{name} ({why})" for name, entries, why in chains if entries is None]
     problems: list[str] = []
     if pending:

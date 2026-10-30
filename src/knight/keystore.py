@@ -655,8 +655,9 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     Asked before a call's first entry. A run's call refused here is not recorded; an OSINT lookup refused here is
     recorded as one refused `osint_query` entry, as every refused lookup is (osint.py). A run never asks for a passphrase, so
     under passphrase custody an engagement with no key is refused and pointed at `knight evidence migrate`, which
-    makes one with the operator there. An engagement whose chain names records written before it had a key is refused
-    the same way, under either kind: a key made beside them would leave them unsealed. `scope` is the call's
+    makes one with the operator there. An engagement whose chain names records written before it had a key, or whose
+    own plaintext folders still hold raw replies, loot or key files (records.unmigrated), is refused the same way, under
+    either kind: a key made beside them would leave them unsealed. `scope` is the call's
     verified scope, which `create` reads for its authorization mode. A call whose engagement is not the scope's is
     refused before anything is read or written, so no key is made, or judged by its mode, under another engagement's
     scope. A chain lock that runs out raises audit.LockTimeout.
@@ -673,7 +674,7 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     except audit.AuditError as exc:
         raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
     # Before the key: a migration cut short after making it leaves records still unsealed.
-    if records.unmigrated(entries):
+    if records.unmigrated(entries, engagement):
         raise KeystoreError(records.migrate_refusal(engagement))
     if any(entry.get("kind") == KEY for entry in entries):
         return _writer_card(engagement, entries)

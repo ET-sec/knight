@@ -154,7 +154,7 @@ def migrate(engagement: str, custody: keystore.Custody, *, scope: dict[str, Any]
                 out.missing.append(f"{item.kind} {item.name}")
     except records.RecordError as exc:
         raise MigrateError(str(exc)) from exc
-    if pending or records.unmigrated(entries):
+    if pending or records.unmigrated(entries, engagement):
         out.entry = _record(engagement, out, entries)
     _sweep(out)
     _exclude(out)

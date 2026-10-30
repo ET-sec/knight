@@ -226,7 +226,7 @@ def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -
     """Why the engagement may not be closed now, or None. `entries` must come from a verified read."""
     if not audit.halted(engagement):
         return f"engagement {engagement} is not halted; run: knight halt {engagement}, then close it once nothing runs"
-    if records.unmigrated(entries):
+    if records.unmigrated(entries, engagement):
         return records.migrate_refusal(engagement)
     starts = audit.open_starts(entries)
     if starts:

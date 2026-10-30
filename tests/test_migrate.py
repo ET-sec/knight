@@ -268,3 +268,36 @@ def test_migrate_reads_the_passphrase_from_the_descriptor_it_is_given(home, tmp_
     with pytest.raises(keystore.KeystoreError, match="the passphrase does not open it"):
         with keystore.unwrapped(ENGAGEMENT, keystore.PassphraseCustody(lambda new: b"knight test passphrase")):
             pass
+
+
+@pytest.mark.parametrize("left", ["raw reply", "loot", "token key"])
+def test_an_engagement_whose_only_plaintext_is_raw_replies_loot_or_a_key_file_reads_as_unmigrated(home, tmp_path, keys, left):
+    # Failed before its fix: a lookup whose replies were kept raw and gave no facts left only
+    # osint_query entries in the chain, so the engagement read as migrated. A run made a fresh key beside raw.key and
+    # the replies it opens, doctor said every engagement was sealed, and close later recorded a complete shred.
+    from knight import doctor
+
+    reply = b"a 503 body kept raw"
+    digest = plaintext.raw_reply(ENGAGEMENT, reply) if left == "raw reply" else None
+    if left == "loot":
+        plaintext.secret(ENGAGEMENT, "password", "letmein")
+    if left == "token key":
+        plaintext.token_key(ENGAGEMENT)
+    audit.append(ENGAGEMENT, osint.QUERY, {"run_id": "o1", "source": "crtsh", "status": "failed", "http_status": 503,
+                                           "response_sha256": digest})
+    verified = scope.verify(signed(tmp_path, keys), keys[1])
+    with pytest.raises(keystore.KeystoreError, match=f"run: knight evidence migrate {ENGAGEMENT} --scope"):
+        keystore.ensure(ENGAGEMENT, scope=verified)
+    assert keystore.KEY not in kinds()
+    with pytest.raises(records.RecordError, match=f"run: knight evidence migrate {ENGAGEMENT} --scope"):
+        records.open(ENGAGEMENT).unlock()
+    row = doctor.evidence_sealed()
+    assert row.status == doctor.WARN and f"knight evidence migrate {ENGAGEMENT}" in row.detail, row
+    assert migrated(tmp_path, keys) == 0
+    assert records.MIGRATED in kinds() and plaintext.files() == []
+    assert doctor.evidence_sealed().status == doctor.OK
+    if digest is not None:
+        assert last(records.MIGRATED)["data"]["sealed"][records.RAW] == 1
+        assert records.open(ENGAGEMENT).sealed(digest) == reply
+    keystore.ensure(ENGAGEMENT, scope=verified)
+    assert kinds().count(keystore.KEY) == 1
