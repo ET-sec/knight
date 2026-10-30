@@ -405,8 +405,13 @@ def test_the_install_command_carries_the_exact_text_and_ends_the_password_window
                  "root:wheel", "0644", "-f /etc/knight/anchor.toml.new /etc/knight/anchor.toml"):
         assert word in script
     # Every program by its absolute path, so a changed PATH cannot stand in for one.
-    for program in ("install", "tee", "chown", "chmod", "mv"):
+    for program in ("install", "rm", "cat", "chown", "chmod", "mv"):
         assert re.search(rf"(^|[ ;'])/[a-z/]+/{program} ", script), program
+    # Once the folder is made, the command stops unless the account it names owns it, removes anything
+    # left at the temporary name and creates that name afresh, with the shell's noclobber on, so nothing left there
+    # in advance is written through.
+    assert script.index("[ -O /etc/knight ]") < script.index("/bin/rm -f /etc/knight/anchor.toml.new; set -C; /bin/cat > /etc/knight/anchor.toml.new")
+    assert "tee" not in script
 
 
 def test_the_install_command_names_the_programs_where_each_system_keeps_them():
@@ -427,23 +432,27 @@ def test_the_install_command_refuses_text_that_would_end_its_here_document():
         anchor.install_command(anchor.render(_sound()) + f"{anchor.HEREDOC}\n", group="wheel")
 
 
-def test_the_install_command_installs_the_text_it_shows(tmp_path, monkeypatch):
-    # The command run as printed, but with this user and group in root's place and the test's own folder in place of
-    # /etc/knight, and with the two sudo words taken out: no test calls sudo or writes under /etc.
+def _run_unprivileged(text, target):
+    """Run the install command as printed, but with this user and group in root's place, `target` in place of
+    /etc/knight/anchor.toml, and the two sudo words taken out: no test calls sudo or writes under /etc."""
     import grp
     import pwd
     import subprocess
 
     owner, group = pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(os.getgid()).gr_name
+    command = anchor.install_command(text, group=group, owner=owner, path=target)
+    unprivileged = command.replace("/usr/bin/sudo -k\n", ":\n").replace("/usr/bin/sudo ", "", 1)
+    assert "sudo" not in unprivileged.replace(text, "")
+    subprocess.run(["/bin/sh", "-c", unprivileged], check=True, timeout=60)
+
+
+def test_the_install_command_installs_the_text_it_shows(tmp_path, monkeypatch):
     target = tmp_path / "etc-knight" / "anchor.toml"
     monkeypatch.setattr(anchor, "ROOT_UID", os.getuid())
     monkeypatch.setattr(anchor, "anchor_path", lambda: target)
     for admin in (True, False):  # install admin mode, then relax it with a second install
         text = anchor.render(_sound(str(paths.home()), admin=admin, approvers=(LAPTOP,)))
-        command = anchor.install_command(text, group=group, owner=owner, path=target)
-        unprivileged = command.replace("/usr/bin/sudo -k\n", ":\n").replace("/usr/bin/sudo ", "", 1)
-        assert "sudo" not in unprivileged.replace(text, "")
-        subprocess.run(["/bin/sh", "-c", unprivileged], check=True, timeout=60)
+        _run_unprivileged(text, target)
         assert target.read_bytes() == text.encode("utf-8")
         st = target.stat()
         assert stat_mode(st) == 0o644 and st.st_uid == os.getuid() and st.st_gid == os.getgid()
@@ -451,6 +460,26 @@ def test_the_install_command_installs_the_text_it_shows(tmp_path, monkeypatch):
         assert not (target.parent / "anchor.toml.new").exists()
         got = anchor.load()
         assert got is not None and got.admin is admin
+
+
+def test_the_install_command_never_writes_through_a_link_left_at_its_temporary_name(tmp_path, monkeypatch):
+    # Failed before: tee opened the temporary name and followed a link planted there in advance, so
+    # root wrote the anchor's text into the file the link named, and chown and chmod followed the link too.
+    target = tmp_path / "etc-knight" / "anchor.toml"
+    target.parent.mkdir(mode=0o755)
+    victim = tmp_path / "victim"
+    victim.write_text("a file only root should change\n", encoding="utf-8")
+    victim.chmod(0o600)
+    (target.parent / "anchor.toml.new").symlink_to(victim)
+    monkeypatch.setattr(anchor, "ROOT_UID", os.getuid())
+    monkeypatch.setattr(anchor, "anchor_path", lambda: target)
+    text = anchor.render(_sound(str(paths.home())))
+    _run_unprivileged(text, target)
+    assert victim.read_text(encoding="utf-8") == "a file only root should change\n"
+    assert stat_mode(victim.stat()) == 0o600
+    assert not target.is_symlink() and target.read_bytes() == text.encode("utf-8")
+    assert not (target.parent / "anchor.toml.new").exists(follow_symlinks=False)
+    assert anchor.load() is not None
 
 
 def stat_mode(st):

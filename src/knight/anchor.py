@@ -17,9 +17,9 @@ any anchor does, and the call's commit in the audit chain says it ran under admi
 The write side is text only. `render` writes an anchor as TOML and `install_command` wraps that text in the one
 command the owner pastes into a terminal of their own: `knight anchor init` prints both and runs neither. The
 command carries the file inside it, byte for byte, so root installs exactly the text the owner read and nothing a
-user could change in between. It names every program by its absolute path, makes the file under a temporary name and
-moves it into place, so Knight never reads half a file, and ends with `sudo -k`, so the password's grace period ends
-with it. Admin mode is on only when the owner asks `knight anchor init --admin`; turning it off is the same install
+user could change in between. It names every program by its absolute path, makes the file under a temporary name it
+creates afresh, so nothing left at that name in advance is written through, and moves it into place, so Knight never
+reads half a file, and ends with `sudo -k`, so the password's grace period ends with it. Admin mode is on only when the owner asks `knight anchor init --admin`; turning it off is the same install
 without the flag. It is never read from an environment variable or from the operator's own settings file. This
 module starts no program: tests/test_anchor.py holds it to that.
 
@@ -385,9 +385,9 @@ HEREDOC = "KNIGHT_ANCHOR_V1"
 # The programs the install command runs, by absolute path on each system, so a changed PATH cannot stand in for one.
 # On Linux chown lives in /bin (a link to /usr/bin on merged systems); on macOS it is in /usr/sbin.
 PROGRAMS: Mapping[str, Mapping[str, str]] = {
-    "darwin": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "tee": "/usr/bin/tee",
+    "darwin": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "rm": "/bin/rm", "cat": "/bin/cat",
                "chown": "/usr/sbin/chown", "chmod": "/bin/chmod", "mv": "/bin/mv"},
-    "linux": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "tee": "/usr/bin/tee",
+    "linux": {"sudo": "/usr/bin/sudo", "sh": "/bin/sh", "install": "/usr/bin/install", "rm": "/bin/rm", "cat": "/bin/cat",
               "chown": "/bin/chown", "chmod": "/bin/chmod", "mv": "/bin/mv"},
 }
 # A user or group name the command may hand to chown: a plain POSIX name, nothing a shell would read twice.
@@ -464,6 +464,11 @@ def install_command(text: str, *, group: str, owner: str = "root", path: Path = 
 
     Two sudo words: one runs the install, the last ends the password's grace period. Tests name their own owner and
     path, so the command runs without sudo in a folder of their own; `knight anchor init` names only the group.
+
+    The folder may have existed before, writable by the operator, with a link planted at the temporary name. So once
+    `install -d` has made the folder or set its owner and mode, the command stops unless `owner` owns it, removes the
+    temporary name and creates it afresh with the shell's noclobber on, which refuses any name that came back in
+    between. Root's write, chown and chmod then reach only the new file, never what a link would name.
     """
     for what, name in (("owner", owner), ("group", group)):
         if not ACCOUNT.fullmatch(name):
@@ -475,8 +480,8 @@ def install_command(text: str, *, group: str, owner: str = "root", path: Path = 
     p = _programs(platform)
     folder, new = shlex.quote(str(path.parent)), shlex.quote(f"{path}.new")
     script = (
-        f"set -e; umask 022; {p['install']} -d -m 0755 -o {owner} -g {group} {folder}; "
-        f"{p['tee']} {new} > /dev/null; {p['chown']} {owner}:{group} {new}; {p['chmod']} 0644 {new}; "
+        f"set -e; umask 022; {p['install']} -d -m 0755 -o {owner} -g {group} {folder}; [ -O {folder} ]; "
+        f"{p['rm']} -f {new}; set -C; {p['cat']} > {new}; {p['chown']} {owner}:{group} {new}; {p['chmod']} 0644 {new}; "
         f"{p['mv']} -f {new} {shlex.quote(str(path))}"
     )
     return f"{p['sudo']} {p['sh']} -c {shlex.quote(script)} <<'{HEREDOC}'\n{text}{HEREDOC}\n{p['sudo']} -k\n"
