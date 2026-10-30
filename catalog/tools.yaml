@@ -446,7 +446,7 @@ catalog:
       last_reviewed: 2026-10-16
       osint:
         subject_kinds: [domain]
-        endpoints: [cloudflare-dns.com, dns.google, doh.opendns.com]
+        endpoints: [cloudflare-dns.com, dns.google]
         offline: false
         egress_port: 443
         rate: {requests: 1, per_seconds: 1}

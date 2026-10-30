@@ -1014,6 +1014,18 @@ def test_repo_check_refuses_a_malformed_osint_source():
 # Each test below failed before its fix.
 
 
+def test_mail_posture_reaches_only_the_resolvers_knight_ships():
+    # knight.toml may name only a resolver resolvers.toml ships, so a catalog endpoint beyond those
+    # (OpenDNS, removed on 2026-10-30) could never be chosen and only widened the egress allowlist.
+    import urllib.parse
+
+    from knight import authorize
+
+    catalog = yaml.safe_load((ROOT / "catalog" / "tools.yaml").read_text())["catalog"]["tools"]
+    shipped = {urllib.parse.urlsplit(u).hostname for u in authorize.shipped_resolvers()}
+    assert set(catalog["mail_posture"]["osint"]["endpoints"]) == shipped
+
+
 def test_an_osint_source_is_reached_on_443():
     # The gate reads the port of an online source from the catalog, so the repository check holds every online
     # source to 443, the one port the egress guard opens, and an offline source, which reaches nothing, to none.
