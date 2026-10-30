@@ -134,6 +134,37 @@ def test_the_writer_holds_one_chunk_of_plaintext(tmp_path: Path) -> None:
         writer.close()
 
 
+@pytest.mark.parametrize("fails_in", ["write", "close"])
+@pytest.mark.parametrize("then", ["write", "close"])
+def test_a_writer_whose_sink_failed_seals_nothing_more(fails_in: str, then: str) -> None:
+    """A sink that raised (a full disk, a broken pipe) leaves the writer refusing: sealing the same chunk again would
+    reuse its nonce under the same content key, and close would return a hash over data that was never sealed."""
+    key = keypair()
+    header = evidence.Header(engagement=ENGAGEMENT, kind="evidence")
+    sent: list[bytes] = []
+
+    def sink(part: bytes) -> None:
+        sent.append(bytes(part))
+        if len(sent) == 2:
+            raise OSError(28, "No space left on device")
+
+    writer = evidence.Writer(key.public_key(), header, sink)
+    data = bytes(evidence.CHUNK + 1) if fails_in == "write" else b"short"
+    with pytest.raises(OSError, match="No space"):
+        writer.write(data)
+        writer.close()
+    assert len(sent) == 2
+    with pytest.raises(evidence.EvidenceError, match="failed"):
+        if then == "write":
+            writer.write(b"more")
+        else:
+            writer.close()
+    with pytest.raises(evidence.EvidenceError, match="failed"):
+        writer.close()
+    # The sink saw the header and the one chunk it refused, and no second ciphertext.
+    assert len(sent) == 2
+
+
 def test_an_x25519_object_opens_with_the_engagement_key() -> None:
     key = keypair()
     header = evidence.Header(engagement=ENGAGEMENT, kind="raw")

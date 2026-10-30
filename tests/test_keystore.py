@@ -169,6 +169,18 @@ def test_core_dumps_are_off_while_a_root_is_unwrapped(monkeypatch) -> None:
     assert said == []
 
 
+@pytest.mark.parametrize("custody", [keystore.FileCustody, passphrase])
+def test_core_dumps_are_off_before_a_root_is_made(monkeypatch, custody) -> None:
+    # Failed before its fix: create made the root and wrapped it, under passphrase custody after reading the passphrase,
+    # with core dumps still on; only unwrapped switched them off.
+    order: list[str] = []
+    real_token_bytes = keystore.secrets.token_bytes
+    monkeypatch.setattr(keystore, "_no_core", lambda: order.append("no core"))
+    monkeypatch.setattr(keystore.secrets, "token_bytes", lambda n=None: order.append("random") or real_token_bytes(n))
+    keystore.create(ENGAGEMENT, custody(), scope=SELF_OWNED)
+    assert order[0] == "no core" and "random" in order
+
+
 def test_passphrase_custody_wraps_with_argon2id_and_refuses_another_passphrase() -> None:
     card = keystore.create(ENGAGEMENT, passphrase(), scope=SELF_OWNED)
     wrapped = (records.keys_dir(ENGAGEMENT) / "root.wrapped").read_bytes()

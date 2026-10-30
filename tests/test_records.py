@@ -391,3 +391,28 @@ def test_knight_findings_reads_the_passphrase_from_a_descriptor_with_no_terminal
         assert parser.parse_args([*argv, "--passphrase-fd", "7"]).passphrase_fd == 7, argv
     assert cli._findings_reject_parser().parse_args([ENGAGEMENT, "F-1", "--reason", "r", "--scope", "s", "--key", "k", "--pub", "p",
                                                      "--passphrase-fd", "7"]).passphrase_fd == 7
+
+
+def test_a_passphrase_from_a_descriptor_is_zeroed_once_the_reader_unwrapped_its_key():
+    # Failed before its fix: the descriptor's passphrase was kept as immutable bytes for the life of the process, so
+    # nothing could zero it, and any later caller in the process could ask for it again.
+    custody_named("passphrase")
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: b"a passphrase on a pipe"), scope={})
+    one_record()
+    records.forget()
+    read, write = os.pipe()
+    os.write(write, b"a passphrase on a pipe\n")
+    os.close(write)
+    records.passphrase_from(read)
+    try:
+        source = records.passphrase()
+        assert source(False) == b"a passphrase on a pipe"
+        held = getattr(source, "_held", None)
+        assert [n["kind"] for n in graph.build(ENGAGEMENT)["nodes"]].count("service") == 1
+        with pytest.raises(keystore.KeystoreError, match="dropped once this command unwrapped its key"):
+            source(False)
+        assert isinstance(held, bytearray) and held and not any(held)
+        # The unwrapped key stays for the rest of the command, so reading again asks for nothing.
+        assert [n["kind"] for n in graph.build(ENGAGEMENT)["nodes"]].count("service") == 1
+    finally:
+        records.passphrase_from(None)

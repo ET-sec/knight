@@ -356,11 +356,16 @@ def migrate_refusal(engagement: str) -> str:
 # The private key and name key of each engagement a reader unwrapped in this process, by $KNIGHT_HOME and engagement.
 _UNWRAPPED: dict[tuple[str, str], tuple[evidence.PrivateKey, bytes]] = {}
 # The passphrase source the command named for the whole process (`--passphrase-fd N`); empty means a terminal prompt.
-_PASSPHRASE: list[keystore.Ask] = []
+# It is dropped, its passphrase zeroed, once a reader has unwrapped its key, and when the command ends.
+_PASSPHRASE: list[keystore.FdPassphrase] = []
 
 
 def passphrase_from(fd: int | None) -> None:
-    """Read the passphrase, for every reader of this command, from file descriptor `fd`; None goes back to the prompt."""
+    """Read the passphrase, for every reader of this command, from file descriptor `fd`; None goes back to the prompt.
+
+    The source it replaces is dropped first, so its passphrase is zeroed."""
+    for source in _PASSPHRASE:
+        source.drop()
     _PASSPHRASE.clear()
     if fd is not None:
         _PASSPHRASE.append(keystore.passphrase_fd(fd))
@@ -413,6 +418,9 @@ class Reader:
             message = str(exc)
             raise RecordError(message if message.startswith(prefix) else f"{prefix}: {message}") from exc
         _UNWRAPPED[(str(home()), self.engagement)] = held
+        # The key is held for the rest of the command, so the passphrase that unwrapped it is not.
+        for source in _PASSPHRASE:
+            source.drop()
         return held
 
     def unlock(self) -> Reader:

@@ -115,6 +115,9 @@ class Writer:
     The header and the sealed content key go to `sink` at once; each full chunk goes once more data shows it is
     not the last. `close` seals the last chunk, marked as last, and returns the plaintext SHA-256 in hexadecimal,
     the hash the caller records in the chain.
+
+    A sink that raises leaves the writer failed, and it refuses every later write and close: sealing a chunk again
+    would reuse its nonce under the same content key, and close would return a hash over data never sealed.
     """
 
     def __init__(self, public_key: PublicKey, header: Header, sink: Sink, *, suite: int = HYBRID) -> None:
@@ -139,9 +142,11 @@ class Writer:
         self._fill = 0
         self._counter = 0
         self._closed = False
+        self._failed = False
         sink(head + sealed_key)
 
     def write(self, data: bytes | bytearray | memoryview) -> None:
+        self._usable()
         if self._closed:
             raise EvidenceError("this sealed object is closed; it takes no more data")
         view = memoryview(data).cast("B")
@@ -155,15 +160,24 @@ class Writer:
             view = view[take:]
 
     def close(self) -> str:
+        self._usable()
         if self._closed:
             raise EvidenceError("this sealed object is closed already")
         self._emit(last=True)
         self._closed = True
         return self._hash.hexdigest()
 
+    def _usable(self) -> None:
+        if self._failed:
+            raise EvidenceError("this sealed object failed: its sink refused a chunk, so it seals nothing more")
+
     def _emit(self, *, last: bool) -> None:
         chunk = memoryview(self._buffer)[:self._fill]
-        self._sink(self._aead.encrypt(_nonce(self._counter, last), chunk, self._aad))
+        sealed = self._aead.encrypt(_nonce(self._counter, last), chunk, self._aad)
+        # Counted as used before the sink sees it, so a sink that raises leaves no nonce to seal under again.
+        self._failed = True
+        self._sink(sealed)
+        self._failed = False
         self._counter += 1
         self._fill = 0
 

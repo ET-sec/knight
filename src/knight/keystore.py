@@ -14,7 +14,7 @@ The root is kept only wrapped, under a custody kind (KEY-01):
 - `passphrase`: a key encryption key derived from the operator's passphrase with Argon2id (`ARGON2ID`: passes,
   memory in KiB, lanes), recorded beside the wrapped root so it can be read again. The passphrase comes from a
   prompt on the terminal or a file descriptor a script names (`passphrase_prompt`, `passphrase_fd`); nothing caches
-  it between commands.
+  it between commands, and one read from a descriptor is zeroed once the command's reader has unwrapped its key.
 - `file`: a random key encryption key in `$KNIGHT_HOME/kek.file`, for tests and CI and for scopes the operator owns.
   It is refused for a letter mode scope, since the key that unwraps sits on the same disk as the store: when a key
   is made, and at each later call or migration under a letter mode scope of an engagement keyed under it
@@ -38,8 +38,11 @@ the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card
 made once, under the chain's lock, and never for an engagement whose chain holds `engagement_closed`.
 
 While a root is unwrapped, core dumps are switched off for the rest of the process and the root's bytes live in a
-bytearray that is zeroed after use. Python and the cryptography library make copies of key bytes that cannot be
-zeroed, so this narrows what a memory dump could hold; it does not promise a key is never copied.
+bytearray that is zeroed after use. Making a root switches them off first too, before the root exists and before a
+passphrase is read. A passphrase read from a descriptor is held in a bytearray zeroed once the command has unwrapped
+its key (`FdPassphrase.drop`). Python and the cryptography library make copies of key and passphrase bytes that cannot
+be zeroed, such as the `bytes` a passphrase source returns and the copy Argon2id derives from, so this narrows what a
+memory dump could hold; it does not promise a key or a passphrase is never copied.
 """
 
 from __future__ import annotations
@@ -388,26 +391,53 @@ class PassphraseCustody(Custody):
             raise KeystoreError("the passphrase does not open it, or it belongs to another engagement") from exc
 
 
-def passphrase_fd(fd: int) -> Ask:
-    """A passphrase source for scripts: the first line read from file descriptor `fd`, read once, then the fd closed."""
-    held: list[bytes] = []
+class FdPassphrase:
+    """A passphrase source for scripts (an `Ask`): the first line read from file descriptor `fd`, read once, then the
+    fd closed.
 
-    def ask(new: bool) -> bytes:
-        if not held:
+    The line is held in a bytearray, and each ask hands out a `bytes` copy of it. `drop` zeroes the bytearray, and
+    every ask after it is refused: records.py drops the command's source once its reader has unwrapped the key, and
+    the command drops it when it ends.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self._held: bytearray | None = None
+        self._dropped = False
+
+    def __call__(self, new: bool) -> bytes:
+        if self._dropped:
+            raise KeystoreError(f"the passphrase read from file descriptor {self.fd} was dropped once this command "
+                                "unwrapped its key; a descriptor gives its passphrase to one unwrap")
+        if self._held is None:
             data = bytearray()
-            with os.fdopen(fd, "rb", closefd=True) as fh:
+            with os.fdopen(self.fd, "rb", closefd=True) as fh:
                 while len(data) <= _PASSPHRASE_BYTES and not data.endswith(b"\n"):
                     piece = fh.read(1)
                     if not piece:
                         break
                     data += piece
             if len(data) > _PASSPHRASE_BYTES:
-                raise KeystoreError(f"the passphrase on file descriptor {fd} is longer than {_PASSPHRASE_BYTES} bytes")
-            held.append(bytes(data.rstrip(b"\r\n")))
+                _zero(data)
+                raise KeystoreError(f"the passphrase on file descriptor {self.fd} is longer than {_PASSPHRASE_BYTES} "
+                                    "bytes")
+            end = len(data)
+            while end and data[end - 1] in b"\r\n":
+                end -= 1
+            self._held = data[:end]
             _zero(data)
-        return held[0]
+        return bytes(self._held)
 
-    return ask
+    def drop(self) -> None:
+        """Zero the passphrase held, and refuse every later ask."""
+        if self._held is not None:
+            _zero(self._held)
+        self._dropped = True
+
+
+def passphrase_fd(fd: int) -> FdPassphrase:
+    """A passphrase source for scripts: the first line read from file descriptor `fd`, read once, then the fd closed."""
+    return FdPassphrase(fd)
 
 
 def passphrase_prompt() -> Ask:
@@ -573,6 +603,8 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
     handles made before keep linking, and the `evidence_key` entry names which were carried.
     """
     _check_id(engagement)
+    # Before the root exists and before custody reads a passphrase, as unwrapped does before it unwraps one.
+    _no_core()
     if not custody.can_destroy:
         raise KeystoreError(f"{custody.kind} custody cannot destroy a key, so it cannot hold one: every engagement's "
                             "evidence must be shreddable at close; use passphrase or file custody")
