@@ -65,8 +65,11 @@ The report never reads a loot value file and never turns a handle back into
 a value. A loot handle in free text, `{loot:<kind>:L-<12 hex>}`, is cut to
 `{loot:<kind>}`. Free text (gate reasons, plan notes, failure text, verdict
 reasons, the tester's prose) passes an exact token replacement built from the
-model's own host, address, path and parameter values, longest first, case
-insensitive and in percent encoded form. What Knight makes itself, finding
+model's own host, address, path and parameter values and the target side
+values the chain holds up to the head (`_hidden`), longest first, case
+insensitive and in percent encoded form; a value outside the tester's prose
+then has each address and dotted host name left turned into a handle by its
+shape (`_shapes`). What Knight makes itself, finding
 ids, SHA-256 values, record file names and chain times, holds no target value
 and passes unchanged. Section 2 gives the scope's targets
 and excluded entries as a count. The sanitized tier drops the scanner's
@@ -252,6 +255,9 @@ class Model:
     # catalog, and of the verifier's criteria table when section 6 printed it (None when no line did).
     catalog_sha256: str | None = None
     criteria_sha256: str | None = None
+    # The target side values the chain holds up to the head and the scope lists, whether or not a line renders them
+    # (`_hidden`). Only the full model holds them, and only the sanitized tier's token table reads them.
+    hidden: tuple[Value, ...] = ()
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -363,7 +369,36 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         _tester(notes),
     )
     return Model(engagement, dict(head), str(entries[-1].get("time", "")), scope_sha, notes.sha256, sections,
-                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria)
+                 catalog_sha256=_canonical_sha256(classes), criteria_sha256=criteria, hidden=_hidden(entries, verified_scope))
+
+
+# The fields of each entry kind that hold a target side value, with the kind the sanitized tier gives it. A refused or
+# halted call's resolved address is never rendered on its own line, but the gate writes it into the call's reasons.
+TARGET_SIDE: dict[str, tuple[tuple[str, str], ...]] = {
+    "call": (("target", "host"), ("resolved_address", "address")),
+    PROOF: (("entry", "host"), ("name", "url")),
+    "authorization_revoked": (("entry", "host"), ("name", "url")),
+    "osint_query": (("subject", "host"),),
+    "lane_stopped": (("target", "host"),),
+}
+SCOPE_SIDE = ("targets", "excluded", "flagged_decoys", "capture")
+
+
+def _hidden(entries: list[dict[str, Any]], sc: dict[str, Any]) -> tuple[Value, ...]:
+    """Every target side value the entries and the scope hold: each call's target and resolved address, each proof's entry
+    and name, each OSINT query's subject, each lane stop's target, and the scope's entries with the addresses it lists."""
+    out: list[Value] = []
+    for e in entries:
+        d = e.get("data")
+        if isinstance(d, dict):
+            out += [Value(d[field], kind) for field, kind in TARGET_SIDE.get(str(e.get("kind")), ()) if isinstance(d.get(field), str) and d[field]]
+    for field in SCOPE_SIDE:
+        out += [Value(item, "host") for item in sc.get(field) or [] if isinstance(item, str) and item]
+    resolved = sc.get("resolved")
+    if isinstance(resolved, dict):
+        for name, addresses in resolved.items():
+            out += [Value(str(name), "host"), *(Value(a, "host") for a in addresses or [] if isinstance(a, str) and a)]
+    return tuple(dict.fromkeys(out))
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -1026,11 +1061,11 @@ def _bounded(token: str) -> str:
 
 
 def _token_table(model: Model, handles: _Handles) -> tuple[dict[str, str], re.Pattern[str] | None]:
-    """Every host, address, path and parameter name the model holds, in lower case and in percent encoded form, each
-    with its handle, and one pattern that finds any of them whole, longest first and case insensitively."""
+    """Every host, address, path and parameter name the model holds, on its lines or among the target side values the chain
+    holds (`Model.hidden`), in lower case and in percent encoded form, each with its handle, and one pattern that finds any of them whole, longest first and case insensitively."""
     table: dict[str, str] = {}
-    pairs = [pair for sec in model.sections for line in sec.lines for p in line.parts
-             if isinstance(p, Value) and p.kind in BY_FIELD for pair in handles.tokens(p)]
+    shown = [p for sec in model.sections for line in sec.lines for p in line.parts if isinstance(p, Value)]
+    pairs = [pair for p in [*shown, *model.hidden] if p.kind in BY_FIELD for pair in handles.tokens(p)]
     for text, made in pairs:
         for form in (text, urllib.parse.quote(text, safe=""), urllib.parse.quote(text, safe="/")):
             # A token with no letter or digit, such as the root path, names nothing and would only break Knight's sentences.
@@ -1069,6 +1104,29 @@ def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
     return scrub
 
 
+def _address(text: str) -> bool:
+    """True when `text` reads as an IP address or a range, as `ADDRESS_TEXT` finds one in prose."""
+    for parse_as in (ipaddress.ip_address, lambda n: ipaddress.ip_network(n, strict=False)):
+        try:
+            parse_as(text)
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _shapes(text: str, made: Callable[[str], str]) -> str:
+    """Free text with each address and dotted host name left after the token replacement turned into its handle by its
+    shape, the way rule 6 finds them in prose; a value no chain entry holds, such as a name a target's page linked to."""
+    text = ADDRESS_TEXT.sub(lambda m: made(m.group(0)) if _address(m.group(0)) else m.group(0), text)
+    return HOST_TEXT.sub(lambda m: made(m.group(0)), text)
+
+
+def _shaped(text: str) -> bool:
+    """True when `text` holds an address or a dotted host name `_shapes` would turn into a handle."""
+    return any(_address(m.group(0)) for m in ADDRESS_TEXT.finditer(text)) or HOST_TEXT.search(text) is not None
+
+
 def sanitize(model: Model, engagement: str) -> Model:
     """The sanitized tier's model: the same sections, lines and claims as `model`, so claim ids line up across tiers.
 
@@ -1098,7 +1156,7 @@ def sanitize(model: Model, engagement: str) -> Model:
             return Value(handles.of("path", part.text), part.kind)
         if part.kind == "url":
             return Value(handles.url(part.text), part.kind)
-        return Value(scrub(part.text), part.kind)
+        return Value(_shapes(scrub(part.text), handles.host), part.kind)
 
     sections = []
     for sec in model.sections:
@@ -1679,6 +1737,8 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         held = [line] if marks[i] == PROSE else _split(line)[0]
         if pattern is not None and any(t not in kept and not _own(t) and pattern.search(_unkept(t)) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
+        if marks[i] != PROSE and any(t not in kept and not _own(t) and _shaped(_unkept(t)) for t in held):
+            problems.append(f"line {i + 1}: the sanitized tier holds an address or host name that is not a handle")
         if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems

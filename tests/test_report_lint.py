@@ -425,6 +425,34 @@ def test_parameters_named_like_a_lane_or_tool_leave_knight_names_whole(home, sig
     assert lint(recorded(clean, "sanitized", raw), signed) == []
 
 
+def test_an_address_only_a_refusal_reason_names_never_reaches_the_sanitized_tier(home, signed):
+    # The gate writes the address a target resolved to into its reasons, and no line renders a refused call's address.
+    # The token table takes every target side value the chain holds up to the head, so that address becomes its handle;
+    # an address or host name no entry holds is turned into a handle by its shape, and rule 7 reports one left as text.
+    from test_report import refused_call
+
+    lab()
+    run.write_record(run.Result("refused", {"engagement": ENGAGEMENT, "run_id": "rl", "lane": "web", "tool": "zap", "profile": "baseline",
+                                            "target": "juice-shop.lab.test", "resolved_address": "198.51.100.7"},
+                                reasons=['letter mode needs the address "198.51.100.7" to sit in an attested range']), {})
+    refused_call(run_id="rm", reasons=('resolved address "203.0.113.9" of "www.juice-shop.lab.test" is excluded',))
+    calls = [e["data"] for e in report().records.chain(ENGAGEMENT) if e["kind"] == "call"]
+    assert not any(d["resolved_address"] == "198.51.100.7" for d in calls if d["status"] == "done")
+    full, clean = models(signed)
+    raw = report().render(clean, "sanitized")
+    shown = raw.decode("utf-8")
+    assert "198.51.100.7" in report().render(full, "full").decode("utf-8")
+    for value in ("198.51.100.7", "203.0.113.9", "juice-shop.lab.test"):
+        assert value not in shown, value
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    # An address put back as text into a reason fails rule 7.
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if "letter mode" in line)
+    lines[n] = re.sub(r"`letter mode needs the address [^`]*`", "`letter mode needs the address 192.0.2.44`", lines[n])
+    problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier holds an address or host name that is not a handle" in problems
+
+
 def test_a_catalog_or_criteria_change_after_rendering_is_named(home, signed, monkeypatch):
     # The tool catalog's risk classes (section 9) and the verifier's criteria table (section 6) are read from the tree.
     # report_rendered pins what the report read from each, so a change after rendering is named as such.
