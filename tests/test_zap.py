@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
-from knight import audit, cli, daemons, findings, gate, parse, profile, records, run
+from knight import audit, cli, daemons, findings, gate, parse, parsers, profile, records, run
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
 import livelab
@@ -132,6 +132,18 @@ def test_default_ports_and_ip_hosts():
     assert (a["scheme"], a["host"], a["port"]) == ("https", "juice-shop.lab.test", 443)
     (b,) = parse.zap_json_v1(raw(report(alert(instances=[inst(uri="http://[::ffff:172.18.0.2]:3000/")]))))
     assert b["host"] == "172.18.0.2"
+
+
+@pytest.mark.parametrize("scope", ["a" * 300, "​", "\x01", "‮"])
+def test_an_ipv6_scope_id_with_a_control_character_or_past_the_cap_is_refused_by_the_parser(scope):
+    # The scope id reaches the host as the report wrote it. The parser refuses it the way it refuses any malformed
+    # URI, a refusal the injection pause counts, before the declared field check would call it Knight's own fault.
+    data = raw(report(alert(instances=[inst(uri=f"http://[fe80::1%25{scope}]/")])))
+    with pytest.raises(parse.ParseError, match="uri host") as caught:
+        parsers.parse("zap_json_v1", data)
+    assert not isinstance(caught.value, parsers.FieldError)
+    (r,) = parsers.parse("zap_json_v1", raw(report(alert(instances=[inst(uri="http://[fe80::1%25eth0]/")]))))
+    assert r["host"] == "fe80::1%25eth0"
 
 
 @pytest.mark.parametrize(

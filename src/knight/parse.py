@@ -407,6 +407,9 @@ def _zap_location(uri: Any, where: str) -> dict[str, Any]:
     except ValueError:
         if not HOSTNAME.fullmatch(host):
             raise ParseError(f"{where}: uri host is not a DNS name or an IP address") from None
+    # An IPv6 literal keeps its scope id ("fe80::1%25eth0") as the report wrote it, so the host is held to a field's rules.
+    if len(host) > MAX_FIELD or CONTROL.search(host):
+        raise ParseError(f"{where}: uri host is longer than {MAX_FIELD} characters or holds a control character")
     # Percent-encoding leaves only printable ASCII; a backslash or a second leading slash could name another host.
     path = quote(CONTROL.sub("", parts.path or "/"), safe=PATH_SAFE)
     query = quote(CONTROL.sub("", parts.query), safe=PATH_SAFE)
