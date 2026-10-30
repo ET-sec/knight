@@ -56,16 +56,18 @@ for one call, failing closed at every step:
 5. Parse each reply with the source's parser (osint_parse.py), which turns
    person-identifying fields into keyed tokens or drops them before anything
    is written. A raw reply is kept only when the scope sets `keep_raw`, and
-   then encrypted under a key for this engagement.
+   then sealed to the engagement's public key under a keyed name.
 6. Write the facts as a record the audit chain vouches for. `knight osint
    list` reads only such records. Names and address ranges are candidates.
 
 Facts records are sealed to the engagement's key (records.py), and the
 lookup reads the writer card for it before its start (keystore.ensure); a
-lookup that cannot have one is refused `infra_fatal`. Keys and raw replies
-live under the engagement's folder, `records.osint_dir`. The planned
-`knight engagement close` destroys them; until it exists, deleting that
-folder is the purge.
+lookup that cannot have one is refused `infra_fatal`. The token key that
+keys person tokens comes from the same writer card; no key file sits beside
+the data. Facts records and raw replies live under the engagement's folder,
+`records.osint_dir`. The planned `knight engagement close` destroys the
+engagement's keys; until it exists, deleting the engagement's folder is the
+purge.
 """
 
 from __future__ import annotations
@@ -91,7 +93,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, osint_parse, parse, paths, profile, reconcile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
@@ -168,46 +169,31 @@ def engagement_dir(engagement: str) -> Path:
         raise OsintError(str(exc)) from exc
 
 
-def _key(engagement: str, name: str) -> bytes:
-    """A 32-byte key for this engagement, made on first use, owner-only. The purge at engagement close deletes it."""
-    path = engagement_dir(engagement) / name
-    try:
-        paths.write_private(path, secrets.token_bytes(32))
-    except FileExistsError:
-        pass
-    key = path.read_bytes()
-    if len(key) != 32:
-        raise OsintError(f"{path} does not hold a 32-byte key")
-    return key
-
-
 def token_key(engagement: str) -> bytes:
-    return _key(engagement, "token.key")
+    """The key person tokens are made under: the engagement's writer card holds it (keystore.WriterCard.token_key)."""
+    try:
+        return keystore.ensured(engagement).token_key
+    except keystore.KeystoreError as exc:
+        raise OsintError(str(exc)) from exc
 
 
 def keep_raw(engagement: str, digest: str, data: bytes) -> str:
-    """Store one raw reply encrypted (AES-256-GCM) under the engagement's raw key; returns the file name.
+    """Store one raw reply sealed to the engagement's public key; returns the file name.
 
-    records.keep_sealed writes it, and keeps a reply already kept as it was.
+    records.keep_sealed seals and writes it without reading it back, and keeps a reply already kept as it was.
     """
-    nonce = secrets.token_bytes(12)
-    sealed = AESGCM(_key(engagement, "raw.key")).encrypt(nonce, data, f"{engagement}:{digest}".encode())
     try:
-        return record_store.keep_sealed(engagement, digest, nonce + sealed).name
+        return record_store.keep_sealed(engagement, digest, data).name
     except record_store.RecordError as exc:
         raise OsintError(str(exc)) from exc
 
 
 def read_raw(engagement: str, digest: str) -> bytes:
-    """A kept raw reply, decrypted and checked against its hash. Only a SHA-256 names one (records.sealed)."""
+    """A kept raw reply, opened with the engagement's private key and checked against its hash. Only a SHA-256 names one."""
     try:
-        blob = record_store.sealed(engagement, digest)
+        return record_store.open(engagement).sealed(digest)
     except record_store.RecordError as exc:
         raise OsintError(str(exc)) from exc
-    data = AESGCM(_key(engagement, "raw.key")).decrypt(blob[:12], blob[12:], f"{engagement}:{digest}".encode())
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise OsintError(f"raw reply {digest} does not match its hash")
-    return data
 
 
 # --- the source and its destination ---------------------------------------------
@@ -1121,12 +1107,12 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
         "people": people,
     }
     raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+    # The record is stored once, sealed; evidence_sha256 names that same record (records.Reader.vouched_osint checks it).
     path, record_sha256 = record_store.write_osint_record(engagement, f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json", raw)
-    evidence = record_store.store_evidence(engagement, raw)
     candidates = sum(f["candidate"] for f in facts)
     audit.append(engagement, FACTS, {
         "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
-        "record": path.name, "record_sha256": record_sha256, "evidence_sha256": evidence,
+        "record": path.name, "record_sha256": record_sha256, "evidence_sha256": record_sha256,
         "facts": len(facts), "candidates": candidates, "people": sum(people["people_by_category"].values()),
     })
     failed = [e for e in envs if e["status"] != 200 or e["error"]]

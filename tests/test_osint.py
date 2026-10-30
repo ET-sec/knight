@@ -26,13 +26,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 from opabin import needs_opa
 
 import dockerinfo
 import fakebackend
 import gitrepo
 import sealed
-from knight import audit, cli, credential, daemons, dispatch, doctor, failure, gate, graph, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
+from knight import audit, cli, credential, daemons, dispatch, doctor, evidence, failure, gate, graph, keystore, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
 from knight.schema import check_scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -471,8 +472,10 @@ def test_crtsh_lookup_end_to_end(signed, box):
     assert all(c["candidate"] is True and c["found_by"][0]["source"] == "crtsh" for c in found["candidates"])
     record = osint.records("lab-001")[0]
     assert record["facts"][0]["provenance"]["queries"][0]["response_sha256"] == q[0]["response_sha256"]
-    # Nothing a person wrote, and nothing hostile, reached the record, the chain or the evidence store.
-    stored = chain_text() + sealed.text(result.record) + "".join(sealed.evidence_bytes("lab-001", e["evidence_sha256"]).decode(errors="replace") for e in entries(osint.FACTS))
+    # Nothing a person wrote, and nothing hostile, reached the record or the chain. The record is stored once: each
+    # facts entry's evidence_sha256 is the record's own hash.
+    assert all(e["evidence_sha256"] == e["record_sha256"] for e in entries(osint.FACTS))
+    stored = chain_text() + sealed.text(result.record)
     assert_clean(stored)
     # Raw replies are off unless the scope keeps them.
     assert not (osint.engagement_dir("lab-001") / "raw").exists()
@@ -625,18 +628,93 @@ def test_keep_raw_stores_the_reply_encrypted(signed, box):
     box.outputs = [envelope("certificates for %.example.com", body)]
     go(box, call(), verified(signed, keep_raw=True))
     digest = hashlib.sha256(body).hexdigest()
-    stored = (osint.engagement_dir("lab-001") / "raw" / digest).read_bytes()
-    assert b"jane.doe" not in stored and stored != body
+    (path,) = (osint.engagement_dir("lab-001") / "raw").iterdir()
+    stored = path.read_bytes()
+    assert path.name != digest and b"jane.doe" not in stored and stored != body
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
     assert osint.read_raw("lab-001", digest) == body
-    assert oct((osint.engagement_dir("lab-001") / "raw.key").stat().st_mode & 0o777) == "0o600"
 
 
 def test_read_raw_refuses_a_digest_that_is_not_a_sha256():
     body = b"a raw reply"
+    sealed.key("lab-001")
     osint.keep_raw("lab-001", hashlib.sha256(body).hexdigest(), body)
-    osint.token_key("lab-001")
     with pytest.raises(osint.OsintError, match="not a SHA-256"):
         osint.read_raw("lab-001", "../token.key")
+
+
+
+# --- The lane's keys come from the writer card, and what it keeps is sealed to the engagement's key ------
+
+
+def allow_every_call(monkeypatch):
+    """The gate's answer for a listed subject, so these tests run without a release OPA binary."""
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(True, []))
+
+
+def test_osint_keys_no_longer_sit_beside_their_data(signed, box, monkeypatch):
+    # Failed before its fix: the lookup kept raw.key and token.key in the engagement's OSINT folder, beside
+    # the replies and tokens they open and link, so a copy of the folder carried its own keys. The token key is the
+    # writer card's now, and a raw reply is sealed to the engagement's public key, so no key file sits there.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    assert go(box, call(), verified(signed, keep_raw=True)).status == "done"
+    assert not {"raw.key", "token.key"} & {p.name for p in records.home().rglob("*") if p.is_file()}
+    assert osint.token_key("lab-001") == keystore.writer_card("lab-001").token_key
+
+
+def test_a_raw_reply_is_sealed_to_the_public_key(signed, box, monkeypatch):
+    # Failed before its fix: a raw reply was sealed with AES-GCM under raw.key, a file beside it, and kept
+    # under the SHA-256 of its plain text, so the key file alone opened it and its name confirmed a guessed reply. It is
+    # sealed to the engagement's public key now, under a name keyed by the name key: no key the writer card holds opens
+    # it, and only the root, unwrapped through custody, reads it back.
+    allow_every_call(monkeypatch)
+    body = fixture("crtsh_example.json")
+    digest = hashlib.sha256(body).hexdigest()
+    box.outputs = [envelope("certificates for %.example.com", body)]
+    assert go(box, call(), verified(signed, keep_raw=True)).status == "done"
+    card = keystore.writer_card("lab-001")
+    (stored,) = (records.osint_dir("lab-001") / "raw").iterdir()
+    assert stored.name == evidence.name(card.name_key, "raw", digest) != digest
+    blob = stored.read_bytes()
+    assert blob.startswith(evidence.MAGIC) and b"jane.doe" not in blob and oct(stored.stat().st_mode & 0o777) == "0o600"
+    header = evidence.Header("lab-001", "raw")
+    for value in (card.name_key, card.token_key, card.loot_key):
+        guess = evidence.PrivateKey(x25519=x25519.X25519PrivateKey.from_private_bytes(value),
+                                    mlkem768=mlkem.MLKEM768PrivateKey.from_seed_bytes((value * 2)[:64]))
+        with pytest.raises(evidence.EvidenceError, match="does not open with this key"):
+            evidence.open_(guess, blob, header, digest)
+    assert osint.read_raw("lab-001", digest) == body
+
+
+def test_a_facts_record_is_stored_once(signed, box, monkeypatch):
+    # Failed before its fix: the facts record was written twice, once as the record and once more into the
+    # evidence store under its own hash. It is one sealed object now, and the facts entry's evidence hash is the record's.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    result = go(box, call(), verified(signed))
+    assert result.status == "done"
+    (entry,) = entries(osint.FACTS)
+    assert entry["evidence_sha256"] == entry["record_sha256"]
+    assert not (records.engagement_dir("lab-001") / "evidence").exists()
+    assert [p.name for p in (records.osint_dir("lab-001") / "records").iterdir()] == [result.record.name]
+    assert [r["seq"] for r in osint.records("lab-001")] == [audit.read("lab-001")[-1]["seq"]]
+
+
+def test_tokens_made_before_migration_still_link(signed, box, monkeypatch):
+    # Slice 2.1, a pin: the same person gets the same token in every lookup of one engagement, in one process or the
+    # next, so a token a kept record holds links to the ones written after it. The token key is read from the writer
+    # card now; an engagement that kept token.key before its evidence was sealed gets those bytes in its card when it
+    # is migrated, so the tokens it made before keep linking too.
+    allow_every_call(monkeypatch)
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    first = go(box, call(), verified(signed))
+    records.forget()
+    box.outputs = [envelope("certificates for %.example.com", fixture("crtsh_example.json"))]
+    second = go(box, call(run_id="r2"), verified(signed))
+    assert first.status == second.status == "done"
+    tokens = [[t["token"] for t in sealed.body(r.record)["people"]["tokens"]] for r in (first, second)]
+    assert len(tokens[0]) == 2 and tokens[0] == tokens[1]
 
 
 @needs_opa

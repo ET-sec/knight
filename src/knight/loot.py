@@ -11,8 +11,9 @@ every new session.
 `scrub` runs on the parsed records before they are written (run.execute) and
 again when `findings.collect` reads a record written before this module
 existed. It finds each secret with the detectors in DETECTORS, keeps the
-value in one owner-only JSON file per handle under
-`$KNIGHT_HOME/loot/<engagement>/` (records.loot_dir), and replaces every
+value as one owner-only object of kind `loot` per handle, sealed to the
+engagement's public key under a keyed name in the engagement's `loot/`
+folder (records.write_loot), and replaces every
 occurrence in the records' text fields. A free text field (`evidence`,
 `attack`, `title`) gets the full handle, `{loot:<kind>:<handle>}`; a field the
 finding id hashes (`path`, `param`) gets `{loot:<kind>}` alone, so one weakness
@@ -23,15 +24,16 @@ else the scan saw never changes it. Each link of a crawl page (`location`,
 `forms[].action`, `scripts[]`) gets the kind alone too, since the graph reads
 it as a URL on the origin. The handle is `L-` and 12 hexadecimal characters
 of a hash-based message authentication code (HMAC) with SHA-256 over the kind
-and the value, under a 32-byte key made once per engagement, so the same
-secret maps to the same handle inside an engagement and to nothing outside it.
+and the value, under the 32-byte handle key the engagement's writer card
+holds (keystore.WriterCard.loot_key), so the same secret maps to the same
+handle inside an engagement and to nothing outside it.
 
 The raw tool output in the evidence store is never changed: the audit chain
-hashes exactly what the tool printed. The store itself is plaintext,
-owner-only files, like the evidence; LIMITATIONS.md says so, and slice 2.1
-encrypts both. Nothing reads the store yet (LOOT-02 to LOOT-04 belong to a
-later slice), and the surface is kept to `scrub`, `handle`, `detect` and the
-field tables so that slice can replace the store.
+hashes exactly what the tool printed. The store is written and never read
+here: only the engagement's private key opens it. Nothing reads the store yet
+(LOOT-02 to LOOT-04 belong to a later slice), and the surface is kept to
+`scrub`, `handle`, `detect` and the field tables so that slice can replace
+the store.
 """
 
 from __future__ import annotations
@@ -41,13 +43,10 @@ import hashlib
 import hmac
 import json
 import re
-import secrets
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from knight import parse, paths, records
-
-KEY_FILE = "handle.key"
+from knight import keystore, parse, records
 # The fields of each parser's records that repeat the target's text, in the order the finding reads them, each with the
 # cap that parser puts on it: the ZAP parser keeps a path up to MAX_URL, the crawl parser caps every field at MAX_FIELD and
 # graph._page refuses a page path over it, so a scrubbed field is cut back to its own parser's cap, never to another's.
@@ -165,31 +164,15 @@ def detect(text: str) -> Found:
 
 
 def _key(engagement: str) -> bytes:
-    """The engagement's 32-byte handle key, made owner-only on first use, as osint._key makes the token key.
+    """The engagement's 32-byte handle key, from its writer card (keystore.ensured).
 
-    Every failure is a LootError, the one error run.execute and findings.collect catch around scrub, so a store the file
-    system refuses fails the call with a record instead of escaping after the tool ran.
+    Every failure is a LootError, the one error run.execute and findings.collect catch around scrub, so an engagement
+    with no key, or a store the file system refuses, fails the call with a record instead of escaping after the tool ran.
     """
     try:
-        folder = paths.private_dir(records.loot_dir(engagement))
-    except records.RecordError as exc:
-        raise LootError(str(exc)) from exc
-    except OSError as exc:
-        raise LootError(f"loot folder for {engagement} cannot be made: {exc}") from exc
-    path = folder / KEY_FILE
-    try:
-        paths.write_private(path, secrets.token_bytes(32))
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise LootError(f"loot key {path} cannot be written: {exc}") from exc
-    try:
-        key = path.read_bytes()
-    except OSError as exc:
-        raise LootError(f"loot key {path} cannot be read: {exc}") from exc
-    if len(key) != 32:
-        raise LootError(f"{path} does not hold a 32-byte key")
-    return key
+        return keystore.ensured(engagement).loot_key
+    except (keystore.KeystoreError, records.RecordError, OSError) as exc:
+        raise LootError(f"loot for {engagement} cannot be sealed: {exc}") from exc
 
 
 def _handle(key: bytes, kind: str, value: str, length: int = 12) -> str:
@@ -203,13 +186,11 @@ def handle(engagement: str, kind: str, value: str, length: int = 12) -> str:
 
 
 def _keep(engagement: str, run_id: str, tool: str, key: bytes, kind: str, value: str) -> str:
-    """Write the secret's file under its handle; one already kept stays, so `first_run` is the run that first saw it."""
+    """Seal the secret under its handle; one already kept stays, so `first_run` is the run that first saw it."""
     h = _handle(key, kind, value)
     body = {"handle": h, "kind": kind, "value": value, "first_run": run_id, "tool": tool}
     try:
-        paths.write_private(records.loot_dir(engagement) / f"{h}.json", (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
-    except FileExistsError:
-        pass
+        records.write_loot(engagement, h, (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
     except (OSError, records.RecordError) as exc:
         raise LootError(f"loot {h} cannot be kept: {exc}") from exc
     return h

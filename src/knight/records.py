@@ -5,10 +5,10 @@ engagement keeps one folder, `engagements/<engagement>.noindex/` (the suffix
 keeps Spotlight out of it), holding `keys/` (its wrapped root and writer card,
 which keystore.py writes and reads), `evidence/` (tool output, one sealed
 object per output under a name keyed by the engagement's name key),
-`runs/<run_id>/` (sealed run records) and `osint/`, with `records/` (sealed
-facts records) and `raw/` (raw replies, still encrypted under the AES key
-osint.py keeps beside them). Two folders stay outside it: `loot/<engagement>/`
-(the secrets loot.py moved out of run records, under their handles) and
+`runs/<run_id>/` (sealed run records), `osint/`, with `records/` (sealed
+facts records) and `raw/` (sealed raw replies, under keyed names), and
+`loot/` (the secrets loot.py moved out of run records, one sealed object per
+handle under a keyed name). One folder stays outside it:
 `reports/<engagement>/` (the reports `knight report render` wrote).
 
 Writers hold only the engagement's writer card (keystore.writer_card), so a
@@ -19,14 +19,12 @@ entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
 `record` and `record_sha256` in the chain keep their meaning.
 
 The writers (`store_evidence`, `write_run_record`, `write_osint_record`,
-`keep_sealed`, `write_report`, and loot.py through `loot_dir`) are the only
-code that puts files there, and the reader `open` gives is the only code that
-reads them, with two exceptions. loot.py reads and writes its own files under
-`loot_dir`, the engagement's `handle.key` and one file per handle, itself, and
-`findings.collect` reaches them through `loot.scrub`. report.py is the second:
-`report.lint` and `report.sign` read a report file by the path the operator
-gives, which may be under `reports/`. A change to how these folders are read
-has to cover loot.py and those two report readers too.
+`keep_sealed`, `write_loot` and `write_report`) are the only code that puts
+files there, and the reader `open` gives is the only code that reads them,
+with one exception: `report.lint` and `report.sign` read a report file by the
+path the operator gives, which may be under `reports/`. A change to how these
+folders are read has to cover those two report readers too. Nothing reads the
+loot store yet.
 
 `open(engagement)` returns a Reader. The first time it opens an object it
 unwraps the engagement's root through custody (keystore.unwrapped), once per
@@ -79,6 +77,10 @@ OSINT_FACTS = "osint_facts"
 MIGRATED = "evidence_migrated"
 # The kind each sealed object names in its header (evidence.Header): tool output, a run record, a facts record.
 EVIDENCE, RUN, FACTS = "evidence", "run", "facts"
+# The kinds of an OSINT raw reply and of one secret loot.py moved out of a record.
+RAW, LOOT = "raw", "loot"
+# A loot handle as loot.handle makes it.
+LOOT_HANDLE = re.compile(r"L-[0-9a-f]{12}")
 
 
 class RecordError(Exception):
@@ -108,15 +110,20 @@ def run_dir(engagement: str, run_id: str) -> Path:
 
 
 def osint_dir(engagement: str) -> Path:
-    """The folder that holds one engagement's OSINT records, raw replies and keys."""
+    """The folder that holds one engagement's OSINT facts records and raw replies."""
     return engagement_dir(engagement) / "osint"
 
 
 def loot_dir(engagement: str) -> Path:
-    """The folder that holds one engagement's loot: the handle key and one owner-only file per secret loot.py moved out of a record."""
-    if not paths.safe_id(engagement):
-        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
-    return home() / "loot" / engagement
+    """The folder that holds one engagement's loot: one sealed object per secret loot.py moved out of a record."""
+    return engagement_dir(engagement) / "loot"
+
+
+def loot_path(engagement: str, name_key: bytes, handle: str) -> Path:
+    """Where the engagement keeps the secret under `handle`: a name keyed by its name key, so the handle is not on disk."""
+    if not isinstance(handle, str) or not LOOT_HANDLE.fullmatch(handle):
+        raise RecordError(f"loot handle {handle!r} is not L- and 12 lower-case hexadecimal characters")
+    return loot_dir(engagement) / evidence.name(name_key, LOOT, hashlib.sha256(handle.encode("ascii")).hexdigest())
 
 
 def report_dir(engagement: str) -> Path:
@@ -199,30 +206,39 @@ def write_report(engagement: str, name: str, raw: bytes) -> Path:
     return path
 
 
-def _sealed_path(engagement: str, digest: str) -> Path:
-    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
-        raise RecordError(f"raw reply name {digest!r} is not a SHA-256 in lower-case hexadecimal")
-    return osint_dir(engagement) / "raw" / digest
-
-
-def keep_sealed(engagement: str, digest: str, blob: bytes) -> Path:
-    """Keep an encrypted raw reply under the SHA-256 of its plain text, owner-only. One already kept stays as it is."""
-    path = _sealed_path(engagement, digest)
+def write_loot(engagement: str, handle: str, raw: bytes) -> Path:
+    """Keep one secret under its handle, sealed to the engagement's key and owner-only. One already kept stays as it is."""
+    card = _card(engagement)
+    path = loot_path(engagement, card.name_key, handle)
     paths.private_dir(path.parent)
     try:
-        paths.write_private(path, blob)
+        paths.write_private(path, _seal(card, LOOT, raw))
     except FileExistsError:
         pass
     return path
 
 
-def sealed(engagement: str, digest: str) -> bytes:
-    """The encrypted raw reply kept under `digest`, still sealed; the caller decrypts it and checks its hash."""
-    path = _sealed_path(engagement, digest)
+def _check_digest(digest: str) -> None:
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise RecordError(f"raw reply name {digest!r} is not a SHA-256 in lower-case hexadecimal")
+
+
+def keep_sealed(engagement: str, digest: str, data: bytes) -> Path:
+    """Keep a raw reply sealed to the engagement's key, owner-only, under a name keyed from `digest`, the SHA-256 of `data`.
+
+    The writer seals and never reads: only `Reader.sealed` opens it. One already kept stays as it is.
+    """
+    _check_digest(digest)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RecordError(f"raw reply {digest} does not match its hash")
+    card = _card(engagement)
+    path = osint_dir(engagement) / "raw" / evidence.name(card.name_key, RAW, digest)
+    paths.private_dir(path.parent)
     try:
-        return path.read_bytes()
-    except OSError as exc:
-        raise RecordError(f"raw reply {digest} cannot be read: {exc}") from exc
+        paths.write_private(path, _seal(card, RAW, data))
+    except FileExistsError:
+        pass
+    return path
 
 
 def canonical_target(target: str) -> str:
@@ -482,3 +498,16 @@ class Reader:
             raise RecordError(f"evidence {digest} cited by record {name} no longer matches its hash, or was not sealed for "
                               f"this engagement ({exc})") from exc
         return digest
+
+    def sealed(self, digest: str) -> bytes:
+        """The raw reply kept under `digest`, opened and checked against that hash. Only a SHA-256 names one."""
+        _check_digest(digest)
+        _, name_key = self._keys()
+        try:
+            blob = (osint_dir(self.engagement) / "raw" / evidence.name(name_key, RAW, digest)).read_bytes()
+        except OSError as exc:
+            raise RecordError(f"raw reply {digest} cannot be read: {exc}") from exc
+        try:
+            return self._open(blob, RAW, digest)
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"raw reply {digest} does not match its hash, or was not sealed for this engagement ({exc})") from exc

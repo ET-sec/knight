@@ -7,13 +7,15 @@ the repository holds one, and every value is a synthetic canary.
 """
 
 import hashlib
+import hmac
 import json
 import re
 from pathlib import Path
 
 import pytest
 
-from knight import findings, graph, loot, parse, records
+import sealed
+from knight import evidence, findings, graph, keystore, loot, parse, records
 
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tests" / "fixtures" / "zap" / "juice-shop-baseline.json"
@@ -55,6 +57,24 @@ DETECTED = [
     (f"hook {SLACK_TOKEN}", "slack_token", SLACK_TOKEN),
     (PRIVATE_KEY, "private_key", PRIVATE_KEY),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _keys():
+    """Each engagement here has its key, as a run's start makes it (keystore.ensure) before scrub runs."""
+    for engagement in (ENGAGEMENT, "loot-unit-002"):
+        sealed.key(engagement)
+
+
+def stored(handle, kind, value, first_run, engagement=ENGAGEMENT):
+    """The loot store's entry for `handle`, opened with the engagement's private key; it opens only if it holds `value`
+    under `kind`, first seen by `first_run`, since open_ checks the hash of what it opens."""
+    card = keystore.writer_card(engagement)
+    blob = records.loot_path(engagement, card.name_key, handle).read_bytes()
+    plain = (json.dumps({"handle": handle, "kind": kind, "value": value, "first_run": first_run, "tool": "zap"},
+                        indent=2, sort_keys=True) + "\n").encode()
+    with keystore.unwrapped(engagement, keystore.configured()) as keys:
+        return json.loads(evidence.open_(keys.private_key, blob, evidence.Header(engagement, "loot"), hashlib.sha256(plain).hexdigest()))
 
 
 def no_cut_placeholder(text):
@@ -115,14 +135,35 @@ def test_the_store_keeps_each_secret_once_owner_only_with_its_kind_and_first_run
     scrubbed("Cookie: JSESSIONID=KNIGHTCANARYSESSION0001", run_id="second")
     (kind, handle) = HANDLE.findall(text)[0]
     folder = records.loot_dir(ENGAGEMENT)
-    assert folder == records.home() / "loot" / ENGAGEMENT
+    assert folder == records.engagement_dir(ENGAGEMENT) / "loot"
     assert folder.stat().st_mode & 0o777 == 0o700 and folder.parent.stat().st_mode & 0o777 == 0o700
-    key = folder / "handle.key"
-    assert key.stat().st_mode & 0o777 == 0o600 and len(key.read_bytes()) == 32
-    entry = folder / f"{handle}.json"
+    entry = records.loot_path(ENGAGEMENT, keystore.writer_card(ENGAGEMENT).name_key, handle)
     assert entry.stat().st_mode & 0o777 == 0o600
-    assert json.loads(entry.read_text()) == {"handle": handle, "kind": "cookie", "value": "KNIGHTCANARYSESSION0001", "first_run": "first", "tool": "zap"}
-    assert sorted(p.name for p in folder.iterdir()) == [f"{handle}.json", "handle.key"]
+    assert stored(handle, "cookie", "KNIGHTCANARYSESSION0001", "first") == {"handle": handle, "kind": "cookie", "value": "KNIGHTCANARYSESSION0001", "first_run": "first", "tool": "zap"}
+    assert [p.name for p in folder.iterdir()] == [entry.name]
+
+
+
+def test_a_loot_value_is_sealed():
+    # Failed before its fix: the loot store kept each value in a plaintext file named by its handle, with
+    # handle.key beside it. Each value is a sealed object of kind loot in the engagement's folder now, under a name keyed
+    # by its name key, and the handle key is the writer card's: no file under the Knight home holds the value.
+    card = keystore.writer_card(ENGAGEMENT)
+    text, count = scrubbed("Set-Cookie: JSESSIONID=KNIGHTCANARYSESSION0001; Path=/", run_id="first")
+    assert count == 1
+    files = [p for p in records.home().rglob("*") if p.is_file()]
+    assert not [p for p in files if b"KNIGHTCANARYSESSION0001" in p.read_bytes()]
+    assert "handle.key" not in {p.name for p in files}
+    ((kind, handle),) = HANDLE.findall(text)
+    assert handle == "L-" + hmac.new(card.loot_key, b"cookie\x00KNIGHTCANARYSESSION0001", hashlib.sha256).hexdigest()[:12]
+    (path,) = records.loot_dir(ENGAGEMENT).iterdir()
+    assert path.parent == records.engagement_dir(ENGAGEMENT) / "loot"
+    assert path.name == evidence.name(card.name_key, "loot", hashlib.sha256(handle.encode()).hexdigest())
+    plain = (json.dumps({"handle": handle, "kind": kind, "value": "KNIGHTCANARYSESSION0001", "first_run": "first", "tool": "zap"},
+                        indent=2, sort_keys=True) + "\n").encode()
+    with keystore.unwrapped(ENGAGEMENT, keystore.configured()) as keys:
+        opened = evidence.open_(keys.private_key, path.read_bytes(), evidence.Header(ENGAGEMENT, "loot"), hashlib.sha256(plain).hexdigest())
+    assert opened == plain
 
 
 def test_nothing_is_written_when_no_secret_is_found():
@@ -178,7 +219,7 @@ def test_the_finding_id_holds_across_two_scans_with_different_session_values_and
         paths.append(finding["location"]["path"])
     assert ids[0] == ids[1] and paths[0] == paths[1] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     # The two values were different secrets, so the store holds two entries under two handles.
-    assert len([p for p in records.loot_dir(ENGAGEMENT).iterdir() if p.name != "handle.key"]) == 2
+    assert len(list(records.loot_dir(ENGAGEMENT).iterdir())) == 2
     # Two scans that differ only in a param that is the session value itself give one id too.
     for n in ("0001", "0002"):
         alerts = parse.zap_json_v1(report(f"http://juice-shop.lab.test:3000/search?token=KNIGHTCANARYSESSION{n}", f"KNIGHTCANARYSESSION{n}", param=f"KNIGHTCANARYSESSION{n}"))
@@ -219,14 +260,12 @@ def test_a_scrubbed_field_stays_within_the_parser_cap_and_never_ends_in_a_cut_ha
     assert count == 1 and HANDLE.search(text) and len(text) <= parse.MAX_FIELD
 
 
-def test_the_key_file_is_the_hmac_key_and_a_short_one_is_refused():
+def test_the_writer_cards_handle_key_is_the_hmac_key_and_an_engagement_with_no_key_is_refused():
     one = loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
-    key = (records.loot_dir(ENGAGEMENT) / "handle.key").read_bytes()
-    import hmac
+    key = keystore.writer_card(ENGAGEMENT).loot_key
     assert one == "L-" + hmac.new(key, b"cookie\x00KNIGHTCANARYSESSION0001", hashlib.sha256).hexdigest()[:12]
-    (records.loot_dir(ENGAGEMENT) / "handle.key").write_bytes(b"short")
-    with pytest.raises(loot.LootError, match="32-byte key"):
-        loot.handle(ENGAGEMENT, "cookie", "KNIGHTCANARYSESSION0001")
+    with pytest.raises(loot.LootError, match="no evidence key"):
+        loot.handle("loot-unit-003", "cookie", "KNIGHTCANARYSESSION0001")
 
 
 def test_an_engagement_id_that_cannot_name_a_folder_is_refused():
@@ -266,8 +305,7 @@ def test_a_value_quoted_in_html_evidence_is_the_bare_value_and_is_replaced_where
     h = loot.handle(ENGAGEMENT, "url_secret", "KNIGHTCANARYTOKEN0010")
     assert out["evidence"] == '<a href="/account?token={loot:url_secret:' + h + '}">x</a>'
     assert out["attack"] == "{loot:url_secret:" + h + "}"
-    stored = json.loads((records.loot_dir(ENGAGEMENT) / f"{h}.json").read_text())
-    assert stored["value"] == "KNIGHTCANARYTOKEN0010"
+    assert stored(h, "url_secret", "KNIGHTCANARYTOKEN0010", "r1")["value"] == "KNIGHTCANARYTOKEN0010"
 
 
 def test_a_path_parameter_before_another_segment_keeps_the_segment_and_scrubs_the_bare_evidence():
@@ -287,10 +325,10 @@ def test_a_planted_value_that_is_a_piece_of_a_handle_corrupts_no_other_handle():
     h = loot.handle(ENGAGEMENT, "cookie", "abcdefgh12345678")
     assert out[0]["evidence"] == "Set-Cookie: sid={loot:cookie:" + h + "}; Path=/", out[0]["evidence"]
     assert HANDLE.findall(out[0]["evidence"]) == [("cookie", h)]
-    # Every handle written resolves to a file in the store.
+    # Every handle written resolves to an entry in the store.
     for row in out:
         for _, handle in HANDLE.findall(row["evidence"]):
-            assert (records.loot_dir(ENGAGEMENT) / f"{handle}.json").is_file(), handle
+            assert records.loot_path(ENGAGEMENT, keystore.writer_card(ENGAGEMENT).name_key, handle).is_file(), handle
     # A value that reads as a handle, a placeholder or a piece of one is never taken as a secret.
     for text in ("Set-Cookie: sid=L-0123456789ab; Path=/", "Set-Cookie: sid=xxL-0123456789abxx; Path=/", "Set-Cookie: sid=zzloot:zz; Path=/", "/cart;jsessionid={loot:url_secret}"):
         assert scrubbed(text) == (text, 0), text
@@ -420,11 +458,14 @@ def test_a_zap_path_the_scrub_cuts_back_to_the_url_cap_is_marked_truncated():
 def test_a_loot_folder_or_key_the_file_system_refuses_is_a_loot_error():
     """run.execute and findings.collect catch LootError alone; any other error would escape them after the tool ran."""
     rows = [{"evidence": "Authorization: Bearer KNIGHTCANARYBEARER0004"}]
-    records.home().mkdir(parents=True, exist_ok=True)
-    (records.home() / "loot").write_text("not a folder\n")
+    records.loot_dir(ENGAGEMENT).write_text("not a folder\n")
     with pytest.raises(loot.LootError, match="cannot"):
         loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})
-    (records.home() / "loot").unlink()
-    (records.loot_dir(ENGAGEMENT) / loot.KEY_FILE).mkdir(parents=True)
+    records.loot_dir(ENGAGEMENT).unlink()
+    # A writer card the file system no longer gives up is a LootError too.
+    keystore.forget()
+    records.forget()
+    for card in records.engagement_dir(ENGAGEMENT).joinpath("keys").iterdir():
+        card.unlink()
     with pytest.raises(loot.LootError, match="cannot"):
         loot.scrub(ENGAGEMENT, "r1", "zap", rows, {"evidence": parse.MAX_FIELD})

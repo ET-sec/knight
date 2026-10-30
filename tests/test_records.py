@@ -105,18 +105,23 @@ def test_keep_sealed_and_sealed_refuse_a_digest_that_is_not_a_sha256_and_write_n
     with pytest.raises(records.RecordError, match="is not a SHA-256 in lower-case hexadecimal"):
         records.keep_sealed(ENGAGEMENT, digest, b"sealed bytes")
     with pytest.raises(records.RecordError, match="is not a SHA-256 in lower-case hexadecimal"):
-        records.sealed(ENGAGEMENT, digest)
+        records.open(ENGAGEMENT).sealed(digest)
     assert files_under(home) == before
     assert not (records.osint_dir(ENGAGEMENT) / "raw").exists()
 
 
-def test_keep_sealed_keeps_a_reply_under_raw_and_sealed_reads_it_back():
+def test_keep_sealed_keeps_a_reply_sealed_under_raw_and_the_reader_opens_it():
+    card = sealed.key(ENGAGEMENT)
     digest = hashlib.sha256(b"plain").hexdigest()
-    path = records.keep_sealed(ENGAGEMENT, digest, b"first")
-    assert path == records.osint_dir(ENGAGEMENT) / "raw" / digest
-    # One already kept stays as it is.
-    assert records.keep_sealed(ENGAGEMENT, digest, b"second") == path
-    assert records.sealed(ENGAGEMENT, digest) == b"first"
+    path = records.keep_sealed(ENGAGEMENT, digest, b"plain")
+    assert path == records.osint_dir(ENGAGEMENT) / "raw" / evidence.name(card.name_key, records.RAW, digest)
+    assert b"plain" not in path.read_bytes()
+    first = path.read_bytes()
+    # One already kept stays as it is, and a reply that does not hash to its name is refused.
+    assert records.keep_sealed(ENGAGEMENT, digest, b"plain") == path and path.read_bytes() == first
+    with pytest.raises(records.RecordError, match="does not match its hash"):
+        records.keep_sealed(ENGAGEMENT, digest, b"other")
+    assert records.open(ENGAGEMENT).sealed(digest) == b"plain"
 
 
 def test_write_run_record_returns_the_sha256_of_the_plaintext_it_sealed():
@@ -143,7 +148,12 @@ def test_the_path_helpers_name_folders_under_knight_home_and_refuse_ids_that_can
     assert records.evidence_path(ENGAGEMENT, name_key, digest) == folder / "evidence" / evidence.name(name_key, records.EVIDENCE, digest)
     assert records.run_dir(ENGAGEMENT, "r1") == folder / "runs" / "r1"
     assert records.osint_dir(ENGAGEMENT) == folder / "osint"
-    assert records.loot_dir(ENGAGEMENT) == home / "loot" / ENGAGEMENT
+    assert records.loot_dir(ENGAGEMENT) == folder / "loot"
+    handle = "L-" + "0" * 12
+    assert records.loot_path(ENGAGEMENT, name_key, handle) == \
+        folder / "loot" / evidence.name(name_key, records.LOOT, hashlib.sha256(handle.encode()).hexdigest())
+    with pytest.raises(records.RecordError, match="is not L- and 12"):
+        records.loot_path(ENGAGEMENT, name_key, "../handle.key")
     with pytest.raises(records.RecordError, match="is not a SHA-256"):
         records.evidence_path(ENGAGEMENT, name_key, "../token.key")
     with pytest.raises(records.RecordError, match="cannot name"):

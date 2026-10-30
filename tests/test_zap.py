@@ -534,8 +534,10 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
     assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
-    store = home / "loot" / "lab-001"
-    assert sorted(p.name for p in store.iterdir() if p.name != "handle.key") == sorted(p.name for p in store.glob("L-*.json")) and len(list(store.glob("L-*.json"))) == 6
+    # Six secrets, each a sealed object of kind loot under a keyed name in the engagement's folder; no file holds a canary.
+    store = records.loot_dir("lab-001")
+    assert len(list(store.iterdir())) == 6
+    assert not [p for p in store.iterdir() if any(c.encode() in p.read_bytes() for c in CANARIES)]
 
 
 @needs_opa
