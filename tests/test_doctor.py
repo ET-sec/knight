@@ -838,7 +838,7 @@ def test_doctor_names_the_engagements_whose_evidence_is_not_sealed(home, tmutil)
     _plain_call(PLAIN_ENGAGEMENT)
     sealed.key(SEALED_ENGAGEMENT)
     row = doctor.evidence_sealed()
-    assert row.status == doctor.WARN and f"knight evidence migrate {PLAIN_ENGAGEMENT}" in row.detail, row
+    assert row.status == doctor.WARN and f"knight evidence migrate {PLAIN_ENGAGEMENT} --scope <its signed scope> --pub <the operator's public key>" in row.detail, row
     assert SEALED_ENGAGEMENT not in row.detail, row
     migrate.migrate(PLAIN_ENGAGEMENT, keystore.FileCustody(), scope={})
     row = doctor.evidence_sealed()

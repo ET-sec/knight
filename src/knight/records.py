@@ -324,10 +324,14 @@ def unmigrated(entries: list[dict[str, Any]]) -> bool:
     return False
 
 
+def migrate_command(engagement: str) -> str:
+    """The `knight evidence migrate` command for the engagement, with the two options it cannot run without."""
+    return f"knight evidence migrate {engagement} --scope <its signed scope> --pub <the operator's public key>"
+
+
 def migrate_refusal(engagement: str) -> str:
     """Why an engagement whose chain names plaintext records is refused, with the command that seals them."""
-    return (f"engagement {engagement} holds records written before its evidence was sealed; run: knight evidence migrate "
-            f"{engagement}")
+    return f"engagement {engagement} holds records written before its evidence was sealed; run: {migrate_command(engagement)}"
 
 
 # The private key and name key of each engagement a reader unwrapped in this process, by $KNIGHT_HOME and engagement.

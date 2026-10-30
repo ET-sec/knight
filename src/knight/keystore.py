@@ -679,7 +679,7 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     custody = configured()
     if custody.kind != FileCustody.kind:
         raise KeystoreError(f"engagement {engagement} has no evidence key, and {custody.kind} custody makes one only with "
-                            f"the operator there, never inside a run; run: knight evidence migrate {engagement}")
+                            f"the operator there, never inside a run; run: {records.migrate_command(engagement)}")
     try:
         return create(engagement, custody, scope=scope)
     except KeystoreError:

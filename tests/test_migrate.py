@@ -138,7 +138,7 @@ def test_plaintext_another_chain_still_names_is_kept(home, tmp_path, keys, capsy
     capsys.readouterr()
     assert migrated(tmp_path, keys, "lab-001") == 0
     out = capsys.readouterr().out
-    assert shared.exists() and "lab-002" in out and "knight evidence migrate lab-002" in out
+    assert shared.exists() and "lab-002" in out and "run: knight evidence migrate lab-002 --scope <its signed scope> --pub <the operator's public key>" in out
     assert not (plaintext.root() / "runs" / "r1").exists() and (plaintext.root() / "runs" / "r2").exists()
     assert graph.build("lab-001")["nodes"]
     assert migrated(tmp_path, keys, "lab-002") == 0

@@ -10,6 +10,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 import conftest
@@ -296,10 +297,12 @@ def test_an_unmigrated_engagement_is_refused_with_the_migrate_command():
     (folder / "old.json").write_bytes(raw)
     audit.append(ENGAGEMENT, "call", {"status": "done", "run_id": "r1", "target": "host.example.com", "evidence_sha256": None,
                                       "record": "old.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
-    with pytest.raises(graph.GraphError, match=f"knight evidence migrate {ENGAGEMENT}"):
+    # Failed before its fix: the command named left out --scope and --pub, which it cannot run without.
+    command = re.escape(f"run: knight evidence migrate {ENGAGEMENT} --scope <its signed scope> --pub <the operator's public key>")
+    with pytest.raises(graph.GraphError, match=command):
         graph.build(ENGAGEMENT)
     # Nor does a run make a key beside it: its writers would seal to a key the old records never had.
-    with pytest.raises(keystore.KeystoreError, match=f"knight evidence migrate {ENGAGEMENT}"):
+    with pytest.raises(keystore.KeystoreError, match=command):
         keystore.ensure(ENGAGEMENT, scope={"engagement": ENGAGEMENT})
     assert not records.engagement_dir(ENGAGEMENT).exists()
 

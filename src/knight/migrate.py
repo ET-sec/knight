@@ -196,12 +196,12 @@ def _sweep(out: Outcome) -> None:
         if not path.is_file():
             continue
         if path in needed:
-            out.kept.append((path, "; ".join(f"{name} still names it; run: knight evidence migrate {name}" for name in needed[path])))
+            out.kept.append((path, "; ".join(f"{name} still names it; run: {records.migrate_command(name)}" for name in needed[path])))
             left.update(name for name, item, _card in held if item.kind in (records.RAW, records.LOOT))
             continue
         unsealed = [name for name, item, card in held if card is not None and not records.sealed_twin(name, card.name_key, item).exists()]
         if unsealed:
-            out.kept.append((path, "; ".join(f"{name} holds no sealed copy; run: knight evidence migrate {name}" for name in unsealed)))
+            out.kept.append((path, "; ".join(f"{name} holds no sealed copy; run: {records.migrate_command(name)}" for name in unsealed)))
             left.update(name for name, item, _card in held if item.kind in (records.RAW, records.LOOT))
             continue
         records.plaintext_remove(path)

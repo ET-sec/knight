@@ -342,7 +342,8 @@ def test_close_keeps_plaintext_another_open_chain_still_names_and_says_which(hom
     shared = home / "evidence" / audit.entries(OTHER)[-1]["data"]["evidence_sha256"]
     out = closed(ENGAGEMENT, keys, verified)
     assert shared.exists() and not (home / "runs" / "r1").exists() and (home / "runs" / "r2").exists()
-    assert f"{shared} is still named by {OTHER}; run: knight evidence migrate {OTHER}" in " ".join(out.manual)
+    assert (f"{shared} is still named by {OTHER}; run: knight evidence migrate {OTHER} --scope <its signed scope> --pub "
+            "<the operator's public key>") in out.manual
 
 
 def test_migrate_on_a_closed_engagement_sweeps_without_its_card(home, tmp_path, keys, idle_daemons, capsys):

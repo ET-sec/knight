@@ -144,7 +144,7 @@ def _still_named(engagement: str, items: list[records.Plaintext]) -> dict[Path, 
             for path, item in wanted.items():
                 if text is None or item.name.encode() in text:
                     held.setdefault(path, []).append(f"{name}, whose audit chain does not verify; once it does, run: "
-                                                     f"knight evidence migrate {name}")
+                                                     f"{records.migrate_command(name)}")
             continue
         if audit.closed_entry(entries) is not None:
             continue
@@ -159,7 +159,7 @@ def _still_named(engagement: str, items: list[records.Plaintext]) -> dict[Path, 
                 continue
             if card is not None and records.sealed_twin(name, card.name_key, item).exists():
                 continue
-            held.setdefault(item.path, []).append(f"{name}; run: knight evidence migrate {name}")
+            held.setdefault(item.path, []).append(f"{name}; run: {records.migrate_command(name)}")
     return held
 
 

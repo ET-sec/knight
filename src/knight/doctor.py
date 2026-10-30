@@ -751,7 +751,7 @@ def evidence_sealed() -> Check:
     problems: list[str] = []
     if pending:
         problems.append("records written before evidence was sealed stay plaintext, and runs and reads refuse them, until "
-                        "you run: " + "; ".join(f"knight evidence migrate {name}" for name in pending))
+                        "you run: " + "; ".join(records.migrate_command(name) for name in pending))
     if broken:
         problems.append(f"the audit chain of {', '.join(broken)} does not verify; run knight audit verify on it")
     if problems:
