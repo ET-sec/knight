@@ -23,6 +23,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import anchorfix
+from test_approval import check_profile, file_call  # noqa: F401 - check_profile is a fixture
 from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -901,7 +902,7 @@ def test_a_scope_signed_by_an_unpinned_key_is_refused_at_verify(tmp_path, monkey
 def test_an_approval_signed_by_an_unpinned_key_is_refused(tmp_path, monkeypatch, owner_and_agent):
     owner, agent = owner_and_agent
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check",
-            "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+            "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64}
     earlier = approval.sign(dict(call), "operator-1", agent[0])
     _pin(tmp_path, monkeypatch, owner[1])
     with pytest.raises(anchor.AnchorError, match=PINNED):
@@ -1217,12 +1218,13 @@ def _scope_doc(tmp_path, name="lab.yaml", **changes):
 
 GATED = {
     "capture": {"capture": ["juice-shop.lab.test"]},
-    "standing approvals": {"standing_approvals": [{"lane": "web", "tool": "sqlmap", "target": "juice-shop.lab.test"}], "autonomy": {"level": "standing"}},
+    "standing approvals": {"standing_approvals": [{"lane": "web", "tool": "sqlmap", "target": "juice-shop.lab.test", "exec_sha256": "e" * 64}],
+                           "autonomy": {"level": "standing"}},
     "autonomous": {"autonomy": {"level": "autonomous"}},
     "allow_never_auto": {"autonomy": {"level": "ask", "allow_never_auto": ["data_change"]}},
 }
 CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "infra", "tool": "metasploit", "profile": "check",
-        "target": "juice-shop.lab.test", "args_sha256": "a" * 64}
+        "target": "juice-shop.lab.test", "args_sha256": "a" * 64, "exec_sha256": "e" * 64}
 
 
 @pytest.fixture
@@ -1472,7 +1474,7 @@ def test_batch_sign_refuses_a_key_file_only_batch_when_the_scope_lists_approvers
 
 @pytest.mark.parametrize("admin", [False, True])
 @pytest.mark.parametrize("listed", [False, True])
-def test_approve_call_refuses_a_key_file_only_approval_when_anchored(tmp_path, monkeypatch, owner_and_agent, laptop, admin, listed, capsys):
+def test_approve_call_refuses_a_key_file_only_approval_when_anchored(tmp_path, monkeypatch, owner_and_agent, laptop, check_profile, admin, listed, capsys):
     # knight approve --call on an anchored host with admin mode off wrote an approval the key file alone
     # signed, one the gate then refuses, when the scope listed no approver or --no-passkey was given. It now refuses
     # before signing anything, as batch.sign does for a plan batch. Admin mode waives that, and the key file signs.
@@ -1485,8 +1487,10 @@ def test_approve_call_refuses_a_key_file_only_approval_when_anchored(tmp_path, m
         scope.sign(lab, owner[0], laptop.signer())
     else:
         scope.sign(lab, owner[0])
+    # knight approve --call fills exec_sha256 from a dry run, so the file holds a call that runs (check_profile) with
+    # the harness's argument hash and no exec_sha256.
     call = tmp_path / "call.json"
-    call.write_text(json.dumps(CALL), encoding="utf-8")
+    call.write_text(json.dumps(file_call(lab, owner, CALL)), encoding="utf-8")
     out = tmp_path / "approval.json"
     monkeypatch.setattr(cli, "_signer", lambda args: pytest.fail("approve asked for a passkey under --no-passkey"))
     argv = ["approve", "--scope", str(lab), "--key", str(owner[0]), "--call", str(call), "--out", str(out), "--no-passkey"]
@@ -1819,7 +1823,7 @@ def test_a_call_under_admin_mode_says_so_in_its_commit(tmp_path, monkeypatch, ow
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
     # Only the anchor is under test: the gate says yes.
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     result = run.execute(dict(SCAN), verified, owner[1])
     assert result.status == "done", result.reasons
     (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
@@ -1844,11 +1848,12 @@ def test_a_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, monkey
         return anchor.render(anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin))
 
     path = anchorfix.install(tmp_path, monkeypatch, body(False))
-    call = dict(SCAN, args_sha256=run.execute(dict(SCAN), verified, owner[1], dry_run=True).call["args_sha256"])
+    dry = run.execute(dict(SCAN), verified, owner[1], dry_run=True).call
+    call = dict(SCAN, args_sha256=dry["args_sha256"], exec_sha256=dry["exec_sha256"])
     signed = approval.sign(dict(call), "operator-1", owner[0])
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     read = anchor.require
 
     def then_admin(tool_class):
@@ -1897,7 +1902,7 @@ def test_a_batch_call_is_held_to_the_admin_mode_its_anchor_read_found(tmp_path, 
         "signed_by": "operator-1", "expires": (approval._now() + timedelta(minutes=5)).strftime(approval.STAMP), "nonce": "n" * 22,
     }
     doc["signature"] = base64.b64encode(batch._private_key(owner[0]).sign(batch.canonical_bytes(doc))).decode("ascii")
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     _flip_after_require(monkeypatch, path, body(True))
     result = run.execute(dict(SCAN, plan_sha256=plan_sha, rank=1), verified, owner[1], batch_doc=doc)
     assert result.status == "refused" and "needs a passkey signature" in " ".join(result.reasons), result.reasons
@@ -1921,11 +1926,12 @@ def test_a_call_keeps_the_admin_mode_its_anchor_read_found_when_it_is_turned_off
 
     first = body(True)
     path = anchorfix.install(tmp_path, monkeypatch, first)
-    call = dict(SCAN, args_sha256=run.execute(dict(SCAN), verified, owner[1], dry_run=True).call["args_sha256"])
+    dry = run.execute(dict(SCAN), verified, owner[1], dry_run=True).call
+    call = dict(SCAN, args_sha256=dry["args_sha256"], exec_sha256=dry["exec_sha256"])
     signed = approval.sign(dict(call), "operator-1", owner[0])
     fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
     fake.answers = {"nmap.service_scan": lambda r: b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/></host></nmaprun>'}
-    monkeypatch.setattr(run.gate, "ask", lambda c, s: run.gate.Decision(True, []))
+    monkeypatch.setattr(run.gate, "ask", lambda c, s, **k: run.gate.Decision(True, []))
     _flip_after_require(monkeypatch, path, body(False))
     result = run.execute(dict(call), verified, owner[1], approval_doc=signed)
     assert result.status == "done", result.reasons

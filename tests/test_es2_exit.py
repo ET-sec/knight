@@ -50,7 +50,7 @@ def nmap(target: str, **more) -> dict:
 
 def signed_for(call: dict) -> dict:
     """`call` with the operator's verified signature over it, as the run loop hands the gate a checked approval."""
-    approval = {k: call.get(k) for k in ("engagement", "run_id", "lane", "tool", "target", "args_sha256")}
+    approval = {k: call.get(k) for k in ("engagement", "run_id", "lane", "tool", "target", "args_sha256", "exec_sha256")}
     if "profile" in call:
         approval["profile"] = call["profile"]
     return {**call, "approval": {**approval, "signature_verified": True, "signed_by": "op", "expires": EXPIRES}}
@@ -175,8 +175,8 @@ def test_an_unsigned_zone_proof_never_opens_exploit_or_capture(tmp_path, monkeyp
         assert strength == ("unsigned" if target == "unsigned.test" else "validated")
         assert gate.ask(nmap(target), checked).allow, target
         risky = {
-            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "metasploit", "profile": "check", "inputs": {}, "args_sha256": "a" * 64}),
-            "capture": signed_for({**nmap(target), "lane": "capture", "tool": "tshark", "inputs": {}, "args_sha256": "b" * 64}),
+            "exploit": signed_for({**nmap(target), "lane": "infra", "tool": "metasploit", "profile": "check", "inputs": {}, "args_sha256": "a" * 64, "exec_sha256": "e" * 64}),
+            "capture": signed_for({**nmap(target), "lane": "capture", "tool": "tshark", "inputs": {}, "args_sha256": "b" * 64, "exec_sha256": "f" * 64}),
         }
         for cls, call in risky.items():
             decision = gate.ask(call, checked)
