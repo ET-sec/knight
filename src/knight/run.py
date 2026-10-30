@@ -399,8 +399,9 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             # Only a failure whose full text stays in the sealed run record carries its code beside the fixed reason.
             **({"reason_code": result.reason_code} if result.reason_code else {}),
         },
-        # A call that committed takes one outcome: a second `call` entry naming its start is refused.
-        check=one_outcome(start) if type(start) is int else None,
+        # A call that committed takes one outcome: a second `call` entry naming its start is refused. No call is
+        # recorded once the chain holds engagement_closed, so a call that outlived close cannot extend a closed chain.
+        check=audit.not_closed(result.call["engagement"], one_outcome(start) if type(start) is int else None),
     )
 
 

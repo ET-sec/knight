@@ -159,10 +159,24 @@ def engagements_dir() -> Path:
 
 
 def _card(engagement: str) -> keystore.WriterCard:
+    """The card a writer seals with; refused once the engagement is closed, even when this process holds the card from
+    before the close, so a writer that outlived close never puts its purged store back."""
     try:
+        if audit.closed_path(engagement).exists():
+            raise keystore.KeystoreError(_closed(engagement))
         return keystore.ensured(engagement)
-    except keystore.KeystoreError as exc:
+    except (keystore.KeystoreError, audit.AuditError) as exc:
         raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
+
+
+def _closed(engagement: str) -> str:
+    try:
+        shut = audit.closed_entry(audit.entries(engagement))
+    except audit.AuditError:
+        shut = None
+    if shut is not None:
+        return audit.closed_refusal(engagement, shut)
+    return f"engagement {engagement} is closed ({audit.closed_path(engagement)}); reopening it needs a new engagement id"
 
 
 def _seal(card: keystore.WriterCard, kind: str, data: bytes) -> bytes:

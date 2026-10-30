@@ -443,13 +443,15 @@ def _is_source(tool: str) -> bool:
 
 
 def _query(call: dict[str, Any], *, call_id: str | None = None, **data: Any) -> dict[str, Any]:
-    """Record one query. One that names a start is refused once an `abandoned` query names that start (`abandon`).
+    """Record one query. One that names a start is refused once an `abandoned` query names that start (`abandon`), and
+    every one once the chain holds `engagement_closed`, so a lookup that outlived close cannot extend a closed chain.
 
     `call_id` is the id osint.execute minted for the lookup; a lookup the dispatcher refused before the lane has none.
     """
     body = _query_body(call, call_id, **data)
     start = body.get("start_entry")
-    return audit.append(call["engagement"], QUERY, body, check=_not_abandoned(start) if type(start) is int else None)
+    return audit.append(call["engagement"], QUERY, body,
+                        check=audit.not_closed(call["engagement"], _not_abandoned(start) if type(start) is int else None))
 
 
 def _query_body(call: dict[str, Any], call_id: str | None, **data: Any) -> dict[str, Any]:

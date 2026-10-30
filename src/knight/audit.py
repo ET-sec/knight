@@ -471,6 +471,21 @@ def closed_refusal(engagement: str, entry: dict[str, Any]) -> str:
             "new key, and its evidence key is destroyed; reopening it needs a new engagement id")
 
 
+def not_closed(engagement: str, then: Callable[[list[dict[str, Any]]], str | None] | None = None) -> Callable[[list[dict[str, Any]]], str | None]:
+    """An append check that refuses the entry once the chain holds `engagement_closed`, then asks `then`, when given.
+
+    A call or a lookup that outlived close (its start closed by a halt while its process ran on) records nothing after it.
+    """
+
+    def check(entries: list[dict[str, Any]]) -> str | None:
+        shut = closed_entry(entries)
+        if shut is not None:
+            return closed_refusal(engagement, shut)
+        return then(entries) if then is not None else None
+
+    return check
+
+
 def halted(engagement: str) -> bool:
     return halt_path(engagement).exists() or closed_path(engagement).exists()
 

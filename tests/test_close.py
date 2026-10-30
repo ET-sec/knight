@@ -501,3 +501,42 @@ def test_close_refuses_while_a_call_holds_its_lease(home, tmp_path, keys, idle_d
         assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
     # Once that process has returned, its lease is free and close goes on.
     assert closed(ENGAGEMENT, keys, verified).entry["kind"] == audit.CLOSED
+
+
+def test_a_writer_holding_a_card_from_before_close_writes_nothing_after_it(two, keys):
+    # Failed before its fix: a knight run in another process passes keystore.ensure after the halt,
+    # which caches the writer card, and is refused as halted after close. Its write_record recreated the purged store
+    # through the cached card and appended a call entry after engagement_closed.
+    card = keystore.ensure(ENGAGEMENT, scope=two[ENGAGEMENT])
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    keystore._ENSURED[(str(records.home()), ENGAGEMENT)] = card
+    refused = run.Result("refused", {"engagement": ENGAGEMENT, "run_id": "r2", **SCAN}, reasons=["halted"],
+                         failure_class="policy")
+    with pytest.raises(records.RecordError, match=f"engagement {ENGAGEMENT} was closed at audit chain entry"):
+        run.write_record(refused, {})
+    assert not records.engagement_dir(ENGAGEMENT).exists()
+    assert kinds(ENGAGEMENT)[-1] == audit.CLOSED
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_the_chain_takes_no_call_or_query_after_engagement_closed(two, keys, started):
+    # Failed before its fix: one_outcome refused only a second outcome, and a call with no start was
+    # appended with no check at all, so a call that outlived close extended a closed chain. The closed marker is
+    # deleted, as in the moment between the entry and the marker, so only the chain can refuse.
+    from knight import osint
+
+    start = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": "b" * 32, "run_id": "r2", "lane": "scout", "tool": "nmap"})
+    # A halt that reached the daemon closes the start in the chain, while its process may still be on its way.
+    audit.halt(ENGAGEMENT, "again", "operator")
+    entry = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    audit.closed_path(ENGAGEMENT).unlink(missing_ok=True)
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    extra = {"start_entry": start["seq"], "call_id": "b" * 32} if started else {}
+    result = run.Result("done", {"engagement": ENGAGEMENT, "run_id": "r2", **SCAN})
+    with pytest.raises(audit.AuditError, match=audit.closed_refusal(ENGAGEMENT, entry)):
+        run._record_call(result, extra, Path("late.json"), "0" * 64)
+    lookup = {"engagement": ENGAGEMENT, "run_id": "r2", "tool": "crtsh", "subject_kind": "domain", "subject": "example.com",
+              **({"start_entry": start["seq"]} if started else {})}
+    with pytest.raises(audit.AuditError, match=audit.closed_refusal(ENGAGEMENT, entry)):
+        osint._query(lookup, call_id="b" * 32 if started else None, status="refused")
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before
