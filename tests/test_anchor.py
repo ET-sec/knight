@@ -1,6 +1,10 @@
-"""The root-owned anchor, its read side (step 3B/2) and `knight anchor init` (step 3B/3): /etc/knight/anchor.toml is read only when root owns it and every folder above it, and only when Knight understands every line.
+"""The root-owned anchor at /etc/knight/anchor.toml, step by step: it is read only when root owns it and every folder above it, and only when Knight understands every line.
 
-Each test in the first sections failed before step 3B/2, when the module `knight.anchor` did not exist; the init tests at the end failed before step 3B/3.
+The sections run in step order. Those before "knight anchor init" are step 3B/2: each test there failed before it,
+when the module `knight.anchor` did not exist. From "knight anchor init" on, each section header names the step whose
+tests failed before it, 3B/3 to 3B/7, and its opening comment says why they failed. A test whose own comment names
+another baseline keeps it: "a pin" held before and after its step, and "round 1" failed before the first round of
+fixes, as its comment says.
 """
 
 from __future__ import annotations
