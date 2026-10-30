@@ -582,9 +582,20 @@ def _authorize_record(args: argparse.Namespace) -> int:
         raise authorize.AuthorizationError(f"--expires {expires!r} must read YYYY-MM-DDTHH:MM:SSZ")
     value = authorize.record_value(sc, expires)
     well_known = {authorize._canonical(h) for h in auth.get("well_known") or [] if isinstance(h, str)}
+    mode = auth.get("mode")
+    admin: list[str] = []
+    if mode == "internal":
+        # The administrator's list as the harness would read it; a list refused whole frees nothing.
+        try:
+            admin = ranges.admin_ranges()
+        except ranges.RangesError:
+            admin = []
     print(f"authorization summary SHA-256: {authorize.summary_sha256(sc)}")
     for entry in sc.get("targets") or []:
-        if authorize.is_address(entry):
+        if mode == "internal" and isinstance(entry, str) and ranges.free_entry(entry, admin):
+            where = "inside the private ranges" if ranges.free_entry(entry, []) else "on the administrator's list"
+            print(f"\n{t(entry)}: {where}, which internal mode reaches with no proof.")
+        elif authorize.is_address(entry):
             net = ipaddress.ip_network(authorize._canonical(entry), strict=False)
             names = authorize.reverse_names(entry)
             if authorize._attest_only(net):
@@ -602,14 +613,19 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"\n{t(entry)}: the owner serves this one line at https://{t(authorize._canonical(entry))}{authorize.WELL_KNOWN_PATH}")
             print(f"  {value}")
             print(f"  Knight looks for the name's own TXT record first, at {authorize.record_name(token, authorize._canonical(entry))}, with this value; it proves the name with its zone's strength, and the file alone opens recon and scan only.")
-            if auth.get("mode") == "letter":
+            if mode == "letter":
                 print("  When it is served from the address Knight connects to for it, the same file proves that address for web calls that name the host.")
+            elif mode == "internal":
+                print("  When it is served from the address Knight connects to for it, the same file proves that address for web calls that name the host, where the name resolves outside the private ranges and the administrator's list.")
         else:
             print(f"\n{t(entry)}: the owner publishes this TXT record (here, or at a parent domain up to the registrable domain)")
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
-    if auth.get("mode") == "letter":
-        print(f"\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs this record in its reverse DNS zone, at _<token>._knight-authorization.<reverse name> for the address or its /{authorize.REVERSE_PARENT_V4} (IPv4) or /{authorize.REVERSE_PARENT_V6} (IPv6); for a host listed under authorization.well_known, the file served from the address proves it for web calls that name that host.")
+    reverse = f"A public address needs this record in its reverse DNS zone, at _<token>._knight-authorization.<reverse name> for the address or its /{authorize.REVERSE_PARENT_V4} (IPv4) or /{authorize.REVERSE_PARENT_V6} (IPv6); for a host listed under authorization.well_known, the file served from the address proves it for web calls that name that host."
+    if mode == "internal":
+        print(f"\nIn internal mode, when a name resolves outside the private ranges and the administrator's list, the address Knight connects to for it (the lowest address every resolver returned for it) needs its owner's proof too, as in letter mode: attest a carrier shared range it uses under authorization.attested. {reverse}")
+    if mode == "letter":
+        print(f"\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. {reverse}")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")

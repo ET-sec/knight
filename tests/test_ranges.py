@@ -16,9 +16,9 @@ import re
 from pathlib import Path
 
 import pytest
-from test_authorize import World, gate_list, letter, write_scope
+from test_authorize import LABEL, World, gate_list, letter, write_scope
 
-from knight import addresses, audit, decision, passkey, ranges, scope
+from knight import addresses, audit, cli, decision, passkey, ranges, scope
 
 
 @pytest.fixture
@@ -153,6 +153,22 @@ def test_the_gates_free_and_never_answers_equal_the_harness_in_both_families(add
 
 
 # --- the scope file and the chain ------------------------------------------------------
+
+
+def test_knight_authorize_record_gives_internal_mode_its_own_advice(admin, tmp_path, capsys):
+    # Record told an internal scope to attest a private range it reaches with no proof, and left out
+    # the resolved address and served file paragraphs that internal mode checks outside the free ranges.
+    admin.write_text(listing("198.51.100.0/24"))
+    sc = internal(targets=("10.20.0.0/24", "198.51.100.0/25", "app.example.test"), token=LABEL, well_known=["app.example.test"])
+    path, _ = write_scope(tmp_path, sc)
+    assert cli.main(["authorize", "record", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "10.20.0.0/24: inside the private ranges, which internal mode reaches with no proof" in out
+    assert "198.51.100.0/25: on the administrator's list, which internal mode reaches with no proof" in out
+    assert "attest it under authorization.attested" not in out
+    assert "When it is served from the address Knight connects to for it" in out
+    assert "In internal mode, when a name resolves outside the private ranges and the administrator's list" in out
+    assert "reverse DNS zone, at _<token>._knight-authorization.<reverse name>" in out
 
 
 def test_a_value_in_the_scope_file_is_discarded(admin, tmp_path):
