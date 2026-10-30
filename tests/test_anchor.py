@@ -364,6 +364,7 @@ def test_the_anchor_module_is_a_security_module():
 # --- knight anchor init: the text, the install command and B10's admin flag (step 3B/3) ------------------------
 #
 # Every test below failed before step 3B/3: anchor.render, anchor.install_command and the init command did not exist.
+# A test added in a later round says what it failed on before that round instead.
 
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
 
@@ -512,7 +513,10 @@ def stat_mode(st):
     return stat_module.S_IMODE(st.st_mode)
 
 
-# --- the init command -----------------------------------------------------------------------------------------
+# --- the init command (step 3B/3) -----------------------------------------------------------------------------
+#
+# Every test below failed before step 3B/3, when the init command did not exist. A test added in a later round
+# keeps its own baseline: it says what it failed on before that round.
 
 
 @pytest.fixture
