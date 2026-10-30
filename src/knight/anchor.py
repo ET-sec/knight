@@ -31,7 +31,10 @@ module starts no program: tests/test_anchor.py holds it to that.
 The root check. The anchor is trusted only when it is a regular file, not a symbolic link, owned by root and
 writable by no group and no one else, and when every folder above it, by its real path up to /, is owned by root
 and writable by no group and no one else. A user who owned any folder on that path could rename the root-owned
-folder away and put one of their own in its place.
+folder away and put one of their own in its place. On macOS the file and every folder on that path must also carry no
+access control list (ACL), since macOS keeps ACL entries apart from the mode bits and one can grant a user write to a
+file of mode 0644. `load` then checks the file it opened, by its device and inode, its owner, its type and its mode,
+so the text it reads is the text of the file the check found.
 
 It fails closed. `parse` refuses a version other than 1, a key it does not know at any level and a value of the
 wrong shape, so an anchor Knight does not fully understand is never read as if it said less.
@@ -53,6 +56,7 @@ when any module binds `ENFORCE` or `FREE_CLASSES` again, or when `ENFORCE` is de
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -154,30 +158,82 @@ def _folders(folder: Path, stop: Path | None) -> Iterator[Path]:
             return
 
 
-def root_owned_problem(path: Path, owner: int | None = None) -> str | None:
-    """Why `path` cannot be trusted as a file only root can change, or None. OSError when it cannot be read.
+# The type macOS keeps a file's ACL entries under, ACL_TYPE_EXTENDED in <sys/acl.h>.
+ACL_TYPE_EXTENDED = 0x100
 
-    The file must be a regular file and not a symbolic link. It and every folder above it, by real path, must be
-    owned by `owner` (ROOT_UID unless named) and writable by no group and no one else. A folder above may be a link,
-    as /etc is on macOS: the walk follows it to where it really is and checks that.
+
+def _has_acl(path: Path) -> bool:
+    """Whether `path` itself, never what a link names, carries an access control list. OSError when it cannot be read.
+
+    Only macOS is asked: there ACL entries live apart from the mode bits. On Linux, chmod writes a POSIX ACL's mask
+    into the group bits, so a named entry that grants write shows as the group write bit the root check refuses.
+    The C library is called in process, through ctypes, so no program is started.
     """
-    if os.name == "nt":  # pragma: no cover - Windows runs are manual
-        return f"{path}: ownership is not checked on Windows, so Knight trusts no anchor there"
+    if sys.platform != "darwin":
+        return False
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    get = libc.acl_get_link_np
+    get.restype = ctypes.c_void_p
+    get.argtypes = (ctypes.c_char_p, ctypes.c_int)
+    acl = get(os.fsencode(path), ACL_TYPE_EXTENDED)
+    if acl is None:
+        # ENOENT is how macOS says the file has no ACL; the caller has just read the file itself with lstat.
+        code = ctypes.get_errno()
+        if code == errno.ENOENT:
+            return False
+        raise OSError(code, os.strerror(code), str(path))
+    libc.acl_free.argtypes = (ctypes.c_void_p,)
+    libc.acl_free(acl)
+    return True
+
+
+def _root_owned(path: Path, owner: int | None) -> tuple[str | None, os.stat_result]:
+    """`root_owned_problem`, with the lstat of the file it checked, which `load` compares with the file it opens."""
     uid = ROOT_UID if owner is None else owner
     folder = Path(os.path.realpath(path.parent))
     target = folder / path.name
     st = os.lstat(target)
     if stat.S_ISLNK(st.st_mode):
-        return f"{target} is a symbolic link"
+        return f"{target} is a symbolic link", st
     if not stat.S_ISREG(st.st_mode):
-        return f"{target} is not a regular file"
+        return f"{target} is not a regular file", st
     stop = None if STOP_AT is None else Path(os.path.realpath(STOP_AT))
     for level in (target, *_folders(folder, stop)):
         level_st = st if level == target else os.lstat(level)
         if level_st.st_uid != uid:
-            return f"{level} is not owned by root"
+            return f"{level} is not owned by root", st
         if level_st.st_mode & 0o022:
-            return f"{level} is writable by its group or by everyone"
+            return f"{level} is writable by its group or by everyone", st
+        if _has_acl(level):
+            return f"{level} carries an access control list, which can let an account other than root change it", st
+    return None, st
+
+
+def root_owned_problem(path: Path, owner: int | None = None) -> str | None:
+    """Why `path` cannot be trusted as a file only root can change, or None. OSError when it cannot be read.
+
+    The file must be a regular file and not a symbolic link. It and every folder above it, by real path, must be
+    owned by `owner` (ROOT_UID unless named), writable by no group and no one else, and on macOS carry no access
+    control list. A folder above may be a link, as /etc is on macOS: the walk follows it to where it really is and
+    checks that.
+    """
+    if os.name == "nt":  # pragma: no cover - Windows runs are manual
+        return f"{path}: ownership is not checked on Windows, so Knight trusts no anchor there"
+    return _root_owned(path, owner)[0]
+
+
+def _opened_problem(path: Path, opened: os.stat_result, checked: os.stat_result) -> str | None:
+    """Why the file `load` opened at `path` is not the root-owned file the check found, or None."""
+    if (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
+        return f"{path} is not the file the check found: it was replaced between the check and the read"
+    if not stat.S_ISREG(opened.st_mode):
+        return f"{path} is not a regular file"
+    if opened.st_uid != ROOT_UID:
+        return f"{path} is not owned by root"
+    if opened.st_mode & 0o022:
+        return f"{path} is writable by its group or by everyone"
     return None
 
 
@@ -292,8 +348,10 @@ def parse(text: str, where: Path) -> Anchor:
 def load() -> Anchor | None:
     """The installed anchor, or None when there is none; AnchorError when it is unsafe, unreadable or not understood."""
     path = anchor_path()
+    if os.name == "nt":  # pragma: no cover - Windows runs are manual
+        raise AnchorError(f"refusing the anchor: {root_owned_problem(path)}")
     try:
-        why = root_owned_problem(path)
+        why, checked = _root_owned(path, None)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -301,9 +359,14 @@ def load() -> Anchor | None:
     if why:
         raise AnchorError(f"refusing the anchor: {why}")
     try:
-        # Root owns the folder, so nobody else can swap the file after the check; O_NOFOLLOW still refuses a link.
+        # O_NOFOLLOW refuses a link, and the file opened must be the one the check found, by device and inode, still
+        # a regular file owned by root and writable by no group and no one else: a file swapped in or changed after
+        # the check is refused rather than read.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as handle:
+            opened = _opened_problem(path, os.fstat(handle.fileno()), checked)
+            if opened:
+                raise AnchorError(f"refusing the anchor: {opened}")
             text = handle.read().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise AnchorError(f"cannot read {path}: {exc}") from exc
@@ -508,7 +571,11 @@ def install_command(text: str, *, group: str, owner: str = "root", path: Path = 
     The folder may have existed before, writable by the operator, with a link planted at the temporary name. So once
     `install -d` has made the folder or set its owner and mode, the command stops unless `owner` owns it, removes the
     temporary name and creates it afresh with the shell's noclobber on, which refuses any name that came back in
-    between. Root's write, chown and chmod then reach only the new file, never what a link would name.
+    between. Root's write, chown and chmod then reach only the new file, never what a link would name. The operator
+    may also have given the folder an access control list (ACL), which macOS keeps apart from the mode bits and a new
+    file inherits, so on macOS `chmod -N` strips any ACL from the folder once its owner is checked and from the new
+    file before it is moved into place. Linux needs no such step: its chmod writes a POSIX ACL's mask into the group
+    bits, where the root check refuses a write entry.
     """
     for what, name in (("owner", owner), ("group", group)):
         if not ACCOUNT.fullmatch(name):
@@ -519,9 +586,12 @@ def install_command(text: str, *, group: str, owner: str = "root", path: Path = 
         raise AnchorError(f"{path!r} is not an absolute path the command can name")
     p = _programs(platform)
     folder, new = shlex.quote(str(path.parent)), shlex.quote(f"{path}.new")
+    darwin = platform == "darwin"
+    strip_folder = f"{p['chmod']} -N {folder}; " if darwin else ""
+    strip_new = f"{p['chmod']} -N {new}; " if darwin else ""
     script = (
-        f"set -e; umask 022; {p['install']} -d -m 0755 -o {owner} -g {group} {folder}; [ -O {folder} ]; "
+        f"set -e; umask 022; {p['install']} -d -m 0755 -o {owner} -g {group} {folder}; [ -O {folder} ]; {strip_folder}"
         f"{p['rm']} -f {new}; set -C; {p['cat']} > {new}; {p['chown']} {owner}:{group} {new}; {p['chmod']} 0644 {new}; "
-        f"{p['mv']} -f {new} {shlex.quote(str(path))}"
+        f"{strip_new}{p['mv']} -f {new} {shlex.quote(str(path))}"
     )
     return f"{p['sudo']} {p['sh']} -c {shlex.quote(script)} <<'{HEREDOC}'\n{text}{HEREDOC}\n{p['sudo']} -k\n"

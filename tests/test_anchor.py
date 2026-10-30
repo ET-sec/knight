@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import tomllib
 from datetime import timedelta
 from pathlib import Path
@@ -1935,3 +1936,103 @@ def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, own
     monkeypatch.setenv("KNIGHT_HOME", str(pinned_home))
     assert cli.main(dry) == 0, capsys.readouterr().err
     assert '"args_sha256"' in capsys.readouterr().out
+
+
+#
+# macOS keeps access control lists (ACLs) apart from the mode bits, so a file of mode 0644 in a folder of mode 0755
+# can still grant a user write. When /etc/knight existed before and the operator could write it, a process running
+# as the operator could add an inheritable write entry to it, and the installed anchor carried that entry: the root
+# check passed and the process could rewrite or remove the anchor. The read also checked the path and never the
+# file it opened. Each test below failed before the fix, as its comment says.
+
+_ACL_ENTRY = re.compile(r"^ \d+: ", re.M)
+
+
+def _acl_lines(path):
+    import subprocess
+
+    shown = subprocess.run(["/bin/ls", "-led", str(path)], check=True, capture_output=True, text=True, timeout=60).stdout
+    return _ACL_ENTRY.findall(shown)
+
+
+def test_the_darwin_install_command_strips_access_control_lists_and_the_linux_one_needs_none():
+    # Failed before: neither command removed an ACL from the folder or from the new file.
+    text = anchor.render(_sound())
+    script = anchor.install_command(text, group="wheel", platform="darwin").splitlines()[0]
+    tested = script.index("[ -O /etc/knight ]")
+    folder = script.index("/bin/chmod -N /etc/knight;")
+    removed = script.index("/bin/rm -f /etc/knight/anchor.toml.new")
+    assert tested < folder < removed
+    mode = script.index("/bin/chmod 0644 /etc/knight/anchor.toml.new")
+    new = script.index("/bin/chmod -N /etc/knight/anchor.toml.new")
+    moved = script.index("/bin/mv -f /etc/knight/anchor.toml.new /etc/knight/anchor.toml")
+    assert mode < new < moved
+    linux = anchor.install_command(text, group="root", platform="linux")
+    assert "-N" not in linux.replace(text, "")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="access control lists apart from the mode bits are macOS's")
+def test_the_install_command_leaves_no_access_control_list_from_a_folder_the_operator_could_write(tmp_path, monkeypatch):
+    # The reproduction. Failed before: the installed anchor inherited the folder's write entry, ls -le showed it, the
+    # mode was 0644 and load trusted it.
+    import getpass
+    import subprocess
+
+    target = tmp_path / "etc-knight" / "anchor.toml"
+    target.parent.mkdir(mode=0o755)
+    entry = f"{getpass.getuser()} allow add_file,delete_child,file_inherit,write,append"
+    subprocess.run(["/bin/chmod", "+a", entry, str(target.parent)], check=True, timeout=60)
+    assert _acl_lines(target.parent)
+    monkeypatch.setattr(anchor, "ROOT_UID", os.getuid())
+    monkeypatch.setattr(anchor, "anchor_path", lambda: target)
+    text = anchor.render(_sound(str(paths.home())))
+    _run_unprivileged(text, target)
+    assert target.read_bytes() == text.encode("utf-8")
+    assert _acl_lines(target) == [] and _acl_lines(target.parent) == []
+    assert anchor.load() is not None
+
+
+@pytest.mark.parametrize(("field", "change", "why"), [
+    ("st_ino", lambda v: v + 1, "is not the file the check found"),
+    ("st_dev", lambda v: v + 1, "is not the file the check found"),
+    ("st_uid", lambda v: v + 1, "is not owned by root"),
+    ("st_mode", lambda v: v | 0o020, "is writable by its group or by everyone"),
+    ("st_mode", lambda v: (v & ~0o170000) | 0o010000, "is not a regular file"),
+])
+def test_the_anchor_read_checks_the_file_it_opened(tmp_path, monkeypatch, field, change, why):
+    # Failed before: load checked the path and never the file it opened, so a file swapped in after the check, or
+    # changed on its way to the read, was read as the anchor.
+    path = anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
+    real_fstat = os.fstat
+    order = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime")
+
+    def fstat(fd):
+        values = list(real_fstat(fd)[:10])
+        values[order.index(field)] = change(values[order.index(field)])
+        return os.stat_result(values)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"refusing the anchor: {path}") + ".*" + re.escape(why)):
+        anchor.load()
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    assert anchor.load() is not None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="access control lists apart from the mode bits are macOS's")
+@pytest.mark.parametrize("level", [0, 1, 2])
+def test_an_anchor_or_folder_with_an_access_control_list_is_refused(tmp_path, monkeypatch, level):
+    # Failed before: the root check read only the owner and the mode bits, so an entry granting this user write passed.
+    import getpass
+    import subprocess
+
+    path = anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home()))
+    held = (path, *path.parents)[level]
+    subprocess.run(["/bin/chmod", "+a", f"{getpass.getuser()} allow write", str(held)], check=True, timeout=60)
+    assert stat_mode(held.stat()) & 0o022 == 0
+    shown = Path(os.path.realpath(held))
+    why = anchor.root_owned_problem(path)
+    assert why == f"{shown} carries an access control list, which can let an account other than root change it"
+    with pytest.raises(anchor.AnchorError, match=re.escape(why)):
+        anchor.load()
+    subprocess.run(["/bin/chmod", "-N", str(held)], check=True, timeout=60)
+    assert anchor.load() is not None
