@@ -422,9 +422,12 @@ def test_crash_point_5_a_torn_commit_write_refuses_reconcile_and_the_halt_still_
     def child():
         def append(engagement, kind, data, *args, **kwargs):
             if kind == audit.CALL_STARTED:
-                # The write a dying process cut short: part of the commit's line, with no newline.
+                # The write a dying process cut short: the opening of the commit's line, with no newline, and never a
+                # whole JSON value. The lab job's first run cut a 40 character prefix of the entry instead, and the
+                # data the commit passes here is filled under the lock, so that prefix was a complete small object
+                # the repair rightly refused to cut (a line that parses is no torn write).
                 with audit.chain_path(engagement).open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"kind": kind, "data": data})[:40])
+                    fh.write('{"data": {"call_id": "')
                 os._exit(22)
             return real(engagement, kind, data, *args, **kwargs)
 
