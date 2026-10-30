@@ -80,7 +80,8 @@ MAX_RANK = 1_000_000
 # (report.RENDERED) only reads the chain.
 # (report.RENDERED) and the tester's signature over one (report.SIGNED) only read the chain and move no finding.
 # An engagement's evidence key (keystore.KEY) only names the key its evidence is sealed to.
-NO_FACT = ('plan', 'advisor_call', 'advisor_reply', 'credential_issue', 'credential_renew', 'approver_added', 'passkey_policy', 'passkey_policy_changed', 'passkey_fresh_engagement', 'passkey_pin_moved', 'passkey_pin_dropped', 'authorization_check', 'contact_check', 'image_waiver', 'image_scan_stale', 'pause_acknowledged', 'proof_unknown', 'credential_renew_failed', 'slot_release', 'orphan_killed', 'report_rendered', 'report_signed', 'evidence_key')
+# Sealing the records an engagement wrote before it had that key (records.MIGRATED) changes no fact in them.
+NO_FACT = ('plan', 'advisor_call', 'advisor_reply', 'credential_issue', 'credential_renew', 'approver_added', 'passkey_policy', 'passkey_policy_changed', 'passkey_fresh_engagement', 'passkey_pin_moved', 'passkey_pin_dropped', 'authorization_check', 'contact_check', 'image_waiver', 'image_scan_stale', 'pause_acknowledged', 'proof_unknown', 'credential_renew_failed', 'slot_release', 'orphan_killed', 'report_rendered', 'report_signed', 'evidence_key', 'evidence_migrated')
 CANDIDATE_FIELDS = ("rank", "key", "lane", "tool", "target", "inputs", "priority", "cost", "origin", "rule", "exec_sha256")
 # What a planned call must share with its candidate, compared as JSON, by the claim. exec_sha256 is what the call runs
 # (binding.py), as the harness computes it. Before the gate, exec_drift asks the hash alone and awaiting_signature the

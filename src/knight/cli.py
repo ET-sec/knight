@@ -1702,7 +1702,60 @@ def build_parser() -> argparse.ArgumentParser:
     lab_up.set_defaults(func=_lab_up)
     lab_sub.add_parser("down", help="stop the lab and remove its containers").set_defaults(func=_lab_down)
     lab_sub.add_parser("status", help="show each lab service's health").set_defaults(func=_lab_status)
+    evidence_cmd = sub.add_parser("evidence", help="seal an engagement's evidence under its own key")
+    evidence_sub = evidence_cmd.add_subparsers(dest="action", required=True)
+    ev_migrate = evidence_sub.add_parser("migrate", help="make the engagement's evidence key when it has none, seal the records it wrote before it had one, and delete the plaintext no audit chain still needs")
+    ev_migrate.add_argument("engagement")
+    ev_migrate.add_argument("--scope", required=True, help="the engagement's signed scope")
+    ev_migrate.add_argument("--pub", required=True, help="the operator's public key")
+    ev_migrate.add_argument("--passphrase-fd", type=int, help="under passphrase custody, read the passphrase from this file descriptor (its first line) instead of asking on the terminal")
+    ev_migrate.set_defaults(func=_evidence_migrate)
     return parser
+
+
+def _evidence_migrate(args: argparse.Namespace) -> int:
+    import shlex
+
+    from knight import keystore, migrate
+
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise scope.ScopeError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    try:
+        ask = keystore.passphrase_fd(args.passphrase_fd) if args.passphrase_fd is not None else keystore.passphrase_prompt()
+        out = migrate.migrate(args.engagement, keystore.configured(ask), scope=verified)
+    except (keystore.KeystoreError, migrate.MigrateError) as exc:
+        print(f"refuse: {t(exc)}", file=sys.stderr)
+        return 2
+    if out.made_key:
+        carried = f"; carried its {' and '.join(out.carried)} keys into its writer card" if out.carried else ""
+        print(f"made the evidence key of {args.engagement} under {out.custody} custody{carried}")
+    if out.entry is not None:
+        counts = ", ".join(f"{n} {kind}" for kind, n in out.entry["data"]["sealed"].items() if n)
+        print(f"sealed {counts or 'nothing new'}; {out.already} already sealed; recorded evidence_migrated at entry {out.entry['seq']}")
+    elif out.migrated_before:
+        print(f"{args.engagement} is migrated already; nothing more to seal")
+    else:
+        print(f"{args.engagement} wrote nothing before its evidence was sealed; nothing to seal")
+    for missing in out.missing:
+        print(f"MISSING: {t(missing)} is named by the audit chain and was not found; its records cannot be read", file=sys.stderr)
+    if out.deleted:
+        print(f"deleted {len(out.deleted)} plaintext files every audit chain naming them has sealed")
+    for path, why in out.kept:
+        print(f"kept {t(path)}: {t(why)}")
+    for why in out.unchecked:
+        print(f"deleted nothing: the audit chain of {t(why)}", file=sys.stderr)
+    if out.orphans:
+        print("no audit chain names these plaintext files; delete each by hand once you know nothing needs it:")
+        for path in out.orphans:
+            print(f"  rm -- {t(shlex.quote(str(path)))}")
+    for path in out.excluded:
+        print(f"excluded {t(path)} from Time Machine")
+    for why in out.not_excluded:
+        print(f"NOT excluded from Time Machine: {t(why)}; run: tmutil addexclusion on it", file=sys.stderr)
+    if out.deleted:
+        print("backups made before today may still hold these records in plaintext")
+    return 1 if out.missing or out.unchecked or out.not_excluded else 0
 
 
 # The signals that end a call as Ctrl+C does: a supervisor's stop and a closed terminal.

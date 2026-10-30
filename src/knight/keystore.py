@@ -49,7 +49,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -466,12 +466,16 @@ def _letter(scope: dict[str, Any]) -> bool:
     return isinstance(auth, dict) and auth.get("mode") == "letter"
 
 
-def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: int = evidence.HYBRID) -> WriterCard:
+def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: int = evidence.HYBRID,
+           carried: dict[str, bytes] | None = None) -> WriterCard:
     """Make `engagement`'s root, keep it wrapped under `custody`, write its writer card and anchor both in its chain.
 
     `scope` is the engagement's verified scope, read for its authorization mode. Refused when the custody kind
     cannot destroy, when it is file custody and the scope is letter mode, and when the chain already names a key or
     the engagement is closed. Files a creation cut short left, which the chain never named, are replaced.
+    `carried` holds the token key and loot handle key an engagement kept before its evidence was sealed, by the use
+    USES names (`tokens`, `loot-handles`); the card holds them in place of the ones the root derives, so tokens and
+    handles made before keep linking, and the `evidence_key` entry names which were carried.
     """
     _check_id(engagement)
     if not custody.can_destroy:
@@ -482,6 +486,9 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
                             "disk as the evidence; set [evidence] custody = \"passphrase\" in knight.toml")
     if suite not in evidence.SUITE_NAMES:
         raise KeystoreError(f"suite {suite!r} is not one this version writes")
+    carried = dict(carried or {})
+    if not set(carried) <= {"tokens", "loot-handles"} or any(len(key) != USES[use] for use, key in carried.items()):
+        raise KeystoreError("only a 32-byte token key and loot handle key can be carried into a writer card")
     why = _refusal(_entries(engagement), engagement)
     if why:
         raise KeystoreError(why)
@@ -491,7 +498,11 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
         wrapped = custody.wrap(engagement, root)
     finally:
         _zero(root)
+    card = replace(card, token_key=carried.get("tokens", card.token_key),
+                   loot_key=carried.get("loot-handles", card.loot_key))
     data = {"fingerprint": card.fingerprint(), "card_sha256": card.sha256(), "suite": suite, "custody": custody.kind}
+    if carried:
+        data["carried"] = sorted(carried)
 
     def install(entries: list[dict[str, Any]]) -> str | None:
         # Under the chain's lock: nothing can anchor another key between this check and the entry.
@@ -575,10 +586,11 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
         raise
     except audit.AuditError as exc:
         raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
-    if any(entry.get("kind") == KEY for entry in entries):
-        return _writer_card(engagement, entries)
+    # Before the key: a migration cut short after making it leaves records still unsealed.
     if records.unmigrated(entries):
         raise KeystoreError(records.migrate_refusal(engagement))
+    if any(entry.get("kind") == KEY for entry in entries):
+        return _writer_card(engagement, entries)
     custody = configured()
     if custody.kind != FileCustody.kind:
         raise KeystoreError(f"engagement {engagement} has no evidence key, and {custody.kind} custody makes one only with "

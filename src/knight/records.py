@@ -34,7 +34,8 @@ checked against the hash the verified chain holds. Without the key the reader
 raises RecordError naming the evidence key as unavailable. An engagement whose
 chain names records written before it had a key, and holds no
 `evidence_migrated` entry, is refused with the command that seals them,
-`knight evidence migrate`: nothing reads the plaintext layout.
+`knight evidence migrate`: no reader opens the plaintext layout, and only the
+functions that seal it for the migration (the last section here) read it.
 
 The engagement's audit chain is the index. It is read once and verified,
 and every finished call in it names its run record and that record's
@@ -60,8 +61,12 @@ import ipaddress
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from knight import approval, audit, evidence, keystore, paths
 
@@ -511,3 +516,215 @@ class Reader:
             return self._open(blob, RAW, digest)
         except evidence.EvidenceError as exc:
             raise RecordError(f"raw reply {digest} does not match its hash, or was not sealed for this engagement ({exc})") from exc
+
+
+# --- the plaintext layout before sealing -----------------------------------------
+#
+# An older Knight sealed nothing. Tool output lay under `evidence/<sha256>` and run records under
+# `runs/<run_id>/`, both shared by every engagement, so one file may be named by several chains. Each engagement kept
+# `osint/<engagement>/` (facts records under `records/`, raw replies under `raw/` sealed with AES-256-GCM under its
+# `raw.key`, and its token key `token.key`) and `loot/<engagement>/` (one JSON file per secret, and its handle key
+# `handle.key`). `knight evidence migrate` (migrate.py) seals them through the functions below, which are the only code
+# that reads that layout; no reader opens it.
+
+TOKEN_KEY, RAW_KEY, HANDLE_KEY = "token.key", "raw.key", "handle.key"
+_PLAINTEXT_FOLDERS = ("evidence", "runs", "osint", "loot")
+
+
+@dataclass(frozen=True)
+class Plaintext:
+    """One file of the plaintext layout: its kind (EVIDENCE, RUN, FACTS, RAW or LOOT), where it lies, and its name.
+
+    `name` is the record's file name, the SHA-256 of tool output or of a raw reply, or a loot handle. `sha256` is what
+    its plaintext must hash to; a loot file has none, since no chain entry names one.
+    """
+
+    kind: str
+    path: Path
+    name: str
+    sha256: str | None
+    run_id: str | None = None
+
+
+def _plaintext_folder(top: str, engagement: str) -> Path:
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
+    return home() / top / engagement
+
+
+def _plaintext_evidence(digest: Any, seq: Any) -> Plaintext:
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        raise RecordError(f"audit entry {seq} names evidence {digest!r} that is not a SHA-256 in lower-case hexadecimal")
+    return Plaintext(EVIDENCE, home() / "evidence" / digest, digest, digest)
+
+
+def _stderr(record: Plaintext) -> str | None:
+    """The standard error output a plaintext run record names, once the record matches its hash; None otherwise."""
+    try:
+        raw = record.path.read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(raw).hexdigest() != record.sha256:
+        return None
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    digest = body.get("stderr_sha256") if isinstance(body, dict) else None
+    return digest if isinstance(digest, str) and SHA256.fullmatch(digest) else None
+
+
+def plaintext_named(engagement: str, entries: list[dict[str, Any]]) -> list[Plaintext]:
+    """Every plaintext file the engagement's chain names before its evidence key, and every file of its own folders.
+
+    A call names its run record and its output, and its record names its standard error; a facts entry names its
+    record and the copy kept in the evidence store. The engagement's raw replies and loot are its own. Files are
+    listed whether or not they are still there. A chain entry that names a file Knight cannot place raises RecordError.
+    """
+    found: dict[Path, Plaintext] = {}
+
+    def add(item: Plaintext) -> None:
+        found.setdefault(item.path, item)
+
+    for entry in entries:
+        kind, seq, data = entry.get("kind"), entry.get("seq"), entry.get("data")
+        if kind == keystore.KEY:
+            break
+        if kind not in ("call", OSINT_FACTS) or not isinstance(data, dict) or data.get("record") is None:
+            continue
+        name, digest = data.get("record"), data.get("record_sha256")
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise RecordError(f"audit entry {seq} names a record with no SHA-256")
+        if kind == "call":
+            run_id = data.get("run_id")
+            if not isinstance(name, str) or not RECORD_NAME.fullmatch(name) or not isinstance(run_id, str) \
+                    or not paths.safe_id(run_id):
+                raise RecordError(f"audit entry {seq} names a run record Knight cannot place")
+            record = Plaintext(RUN, home() / "runs" / run_id / name, name, digest, run_id)
+            add(record)
+            for named in (data.get("evidence_sha256"), _stderr(record)):
+                if named is not None:
+                    add(_plaintext_evidence(named, seq))
+        else:
+            if not isinstance(name, str) or not OSINT_RECORD_NAME.fullmatch(name):
+                raise RecordError(f"audit entry {seq} names a facts record Knight cannot place")
+            add(Plaintext(FACTS, _plaintext_folder("osint", engagement) / "records" / name, name, digest))
+            if data.get("evidence_sha256") is not None:
+                add(_plaintext_evidence(data.get("evidence_sha256"), seq))
+    raw = _plaintext_folder("osint", engagement) / "raw"
+    for path in sorted(raw.iterdir()) if raw.is_dir() else []:
+        if SHA256.fullmatch(path.name):
+            add(Plaintext(RAW, path, path.name, path.name))
+    folder = _plaintext_folder("loot", engagement)
+    for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if path.suffix == ".json" and LOOT_HANDLE.fullmatch(path.stem):
+            add(Plaintext(LOOT, path, path.stem, None))
+    return list(found.values())
+
+
+def plaintext_key_files(engagement: str) -> list[Path]:
+    """The plaintext key files the engagement kept that are still there: its token, raw reply and loot handle keys."""
+    osint, loot = _plaintext_folder("osint", engagement), _plaintext_folder("loot", engagement)
+    return [path for path in (osint / TOKEN_KEY, osint / RAW_KEY, loot / HANDLE_KEY) if path.is_file()]
+
+
+def _plaintext_key(path: Path) -> bytes | None:
+    try:
+        key = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    if len(key) != 32:
+        raise RecordError(f"{path} does not hold a 32-byte key")
+    return key
+
+
+def plaintext_keys(engagement: str) -> dict[str, bytes]:
+    """The token key and loot handle key the engagement kept before sealing, by the use keystore.USES names."""
+    held = {"tokens": _plaintext_key(_plaintext_folder("osint", engagement) / TOKEN_KEY),
+            "loot-handles": _plaintext_key(_plaintext_folder("loot", engagement) / HANDLE_KEY)}
+    return {use: key for use, key in held.items() if key is not None}
+
+
+def sealed_twin(engagement: str, name_key: bytes, item: Plaintext) -> Path:
+    """Where the engagement keeps `item` sealed: the place its writer would have put it."""
+    if item.kind == EVIDENCE:
+        return evidence_path(engagement, name_key, item.name)
+    if item.kind == RUN:
+        return run_dir(engagement, item.run_id or "") / item.name
+    if item.kind == FACTS:
+        return osint_dir(engagement) / "records" / item.name
+    if item.kind == RAW:
+        _check_digest(item.name)
+        return osint_dir(engagement) / "raw" / evidence.name(name_key, RAW, item.name)
+    if item.kind == LOOT:
+        return loot_path(engagement, name_key, item.name)
+    raise RecordError(f"{item.kind!r} is not a kind of plaintext file")
+
+
+def _plaintext_raw(engagement: str, item: Plaintext, blob: bytes) -> bytes:
+    key = _plaintext_key(_plaintext_folder("osint", engagement) / RAW_KEY)
+    if key is None:
+        raise RecordError(f"raw reply {item.path} cannot be opened: the engagement's {RAW_KEY} is gone")
+    try:
+        return AESGCM(key).decrypt(blob[:12], blob[12:], f"{engagement}:{item.name}".encode())
+    except (InvalidTag, ValueError) as exc:
+        raise RecordError(f"raw reply {item.path} does not open under the engagement's {RAW_KEY}") from exc
+
+
+def seal_plaintext(engagement: str, card: keystore.WriterCard, item: Plaintext) -> str:
+    """Seal one plaintext file under the engagement's key, beside nothing it replaces; returns what happened.
+
+    `sealed` once written, `already` when its sealed name exists (a migration cut short wrote it, whole), `missing`
+    when the plaintext is gone. A file whose plaintext does not match the hash its chain entry holds, or a loot file
+    that is not the secret its name says, raises RecordError, and nothing is written for it. The sealed file takes its
+    name only once every byte is written, so a sealed name always holds a whole object.
+    """
+    target = sealed_twin(engagement, card.name_key, item)
+    if target.exists():
+        return "already"
+    try:
+        blob = item.path.read_bytes()
+    except FileNotFoundError:
+        return "missing"
+    data = _plaintext_raw(engagement, item, blob) if item.kind == RAW else blob
+    if item.sha256 is not None and hashlib.sha256(data).hexdigest() != item.sha256:
+        raise RecordError(f"{item.path} does not match the hash its audit chain holds; it was changed after it was "
+                          "written, so it is not sealed, and nothing is deleted")
+    if item.kind == LOOT:
+        try:
+            body = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            raise RecordError(f"loot file {item.path} is not a JSON document") from exc
+        if not isinstance(body, dict) or body.get("handle") != item.name:
+            raise RecordError(f"loot file {item.path} does not hold the secret its name says")
+    paths.private_dir(target.parent)
+    paths.replace_private(target, _seal(card, item.kind, data))
+    return "sealed"
+
+
+def plaintext_files() -> list[Path]:
+    """Every file left in the plaintext layout, links included and never followed."""
+    found = []
+    for top in _PLAINTEXT_FOLDERS:
+        folder = home() / top
+        if folder.is_dir() and not folder.is_symlink():
+            found += [path for path in folder.rglob("*") if path.is_symlink() or path.is_file()]
+    return sorted(found)
+
+
+def plaintext_remove(path: Path) -> None:
+    """Delete one plaintext file, then each folder above it the deletion left empty, up to $KNIGHT_HOME."""
+    try:
+        parts = path.relative_to(home()).parts
+    except ValueError:
+        parts = ()
+    if len(parts) < 2 or parts[0] not in _PLAINTEXT_FOLDERS or ".." in parts:
+        raise RecordError(f"{path} is not in the plaintext layout")
+    path.unlink(missing_ok=True)
+    folder = path.parent
+    while folder != home():
+        try:
+            folder.rmdir()
+        except OSError:
+            break
+        folder = folder.parent
