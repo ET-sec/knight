@@ -22,7 +22,12 @@ edit to a profile's memory, its image or its capabilities leaves it alone.
   typed input names; never the address, which the gate approves later;
 - `limits`: memory, processes, processors, the in-memory /tmp and the most
   stdout Knight keeps, as the container runs with them (container.py
-  container_argv), so a changed code default moves the hash too;
+  container_argv). Where a profile names no memory or process limit, the
+  hash reads DEFAULT_MEMORY and DEFAULT_PIDS below, copies of the literals
+  container_argv passes, and CPUS is a copy of its processor count.
+  container_argv keeps its own literals: a changed default there moves no
+  hash until the copy here follows it, and tests/test_binding.py fails
+  while the two differ;
 - `capabilities`: the ones the profile adds.
 
 The mapping carries `format: knight-exec/1`, so a later shape never hashes
@@ -49,7 +54,9 @@ ISOLATION = "runc"
 ISOLATION_MIN = "runc"
 # A tool runs behind a guard open to one address (container.GUARDED); slice 3.3 adds `none`.
 NETWORK_MODE = container.GUARDED
-# The limits container.container_argv passes when a profile names none. tests/test_binding.py checks them against it.
+# Copies of the limits container.container_argv passes when a profile names none. A change to its literals reaches
+# the hash only through these copies; test_a_profile_that_names_no_limits_hashes_the_containers_defaults fails
+# until they match again.
 DEFAULT_MEMORY = "512m"
 DEFAULT_PIDS = 128
 CPUS = "1"
