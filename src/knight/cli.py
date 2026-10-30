@@ -282,10 +282,12 @@ def _approver_add(args: argparse.Namespace) -> int:
         # names the key the anchor will have to pin.
         audit.append(str(doc.get("engagement")), "approver_added", {**record, "pending_anchor": True, "key_sha256": _key_sha256(entry["public_key"])})
         # The anchor lists the approvers, so a scope naming one it does not list cannot be signed yet: root pins it first.
+        # The sign that follows needs the key, and --change-approvers only when this engagement's approvers are pinned.
+        change = " --change-approvers" if passkey.pinned(str(doc.get("engagement"))) is not None else ""
         print(
             f"added passkey {t(args.name)} to {path}; the scope is not signed again yet, because on a host with an anchor "
             f"only the approvers the anchor lists approve. Next: run {_reinit_hint(path)}, install what it prints, then run "
-            f"knight scope sign {path} (--change-approvers when approvers are already pinned)"
+            f"knight scope sign {path} --key {args.key}{change}"
         )
         return 0
     try:

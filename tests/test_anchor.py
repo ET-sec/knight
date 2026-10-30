@@ -1520,6 +1520,22 @@ def test_approver_add_names_every_flag_that_keeps_what_the_anchor_pins(tmp_path,
     assert f"--state {shlex.quote(str(paths.home()))}" in said
 
 
+@pytest.mark.parametrize("pinned", [False, True])
+def test_approver_add_names_the_scope_sign_it_takes_next(tmp_path, monkeypatch, owner_and_agent, soft_cli, capsys, pinned):
+    # Failed before the fix: the next step read "knight scope sign <scope>" with no --key, which scope sign
+    # needs, and named --change-approvers as a maybe whether or not this engagement's approvers are pinned.
+    owner, _ = owner_and_agent
+    anchorfix.install(tmp_path, monkeypatch, anchorfix.text(paths.home(), keys=(anchor.fingerprint_file(owner[1]),)))
+    lab = _lab(tmp_path)
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    if pinned:
+        monkeypatch.setattr(passkey, "pinned", lambda engagement: {"engagement": engagement, "approvers": [], "scope_sha256": "c" * 64})
+    assert cli.main(["approver", "add", str(lab), "--key", str(owner[0]), "--name", "laptop"]) == 0, capsys.readouterr().err
+    said = capsys.readouterr().out
+    step = f"then run knight scope sign {lab} --key {owner[0]}"
+    assert (step + " --change-approvers" if pinned else step + "\n") in said
+
+
 def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monkeypatch, owner_and_agent):
     # Failed before 3B/6: the row said Knight works fully without a passkey.
     owner, _ = owner_and_agent
