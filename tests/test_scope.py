@@ -365,6 +365,14 @@ def test_a_standing_entry_without_a_well_formed_exec_sha256_is_refused(lab, keys
     assert problem in str(refused.value)
 
 
+def test_the_scope_summary_shows_each_standing_entrys_exec_sha256():
+    # The passkey prompt for a scope is the last place a person sees what a standing entry lets run unsigned.
+    one = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4e" + "a" * 52}]}
+    other = {"engagement": "e", "window": {}, "standing_approvals": [ENTRY | {"exec_sha256": "3f2a9c1b0d4f" + "a" * 52}]}
+    assert scope.summary(one) != scope.summary(other)
+    assert f"{ENTRY['lane']}/{ENTRY['tool']}/{ENTRY['profile']} on {ENTRY['target']} exec 3f2a9c1b0d4e;" in scope.summary(one)
+
+
 def test_an_unquoted_window_time_is_refused(lab, keys):
     lab.write_text(lab.read_text().replace('"2026-10-13T00:00:00Z"', "2026-10-13T00:00:00Z"))
     with pytest.raises(scope.ScopeError, match="quote timestamps"):

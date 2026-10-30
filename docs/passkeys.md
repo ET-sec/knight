@@ -110,7 +110,7 @@ Every `knight scope verify` and every approval spend records the settings in for
 
 The scope's passkey signature is kept beside it as `<scope>.passkey.json`, next to `<scope>.sig`. Approvals and batches carry theirs under `passkey`. Each covers the same canonical bytes the ed25519 signature covers: the challenge is their SHA-256.
 
-Before every passkey touch for a scope, the summary names its targets, window and approvers (with credential ID prefixes), and every field that grants authority: approval signers, attestation, autonomy level and the never-auto effects it lifts, standing approvals and capture segments.
+Before every passkey touch for a scope, the summary names its targets, window and approvers (with credential ID prefixes), and every field that grants authority: approval signers, attestation, autonomy level and the never-auto effects it lifts, standing approvals, each with the first 12 characters of its `exec_sha256`, and capture segments.
 
 ## The pin
 

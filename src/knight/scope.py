@@ -154,7 +154,7 @@ def summary(scope: dict[str, Any], pin: dict[str, Any] | None = None) -> str:
         f"require attestation {'yes' if scope.get('require_attestation') else 'no'}",
         f"autonomy {autonomy.get('level', 'ask')}, never-auto lifted: {', '.join(autonomy.get('allow_never_auto') or []) or 'none'}",
         f"standing approvals {len(standing)}"
-        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')}" for a in standing if isinstance(a, dict)) if standing else ""),
+        + (": " + ", ".join(f"{a.get('lane')}/{a.get('tool')}{'/' + a['profile'] if a.get('profile') else ''} on {a.get('target')} exec {str(a.get('exec_sha256') or 'none')[:12]}" for a in standing if isinstance(a, dict)) if standing else ""),
         f"capture {', '.join(str(x) for x in scope.get('capture') or []) or 'none'}",
     ]
     # The authority the scope claims, and how the target's owner is to prove it (decision 0014).
