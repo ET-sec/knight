@@ -289,6 +289,14 @@ def _approvers(where: Path, value: object) -> tuple[Approver, ...]:
         if a.credential_id in seen:
             raise AnchorError(f"{where}: credential ID {a.credential_id[:12]} is listed twice in approvers")
         seen.add(a.credential_id)
+    # Names are compared ignoring case, as passkey.py `scope_problems` compares a scope's, so no row in a table the
+    # owner reads can pass for another passkey's.
+    names: set[str] = set()
+    for a in found:
+        if a.name.casefold() in names:
+            raise AnchorError(f"{where}: two approvers share the name {a.name!r}, compared ignoring case; give each passkey "
+                              "its own name so a summary cannot hide one behind another")
+        names.add(a.name.casefold())
     return found
 
 

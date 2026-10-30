@@ -107,7 +107,8 @@ def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str
 
     The scopes are read and not verified: `knight approver add` on an anchored host leaves a new passkey in an
     unsigned scope, and the owner checks each passkey by its name, credential ID and key hash in the table, against
-    what approver add printed.
+    what approver add printed. So two passkeys may not share a name, compared ignoring case, in one scope or across
+    them: a row with the owner's passkey name and a key of someone else's would read as the owner's.
     """
     found: dict[str, tuple[anchor.Approver, str, Path]] = {}
     for where in paths_given:
@@ -129,6 +130,13 @@ def _scope_approvers(paths_given: list[Path]) -> list[tuple[anchor.Approver, str
                 raise anchor.AnchorError(f"credential ID {one.credential_id[:12]} is listed in {seen[2]} and in {where} with different "
                                          "keys or fields; one passkey has one key, so check which scope was changed")
             found.setdefault(one.credential_id, (one, str(entry.get("aaguid") or "unknown"), where))
+    named: dict[str, tuple[anchor.Approver, str, Path]] = {}
+    for listed in found.values():
+        held = named.setdefault(listed[0].name.casefold(), listed)
+        if held is not listed:
+            raise anchor.AnchorError(f"two passkeys share a name, compared ignoring case: {held[0].name!r} in {held[2]} and "
+                                     f"{listed[0].name!r} in {listed[2]}; give each passkey its own name so the table cannot hide "
+                                     "one behind another, and check who added the second")
     return list(found.values())
 
 
@@ -189,7 +197,7 @@ def _anchor_init(args: argparse.Namespace) -> int:
     lines.append(f"  state folder       {t(state)}")
     lines.append(f"  admin mode         {'on, admin = true' if args.admin else 'off, admin = false'}")
     for a, model, where in listed:
-        lines.append(f"  approver           {t(a.name)}  credential ID {t(a.credential_id[:12])}  model {t(model)}  "
+        lines.append(f"  approver           {t(a.name)}  credential ID {t(a.credential_id)}  model {t(model)}  "
                      f"{'synced' if a.synced else 'device-bound'}  attestation {t(a.attestation)}  from {t(where)}")
         lines.append(f"                     key sha256 {a.key_sha256}")
     if not listed:

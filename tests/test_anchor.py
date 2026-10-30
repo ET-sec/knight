@@ -654,6 +654,49 @@ def test_anchor_init_refuses_one_credential_id_with_two_keys(tmp_path, capsys, t
     assert "different" in err and "sudo" not in out
 
 
+
+@pytest.mark.parametrize("second_name", ["key-1", "KEY-1"])
+def test_anchor_init_refuses_one_name_for_two_passkeys(tmp_path, capsys, terminal, second_name):
+    # Failed before: init pinned two passkeys under one name, as long as their
+    # credential IDs differed, and the table cut each ID to 12 characters. On an anchored host approver add leaves the
+    # scope unsigned, so an entry with the owner's passkey name, an ID sharing its first 12 characters and a key of the
+    # agent's own showed as a near copy of the owner's row.
+    from softauth import SoftAuthenticator
+    import yaml
+
+    pub = _keys(tmp_path)
+    first, _ = _scope_with(tmp_path, SoftAuthenticator(), name="a.yaml")
+    second, _ = _scope_with(tmp_path, SoftAuthenticator(), name="b.yaml")
+    doc = yaml.safe_load(second.read_text(encoding="utf-8"))
+    doc["scope"]["approvers"][0]["name"] = second_name
+    second.write_text(yaml.safe_dump(doc), encoding="utf-8")
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(first), "--scope", str(second)]) == 2
+    out, err = capsys.readouterr()
+    assert "sudo" not in out
+    assert str(first) in err and str(second) in err and "key-1" in err and "own name" in err
+
+
+def test_anchor_init_shows_each_passkeys_whole_credential_id(tmp_path, capsys, terminal):
+    # Failed before: the table showed the first 12 characters of the credential ID.
+    from softauth import SoftAuthenticator
+
+    pub = _keys(tmp_path)
+    scope_path, (entry,) = _scope_with(tmp_path, SoftAuthenticator())
+    assert len(entry["credential_id"]) > 12
+    assert cli.main(["anchor", "init", "--pub", str(pub), "--scope", str(scope_path)]) == 0
+    table = capsys.readouterr().out.split("/usr/bin/sudo /bin/sh", 1)[0]
+    assert f"credential ID {entry['credential_id']}  model " in table
+
+
+@pytest.mark.parametrize("name", ["laptop", "LapTop"])
+def test_an_anchor_with_one_name_for_two_passkeys_is_refused(tmp_path, monkeypatch, name):
+    # Failed before: the reader refused a credential ID listed twice and took two
+    # passkeys under one name.
+    other = anchorfix.APPROVER.replace("AbCdEf0123456789-_AbCdEf0123456789-_AbCdEf01234", "AbCdEf0123456789-_other").replace('"laptop"', f'"{name}"')
+    path = anchorfix.install(tmp_path, monkeypatch, anchorfix.text("/srv/knight-state") + "\n[[approvers]]\n" + other)
+    with pytest.raises(anchor.AnchorError, match=re.escape(f"{path}: two approvers share the name {name!r}")):
+        anchor.load()
+
 UNSEEN = ("\u009b", "\u202e", "\u0085", "\u2028", "\u200b", "\U000e0041")
 
 
