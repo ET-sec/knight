@@ -17,7 +17,8 @@ import pytest
 import yaml
 from opabin import needs_opa
 
-from knight import advisor, audit, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
+from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
+from test_decision import docker, home  # noqa: F401 - fixtures
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -146,6 +147,29 @@ def test_a_good_gemma_reply_becomes_an_advisor_candidate_scored_like_a_rule(tmp_
     prompt = json.dumps(fake.calls[0][2])
     assert TARGET not in prompt and "target#1" in prompt
     assert fake.calls[0][2]["format"] == advisor.PROPOSAL_SCHEMA and fake.calls[0][2]["think"] is False
+
+
+@needs_opa
+def test_an_advisor_candidate_carries_the_exec_sha256_the_harness_computes(tmp_path, keys):
+    # The advisor loop binds its own candidates: the first bind ran on the rule candidates alone.
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job(why="a full service scan of the top 1000 ports")))
+    (adv,) = advisor_candidates(doc)
+    assert adv["exec_sha256"] == binding.exec_sha256(adv["lane"], adv["tool"], adv.get("profile"), adv["inputs"])
+    assert doc["recorded"]["exec_sha256"][adv["key"]] == adv["exec_sha256"]
+    assert plan.check(doc, keys[1]) == []
+
+
+@needs_opa
+def test_an_advisor_proposed_rank_runs_through_the_harness_without_plan_again(home, tmp_path, keys, docker):
+    sweep()
+    doc = make(tmp_path, keys, gemma_says(job(why="a full service scan of the top 1000 ports")))
+    decision.record_plan(doc, plan.write(doc).name, notes.for_plan(doc))
+    (adv,) = advisor_candidates(doc)
+    (call,) = [c for c in plan.calls(doc, "r9") if c["rank"] == adv["rank"]]
+    result = run.execute(call, scope.verify(tmp_path / "scope.yaml", keys[1]), keys[1])
+    assert result.status == "done", result.reasons
+    assert result.call["exec_sha256"] == adv["exec_sha256"]
 
 
 @needs_opa
