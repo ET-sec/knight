@@ -567,7 +567,7 @@ def _run(args: argparse.Namespace) -> int:
         prover=prover,
     )
     if result.status == "dry_run":
-        # The call with its argument hash, ready for `knight approve`.
+        # The call with its argument hash and exec_sha256, the two hashes `knight approve` signs.
         print(json.dumps(result.call, indent=2))
         print("argv: " + t(" ".join(result.argv)), file=sys.stderr)
         return 0
@@ -1496,7 +1496,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--batch", help="signed batch approval over a plan, from `knight approve --plan`; covers the planned calls it lists")
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
-    run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and the command, run nothing")
+    run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing")
     run_cmd.set_defaults(func=_run)
 
     pages_cmd = sub.add_parser("pages", help="show the web pages a run's crawls found")
