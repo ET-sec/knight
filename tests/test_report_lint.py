@@ -502,3 +502,23 @@ def test_a_candidate_id_in_tester_prose_in_section_4_is_not_a_finding_there(home
     args = sign_args(signed[0], keys, kept["full"], kept["sanitized"])
     args[args.index("--notes") + 1] = str(mine)
     assert cli.main(args) == 0
+
+
+def test_an_excerpt_or_attack_put_into_the_sanitized_tier_fails(home, signed):
+    # Rule 7: the full tier alone holds what a scanner kept from the target's reply and the attack it sent.
+    lab()
+    scan_with_alert("q2", path="/attacked", attack="knight-probe-attack-0001")
+    full, clean = models(signed)
+    r = report()
+    shown = {p.text for sec in full.sections for line in sec.lines for p in line.parts if isinstance(p, r.Value) and p.kind == "excerpt"}
+    excerpt = next(f["evidence_excerpt"] for f in findings.collect(ENGAGEMENT) if len(f.get("evidence_excerpt") or "") >= r.MIN_EXCERPT)
+    assert {excerpt, "knight-probe-attack-0001"} <= shown
+    raw = r.render(clean, "sanitized")
+    assert lint(recorded(clean, "sanitized", raw), signed) == []
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Scope SHA" in line)
+    for planted in (excerpt, "knight-probe-attack-0001"):
+        edited = list(lines)
+        edited[n] = edited[n].replace(" <!--claim:", ", " + r.markdown_code(planted) + " <!--claim:", 1)
+        problems = lint(recorded(clean, "sanitized", "\n".join(edited).encode("utf-8")), signed)
+        assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems, planted
