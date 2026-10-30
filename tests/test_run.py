@@ -3338,10 +3338,9 @@ def test_an_ipv4_mapped_literal_is_its_ipv4_address_everywhere(home, docker, qui
 def test_a_loopback_literal_off_the_lab_gets_the_localhost_reason(home, docker, quiet_host, tmp_path, target, monkeypatch):
     # Off the lab the tool joins its guard's network namespace, whose loopback holds nothing, so a scan of a loopback
     # address scanned an empty namespace and reported it as the target. The call is its plan's rank 1, so the refusal
-    # is shown to come before the claim. The gate refuses loopback in internal mode too, since it is outside the
-    # private ranges and no owner can prove it (decision 0030); stubbed to allow, the run loop's own reason stands.
-    allow_every_call(monkeypatch)
-    sc, public, call = first_look(tmp_path, target, targets=(target,))
+    # is shown to come before the claim. A self_owned scope, which the real gate lets reach loopback, shows the run
+    # loop's own reason end to end (internal mode refused it at the gate first).
+    sc, public, call = first_look(tmp_path, target, targets=(target,), authorization={"mode": "self_owned", "owner_statement": "I own this machine."})
     result = run.execute(call, sc, public, prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} names this machine; off the lab the tool's loopback is the guard's own empty namespace, so there is nothing to test"]
     assert docker.calls == [] and docker.guard_events == []
@@ -3735,11 +3734,11 @@ def test_an_ipv6_only_name_whose_answer_is_excluded_or_a_decoy_is_the_targets_re
 @needs_opa
 def test_an_ipv6_literal_carrying_a_decoy_address_stops_the_lane(home, docker, quiet_host, monkeypatch):
     # The gate folds only the IPv6 forms it lists, so an ISATAP address carrying a decoy's IPv4 address passed it and was
-    # refused as untested, uncounted, with the lane still running. The gate now refuses 2001:db8::/32 in internal mode
-    # with no owner's proof (decision 0030); stubbed to allow, the run loop's own refusal is shown to stand.
-    allow_every_call(monkeypatch)
-    target = "2001:db8::5efe:c000:242"
-    result = run.execute(dict(SCAN, target=target), off_lab_scope("2001:db8::/32", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
+    # refused as untested, uncounted, with the lane still running. Inside fd00::/64, a free range in internal mode, the
+    # real gate lets the call through, so the run loop's lane stop is shown end to end (under
+    # 2001:db8::/32 the gate refused it first for want of an owner's proof).
+    target = "fd00::5efe:c000:242"
+    result = run.execute(dict(SCAN, target=target), off_lab_scope("fd00::/64", decoys=["192.0.2.66"]), Path("unused.pub"), prover=World().prover())
     assert result.status == "refused" and result.reasons == [f"{target!r} reaches 192.0.2.66 (carried in {target}), which the scope flags as a decoy, lane stops"]
     assert result.stop_lane is True and _calls()[-1]["decoy"] is True and "family_untested" not in _calls()[-1]
     assert docker.calls == [] and docker.guard_events == []
@@ -3761,14 +3760,15 @@ def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, dock
     assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
 
 
-def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=()):
-    """off_lab_scope's mode in a signed scope file, with its targets or the ones given and the exclusions and decoys
-    given, for a test that plans against it: (verified scope, private key, public key, path), as `verified` gives them."""
+def signed_off_lab(tmp_path, targets=(NAME, "203.0.113.0/24"), excluded=(), decoys=(), authorization=None):
+    """off_lab_scope's mode, or the `authorization` given, in a signed scope file, with its targets or the ones given and
+    the exclusions and decoys given, for a test that plans against it: (verified scope, private key, public key, path),
+    as `verified` gives them."""
     path = tmp_path / "off-lab.yaml"
     doc = yaml.safe_load(EXAMPLE.read_text())
     doc["scope"]["targets"] = list(targets)
     doc["scope"]["excluded"], doc["scope"]["flagged_decoys"] = list(excluded), list(decoys)
-    doc["scope"]["authorization"] = {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
+    doc["scope"]["authorization"] = authorization or {"mode": "internal", "approver": "lab owner", "ticket": "LAB-1"}
     path.write_text(yaml.safe_dump(doc))
     private, public = tmp_path / "off.key", tmp_path / "off.pub"
     scope.generate_key(private, public)
@@ -3842,14 +3842,17 @@ def test_an_answer_inside_the_egress_network_of_the_calls_own_daemon_is_refused_
 # Each test below pins behavior that has to stay, and fails when its line is broken on purpose.
 
 
-@needs_opa
-def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_counted(home, docker, quiet_host, tmp_path, monkeypatch):
+def test_the_run_loop_refuses_the_unspecified_address_off_the_lab_before_the_claim(home, docker, quiet_host, tmp_path, monkeypatch):
     # `::` had its own reason and no test, so without it the call was refused as an untested IPv6 address: marked
-    # family_untested, which the run credential skips, with a reason that told the operator to wait for a later Knight.
-    # No target can be `::`, so the refusal is the target's and counts. The call is its plan's rank 1, so the refusal
-    # is shown to come before the claim. The gate refuses `::` in internal mode too (decision 0030); stubbed to allow,
-    # the run loop's own reason stands.
+    # family_untested, which the run credential skips, with a reason that told the operator to wait for a later
+    # Knight. No target can be `::`, so the run loop's refusal is the target's. The call is its plan's rank 1, so the
+    # refusal is shown to come before the claim. The real gate refuses `::` first in every mode (the test below), so
+    # the gate is stubbed to allow here and the run loop's own reason is shown to stand behind it. With the gate
+    # stubbed no OPA decides anything, so the plan names a stand-in binary and the test runs with none installed.
     allow_every_call(monkeypatch)
+    from knight import opa
+
+    monkeypatch.setattr(opa, "identity", lambda: {"version": "stub", "platform": "stub", "sha256": "0" * 64})
     sc, public, call = first_look(tmp_path, "::", targets=("::",))
     cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
     result = run.execute(call, sc, public, prover=World().prover())
@@ -3858,6 +3861,24 @@ def test_the_unspecified_address_off_the_lab_is_refused_before_the_claim_and_cou
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
     assert "family_untested" not in _calls()[-1] and "family_untested" not in json.loads(result.record.read_text())
+    assert cred._refused_since_renewal() == 1
+
+
+@needs_opa
+def test_the_real_gate_refuses_the_unspecified_address_as_never_connect_and_counts_it(home, docker, quiet_host, tmp_path):
+    # With the stub gone the gate decides. `::` is on its never-connect list, so no plan holds it, and
+    # a call to it is refused naming that row, before any claim, and counts toward the injection pause.
+    from knight import plan
+
+    sc, _, public, path = signed_off_lab(tmp_path, targets=("::",))
+    why = 'target "::" is in ::/128 on the never-connect list, which no target can be; Knight does not connect to it'
+    with pytest.raises(plan.PlanError, match=re.escape(f"the gate refuses candidate scout/naabu/top100/::, so the planner and the gate disagree and no plan is made: {why}")):
+        plan.make("lab-001", path, public)
+    cred = credential.RunCredential("lab-001", {"r1"}, lambda: sc, sc)
+    result = run.execute(dict(SCAN, tool="naabu", target="::"), sc, public, prover=World().prover())
+    assert result.status == "refused" and not result.run_wide and result.failure_class == "target_caused"
+    assert result.reasons == [why]
+    assert docker.calls == [] and _claims() == []
     assert cred._refused_since_renewal() == 1
 
 
