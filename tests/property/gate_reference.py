@@ -638,17 +638,23 @@ def one_port_profile(tools: dict[str, Any], call: dict[str, Any]) -> bool:
 
 
 def address_proven(scope: dict[str, Any], call: dict[str, Any], a: str, cls: str | None, tools: dict[str, Any]) -> bool:
-    """The address's own proof holds for this call and its strength opens the call's class."""
+    """The address's own proof, or the served file the harness wrote beside it under `served`, holds for this call and
+    its strength opens the call's class."""
     p = _proof(scope, a, "address_proofs")
     if p is None:
         return False
     t = target_of(call)
-    bound = p.get("bound") == "address" or (
-        p.get("bound") == "host" and call.get("lane") == "web" and one_port_profile(tools, call) and t is not None
-        and not is_ip(t) and isinstance(p.get("host"), str) and canonical(p["host"]) == t
-    )
-    holds = (_attest_only(a) and p.get("attested") is True) or (p.get("verified") is True and bound)
-    return holds and proof_class_ok(p, cls)
+    for q in (p, p.get("served")):
+        if not isinstance(q, dict):
+            continue
+        bound = q.get("bound") == "address" or (
+            q.get("bound") == "host" and call.get("lane") == "web" and one_port_profile(tools, call) and t is not None
+            and not is_ip(t) and isinstance(q.get("host"), str) and canonical(q["host"]) == t
+        )
+        holds = (_attest_only(a) and q.get("attested") is True) or (q.get("verified") is True and bound)
+        if holds and proof_class_ok(q, cls):
+            return True
+    return False
 
 
 def internal_entry_ok(scope: dict[str, Any], call: dict[str, Any], cls: str | None, tools: dict[str, Any]) -> bool:

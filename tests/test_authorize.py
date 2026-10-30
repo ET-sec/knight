@@ -1707,6 +1707,33 @@ def test_a_validated_record_and_a_served_file_open_a_verify_call_naming_the_host
     assert decision.allow, decision.reasons
 
 
+
+def test_a_weak_reverse_record_keeps_the_served_file_beside_it():
+    # A record in an unsigned reverse zone held for the address, so the file served from it for a host
+    # under well_known was never fetched, and a web call naming the host stayed at recon and scan.
+    sc = letter(targets=(HOST, ADDR), well_known=[HOST])
+    proof = address_proof(reverse_world({rec(PTR): [value(sc)]}, signed=False, served=served(sc)), sc)
+    assert proof["bound"] == "address" and proof["strength"] == "unsigned"
+    assert proof["served"]["bound"] == "host" and proof["served"]["host"] == HOST and proof["served"]["strength"] == "address_bound"
+    # A validated reverse zone opens every class alone, so Knight dials nothing more.
+    world = reverse_world({rec(PTR): [value(sc)]}, served=served(sc))
+    assert "served" not in address_proof(world, sc) and world.web.dialled == []
+
+
+@needs_opa
+def test_an_unsigned_reverse_record_and_a_served_file_open_a_verify_call_naming_the_host(tmp_path, monkeypatch):
+    sc = letter(targets=(HOST, ADDR), well_known=[HOST])
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = reverse_world({rec(HOST): [value(sc)], rec(PTR): [value(sc)]}, signed=False, served=served(sc))
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
+    replay = {"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "replay", "profile": "request", "egress_port": 443, "target": HOST,
+              "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}, "replay_of": {"tool": "zap", "profile": "baseline"}}
+    decision = gate.ask(replay, attached)
+    assert decision.allow, decision.reasons
+
 # --- 3A/5: every proof carries a strength, and the gate opens classes by it (decision 0030) --------------------
 # Each test below failed before the harness wrote a strength.
 

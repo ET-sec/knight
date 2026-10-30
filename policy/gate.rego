@@ -386,7 +386,7 @@ address_owner_ok if not "resolved_address" in object.keys(input)
 
 address_owner_ok if {
 	auth.mode == "letter"
-	p := address_proof(resolved_address)
+	some p in resolved_proofs
 	address_proof_holds(p)
 	proof_class_ok(p)
 }
@@ -398,7 +398,7 @@ address_owner_ok if {
 
 address_owner_ok if {
 	auth.mode == "internal"
-	p := address_proof(resolved_address)
+	some p in resolved_proofs
 	address_proof_holds(p)
 	proof_class_ok(p)
 	internal_name_proven
@@ -431,6 +431,16 @@ address_scope_ok(p) if {
 	not is_ip(target)
 	is_string(p.host)
 	canonical(p.host) == target
+}
+
+# The resolved address's proof, and the file served from it for the host when
+# the harness wrote that beside a reverse zone proof too weak to open every
+# class (`served`); a call passes on whichever opens it.
+resolved_proofs contains p if p := address_proof(resolved_address)
+
+resolved_proofs contains p if {
+	p := address_proof(resolved_address).served
+	is_object(p)
 }
 
 address_proof(a) := p if {
@@ -1076,7 +1086,7 @@ deny contains msg if {
 }
 
 internal_address_reason := sprintf("the name %q needs its owner's proof too: %s", [input.target, owner_reason]) if {
-	p := address_proof(resolved_address)
+	some p in resolved_proofs
 	address_proof_holds(p)
 	proof_class_ok(p)
 } else := address_reason

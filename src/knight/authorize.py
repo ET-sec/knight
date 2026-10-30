@@ -749,8 +749,9 @@ class Prover:
 
         An attested range around it gives supporting evidence only, whatever its own proof says, so a range the
         operator's word or the registry stands behind never opens the address. The reverse zone is asked first; the
-        file is fetched only when it gives no proof and the host is listed under `authorization.well_known`, and that
-        proof is bound to the host. A refusal counts against the target, and it is unknown only when Knight could ask
+        file is fetched only when it gives no proof, or a weak one, and the host is listed under
+        `authorization.well_known`, and that proof is bound to the host. Beside a weak reverse proof it is written
+        under `served`. A refusal counts against the target, and it is unknown only when Knight could ask
         none of the owners it tried (only_unknown).
         """
         supporting = []
@@ -762,16 +763,24 @@ class Prover:
                 supporting.append({"range": entry, **proof["supporting"]})
         kept = {"supporting": supporting} if supporting else {}
         reverse = self.proof(scope, ADDRESS_KEY + str(ip))
+        name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
+        listed = bool(name) and name in {_canonical(h) for h in self._well_known(scope)}
         # Only a proof Knight verified and bound to the address: an attested answer here never stands for one.
         if reverse.get("verified") is True and reverse.get("bound") == "address":
+            if reverse.get("strength") in STRONG or not listed:
+                return {**reverse, **kept}
+            # A record in an unsigned or SHA-1 reverse zone opens recon and scan only, so the file served for the host
+            # is checked too and written beside it; the gate takes whichever of the two opens the call.
+            served = self.proof(scope, f"{ADDRESS_KEY}{ip}{SERVED_SEPARATOR}{name}")
+            if served.get("verified") is True and served.get("bound") == "host" and served.get("host") == name:
+                return {**reverse, "served": served, **kept}
             return {**reverse, **kept}
-        name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
         reason = (f"the address {ip} is public, and {ATTEST_LIMIT}; {PUBLIC_PROOF}: a TXT record holding the scope's record value in its "
                   f"reverse DNS zone, or that record served over HTTPS from it for {name or 'the host a call names'}. "
                   f"{REVERSE_CHECKED}{reverse.get('reason') or 'it gave no proof Knight verified'}")
         unknown = reverse.get("unknown") is True
         # Knight dials the address for a host the scope lists under well_known, and for no other name.
-        if name and name in {_canonical(h) for h in self._well_known(scope)}:
+        if listed:
             served = self.proof(scope, f"{ADDRESS_KEY}{ip}{SERVED_SEPARATOR}{name}")
             if served.get("verified") is True and served.get("bound") == "host" and served.get("host") == name:
                 return {**served, **kept}

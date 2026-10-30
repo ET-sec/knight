@@ -669,8 +669,12 @@ def _address_proof(rng: random.Random) -> dict[str, Any] | None:
     roll = rng.random()
     if roll < 0.3:
         return None
-    if roll < 0.8:
+    if roll < 0.7:
         return _strength(rng, {"verified": True, "bound": "address"})
+    if roll < 0.8:
+        # A weak reverse zone proof with the served file the harness writes beside it.
+        return {"verified": True, "bound": "address", "strength": rng.choice(["unsigned", "validated_legacy"]),
+                "served": {"verified": True, "bound": "host", "host": "shop.example", "strength": "address_bound"}}
     if roll < 0.9:
         return {"attested": True, "strength": "attested_private"}
     return {"verified": True, "bound": "host", "host": "shop.example", "strength": "address_bound"}

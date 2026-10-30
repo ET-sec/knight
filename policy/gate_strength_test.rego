@@ -166,3 +166,23 @@ test_an_address_proof_too_weak_for_the_class_says_so if {
 	r := address_reasons(address_exploit, {a.public: object.union(a.address_bound, {"strength": "validated_legacy"})})
 	r[a.address_msg(a.public, "the owner's proof for \"203.0.113.10\" is validated_legacy, which opens recon and scan only; this call is exploit class")]
 }
+
+# A reverse zone record in an unsigned zone holds for the address but opens recon and scan only. The
+# harness writes the file served from the address for the host beside it, under `served`, and the gate takes
+# whichever of the two opens the call.
+weak_with_served := object.union(a.address_bound, {"strength": "unsigned", "served": object.union(a.host_bound(a.name), {"strength": "address_bound"})})
+
+address_verify := object.union(rp.replay, {"target": a.name, "resolved_address": a.public, "egress_port": 443})
+
+test_a_weak_reverse_record_and_a_served_file_open_a_verify_call_naming_the_host if {
+	address_allowed(address_verify, {a.public: weak_with_served})
+	address_allowed(a.scan, {a.public: weak_with_served})
+	not address_allowed(address_verify, {a.public: object.remove(weak_with_served, ["served"])})
+	not address_allowed(address_verify, {a.public: object.union(weak_with_served, {"served": "address_bound"})})
+}
+
+test_a_served_file_beside_a_weak_reverse_record_opens_no_exploit_off_the_web_lane if {
+	not address_allowed(address_exploit, {a.public: weak_with_served})
+	r := address_reasons(address_exploit, {a.public: weak_with_served})
+	r[a.address_msg(a.public, "the owner's proof for \"203.0.113.10\" is unsigned, which opens recon and scan only; this call is exploit class")]
+}
