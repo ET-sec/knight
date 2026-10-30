@@ -416,3 +416,26 @@ def test_a_rejection_signed_by_another_key_or_signer_fails_lint_and_sign(home, t
     problems = lint(full, signed)
     assert f"the finding_rejected entry at audit chain entry {unlisted['seq']} names a signer the scope's signer policy does not take" in problems
     assert not any(f"entry {unlisted['seq']}: its signature" in p for p in problems)
+
+
+def test_a_candidate_id_in_tester_prose_in_section_4_is_not_a_finding_there(home, tmp_path, keys, signed):
+    # Rule 5 and the set section 4 holds read finding ids from the section's own lines, never from the tester's prose
+    # inside it: a why that names a candidate it was compared with puts no candidate into section 4.
+    from test_report import sign_args
+
+    lab()
+    (verified,) = [f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified"]
+    candidate = next(f for f in findings.collect(ENGAGEMENT) if f["status"] == "candidate")
+    notes = yaml.safe_load(NOTES.read_text())
+    notes["findings"][verified["id"]]["why"] = f"The same header is missing at candidate {candidate['id']}, which the verifier has not replayed yet."
+    mine = tmp_path / "notes.yaml"
+    mine.write_text(yaml.safe_dump(notes))
+    full, clean = models(signed, mine)
+    r = report()
+    kept = {tier: recorded(m, tier, r.render(m, tier)) for tier, m in (("full", full), ("sanitized", clean))}
+    assert candidate["id"] in section(kept["full"].read_bytes(), 4)
+    for path in kept.values():
+        assert lint(path, signed, mine) == [], path.name
+    args = sign_args(signed[0], keys, kept["full"], kept["sanitized"])
+    args[args.index("--notes") + 1] = str(mine)
+    assert cli.main(args) == 0

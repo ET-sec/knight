@@ -1530,12 +1530,9 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
     verified_ids = {f["id"] for f in found if f["status"] == "verified" and not _rejected(f["id"], entries)}
     if tier == "sanitized":
         verified_ids = {keyed_id(engagement, fid) for fid in verified_ids}
-    start = next((i for i in range(first, body_end) if lines[i].startswith("## " + markdown_text("4. "))), None)
-    if start is not None:
-        end = next((i for i in range(start + 1, body_end) if lines[i].startswith("## ") and marks[i] == BODY), body_end)
-        for fid in dict.fromkeys(FINDING_ID.findall("\n".join(lines[start:end]))):
-            if fid not in verified_ids:
-                problems.append(f"section 4 holds finding {fid}, which is not verified at audit chain entry {seq}")
+    for fid in _section_ids(lines, marks, first, body_end, 4):
+        if fid not in verified_ids:
+            problems.append(f"section 4 holds finding {fid}, which is not verified at audit chain entry {seq}")
 
     # Rule 6: the tester's prose names no host, address, URL or path no claim holds, and in the sanitized tier none at all.
     sanitized = tier == "sanitized"
@@ -1695,9 +1692,12 @@ def _section_span(lines: list[str], marks: list[int], first: int, body_end: int,
 
 
 def _section_ids(lines: list[str], marks: list[int], first: int, body_end: int, n: int) -> list[str]:
-    """The finding ids section `n` of a rendered report names, in order, each once."""
+    """The finding ids section `n` of a rendered report names on its own lines, in order, each once. The tester's prose
+    inside it may name another finding, and that puts no finding into the section."""
     span = _section_span(lines, marks, first, body_end, n)
-    return [] if span is None else list(dict.fromkeys(FINDING_ID.findall("\n".join(lines[span[0]:span[1]]))))
+    if span is None:
+        return []
+    return list(dict.fromkeys(FINDING_ID.findall("\n".join(lines[i] for i in range(*span) if marks[i] == BODY))))
 
 
 def _body(lines: list[str]) -> tuple[list[int], int, int]:
