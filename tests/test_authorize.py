@@ -3421,3 +3421,40 @@ def test_a_reverse_zone_outage_beside_a_refused_served_file_is_unknown():
     proof = address_proof(world, sc, prover=_served_prover(world, down_resolvers=True, host_down=False))
     assert proof["unknown"] is True and proof["attested"] is False and "answered HTTP 404" in proof["reason"], proof
     assert world.web.dialled == [(ADDR, HOST, SERVED_PATH)]
+
+
+# --- No served file is fetched from a decoy or an excluded address ------------------------------------
+
+
+@pytest.mark.parametrize("key", ["flagged_decoys", "excluded"])
+@pytest.mark.parametrize("entry", [ADDR, "203.0.113.0/28"])
+def test_a_decoy_or_excluded_address_is_never_dialled_for_a_served_file(key, entry):
+    # `knight gate check` hands the call's resolved address to attach_address with no screen in front, so a host under
+    # well_known pointed at a decoy had Knight dial the decoy from the operator's machine before the gate refused.
+    sc = letter(well_known=[HOST])
+    sc[key] = [entry]
+    world = reverse_world(served=served(sc))
+    proof = address_proof(world, sc)
+    assert proof["attested"] is False and world.web.dialled == []
+    assert f"The scope {'flags it as a decoy' if key == 'flagged_decoys' else 'excludes it'}, so Knight does not dial it for the served file" in proof["reason"]
+    # Beside a weak reverse record the file is not fetched either.
+    world = reverse_world({rec(PTR): [value(sc)]}, signed=False, served=served(sc))
+    proof = address_proof(world, sc)
+    assert proof["strength"] == "unsigned" and "served" not in proof and world.web.dialled == []
+
+
+def test_knight_check_never_dials_a_decoy_resolved_address(tmp_path, monkeypatch):
+    sc = letter(well_known=[HOST])
+    sc["flagged_decoys"] = [ADDR]
+    path, pub = write_scope(tmp_path, sc)
+    world = reverse_world(served=served(sc))
+    prover = world.prover()
+    monkeypatch.setattr(authorize.Prover, "attach", lambda self, scope, target: scope)
+    monkeypatch.setattr(cli.authorize, "Prover", lambda *a, **kw: prover)
+    asked = []
+    monkeypatch.setattr(cli.gate, "ask", lambda call, verified: asked.append(verified["authorization"]["address_proofs"]) or gate.Decision(False, ["refused"]))
+    call = tmp_path / "call.json"
+    call.write_text(json.dumps({"engagement": "eng-1", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": HOST,
+                                "resolved_address": ADDR, "inputs": {"scheme": "https", "port": 443}}))
+    assert cli.main(["gate", "check", "--scope", str(path), "--pub", str(pub), "--call", str(call)]) == 2
+    assert world.web.dialled == [] and asked[0][ADDR]["attested"] is False

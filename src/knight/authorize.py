@@ -783,8 +783,9 @@ class Prover:
 
         An attested range around it gives supporting evidence only, whatever its own proof says, so a range the
         operator's word or the registry stands behind never opens the address. The reverse zone is asked first; the
-        file is fetched only when it gives no proof, or a weak one, and the host is listed under
-        `authorization.well_known`, and that proof is bound to the host. Beside a weak reverse proof it is written
+        file is fetched only when it gives no proof, or a weak one, the host is listed under
+        `authorization.well_known` and the scope neither excludes the address nor flags it as a decoy, and that proof
+        is bound to the host. Beside a weak reverse proof it is written
         under `served`. A refusal counts against the target. It is unknown when Knight could not ask the reverse zone,
         whose record may still hold, whatever the served file said (only_unknown); a validated negative there beside a
         served file Knight could not fetch still counts.
@@ -803,6 +804,10 @@ class Prover:
             return {"attested": False, **kept, "reason": f"the address {ip} cannot be checked: {reverse.get('reason')}", "failure_class": failure.INFRA_FATAL}
         name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
         listed = bool(name) and name in {_canonical(h) for h in self._well_known(scope)}
+        # The run loop's screen refuses a decoy or an excluded answer before it gets here; `knight gate check` hands the
+        # call file's address over with no screen in front, so the served file is never fetched from one.
+        held_back = _held_back(scope, ip) if listed else None
+        listed = listed and held_back is None
         # Only a proof Knight verified and bound to the address: an attested answer here never stands for one.
         if reverse.get("verified") is True and reverse.get("bound") == "address":
             if reverse.get("strength") in STRONG or not listed:
@@ -823,6 +828,8 @@ class Prover:
             if served.get("verified") is True and served.get("bound") == "host" and served.get("host") == name:
                 return {**served, **kept}
             reason += f". {SERVED_CHECKED}{served.get('reason') or 'it gave no proof Knight verified'}"
+        if held_back is not None:
+            reason += f". {held_back}"
         if supporting:
             reason += f". The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"
         return {"attested": False, **kept, "reason": reason, **({"unknown": True} if unknown else {})}
@@ -1831,6 +1838,16 @@ def _where(net: OwnNetwork) -> str:
 def _entries(scope: dict[str, Any], key: str) -> list[str]:
     found = scope.get(key)
     return [e for e in found if isinstance(e, str) and e.isascii()] if isinstance(found, list) else []
+
+
+def _held_back(scope: dict[str, Any], ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str | None:
+    """Why Knight does not dial a public address for its served file, matched as the screen matches, or None."""
+    resolved = scope.get("resolved") if isinstance(scope.get("resolved"), dict) else {}
+    sixes = [str(ip)] if ip.version == 6 else []
+    for key, why in (("flagged_decoys", "flags it as a decoy"), ("excluded", "excludes it")):
+        if _tripwire([str(ip)], sixes, [], _entries(scope, key), resolved):
+            return f"The scope {why}, so Knight does not dial it for the served file"
+    return None
 
 
 def _tripwire(seen: list[str], sixes: list[str], aliases: list[str], entries: list[str], resolved: dict[str, Any]) -> str | None:
