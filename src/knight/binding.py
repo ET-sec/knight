@@ -1,0 +1,154 @@
+"""exec_sha256: one hash over everything that decides what a call runs.
+
+An approval's `args_sha256` covers the command line and nothing else, so an
+edit to a profile's memory, its image or its capabilities leaves it alone.
+`exec_sha256` covers the rest, and all of it is known before any build:
+
+- `profile`: the exact bytes of the profile file (profile.read), comments
+  included, so any edit to the file moves the hash;
+- `catalog`: the catalog entry as it bears on the call's profile: its class,
+  status, lanes, `isolation_min`, `capabilities_allowed`, whether the
+  profile is one-port, the never-auto effects of the tool and of the
+  profile, and an osint source's `egress_port`. Freshness and provenance
+  keys (`last_reviewed`, `notes`, `license`, `upstream`, `origin`,
+  `wrapper`, `code`, `planned_profiles`, `grandfathered`) are left out, so a
+  review bump leaves the hash alone;
+- `image` and `guard_image`: the tool's image pinned by digest, or
+  `build:<folder>@<hash of every file in the folder>` (images.source_sha256)
+  for one Knight builds, and the egress guard's the same way, read from the
+  files with no build and no Docker daemon;
+- `isolation`: the isolation class the call runs under;
+- `network_mode`: the mode's kind and, for a one-port profile, the port its
+  typed input names; never the address, which the gate approves later;
+- `limits`: memory, processes, processors, the in-memory /tmp and the most
+  stdout Knight keeps, as the container runs with them (container.py
+  container_argv), so a changed code default moves the hash too;
+- `capabilities`: the ones the profile adds.
+
+The mapping carries `format: knight-exec/1`, so a later shape never hashes
+to the same value, and is hashed as sorted-key compact JSON in UTF-8, the
+encoding approval.canonical_bytes uses for signed approvals.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from knight import container, images, profile, tools
+
+FORMAT = "knight-exec/1"
+# Every call runs under Docker's default runtime until slice 3.3 adds isolation classes; the class the harness sets
+# then replaces this constant.
+ISOLATION = "runc"
+# The class a catalog entry with no `isolation_min` reads as.
+ISOLATION_MIN = "runc"
+# A tool runs behind a guard open to one address (container.GUARDED); slice 3.3 adds `none`.
+NETWORK_MODE = container.GUARDED
+# The limits container.container_argv passes when a profile names none. tests/test_binding.py checks them against it.
+DEFAULT_MEMORY = "512m"
+DEFAULT_PIDS = 128
+CPUS = "1"
+MIB = 1024 * 1024
+# The egress guard's build folder (guard.image_tag).
+GUARD_FOLDER = "guard"
+
+
+class BindingError(Exception):
+    """The call names no catalog entry or profile the hash can read, or inputs its profile refuses."""
+
+
+def canonical_bytes(members: dict[str, Any]) -> bytes:
+    """The exact bytes the hash covers: sorted-key compact JSON in UTF-8, as approval.canonical_bytes encodes."""
+    return json.dumps(members, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def exec_sha256(lane: str, tool: str, catalog_profile: str | None = None, inputs: dict[str, Any] | None = None, root: Path | None = None) -> str:
+    """The SHA-256 of the call's members (`members`), in lower-case hex."""
+    return hashlib.sha256(canonical_bytes(members(lane, tool, catalog_profile, inputs, root))).hexdigest()
+
+
+def members(lane: str, tool: str, catalog_profile: str | None = None, inputs: dict[str, Any] | None = None, root: Path | None = None) -> dict[str, Any]:
+    """The mapping `exec_sha256` hashes, for a call to this lane, tool and catalog profile with these inputs.
+
+    Reads the repository under `root` (the checkout by default) and runs nothing. Raises BindingError for a tool
+    the catalog does not list, a profile file that cannot be read, or inputs the profile refuses.
+    """
+    entry = _entry(tool, root)
+    if inputs is None:
+        inputs = {}
+    if not isinstance(inputs, dict):
+        raise BindingError("call inputs must be a mapping")
+    try:
+        prof, _, raw = profile.read(lane, tool, root, catalog_profile)
+        prof.values(inputs)
+        port = prof.egress_port(inputs)
+        image = _image(prof, root)
+        guard_image = _build_ref(GUARD_FOLDER, root)
+    except (profile.ProfileError, images.ImageError) as exc:
+        raise BindingError(str(exc)) from exc
+    return {
+        "format": FORMAT,
+        "profile": raw.decode("utf-8"),
+        "catalog": projection(tool, entry, catalog_profile),
+        "image": image,
+        "guard_image": guard_image,
+        "isolation": ISOLATION,
+        "network_mode": {"kind": NETWORK_MODE, "port": port},
+        "limits": {
+            "memory": str(prof.data.get("memory", DEFAULT_MEMORY)),
+            "pids": str(prof.data.get("pids", DEFAULT_PIDS)),
+            "cpus": CPUS,
+            "tmp_mb": prof.tmp_mb,
+            # A stand-in: Knight keeps at most container.MAX_OUTPUT bytes of stdout for every tool. Pull request 2
+            # of slice 3.4 swaps it for the catalog's max_output_mb key.
+            "max_output_mb": container.MAX_OUTPUT // MIB,
+        },
+        "capabilities": list(prof.data.get("capabilities") or []),
+    }
+
+
+def projection(tool: str, entry: dict[str, Any], catalog_profile: str | None) -> dict[str, Any]:
+    """The catalog keys that decide how the gate treats a call to this profile; freshness and provenance keys are left out."""
+    profiles = entry.get("profiles") or {}
+    if catalog_profile is None and profiles:
+        raise BindingError(f"{tool} has catalog profiles ({', '.join(sorted(profiles))}), and the call names none")
+    if catalog_profile is not None and catalog_profile not in profiles:
+        raise BindingError(f"{tool} has no catalog profile {catalog_profile!r}")
+    osint = entry.get("osint")
+    return {
+        "class": profiles[catalog_profile] if catalog_profile is not None else entry.get("class"),
+        "status": entry.get("status"),
+        "lanes": list(entry.get("lanes") or []),
+        "isolation_min": entry.get("isolation_min", ISOLATION_MIN),
+        "capabilities_allowed": list(entry.get("capabilities_allowed") or []),
+        "single_port": catalog_profile is not None and catalog_profile in (entry.get("single_port") or []),
+        "never_auto": list(entry.get("never_auto") or []),
+        "profile_never_auto": list((entry.get("profile_never_auto") or {}).get(catalog_profile) or []) if catalog_profile is not None else [],
+        "egress_port": osint.get("egress_port") if isinstance(osint, dict) else None,
+    }
+
+
+def _entry(tool: str, root: Path | None) -> dict[str, Any]:
+    try:
+        entry = tools.catalog(root).get(tool)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, KeyError, TypeError, AttributeError) as exc:
+        raise BindingError(f"cannot read the catalog: {exc}") from exc
+    if not isinstance(entry, dict):
+        raise BindingError(f"{tool!r} has no catalog entry")
+    return entry
+
+
+def _image(prof: profile.Profile, root: Path | None) -> str:
+    if "build" in prof.data:
+        return _build_ref(prof.data["build"], root)
+    return str(prof.data["image"])
+
+
+def _build_ref(folder: str, root: Path | None) -> str:
+    """`build:<folder>@<full hash>`: the image Knight would build from the folder, named without building it."""
+    return f"build:{folder}@{images.source_sha256(folder, root)}"

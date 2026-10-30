@@ -1,0 +1,200 @@
+"""exec_sha256: one hash over everything that decides what a call runs, known before any build (src/knight/binding.py)."""
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import tomllib
+from pathlib import Path
+
+import pytest
+import yaml
+
+from knight import binding, container, daemons, profile, tools
+from knight.gate import repo_root
+
+ROOT = repo_root()
+HEX = re.compile(r"[0-9a-f]{64}")
+
+
+@pytest.fixture
+def root(tmp_path):
+    """A copy of the parts of the repository the hash reads: the catalog, the profiles and two build folders."""
+    for name in ("catalog", "profiles", "guard", "nmap", "zap"):
+        shutil.copytree(ROOT / name, tmp_path / name, ignore=shutil.ignore_patterns("__pycache__"))
+    return tmp_path
+
+
+def append(path: Path, text: str) -> None:
+    path.write_bytes(path.read_bytes() + text.encode())
+
+
+def set_entry(root: Path, tool: str, key: str, value) -> None:
+    path = root / "catalog" / "tools.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["catalog"]["tools"][tool][key] = value
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+
+def profile_key(root: Path, key: str, value: str) -> None:
+    """Set one top-level key of the zap baseline profile file, in place when it is there, appended when it is not."""
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    text, n = re.subn(rf"(?m)^{key}: .*$", f"{key}: {value}", path.read_text(encoding="utf-8"))
+    path.write_text(text if n else text + f"{key}: {value}\n", encoding="utf-8")
+
+
+def zap(root, **inputs):
+    return binding.exec_sha256("web", "zap", "baseline", inputs, root=root)
+
+
+def test_the_hash_is_canonical_json_with_a_format_member(root):
+    members = binding.members("web", "zap", "baseline", {}, root=root)
+    assert members["format"] == "knight-exec/1"
+    assert members["profile"] == (root / "profiles" / "web" / "zap.baseline.yaml").read_bytes().decode("utf-8")
+    body = json.dumps(members, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert zap(root) == hashlib.sha256(body).hexdigest()
+    assert HEX.fullmatch(zap(root))
+
+
+def test_the_members_name_what_runs_and_never_the_address(root):
+    members = binding.members("web", "zap", "baseline", {"port": 8080}, root=root)
+    assert set(members) == {"format", "profile", "catalog", "image", "guard_image", "isolation", "network_mode", "limits", "capabilities"}
+    assert members["network_mode"] == {"kind": "guarded", "port": 8080}
+    assert members["image"].startswith("build:zap@") and HEX.fullmatch(members["image"].split("@", 1)[1])
+    assert members["guard_image"].startswith("build:guard@")
+    assert members["limits"]["max_output_mb"] == 64
+    assert members["catalog"]["class"] == "scan" and members["catalog"]["single_port"] is True
+    # A many-port profile opens the whole address, which the gate approves later and the hash never holds.
+    assert binding.members("scout", "nmap", None, {}, root=root)["network_mode"] == {"kind": "guarded", "port": None}
+
+
+EDITS = {
+    "profile_byte": lambda root, mp: append(root / "profiles" / "web" / "zap.baseline.yaml", "# a comment\n"),
+    "memory": lambda root, mp: profile_key(root, "memory", "1g"),
+    "pids": lambda root, mp: profile_key(root, "pids", "64"),
+    "tmp_mb": lambda root, mp: profile_key(root, "tmp_mb", "32"),
+    "capability": lambda root, mp: profile_key(root, "capabilities", "[NET_BIND_SERVICE]"),
+    "image_build_file": lambda root, mp: append(root / "zap" / "Dockerfile", "# rebuilt\n"),
+    "guard_image": lambda root, mp: append(root / "guard" / "guard.sh", "# rebuilt\n"),
+    "max_output_mb": lambda root, mp: mp.setattr(container, "MAX_OUTPUT", 32 * 1024 * 1024),
+    "isolation_class": lambda root, mp: mp.setattr(binding, "ISOLATION", "gvisor"),
+    "network_mode_kind": lambda root, mp: mp.setattr(binding, "NETWORK_MODE", "none"),
+    "catalog_class": lambda root, mp: set_entry(root, "zap", "profiles", {"baseline": "exploit", "active": "exploit"}),
+    "catalog_status": lambda root, mp: set_entry(root, "zap", "status", "deprecated"),
+    "catalog_never_auto": lambda root, mp: set_entry(root, "zap", "never_auto", ["data_change"]),
+    "catalog_capabilities_allowed": lambda root, mp: set_entry(root, "zap", "capabilities_allowed", ["NET_BIND_SERVICE"]),
+}
+
+
+@pytest.mark.parametrize("edit", sorted(EDITS))
+def test_exec_sha256_moves_with_each_input(root, monkeypatch, edit):
+    before = zap(root)
+    EDITS[edit](root, monkeypatch)
+    assert zap(root) != before
+
+
+def test_a_digest_pin_in_place_of_a_build_moves_the_hash(root):
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    before = zap(root)
+    pin = "example.test/zap@sha256:" + "a" * 64
+    path.write_text(path.read_text(encoding="utf-8").replace("build: zap\n", f"image: {pin}\n"), encoding="utf-8")
+    assert binding.members("web", "zap", "baseline", {}, root=root)["image"] == pin
+    assert zap(root) != before
+
+
+def test_the_one_port_moves_the_hash(root):
+    assert zap(root, port=80) == zap(root) != zap(root, port=8080)
+
+
+@pytest.mark.parametrize("key,value", [("last_reviewed", "2027-01-01"), ("notes", "reviewed again"), ("license", "MIT"),
+                                       ("upstream", "https://example.com/zap"), ("origin", "in_house"), ("wrapper", "zap2/"),
+                                       ("planned_profiles", [])])
+def test_last_reviewed_bump_leaves_the_hash(root, key, value):
+    before = zap(root)
+    set_entry(root, "zap", key, value)
+    assert zap(root) == before
+
+
+def test_another_tools_entry_leaves_the_hash(root):
+    before = zap(root)
+    set_entry(root, "nmap", "status", "deprecated")
+    assert zap(root) == before
+
+
+@pytest.mark.parametrize("lane,tool,prof,message", [
+    ("web", "nosuch", None, "no catalog entry"),
+    ("web", "zap", "active", "no usable profile"),
+    ("web", "zap", None, "no usable profile"),
+    ("web", "zap", "baseline", "is not one of"),
+])
+def test_a_call_the_hash_cannot_read_is_refused(root, lane, tool, prof, message):
+    inputs = {"scheme": "gopher"} if message == "is not one of" else {}
+    with pytest.raises(binding.BindingError, match=message):
+        binding.exec_sha256(lane, tool, prof, inputs, root=root)
+
+
+def runnable():
+    for name, entry in sorted(tools.catalog().items()):
+        for prof in tools.runnable(name, entry):
+            yield prof.data["lane"], name, prof.data.get("catalog_profile")
+
+
+def inputs_for(lane, tool, prof):
+    """Inputs a call to this profile could carry: a finding id and a port wherever the profile gives no default."""
+    specs = profile.load(lane, tool, catalog_profile=prof).data["inputs"]
+    fill = {"finding": "F-" + "0" * 24, "port": 80}
+    return {k: fill[s["type"]] for k, s in specs.items() if "default" not in s and s["type"] in fill}
+
+
+@pytest.mark.parametrize("lane,tool,prof", list(runnable()))
+def test_every_runnable_profile_hashes_without_docker(monkeypatch, lane, tool, prof):
+    def no_docker(*a, **kw):
+        raise AssertionError("the hash ran a command")
+
+    monkeypatch.setattr(subprocess, "run", no_docker)
+    monkeypatch.setattr(subprocess, "Popen", no_docker)
+    assert HEX.fullmatch(binding.exec_sha256(lane, tool, prof, inputs_for(lane, tool, prof)))
+
+
+def same_as_the_container(members, loaded, monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    tool = loaded.data["tool"]
+    cmd = container.container_argv(loaded, [tool], "net", "n", "r", "e", loaded.data["lane"], image="img", daemon=daemons.lanes())
+
+    def flag(name):
+        return cmd[cmd.index(name) + 1]
+
+    limits = members["limits"]
+    assert (limits["memory"], limits["pids"], limits["cpus"]) == (flag("--memory"), flag("--pids-limit"), flag("--cpus"))
+    assert f"size={limits['tmp_mb']}m" in flag("--tmpfs")
+    assert limits["max_output_mb"] * 1024 * 1024 == container.MAX_OUTPUT
+    assert members["capabilities"] == [cmd[i + 1] for i, a in enumerate(cmd) if a == "--cap-add"]
+
+
+@pytest.mark.parametrize("lane,tool,prof", list(runnable()))
+def test_the_limits_and_capabilities_are_the_ones_the_container_runs_with(monkeypatch, lane, tool, prof):
+    same_as_the_container(binding.members(lane, tool, prof, inputs_for(lane, tool, prof)), profile.load(lane, tool, catalog_profile=prof), monkeypatch)
+
+
+def test_a_profile_that_names_no_limits_hashes_the_containers_defaults(root, monkeypatch):
+    path = root / "profiles" / "web" / "zap.baseline.yaml"
+    path.write_text(re.sub(r"(?m)^(memory|pids|tmp_mb|capabilities): .*\n", "", path.read_text(encoding="utf-8")), encoding="utf-8")
+    loaded = profile.load("web", "zap", root, catalog_profile="baseline")
+    assert not {"memory", "pids", "tmp_mb", "capabilities"} & set(loaded.data)
+    members = binding.members("web", "zap", "baseline", {}, root=root)
+    same_as_the_container(members, loaded, monkeypatch)
+    before = zap(root)
+    monkeypatch.setattr(binding, "DEFAULT_MEMORY", "1g")
+    assert zap(root) != before
+
+
+def test_binding_is_a_security_module_under_strict_typing():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("check_repo_binding", ROOT / "scripts" / "check_repo.py")
+    check_repo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check_repo)
+    assert "src/knight/binding.py" in check_repo.SECURITY_MODULES
+    files = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["mypy"]["files"]
+    assert "src/knight/binding.py" in files
