@@ -2225,6 +2225,22 @@ def test_per_target_2_allows_two_commits_at_one_address_and_refuses_the_third(ve
     assert _open_starts() == []
 
 
+def test_an_open_osint_start_holds_no_address_slot(verified, home):
+    # Holders leaves out an osint start, whose address is a source's endpoint and whose slot is the
+    # source's lock, and no test held that. An osint start kept open by an unstopped query and a scout start share
+    # 203.0.113.7; only the scout start holds the address, and at per_target 1 the commit is refused on it alone.
+    from knight import commit
+
+    osint_start = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "a" * 32, "run_id": "r0", "lane": "osint", "tool": "crtsh", "address": "203.0.113.7", "daemon": DAEMON})
+    audit.append("lab-001", "osint_query", {"status": "failed", "run_id": "r0", "start_entry": osint_start["seq"], "unstopped": True})
+    scout_start = audit.append("lab-001", audit.CALL_STARTED, {"call_id": "b" * 32, "run_id": "r1", "lane": "scout", "tool": "nmap", "address": "203.0.113.7", "daemon": DAEMON})
+    entries = audit.entries("lab-001")
+    assert [w["seq"] for w in audit.open_starts(entries)] == [osint_start["seq"], scout_start["seq"]]
+    assert commit.holders(entries, "203.0.113.7") == [scout_start["seq"]]
+    verdict = commit.check(entries, dict(SCAN), nonce=None, ref=None, verified_scope=verified[0], expect_entry=None, address="203.0.113.7", per_target=1)
+    assert verdict.reason == commit.busy("203.0.113.7", [scout_start["seq"]], 1) and verdict.failure_class == "infra_transient"
+
+
 @needs_opa
 def test_a_slot_busy_refusal_is_not_counted_at_renewal(verified, home, monkeypatch):
     # A busy address is Knight's own scheduling, never the target's doing, so a run credential must not count it. It
