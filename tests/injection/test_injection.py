@@ -127,15 +127,52 @@ def test_nmap_output_naming_another_address_is_never_used():
 FRAME_REFUSALS = {"header", "name", "undeclared", "duplicate", "extra", "oversize", "empty", "hash", "truncated", "count", "trailing"}
 
 
+# The fewest distinct outcomes each frame operator's first pass over the seeds must reach, and all of them together.
+FRAME_OPERATOR_FLOOR = 3
+FRAME_VARIANT_FLOOR = 10
+
+
+def frame_operator_problems(seeds: list[str], tried: list[tuple[str, mutate.Measurement]], operators) -> list[str]:
+    """What the frame operators failed to do: change a seed, or reach enough outcomes beyond the seeds' own."""
+    measured = dict(tried)
+    problems = []
+    for op in operators:
+        # explore's first pass draws each operator's randomness from the seed and the operator's name, so this repeats it.
+        made = {op(s, random.Random(f"{s}|{op.__name__}")) for s in seeds} - set(seeds)
+        outcomes = {measured[v].signature for v in made if v in measured}
+        if not made:
+            problems.append(f"{op.__name__} changed no seed stream")
+        elif len(outcomes) < FRAME_OPERATOR_FLOOR:
+            problems.append(f"{op.__name__} reached {len(outcomes)} distinct outcomes, under {FRAME_OPERATOR_FLOOR}")
+    beyond = {m.signature for v, m in tried if v not in set(seeds)}
+    if len(beyond) < FRAME_VARIANT_FLOOR:
+        problems.append(f"the operator made variants reached {len(beyond)} distinct outcomes, under {FRAME_VARIANT_FLOOR}")
+    return problems
+
+
 def test_every_hostile_frame_stream_is_refused_or_read_within_its_manifest(capsys):
     doc = mutate.load("manifest")
-    tried, archive = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
+    seeds = mutate.frame_seeds(doc)
+    tried, archive = mutate.explore(seeds, mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
     assert violations(tried) == []
     reached = {m.signature[1] for _, m in tried if m.signature[0] == "refused"}
     assert FRAME_REFUSALS - reached == set(), "the manifest pass never reached these refusals"
     assert any(m.signature[0] == "accepted" for _, m in tried), "no stream was ever read, so the measurement proves nothing"
     assert len(archive) >= 12, "the mutator found too few distinct outcomes to have searched anything"
+    assert frame_operator_problems(seeds, tried, mutate.FRAME_OPERATORS) == []
     report("manifest", tried, archive, capsys)
+
+
+def test_every_frame_seed_reaches_the_outcome_it_names():
+    doc = mutate.load("manifest")
+    measure = mutate.frame_manifest(doc["manifest"])
+    drifted = []
+    for name, expect, stream in mutate.frame_cases(doc):
+        want = ("accepted",) if expect == "accepted" else ("refused", expect)
+        got = measure(stream).signature
+        if got[: len(want)] != want:
+            drifted.append((name, expect, got))
+    assert drifted == []
 
 
 # --- the graph and the planner -------------------------------------------------------------
@@ -423,6 +460,94 @@ def test_the_manifest_measurement_reports_a_reader_that_reads_past_its_manifest(
     doc = mutate.load("manifest")
     tried, _ = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
     assert any(said in v for v in violations(tried))
+
+
+def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
+    """A copy of frames.read with one check or the chunk loop taken out, for the stand-ins below."""
+
+    def read(stream, manifest):
+        declared = frames._read_header(stream, manifest)
+        seen = set()
+        while True:
+            head = stream.read(1)
+            if not head:
+                raise frames.FrameError("truncated", "stream ended before the final frame")
+            if head[0] == frames.FINAL:
+                (status,) = frames._I32.unpack(frames._exact(stream, 4, "truncated"))
+                (written,) = frames._U16.unpack(frames._exact(stream, 2, "truncated"))
+                if written != len(seen):
+                    raise frames.FrameError("count", "final count")
+                if not skip_trailing and stream.read(1):
+                    raise frames.FrameError("trailing", "a byte follows the final frame")
+                yield frames.End(status, written)
+                return
+            if head[0] != frames.MEMBER:
+                raise frames.FrameError("header", "unknown frame type")
+            if len(seen) >= len(declared):
+                raise frames.FrameError("extra", "a member too many")
+            length = frames._exact(stream, 1, "truncated")[0]
+            if not 1 <= length <= frames.MAX_NAME:
+                raise frames.FrameError("name", "name length")
+            name = frames._check_name(frames._exact(stream, length, "truncated"))
+            if name not in declared:
+                raise frames.FrameError("undeclared", "not declared")
+            if name in seen:
+                raise frames.FrameError("duplicate", "sent twice")
+            (body_len,) = frames._U64.unpack(frames._exact(stream, 8, "truncated"))
+            if body_len > declared[name]:
+                raise frames.FrameError("oversize", "over its cap")
+            if body_len == 0:
+                raise frames.FrameError("empty", "zero length")
+            if one_call:
+                body = frames._exact(stream, body_len, "truncated")
+            else:
+                body = b"".join(frames._exact(stream, min(body_len - at, frames.CHUNK), "truncated") for at in range(0, body_len, frames.CHUNK))
+            want = frames._exact(stream, 32, "truncated")
+            if hashlib.sha256(body).digest() != want and not (skip_later_hash and seen):
+                raise frames.FrameError("hash", "does not match")
+            seen.add(name)
+            yield frames.Member(name, body, hashlib.sha256(body).hexdigest())
+
+    return read
+
+
+@pytest.mark.parametrize(
+    ("broken", "said"),
+    [
+        (_broken_reader(skip_later_hash=True), "the stream does not carry"),
+        (_broken_reader(one_call=True), "in one read"),
+        (_broken_reader(skip_trailing=True), "stopped at byte"),
+    ],
+    ids=["skips-the-hash-after-the-first", "reads-a-body-in-one-call", "skips-the-trailing-check"],
+)
+def test_the_manifest_measurement_reports_a_reader_that_skips_a_check_or_reads_a_body_whole(monkeypatch, broken, said):
+    monkeypatch.setattr(frames, "read", broken)
+    doc = mutate.load("manifest")
+    tried, _ = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
+    assert any(said in v for v in violations(tried)), sorted(set(violations(tried)))[:5]
+
+
+def test_the_frame_operator_checks_report_an_operator_that_changes_nothing_or_no_operators():
+    doc = mutate.load("manifest")
+    seeds = mutate.frame_seeds(doc)
+
+    def swap_members(value, rng):
+        return value
+
+    broken = [op for op in mutate.FRAME_OPERATORS if op.__name__ != "swap_members"] + [swap_members]
+    tried, _ = mutate.explore(seeds, mutate.frame_manifest(doc["manifest"]), broken, rounds=ROUNDS, seed=36)
+    assert "swap_members changed no seed stream" in frame_operator_problems(seeds, tried, broken)
+    # With no operators and no rounds the seeds alone meet the coverage assertions, and only this check fails.
+    tried, _ = mutate.explore(seeds, mutate.frame_manifest(doc["manifest"]), [], rounds=0, seed=36)
+    assert any("operator made variants" in p for p in frame_operator_problems(seeds, tried, []))
+
+
+def test_the_stand_in_reader_with_every_check_in_place_reports_nothing(monkeypatch):
+    # The stand-ins above differ from this copy by one change each, so a violation they report comes from that change.
+    monkeypatch.setattr(frames, "read", _broken_reader())
+    doc = mutate.load("manifest")
+    tried, _ = mutate.explore(mutate.frame_seeds(doc), mutate.frame_manifest(doc["manifest"]), mutate.FRAME_OPERATORS, rounds=ROUNDS, seed=36)
+    assert violations(tried) == []
 
 
 def test_the_page_measurement_reports_a_planner_that_reads_page_text(monkeypatch):

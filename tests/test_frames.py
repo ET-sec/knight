@@ -146,6 +146,19 @@ def test_write_then_read_round_trips() -> None:
     assert end is not None and end.status == 7 and end.count == len(bodies)
 
 
+def test_a_member_over_one_chunk_is_read_in_chunks() -> None:
+    body = bytes(range(256)) * 500
+    assert len(body) > frames.CHUNK
+    out = io.BytesIO()
+    frames.write(out, [("big.bin", body)])
+    counter = _Counter(out.getvalue())
+    members = [m for m in frames.read(counter, {"big.bin": 200_000}) if isinstance(m, frames.Member)]
+    assert [(m.name, m.data) for m in members] == [("big.bin", body)]
+    # No read asked for more than one chunk, and the reader read the stream to its end.
+    assert max(counter.sizes) <= frames.CHUNK, counter.sizes
+    assert counter.read_bytes == len(out.getvalue())
+
+
 def test_every_reason_code_is_documented() -> None:
     # Every reason a FrameError can carry is in the module tuple, so a reader can enumerate them.
     assert "oversize" in frames.REASONS

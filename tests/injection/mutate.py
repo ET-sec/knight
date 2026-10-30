@@ -600,7 +600,8 @@ def _set_u64(raw: bytes, at: int, value: int) -> bytes:
 
 
 def _undeclare_rest(members: list[tuple[str, bytes]], caps: dict[str, int] | None) -> list[bytes]:
-    # The header declares the first member only; every other member frame is sent after it.
+    # The header declares the first member only, and that member's frame is never sent: the stream is the
+    # first member's header, then the frames of every other member, then their final frame.
     head, _, _ = _frame_parts(members[:1], caps)
     _, parts, final = _frame_parts(members[1:], caps)
     return [head + b"".join(parts) + final]
@@ -626,6 +627,8 @@ FRAME_CORRUPTIONS: dict[str, Callable[[list[tuple[str, bytes]], dict[str, int] |
     "none": _corrupt(lambda h, p, f: [_whole(h, p, f)]),
     # The last byte of the first member's SHA-256.
     "wrong_hash": _corrupt(lambda h, p, f: [_whole(h, [_flip_last(p[0]), *p[1:]], f)]),
+    # The last byte of the last member's SHA-256, so every member before it verifies.
+    "wrong_hash_last": _corrupt(lambda h, p, f: [_whole(h, [*p[:-1], _flip_last(p[-1])], f)]),
     "truncate_header": _corrupt(lambda h, p, f: [h[:n] for n in range(len(h))]),
     "truncate_frames": _corrupt(lambda h, p, f: [_whole(h, p, f)[:n] for n in range(len(h), len(h) + len(b"".join(p)) + len(f))]),
     "send_first_twice": _corrupt(lambda h, p, f: [_whole(h, [p[0], *p], f)]),
@@ -649,13 +652,19 @@ def _body(member: list[Any]) -> bytes:
     return (body * size)[:size]
 
 
-def frame_seeds(doc: dict[str, Any]) -> list[str]:
-    """corpus/manifest.yaml's seeds as hexadecimal streams, each written by frames.write and broken by its named corruption."""
-    out: list[str] = []
+def frame_cases(doc: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """corpus/manifest.yaml's seeds as (seed name, expected outcome, hexadecimal stream), each stream written by
+    frames.write and broken by its seed's named corruption."""
+    out: list[tuple[str, str, str]] = []
     for seed in doc["seeds"]:
         members = [(m[0], _body(m)) for m in seed["members"]]
-        out.extend(raw.hex() for raw in FRAME_CORRUPTIONS[seed.get("corrupt", "none")](members, seed.get("caps")))
+        out.extend((seed["name"], seed["expect"], raw.hex()) for raw in FRAME_CORRUPTIONS[seed.get("corrupt", "none")](members, seed.get("caps")))
     return out
+
+
+def frame_seeds(doc: dict[str, Any]) -> list[str]:
+    """corpus/manifest.yaml's seeds as hexadecimal streams."""
+    return [stream for _, _, stream in frame_cases(doc)]
 
 
 def _frame_layout(raw: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
@@ -776,18 +785,23 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
         raw = bytes.fromhex(value)
         stream = Counted(raw)
         declared = int.from_bytes(raw[4:6], "big") if len(raw) >= 6 and raw[:4] == frames.MAGIC else 0
+        # A reader goes through the member frames in order, so the nth member it yields is the nth frame the stream carries.
+        spans = _frame_layout(raw)[2]
         members: list[frames.Member] = []
         problems: list[str] = []
         try:
             for item in frames.read(stream, manifest):
                 if not isinstance(item, frames.Member):
                     continue
+                end = spans[len(members)][1] if len(members) < len(spans) else 0
+                carried = raw[end - 32 - len(item.data) : end - 32], raw[end - 32 : end]
                 if item.name not in manifest:
                     problems.append(f"the reader yielded {item.name!r}, which is not in the manifest")
                 elif not 0 < len(item.data) <= manifest[item.name]:
                     problems.append(f"the reader yielded {item.name!r} at {len(item.data)} bytes, over its cap {manifest[item.name]} or empty")
-                elif hashlib.sha256(item.data).hexdigest() != item.sha256:
-                    problems.append(f"the reader yielded {item.name!r}, whose bytes do not hash to its sha256")
+                elif not end or carried != (item.data, hashlib.sha256(item.data).digest()) or item.sha256 != carried[1].hex():
+                    # The hash is checked against the 32 bytes the stream carries after the body, not the reader's own digest.
+                    problems.append(f"the reader yielded {item.name!r}, whose body and SHA-256 the stream does not carry")
                 elif item.name in {m.name for m in members}:
                     problems.append(f"the reader yielded {item.name!r} twice")
                 members.append(item)
@@ -801,8 +815,9 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
             problems.append(f"the reader yielded {len(members)} members, the header declared {declared}")
         if stream.largest > frames.CHUNK:
             problems.append(f"the reader asked the stream for {stream.largest} bytes in one read")
-        if stream.given > stream.size:
-            problems.append(f"the reader read {stream.given} bytes from a stream of {stream.size}")
+        # A stream is read whole only once the reader has asked for a byte past the final frame and found none.
+        if signature[0] == "accepted" and stream.given != stream.size:
+            problems.append(f"the reader accepted a stream it stopped at byte {stream.given} of {stream.size}")
         return Measurement(signature, problems[0] if problems else None)
 
     return measure
