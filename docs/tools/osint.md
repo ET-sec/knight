@@ -40,7 +40,7 @@ The harness already makes HTTPS requests itself for the owner's proof ([doh.py](
 |---|---|---|---|---|---|
 | `crtsh` | domain | crt.sh | 5 requests a minute, so one every 12 seconds | The domain and the operator's address; no key | `crtsh_json_v1` |
 | `rdap` | domain, ip_range | the registries for com and net, org, two registries that run many generic top-level domains, and the five regional internet registries | one every 10 seconds | The domain or range and the operator's address | `rdap_json_v1` |
-| `mail_posture` | domain | the three resolvers `config/knight.toml` ships with | one question a second | The resolver sees each name asked about and the operator's address; the domain's name servers see the resolver's queries | `mail_posture_v1` |
+| `mail_posture` | domain | the resolvers in `config/knight.toml` | one question a second | The resolver sees each name asked about and the operator's address; the domain's name servers see the resolver's queries | `mail_posture_v1` |
 
 ### crtsh
 
