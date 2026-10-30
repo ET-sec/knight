@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+import childenv
 from opabin import needs_opa
 
 from knight import advisor, audit, binding, cli, consult, decision, estimate, gate, notes, parse, plan, providers, run, scope
@@ -786,7 +787,7 @@ def test_the_estimate_says_a_scope_that_refuses_the_provider_gets_no_calls(tmp_p
 def model_clients_after(code):
     """Run `code` in a fresh Python and list the advisor modules it loaded."""
     script = code + "\nimport sys\nprint(sorted(m for m in sys.modules if m in ('knight.advisor', 'knight.consult', 'knight.providers')))"
-    env = {"PYTHONPATH": str(ROOT / "src"), "KNIGHT_HOME": os.environ["KNIGHT_HOME"], "PATH": os.environ.get("PATH", "")}
+    env = childenv.child_env(os.environ["KNIGHT_HOME"])
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=False)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip().splitlines()[-1]

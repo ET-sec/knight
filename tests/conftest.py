@@ -66,7 +66,10 @@ No test reads this machine's root-owned anchor, /etc/knight/anchor.toml
 that does not exist, so installing one on the machine changes no test. It
 also ends the anchor's root check, which walks every folder above the file,
 at pytest's base temporary folder, so a test's own folder can stand in for
-/etc/knight; tests/anchorfix.py writes such a stand-in. It turns
+/etc/knight; tests/anchorfix.py writes such a stand-in. A Python a test
+spawns starts fresh, so it is given tests/childenv.py `child_env`, whose
+PYTHONPATH makes the child import tests/noanchor/sitecustomize.py and set
+the same seams before it reads anything. It turns
 `anchor.ENFORCE` off too, so `knight run` takes calls with no anchor
 installed, as every test that runs a call needs.
 The one exception is tests/test_anchor_real.py with KNIGHT_REAL_ANCHOR_TESTS=1,

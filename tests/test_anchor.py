@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import tomllib
 from datetime import timedelta
@@ -23,6 +24,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import anchorfix
+import childenv
 from test_approval import check_profile, file_call  # noqa: F401 - check_profile is a fixture
 from knight import anchor, approval, audit, cli, daemons, doctor, passkey, paths, scope
 
@@ -2085,3 +2087,13 @@ def test_an_anchor_or_folder_with_an_access_control_list_is_refused(tmp_path, mo
         anchor.load()
     subprocess.run(["/bin/chmod", "-N", str(held)], check=True, timeout=60)
     assert anchor.load() is not None
+
+
+def test_a_python_the_tests_spawn_reads_no_anchor_either():
+    """A child started with childenv.child_env sets the anchor seams the way conftest does, so it takes the test's
+    KNIGHT_HOME on a machine with a root-owned anchor installed; without the shim it would refuse that home."""
+    home = os.environ["KNIGHT_HOME"]
+    code = "from knight import anchor, paths; print(anchor.anchor_path().exists(), anchor.STOP_AT, anchor.ENFORCE, paths.home())"
+    child = subprocess.run([sys.executable, "-c", code], env=childenv.child_env(home), capture_output=True, text=True, timeout=60, check=False)
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.split() == ["False", str(Path(home).parent), "True", home]

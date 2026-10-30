@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import childenv
 import conftest
 import dockerargv
 import dockercli
@@ -309,7 +310,7 @@ def test_a_failed_write_leaves_the_chain_as_it_was(chain, home, monkeypatch, cau
     # line that refused every later append as "cut short". A failed append now cuts the file back to where it was.
     before = chain.read_bytes()
     if cause == "file size limit":
-        env = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "KNIGHT_HOME": str(home)}
+        env = {**os.environ, **childenv.child_env(home)}
         child = subprocess.run([sys.executable, "-c", FILE_SIZE_LIMIT], check=False, env=env, capture_output=True, text=True, timeout=60)
         assert child.stdout.strip() == f"refused {errno.EFBIG}", child.stderr
     else:
