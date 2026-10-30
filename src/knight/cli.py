@@ -757,6 +757,39 @@ def _findings(args: argparse.Namespace) -> int:
     return 0
 
 
+def _findings_reject(args: argparse.Namespace) -> int:
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise findings.FindingError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise findings.FindingError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    entry = findings.reject(args.engagement, args.finding, args.reason, verified.get("operator"), Path(args.key), Path(args.pub),
+                            verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    signer = entry["data"]["signer"]
+    by = f"passkey {t(str(signer.get('name')))}" if signer["kind"] == passkey.WEBAUTHN else "the key file"
+    print(f"rejected finding {t(args.finding)}, signed with {by}; recorded as audit chain entry {entry['seq']}, and the finding is dropped")
+    if signer.get("counter_warning"):
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 0
+
+
+def _findings_reject_parser() -> argparse.ArgumentParser:
+    """`knight findings reject`, parsed on its own: `knight findings` takes the engagement as its first word."""
+    p = argparse.ArgumentParser(prog="knight findings reject", description="drop a finding as the tester of record, with a reason, in a signed audit chain entry; "
+                                "needs the operator's key, and a passkey when the scope lists approvers")
+    p.add_argument("engagement")
+    p.add_argument("finding", metavar="FINDING_ID")
+    p.add_argument("--reason", required=True, help=f"why the finding is rejected, 1 to {findings.REASON_MAX} characters")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--key", required=True, help="the operator's private key")
+    p.add_argument("--pub", required=True, help="the operator's public key")
+    p.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    p.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    p.set_defaults(command="findings", func=_findings_reject)
+    return p
+
+
 def _report_render(args: argparse.Namespace) -> int:
     verified = scope.verify(Path(args.scope), Path(args.pub))
     notes_file = report.load_notes(Path(args.notes))
@@ -1134,7 +1167,8 @@ def build_parser() -> argparse.ArgumentParser:
     graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
     graph_cmd.set_defaults(func=_graph)
 
-    findings_cmd = sub.add_parser("findings", help="list the candidate findings from an engagement's chain-verified scanner records")
+    findings_cmd = sub.add_parser("findings", help="list the findings from an engagement's chain-verified scanner records; "
+                                  "knight findings reject ENGAGEMENT FINDING_ID drops one as the tester of record")
     findings_cmd.add_argument("engagement")
     findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
@@ -1317,10 +1351,15 @@ def _unwind_on_signals() -> dict[int, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    # `knight findings ENGAGEMENT` lists; `knight findings reject ...` rejects, and `knight findings -- reject` lists an engagement named reject.
+    if argv[:2] == ["findings", "reject"]:
+        args = _findings_reject_parser().parse_args(argv[2:])
+    else:
+        args = build_parser().parse_args(argv)
     # The kill switch takes no handlers: a signal turned into an interrupt would cut its sweep short, and the daemons
     # it had not reached yet would keep their containers.
-    previous = {} if args.command == "halt" else _unwind_on_signals()
+    previous = {} if getattr(args, "command", None) == "halt" else _unwind_on_signals()
     try:
         if args.command not in ("halt", "doctor"):  # MODE-01: an unbuilt edition refuses every command but the kill switch and doctor, which shows the row
             passkey.edition()

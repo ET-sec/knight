@@ -203,3 +203,24 @@ def test_a_sanitized_report_holding_a_target_fails(home, signed):
     problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
     assert f"line {n + 1}: the sanitized tier links to a host that is not a handle" in problems
     assert f"line {n + 2}: the sanitized tier holds a loot handle" in problems
+
+
+def test_a_rejected_finding_is_listed_under_attempts_and_the_report_lints(home, tmp_path, keys, signed, capsys):
+    # Commit 7: a finding the tester of record rejected, verified or still a candidate, leaves section 4 for section 6.
+    lab()
+    path, pub = signed
+    verified = next(f for f in findings.collect(ENGAGEMENT) if f["status"] == "verified")
+    other = next(f for f in findings.collect(ENGAGEMENT) if f["status"] == "candidate")
+    for f in (verified, other):
+        findings.reject(ENGAGEMENT, f["id"], "a false positive the tester checked by hand", "operator-1", keys[0], pub, verified_scope=scope.verify(path, pub))
+    out = tmp_path / "out"
+    assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
+    full = next(p for p in out.iterdir() if "sanitized" not in p.name)
+    for kept in sorted(out.iterdir()):
+        assert lint(kept, signed) == [], kept.name
+    raw = full.read_bytes()
+    assert verified["id"] not in section(raw, 4)
+    six = section(raw, 6)
+    for f in (verified, other):
+        (line,) = [x for x in six.splitlines() if f["id"] in x]
+        assert "rejected" in line and "a false positive the tester checked by hand" in line

@@ -350,8 +350,11 @@ def _finding_seqs(rows: list[dict[str, Any]]) -> list[int]:
     seqs = []
     for f in rows:
         seqs += [s["chain_seq"] for s in f["sources"]]
+        # A candidate the tester rejected has a verification block and no replay.
+        if f["reproduce"].get("chain_seq") is not None:
+            seqs.append(f["reproduce"]["chain_seq"])
         if f.get("verification"):
-            seqs += [f["reproduce"]["chain_seq"], f["verification"]["chain_seq"]]
+            seqs.append(f["verification"]["chain_seq"])
     return seqs
 
 

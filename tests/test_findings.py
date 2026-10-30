@@ -1,6 +1,7 @@
 """The finding lifecycle read from the audit chain: verdict entries move a finding, `collect` fills `reproduce` and
 `verification` from the first verdict that moved it and judges every verdict again as it reads, an inconclusive entry
-moves nothing, and the attempt log lists the verdicts.
+moves nothing, the attempt log lists the verdicts, and the tester of record drops a finding with a signed
+`finding_rejected` entry.
 
 The setup writes records and chain entries the way the run loop and `knight verify` do, with run.write_record and
 plain audit.append, so what each test exercises is the reader."""
@@ -12,8 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from knight import audit, cli, decision, findings, parse, records, run
+from knight import audit, authenticator, cli, decision, findings, parse, records, run, scope
 from knight.verify import web
+from softauth import SoftAuthenticator
+from test_decision import keys, signed  # noqa: F401 - fixture
+from test_passkey_signing import enrolled, no_authenticator
 from test_run import home  # noqa: F401 - fixture
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -419,3 +423,103 @@ def test_an_inconclusive_verdict_with_no_replay_entry_is_accepted_and_moves_noth
     rep = replay(f, "10038-positive.jsonl")
     verdict("finding_replayed", f, rep)
     assert by_id(f["id"])["status"] == "verified"
+
+
+# --- the tester of record (decision 0019, point 4) -----------------------------------
+
+REASON = "the header is set by the proxy in front of the lab, which the client does not run"
+
+
+def reject_args(path, keys, fid, *extra, reason=REASON):
+    return ["findings", "reject", ENGAGEMENT, fid, "--reason", reason, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1]), *extra]
+
+
+def rejections():
+    return [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "finding_rejected"]
+
+
+def test_a_signed_rejection_drops_the_finding_with_its_reason(tmp_path, home, keys, capsys):
+    # Decision 0019, point 4: only the tester of record rejects, and the move is a signed chain entry the reader follows.
+    assert ("candidate", "finding_rejected", "dropped", "tester") in findings.TRANSITIONS
+    assert ("verified", "finding_rejected", "dropped", "tester") in findings.TRANSITIONS
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    other = next(g for g in findings.collect(ENGAGEMENT) if g["id"] != f["id"])
+    # A candidate is rejected.
+    assert cli.main(reject_args(path, keys, other["id"])) == 0
+    (entry,) = rejections()
+    assert f"rejected finding {other['id']}" in capsys.readouterr().out
+    data = entry["data"]
+    assert set(data) == {"finding", "reason", "statement", "signature", "signer"}
+    assert data["finding"] == other["id"] and data["reason"] == REASON and data["signer"]["kind"] == "ed25519"
+    said = json.loads(data["statement"])
+    assert (said["engagement"], said["finding"], said["reason"], said["operator"]) == (ENGAGEMENT, other["id"], REASON, "operator-1")
+    scope._public_key(keys[1]).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
+    got = by_id(other["id"])
+    assert got["status"] == "dropped" and got["reproduce"] == {} and findings.problems(got) == []
+    assert got["verification"] == {"result": "rejected", "by": {"kind": "tester", "name": "operator-1"}, "time": entry["time"],
+                                   "chain_seq": entry["seq"], "evidence_sha256": None, "reason": REASON}
+    assert findings.lifecycle(ENGAGEMENT)[other["id"]] == [entry]
+    # At the head before the entry it is still a candidate.
+    (before,) = [g for g in findings.collect(ENGAGEMENT, upto=entry["seq"] - 1) if g["id"] == other["id"]]
+    assert before["status"] == "candidate"
+    # A verified finding is rejected too, and keeps the replay that verified it.
+    rep = replay(f, "10038-positive.jsonl")
+    v = verdict("finding_replayed", f, rep)
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    second = rejections()[-1]
+    got = by_id(f["id"])
+    assert got["status"] == "dropped" and got["verification"]["result"] == "rejected" and got["verification"]["by"]["kind"] == "tester"
+    assert got["reproduce"]["chain_seq"] == rep["seq"] and findings.problems(got) == []
+    assert [e["seq"] for e in findings.lifecycle(ENGAGEMENT)[f["id"]]] == [rep["seq"], v["seq"], second["seq"]]
+    # A dropped finding, and one the chain never reported, are refused, and nothing is written.
+    capsys.readouterr()
+    assert cli.main(reject_args(path, keys, f["id"])) == 2
+    assert "already dropped" in capsys.readouterr().err
+    assert cli.main(reject_args(path, keys, "F-" + "0" * 16)) == 2
+    assert "no finding" in capsys.readouterr().err
+    assert cli.main(reject_args(path, keys, other["id"], reason=" ")) == 2
+    assert len(rejections()) == 2
+    # A rejection entry whose statement names another finding than the entry does stops the listing.
+    third = next(g for g in findings.collect(ENGAGEMENT) if g["status"] == "candidate")
+    audit.append(ENGAGEMENT, "finding_rejected", {**data, "finding": third["id"]})
+    with pytest.raises(findings.FindingError, match="statement"):
+        findings.collect(ENGAGEMENT)
+
+
+def test_a_rejection_with_the_key_file_alone_is_refused_when_approvers_are_pinned(tmp_path, home, keys, monkeypatch, capsys):
+    owner = SoftAuthenticator()
+    path = enrolled(tmp_path, keys, owner)
+    scan()
+    f = csp_at_root()
+    monkeypatch.setattr(authenticator, "signer", no_authenticator)
+    assert cli.main(reject_args(path, keys, f["id"])) == 2
+    assert "no authenticator answered" in capsys.readouterr().err
+    assert cli.main(reject_args(path, keys, f["id"], "--no-passkey")) == 2
+    assert "does not accept the key file alone" in capsys.readouterr().err
+    with pytest.raises(findings.FindingError, match="needs a passkey signature from a listed approver to reject a finding"):
+        findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=scope.verify(path, keys[1]))
+    assert rejections() == [] and by_id(f["id"])["status"] == "candidate"
+    # The listed passkey signs it: the chain names the signer and keeps only the assertion's digest.
+    monkeypatch.setattr(authenticator, "signer", lambda method: owner.signer())
+    assert cli.main(reject_args(path, keys, f["id"])) == 0
+    assert "signed with passkey laptop" in capsys.readouterr().out
+    (entry,) = rejections()
+    signer = entry["data"]["signer"]
+    assert signer["kind"] == "webauthn" and signer["name"] == "laptop" and len(signer["signature_sha256"]) == 64
+    assert "passkey" not in entry["data"] and "authenticator_data" not in json.dumps(entry["data"])
+    assert by_id(f["id"])["status"] == "dropped"
+
+
+def test_a_rejection_stales_plans_made_before_it(tmp_path, home, keys):
+    # Pinned: a rejection changes which findings stand, so a plan made before it is stale (06, the section on findings).
+    path = signed(tmp_path, keys)
+    scan()
+    f = csp_at_root()
+    verified = scope.verify(path, keys[1])
+    tail = audit.entries(ENGAGEMENT)[-1]
+    head = {"seq": tail["seq"], "hash": tail["hash"]}
+    assert "finding_rejected" not in decision.NO_FACT
+    entry = findings.reject(ENGAGEMENT, f["id"], REASON, "operator-1", keys[0], keys[1], verified_scope=verified)
+    assert [e["seq"] for e in decision.moved(audit.entries(ENGAGEMENT), head)] == [entry["seq"]]

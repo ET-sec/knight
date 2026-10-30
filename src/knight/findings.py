@@ -9,11 +9,16 @@ A finding's state is read from the chain, never stored. `knight verify`
 writes one verdict entry per finding it judged: `finding_replayed`
 (reproduced), `finding_dropped` (not_reproduced) or
 `finding_replay_inconclusive`, each naming the replay `call` entry it was
-judged on. `TRANSITIONS` is the one table of which entry kind moves a finding
-from which state to which, and who may write it; an inconclusive verdict has
-no row, so it moves nothing. `collect` fills `reproduce` and `verification`
-from the first verdict that moved a finding, and before it accepts any
-verdict it checks it: the replay entry is a finished replay call the chain
+judged on. The tester of record drops a candidate or a verified finding
+with `reject` (`knight findings reject`), a `finding_rejected` entry holding
+the reason and a statement the operator signed under the scope's signer
+policy, as a pause is acknowledged; the finding becomes `dropped` with result
+`rejected` by the tester, and nothing reopens it. `TRANSITIONS` is the one
+table of which entry kind moves a finding from which state to which, and who
+may write it; an inconclusive verdict has no row, so it moves nothing, and a
+rejection is checked for its statement before it moves anything. `collect`
+fills `reproduce` and `verification` from the first verdict that moved a
+finding, and before it accepts any verdict it checks it: the replay entry is a finished replay call the chain
 vouches for, of this finding's request, later than every source the finding
 had when the verdict was written, and the replies in its record give the
 same verdict when the judge (verify/web.py) runs again. A verdict judged on
@@ -63,9 +68,11 @@ that holds a loot placeholder, since that is a secret Knight will not resend.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import ipaddress
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -88,7 +95,13 @@ REPLAY_USER_AGENT = "knight-replay (authorized security test)"
 TRANSITIONS: tuple[tuple[str, str, str, str], ...] = (
     ("candidate", "finding_replayed", "verified", "verifier"),
     ("candidate", "finding_dropped", "dropped", "verifier"),
+    ("candidate", "finding_rejected", "dropped", "tester"),
+    ("verified", "finding_rejected", "dropped", "tester"),
 )
+# The tester of record's signed rejection (`reject`), and the longest reason and signer name the record holds.
+REJECTED = "finding_rejected"
+REASON_MAX = 512
+NAME_MAX = 128
 # The verifier's three verdict kinds and the result each states. The inconclusive kind has no row above: it moves nothing.
 VERDICTS = {"finding_replayed": "reproduced", "finding_dropped": "not_reproduced", "finding_replay_inconclusive": "inconclusive"}
 VERIFIER = {"kind": "verifier", "name": "knight verify"}
@@ -339,6 +352,18 @@ def _verdicts(found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[st
             if isinstance(named, dict) and isinstance(named.get("finding"), str) and named["finding"] in life:
                 life[named["finding"]].append(entry)
             continue
+        if kind == REJECTED:
+            f = found.get(data.get("finding")) if isinstance(data.get("finding"), str) else None
+            if f is None:
+                raise FindingError(f"audit entry {entry['seq']} is a {kind} entry for {data.get('finding')!r}, which no record the audit chain vouches for reported")
+            life[f["id"]].append(entry)
+            ver = _rejection(f, entry)
+            row = rows.get((f["status"], kind))
+            # A finding already dropped has no row: the first move it took is the one it keeps.
+            if row is not None and ver["by"]["kind"] == row[3]:
+                f["status"] = row[2]
+                f["verification"] = ver
+            continue
         if kind not in VERDICTS:
             continue
         fid = data.get("finding")
@@ -352,6 +377,111 @@ def _verdicts(found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[st
             f["status"] = row[2]
             f["reproduce"], f["verification"] = held
     return life
+
+
+def _rejection(f: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    """The verification block a `finding_rejected` entry gives once it holds; FindingError says why it does not.
+
+    The reader has no public key, so it checks what it can from the chain:
+    the entry's statement, which the operator signed, names this engagement,
+    this finding and the same reason, and the entry carries a signature and a
+    signer. The rejection has no evidence of its own, so the block's evidence
+    is null, and a verified finding keeps the reproduce block of its replay.
+    """
+    seq, data = entry["seq"], entry["data"]
+    where = f"audit entry {seq}, a {REJECTED} entry for finding {f['id']},"
+    reason, statement, signer = data.get("reason"), data.get("statement"), data.get("signer")
+    try:
+        said = json.loads(statement) if isinstance(statement, str) else None
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        raise FindingError(f"{where} carries no signed statement")
+    if (said.get("reject"), said.get("engagement"), said.get("finding"), said.get("reason")) != ("finding", entry.get("engagement"), f["id"], reason):
+        raise FindingError(f"{where} carries a statement that names another engagement, finding or reason than the entry does")
+    operator = said.get("operator")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_MAX or not isinstance(operator, str) or not 1 <= len(operator) <= NAME_MAX:
+        raise FindingError(f"{where} states no reason or no operator a finding record can hold")
+    if not isinstance(data.get("signature"), str) or not isinstance(signer, dict) or not isinstance(signer.get("kind"), str):
+        raise FindingError(f"{where} carries no signature and signer")
+    return {"result": "rejected", "by": {"kind": "tester", "name": operator}, "time": entry["time"], "chain_seq": seq, "evidence_sha256": None, "reason": reason}
+
+
+def reject(
+    engagement: str,
+    finding_id: str,
+    reason: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> dict[str, Any]:
+    """The tester of record drops a finding: append a signed `finding_rejected` entry and return it.
+
+    The finding must be listed at the chain's head, as a candidate or
+    verified. The operator signs a statement naming the engagement, the
+    finding, the state and head it was read at, and the reason, signed as
+    `audit.acknowledge` signs: the key file, and when the scope lists passkey
+    approvers a passkey over the same statement, held to the scope's
+    `approval_signers` by `passkey.check_document`. The settings in force and
+    the passkey's counter are recorded, then the entry with its signer (never
+    the assertion, only its digest). Under the chain's write lock the head
+    must still be in the chain and no later entry may have moved or named
+    the finding in a way TRANSITIONS reads, so a verdict or another rejection
+    that landed while this one was signed refuses it.
+    """
+    from knight import audit, passkey
+    from knight.scope import _private_key, _public_key
+
+    if verified_scope.get("engagement") != engagement:
+        raise FindingError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    if not isinstance(operator, str) or not 1 <= len(operator) <= NAME_MAX:
+        raise FindingError(f"the scope's operator must be 1 to {NAME_MAX} characters for a finding record to name it")
+    if not reason.strip() or len(reason) > REASON_MAX:
+        raise FindingError(f"a rejection needs a reason of 1 to {REASON_MAX} characters")
+    chain = audit.entries(engagement)
+    f = next((g for g in collect(engagement, chain[-1]["seq"]) if g["id"] == finding_id), None) if chain else None
+    if f is None:
+        raise FindingError(f"no finding {finding_id} is recorded for {engagement!r}")
+    if f["status"] == "dropped":
+        raise FindingError(f"finding {finding_id} is already dropped, at audit chain entry {f['verification']['chain_seq']}")
+    head = {"seq": chain[-1]["seq"], "hash": chain[-1]["hash"]}
+    statement = json.dumps({"engagement": engagement, "reject": "finding", "finding": finding_id, "status": f["status"], "head": head,
+                            "reason": reason, "operator": operator, "time": audit._now()}, sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise FindingError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"reject finding {finding_id} at audit chain entry {head['seq']} on engagement {engagement}, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to reject a finding")
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise FindingError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+    moves = {row[1] for row in TRANSITIONS}
+
+    def unmoved(now: list[dict[str, Any]]) -> str | None:
+        if len(now) <= head["seq"] or {"seq": now[head["seq"]]["seq"], "hash": now[head["seq"]]["hash"]} != head:
+            return f"the audit chain of {engagement!r} no longer holds entry {head['seq']}, which this rejection was signed at"
+        for e in now[head["seq"] + 1 :]:
+            d = e.get("data")
+            if e.get("kind") in moves and isinstance(d, dict) and d.get("finding") == finding_id:
+                return f"finding {finding_id} was named by a {e['kind']} entry at audit chain entry {e['seq']} while this rejection was signed; check it with knight findings and reject it again"
+        return None
+
+    try:
+        return audit.append(engagement, REJECTED, {"finding": finding_id, "reason": reason, "statement": statement.decode(), "signature": signature.hex(), "signer": signer}, unmoved)
+    except audit.AuditError as exc:
+        raise FindingError(str(exc)) from exc
 
 
 def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
