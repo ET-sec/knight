@@ -71,12 +71,18 @@ Order matters, and every step fails closed:
    approved address and ask the stops again. Then the commit (commit.py):
    record the passkey settings and the signature counter, then write the
    call's one `call_started` entry under the chain's write lock with a
-   check that refuses an approval nonce the chain already names and a
-   plan claim that no longer holds. The entry holds the run, lane, tool,
-   daemon, target and address, the plan claim for a planned call and the
-   approval spend for an approved one. Then write the ledger, whose failure
-   still refuses with the commit standing. A commit refused leaves the
-   chain as it was, starts no tool and removes the guard. Only then start
+   check (commit.check) that refuses, in this order: a halt file, a halt
+   that landed since the pause check, an ended window, an expired
+   approval, an approval nonce the chain already names, a plan claim that
+   no longer holds, a busy address slot (`infra_transient`) and a spent
+   call budget (`infra_transient`). The entry holds the call id, run,
+   lane, tool, daemon, target and address, the call's hard deadline
+   (`deadline`), the plan claim for a planned call and the approval spend
+   for an approved one. Then write the ledger, whose failure still refuses
+   with the commit standing. The stops are asked once more after the
+   commit, outside the lock; a stop then keeps the tool from starting, and
+   the call's outcome names the commit and closes it. A commit refused
+   leaves the chain as it was, starts no tool and removes the guard. Only then start
    the tool inside the guard's network: a container with no shell, the
    binary as entrypoint, no capabilities, a read-only root, a non-root user
    and memory, process and time limits. The container pipeline in
@@ -90,12 +96,17 @@ Order matters, and every step fails closed:
    an owner's proof Knight could not check never counts against the run. A
    tool the run's own stop killed (an owner's proof that went stale, as
    `run_killed` says) is recorded halted with that cause. A tool's timeout
-   is cut to the seconds left before the engagement window ends, on the
-   wall clock once its guard is up, a tool whose guard comes up after the
-   end never starts, and a tool killed there is recorded halted with the cause
-   `window_closed`. A call whose
+   is cut to the seconds left before the call's hard deadline
+   (commit.hard_deadline: the end of the call's budget plus the profile's
+   timeout and a grace, never past the engagement window's end), on the
+   wall clock once its commit is written. A tool whose hard deadline has
+   passed by then never starts; one whose window ended is recorded halted
+   with the cause `window_closed`, and so is a tool killed at the window
+   end, while one whose own hard deadline passed first is refused as
+   `infra_transient`. A call whose
    daemon did not confirm the kill at its timeout or its guard's removal is marked
-   `unstopped`, and its start stays open for the next halt. A tool that
+   `unstopped`, and its start stays open for the next halt, or until
+   knight reconcile confirms the kill and closes it (reconcile.py). A tool that
    finished keeps its output, parsed as usual, when only its guard's removal
    was not confirmed; the record and the chain entry name why in `cleanup`
    beside the `unstopped` mark. A chain whose
@@ -220,7 +231,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"responses": result.responses} if result.responses is not None else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
         "daemon": None,
-        # The chain entry that recorded the call's start before its first container, or None for a call refused before that.
+        # The chain entry of the call's commit, written once its guard is up and before its tool, or None for a call refused before that.
         "start_entry": None,
         **extra,
     }
