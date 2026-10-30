@@ -9,6 +9,7 @@ change.
 import ast
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import conftest
@@ -354,3 +355,36 @@ def test_a_reader_takes_the_custody_kind_from_the_chain_not_from_knight_toml():
     custody_named("file")
     records.forget()
     assert [n["kind"] for n in graph.build(other)["nodes"]].count("service") == 1
+
+
+def test_knight_findings_reads_the_passphrase_from_a_descriptor_with_no_terminal(monkeypatch, capsys):
+    # Failed before its fix: only knight evidence migrate took --passphrase-fd, so under passphrase
+    # custody no read command could open evidence without a terminal, and the refusal named an option it did not take.
+    custody_named("passphrase")
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: b"a passphrase on a pipe"), scope={})
+    one_record()
+    records.forget()
+
+    def no_prompt():
+        raise AssertionError("a command given --passphrase-fd asked on the terminal")
+
+    monkeypatch.setattr(keystore, "passphrase_prompt", no_prompt)
+    read, write = os.pipe()
+    os.write(write, b"a passphrase on a pipe\n")
+    os.close(write)
+    assert cli.main(["graph", ENGAGEMENT, "--passphrase-fd", str(read)]) == 0
+    assert "service:host.example.com@192.0.2.10:80/tcp" in capsys.readouterr().out
+    # The source lasts one command: the next one without the option goes back to the terminal.
+    with pytest.raises(AssertionError, match="asked on the terminal"):
+        records.passphrase()
+    # Every command that opens a reader takes the option.
+    parser = cli.build_parser()
+    for argv in (["findings", ENGAGEMENT], ["pages", ENGAGEMENT, "r1"], ["assets", ENGAGEMENT, "r1"], ["osint", "list", ENGAGEMENT],
+                 ["plan", ENGAGEMENT], ["verify", ENGAGEMENT, "--scope", "s", "--pub", "p", "--run-id", "v1"],
+                 ["report", "render", ENGAGEMENT, "--scope", "s", "--pub", "p", "--notes", "n"],
+                 ["report", "lint", "f", "--engagement", ENGAGEMENT, "--scope", "s", "--pub", "p", "--notes", "n"],
+                 ["report", "sign", ENGAGEMENT, "--full", "f", "--sanitized", "s", "--notes", "n", "--scope", "s", "--key", "k", "--pub", "p"],
+                 ["approve", "--scope", "s", "--key", "k", "--out", "o"], ["run", "--scope", "s", "--pub", "p"]):
+        assert parser.parse_args([*argv, "--passphrase-fd", "7"]).passphrase_fd == 7, argv
+    assert cli._findings_reject_parser().parse_args([ENGAGEMENT, "F-1", "--reason", "r", "--scope", "s", "--key", "k", "--pub", "p",
+                                                     "--passphrase-fd", "7"]).passphrase_fd == 7

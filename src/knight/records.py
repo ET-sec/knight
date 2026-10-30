@@ -332,6 +332,20 @@ def migrate_refusal(engagement: str) -> str:
 
 # The private key and name key of each engagement a reader unwrapped in this process, by $KNIGHT_HOME and engagement.
 _UNWRAPPED: dict[tuple[str, str], tuple[evidence.PrivateKey, bytes]] = {}
+# The passphrase source the command named for the whole process (`--passphrase-fd N`); empty means a terminal prompt.
+_PASSPHRASE: list[keystore.Ask] = []
+
+
+def passphrase_from(fd: int | None) -> None:
+    """Read the passphrase, for every reader of this command, from file descriptor `fd`; None goes back to the prompt."""
+    _PASSPHRASE.clear()
+    if fd is not None:
+        _PASSPHRASE.append(keystore.passphrase_fd(fd))
+
+
+def passphrase() -> keystore.Ask:
+    """The passphrase source of this command: the descriptor `passphrase_from` named, or a prompt on the terminal."""
+    return _PASSPHRASE[0] if _PASSPHRASE else keystore.passphrase_prompt()
 
 
 def forget() -> None:
@@ -344,8 +358,8 @@ def open(engagement: str, custody: keystore.Custody | None = None) -> Reader:
     """The one reader of `engagement`'s sealed records and evidence.
 
     `custody` unwraps the root; by default the kind the engagement's `evidence_key` entry names (keystore.custody_of),
-    asking for a passphrase on the terminal under passphrase custody. Nothing is unwrapped until the first object is
-    opened.
+    taking a passphrase under passphrase custody from `passphrase()`: the command's `--passphrase-fd`, or a prompt on
+    the terminal. Nothing is unwrapped until the first object is opened.
     """
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise RecordError(f"engagement id {engagement!r} cannot name a folder")
@@ -369,7 +383,7 @@ class Reader:
         prefix = f"the evidence key for {self.engagement} is unavailable"
         try:
             # The kind the key was made under, from its chain entry: knight.toml names the kind only for new keys.
-            custody = self._custody or keystore.custody_of(entries, keystore.passphrase_prompt())
+            custody = self._custody or keystore.custody_of(entries, passphrase())
             with keystore.unwrapped(self.engagement, custody) as keys:
                 held = (keys.private_key, keys.card.name_key)
         except keystore.KeystoreError as exc:

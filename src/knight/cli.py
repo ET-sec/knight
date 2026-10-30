@@ -1108,6 +1108,7 @@ def _findings_reject_parser() -> argparse.ArgumentParser:
     p.add_argument("--pub", required=True, help="the operator's public key")
     p.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     p.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    _passphrase_option(p)
     p.set_defaults(command="findings", func=_findings_reject)
     return p
 
@@ -1396,6 +1397,12 @@ def _opa_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def _passphrase_option(command: argparse.ArgumentParser) -> None:
+    """`--passphrase-fd N` on a command that reads sealed evidence: under passphrase custody the passphrase comes from
+    this file descriptor's first line in place of a prompt on the terminal (records.passphrase)."""
+    command.add_argument("--passphrase-fd", type=int, metavar="N", help="under passphrase custody, read the evidence key's passphrase from this file descriptor (its first line) instead of asking on the terminal")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="knight", description=__doc__)
     parser.add_argument("--version", action="version", version=f"knight {__version__}")
@@ -1476,6 +1483,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--out", required=True, help="path for the signed approval")
     approve.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519, and on a host with an anchor only when its admin mode is on")
+    _passphrase_option(approve)
     approve.set_defaults(func=_approve)
 
     gate_cmd = sub.add_parser("gate", help="ask the policy gate about one call")
@@ -1500,12 +1508,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--ledger", help="spent nonce database (default $KNIGHT_HOME/approvals.db)")
     run_cmd.add_argument("--allow-rootful", action="store_true", help="run exploit or capture work on a rootful runtime; recorded in the run record")
     run_cmd.add_argument("--dry-run", action="store_true", help="print the call with its argument hash and exec_sha256 and the command, run nothing")
+    _passphrase_option(run_cmd)
     run_cmd.set_defaults(func=_run)
 
     pages_cmd = sub.add_parser("pages", help="show the web pages a run's crawls found")
     pages_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
     pages_cmd.add_argument("run_id")
     pages_cmd.add_argument("--json", action="store_true", help="print the typed records")
+    _passphrase_option(pages_cmd)
     pages_cmd.set_defaults(func=_pages)
 
     tools_cmd = sub.add_parser("tools", help="list the tools Knight can run and where each comes from, or build their images")
@@ -1523,11 +1533,13 @@ def build_parser() -> argparse.ArgumentParser:
     assets_cmd.add_argument("engagement", help="the engagement whose audit chain vouches for the run's records")
     assets_cmd.add_argument("run_id")
     assets_cmd.add_argument("--json", action="store_true", help="print the typed records")
+    _passphrase_option(assets_cmd)
     assets_cmd.set_defaults(func=_assets)
 
     graph_cmd = sub.add_parser("graph", help="show the attack graph built from an engagement's chain-verified records")
     graph_cmd.add_argument("engagement")
     graph_cmd.add_argument("--json", action="store_true", help="print the graph with its hash and sources")
+    _passphrase_option(graph_cmd)
     graph_cmd.set_defaults(func=_graph)
 
     findings_cmd = sub.add_parser("findings", help="list the findings from an engagement's chain-verified scanner records; "
@@ -1536,6 +1548,7 @@ def build_parser() -> argparse.ArgumentParser:
     findings_cmd.add_argument("--status", choices=findings.STATUSES, help="only findings in this state")
     findings_cmd.add_argument("--json", action="store_true", help="print the finding records")
     findings_cmd.add_argument("--at", type=int, metavar="SEQ", help="read the chain only up to and including this entry (default: every entry)")
+    _passphrase_option(findings_cmd)
     findings_cmd.set_defaults(func=_findings)
 
     verify_cmd = sub.add_parser("verify", help="replay each distinct request of the candidate findings three times and record a verdict for every finding it covers; "
@@ -1547,6 +1560,7 @@ def build_parser() -> argparse.ArgumentParser:
     verify_cmd.add_argument("--finding", action="append", metavar="F-...", help="only this candidate; give it more than once for more")
     verify_cmd.add_argument("--workers", type=int, default=dispatch.DEFAULT_WORKERS, help=f"replay calls running at once (default {dispatch.DEFAULT_WORKERS}, at most {dispatch.MAX_WORKERS})")
     verify_cmd.add_argument("--dry-run", action="store_true", help="print the calls it would make and why each other candidate is not replayed; write nothing")
+    _passphrase_option(verify_cmd)
     verify_cmd.set_defaults(func=_verify_findings)
 
     report_cmd = sub.add_parser("report", help="the findings report, written from the audit chain and the records it vouches for")
@@ -1559,6 +1573,7 @@ def build_parser() -> argparse.ArgumentParser:
     rrender.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the report is pinned at (default: the current head)")
     rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="both", help="which tier to write (default both, from one model)")
     rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
+    _passphrase_option(rrender)
     rrender.set_defaults(func=_report_render)
     rlint = report_sub.add_parser("lint", help="check a report against the audit chain: render it again and compare, resolve every claim and hash its "
                                   "evidence again, and check the sanitized tier for leaks; exit 1 with problems, a record or evidence file that "
@@ -1569,6 +1584,7 @@ def build_parser() -> argparse.ArgumentParser:
     rlint.add_argument("--pub", required=True, help="the operator's public key")
     rlint.add_argument("--notes", required=True, help="the notes file the report was rendered with; its SHA-256 must be the one recorded")
     rlint.add_argument("--signed", action="store_true", help="also check that a report_signed entry names the file, its signature verifies and it signed the findings section 4 holds")
+    _passphrase_option(rlint)
     rlint.set_defaults(func=_report_lint)
     rsign = report_sub.add_parser("sign", help="as the tester of record, sign both tiers of one report, the findings verified, dropped and still "
                                   "candidates, and the not tested list in one signed audit chain entry; both files must lint")
@@ -1581,6 +1597,7 @@ def build_parser() -> argparse.ArgumentParser:
     rsign.add_argument("--pub", required=True, help="the operator's public key")
     rsign.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     rsign.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    _passphrase_option(rsign)
     rsign.set_defaults(func=_report_sign)
 
     plan_cmd = sub.add_parser("plan", help="rank the next jobs from the signed scope and the attack graph, or check a recorded plan")
@@ -1595,6 +1612,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument("--estimate", metavar="PLAN", help="print what a recorded plan would cost before it runs: requests, wall time, bytes out, model use, approvals and budgets; runs nothing")
     plan_cmd.add_argument("--workers", type=int, help=f"with --estimate: the workers knight run --calls would use (default {dispatch.DEFAULT_WORKERS})")
     plan_cmd.add_argument("--per-target", type=int, help=f"with --estimate: the calls at once against one target knight run would allow (default {dispatch.DEFAULT_PER_TARGET})")
+    _passphrase_option(plan_cmd)
     plan_cmd.set_defaults(func=_plan)
 
     halt_cmd = sub.add_parser("halt", help="stop an engagement now: no new calls, running containers killed on every daemon that may run them; exit 1 when a daemon holding its work could not be reached")
@@ -1676,6 +1694,7 @@ def build_parser() -> argparse.ArgumentParser:
     olist = osint_sub.add_parser("list", help="list the candidates and facts in records the audit chain vouches for")
     olist.add_argument("engagement")
     olist.add_argument("--json", action="store_true", help="print the merged candidates, facts and counts")
+    _passphrase_option(olist)
     olist.set_defaults(func=_osint_list)
     oq = osint_sub.add_parser("queries", help="list every outbound query recorded, refused, skipped and failed ones included")
     oq.add_argument("engagement")
@@ -1799,8 +1818,7 @@ def _evidence_migrate(args: argparse.Namespace) -> int:
     if verified.get("engagement") != args.engagement:
         raise scope.ScopeError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
     try:
-        ask = keystore.passphrase_fd(args.passphrase_fd) if args.passphrase_fd is not None else keystore.passphrase_prompt()
-        out = migrate.migrate(args.engagement, keystore.configured(ask), scope=verified)
+        out = migrate.migrate(args.engagement, keystore.configured(records.passphrase()), scope=verified)
     except (keystore.KeystoreError, migrate.MigrateError) as exc:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
@@ -1867,6 +1885,8 @@ def main(argv: list[str] | None = None) -> int:
     # The kill switch takes no handlers: a signal turned into an interrupt would cut its sweep short, and the daemons
     # it had not reached yet would keep their containers.
     previous = {} if getattr(args, "command", None) == "halt" else _unwind_on_signals()
+    # One passphrase source for the whole command, read once from its descriptor when it names one.
+    records.passphrase_from(getattr(args, "passphrase_fd", None))
     try:
         # MODE-01: an unbuilt edition refuses every command but the kill switch, doctor, which shows the row, and the
         # anchor commands, which read the anchor themselves and must run while it pins another folder or is unsafe.
@@ -1877,6 +1897,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"refuse: {t(exc)}", file=sys.stderr)
         return 2
     finally:
+        records.passphrase_from(None)
         # The handlers the command found come back once it returns; one not set from Python cannot be put back.
         for sig, handler in previous.items():
             if handler is not None:

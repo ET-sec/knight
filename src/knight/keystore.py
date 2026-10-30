@@ -325,8 +325,8 @@ class PassphraseCustody(Custody):
 
     def _passphrase(self, new: bool) -> bytearray:
         if self._ask is None:
-            raise KeystoreError("passphrase custody needs a passphrase: run the command on a terminal or give it "
-                                "--passphrase-fd")
+            raise KeystoreError("passphrase custody needs the evidence key's passphrase, and this caller has no source "
+                                "for one: run a command that reads evidence on a terminal, or give it --passphrase-fd N")
         value = bytearray(self._ask(new))
         if not value:
             raise KeystoreError("the passphrase is empty")
@@ -397,8 +397,9 @@ def passphrase_prompt() -> Ask:
 
     def ask(new: bool) -> bytes:
         if not sys.stdin.isatty():
-            raise KeystoreError("passphrase custody asks on a terminal, and this command has none; give it "
-                                "--passphrase-fd")
+            raise KeystoreError("passphrase custody asks for the evidence key's passphrase on a terminal, and this "
+                                "command has none; run it on a terminal, or give it --passphrase-fd N, which every "
+                                "command that reads evidence and knight evidence migrate take")
         first = getpass.getpass("Evidence key passphrase: ")
         if new and getpass.getpass("The same passphrase again: ") != first:
             raise KeystoreError("the two passphrases differ; nothing was made")
