@@ -500,7 +500,7 @@ def test_crash_point_5_a_torn_write_refuses_reconcile_and_halt_still_kills(verif
 def test_crash_point_6_death_inside_reconcile_after_the_kill_is_finished_by_the_next_run(fake, capsys):
     call_id = secrets.token_hex(16)
     start = _start(call_id, plan=REF, claim=CLAIM)
-    fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
+    box = fake.place(ENGAGEMENT, "scout", role="guard", call_id=call_id)
 
     def child():
         audit.append = _dying_append("call", 20)
@@ -508,8 +508,13 @@ def test_crash_point_6_death_inside_reconcile_after_the_kill_is_finished_by_the_
 
     _dies(child, 20)
     assert _entries()[-1]["seq"] == start["seq"]
+    # The child removed the guard on its own copy of the fake daemon before it died; a real daemon would not list it
+    # again, so the parent's copy is told the same. The next reconcile then finds nothing to remove and still settles.
+    box.state = "removed"
     code, out, _ = _reconcile(capsys)
     assert code == 0, out
+    assert [e for e in fake.events if e[0] == "kill_call"] == [("kill_call", call_id, [])]
     calls = [e for e in _entries() if e["kind"] == "call"]
     assert len(calls) == 1 and calls[0]["data"]["status"] == "abandoned" and "unstopped" not in calls[0]["data"]
+    assert calls[0]["data"]["containers_removed"] == [] and calls[0]["data"]["start_entry"] == start["seq"]
     assert audit.open_starts(_entries()) == [] and _leases() == []
