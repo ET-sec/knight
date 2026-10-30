@@ -597,8 +597,7 @@ RECORD_FIELD = {"nmap_xml_v1": "assets", "scrapling_crawl_v1": "pages", "naabu_j
 
 
 def parse(name: str, data: bytes) -> list[dict[str, Any]]:
-    try:
-        parser = PARSERS[name]
-    except KeyError as exc:
-        raise ParseError(f"no parser named {name!r}") from exc
-    return parser(data)
+    # Imported here because knight.parsers imports this module to build its table.
+    from knight import parsers
+
+    return parsers.parse(name, data)

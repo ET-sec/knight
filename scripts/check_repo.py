@@ -981,6 +981,7 @@ SECURITY_MODULES = (
     "src/knight/report.py",
     "src/knight/evidence.py",
     "src/knight/keystore.py",
+    "src/knight/parsers.py",
     "src/knight/parsers",
     "src/knight/commit.py",
     "src/knight/reconcile.py",

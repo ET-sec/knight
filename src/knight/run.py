@@ -138,7 +138,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, passkey, paths, profile, reconcile, records, tools
+from knight import addresses, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -1189,8 +1189,9 @@ def _execute(
         result.failure_class = failure.INFRA_TRANSIENT if proc.returncode in DOCKER_EXITS else failure.TOOL
     elif prof.data.get("parser"):
         try:
-            records = parse.parse(prof.data["parser"], proc.stdout)
-            fields = loot.FIELDS.get(prof.data["parser"])
+            entry = parsers.get(prof.data["parser"])
+            records = entry.function(proc.stdout)
+            fields = loot.FIELDS.get(entry.name)
             if fields:
                 # A session value or other secret the target sent moves to the loot store and the record keeps a handle (loot.py);
                 # the raw output above is stored whole, so the chain's evidence hash is still the tool's own bytes.
@@ -1211,9 +1212,9 @@ def _execute(
             # The planner refers to hosts by the in-scope name, the gate approved the address.
             named = [{"target": call["target"], **r} for r in records]
             foreign = foreign_addresses(records, address)
-            if parse.RECORD_FIELD.get(prof.data["parser"]) == "pages":
+            if entry.record_field == "pages":
                 result.pages = named
-            elif parse.RECORD_FIELD.get(prof.data["parser"]) == "alerts":
+            elif entry.record_field == "alerts":
                 origin = {"scheme": values.get("scheme"), "port": values.get("port")}
                 extra["origin"] = origin
                 others = foreign_origins(records, call["target"], address, origin)
@@ -1225,7 +1226,7 @@ def _execute(
                     result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
                 else:
                     result.alerts = named
-            elif parse.RECORD_FIELD.get(prof.data["parser"]) == "responses":
+            elif entry.record_field == "responses":
                 # The hash of the request this call was built to send, from the finding it replays (replay_request).
                 otherwise = replayed_otherwise(records, (call.get("replay_of") or {}).get("request_sha256"))
                 if otherwise:

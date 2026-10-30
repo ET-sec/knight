@@ -28,6 +28,7 @@ from typing import Any
 
 import yaml
 
+from knight import parsers
 from knight.gate import repo_root
 
 SLOT = re.compile(r"^\{([a-z_.]+)\}$")
@@ -281,6 +282,12 @@ def validate(data: Any, lane: str, tool: str) -> None:
     mode_input = data.get("mode_input", "port_profile")
     if specs.get(mode_input, {}).get("type") != "enum" or set(specs[mode_input]["values"]) != set(data["argv_by_profile"]):
         raise ProfileError(f"mode input {mode_input} must be an enum whose values match argv_by_profile")
+    # A misspelled parser would fail only once the tool had run against the target, so load refuses it. An osint profile
+    # names a parser from osint_parse.py, which the registry does not hold yet.
+    if "parser" in data and lane != "osint":
+        parser = data["parser"]
+        if not (isinstance(parser, str) and parser in parsers.REGISTRY and parsers.REGISTRY[parser].kind == "tool"):
+            raise ProfileError(f"parser {parser!r} is not a registered tool parser")
     if "cleanup" in data and not (isinstance(data["cleanup"], str) and data["cleanup"].strip()):
         raise ProfileError("cleanup must say in words how the step is undone")
     _validate_estimate(data.get("estimate"), specs, data["argv_by_profile"])

@@ -53,6 +53,16 @@ def test_the_naabu_profile_is_a_connect_scan_that_never_runs_nmap():
     assert prof.data["parser"] == "naabu_json_v1" and prof.tool_class == "recon"
 
 
+def test_a_profile_naming_an_unregistered_parser_fails_validate():
+    # A misspelled parser passed load and failed only once the tool had run (parse.parse); the registry now refuses it here.
+    data = yaml.safe_load((ROOT / "profiles" / "scout" / "nmap.yaml").read_text())
+    for bad in ("nmap_xlm_v1", "rdap_json_v1", ["nmap_xml_v1"]):
+        with pytest.raises(profile.ProfileError, match="is not a registered tool parser"):
+            profile.validate(dict(data, parser=bad), "scout", "nmap")
+    del data["parser"]
+    profile.validate(data, "scout", "nmap")
+
+
 @pytest.mark.parametrize("arg", ["--output", "-hc", "--health-check", "-ss=true", "-iv", "--ip-version=6", "-stream", "-ping", "-verify", "-dns-order"])
 def test_a_naabu_flag_that_leaves_the_connect_scan_is_refused_in_any_spelling(arg):
     data = yaml.safe_load((ROOT / "profiles" / "scout" / "naabu.yaml").read_text())

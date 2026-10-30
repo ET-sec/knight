@@ -836,6 +836,23 @@ def test_a_tool_without_a_profile_is_refused_and_recorded(verified, home, docker
     assert result.record.exists()
 
 
+def test_a_profile_parser_typo_costs_no_tool_run(verified, home, tmp_path, monkeypatch):
+    # A misspelled parser passed profile load, so the tool ran against the target and only then did parse.parse refuse
+    # the name. profile.validate now checks it against the registry, and the call is refused before any container.
+    data = dict(profile.load("scout", "nmap").data, parser="nmap_xlm_v1")
+    root = _write(tmp_path, data)
+    real_load = profile.load
+    monkeypatch.setattr(profile, "load", lambda lane, tool, r=None, catalog_profile=None: real_load(lane, tool, root, catalog_profile))
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: NMAP_XML
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused", result.reasons
+    assert "'nmap_xlm_v1' is not a registered tool parser" in result.reasons[0]
+    assert result.failure_class == "policy" and result.record.exists()
+    assert fake.runs == []
+
+
 @pytest.mark.parametrize("tool", ["Bad Tool", "../escape", "a" * 300])
 def test_a_refused_call_whose_tool_is_not_a_plain_file_name_is_still_recorded_and_audited(verified, home, docker, tool):
     # The profile loader refuses the name, and the refusal still gets a run record in its run folder and a chain entry.
