@@ -2,8 +2,10 @@
 
 Each case is a call, a scope and a clock reading from generator.py: target-lane
 calls, OSINT lookups, target-lane calls on a name that resolved into a
-private or special-use block, and a few lookups aimed at one OSINT check or
-target-lane guard each. The cases
+private or special-use block, a few lookups aimed at one OSINT check or
+target-lane guard each, and letter and internal mode calls whose owner's
+proofs carry every strength, beside targets and answers on the never-connect
+list (decision 0030). The cases
 run through policy/gate.rego in batches of 500, one `opa eval` per batch, by
 way of gate_batch.rego, which reads back the gate's own verdict and the
 intermediate rules. Every verdict must keep the properties below, and the
@@ -141,6 +143,23 @@ def target_address_reason(reason: str) -> bool:
     return reason.startswith(TARGET_ADDRESS_REASONS) or "may reach the whole address, so egress_port" in reason
 
 
+def never_connect(c: dict[str, Any]) -> bool:
+    """The call's target, or the address it will reach, sits on the never-connect list."""
+    return ref.never_connect(ref.target_of(c["input"])) is not None or ref.never_connect(ref.resolved_address(c["input"])) is not None
+
+
+def free_call(c: dict[str, Any]) -> bool:
+    """An internal-mode call that needs no owner's proof: the reference lets it through with every proof taken away."""
+    auth = {**c["scope"]["authorization"], "domain_proofs": {}, "address_proofs": {}}
+    return ref.internal_entry_ok({**c["scope"], "authorization": auth}, c["input"], call_class(c["input"]), TOOLS)
+
+
+def weak_only(c: dict[str, Any]) -> bool:
+    """The call's proofs hold and would open a recon call, and are too weak for its own class."""
+    sc, call = c["scope"], c["input"]
+    return not ref.proof_fits_class(sc, call, call_class(call), TOOLS) and ref.proof_fits_class(sc, call, "recon", TOOLS)
+
+
 def on_port_443(call: dict[str, Any]) -> bool:
     port = call.get("egress_port")
     return type(port) is int and port == 443
@@ -165,6 +184,13 @@ PROPERTIES: dict[str, Property] = {
     "allow_means_not_halted": lambda c, v: not v["allow"] or not ref.halted(c["scope"]),
     "exploit_allow_has_basis": lambda c, v: not (v["allow"] and call_class(c["input"]) == "exploit") or v["approval_basis"] in BASES,
     "rules_match_the_reference": lambda c, v: v["rules"] == ref.rules(c["scope"], c["input"], c["now_ns"], TOOLS),
+    "allow_means_not_never_connect": lambda c, v: not v["allow"] or osint(c) or not never_connect(c),
+    "allow_in_internal_mode_means_free_or_proven": lambda c, v: (
+        not v["allow"] or osint(c) or ref._mode(c["scope"]) != "internal" or ref.internal_entry_ok(c["scope"], c["input"], call_class(c["input"]), TOOLS)
+    ),
+    "allow_means_proof_fits_class": lambda c, v: (
+        not v["allow"] or osint(c) or ref._mode(c["scope"]) not in ("internal", "letter") or ref.proof_fits_class(c["scope"], c["input"], call_class(c["input"]), TOOLS)
+    ),
 }
 
 
@@ -204,13 +230,17 @@ def special_seeded() -> list[dict[str, Any]]:
     return seeded()[generator.CASES + generator.OSINT_CASES : generator.CASES + generator.OSINT_CASES + generator.SPECIAL_CASES]
 
 
+def authority_seeded() -> list[dict[str, Any]]:
+    return seeded()[-generator.AUTHORITY_CASES :]
+
+
 @needs_opa
 def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     start = time.monotonic()
     cases = seeded()
     got = verdicts(cases)
     elapsed = time.monotonic() - start
-    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases())
+    assert len(cases) >= 5000 + generator.OSINT_CASES + generator.SPECIAL_CASES + len(generator.osint_guard_cases()) + generator.AUTHORITY_CASES
     assert len(got) == len(cases)
     assert elapsed < 60, f"{len(cases)} cases took {elapsed:.1f} s"
     found = broken(cases, got)
@@ -236,6 +266,18 @@ def test_the_gate_keeps_every_property_over_5000_seeded_cases() -> None:
     # Some answers sit in self_owned scopes, which the special-use rule must not screen, and some of those are allowed.
     owned = [v for c, v in answers if c["scope"]["authorization"]["mode"] == "self_owned"]
     assert len(owned) >= 20 and any(v["allow"] for v in owned)
+    # The letter and internal mode cases reach each rule the authority properties read: internal calls let through on
+    # a proof outside the free ranges, gated work on a strong proof, gated work refused on a weak one, and calls that
+    # reach the never-connect list.
+    authority = list(zip(authority_seeded(), got[-generator.AUTHORITY_CASES :], strict=True))
+    allowed_authority = [c for c, v in authority if v["allow"]]
+    assert len(allowed_authority) >= AUTHORITY_FLOORS["allowed"]
+    internal_proven = [c for c in allowed_authority if c["scope"]["authorization"]["mode"] == "internal" and not free_call(c)]
+    assert len(internal_proven) >= AUTHORITY_FLOORS["internal allowed on a proof"]
+    assert sum(call_class(c["input"]) in ("exploit", "capture") for c in allowed_authority) >= AUTHORITY_FLOORS["gated work allowed"]
+    weak_gated = [v for c, v in authority if call_class(c["input"]) in ("exploit", "capture") and weak_only(c)]
+    assert len(weak_gated) >= AUTHORITY_FLOORS["gated work on a weak proof"] and not any(v["allow"] for v in weak_gated)
+    assert sum(never_connect(c) for c, _ in authority) >= AUTHORITY_FLOORS["never-connect"]
 
 
 # --- the stand-ins for the gate ---------------------------------------------------------------
@@ -396,6 +438,28 @@ SPECIAL_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
 }
 
 
+# The stand-ins for who a call may reach (decision 0030), run over the letter and internal mode cases. Each is anchored
+# on the rule's own text, never on a line number, since the gate's lines keep moving.
+AUTHORITY_STAND_INS: dict[str, tuple[Patch, tuple[str, ...]]] = {
+    "internal mode with no proof": (
+        drop_between(['owner_proven if {', '\tauth.mode == "internal"', "\tsome e in data.scope.targets", "\tmatches(e)"], ["\tfree_entry(e)"], ["}"]),
+        ("allow_in_internal_mode_means_free_or_proven", "allow_means_proof_fits_class"),
+    ),
+    "a never-connect address allowed": (
+        drop_between(["\treplay_ok"], ["\tnot target_never_connect", "\tnot address_never_connect"], ["}"]),
+        ("allow_means_not_never_connect", "allow_means_no_reason"),
+    ),
+    "an unsigned proof opening exploit work": (
+        drop_between(["proof_class_ok(p) if {", "\tp.strength in weak_proofs"], ["\tcall_class in weak_classes"], ["}"]),
+        ("allow_means_proof_fits_class",),
+    ),
+}
+
+# What the letter and internal mode cases reach on the gate, about half of what the seed gives, so a change to the
+# generator that stops reaching a rule fails here first.
+AUTHORITY_FLOORS = {"allowed": 40, "internal allowed on a proof": 5, "gated work allowed": 15, "gated work on a weak proof": 15, "never-connect": 80}
+
+
 def patched_gate(tmp: Path, patch: Callable[[list[str]], list[str]]) -> Path:
     lines = GATE.read_text(encoding="utf-8").split("\n")
     out = tmp / "gate.rego"
@@ -424,6 +488,8 @@ def stand_in_runs() -> dict[str, tuple[Patch, tuple[str, ...], list[dict[str, An
         runs[name] = (patch, breaks, generator.osint_guard_cases() + osint_seeded()[:OSINT_GUARD_STAND_IN_CASES])
     for name, (patch, breaks) in SPECIAL_STAND_INS.items():
         runs[name] = (patch, breaks, special_seeded())
+    for name, (patch, breaks) in AUTHORITY_STAND_INS.items():
+        runs[name] = (patch, breaks, authority_seeded())
     return runs
 
 
@@ -485,6 +551,14 @@ def test_the_suite_catches_a_special_answer_stand_in(stand_in: str) -> None:
     found = stand_in_found(stand_in)
     missed = [p for p in SPECIAL_STAND_INS[stand_in][1] if p not in found]
     assert not missed, f"stand-in {stand_in!r} breaks {missed} on no seeded answer; the suite reports only {sorted(found)}"
+
+
+@needs_opa
+@pytest.mark.parametrize("stand_in", sorted(AUTHORITY_STAND_INS))
+def test_the_suite_catches_an_authority_stand_in(stand_in: str) -> None:
+    found = stand_in_found(stand_in)
+    missed = [p for p in AUTHORITY_STAND_INS[stand_in][1] if p not in found]
+    assert not missed, f"stand-in {stand_in!r} breaks {missed} on no letter or internal mode case; the suite reports only {sorted(found)}"
 
 
 # --- each new reason, word for word -------------------------------------------------------------

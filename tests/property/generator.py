@@ -16,7 +16,10 @@ first group never changes: OSINT lookups (a subject, a source, its destination
 and the port the guard opens), and answers in a private or special-use block
 for a name off the lab in internal and letter mode, and in self_owned mode,
 which that rule must not screen. A short fixed list of lookups, each aimed at
-one OSINT check, closes the set. Run as a script with
+one OSINT check, comes next, and a last seeded group of letter and internal
+mode calls closes the set: owner's proofs of every strength, the
+administrator's ranges, and targets and answers on the never-connect list
+(decision 0030). Run as a script with
 --record, this module writes data/osint-disagreements-6404559.json: the cases
 of each class R1 to R7 the gate at 6404559 answered with allow and a reason
 side by side, the verdict that gate gave, read again from the copy of it
@@ -28,6 +31,7 @@ from __future__ import annotations
 import calendar
 import copy
 import hashlib
+import ipaddress
 import json
 import random
 import subprocess
@@ -625,9 +629,103 @@ def special_cases(seed: int = SEED, count: int = SPECIAL_CASES) -> Iterator[dict
         yield special_case(rng)
 
 
+# --- who a call may reach in letter and internal mode (decision 0030) ----------------------------
+
+AUTHORITY_CASES = 400
+# Scope entries: private ranges, the documentation ranges standing in for a client's public ones, ranges around two
+# never-connect addresses, every address, and a name off the lab.
+AUTHORITY_ENTRIES = [
+    "10.20.30.0/24", "192.168.0.0/16", "203.0.113.0/24", "198.51.100.0/24", "198.51.100.7", "169.254.169.0/24",
+    "100.100.100.0/24", "0.0.0.0/0", "shop.example",
+]
+# Literal targets and the addresses the name resolves to: private, public, and on the never-connect list.
+AUTHORITY_ADDRESSES = [
+    "10.20.30.7", "192.168.9.9", "192.168.65.5", "203.0.113.10", "198.51.100.7", "169.254.169.254",
+    "::ffff:169.254.169.254", "100.100.100.200", "100.100.100.7", "0.1.2.3",
+]
+# The administrator's lists: one that counts, one with a never-connect range beside a good one, too wide, and on the list.
+ADMIN_LISTS = [[], ["198.51.100.0/24"], ["203.0.113.0/24", "192.168.65.0/24"], ["198.51.0.0/16"], ["169.254.169.0/24"]]  # gitleaks:allow a /16 the gate drops as too wide
+# The proof strengths: the gate's strong and weak lists, an unknown one, and None for a proof that names none.
+STRENGTHS = ["validated", "address_bound", "attested_private", "validated", "validated_legacy", "unsigned", "well_known", "bogus", None]
+
+
+def _strength(rng: random.Random, proof: dict[str, Any]) -> dict[str, Any]:
+    s = rng.choice(STRENGTHS)
+    return proof if s is None else {**proof, "strength": s}
+
+
+def _entry_proof(rng: random.Random) -> dict[str, Any] | None:
+    roll = rng.random()
+    if roll < 0.2:
+        return None
+    if roll < 0.8:
+        return _strength(rng, {"verified": True, "method": "dns"})
+    if roll < 0.9:
+        return {"verified": False, "method": "dns", "reason": "no record"}
+    return {"attested": True, "method": "attested", "strength": "attested_private"}
+
+
+def _address_proof(rng: random.Random) -> dict[str, Any] | None:
+    roll = rng.random()
+    if roll < 0.3:
+        return None
+    if roll < 0.8:
+        return _strength(rng, {"verified": True, "bound": "address"})
+    if roll < 0.9:
+        return {"attested": True, "strength": "attested_private"}
+    return {"verified": True, "bound": "host", "host": "shop.example", "strength": "address_bound"}
+
+
+def _covers(entry: str, address: str) -> bool:
+    """Whether a range or address entry holds the address, an IPv4-mapped one read as IPv4; only to aim the cases."""
+    if "/" not in entry and not entry[0].isdigit():
+        return False
+    ip = ipaddress.ip_address(address)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip in ipaddress.ip_network(entry)
+
+
+def authority_case(rng: random.Random) -> dict[str, Any]:
+    """A call in letter or internal mode whose scope lists entries with proofs of every strength, or none."""
+    sc = base_scope()
+    if rng.random() < 0.5:
+        auth: dict[str, Any] = {"mode": "internal", "approver": "ciso", "ticket": "SEC-1", "admin_ranges": rng.choice(ADMIN_LISTS)}
+    else:
+        auth = {"mode": "letter", "letter_sha256": "ef" * 32}
+    targets = rng.sample(AUTHORITY_ENTRIES, rng.randint(2, 5))
+    lane, tool, profile, cls = rng.choice(TOOLS[:12])
+    call: dict[str, Any] = {"engagement": "lab-001", "run_id": "run-1"}
+    set_tool(call, (lane, tool, profile))
+    if rng.random() < 0.5:
+        call["target"] = rng.choice(AUTHORITY_ADDRESSES)
+        covering = [e for e in AUTHORITY_ENTRIES if _covers(e, call["target"]) and e not in targets]
+        if covering and rng.random() < 0.7:
+            targets.append(rng.choice(covering))
+    else:
+        call["target"] = "shop.example"
+        if "shop.example" not in targets and rng.random() < 0.9:
+            targets.append("shop.example")
+        if rng.random() < 0.8:
+            call["resolved_address"] = rng.choice(AUTHORITY_ADDRESSES)
+    if cls in ("exploit", "capture") and rng.random() < 0.9:
+        _sign(rng, sc, call)
+    proofs = {e: p for e in targets if (p := _entry_proof(rng)) is not None}
+    addresses = {a: p for a in AUTHORITY_ADDRESSES if (p := _address_proof(rng)) is not None}
+    sc["authorization"] = {**auth, "signature_verified": True, "domain_proofs": proofs, "address_proofs": addresses}
+    sc["targets"], sc["capture"] = targets, list(targets)
+    return {"input": call, "scope": sc, "now_ns": NOW_NS}
+
+
+def authority_cases(seed: int = SEED, count: int = AUTHORITY_CASES) -> Iterator[dict[str, Any]]:
+    rng = random.Random(seed + 4)
+    for _ in range(count):
+        yield authority_case(rng)
+
+
 def all_cases() -> list[dict[str, Any]]:
-    """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, then the guard cases."""
-    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases()]
+    """Every case the suite holds the gate to: target lanes, OSINT lookups, special-use answers, the guard cases, then
+    the letter and internal mode cases, so each earlier group keeps its place."""
+    return [*cases(), *osint_cases(), *special_cases(), *osint_guard_cases(), *authority_cases()]
 
 
 # --- the disagreements the gate at 6404559 gave ------------------------------------------------

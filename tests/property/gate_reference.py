@@ -1,4 +1,4 @@
-"""A test-only reference for the target-lane rules of policy/gate.rego, and the OSINT rules the property suite reads, written again in Python.
+"""A test-only reference for the target-lane rules of policy/gate.rego, the OSINT rules and the authority rules the property suite reads, written again in Python.
 
 The property suite checks the gate against this module, so it is written from
 the policy text and from the Go functions the policy's builtins call, never
@@ -543,6 +543,144 @@ def uncovered_special_row(scope: dict[str, Any], call: dict[str, Any], a: str | 
 
 def special_answer_ok(scope: dict[str, Any], call: dict[str, Any]) -> bool:
     return uncovered_special_row(scope, call, resolved_address(call)) is None
+
+
+# --- who may be reached: the never-connect list, internal mode's free ranges and the proof's strength -------------
+
+# never_connect_ranges, attest_only_ranges and the strength lists in policy/gate.rego (decision 0030).
+NEVER_CONNECT_RANGES = [
+    "0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3", "100.100.100.200/32", "168.63.129.16/32",  # gitleaks:allow
+    "192.168.65.0/24", "192.31.196.0/24", "192.175.48.0/24", "192.88.99.0/24",
+]
+ATTEST_ONLY_RANGES = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7"]
+STRONG_PROOFS = ["validated", "address_bound", "attested_private"]
+WEAK_PROOFS = ["validated_legacy", "unsigned", "well_known"]
+WEAK_CLASSES = ["recon", "scan"]
+ADMIN_PREFIX_RE = re.compile(r"2[2-9]|3[0-2]")
+
+
+def never_connect(a: Any) -> str | None:
+    """The never-connect row an address sits in, or None; text that is no address sits in none."""
+    if not is_ip(a):
+        return None
+    return next((r for r in NEVER_CONNECT_RANGES if cidr_contains(r, a)), None)
+
+
+def _auth(scope: dict[str, Any]) -> dict[str, Any]:
+    auth = scope.get("authorization")
+    return auth if isinstance(auth, dict) else {}
+
+
+def admin_ranges(scope: dict[str, Any]) -> list[str]:
+    """The administrator's ranges the gate counts: IPv4, address/prefix, a /22 or smaller, clear of the list and loopback."""
+    listed = _auth(scope).get("admin_ranges", [])
+    if not isinstance(listed, list):
+        return []
+    out = []
+    for r in listed:
+        if not isinstance(r, str):
+            continue
+        parts = r.split("/")
+        if len(parts) != 2 or not is_ipv4(parts[0]) or ADMIN_PREFIX_RE.fullmatch(parts[1]) is None or not cidr_is_valid(r):
+            continue
+        if any(cidr_intersects(n, r) for n in [*NEVER_CONNECT_RANGES, "127.0.0.0/8"]):
+            continue
+        out.append(r)
+    return out
+
+
+def free_entry(scope: dict[str, Any], e: Any) -> bool:
+    """A scope entry wholly inside a private range or an administrator's range."""
+    n = net_of(canonical(e))
+    return n is not None and any(cidr_contains_net(r, n) for r in [*PRIVATE_RANGES, *admin_ranges(scope)])
+
+
+def free_address(scope: dict[str, Any], a: Any) -> bool:
+    return is_ip(a) and any(cidr_contains(r, a) for r in [*PRIVATE_RANGES, *admin_ranges(scope)]) and never_connect(a) is None
+
+
+def proof_class_ok(p: dict[str, Any], cls: str | None) -> bool:
+    """A strong proof opens every class; a weak one, or one with no strength, recon and scan; any other strength nothing."""
+    if "strength" not in p:
+        return cls in WEAK_CLASSES
+    strength = p["strength"]
+    if not isinstance(strength, str):
+        return False
+    return strength in STRONG_PROOFS or (strength in WEAK_PROOFS and cls in WEAK_CLASSES)
+
+
+def _proof(scope: dict[str, Any], key: str, kind: str) -> dict[str, Any] | None:
+    proofs = _auth(scope).get(kind, {})
+    p = proofs.get(key) if isinstance(proofs, dict) and isinstance(key, str) else None
+    return p if isinstance(p, dict) else None
+
+
+def _attest_only(n: str | None) -> bool:
+    return n is not None and any(cidr_contains_net(r, n) for r in ATTEST_ONLY_RANGES)
+
+
+def entry_proven(scope: dict[str, Any], e: Any, cls: str | None) -> bool:
+    """The scope's proof for the entry holds and its strength opens the call's class."""
+    if not ascii_text(e):
+        return False
+    p = _proof(scope, canonical(e), "domain_proofs")
+    if p is None:
+        return False
+    holds = p.get("verified") is True or (p.get("attested") is True and _attest_only(net_of(canonical(e))))
+    return holds and proof_class_ok(p, cls)
+
+
+def one_port_profile(tools: dict[str, Any], call: dict[str, Any]) -> bool:
+    tool = tools.get(call.get("tool")) if isinstance(call.get("tool"), str) else None
+    if not isinstance(tool, dict) or tool.get("status") not in ("current", "deprecated"):
+        return False
+    return call.get("profile") in tool.get("single_port", [])
+
+
+def address_proven(scope: dict[str, Any], call: dict[str, Any], a: str, cls: str | None, tools: dict[str, Any]) -> bool:
+    """The address's own proof holds for this call and its strength opens the call's class."""
+    p = _proof(scope, a, "address_proofs")
+    if p is None:
+        return False
+    t = target_of(call)
+    bound = p.get("bound") == "address" or (
+        p.get("bound") == "host" and call.get("lane") == "web" and one_port_profile(tools, call) and t is not None
+        and not is_ip(t) and isinstance(p.get("host"), str) and canonical(p["host"]) == t
+    )
+    holds = (_attest_only(a) and p.get("attested") is True) or (p.get("verified") is True and bound)
+    return holds and proof_class_ok(p, cls)
+
+
+def internal_entry_ok(scope: dict[str, Any], call: dict[str, Any], cls: str | None, tools: dict[str, Any]) -> bool:
+    """What an internal-mode call needs from its owner: an address target under a free entry or a proven one, and an
+    address it reaches that is free, or proven with, for a name, the name's own proof too. A name passes by itself
+    until it has an address."""
+    t = target_of(call)
+    entries = [e for e in _items(scope.get("targets")) if matches(e, t)]
+    if is_ip(t) and not any(free_entry(scope, e) or entry_proven(scope, e, cls) for e in entries):
+        return False
+    if "resolved_address" not in call:
+        return True
+    a = resolved_address(call)
+    if a is None or free_address(scope, a):
+        return a is not None
+    name_ok = is_ip(t) or any(entry_proven(scope, e, cls) for e in entries)
+    return address_proven(scope, call, a, cls, tools) and name_ok
+
+
+def proof_fits_class(scope: dict[str, Any], call: dict[str, Any], cls: str | None, tools: dict[str, Any]) -> bool:
+    """In letter mode, and in internal mode outside the free ranges, every proof a call stands on opens its class."""
+    mode = _mode(scope)
+    t = target_of(call)
+    entries = [e for e in _items(scope.get("targets")) if matches(e, t)]
+    if mode == "letter" and not any(entry_proven(scope, e, cls) for e in entries):
+        return False
+    if mode == "internal" and is_ip(t) and not any(free_entry(scope, e) or entry_proven(scope, e, cls) for e in entries):
+        return False
+    a = resolved_address(call)
+    if a is None or (mode == "internal" and free_address(scope, a)):
+        return True
+    return address_proven(scope, call, a, cls, tools)
 
 
 # --- the OSINT rules the suite reads ---------------------------------------------------
