@@ -1370,7 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     approve.add_argument("--out", required=True, help="path for the signed approval")
     approve.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
-    approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    approve.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519, and on a host with an anchor only when its admin mode is on")
     approve.set_defaults(func=_approve)
 
     gate_cmd = sub.add_parser("gate", help="ask the policy gate about one call")

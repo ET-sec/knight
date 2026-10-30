@@ -436,6 +436,7 @@ def passkeys() -> Check:
     """Whether any engagement pins passkey approvers, and the mode's rule. A passkey is never a failure in solo or team mode.
 
     On a host with an anchor and admin mode off, approvals and plan batches need one (OQ7 (a)), so none enrolled warns.
+    With none enrolled the row says what holds otherwise: optional until an anchor is installed, or waived by admin mode.
     """
     try:
         current = passkey.settings()
@@ -448,7 +449,10 @@ def passkeys() -> Check:
         return Check("passkeys", WARN, f"{current.mode} mode requires a passkey on every scope; add one with knight approver add")
     if passkey.approvals_need_passkey(current):
         return Check("passkeys", WARN, "none enrolled; this host has an anchor, so every approval and plan batch needs a passkey the anchor lists: add one with knight approver add")
-    return Check("passkeys", OK, f"none enrolled ({current.mode} mode); optional, knight approver add sets one up, Knight works fully without it, and nothing about you leaves this machine")
+    if current.anchored:
+        # Admin mode (decision B10) is the one reason an anchored host takes approvals with no passkey: name it.
+        return Check("passkeys", OK, f"none enrolled ({current.mode} mode); this host's anchor has admin mode on, which waives the passkey every approval and plan batch would otherwise need; knight approver add sets one up, and nothing about you leaves this machine")
+    return Check("passkeys", OK, f"none enrolled ({current.mode} mode); optional until a root-owned anchor is installed, and then every approval and plan batch needs one unless the anchor's admin mode is on; knight approver add sets one up, and nothing about you leaves this machine")
 
 
 def _re_instance() -> tuple[dict | None, Check | None]:

@@ -10,6 +10,8 @@ Every scope, approval and plan batch is signed with the ed25519 key file `knight
 
 Once an engagement lists a passkey, a copied key file alone can no longer sign its scope or add its own passkey. It can no longer approve calls, lift a halt (`knight resume`), lift the pause of a run id (`knight audit acknowledge`) or cut a torn last line off the audit chain (`knight audit repair`) either, with one exception you choose on purpose: a scope that sets `approval_signers: [webauthn, ed25519]`, where the key file alone still approves, resumes, acknowledges and repairs. The enterprise design adds a second, the administrator's `allow_key_file`, which applies to no install until enterprise is built ([Settings](#settings)).
 
+The root-owned anchor, `/etc/knight/anchor.toml`, changes this for approvals and plan batches ([README](../README.md#install)). Once it is installed with its admin mode off, every approval and plan batch needs a passkey signature from a passkey the anchor lists, whatever `approval_signers` says, so `knight approve --no-passkey` is refused and a scope with no `approvers` cannot be approved at all. `knight anchor init --admin` turns on the owner's admin mode, which waives that requirement and records each call that ran under it in the audit chain. Resuming, acknowledging and repairing follow the scope as above.
+
 A passkey changes what signs. How often you are asked stays where it was: the scope's autonomy level, plan batches that approve every planned call with one signature, and the never-auto effects the scope lifts by name ([scope.md](scope.md#autonomy-and-never-auto-effects)). One touch approves a whole plan.
 
 ## What Knight keeps, and where
@@ -32,13 +34,13 @@ knight approver add scope.yaml --key operator.key --name "work laptop"
 knight approver list scope.yaml
 ```
 
-`knight approver add` creates the passkey (one touch), shows its model (AAGUID), whether it can sync and the first characters of its credential ID, and asks whether that is the passkey you just created (`--yes` skips the question). Then it writes it under `approvers` in the scope and signs the scope again with the key file and the new passkey (a second touch). The first signing pins the engagement's approvers. If the signing fails, or you press Ctrl-C, the scope file goes back to what it was.
+`knight approver add` creates the passkey (one touch), shows its model (AAGUID), whether it can sync and the first characters of its credential ID, and asks whether that is the passkey you just created (`--yes` skips the question, except on a host with an anchor, where you answer it yourself). Then it writes it under `approvers` in the scope and signs the scope again with the key file and the new passkey (a second touch). On a host with an anchor it stops before signing: only the passkeys the anchor lists approve, so it prints the `knight anchor init` command that adds this one, and the `knight scope sign` command to run once root has installed it. The first signing pins the engagement's approvers. If the signing fails, or you press Ctrl-C, the scope file goes back to what it was.
 
 The question is there because whoever answers the page first creates the passkey. With the browser method the page shows the first characters of the new passkey's ID: the terminal asks you to compare them with its own. If they differ, or the page says Knight did not take its answer, someone else answered first: say no.
 
 When the scope already lists approvers, the file is written out again to add one, which drops its YAML comments; the command says so when that happens.
 
-It is optional in solo, the one edition that runs, and Knight works fully without it: a scope with no `approvers` keeps the key file alone, exactly as before. `knight doctor` says whether any engagement uses one. Knight has no `knight init` yet, so the offer lives in these two places.
+It is optional in solo, the one edition that runs, until the anchor is installed: a scope with no `approvers` keeps the key file alone, exactly as before. Once the anchor is installed with its admin mode off, approvals and plan batches need one (see above). `knight doctor` says whether any engagement uses one. Knight has no `knight init` yet, so the offer lives in these two places.
 
 How Knight reaches the passkey (`--authenticator`, default `auto`):
 
@@ -98,7 +100,7 @@ Every `knight scope verify` and every approval spend records the settings in for
 | Field | Use |
 |-------|-----|
 | `approvers` | The passkeys that may sign, as listed under "What Knight keeps". Two approvers may not share a name |
-| `approval_signers` | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval, batch, resume, pause acknowledgement and chain repair beside the key file's. `[webauthn, ed25519]` also accepts the key file alone, for a machine with no authenticator (`knight approve --no-passkey`, `knight resume --no-passkey`, `knight audit acknowledge --no-passkey`, `knight audit repair --no-passkey`). It must include `webauthn` |
+| `approval_signers` | `[webauthn]`, the default once approvers are listed, needs a passkey signature on every approval, batch, resume, pause acknowledgement and chain repair beside the key file's. `[webauthn, ed25519]` also accepts the key file alone, for a machine with no authenticator (`knight approve --no-passkey`, `knight resume --no-passkey`, `knight audit acknowledge --no-passkey`, `knight audit repair --no-passkey`). It must include `webauthn`. On a host with an anchor and admin mode off, approvals and plan batches need the passkey even when `ed25519` is listed |
 | `require_attestation` | Accept only passkeys whose authenticator proved its model with an attestation certificate that chains to a vendor root you put in `$KNIGHT_HOME/attestation-roots/`. Knight bundles no roots and checks only the `packed` format. Apple passkeys return no attestation, so this effectively means a security key |
 
 The scope's passkey signature is kept beside it as `<scope>.passkey.json`, next to `<scope>.sig`. Approvals and batches carry theirs under `passkey`. Each covers the same canonical bytes the ed25519 signature covers: the challenge is their SHA-256.
@@ -117,6 +119,8 @@ The approver list is signed, but a copied key file could sign a scope that lists
 - every move and drop of the pin is recorded in the engagement's audit chain.
 
 This stops an older scope put back by someone who can write the scope's folder but not `$KNIGHT_HOME`. Anyone who can also write `$KNIGHT_HOME` can put the old pin back with it, in the enterprise design with an administrator's approver list too; that is the local malware limit in decision 0013's consequences, and no file the operator can write closes it.
+
+On a host with the root-owned anchor, the approver list has a second holder the operator cannot write: a passkey approves, and a scope that lists it verifies, only when the anchor lists its credential ID with the same public key. Putting an old pin back then brings back no passkey the anchor does not list, and adding an approver takes a new anchor installed by root before the scope is signed again.
 
 Engagement IDs are compared without case, because on macOS and Windows `LAB-001` and `lab-001` name the same files. An ID that differs from an existing engagement's only by case is refused.
 

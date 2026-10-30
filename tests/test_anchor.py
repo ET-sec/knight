@@ -1565,7 +1565,28 @@ def test_doctor_says_approvals_need_a_passkey_on_an_anchored_host(tmp_path, monk
     row = doctor.passkeys()
     assert row.status == doctor.WARN and "every approval and plan batch needs a passkey" in row.detail
     _anchor_passkeys(tmp_path, monkeypatch, owner[1], admin=True)
-    assert "Knight works fully without it" in doctor.passkeys().detail
+    # Failed before the fix: under admin mode the row said Knight works fully without a passkey and did not
+    # name the waiver it rests on.
+    row = doctor.passkeys()
+    assert row.status == doctor.OK and "admin mode on" in row.detail and "waives" in row.detail
+    assert "works fully without" not in row.detail
+
+
+def test_doctor_says_a_passkey_is_optional_only_until_an_anchor_is_installed():
+    # With no anchor the row said Knight works fully without a passkey, and once the owner installs
+    # one with admin mode off every approval and plan batch needs one. Failed before: the row named no anchor.
+    row = doctor.passkeys()
+    assert row.status == doctor.OK and "works fully without" not in row.detail
+    assert "until a root-owned anchor is installed" in row.detail and "admin mode" in row.detail
+
+
+def test_the_no_passkey_help_on_approve_names_the_anchor():
+    # knight approve --no-passkey is refused on a host with an anchor and admin mode off; its help
+    # said only that the scope must accept the key file. Failed before: the help named no anchor.
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, __import__("argparse")._SubParsersAction))
+    (flag,) = [a for a in sub.choices["approve"]._actions if "--no-passkey" in a.option_strings]
+    assert "anchor" in flag.help and "admin mode" in flag.help
 
 
 # --- no anchor, no knight run (step 3B/7) ---------------------------------------------------------------------
