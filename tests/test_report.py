@@ -242,8 +242,13 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     plan_entry = audit.entries(ENGAGEMENT)[-1]
     out = tmp_path / "out"
     assert cli.main(["report", "render", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES), "-o", str(out)]) == 0
-    (copy,) = out.iterdir()
-    (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"]
+    # --tier defaults to both: one file and one entry per tier, each pinned at the same head.
+    entries = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == "report_rendered"]
+    assert [e["data"]["tier"] for e in entries] == ["full", "sanitized"]
+    assert sorted(p.name for p in out.iterdir()) == sorted(f"at{plan_entry['seq']}-{e['data']['tier']}-{e['data']['sha256'][:12]}.md" for e in entries)
+    assert entries[1]["data"]["at"] == entries[0]["data"]["at"]
+    (copy,) = [p for p in out.iterdir() if "-full-" in p.name]
+    entry = entries[0]
     d = entry["data"]
     assert d["tier"] == "full" and d["renderer"] == "knight.report/1"
     assert d["at"] == {"seq": plan_entry["seq"], "hash": plan_entry["hash"]}
@@ -255,7 +260,7 @@ def test_report_rendered_records_its_tier_and_stales_no_plan(home, tmp_path, sig
     assert kept.read_bytes() == copy.read_bytes() and kept.stat().st_mode & 0o777 == 0o600
     assert kept.parent == home / "reports" / ENGAGEMENT
     shown = capsys.readouterr().out
-    assert d["sha256"] in shown and f"entry {entry['seq']}" in shown
+    assert all(e["data"]["sha256"] in shown and f"entry {e['seq']}" in shown for e in entries)
     # Rendering a report changes no fact a plan was made from.
     assert "report_rendered" in decision.NO_FACT
     assert cli.main(["plan", "--check", str(plan_record), "--pub", str(pub)]) == 0
@@ -458,3 +463,118 @@ def test_a_candidate_the_verifier_could_not_decide_is_listed_with_its_reason(hom
             assert other[0].endswith(f": the verifier cannot replay it: {why}; criteria table {table}.")
     # None of them reaches section 4.
     assert "F-" not in section(raw, 4)
+
+
+# --- the sanitized tier ------------------------------------------------------------------------------------
+
+
+SESSION_VALUES = ROOT / "tests" / "fixtures" / "zap" / "session-values.json"
+IMAGE = "registry.example.com/zap@sha256:" + "a" * 64
+
+
+def both_tiers(signed, at=None, engagement=ENGAGEMENT) -> tuple[bytes, bytes]:
+    """The full and the sanitized tier of one model, rendered without writing anything."""
+    report = importlib.import_module("knight.report")
+    model = report.build(engagement, scope.verify(*signed), at, report.load_notes(NOTES))
+    return report.render(model, "full"), report.render(report.sanitize(model, engagement), "sanitized")
+
+
+def scan_session_values(run_id="s1", engagement=ENGAGEMENT):
+    """A ZAP baseline whose alerts carry session values (1.1b's fixture), written as a record from before loot existed, so
+    findings.collect scrubs it at read time; the record names the image it ran from."""
+    raw = SESSION_VALUES.read_bytes()
+    ev = run.store_evidence(raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    call = {**SCAN, "engagement": engagement, "run_id": run_id, "resolved_address": APPROVED}
+    run.write_record(run.Result("done", call, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}, "image": IMAGE})
+
+
+def handles(raw: bytes, prefix: str) -> set[str]:
+    return set(re.findall(rf"{prefix}-[0-9a-f]{{12}}", raw.decode("utf-8")))
+
+
+def test_the_sanitized_tier_holds_no_host_address_path_or_session_value(home, signed):
+    from test_zap import CANARIES
+
+    verified_csp()
+    scan_session_values()
+    plant_osint()
+    proof("juice-shop.lab.test", verified=True, method="dns", name="_knight.juice-shop.lab.test")
+    # The gate's reasons name the target (P8); free text can also carry a name in capitals, an address and a path in percent encoded form.
+    refused_call(target="offscope.lab.test", run_id="off", reasons=('target "offscope.lab.test" is not in scope',
+                                                                   f"JUICE-SHOP.LAB.TEST at {APPROVED} asked for %2Frest%2Fuser%2Flogin"))
+    audit.append(ENGAGEMENT, "lane_stopped", {"lane": "web", "call": 2, "run_id": "z1", "target": "decoy.lab.test",
+                                              "reasons": ["decoy.lab.test is a flagged decoy"], "containers_killed": [], "kill_error": None})
+    full, clean = both_tiers(signed)
+    shown_full, shown = full.decode("utf-8"), clean.decode("utf-8")
+    named = ("juice-shop.lab.test", "offscope.lab.test", "decoy.lab.test", APPROVED, "example.com", "/rest/user/login", "/cart", "jsessionid", IMAGE)
+    # The full tier names every one of them, so what the sanitized tier leaves out is the sanitizer's work.
+    for value in named:
+        assert value.lower() in shown_full.lower(), value
+    assert re.search(r"\{loot:url_secret:L-[0-9a-f]{12}\}", shown_full)
+    for value in (*named, *CANARIES, "%2Frest%2Fuser%2Flogin", "sha256:" + "a" * 64):
+        assert value.lower() not in shown.lower(), value
+    assert not handles(clean, "L") and "Evidence excerpt the scanner kept" not in shown and "Attack the scanner sent" not in shown and "Reproduced by" not in shown and "Criteria the replies" not in shown
+    assert not re.search(r"https?://(?!H-[0-9a-f]{12}\b|A-[0-9a-f]{12}\b)", shown)
+    # Hosts, addresses and paths are handles in their place; section 10 is left out and section 2 counts the targets.
+    assert handles(clean, "H") and handles(clean, "A") and handles(clean, "P")
+    assert "## 10" not in shown and "Scope targets: 1 target, 0 excluded entries." in text_of(section(clean, 2).encode())
+    (row,) = rows_with(clean, 7, "Refused:")
+    host = "H-" + importlib.import_module("knight.loot").handle(ENGAGEMENT, "host", "offscope.lab.test")[2:]
+    assert row[0].startswith(f"Refused: target {host}, lane web, tool zap, profile baseline, 1 call: target \"{host}\" is not in scope; H-")
+
+
+def test_a_loot_handle_becomes_its_kind_only(home, signed):
+    scan()
+    held = "{loot:cookie:L-0123456789ab}"
+    refused_call(reasons=(f"the request carried {held}",))
+    full, clean = both_tiers(signed)
+    assert held in full.decode("utf-8")
+    (row,) = rows_with(clean, 7, "Refused:")
+    assert row[0].endswith(": the request carried {loot:cookie}; class unclassified, written before failure classes.")
+    assert "L-0123456789ab" not in clean.decode("utf-8")
+
+
+def test_one_host_gets_one_handle_per_engagement_and_another_in_the_next(home, tmp_path, keys, signed):
+    loot = importlib.import_module("knight.loot")
+    scan()
+    proof("juice-shop.lab.test", verified=True, method="dns")
+    # The same host spelled another way is the same host.
+    refused_call(target="JUICE-SHOP.LAB.TEST.", reasons=("refused for the test",))
+    _full, clean = both_tiers(signed)
+    mine = "H-" + loot.handle(ENGAGEMENT, "host", "juice-shop.lab.test")[2:]
+    assert handles(clean, "H") == {mine}
+    for n in (2, 6, 7):
+        assert mine in section(clean, n), n
+    # The next engagement, with the same host in its scope, gets another handle for it.
+    other = tmp_path / "scope-2.yaml"
+    data = yaml.safe_load(EXAMPLE.read_text())
+    data["scope"]["engagement"] = "lab-002"
+    other.write_text(yaml.safe_dump(data))
+    scope.sign(other, keys[0])
+    scan_session_values(engagement="lab-002")
+    _full, again = both_tiers((other, keys[1]), engagement="lab-002")
+    theirs = "H-" + loot.handle("lab-002", "host", "juice-shop.lab.test")[2:]
+    assert theirs != mine and mine not in again.decode("utf-8") and theirs in handles(again, "H")
+    # A handle is never stored: no file in the Knight home holds one.
+    for path in home.rglob("*"):
+        if path.is_file():
+            assert mine[2:].encode() not in path.read_bytes() and theirs[2:].encode() not in path.read_bytes(), path
+
+
+def test_both_tiers_share_claim_ids(home, signed):
+    verified_csp()
+    plant_osint()
+    proof("juice-shop.lab.test", verified=True, method="dns", name="_knight.juice-shop.lab.test")
+    refused_call(target="offscope.lab.test", reasons=('target "offscope.lab.test" is not in scope',))
+    full, clean = both_tiers(signed)
+    whole, kept = index_rows(full), index_rows(clean)
+    # Each claim the sanitized tier cites has the full tier's id and the same index row, and the ids keep their order.
+    assert kept and set(kept) <= set(whole)
+    assert all(kept[cid] == whole[cid] for cid in kept)
+    assert [cid for cid in whole if cid in kept] == list(kept)
+    for n in range(1, 10):
+        ours, theirs = [cid for _s, cid in fact_lines(clean, n)], iter(cid for _s, cid in fact_lines(full, n))
+        assert all(cid in theirs for cid in ours), n
+    # The sanitized tier holds fewer lines in section 4 (no reproduce block) and no section 10, so it cites fewer claims.
+    assert len(fact_lines(clean, 4)) < len(fact_lines(full, 4)) and len(kept) < len(whole)

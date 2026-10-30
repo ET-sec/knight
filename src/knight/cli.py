@@ -757,16 +757,18 @@ def _findings(args: argparse.Namespace) -> int:
 
 
 def _report_render(args: argparse.Namespace) -> int:
-    if args.tier != "full":
-        raise report.ReportError("only the full tier renders until the sanitized tier's handles are built; give --tier full")
     verified = scope.verify(Path(args.scope), Path(args.pub))
     notes_file = report.load_notes(Path(args.notes))
     model = report.build(args.engagement, verified, args.at, notes_file)
-    raw = report.render(model, args.tier)
-    kept, entry = report.write(model, args.tier, raw, Path(args.out) if args.out else None)
-    shown = Path(args.out) / kept.name if args.out else kept
-    print(f"wrote the {args.tier} report at audit chain entry {model.head['seq']} to {t(shown)}, SHA-256 {entry['data']['sha256']}; "
-          f"recorded as audit chain entry {entry['seq']}")
+    # Both tiers come from the one model and are rendered before either is written, so a tier that fails writes nothing.
+    tiers = report.TIERS if args.tier == "both" else (args.tier,)
+    made = [(tier, report.sanitize(model, args.engagement) if tier == "sanitized" else model) for tier in tiers]
+    rendered = [(tier, m, report.render(m, tier)) for tier, m in made]
+    for tier, m, raw in rendered:
+        kept, entry = report.write(m, tier, raw, Path(args.out) if args.out else None)
+        shown = Path(args.out) / kept.name if args.out else kept
+        print(f"wrote the {tier} report at audit chain entry {model.head['seq']} to {t(shown)}, SHA-256 {entry['data']['sha256']}; "
+              f"recorded as audit chain entry {entry['seq']}")
     return 0
 
 
@@ -1147,7 +1149,7 @@ def build_parser() -> argparse.ArgumentParser:
     rrender.add_argument("--pub", required=True, help="the operator's public key")
     rrender.add_argument("--notes", required=True, help="the tester's notes file (schemas/report-notes.schema.json)")
     rrender.add_argument("--at", type=int, metavar="SEQ", help="the audit chain entry the report is pinned at (default: the current head)")
-    rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="full", help="which tier to write (default full; only full renders today)")
+    rrender.add_argument("--tier", choices=("full", "sanitized", "both"), default="both", help="which tier to write (default both, from one model)")
     rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
     rrender.set_defaults(func=_report_render)
 

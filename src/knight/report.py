@@ -11,8 +11,10 @@ reads the clock; every time it shows is a chain entry's.
 Every line that states a fact ends with a claim marker, `<!--claim:cN-->`,
 and the evidence index at the end lists each claim: its kind, the chain
 entries it rests on with their hashes, and the record, evidence or scope
-SHA-256 it names. Claim ids run c1, c2, ... in the order the rendered tier
-first cites them. A line that only states a count or a set rests on every
+SHA-256 it names. Claim ids run c1, c2, ... in the order the model's lines
+first cite them, every line of both tiers counted (`claim_ids`), so a claim
+has one id in both tiers; the full tier cites every claim, and the sanitized
+tier skips the ids only full tier lines cite and indexes only what it cites. A line that only states a count or a set rests on every
 entry it counted, and a count of none rests on the head itself. The scope
 claim names no entry, since signing a scope writes none (GA-281); it names
 the SHA-256 of the signed fields, which `report_rendered` also records.
@@ -49,8 +51,29 @@ have written as code spans (`markdown_code`, `markdown_cell` in the index),
 Knight's own fixed text through `markdown_text`. The tester's words from the
 notes file render only inside fenced `tester-prose` blocks, after the escapes
 `terminal` makes, so a reader and the linter can tell them from what Knight
-states. Values keep their kind (host, address, path and so on) in the model,
-so a sanitized tier can be rendered from the same model.
+states.
+
+The two tiers come from one model. Values keep their kind (host, address,
+path, parameter, URL, free text and so on), and `sanitize` turns the model
+`build` made into the sanitized tier's model, line for line and claim for
+claim. In the sanitized tier, hosts, addresses and the scope's targets are
+`H-` and `A-` handles, paths and parameter names `P-` handles, and URLs are
+rebuilt from them, keeping only the scheme and port; each handle is 12
+hexadecimal characters of `loot.handle` under the engagement's key, with the
+kinds host, address and path, made again at each render and never stored.
+The report never reads a loot value file and never turns a handle back into
+a value. A loot handle in free text, `{loot:<kind>:L-<12 hex>}`, is cut to
+`{loot:<kind>}`. Free text (gate reasons, plan notes, failure text, verdict
+reasons, the tester's prose) passes an exact token replacement built from the
+model's own host, address, path and parameter values, longest first, case
+insensitive and in percent encoded form. Section 2 gives the scope's targets
+and excluded entries as a count. The sanitized tier drops the scanner's
+evidence excerpts and attacks, the reproduce block and its criteria, the
+image digests, the scope entries, resolved addresses and open ports, the
+OSINT records and their names (section 1 keeps their count), and all of
+section 10. Knight records no command line or `args_sha256` in a report, so
+neither tier holds one. The full tier holds all of it, for the engagement's
+own people.
 
 `write` keeps the rendered bytes owner-only under the engagement's reports
 folder (records.write_report), copies them to an output folder when asked,
@@ -65,14 +88,15 @@ import hashlib
 import ipaddress
 import json
 import re
-from collections.abc import Iterable
+import urllib.parse
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from knight import audit, decision, failure, findings, osint, paths, records, run, schema, tools
+from knight import audit, decision, failure, findings, loot, osint, paths, records, run, schema, tools
 from knight.gate import repo_root
 from knight.verify import VerifyError
 from knight.verify import web as verify_web
@@ -149,6 +173,7 @@ class Model:
     scope_sha256: str
     notes_sha256: str
     sections: tuple[Section, ...]
+    sanitized: bool = False
 
 
 def notes_schema(root: Path | None = None) -> dict[str, Any]:
@@ -315,13 +340,12 @@ def _scope(chain: _Chain, sc: dict[str, Any], scope_sha: str, claim: Claim) -> S
         _fact(claim, "Authorization mode: ", _v(auth.get("mode"), "name"), "."),
         _fact(claim, "Window: ", _v(window.get("start"), "time"), " to ", _v(window.get("end"), "time"), "."),
     ]
-    for target in sc.get("targets") or []:
-        lines.append(_fact(claim, "Target in scope: ", _v(target, "host"), "."))
-    excluded = sc.get("excluded") or []
-    if not excluded:
-        lines.append(_fact(claim, "Excluded: none."))
+    targets, excluded = sc.get("targets") or [], sc.get("excluded") or []
+    lines.append(_fact(claim, f"Scope targets: {_plural(len(targets), 'target', 'targets')}, {_plural(len(excluded), 'excluded entry', 'excluded entries')}."))
+    for target in targets:
+        lines.append(_fact(claim, "Target in scope: ", _v(target, "host"), ".", full_only=True))
     for item in excluded:
-        lines.append(_fact(claim, "Excluded: ", _v(item, "host"), "."))
+        lines.append(_fact(claim, "Excluded: ", _v(item, "host"), ".", full_only=True))
     for e in chain.entries:
         if e.get("kind") != PROOF or not isinstance(e.get("data"), dict):
             continue
@@ -361,7 +385,7 @@ def _methodology(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any]
         if isinstance(image, str) and image:
             images.setdefault((str(c[1].get("tool")), image), []).append(c)
     for (tool, image), group in sorted(images.items()):
-        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Tool ", _v(tool, "name"), " ran from image ", _v(image, "image"), "."))
+        lines.append(_fact(chain.claim("call", _done(group), _call_hashes(group)), "Tool ", _v(tool, "name"), " ran from image ", _v(image, "image"), ".", full_only=True))
     bases: dict[str, list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {}
     for c in calls:
         bases.setdefault(str(c[1].get("approval_basis") or "none recorded"), []).append(c)
@@ -498,7 +522,7 @@ def _machine_only(chain: _Chain, calls: list[tuple[dict[str, Any], dict[str, Any
         parts.append(": " + (", ".join(counts) if counts else "no parsed results"))
         open_ports = [a for a in body.get("assets") or [] if isinstance(a, dict) and a.get("state") == "open"]
         for i, a in enumerate(open_ports):
-            parts += ["; open ports " if i == 0 else ", ", _v(f"{a.get('address')} {a.get('port')}/{a.get('protocol')} {a.get('service') or ''}".strip(), "address")]
+            parts += ["; open ports " if i == 0 else ", ", _v(a.get("address"), "address"), " ", _v(f"{a.get('port')}/{a.get('protocol')} {a.get('service') or ''}".strip(), "text")]
         parts.append(".")
         lines.append(_fact(chain.claim("call", [entry["seq"]], [data.get("record_sha256"), data.get("evidence_sha256")]), *parts, full_only=True))
     for r in osint:
@@ -769,6 +793,160 @@ def _stops(chain: _Chain) -> Section:
     return Section(8, "Stops and incidents", tuple(lines))
 
 
+# --- the sanitized tier -----------------------------------------------------------
+
+
+# The handle kinds of the sanitized tier and the prefix each is shown with. loot.handle keys them under the engagement's
+# key apart from the loot kinds (cookie, url_secret and the rest); a handle is made again at each render and never stored.
+HANDLE_PREFIX = {"host": "H-", "address": "A-", "path": "P-"}
+# A loot handle as a finding's free text carries it. The sanitized tier keeps the kind alone, so a reader cannot link one
+# session value across findings.
+LOOT_HANDLE = re.compile(r"\{loot:([a-z_]+):L-[0-9a-f]{12}\}")
+# The value kinds the sanitizer replaces whole, by field; every other kind but `hash` is free text.
+BY_FIELD = ("host", "address", "path", "param", "url")
+
+
+class _Handles:
+    """The handles of one engagement, made through loot.handle and kept only for one sanitize call."""
+
+    def __init__(self, engagement: str) -> None:
+        self.engagement = engagement
+        self.made: dict[tuple[str, str], str] = {}
+
+    def of(self, kind: str, value: str) -> str:
+        if (kind, value) not in self.made:
+            try:
+                made = loot.handle(self.engagement, kind, value)
+            except loot.LootError as exc:
+                raise ReportError(f"the sanitized tier's handles cannot be made: {exc}") from exc
+            self.made[(kind, value)] = HANDLE_PREFIX[kind] + made[2:]
+        return self.made[(kind, value)]
+
+    def host(self, text: str) -> str:
+        """An `A-` handle for an address or a range, an `H-` handle for a name; one host spelled two ways gets one handle."""
+        try:
+            name = records.canonical_target(text.strip())
+        except records.RecordError:
+            name = text.strip().lower()
+        for parse_as in (ipaddress.ip_address, lambda n: ipaddress.ip_network(n, strict=False)):
+            try:
+                return self.of("address", str(parse_as(name)))
+            except ValueError:
+                pass
+        return self.of("host", name)
+
+    def url(self, text: str) -> str:
+        """A URL rebuilt from handles: the scheme and port kept, the host a handle, the path one `P-` handle, each query
+        parameter name a `P-` handle with its value left out, and no fragment. A name with no scheme reads as a host."""
+        u = urllib.parse.urlsplit(text)
+        if u.scheme and u.netloc:
+            try:
+                port = u.port
+            except ValueError:
+                port = None
+            out = f"{u.scheme.lower()}://{self.host(u.hostname or '')}" + (f":{port}" if port is not None else "")
+            path, query = u.path, u.query
+        else:
+            name, slash, rest = text.partition("/")
+            out = self.host(name) if name else ""
+            path, _q, query = (slash + rest).partition("?")
+            path = path.partition("#")[0]
+        if path:
+            out += "/" + self.of("path", path)
+        names = [n for n, _eq, _value in (pair.partition("=") for pair in query.partition("#")[0].split("&")) if n]
+        if names:
+            out += "?" + "&".join(self.of("path", n) for n in names)
+        return out
+
+    def tokens(self, value: Value) -> list[tuple[str, str]]:
+        """The text a structured value holds, each piece with the handle the sanitized tier writes for it."""
+        text = value.text
+        if not text:
+            return []
+        if value.kind in ("host", "address"):
+            return [(text, self.host(text))]
+        if value.kind in ("path", "param"):
+            return [(text, self.of("path", text))]
+        out = [(text, self.url(text))]
+        u = urllib.parse.urlsplit(text)
+        if u.scheme and u.netloc:
+            if u.hostname:
+                out.append((u.hostname, self.host(u.hostname)))
+            if u.path:
+                out.append((u.path, self.of("path", u.path)))
+            out += [(n, self.of("path", n)) for n, _eq, _v in (p.partition("=") for p in u.query.split("&")) if n]
+        return out
+
+
+def _bounded(token: str) -> str:
+    """A token as a pattern that matches it whole: an end that is a letter or digit must not run on into another one."""
+    word = re.compile(r"[A-Za-z0-9]")
+    head = r"(?<![A-Za-z0-9])" if word.fullmatch(token[0]) else ""
+    tail = r"(?![A-Za-z0-9])" if word.fullmatch(token[-1]) else ""
+    return head + re.escape(token) + tail
+
+
+def _scrubber(model: Model, handles: _Handles) -> Callable[[str], str]:
+    """Free text with every host, address, path and parameter name the model holds replaced by its handle, longest first,
+    compared case insensitively and also in percent encoded form, and each loot handle cut to its kind."""
+    table: dict[str, str] = {}
+    pairs = [pair for sec in model.sections for line in sec.lines for p in line.parts
+             if isinstance(p, Value) and p.kind in BY_FIELD for pair in handles.tokens(p)]
+    for text, made in pairs:
+        for form in (text, urllib.parse.quote(text, safe=""), urllib.parse.quote(text, safe="/")):
+            # A token with no letter or digit, such as the root path, names nothing and would only break Knight's sentences.
+            if re.search(r"[A-Za-z0-9]", form):
+                table.setdefault(form.lower(), made)
+    pattern = re.compile("|".join(_bounded(t) for t in sorted(table, key=lambda t: (-len(t), t))), re.I) if table else None
+
+    def scrub(text: str) -> str:
+        text = LOOT_HANDLE.sub(r"{loot:\1}", text)
+        return pattern.sub(lambda m: table[m.group(0).lower()], text) if pattern else text
+
+    return scrub
+
+
+def sanitize(model: Model, engagement: str) -> Model:
+    """The sanitized tier's model: the same sections, lines and claims as `model`, so claim ids line up across tiers.
+
+    Hosts, addresses and the scope's targets become `H-` and `A-` handles, paths and parameter names `P-` handles, and
+    URLs are rebuilt from them; each handle is 12 hexadecimal characters of loot.handle under the engagement's key, with
+    the kinds host, address and path. Free text passes the exact token replacement of `_scrubber`. A line or section
+    the full tier holds alone keeps its claim and loses its words, so the excerpts, attacks, reproduce block, image
+    digests, scope entries, resolved addresses, OSINT names and section 10 are not in the model this returns.
+    """
+    if model.sanitized:
+        raise ReportError("the model is already sanitized")
+    if engagement != model.engagement:
+        raise ReportError(f"the model is for engagement {model.engagement!r}, not {engagement!r}")
+    handles = _Handles(engagement)
+    scrub = _scrubber(model, handles)
+
+    def clean(part: Part) -> Part:
+        if not isinstance(part, Value) or part.kind == "hash" or not part.text:
+            return part
+        if part.kind in ("host", "address"):
+            return Value(handles.host(part.text), part.kind)
+        if part.kind in ("path", "param"):
+            return Value(handles.of("path", part.text), part.kind)
+        if part.kind == "url":
+            return Value(handles.url(part.text), part.kind)
+        return Value(scrub(part.text), part.kind)
+
+    sections = []
+    for sec in model.sections:
+        lines = []
+        for line in sec.lines:
+            if line.full_only or sec.full_only:
+                lines.append(Line(line.style, (), line.claim, True))
+            elif line.style == "prose":
+                lines.append(Line(line.style, (scrub(str(line.parts[0])),), line.claim))
+            else:
+                lines.append(Line(line.style, tuple(clean(p) for p in line.parts), line.claim))
+        sections.append(Section(sec.number, sec.title, tuple(lines), sec.full_only))
+    return Model(model.engagement, model.head, model.head_time, model.scope_sha256, model.notes_sha256, tuple(sections), sanitized=True)
+
+
 # --- rendering --------------------------------------------------------------------
 
 
@@ -790,18 +968,36 @@ def _index_cells(claim: Claim) -> list[str]:
     return [markdown_cell(claim.kind), seqs, hashes, shas]
 
 
+def claim_ids(model: Model) -> dict[Claim, str]:
+    """Claim ids c1, c2, ... in the order the model's lines first cite each claim, every line of both tiers counted, so a
+    claim has one id in the full tier and the sanitized one; the sanitized tier skips the ids only full lines cite."""
+    ids: dict[Claim, str] = {}
+    for sec in model.sections:
+        for line in sec.lines:
+            if line.style == "fact" and line.claim is not None:
+                ids.setdefault(line.claim, f"c{len(ids) + 1}")
+    return ids
+
+
+SANITIZED_NOTE = ("In this tier hosts and addresses are H- and A- handles, and paths and parameter names are P- handles, each made under "
+                  "this engagement's key and not reversible without it. A session value shows only its kind. Evidence excerpts, attacks, "
+                  "reproduce steps, image digests, scope entries, resolved addresses, OSINT names and the machine-only appendix are left out.")
+
+
 def render(model: Model, tier: str) -> bytes:
-    """The report as Markdown bytes. Only the full tier renders until the sanitized tier's handles are built."""
+    """The report as Markdown bytes: the full tier from a model `build` made, the sanitized tier from one `sanitize` made."""
     if tier not in TIERS:
         raise ReportError(f"tier must be one of {list(TIERS)}")
-    if tier != "full":
-        raise ReportError("the sanitized tier is not built yet; render the full tier")
-    ids: dict[Claim, str] = {}
+    if (tier == "sanitized") != model.sanitized:
+        raise ReportError("the sanitized tier renders only from a model report.sanitize made, and the full tier only from one it did not")
+    ids = claim_ids(model)
+    cited: set[Claim] = set()
     out = [
         "# " + markdown_text("Findings report for engagement ") + markdown_code(model.engagement),
         "",
         markdown_text(f"Tier: {tier}. Renderer: ") + markdown_code(RENDERER) + markdown_text("."),
         "",
+        *([markdown_text(SANITIZED_NOTE), ""] if tier == "sanitized" else []),
         markdown_text(f"As of audit chain entry {model.head['seq']}, hash ") + markdown_code(model.head["hash"])
         + markdown_text(". That entry was written ") + markdown_code(model.head_time) + markdown_text("."),
         "",
@@ -821,7 +1017,8 @@ def render(model: Model, tier: str) -> bytes:
             if line.style == "fact":
                 if line.claim is None:
                     raise ReportError("a fact line has no claim")
-                cid = ids.setdefault(line.claim, f"c{len(ids) + 1}")
+                cid = ids[line.claim]
+                cited.add(line.claim)
                 if prev != "fact":
                     out.append("")
                 out.append("- " + _inline(line.parts) + f" <!--claim:{cid}-->")
@@ -837,7 +1034,8 @@ def render(model: Model, tier: str) -> bytes:
             "| " + " | ".join(markdown_text(h) for h in ("Claim", "Kind", "Chain entries", "Entry hashes", "SHA-256")) + " |",
             "|---|---|---|---|---|"]
     for claim, cid in ids.items():
-        out.append("| " + " | ".join([cid, *_index_cells(claim)]) + " |")
+        if claim in cited:
+            out.append("| " + " | ".join([cid, *_index_cells(claim)]) + " |")
     return ("\n".join(out) + "\n").encode("utf-8")
 
 
@@ -850,6 +1048,8 @@ def name_for(model: Model, tier: str, raw: bytes) -> str:
 
 def write(model: Model, tier: str, raw: bytes, out: Path | None = None) -> tuple[Path, dict[str, Any]]:
     """Keep `raw` under the engagement's reports folder, copy it to `out` when given, then append `report_rendered`."""
+    if tier not in TIERS or (tier == "sanitized") != model.sanitized:
+        raise ReportError(f"a {tier} report is written only from the model that tier renders from")
     name = name_for(model, tier, raw)
     kept = records.write_report(model.engagement, name, raw)
     if out is not None:
