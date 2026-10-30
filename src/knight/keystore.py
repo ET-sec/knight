@@ -63,7 +63,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from knight import audit, evidence, paths, records
 
 KEY = "evidence_key"
-CLOSED = "engagement_closed"
+CLOSED = audit.CLOSED
 ROOT_BYTES = 32
 # What the root derives, with the length of each: the evidence key pair, then the writer card's keys, then two uses
 # kept for knightd's payload store and target aliases.
@@ -447,7 +447,10 @@ def _refusal(entries: list[dict[str, Any]], engagement: str) -> str | None:
 
 
 def _anchor(entries: list[dict[str, Any]], engagement: str) -> dict[str, Any]:
-    """The data of the chain's one `evidence_key` entry."""
+    """The data of the chain's one `evidence_key` entry; refused once the engagement is closed, its key destroyed."""
+    shut = audit.closed_entry(entries)
+    if shut is not None:
+        raise KeystoreError(audit.closed_refusal(engagement, shut))
     found = [entry for entry in entries if entry.get("kind") == KEY]
     if not found:
         raise KeystoreError(f"engagement {engagement} has no evidence key in its audit chain")

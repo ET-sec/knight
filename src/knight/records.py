@@ -728,3 +728,8 @@ def plaintext_remove(path: Path) -> None:
         except OSError:
             break
         folder = folder.parent
+
+
+def plaintext_loot(engagement: str) -> Path:
+    """The engagement's loot folder in the plaintext layout, with its handle key: close deletes it whole (close.py)."""
+    return _plaintext_folder("loot", engagement)

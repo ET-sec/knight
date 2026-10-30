@@ -1,0 +1,273 @@
+"""knight engagement close: a halted engagement's evidence shredded for good, its audit chain kept.
+
+Each test halts an engagement with sealed records, as an operator would, and closes it with the operator's key. The
+engagement keeps file custody (tests/conftest.py), so its wrapped root is a file close deletes. A second engagement
+beside it shows that closing one leaves the other whole.
+"""
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+import sealed
+import yaml
+
+from knight import approval, audit, cli, close, commit, decision, graph, keystore, parse, records, run, scope
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGAGEMENT, OTHER = "lab-001", "lab-002"
+TARGET = "juice-shop.lab.test"
+NMAP = (b'<?xml version="1.0"?><nmaprun start="1"><host><status state="up"/><address addr="192.0.2.10" addrtype="ipv4"/>'
+        b'<ports><port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/></port></ports></host></nmaprun>')
+SCAN = {"lane": "scout", "tool": "nmap", "profile": "service-scan", "target": TARGET, "args_sha256": "0" * 64}
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(audit, "SECOND_SWEEP_SECONDS", 0)
+    from knight import guard
+
+    monkeypatch.setattr(guard, "drop_all", lambda engagement, **_: [])
+    return tmp_path / "home"
+
+
+@pytest.fixture
+def keys(tmp_path):
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    return private, public
+
+
+def signed(tmp_path, keys, engagement=ENGAGEMENT):
+    """The lab scope for `engagement`, signed by the operator: its path and its verified contents."""
+    doc = yaml.safe_load((ROOT / "examples" / "scope" / "lab.yaml").read_text())
+    doc["scope"]["engagement"] = engagement
+    path = tmp_path / f"{engagement}.yaml"
+    path.write_text(yaml.safe_dump(doc))
+    scope.sign(path, keys[0])
+    return path, scope.verify(path, keys[1])
+
+
+def scanned(engagement, verified, run_id="r1"):
+    """A finished scan of TARGET, sealed under the engagement's key, with its `call` entry; and one sealed loot."""
+    sealed.key(engagement, verified)
+    result = run.Result("done", {"engagement": engagement, "run_id": run_id, **SCAN, "resolved_address": "192.0.2.10"})
+    result.evidence_sha256 = run.store_evidence(engagement, NMAP)
+    result.assets = [{"target": TARGET, **a} for a in parse.parse("nmap_xml_v1", NMAP)]
+    records.write_loot(engagement, "L-0123456789ab", b'{"secret": "hunter2"}')
+    return run.write_record(result, {})
+
+
+def halted(engagement):
+    audit.halt(engagement, "the test is over", "operator")
+    assert audit.halted(engagement)
+
+
+def closed(engagement, keys, verified):
+    return close.close(engagement, verified["operator"], keys[0], keys[1], verified_scope=verified)
+
+
+def files_under(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.rglob("*") if p.is_file()) if folder.exists() else []
+
+
+def kinds(engagement):
+    return [entry["kind"] for entry in audit.read(engagement)]
+
+
+@pytest.fixture
+def two(home, tmp_path, keys, idle_daemons):
+    """lab-001 and lab-002, each with a sealed scan; lab-001 halted. Their verified scopes, by engagement."""
+    scopes = {}
+    for engagement in (ENGAGEMENT, OTHER):
+        scopes[engagement] = signed(tmp_path, keys, engagement)[1]
+        scanned(engagement, scopes[engagement])
+    halted(ENGAGEMENT)
+    records.forget()
+    return scopes
+
+
+# Each test below failed before its fix: Knight had no close.
+
+
+def test_after_close_reads_fail_closed_and_other_engagements_verify(two, keys):
+    assert graph.build(ENGAGEMENT)["nodes"]
+    records.forget()
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    records.forget()
+    with pytest.raises(Exception, match=f"engagement {ENGAGEMENT} was closed at audit chain entry"):
+        graph.build(ENGAGEMENT)
+    with pytest.raises(records.RecordError, match="closed"):
+        list(records.open(ENGAGEMENT).vouched_records()[1])
+    # Both chains still verify, and the other engagement reads as before.
+    assert audit.verify(audit.chain_path(ENGAGEMENT)) == len(kinds(ENGAGEMENT))
+    assert audit.verify(audit.chain_path(OTHER)) == len(kinds(OTHER))
+    assert [n["id"] for n in graph.build(OTHER)["nodes"] if n["kind"] == "service"] == [f"service:{TARGET}@192.0.2.10:80/tcp"]
+
+
+def test_after_close_a_claim_and_a_standing_approved_call_are_refused(two, keys):
+    #  An approval signed before the close is still in its time.
+    call = {"engagement": ENGAGEMENT, "run_id": "r2", **SCAN}
+    signed_call = approval.sign(dict(call), two[ENGAGEMENT]["operator"], keys[0])
+    entry = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    assert audit.halted(ENGAGEMENT) and audit.apply_halt(two[ENGAGEMENT])["halted"] is True
+    result = run.execute(dict(call), two[ENGAGEMENT], keys[1], approval_doc=signed_call)
+    assert result.status == "refused" and "closed" in result.reasons[0] and result.failure_class == "infra_fatal"
+    # The commit refuses on the chain's entry alone, whatever the caller says of the halt file.
+    entries = audit.entries(ENGAGEMENT)
+    ref = {"sha256": "a" * 64, "rank": 1}
+    for given in ({"nonce": signed_call["nonce"], "ref": None}, {"nonce": None, "ref": ref}):
+        verdict = commit.check(entries, dict(call, approval=signed_call), verified_scope=two[ENGAGEMENT], expect_entry=None,
+                               halted=False, **given)
+        assert verdict.reason == audit.closed_refusal(ENGAGEMENT, entry)
+    with pytest.raises(decision.DecisionError, match="closed"):
+        decision.claim(dict(call), ref, two[ENGAGEMENT])
+    assert kinds(ENGAGEMENT)[-1] == audit.CLOSED
+
+
+def test_no_new_wrapped_key_appears_after_close(two, keys, home):
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    records.forget()
+    wrapped = records.keys_dir(ENGAGEMENT) / keystore.WRAPPED
+    assert not wrapped.exists()
+    with pytest.raises(keystore.KeystoreError, match="closed"):
+        keystore.ensure(ENGAGEMENT, scope=two[ENGAGEMENT])
+    with pytest.raises(keystore.KeystoreError, match="closed"):
+        keystore.create(ENGAGEMENT, keystore.FileCustody(), scope=two[ENGAGEMENT])
+    with pytest.raises(records.RecordError, match="closed"):
+        records.store_evidence(ENGAGEMENT, b"new output")
+    assert not wrapped.exists() and files_under(records.engagement_dir(ENGAGEMENT)) == []
+    assert kinds(ENGAGEMENT).count(keystore.KEY) == 1
+
+
+def test_close_refuses_under_legal_hold(home, tmp_path, keys, idle_daemons):
+    # 07's name. An injection pause sets the hold; close names its entry and changes nothing.
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    hold = audit.append(ENGAGEMENT, "injection_suspected", {"run_ids": ["r1"], "threshold": 3, "refusals": []})
+    halted(ENGAGEMENT)
+    before = audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))
+    with pytest.raises(audit.AuditError, match=f"a legal hold stands on engagement {ENGAGEMENT}, set at audit chain entry {hold['seq']} \\(injection_suspected\\)"):
+        closed(ENGAGEMENT, keys, verified)
+    assert (audit.chain_path(ENGAGEMENT).read_bytes(), files_under(records.engagement_dir(ENGAGEMENT))) == before
+
+
+def test_after_shred_the_chain_still_names_every_target(two, keys):
+    # 07's name (KN-DATA-05): the chain outlives the shred, so what was tested stays named.
+    def targets():
+        return {entry["data"].get("target") for entry in audit.entries(ENGAGEMENT) if entry["kind"] == "call"}
+
+    assert targets() == {TARGET}
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert targets() == {TARGET}
+    assert audit.verify(audit.chain_path(ENGAGEMENT)) == len(kinds(ENGAGEMENT))
+
+
+def test_close_purges_the_evidence_copy(two, keys, tmp_path, capsys):
+    # 07's KN-DATA-02 name, through the command line.
+    store = records.engagement_dir(ENGAGEMENT)
+    assert files_under(store)
+    path = tmp_path / f"{ENGAGEMENT}.yaml"
+    code = cli.main(["engagement", "close", ENGAGEMENT, "--scope", str(path), "--key", str(keys[0]), "--pub", str(keys[1])])
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert not store.exists() and files_under(store) == []
+    assert files_under(records.engagement_dir(OTHER))
+    entry = audit.read(ENGAGEMENT)[-1]
+    assert entry["kind"] == audit.CLOSED and entry["data"]["shred"] == {"status": "complete"}
+    assert entry["data"]["purges"] == [name for name, _purge in close.PURGES]
+    # The output names what close cannot reach, agent client transcripts included (GA-245), and the manual step.
+    for unreached in close.UNREACHED:
+        assert unreached in out
+    assert "agent client transcripts" in out and "knight-re" in out
+
+
+@pytest.mark.parametrize("kind", ["start", "claim"])
+def test_close_refuses_with_an_open_start_or_claim(home, tmp_path, keys, idle_daemons, kind):
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    halted(ENGAGEMENT)
+    # Written after the halt, so no halt reached it.
+    if kind == "start":
+        work = audit.append(ENGAGEMENT, audit.CALL_STARTED, {"call_id": "a" * 32, "run_id": "r2", "lane": "scout", "tool": "nmap"})
+        said = f"the call started at audit chain entry {work['seq']} is still open"
+    else:
+        work = audit.append(ENGAGEMENT, decision.CLAIM, {"plan_sha256": "a" * 64, "plan_entry": 0, "rank": 1, "key": "scout/nmap",
+                                                        "target": TARGET, "run_id": "r2"})
+        said = f"the claim at audit chain entry {work['seq']} is still open"
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(audit.AuditError, match=said):
+        closed(ENGAGEMENT, keys, verified)
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.engagement_dir(ENGAGEMENT))
+
+
+def test_close_refuses_on_an_engagement_not_halted(home, tmp_path, keys):
+    verified = signed(tmp_path, keys)[1]
+    scanned(ENGAGEMENT, verified)
+    before = audit.chain_path(ENGAGEMENT).read_bytes()
+    with pytest.raises(audit.AuditError, match=f"engagement {ENGAGEMENT} is not halted; run: knight halt {ENGAGEMENT}"):
+        closed(ENGAGEMENT, keys, verified)
+    assert audit.chain_path(ENGAGEMENT).read_bytes() == before and files_under(records.engagement_dir(ENGAGEMENT))
+
+
+def test_a_close_cut_short_finishes_on_the_next_run(two, keys, monkeypatch):
+    # The entry lands first; a purge that fails leaves the rest for the next run, which signs nothing new.
+    real = dict(close.PURGES)
+
+    def cut(engagement):
+        raise OSError("the disk went away")
+
+    monkeypatch.setattr(close, "PURGES", tuple((name, cut if name == "sealed store" else purge) for name, purge in close.PURGES))
+    first = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert [name for name, _why in first.failed] == ["sealed store"] and "the disk went away" in first.failed[0][1]
+    assert records.engagement_dir(ENGAGEMENT).exists() and not (records.keys_dir(ENGAGEMENT) / keystore.CARD).exists()
+    monkeypatch.setattr(close, "PURGES", tuple(real.items()))
+    again = closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    assert again.again and again.failed == [] and again.entry["seq"] == first.entry["seq"]
+    assert not records.engagement_dir(ENGAGEMENT).exists()
+    assert kinds(ENGAGEMENT).count(audit.CLOSED) == 1
+
+
+def test_a_deleted_closed_marker_reopens_nothing(two, keys, monkeypatch):
+    entry = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry
+    audit.closed_path(ENGAGEMENT).unlink()
+    audit.halt_path(ENGAGEMENT).unlink()
+    records.forget()
+    assert not audit.halted(ENGAGEMENT)
+    with pytest.raises(keystore.KeystoreError, match="closed"):
+        keystore.ensure(ENGAGEMENT, scope=two[ENGAGEMENT])
+    with pytest.raises(records.RecordError, match="closed"):
+        records.write_run_record(ENGAGEMENT, "r3", "record.json", b"{}")
+    call = {"engagement": ENGAGEMENT, "run_id": "r3", **SCAN}
+    verdict = commit.check(audit.entries(ENGAGEMENT), call, nonce=None, ref=None, verified_scope=two[ENGAGEMENT], expect_entry=None)
+    assert verdict.reason == audit.closed_refusal(ENGAGEMENT, entry)
+    # A resume has nothing to lift, and with a halt file put back it is refused all the same.
+    audit.halt(ENGAGEMENT, "again", "operator")
+    with pytest.raises(audit.AuditError, match="closed"):
+        audit.resume(ENGAGEMENT, two[ENGAGEMENT]["operator"], keys[0], keys[1], verified_scope=two[ENGAGEMENT])
+
+
+def test_closing_leaves_a_sweep_of_another_engagement_free_to_delete(two, keys, home):
+    # migrate's sweep read every migrated chain's writer card, so one closed engagement stopped every later migration
+    # from deleting plaintext; a closed chain holds no card and needs none.
+    from knight import migrate
+
+    stamp = datetime.now(UTC).isoformat()
+    audit.append(ENGAGEMENT, records.MIGRATED, {"sealed": {}, "already_sealed": 0, "missing": [], "plaintext_from": stamp,
+                                                "plaintext_to": stamp})
+    closed(ENGAGEMENT, keys, two[ENGAGEMENT])
+    out = migrate.Outcome(OTHER, "file")
+    migrate._sweep(out)
+    assert out.unchecked == []
+
+
+def test_the_closed_entry_records_a_partial_shred_after_a_migration(two, keys):
+    # Question 14: plaintext written before the migration may survive in copies, so the shred says partial, with when.
+    stamp = datetime.now(UTC).isoformat()
+    audit.append(ENGAGEMENT, records.MIGRATED, {"sealed": {}, "already_sealed": 0, "missing": [], "plaintext_from": stamp,
+                                                "plaintext_to": stamp})
+    data = closed(ENGAGEMENT, keys, two[ENGAGEMENT]).entry["data"]
+    assert data["shred"] == {"status": "partial", "plaintext_from": stamp, "plaintext_to": stamp}
+    assert json.loads(data["statement"])["engagement"] == ENGAGEMENT

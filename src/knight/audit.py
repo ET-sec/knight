@@ -62,6 +62,14 @@ covers, with a passkey when the scope's `approval_signers` ask for one, as
 for a resume (`release_hold`); a trigger written later sets a new hold.
 Nothing keeps evidence for a minimum time: only a hold delays close.
 
+Close. `knight engagement close` (close.py) appends `engagement_closed`, a
+fact and the engagement's last word, then shreds its evidence. The entry is
+read by what refuses after it: `commit.check` and a claim refuse on it
+(`closed_entry`), a resume refuses it, and the key store gives no key. A
+`closed/<engagement>` marker beside the halt files keeps the engagement
+halted with no halt file (`halted`); deleting the marker reopens nothing,
+since the entry stays. Reopening needs a new engagement id.
+
 Runtime halt. `$KNIGHT_HOME/halt/<engagement>.json` is the kill switch. It
 needs no signature, because the person stopping a test in a hurry may not
 hold the key. It is written to a temp file, flushed, renamed, and then its
@@ -443,8 +451,28 @@ def halt_path(engagement: str, strict: bool = True) -> Path:
     return _home(strict) / "halt" / f"{_one_case(_safe(engagement), strict)}.json"
 
 
+# The kind `knight engagement close` appends (close.py): a fact, after which the engagement takes nothing new.
+CLOSED = "engagement_closed"
+
+
+def closed_path(engagement: str) -> Path:
+    """The marker close writes, so a closed engagement stays halted once its halt file is gone."""
+    return _home() / "closed" / _one_case(_safe(engagement))
+
+
+def closed_entry(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The chain's `engagement_closed` entry, or None. `entries` must come from a verified read."""
+    return next((e for e in entries if e.get("kind") == CLOSED), None)
+
+
+def closed_refusal(engagement: str, entry: dict[str, Any]) -> str:
+    """Why a closed engagement takes no call, claim or key."""
+    return (f"engagement {engagement} was closed at audit chain entry {entry.get('seq')}: it takes no call, no claim and no "
+            "new key, and its evidence key is destroyed; reopening it needs a new engagement id")
+
+
 def halted(engagement: str) -> bool:
-    return halt_path(engagement).exists()
+    return halt_path(engagement).exists() or closed_path(engagement).exists()
 
 
 def apply_halt(verified_scope: dict[str, Any]) -> dict[str, Any]:
@@ -886,6 +914,9 @@ def resume(
         chain = entries(engagement)
     except AuditError as exc:
         raise AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); a halt is lifted only on a chain that verifies, so the recovery is a new engagement id, or knight audit repair first when only the last line is torn") from exc
+    shut = closed_entry(chain)
+    if shut is not None or closed_path(engagement).exists():
+        raise AuditError(closed_refusal(engagement, shut) if shut else f"engagement {engagement} is closed ({closed_path(engagement)}); reopening it needs a new engagement id")
     halt_file = halt_path(engagement).read_bytes()
     lifts = _unlifted(chain)
     statement = json.dumps({"engagement": engagement, "resume": True, "operator": operator, "halt_entry": lifts, "time": _now()}, sort_keys=True).encode()
@@ -912,6 +943,9 @@ def resume(
         signer["counter_warning"] = warning
 
     def same_halt(chain: list[dict[str, Any]]) -> str | None:
+        shut = closed_entry(chain)
+        if shut is not None:
+            return closed_refusal(engagement, shut)
         now = _unlifted(chain)
         if now != lifts:
             if now is None:

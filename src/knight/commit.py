@@ -241,8 +241,12 @@ def last_moment(
     `halted` says a halt file stands; `halts_seen` is the count of `halt` entries (`halts`) the call read when it began,
     or None to skip that test; `window_now` and `approval_now` are the clocks the window and the approval are read
     by (credential._now and approval._now), or None to skip each. Only a window that has ended refuses here: one that
-    ends while the tool runs cuts the tool's timeout instead (container.capped).
+    ends while the tool runs cuts the tool's timeout instead (container.capped). A closed engagement refuses on its
+    chain's entry alone, so no file reopens it.
     """
+    shut = audit.closed_entry(entries)
+    if shut is not None:
+        return audit.closed_refusal(str(call.get("engagement")), shut)
     if halted:
         return "engagement halted by kill switch before the call's commit"
     if halts_seen is not None:

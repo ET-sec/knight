@@ -1710,7 +1710,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev_migrate.add_argument("--pub", required=True, help="the operator's public key")
     ev_migrate.add_argument("--passphrase-fd", type=int, help="under passphrase custody, read the passphrase from this file descriptor (its first line) instead of asking on the terminal")
     ev_migrate.set_defaults(func=_evidence_migrate)
-    engagement_cmd = sub.add_parser("engagement", help="an engagement's legal hold")
+    engagement_cmd = sub.add_parser("engagement", help="an engagement's legal hold and its close")
     engagement_sub = engagement_cmd.add_subparsers(dest="action", required=True)
     hold_cmd = engagement_sub.add_parser("hold", help="the legal hold the audit chain sets on an engagement")
     hold_sub = hold_cmd.add_subparsers(dest="hold_action", required=True)
@@ -1723,6 +1723,14 @@ def build_parser() -> argparse.ArgumentParser:
     hold_release.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
     hold_release.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
     hold_release.set_defaults(func=_engagement_hold_release)
+    close_cmd = engagement_sub.add_parser("close", help="shred a halted engagement's evidence for good and keep its audit chain; needs the operator's key, and a passkey when the scope lists approvers; run it again to finish a close cut short")
+    close_cmd.add_argument("engagement")
+    close_cmd.add_argument("--scope", required=True)
+    close_cmd.add_argument("--key", required=True, help="the operator's private key")
+    close_cmd.add_argument("--pub", required=True, help="the operator's public key")
+    close_cmd.add_argument("--authenticator", choices=("auto", "browser", "usb", "windows"), default="auto", help="how to reach the passkey when the scope lists approvers (default auto)")
+    close_cmd.add_argument("--no-passkey", action="store_true", help="sign with the key file alone; only when the scope's approval_signers includes ed25519")
+    close_cmd.set_defaults(func=_engagement_close)
     return parser
 
 
@@ -1742,6 +1750,44 @@ def _engagement_hold_release(args: argparse.Namespace) -> int:
     if signer.get("counter_warning"):
         print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
     return 0
+
+
+def _engagement_close(args: argparse.Namespace) -> int:
+    from knight import close
+
+    verified = scope.verify(Path(args.scope), Path(args.pub))
+    if verified.get("engagement") != args.engagement:
+        raise audit.AuditError(f"{args.scope} is for {verified.get('engagement')!r}, not {args.engagement!r}")
+    if args.no_passkey and passkey.ED25519 not in passkey.approval_signers(verified):
+        raise audit.AuditError("this scope does not accept the key file alone; drop --no-passkey")
+    listed = [] if args.no_passkey else passkey.approvers(verified)
+    out = close.close(args.engagement, verified.get("operator"), Path(args.key), Path(args.pub), verified_scope=verified, passkey_signer=_signer(args) if listed else None)
+    entry = out.entry
+    data, signer = entry["data"], entry["data"].get("signer") or {}
+    if out.again:
+        print(f"{args.engagement} was closed at audit chain entry {entry['seq']}; ran its purge again")
+    else:
+        by = f"passkey {t(str(signer.get('name')))}" if signer.get("kind") == passkey.WEBAUTHN else "the key file"
+        print(f"closed {args.engagement} at audit chain entry {entry['seq']}, signed with {by}; it stays halted, and reopening it needs a new engagement id")
+    for name in out.purged:
+        print(f"purged: {name}")
+    for name, why in out.failed:
+        print(f"NOT purged: {name}: {t(why)}; run knight engagement close {args.engagement} again to finish", file=sys.stderr)
+    for step in out.manual:
+        print(f"by hand: {t(step)}")
+    shred = data.get("shred") if isinstance(data.get("shred"), dict) else {}
+    if shred.get("status") == "partial":
+        print(f"shred partial: plaintext written from {t(str(shred.get('plaintext_from')))} to {t(str(shred.get('plaintext_to')))}, before its evidence was sealed, may survive in copies")
+    else:
+        print("shred complete for what Knight kept on this disk")
+    if out.reports is not None:
+        print(f"kept: the rendered reports in {t(str(out.reports))}, the engagement's deliverable; delete them by hand when they are no longer needed")
+    print("close cannot reach:")
+    for row in close.UNREACHED:
+        print(f"  {row}")
+    if signer.get("counter_warning") and not out.again:
+        print(f"warning: {t(signer['counter_warning'])}", file=sys.stderr)
+    return 1 if out.failed else 0
 
 
 def _evidence_migrate(args: argparse.Namespace) -> int:

@@ -12,7 +12,8 @@ An older Knight kept tool output, run records, OSINT facts records, raw replies 
    engagement later says its shred was partial for that span, since copies made then may survive (q14);
 4. deletes a plaintext file only once every chain naming it holds `evidence_migrated` and its sealed copy is there.
    Identical output was kept once for every engagement, so a file another chain still needs is kept, with that
-   chain's command; a file no chain names is listed with the command to delete it by hand. When any chain does not
+   chain's command; a file no chain names is listed with the command to delete it by hand. A closed engagement
+   (close.py) needs none of its plaintext, so a file only closed chains name is deleted. When any chain does not
    verify, nothing is deleted;
 5. keeps the sealed store and, under file custody, the key encryption key out of Time Machine (`tmutil addexclusion`);
    the store's folder name already keeps Spotlight out (records.engagement_dir).
@@ -159,7 +160,8 @@ def _sweep(out: Outcome) -> None:
     folder = audit.chain_path(out.engagement).parent
     names = sorted(path.name.removesuffix(".jsonl") for path in folder.glob("*.jsonl")) if folder.is_dir() else []
     needed: dict[Path, list[str]] = {}
-    holders: dict[Path, list[tuple[str, records.Plaintext, keystore.WriterCard]]] = {}
+    # A closed engagement holds no card and needs no sealed copy: its plaintext goes once no other chain needs it.
+    holders: dict[Path, list[tuple[str, records.Plaintext, keystore.WriterCard | None]]] = {}
     keys: dict[str, list[Path]] = {}
     named: set[Path] = set()
     for name in names:
@@ -167,13 +169,14 @@ def _sweep(out: Outcome) -> None:
             entries = _entries(name)
             items = records.plaintext_named(name, entries)
             key_files = records.plaintext_key_files(name)
-            card = keystore.writer_card(name) if _has(entries, records.MIGRATED) else None
+            shut = audit.closed_entry(entries) is not None
+            card = keystore.writer_card(name) if _has(entries, records.MIGRATED) and not shut else None
         except (MigrateError, records.RecordError, keystore.KeystoreError) as exc:
             out.unchecked.append(f"{name}: {exc}")
             continue
         named.update(item.path for item in items)
         named.update(key_files)
-        if card is None:
+        if card is None and not shut:
             for item in items:
                 needed.setdefault(item.path, []).append(name)
             continue
@@ -190,7 +193,7 @@ def _sweep(out: Outcome) -> None:
             out.kept.append((path, "; ".join(f"{name} still names it; run: knight evidence migrate {name}" for name in needed[path])))
             left.update(name for name, item, _card in held if item.kind in (records.RAW, records.LOOT))
             continue
-        unsealed = [name for name, item, card in held if not records.sealed_twin(name, card.name_key, item).exists()]
+        unsealed = [name for name, item, card in held if card is not None and not records.sealed_twin(name, card.name_key, item).exists()]
         if unsealed:
             out.kept.append((path, "; ".join(f"{name} holds no sealed copy; run: knight evidence migrate {name}" for name in unsealed)))
             left.update(name for name, item, _card in held if item.kind in (records.RAW, records.LOOT))

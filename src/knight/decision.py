@@ -436,6 +436,9 @@ def claim_check(entries: list[dict[str, Any]], call: dict[str, Any], ref: dict[s
     """
     sha, rank = ref["sha256"], ref["rank"]
     claim_data: dict[str, Any] = {"plan_sha256": sha, "plan_entry": None, "rank": rank, "key": f"{call['lane']}/{call['tool']}", "target": call["target"]}
+    shut = audit.closed_entry(entries)
+    if shut is not None:
+        return audit.closed_refusal(call["engagement"], shut), claim_data
     if plan_entry(entries, sha) is None:
         return f"plan {sha[:12]} is not recorded in the audit chain of {call['engagement']!r}", claim_data
     entry, problem = current_record(entries, sha, scope_sha256(verified_scope))

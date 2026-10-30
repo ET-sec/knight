@@ -1,0 +1,249 @@
+"""knight engagement close: shred a halted engagement's evidence for good, and keep its audit chain.
+
+Close is one way. It is refused unless the engagement is halted, its verified chain holds no open call start and no
+open claim, no legal hold stands (audit.legal_hold), its records were sealed (`knight evidence migrate`), and its key
+is kept under a custody kind that can destroy it. The operator signs a statement naming the chain head, with a
+passkey beside the key file when the scope's `approval_signers` ask for one, as for a resume.
+
+Under the chain's lock, where those checks are made again, `engagement_closed` is appended: a fact, so every plan
+made before it is stale. It records the head, the purge rows, and the shred status: `complete`, or `partial` with
+the span an `evidence_migrated` entry names, since plaintext written then may survive in copies (map 2.1, question
+14). Then the `closed/<engagement>` marker is written (audit.closed_path), and the rows of PURGES run in order. A
+close cut short after its entry is finished by running it again, which signs nothing and skips the checks a closed
+engagement can no longer pass. The chain is kept, so what was tested stays named after the shred.
+
+What close cannot reach is said, never claimed: UNREACHED, and the rendered reports, which are the operator's
+deliverable and stay where they are.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from knight import audit, decision, keystore, paths, records
+
+# The custody kinds a key can be kept under, by the name its `evidence_key` entry records.
+CUSTODIES: dict[str, type[keystore.Custody]] = {keystore.FileCustody.kind: keystore.FileCustody,
+                                               keystore.PassphraseCustody.kind: keystore.PassphraseCustody}
+
+# Copies of the engagement's data that close cannot delete, said on every close.
+UNREACHED = (
+    "Time Machine backups made before the store was excluded from them",
+    "local snapshots of the disk (tmutil listlocalsnapshots /)",
+    "agent client transcripts that quoted tool output, findings or loot",
+    "anything exported by hand: reports sent on, copies, screenshots",
+)
+
+
+def _custody_kind(entries: list[dict[str, Any]]) -> str | None:
+    """The custody kind the chain's `evidence_key` entry names, or None when the engagement never had a key."""
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == keystore.KEY and isinstance(data, dict):
+            return str(data.get("custody"))
+    return None
+
+
+def _remove_tree(folder: Path) -> None:
+    """Delete a folder and everything in it, links never followed, then flush the folder above it."""
+    if folder.is_symlink():
+        folder.unlink()
+    elif folder.exists():
+        shutil.rmtree(folder)
+    if folder.parent.is_dir():
+        paths.fsync_dir(folder.parent)
+
+
+def _wrapped_root(engagement: str) -> str | None:
+    kind = _custody_kind(audit.entries(engagement)) or keystore.FileCustody.kind
+    CUSTODIES.get(kind, keystore.FileCustody)().destroy(engagement)
+    return None
+
+
+def _writer_card(engagement: str) -> str | None:
+    path = records.keys_dir(engagement) / keystore.CARD
+    path.unlink(missing_ok=True)
+    if path.parent.is_dir():
+        paths.fsync_dir(path.parent)
+    return None
+
+
+def _store(engagement: str) -> str | None:
+    _remove_tree(records.engagement_dir(engagement))
+    return None
+
+
+def _loot(engagement: str) -> str | None:
+    _remove_tree(records.loot_dir(engagement))
+    _remove_tree(records.plaintext_loot(engagement))
+    return None
+
+
+def _knight_re(engagement: str) -> str | None:
+    return (f"if {engagement} ran work on knight-re, recreate the knight-re VM by hand: close does not recreate it, "
+            "and what the work left there survives until it is")
+
+
+# What close deletes, in order: the wrapped root first, so nothing on this disk opens what is sealed even when a later
+# row is cut short. Each row takes the engagement and returns a step left to do by hand, or None. Running a row again
+# is harmless. Slice 2.3 adds its rows (payload store, queue rows, logs).
+PURGES: tuple[tuple[str, Callable[[str], str | None]], ...] = (
+    ("wrapped root", _wrapped_root),
+    ("writer card", _writer_card),
+    ("sealed store", _store),
+    ("loot store", _loot),
+    ("knight-re", _knight_re),
+)
+
+
+@dataclass
+class Outcome:
+    """What one close did: its `engagement_closed` entry, the rows done and failed, and what is left to do by hand."""
+
+    entry: dict[str, Any]
+    again: bool = False
+    purged: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+    manual: list[str] = field(default_factory=list)
+    reports: Path | None = None
+
+
+def _head(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    return {"seq": entries[-1]["seq"], "hash": entries[-1]["hash"]} if entries else None
+
+
+def _shred(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    for entry in entries:
+        data = entry.get("data")
+        if entry.get("kind") == records.MIGRATED and isinstance(data, dict) and data.get("plaintext_from") is not None:
+            return {"status": "partial", "plaintext_from": data.get("plaintext_from"), "plaintext_to": data.get("plaintext_to")}
+    return {"status": "complete"}
+
+
+def _refusal(engagement: str, entries: list[dict[str, Any]], public_key: Path) -> str | None:
+    """Why the engagement may not be closed now, or None. `entries` must come from a verified read."""
+    if not audit.halted(engagement):
+        return f"engagement {engagement} is not halted; run: knight halt {engagement}, then close it once nothing runs"
+    if records.unmigrated(entries):
+        return records.migrate_refusal(engagement)
+    starts = audit.open_starts(entries)
+    if starts:
+        return (f"the call started at audit chain entry {starts[0]['seq']} is still open; run knight reconcile {engagement}, "
+                "or halt again to reach its daemon, then close")
+    claims = decision.open_claims(entries)
+    if claims:
+        return (f"the claim at audit chain entry {claims[0]['seq']} is still open; run knight reconcile {engagement}, or "
+                "halt again to reach its daemon, then close")
+    hold = audit.legal_hold(entries, public_key)
+    if hold is not None:
+        return (f"a legal hold stands on engagement {engagement}, set at audit chain entry {hold.get('seq')} "
+                f"({hold.get('kind')}); close is refused until knight engagement hold release lifts it")
+    kind = _custody_kind(entries)
+    if kind is not None and (kind not in CUSTODIES or not CUSTODIES[kind].can_destroy):
+        return f"the evidence key of {engagement} is kept under {kind!r} custody, which cannot destroy it, so close cannot shred it"
+    return None
+
+
+def _mark(engagement: str) -> None:
+    path = audit.closed_path(engagement)
+    paths.private_dir(path.parent)
+    paths.replace_private(path, json.dumps({"engagement": engagement, "closed": True}).encode("utf-8"))
+
+
+def _purge(engagement: str, out: Outcome) -> Outcome:
+    for name, purge in PURGES:
+        try:
+            step = purge(engagement)
+        except (OSError, audit.AuditError, keystore.KeystoreError, records.RecordError) as exc:
+            out.failed.append((name, str(exc)))
+            continue
+        out.purged.append(name)
+        if step:
+            out.manual.append(step)
+    # Nothing this process unwrapped or was handed for the engagement outlives its key.
+    records.forget()
+    reports = records.report_dir(engagement)
+    out.reports = reports if reports.exists() else None
+    return out
+
+
+def close(
+    engagement: str,
+    operator: str,
+    private_key: Path,
+    public_key: Path,
+    *,
+    verified_scope: dict[str, Any],
+    passkey_signer: Callable[[bytes, list[dict[str, Any]], str], Any] | None = None,
+) -> Outcome:
+    """Close the engagement as the module says; return what was done. Refused with AuditError, before any change.
+
+    On an engagement already closed it signs nothing, writes the marker again and runs every purge row again.
+    """
+    from knight import passkey
+    from knight.scope import _private_key, _public_key
+
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        raise audit.AuditError(f"engagement id {engagement!r} cannot name a folder")
+    if verified_scope.get("engagement") != engagement:
+        raise audit.AuditError(f"the scope is for {verified_scope.get('engagement')!r}, not {engagement!r}")
+    try:
+        chain = audit.entries(engagement)
+    except audit.LockTimeout:
+        raise
+    except audit.AuditError as exc:
+        raise audit.AuditError(f"the audit chain of {engagement!r} does not verify ({exc}); close needs a chain that "
+                               "verifies, so the recovery is knight audit repair when only the last line is torn") from exc
+    done = audit.closed_entry(chain)
+    if done is not None:
+        _mark(engagement)
+        return _purge(engagement, Outcome(done, again=True))
+    why = _refusal(engagement, chain, public_key)
+    if why:
+        raise audit.AuditError(why)
+    seen = _head(chain)
+    time = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    statement = json.dumps({"engagement": engagement, "close": True, "operator": operator, "head": seen, "time": time},
+                           sort_keys=True).encode()
+    signature = _private_key(private_key).sign(statement)
+    try:
+        _public_key(public_key).verify(signature, statement)
+    except Exception as exc:  # noqa: BLE001 - any failure means the key does not match
+        raise audit.AuditError("the private key does not match the operator's public key") from exc
+    listed = passkey.approvers(verified_scope)
+    doc: dict[str, Any] = {"signature": base64.b64encode(signature).decode("ascii")}
+    try:
+        if listed and passkey_signer is not None:
+            doc["passkey"] = passkey_signer(statement, listed, f"close engagement {engagement} and shred its evidence, as {operator}")
+        signer = passkey.check_document(doc, statement, verified_scope, what="to close an engagement")
+        # The settings in force, recorded again when they changed since the last record, as at an approval spend.
+        passkey.record_policy(engagement, passkey.settings(), force=signer.get("kind") == passkey.WEBAUTHN)
+    except passkey.PasskeyError as exc:
+        raise audit.AuditError(str(exc)) from exc
+    warning = passkey.note_counter(signer)
+    if warning:
+        signer["counter_warning"] = warning
+    data: dict[str, Any] = {"operator": operator, "head": seen, "shred": _shred(chain), "custody": _custody_kind(chain),
+                            "purges": [name for name, _purge_row in PURGES], "unreached": list(UNREACHED),
+                            "statement": statement.decode(), "signature": signature.hex(), "signer": signer}
+
+    def still(locked: list[dict[str, Any]]) -> str | None:
+        # Under the chain's write lock: what was checked before the signature holds still, or nothing is written.
+        shut = audit.closed_entry(locked)
+        if shut is not None:
+            return f"engagement {engagement} was closed at audit chain entry {shut.get('seq')} while this close was signed"
+        refused = _refusal(engagement, locked, public_key)
+        if refused:
+            return refused
+        data["head"], data["shred"] = _head(locked), _shred(locked)
+        return None
+
+    entry = audit.append(engagement, audit.CLOSED, data, check=still)
+    _mark(engagement)
+    return _purge(engagement, Outcome(entry))
