@@ -2,7 +2,7 @@
 
 Status: built for milestone M3 as `knight report render`, `lint` and `sign`, tested by the unit suite (`tests/test_report.py`, `tests/test_report_lint.py`); the live exit test, `tests/test_m3_exit.py` `test_a_lab_report_lints`, runs in the continuous integration (CI) `lab` job. The code is `src/knight/report.py`, whose module docstring holds the full rules.
 
-Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP).
+Acronyms: Secure Hash Algorithm 256 (SHA-256), JavaScript Object Notation (JSON), open source intelligence (OSINT), Uniform Resource Locator (URL), HyperText Markup Language (HTML), Portable Document Format (PDF), Content Security Policy (CSP), Zed Attack Proxy (ZAP), YAML Ain't Markup Language (YAML).
 
 Knight writes the findings report from the engagement's audit chain and the run records, OSINT records and evidence the chain vouches for, and from nothing else. A report is pinned at one chain entry, its head: later scans and verdicts change nothing in it, and the same head, scope, notes file and renderer give the same bytes. The report never reads the clock; every time it shows is a chain entry's. Its sections follow the [findings report template](../templates/findings-report.md).
 
