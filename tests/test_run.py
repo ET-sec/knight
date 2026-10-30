@@ -1031,6 +1031,32 @@ def test_a_crash_between_the_commit_and_the_ledger_cannot_replay(verified, home,
     assert again.reasons == [f"approval nonce {signed['nonce']} was already used: spent at audit chain entry {spent['seq']}"]
 
 
+def test_a_ledger_that_refuses_the_spend_after_the_commit_closes_the_start_and_keeps_the_nonce_spent(verified, home, docker, exploit_profile, monkeypatch, rootless_daemon):
+    # The ledger write after the commit can refuse (approval.ApprovalError). The call is then refused
+    # with the ledger's words before its tool, and its refusal's call entry closes the start, while the commit keeps the
+    # nonce spent, so the approval cannot be used again.
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    signed = _approve(verified, SCAN)
+
+    def refuse(self, approval_doc):
+        raise approval.ApprovalError("ledger refused")
+
+    with monkeypatch.context() as m:
+        m.setattr(approval.Ledger, "spend", refuse)
+        result = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert result.status == "refused" and result.reasons == ["ledger refused"]
+    assert result.failure_class == "policy"
+    assert docker.guards[-1][0] == "stopped" and not [c for c in docker.calls if "-sL" not in c]
+    (spent,) = _spends()
+    assert spent["kind"] == "call_started" and spent["data"]["nonce"] == signed["nonce"]
+    (closed,) = [e for e in _calls() if e.get("start_entry") is not None]
+    assert closed["start_entry"] == spent["seq"] and closed["status"] == "refused"
+    assert _open_starts() == []
+    again = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
+    assert again.status == "refused"
+    assert again.reasons == [f"approval nonce {signed['nonce']} was already used: spent at audit chain entry {spent['seq']}"]
+
+
 # --- command line -----------------------------------------------------------------
 
 
