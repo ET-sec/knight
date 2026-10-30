@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import sealed
 from knight import cli, passkey, run, scope
 from test_decision import keys  # noqa: F401 - fixture
 from test_run import SCAN, home, verified  # noqa: F401 - fixtures
@@ -122,4 +123,4 @@ def test_a_library_caller_of_run_execute_refuses_under_an_unbuilt_edition(verifi
     (reason,) = result.reasons
     _refusal(reason, path, "team")
     assert result.record is not None and result.record.is_file()
-    assert "is not built" in result.record.read_text()
+    assert "is not built" in sealed.text(result.record)

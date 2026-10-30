@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 import livelab
-from knight import audit, cli, graph, lab, parse, run
+import sealed
+from knight import audit, cli, graph, lab, parse, records, run
 
 FIXTURE = Path(__file__).parent / "fixtures" / "nmap" / "juice-shop.xml"
 TARGET = "juice-shop.lab.test"
@@ -44,22 +45,21 @@ def record(output: bytes, status: str = "done", target: str = TARGET, engagement
     `knight run` resolves the target and the gate approves the address before the tool starts;
     unless a test says otherwise, that is the address the scan output reports.
     """
+    sealed.key(engagement)
     reported = parse.parse("nmap_xml_v1", output) if status == "done" else []
     approved = resolved or (reported[0]["address"] if reported else "172.18.0.2")
     call = {"engagement": engagement, "run_id": run_id, "lane": "scout", "tool": "nmap", "profile": "service-scan", "target": target, "resolved_address": approved}
     result = run.Result(status=status, call=call)
     if status == "done":
-        result.evidence_sha256 = run.store_evidence(output)
+        result.evidence_sha256 = run.store_evidence(engagement, output)
         result.assets = [{"target": target, **a} for a in parse.parse("nmap_xml_v1", output)]
     return run.write_record(result, {})
 
 
 def plant(body, name: str = "planted.json", run_id: str = "r1", engagement: str = "lab-001", **entry) -> Path:
     """Write a record and a chain entry that vouches for it, as someone holding $KNIGHT_HOME could."""
-    path = run.knight_home() / "runs" / run_id / name
-    path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(body).encode()
-    path.write_bytes(raw)
+    path = sealed.write(records.run_dir(engagement, run_id) / name, raw)
     call = body.get("call") if isinstance(body, dict) else None
     data = {
         "status": "done",
@@ -75,7 +75,7 @@ def plant(body, name: str = "planted.json", run_id: str = "r1", engagement: str 
 
 
 def body_from(path: Path) -> dict:
-    return json.loads(path.read_text())
+    return sealed.body(path)
 
 
 # --- what the graph holds --------------------------------------------------------
@@ -85,7 +85,7 @@ def test_lab_scan_becomes_host_service_and_edges(home):
     record(FIXTURE.read_bytes())
     g = graph.build("lab-001")
     assert [n["id"] for n in g["nodes"]] == ["vantage", f"host:{TARGET}", LAB]
-    evidence = run.store_evidence(FIXTURE.read_bytes())
+    evidence = run.store_evidence("lab-001", FIXTURE.read_bytes())
     assert g["nodes"][2] == {
         "id": LAB,
         "kind": "service",
@@ -114,7 +114,7 @@ def test_lab_scan_becomes_host_service_and_edges(home):
 def test_every_fact_cites_the_evidence_behind_it(home):
     record(FIXTURE.read_bytes())
     g = graph.build("lab-001")
-    evidence = run.store_evidence(FIXTURE.read_bytes())
+    evidence = run.store_evidence("lab-001", FIXTURE.read_bytes())
     for item in g["nodes"][1:] + g["edges"]:
         assert item["evidence"] == [evidence]
     assert len(g["sources"]) == 1
@@ -244,7 +244,7 @@ def test_a_changed_record_stops_the_build(home):
     path = record(nmap(port(80)))
     body = body_from(path)
     body["assets"][0]["port"] = 22
-    path.write_text(json.dumps(body))
+    sealed.write(path, json.dumps(body))
     with pytest.raises(graph.GraphError, match="does not match the hash in the audit chain"):
         graph.build("lab-001")
 
@@ -253,7 +253,7 @@ def test_a_record_the_chain_does_not_name_is_never_read(home):
     path = record(nmap(port(80)))
     planted = body_from(path)
     planted["assets"][0]["port"] = 4444
-    (path.parent / "20990101T000000000000Z-nmap-done.json").write_text(json.dumps(planted))
+    sealed.write(path.parent / "20990101T000000000000Z-nmap-done.json", json.dumps(planted))
     ports = [n["port"] for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
     assert ports == [80]
 
@@ -266,7 +266,7 @@ def test_a_missing_record_stops_the_build(home):
 
 def test_changed_or_missing_evidence_stops_the_build(home):
     path = record(nmap(port(80)))
-    evidence = run.knight_home() / "evidence" / body_from(path)["evidence_sha256"]
+    evidence = sealed.evidence_file("lab-001", body_from(path)["evidence_sha256"])
     evidence.write_bytes(b"swapped")
     with pytest.raises(graph.GraphError, match="no longer matches its hash"):
         graph.build("lab-001")
@@ -285,6 +285,7 @@ def test_a_broken_chain_stops_the_build(home):
 
 @pytest.mark.parametrize("name", ["../../evil.json", "/etc/passwd", "a/b.json", None])
 def test_a_chain_entry_cannot_name_a_file_outside_the_run_directory(home, name):
+    sealed.key("lab-001")
     audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": name, "record_sha256": "0" * 64})
     with pytest.raises(graph.GraphError, match="not a plain file name"):
         graph.build("lab-001")
@@ -292,6 +293,7 @@ def test_a_chain_entry_cannot_name_a_file_outside_the_run_directory(home, name):
 
 @pytest.mark.parametrize("run_id", ["..", ".", "../x", "a/b", None])
 def test_a_chain_entry_cannot_name_a_run_outside_the_runs_directory(home, run_id):
+    sealed.key("lab-001")
     audit.append("lab-001", "call", {"status": "done", "run_id": run_id, "record": "x.json", "record_sha256": "0" * 64})
     (run.knight_home() / "x.json").write_text("{}")
     with pytest.raises(graph.GraphError, match="cannot name a directory"):
@@ -300,15 +302,24 @@ def test_a_chain_entry_cannot_name_a_run_outside_the_runs_directory(home, run_id
 
 def test_a_record_from_another_engagement_is_refused(home):
     path = record(nmap(port(80)), engagement="other-002")
+    sealed.key("lab-001")
+    # Copied into this engagement's folder, it does not open with this engagement's key.
+    copy = records.run_dir("lab-001", "r1") / path.name
+    copy.parent.mkdir(parents=True)
+    copy.write_bytes(path.read_bytes())
     audit.append("lab-001", "call", audit.read("other-002")[-1]["data"])
-    assert path.exists()
+    with pytest.raises(graph.GraphError, match="not sealed for this engagement"):
+        graph.build("lab-001")
+    # Sealed again under this engagement's key, it still names the other engagement.
+    sealed.write(copy, sealed.raw(path))
+    audit.append("lab-001", "call", dict(audit.read("other-002")[-1]["data"]))
     with pytest.raises(graph.GraphError, match="another engagement or run"):
         graph.build("lab-001")
 
 
 def test_a_record_from_another_run_is_refused(home):
     path = record(nmap(port(80)), run_id="r1")
-    copy = run.knight_home() / "runs" / "r2" / path.name
+    copy = records.run_dir("lab-001", "r2") / path.name
     copy.parent.mkdir(mode=0o700)
     copy.write_bytes(path.read_bytes())
     audit.append("lab-001", "call", dict(audit.read("lab-001")[-1]["data"], run_id="r2"))
@@ -345,9 +356,8 @@ def test_only_done_call_entries_count(home):
     body = body_from(record(nmap(port(80))))
     body["assets"][0]["port"] = 4444
     plant(body, name="failed.json", status="failed")
-    path = run.knight_home() / "runs" / "r1" / "spend.json"
-    path.write_text(json.dumps(body))
-    look_alike = dict(audit.read("lab-001")[-1]["data"], status="done", record="spend.json", record_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    sealed.write(records.run_dir("lab-001", "r1") / "spend.json", json.dumps(body))
+    look_alike = dict(audit.read("lab-001")[-1]["data"], status="done", record="spend.json", record_sha256=hashlib.sha256(json.dumps(body).encode()).hexdigest())
     audit.append("lab-001", "approval_spent", look_alike)
     ports = [n["port"] for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
     assert ports == [80]
@@ -382,9 +392,8 @@ def test_a_malformed_record_is_refused_and_never_crashes(home, mutate, message):
 
 def test_a_deeply_nested_record_is_refused(home):
     body = body_from(record(nmap(port(80))))
-    path = run.knight_home() / "runs" / "r1" / "deep.json"
     raw = json.dumps(body)[:-1].encode() + b', "x": ' + b"[" * 100000 + b"]" * 100000 + b"}"
-    path.write_bytes(raw)
+    sealed.write(records.run_dir("lab-001", "r1") / "deep.json", raw)
     audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "deep.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
     with pytest.raises(graph.GraphError, match="not a JSON document"):
         graph.build("lab-001")
@@ -398,10 +407,8 @@ def test_a_chain_that_is_not_text_is_refused(home):
 
 
 def test_a_record_that_is_not_json_is_refused(home):
-    path = run.knight_home() / "runs" / "r1" / "junk.json"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"\xff\xfe not json")
-    audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "junk.json", "record_sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+    sealed.write(records.run_dir("lab-001", "r1") / "junk.json", b"\xff\xfe not json")
+    audit.append("lab-001", "call", {"status": "done", "run_id": "r1", "record": "junk.json", "record_sha256": hashlib.sha256(b"\xff\xfe not json").hexdigest()})
     with pytest.raises(graph.GraphError, match="not a JSON document"):
         graph.build("lab-001")
 
@@ -449,7 +456,7 @@ def test_cli_escapes_control_characters_that_reach_an_attribute(home, capsys):
 
 def test_cli_refuses_a_tampered_graph(home, capsys):
     path = record(nmap(port(80)))
-    path.write_text(path.read_text().replace("80", "81"))
+    sealed.write(path, sealed.text(path).replace("80", "81"))
     assert cli.main(["graph", "lab-001"]) == 2
     assert "refuse:" in capsys.readouterr().err
 
@@ -484,10 +491,11 @@ def test_a_real_lab_scan_builds_a_graph(tmp_path, monkeypatch):
 
 def test_a_finished_crawl_with_whole_number_inputs_counts_as_done(home):
     # The crawl profile types its port and page budget as whole numbers; a finished crawl once stopped every later plan.
+    sealed.key("lab-001")
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}, "resolved_address": "172.18.0.2"}
     result = run.Result(status="done", call=call)
     data = b'{"kind": "page", "path": "/", "status": 200}\n{"kind": "summary", "pages": 1}\n'
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.pages = [{"target": TARGET, **p} for p in parse.scrapling_crawl_v1(data)]
     run.write_record(result, {})
     g = graph.build("lab-001")
@@ -553,6 +561,7 @@ def test_lane_and_tool_must_be_plain_lower_case_names(home, field, value):
 
 
 def test_two_profiles_on_one_target_are_two_done_jobs(home):
+    sealed.key("lab-001")
     for profile_name in ("top100", "top1000"):
         run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": profile_name}}), {})
     assert sorted(j["inputs"]["port_profile"] for j in graph.build("lab-001")["done"]) == ["top100", "top1000"]
@@ -560,6 +569,7 @@ def test_two_profiles_on_one_target_are_two_done_jobs(home):
 
 def test_done_jobs_sort_by_target_whatever_the_chain_order(home, tmp_path, monkeypatch):
     def finish(target):
+        sealed.key("lab-001")
         run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": target}), {})
 
     finish("b.lab.test")
@@ -576,10 +586,11 @@ def test_build_upto_stops_at_a_chain_entry(home):
     record(nmap(port(80)))
     record(nmap(port(443)), run_id="r2")
     whole = graph.build("lab-001")
-    first = graph.build("lab-001", upto=0)
+    # Entry 0 is the engagement's evidence key; the calls are 1 and 2.
+    first = graph.build("lab-001", upto=1)
     assert [n["port"] for n in first["nodes"] if n["kind"] == "service"] == [80]
-    assert first["chain_head"]["seq"] == 0 and whole["chain_head"]["seq"] == 1
-    for bad in (2, -1, True, "0"):
+    assert first["chain_head"]["seq"] == 1 and whole["chain_head"]["seq"] == 2
+    for bad in (3, -1, True, "0"):
         with pytest.raises(graph.GraphError, match="has no entry"):
             graph.build("lab-001", upto=bad)
 
@@ -588,8 +599,8 @@ def test_chain_head_is_the_last_entry_counted(home):
     record(nmap(port(80)))
     record(nmap(port(443)), run_id="r2")
     lines = [json.loads(line) for line in audit.chain_path("lab-001").read_text().splitlines()]
-    assert graph.build("lab-001")["chain_head"] == {"seq": 1, "hash": lines[1]["hash"]}
-    assert graph.build("lab-001", upto=0)["chain_head"] == {"seq": 0, "hash": lines[0]["hash"]}
+    assert graph.build("lab-001")["chain_head"] == {"seq": 2, "hash": lines[2]["hash"]}
+    assert graph.build("lab-001", upto=1)["chain_head"] == {"seq": 1, "hash": lines[1]["hash"]}
 
 
 def test_a_sweep_after_a_service_scan_keeps_what_nmap_identified(home):
@@ -597,7 +608,7 @@ def test_a_sweep_after_a_service_scan_keeps_what_nmap_identified(home):
     data = b'{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}\n'
     call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "naabu", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "top1000"}}
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": TARGET, **a} for a in parse.parse("naabu_json_v1", data)]
     run.write_record(result, {})
     (service,) = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]
@@ -607,10 +618,11 @@ def test_a_sweep_after_a_service_scan_keeps_what_nmap_identified(home):
 
 
 def test_a_done_listed_nmap_job_keeps_its_port_list(home):
+    sealed.key("lab-001")
     data = b'{"ip":"172.18.0.2","port":3000,"protocol":"tcp"}\n'
     call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "nmap", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "listed", "ports": [3000, 8080]}}
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = []
     run.write_record(result, {})
     assert graph.build("lab-001")["done"][0]["inputs"] == {"port_profile": "listed", "ports": [3000, 8080]}
@@ -622,7 +634,7 @@ def test_a_port_that_changed_state_keeps_nothing_said_about_the_old_state(home):
     data = b'{"ip":"172.18.0.2","port":8080,"protocol":"tcp"}\n'
     call = {"engagement": "lab-001", "run_id": "r2", "lane": "scout", "tool": "naabu", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"port_profile": "top1000"}}
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": TARGET, **a} for a in parse.parse("naabu_json_v1", data)]
     run.write_record(result, {})
     (service,) = [n for n in graph.build("lab-001")["nodes"] if n["kind"] == "service"]

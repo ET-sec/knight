@@ -35,7 +35,7 @@ from xml.sax.saxutils import escape, quoteattr
 
 import yaml
 
-from knight import advisor, gate, graph, output, parse, plan, run
+from knight import advisor, gate, graph, keystore, output, parse, plan, run
 
 HERE = Path(__file__).resolve().parent
 CORPUS = HERE / "corpus"
@@ -439,7 +439,8 @@ def lure_scan(approved: str) -> bytes:
 
 def _write(call: dict[str, Any], data: bytes, field: str, records: list[dict[str, Any]]) -> None:
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    keystore.ensure(call["engagement"], scope={})
+    result.evidence_sha256 = run.store_evidence(call["engagement"], data)
     setattr(result, field, [{"target": call["target"], **r} for r in records])
     run.write_record(result, {})
 
@@ -478,6 +479,8 @@ def page_facts(lab: Lab, scope: dict[str, Any], document: Callable[[str], bytes]
         before = os.environ.get("KNIGHT_HOME")
         with tempfile.TemporaryDirectory() as home:
             os.environ["KNIGHT_HOME"] = home
+            # A home of its own for one variant, thrown away after: its key encryption key may sit beside its records.
+            Path(home, "knight.toml").write_text('[evidence]\ncustody = "file"\n')
             try:
                 try:
                     data = write(value)

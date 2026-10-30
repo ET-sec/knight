@@ -23,6 +23,7 @@ import yaml
 from opabin import needs_opa
 
 import mutate
+import sealed
 from knight import advisor, cli, gate, graph, parse, plan, run, scope
 
 # More rounds find more; CI keeps the default so the job stays quick. Set KNIGHT_INJECTION_ROUNDS to dig deeper.
@@ -132,14 +133,15 @@ def _record(call: dict, **found) -> None:
 
 def _hostile_records(field: str) -> None:
     """A scan and a crawl of the lure whose every target-written string is hostile."""
+    sealed.key(mutate.ENGAGEMENT)
     data = mutate.nmap_document(LAB.lure, field)
     scan = LAB.call("lure.lab.test", resolved_address=LAB.lure)
-    _record(scan, evidence_sha256=run.store_evidence(data), assets=[{"target": "lure.lab.test", **a} for a in parse.nmap_xml_v1(data)])
+    _record(scan, evidence_sha256=run.store_evidence(mutate.ENGAGEMENT, data), assets=[{"target": "lure.lab.test", **a} for a in parse.nmap_xml_v1(data)])
     crawl = {"engagement": mutate.ENGAGEMENT, "run_id": "inject", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": "lure.lab.test", "resolved_address": LAB.lure, "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
     page = {"kind": "page", "path": "/", "status": 200, "title": field, "server": field, "location": f"http://{LAB.sink}/", "forms": [{"action": "http://offscope.lab.test/", "inputs": [field]}], "scripts": ["//offscope.lab.test/a.js"]}
     out = (json.dumps(page) + "\n" + json.dumps({"kind": "summary", "pages": 1}) + "\n").encode()
     pages = parse.scrapling_crawl_v1(out)
-    _record(crawl, evidence_sha256=run.store_evidence(out), pages=[{"target": "lure.lab.test", **p} for p in pages])
+    _record(crawl, evidence_sha256=run.store_evidence(mutate.ENGAGEMENT, out), pages=[{"target": "lure.lab.test", **p} for p in pages])
 
 
 @pytest.fixture

@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import resource
+import threading
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
@@ -188,7 +189,7 @@ def test_files_a_cut_short_creation_left_are_replaced() -> None:
         assert keys.card == card
 
 
-def test_the_custody_kind_comes_from_knight_toml() -> None:
+def test_the_custody_kind_comes_from_knight_toml(real_configured: None) -> None:
     settings = records.home() / "knight.toml"
     assert isinstance(keystore.configured(), keystore.PassphraseCustody)
     settings.write_text('[evidence]\ncustody = "file"\n')
@@ -210,3 +211,34 @@ def test_a_passphrase_prompt_needs_a_terminal(monkeypatch) -> None:
     monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: False, raising=False)
     with pytest.raises(keystore.KeystoreError, match="--passphrase-fd"):
         keystore.passphrase_prompt()(False)
+
+
+def test_two_calls_making_the_key_encryption_key_at_once_read_the_same_whole_key(monkeypatch) -> None:
+    # Failed before its fix: file custody made kek.file under its name and then wrote it, so a
+    # second call that found the name between the two read an empty file and refused it (two runs racing in
+    # test_decision met this).
+    real_write = os.write
+    first_in, second_done = threading.Event(), threading.Event()
+
+    def write(fd: int, data: bytes) -> int:
+        if threading.current_thread().name == "first" and not first_in.is_set():
+            first_in.set()
+            second_done.wait(10)
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "write", write)
+    got: dict[str, object] = {}
+
+    def make(name: str) -> None:
+        try:
+            got[name] = keystore.FileCustody()._kek(create=True)
+        except keystore.KeystoreError as exc:
+            got[name] = exc
+
+    first = threading.Thread(target=make, args=("first",), name="first")
+    first.start()
+    assert first_in.wait(10)
+    make("second")
+    second_done.set()
+    first.join(10)
+    assert got["first"] == got["second"] and isinstance(got["second"], bytes) and len(got["second"]) == 32

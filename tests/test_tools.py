@@ -14,6 +14,7 @@ from opabin import needs_opa
 
 import dockerargv
 import livelab
+import sealed
 from knight import binding, cli, daemons, images, parse, profile, run, tools
 from test_run import FakeDocker, docker, home, only_docker, verified  # noqa: F401 - fixtures
 
@@ -327,7 +328,7 @@ def test_a_crawl_runs_on_the_built_image_and_records_pages(verified, home, docke
     # Name resolution went through the scout lane's list scan, which sends nothing to the target.
     assert any("-sL" in c for c in docker.calls)
     assert [p["path"] for p in result.pages] == ["/", "/ftp"] and result.assets is None
-    assert json.loads(result.record.read_text())["image"] == "knight-crawler:test"
+    assert sealed.body(result.record)["image"] == "knight-crawler:test"
     assert [p["path"] for p in run.pages("lab-001", "w1")] == ["/", "/ftp"]
 
 
@@ -347,7 +348,8 @@ def test_knight_pages_lists_what_a_run_found(verified, home, docker, monkeypatch
 def test_knight_pages_with_nothing_found(home, capsys):
     # A finished call the chain vouches for that kept no pages, such as a scan, lists none.
     call = dict(CRAWL, run_id="empty", lane="scout", tool="nmap", profile=None, inputs={"port_profile": "top100"})
-    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence(b"<nmaprun/>"), assets=[]), {})
+    sealed.key("lab-001")
+    run.write_record(run.Result("done", call, evidence_sha256=run.store_evidence("lab-001", b"<nmaprun/>"), assets=[]), {})
     assert cli.main(["pages", "lab-001", "empty"]) == 1
     assert "no pages recorded" in capsys.readouterr().out
 

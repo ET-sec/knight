@@ -31,6 +31,7 @@ from opabin import needs_opa
 import dockerinfo
 import fakebackend
 import gitrepo
+import sealed
 from knight import audit, cli, credential, daemons, dispatch, doctor, failure, gate, graph, osint, osint_parse, parse, paths, profile, reconcile, records, run, scope
 from knight.schema import check_scope
 
@@ -471,7 +472,7 @@ def test_crtsh_lookup_end_to_end(signed, box):
     record = osint.records("lab-001")[0]
     assert record["facts"][0]["provenance"]["queries"][0]["response_sha256"] == q[0]["response_sha256"]
     # Nothing a person wrote, and nothing hostile, reached the record, the chain or the evidence store.
-    stored = chain_text() + result.record.read_text() + "".join(p.read_text(errors="replace") for p in (run.knight_home() / "evidence").iterdir())
+    stored = chain_text() + sealed.text(result.record) + "".join(sealed.evidence_bytes("lab-001", e["evidence_sha256"]).decode(errors="replace") for e in entries(osint.FACTS))
     assert_clean(stored)
     # Raw replies are off unless the scope keeps them.
     assert not (osint.engagement_dir("lab-001") / "raw").exists()
@@ -647,7 +648,7 @@ def test_rdap_domain_goes_to_the_registry_the_bootstrap_names(signed, box):
     assert box.resolved == ["rdap.verisign.com"] and cmd[cmd.index("--url") + 1] == "https://rdap.verisign.com/com/v1/"
     reg = osint.summary("lab-001")["facts"][0]
     assert reg["candidate"] is False and reg["status"] == ["client delete prohibited", "client transfer prohibited"]
-    assert_clean(chain_text() + result.record.read_text())
+    assert_clean(chain_text() + sealed.text(result.record))
 
 
 @needs_opa
@@ -688,7 +689,7 @@ def test_mail_posture_asks_one_listed_resolver_with_the_listed_selectors(signed,
     assert len(entries(osint.QUERY)) == 6
     posture = osint.summary("lab-001")["facts"][0]
     assert posture["dkim"] == {"s1": "present", "old": "revoked"} and len(posture["provenance"]["queries"]) == 6
-    assert_clean(chain_text() + result.record.read_text())
+    assert_clean(chain_text() + sealed.text(result.record))
 
 
 @needs_opa
@@ -792,7 +793,7 @@ def test_list_reads_only_records_the_chain_vouches_for(signed, box):
     stray = result.record.parent / "20990101T000000000000Z-crtsh.json"
     stray.write_text(json.dumps({"facts": [{"kind": "name", "value": "planted.example.com", "candidate": True, "provenance": {"source": "crtsh"}}]}))
     assert "planted.example.com" not in json.dumps(osint.summary("lab-001"))
-    result.record.write_text(result.record.read_text().replace("mail.example.com", "evil.example.net"))
+    sealed.write(result.record, sealed.raw(result.record).replace(b"mail.example.com", b"evil.example.net"))
     with pytest.raises(osint.OsintError, match="does not match the hash"):
         osint.summary("lab-001")
 
@@ -802,8 +803,8 @@ def plant_osint(record, raw: bytes | None = None, name: str = "20990101T00000000
     raw = json.dumps(record).encode() if raw is None else raw
     folder = osint.engagement_dir("lab-001") / "records"
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / name).write_bytes(raw)
-    digest = run.store_evidence(raw)
+    (folder / name).write_bytes(sealed.blob("lab-001", records.FACTS, raw))
+    digest = run.store_evidence("lab-001", raw)
     audit.append("lab-001", osint.FACTS, {
         "run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "record": name,
         "record_sha256": digest, "evidence_sha256": digest, "facts": 0, "candidates": 0, "people": 0, **entry,
@@ -881,12 +882,12 @@ def test_osint_facts_at_a_head_ignore_later_records():
     plant_osint(later, name="20990102T000000000000Z-crtsh.json")
     # A broken record after the head is never read at the head.
     plant_osint(osint_record(), raw=b"\xff not json", name="20990103T000000000000Z-crtsh.json")
-    at = records.vouched_osint("lab-001", upto=head["seq"])
+    at = records.open("lab-001").vouched_osint(upto=head["seq"])
     assert [r["seq"] for r in at] == [head["seq"]] and at[0]["facts"][0]["value"] == "planted.example.com"
     with pytest.raises(records.RecordError, match="is not a JSON document"):
-        records.vouched_osint("lab-001")
+        records.open("lab-001").vouched_osint()
     with pytest.raises(records.RecordError, match="has no entry 9999"):
-        records.vouched_osint("lab-001", upto=9999)
+        records.open("lab-001").vouched_osint(upto=9999)
 
 
 @needs_opa
@@ -1754,7 +1755,7 @@ def test_what_an_osint_call_leaves_behind_is_unchanged(signed, box, idle_daemons
     assert [r.status for r in results] == ["done", "failed", "halted"]
     parity.check("osint", {
         "results": [{"status": r.status, "reasons": r.reasons, "queries": r.queries, "facts": r.facts, "candidates": r.candidates, "people": r.people, "stopped": r.stopped, "record": r.record.name if r.record else None} for r in results],
-        "record": results[0].record.read_text(),
+        "record": sealed.text(results[0].record),
         "docker": box.cmds,
         "guards": guards.events,
         "sleeps": box.sleeps,

@@ -2,8 +2,8 @@
 
 `build` reads the engagement's chain once through records.py (`counted`), up
 to the head the caller names or the current one, and every other reader it
-uses (`findings.collect`, `findings.lifecycle`, `records.vouched_records`,
-`records.vouched_osint`) stops at that same entry. A report is therefore
+uses (`findings.collect`, `findings.lifecycle`, `Reader.vouched_records`,
+`Reader.vouched_osint`) stops at that same entry. A report is therefore
 pinned at its head: later scans and verdicts change nothing in it, and the
 same head, scope, notes file, renderer, tool catalog risk classes and
 verifier criteria table give the same bytes. The last two come from the tree
@@ -342,11 +342,12 @@ def build(engagement: str, verified_scope: dict[str, Any], at: int | None, notes
         seq = head["seq"]
         found = findings.collect(engagement, seq)
         life = findings.lifecycle(engagement, seq)
-        read_at, vouched = records.vouched_records(engagement, seq)
+        reader = records.open(engagement)
+        read_at, vouched = reader.vouched_records(seq)
         calls = list(vouched)
-        failed_at, unfinished = records.vouched_records(engagement, seq, statuses=("failed",))
+        failed_at, unfinished = reader.vouched_records(seq, statuses=("failed",))
         failed = list(unfinished)
-        osint = records.vouched_osint(engagement, seq)
+        osint = reader.vouched_osint(seq)
     except records.RecordError as exc:
         raise ReportError(str(exc)) from exc
     if read_at != head or failed_at != head:
@@ -1705,21 +1706,22 @@ def _rehash(engagement: str, entry: dict[str, Any], seq: int, osint: list[str | 
     data: dict[str, Any] = entry["data"] if isinstance(entry.get("data"), dict) else {}
     name = data.get("record") if isinstance(data.get("record"), str) else f"of audit entry {entry['seq']}"
     try:
+        reader = records.open(engagement)
         if entry.get("kind") == records.OSINT_FACTS:
             if not osint:
                 try:
-                    osint += [r["seq"] for r in records.vouched_osint(engagement, seq)] or [-1]
+                    osint += [r["seq"] for r in reader.vouched_osint(seq)] or [-1]
                 except records.RecordError as exc:
                     osint.append(str(exc))
             if isinstance(osint[0], str):
                 return osint[0]
             return None if entry["seq"] in osint else f"the OSINT facts record it names is not one the chain vouches for at entry {seq}"
         if entry.get("kind") == "call" and data.get("record") is not None:
-            body = records.read_record(engagement, data)
+            body = reader.read_record(data)
             if body.get("evidence_sha256") is not None:
-                records.evidence_digest(body, str(name))
+                reader.evidence_digest(body, str(name))
         elif data.get("evidence_sha256") is not None:
-            records.evidence_digest(data, str(name))
+            reader.evidence_digest(data, str(name))
     except records.RecordError as exc:
         return str(exc)
     return None

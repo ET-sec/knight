@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 
 import pytest
+import sealed
 
 from knight import audit, authenticator, cli, decision, findings, parse, records, run, scope
 from knight.verify import web
@@ -41,7 +42,8 @@ VERDICT_KINDS = ("finding_replayed", "finding_dropped", "finding_replay_inconclu
 def scan(run_id="z1"):
     """A finished ZAP baseline of Juice Shop: its record written and its call entry appended, as the run loop does."""
     raw = ZAP_JUICE_SHOP.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
     run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
@@ -74,7 +76,8 @@ def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha2
     loc, sha256 = finding["location"], request_of(finding)["request_sha256"]
     said = reply_sha256 or sha256
     out = b"".join(json.dumps({**json.loads(line), "request_sha256": said}).encode() + b"\n" for line in (REPLIES / fixture).read_text().splitlines())
-    ev = run.store_evidence(out)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, out)
     named = {"finding": finding["id"], "tool": "zap", "profile": "baseline", "request_sha256": sha256, **replay_of}
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": "web", "tool": "replay", "profile": "request", "target": SCAN["target"],
             "inputs": {"finding": finding["id"], "scheme": loc["scheme"], "port": loc["port"], **(inputs or {})}, "resolved_address": APPROVED, "replay_of": named}
@@ -86,7 +89,7 @@ def replay(finding, fixture, run_id="v1", status="done", inputs=None, reply_sha2
 def verdict(kind, finding, rep, **change):
     """The verdict entry `knight verify` appends for a finding judged on a replay call's record."""
     data = rep["data"]
-    body = records.read_record(ENGAGEMENT, data)
+    body = records.open(ENGAGEMENT).read_record(data)
     got = web.judge(finding, body.get("responses") or [])
     entry = {
         "finding": finding["id"],
@@ -124,7 +127,7 @@ def test_a_replay_verdict_moves_a_candidate_to_verified_and_fills_reproduce(home
     assert r["chain_seq"] == rep["seq"] and r["run_id"] == "v1" and r["evidence_sha256"] == rep["data"]["evidence_sha256"]
     assert (r["lane"], r["tool"], r["profile"]) == ("web", "replay", "request")
     assert r["request"] == request_of(f) and r["request"]["url"] == "http://juice-shop.lab.test:3000/"
-    assert r["criteria"] == web.judge(f, records.read_record(ENGAGEMENT, rep["data"])["responses"]).criteria
+    assert r["criteria"] == web.judge(f, records.open(ENGAGEMENT).read_record(rep["data"])["responses"]).criteria
     assert got["verification"] == {"result": "reproduced", "by": VERIFIER, "time": v["time"], "chain_seq": v["seq"],
                                    "evidence_sha256": r["evidence_sha256"], "reason": v["data"]["reason"]}
     # Every other finding stays a candidate.
@@ -387,7 +390,8 @@ def test_request_resends_only_zap_baseline_work_and_takes_the_host_from_the_call
     raw = ZAP_JUICE_SHOP.read_bytes()
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     other = {**SCAN, "profile": "active", "resolved_address": APPROVED}
-    run.write_record(run.Result("done", other, evidence_sha256=run.store_evidence(raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("done", other, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
     f = csp_at_root()
     assert f["found_by"]["profile"] == "active"
     with pytest.raises(findings.FindingError) as got:
@@ -398,7 +402,8 @@ def test_request_resends_only_zap_baseline_work_and_takes_the_host_from_the_call
 def test_request_for_a_finding_on_the_approved_address_sends_that_address_as_host(home):
     raw = ZAP_JUICE_SHOP.read_bytes().replace(b"http://juice-shop.lab.test:3000", f"http://{APPROVED}:3000".encode())
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
-    run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(raw), alerts=alerts),
+    sealed.key(ENGAGEMENT)
+    run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=run.store_evidence(ENGAGEMENT, raw), alerts=alerts),
                      {"origin": {"scheme": "http", "port": 3000}})
     f = csp_at_root()
     assert f["location"]["host"] == APPROVED

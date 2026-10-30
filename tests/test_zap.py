@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 import pytest
+import sealed
 from opabin import needs_opa
 
 from knight import audit, cli, daemons, findings, gate, parse, parsers, profile, records, run
@@ -416,14 +417,14 @@ def test_a_baseline_runs_on_the_built_image_and_gives_candidate_findings(verifie
     assert "knight-zap:test" in tool_run and tool_run[tool_run.index("--entrypoint") + 1] == "/opt/knight/baseline.py"
     assert "size=512m" in " ".join(tool_run) and "--cap-drop" in tool_run
     assert len(result.alerts) == 15 and result.assets is None and result.pages is None
-    record = json.loads(result.record.read_text())
+    record = sealed.body(result.record)
     assert len(record["alerts"]) == 15
     found = findings.collect("lab-001")
     assert len(found) == 15
     for f in found:
         assert findings.problems(f) == [] and f["status"] == "candidate" and f["reproduce"] == {} and f["verification"] is None
         (src,) = f["sources"]
-        assert src["evidence_sha256"] == result.evidence_sha256 and src["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
+        assert src["evidence_sha256"] == result.evidence_sha256 and src["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
         assert f["target"] == "juice-shop.lab.test" and src["resolved_address"] == "172.18.0.2"
     csp = next(f for f in found if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038)
     assert csp["standards"] == {"cwe": 693, "owasp_top10_2021": [], "wasc": 15, "zap_plugin_id": 10038, "zap_alert_ref": "10038-1"}
@@ -486,19 +487,17 @@ def test_findings_read_only_what_the_chain_vouches_for(verified, home, docker, m
     result = scan_through_the_loop(verified, docker, monkeypatch)
     # A planted record the chain never named adds nothing.
     planted = result.record.parent / "29990101T000000000000Z-zap-done.json"
-    body = json.loads(result.record.read_text())
+    body = sealed.body(result.record)
     body["alerts"][0]["alert"] = "Planted"
-    planted.write_text(json.dumps(body))
+    sealed.write(planted, json.dumps(body))
     assert not any(f["title"] == "Planted" for f in findings.collect("lab-001"))
     # An edited record, or edited evidence, stops the listing.
-    original = result.record.read_bytes()
-    result.record.write_bytes(original.replace(b"Content Security Policy", b"Content Security Pol1cy"))
+    original = sealed.raw(result.record)
+    sealed.write(result.record, original.replace(b"Content Security Policy", b"Content Security Pol1cy"))
     with pytest.raises(findings.FindingError, match="does not match the hash in the audit chain"):
         findings.collect("lab-001")
-    result.record.write_bytes(original)
-    evidence = home / "evidence" / result.evidence_sha256
-    evidence.chmod(0o600)
-    evidence.write_bytes(b"{}")
+    sealed.write(result.record, original)
+    sealed.write_evidence("lab-001", result.evidence_sha256, b"{}")
     with pytest.raises(findings.FindingError, match="no longer matches its hash"):
         findings.collect("lab-001")
     assert cli.main(["findings", "lab-001"]) == 2
@@ -510,7 +509,7 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
     assert result.status == "done", result.reasons
     assert len(result.alerts) == 5
-    record = result.record.read_text()
+    record = sealed.text(result.record)
     found = findings.collect("lab-001")
     assert len(found) == 5
     assert cli.main(["findings", "lab-001", "--json"]) == 0
@@ -528,11 +527,11 @@ def test_a_zap_session_value_is_redacted(verified, home, docker, monkeypatch, ca
     cookie = next(f for f in found if f["standards"]["zap_plugin_id"] == 10010)
     assert re.fullmatch(r"Set-Cookie: JSESSIONID=\{loot:cookie:L-[0-9a-f]{12}\}; Path=/; HttpOnly", cookie["evidence_excerpt"])
     # The raw report is stored byte for byte, canaries included, and the chain entry still names its hash.
-    raw = (home / "evidence" / result.evidence_sha256).read_bytes()
+    raw = sealed.evidence_bytes("lab-001", result.evidence_sha256)
     assert raw == SESSION_VALUES.read_bytes() and all(c.encode() in raw for c in CANARIES)
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
-    assert entry["data"]["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
+    assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
     store = home / "loot" / "lab-001"
     assert sorted(p.name for p in store.iterdir() if p.name != "handle.key") == sorted(p.name for p in store.glob("L-*.json")) and len(list(store.glob("L-*.json"))) == 6
 
@@ -546,7 +545,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
     monkeypatch.setattr(loot, "scrub", lambda engagement, run_id, tool, records, fields: (records, 0))
     result = scan_through_the_loop(verified, docker, monkeypatch, body=SESSION_VALUES.read_bytes())
     assert result.status == "done", result.reasons
-    record = result.record.read_text()
+    record = sealed.text(result.record)
     assert all(c in record for c in CANARIES)
     monkeypatch.setattr(loot, "scrub", real)
     found = findings.collect("lab-001")
@@ -557,7 +556,7 @@ def test_findings_scrub_a_record_written_before_loot(verified, home, docker, mon
         assert canary not in json.dumps(found) and canary not in printed
     assert next(f for f in found if f["standards"]["zap_plugin_id"] == 3)["location"]["path"] == "/cart;jsessionid={loot:url_secret}?sid={loot:url_secret}"
     # The record on disk is what the chain vouches for and is left as written.
-    assert result.record.read_text() == record
+    assert sealed.text(result.record) == record
     assert len(list((home / "loot" / "lab-001").glob("L-*.json"))) == 6
 
 
@@ -567,7 +566,8 @@ def test_no_chain_no_findings(home):
 
 
 def test_an_alert_for_another_host_in_a_vouched_record_stops_the_listing(home):
-    ev = run.store_evidence(FIXTURE.read_bytes())
+    sealed.key("lab-001")
+    ev = run.store_evidence("lab-001", FIXTURE.read_bytes())
     alerts = parse.zap_json_v1(FIXTURE.read_bytes())
     alerts[0] = {**alerts[0], "host": "bank.example"}
     res = run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=[{"target": SCAN["target"], **a} for a in alerts])
@@ -763,7 +763,7 @@ def test_the_run_loop_pins_the_guard_to_the_one_port_and_leaves_scanners_the_add
     assert result.status == "done", result.reasons
     # A caller cannot pick the port: the harness reads it from the profile's typed input.
     assert docker.guard_ports == [3000] and result.call["egress_port"] == 3000
-    record = json.loads(result.record.read_text())
+    record = sealed.body(result.record)
     assert record["egress"]["port"] == 3000 and record["origin"] == {"scheme": "http", "port": 3000}
     from test_run import NMAP_XML
 
@@ -801,12 +801,13 @@ def test_a_report_with_alerts_for_another_port_is_not_used(verified, home, docke
     result = scan_through_the_loop(verified, docker, monkeypatch, body=OTHER_PORT.read_bytes())
     assert result.status == "failed" and "http://juice-shop.lab.test:8001" in result.reasons[0] and result.alerts is None
     # The target's doing, as the graph counts failures (run.FAILURES).
-    assert json.loads(result.record.read_text())["failure"] == "parser"
+    assert sealed.body(result.record)["failure"] == "parser"
     assert findings.collect("lab-001") == []
 
 
 def test_alerts_for_another_port_in_a_vouched_record_stop_the_listing(home):
-    ev = run.store_evidence(OTHER_PORT.read_bytes())
+    sealed.key("lab-001")
+    ev = run.store_evidence("lab-001", OTHER_PORT.read_bytes())
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(OTHER_PORT.read_bytes())]
     run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
     with pytest.raises(findings.FindingError, match="http://juice-shop.lab.test:8001, not the scheme and port the call used"):
@@ -814,7 +815,8 @@ def test_alerts_for_another_port_in_a_vouched_record_stop_the_listing(home):
 
 
 def test_a_record_without_its_origin_stops_the_listing(home):
-    ev = run.store_evidence(FIXTURE.read_bytes())
+    sealed.key("lab-001")
+    ev = run.store_evidence("lab-001", FIXTURE.read_bytes())
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(FIXTURE.read_bytes())]
     run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {})
     with pytest.raises(findings.FindingError, match="does not say which scheme and port"):
@@ -822,7 +824,8 @@ def test_a_record_without_its_origin_stops_the_listing(home):
 
 
 def test_a_record_whose_origin_disagrees_with_its_call_stops_the_listing(home):
-    ev = run.store_evidence(FIXTURE.read_bytes())
+    sealed.key("lab-001")
+    ev = run.store_evidence("lab-001", FIXTURE.read_bytes())
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(FIXTURE.read_bytes())]
     run.write_record(run.Result("done", {**SCAN, "resolved_address": "172.18.0.2"}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 8001}})
     with pytest.raises(findings.FindingError, match="says the call used port 8001, but the call asked for 3000"):
@@ -849,14 +852,15 @@ def test_the_replay_must_come_from_a_second_tool():
 
 
 def test_a_finding_merged_past_the_schema_stops_the_listing(home, monkeypatch):
-    ev = run.store_evidence(FIXTURE.read_bytes())
+    sealed.key("lab-001")
+    ev = run.store_evidence("lab-001", FIXTURE.read_bytes())
     (alert,) = [a for a in parse.zap_json_v1(FIXTURE.read_bytes()) if a["path"] == "/" and a["plugin_id"] == 10038]
     body = {"call": {**SCAN, "resolved_address": "172.18.0.2"}, "alerts": [{"target": SCAN["target"], **alert}], "evidence_sha256": ev, "origin": {"scheme": "http", "port": 3000}}
     seen = [({"seq": n}, {"record": f"r{n}.json", "run_id": "z1", "record_sha256": f"{n:064x}"}, body) for n in range(1001)]
-    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: (None, iter(seen)))
+    monkeypatch.setattr(records.Reader, "vouched_records", lambda self, upto=None: (None, iter(seen)))
     with pytest.raises(findings.FindingError, match="breaks the schema: finding.sources: holds 1001 items, at most 1000 allowed"):
         findings.collect("lab-001")
-    monkeypatch.setattr(records, "vouched_records", lambda engagement, upto=None: (None, iter(seen[:1000])))
+    monkeypatch.setattr(records.Reader, "vouched_records", lambda self, upto=None: (None, iter(seen[:1000])))
     (f,) = findings.collect("lab-001")
     assert len(f["sources"]) == 1000
 
@@ -892,9 +896,9 @@ def test_records_report_a_bad_evidence_hash_plainly(home):
     from knight import records
 
     with pytest.raises(records.RecordError, match="record r.json has a bad evidence hash"):
-        records.evidence_digest({"evidence_sha256": "../../etc/passwd"}, "r.json")
+        records.open("lab-001").evidence_digest({"evidence_sha256": "../../etc/passwd"}, "r.json")
     with pytest.raises(records.RecordError, match="no audit chain"):
-        records.vouched_records("nothing-here")
+        records.open("nothing-here").vouched_records()
     assert records.canonical_target("Juice-Shop.Lab.Test.") == "juice-shop.lab.test" and records.canonical_target("::ffff:172.18.0.2") == "172.18.0.2"
     with pytest.raises(records.RecordError, match="not ASCII"):
         records.canonical_target("bücher.example")
@@ -902,7 +906,7 @@ def test_records_report_a_bad_evidence_hash_plainly(home):
 
 def test_findings_read_records_only_through_the_records_module():
     text = (ROOT / "src" / "knight" / "findings.py").read_text()
-    assert "graph" not in text and "records.vouched_records" in text and "records.evidence_digest" in text
+    assert "graph" not in text and "records.open(" in text and "reader.vouched_records(" in text and "reader.evidence_digest(" in text
 
 
 def test_every_format_character_is_stripped_and_escaped():
@@ -925,13 +929,13 @@ def test_the_records_reader_gives_the_chain_head_from_the_same_read(verified, ho
     from knight import graph, records
 
     scan_through_the_loop(verified, docker, monkeypatch)
-    head, vouched = records.vouched_records("lab-001")
+    head, vouched = records.open("lab-001").vouched_records()
     rows = list(vouched)
     assert head == graph.build("lab-001")["chain_head"] and head["seq"] == rows[-1][0]["seq"]
-    first, _ = records.vouched_records("lab-001", upto=0)
+    first, _ = records.open("lab-001").vouched_records(upto=0)
     assert first["seq"] == 0
     with pytest.raises(records.RecordError, match="has no entry"):
-        records.vouched_records("lab-001", upto=head["seq"] + 1)
+        records.open("lab-001").vouched_records(upto=head["seq"] + 1)
 
 
 def test_programs_anywhere_outside_the_allow_list_are_found(tmp_path):
@@ -962,15 +966,15 @@ def test_the_records_reader_counts_done_calls_as_the_graph_does(verified, home, 
     failed_scan = scan_through_the_loop(verified, docker, monkeypatch, body=b"not json", run_id="z9")
     assert crawl.status == failed_scan.status == "failed"
     g = graph.build("lab-001")
-    _, done = records.vouched_records("lab-001")
+    _, done = records.open("lab-001").vouched_records()
     done = list(done)
     assert [d["status"] for _, d, _ in done] == ["done"] and len(g["done"]) == len(done)
     assert {(j["lane"], j["tool"]) for j in g["done"]} == {(b["call"]["lane"], b["call"]["tool"]) for _, _, b in done}
-    head, every = records.vouched_records("lab-001", statuses=("done", "failed"))
+    head, every = records.open("lab-001").vouched_records(statuses=("done", "failed"))
     failures = {b["call"]["tool"]: b["failure"] for _, d, b in every if d["status"] == "failed"}
     assert failures == {"scrapling": "parser", "zap": "parser"} and head == g["chain_head"]
     # The graph counts each failed web job against its origin, by job; findings ignore both failures.
     assert [(f["tool"], f["failures"]) for f in g["failed"]] == [("scrapling", 1), ("zap", 1)]
     assert len(findings.collect("lab-001")) == 15
     with pytest.raises(records.RecordError, match="statuses must name"):
-        records.vouched_records("lab-001", statuses=("refused",))
+        records.open("lab-001").vouched_records(statuses=("refused",))

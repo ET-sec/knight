@@ -11,9 +11,12 @@ import hashlib
 import json
 from pathlib import Path
 
+import fakebackend
 import pytest
+import sealed
+from opabin import needs_opa
 
-from knight import audit, cli, graph, osint, parse, records, run
+from knight import audit, cli, evidence, findings, graph, keystore, osint, parse, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGAGEMENT = "agent-0123456789ab"
@@ -22,14 +25,14 @@ NMAP = (b'<?xml version="1.0"?><nmaprun start="1"><host><status state="up"/><add
 
 
 def spy(monkeypatch, name: str) -> list:
-    """Record every call to records.<name>, then call the real function."""
-    real, seen = getattr(records, name, None), []
+    """Record every call to records.Reader.<name> as (engagement, *args), then call the real method."""
+    real, seen = getattr(records.Reader, name, None), []
 
-    def wrapped(*args, **kwargs):
-        seen.append(args)
-        return real(*args, **kwargs)
+    def wrapped(self, *args, **kwargs):
+        seen.append((self.engagement, *args))
+        return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(records, name, wrapped, raising=False)
+    monkeypatch.setattr(records.Reader, name, wrapped, raising=False)
     return seen
 
 
@@ -45,13 +48,14 @@ def test_records_imports_no_runner():
 
 
 def test_the_graph_reads_every_record_through_records_py(monkeypatch):
+    sealed.key(ENGAGEMENT)
     names = []
     for status in ("done", "done", "failed"):
         call = {"engagement": ENGAGEMENT, "run_id": "r1", "lane": "scout", "tool": "nmap", "profile": "service-scan",
                 "target": "host.example.com", "resolved_address": "192.0.2.10"}
         result = run.Result(status=status, call=call)
         if status == "done" and not names:
-            result.evidence_sha256 = run.store_evidence(NMAP)
+            result.evidence_sha256 = run.store_evidence(ENGAGEMENT, NMAP)
             result.assets = [{"target": "host.example.com", **a} for a in parse.parse("nmap_xml_v1", NMAP)]
         names.append(run.write_record(result, {}).name)
     read, checked = spy(monkeypatch, "read_record"), spy(monkeypatch, "evidence_digest")
@@ -59,15 +63,14 @@ def test_the_graph_reads_every_record_through_records_py(monkeypatch):
     assert [n["id"] for n in built["nodes"] if n["kind"] == "service"] == ["service:host.example.com@192.0.2.10:80/tcp"]
     # Both finished calls are read through records.py, and the one with assets has its evidence checked there.
     assert sorted(data["record"] for _engagement, data in read) == sorted(names[:2])
-    assert [name for _body, name in checked] == [names[0]]
+    assert [name for _engagement, _body, name in checked] == [names[0]]
 
 
 def test_knight_osint_list_reads_through_records_py(monkeypatch, capsys):
     raw = json.dumps({"engagement": ENGAGEMENT, "run_id": "r1", "source": "crtsh", "facts": [], "people": {}}).encode()
-    folder = osint.engagement_dir(ENGAGEMENT) / "records"
-    folder.mkdir(parents=True)
-    (folder / "20990101T000000000000Z-crtsh.json").write_bytes(raw)
-    digest = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    records.write_osint_record(ENGAGEMENT, "20990101T000000000000Z-crtsh.json", raw)
+    digest = run.store_evidence(ENGAGEMENT, raw)
     audit.append(ENGAGEMENT, osint.FACTS, {"run_id": "r1", "source": "crtsh", "record": "20990101T000000000000Z-crtsh.json",
                                          "record_sha256": digest, "evidence_sha256": digest})
     seen = spy(monkeypatch, "vouched_osint")
@@ -81,13 +84,12 @@ def test_knight_osint_list_reads_through_records_py(monkeypatch, capsys):
 @pytest.mark.parametrize("body", [[{"call": {"target": "192.0.2.10"}}], "a string", 7, None])
 def test_a_record_that_is_a_json_list_is_refused_as_having_no_call(body):
     raw = json.dumps(body).encode()
-    folder = run.knight_home() / "runs" / "run-1"
-    folder.mkdir(parents=True)
-    (folder / "record.json").write_bytes(raw)
+    sealed.key(ENGAGEMENT)
+    records.write_run_record(ENGAGEMENT, "run-1", "record.json", raw)
     entry = {"record": "record.json", "run_id": "run-1", "record_sha256": hashlib.sha256(raw).hexdigest(),
              "target": "192.0.2.10"}
     with pytest.raises(records.RecordError, match=r"^record record\.json has no call with a target$"):
-        records.read_record("agent-0123456789ab", entry)
+        records.open(ENGAGEMENT).read_record(entry)
 
 
 def files_under(home: Path) -> set[Path]:
@@ -117,30 +119,174 @@ def test_keep_sealed_keeps_a_reply_under_raw_and_sealed_reads_it_back():
     assert records.sealed(ENGAGEMENT, digest) == b"first"
 
 
-def test_write_run_record_returns_the_sha256_of_the_file_it_wrote():
+def test_write_run_record_returns_the_sha256_of_the_plaintext_it_sealed():
     raw = b'{"call": {}}\n'
-    path, digest = records.write_run_record("r1", "20990101T000000000000Z-nmap-done.json", raw)
-    assert path == records.run_dir("r1") / "20990101T000000000000Z-nmap-done.json"
-    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    sealed.key(ENGAGEMENT)
+    path, digest = records.write_run_record(ENGAGEMENT, "r1", "20990101T000000000000Z-nmap-done.json", raw)
+    assert path == records.run_dir(ENGAGEMENT, "r1") / "20990101T000000000000Z-nmap-done.json"
+    assert digest == hashlib.sha256(raw).hexdigest()
+    assert raw not in path.read_bytes()
+    assert records.open(ENGAGEMENT)._open(path.read_bytes(), records.RUN, digest) == raw
 
 
-def test_write_osint_record_returns_the_sha256_of_the_file_it_wrote():
+def test_write_osint_record_returns_the_sha256_of_the_plaintext_it_sealed():
+    sealed.key(ENGAGEMENT)
     path, digest = records.write_osint_record(ENGAGEMENT, "20990101T000000000000Z-crtsh.json", b"{}")
     assert path == records.osint_dir(ENGAGEMENT) / "records" / "20990101T000000000000Z-crtsh.json"
-    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digest == hashlib.sha256(b"{}").hexdigest()
+    assert records.open(ENGAGEMENT)._open(path.read_bytes(), records.FACTS, digest) == b"{}"
 
 
 def test_the_path_helpers_name_folders_under_knight_home_and_refuse_ids_that_cannot_name_one():
-    home, digest = records.home(), hashlib.sha256(b"x").hexdigest()
-    assert records.evidence_path(digest) == home / "evidence" / digest
-    assert records.run_dir("r1") == home / "runs" / "r1"
-    assert records.osint_dir(ENGAGEMENT) == home / "osint" / ENGAGEMENT
+    home, digest, name_key = records.home(), hashlib.sha256(b"x").hexdigest(), bytes(32)
+    folder = home / "engagements" / f"{ENGAGEMENT}.noindex"
+    assert records.evidence_path(ENGAGEMENT, name_key, digest) == folder / "evidence" / evidence.name(name_key, records.EVIDENCE, digest)
+    assert records.run_dir(ENGAGEMENT, "r1") == folder / "runs" / "r1"
+    assert records.osint_dir(ENGAGEMENT) == folder / "osint"
     assert records.loot_dir(ENGAGEMENT) == home / "loot" / ENGAGEMENT
     with pytest.raises(records.RecordError, match="is not a SHA-256"):
-        records.evidence_path("../token.key")
+        records.evidence_path(ENGAGEMENT, name_key, "../token.key")
     with pytest.raises(records.RecordError, match="cannot name"):
-        records.run_dir("../r1")
+        records.run_dir(ENGAGEMENT, "../r1")
+    with pytest.raises(records.RecordError, match="cannot name"):
+        records.run_dir("../" + ENGAGEMENT, "r1")
     with pytest.raises(records.RecordError, match="cannot name"):
         records.osint_dir("../" + ENGAGEMENT)
     with pytest.raises(records.RecordError, match="cannot name"):
         records.loot_dir("../" + ENGAGEMENT)
+
+
+# --- Each engagement's evidence is sealed to its own key, and one reader opens it ---------------------
+# Each test below failed before its fix: evidence, run records and facts records were plaintext files in folders every
+# engagement shared, and the readers hashed what was on disk.
+
+CANARY = b"KNIGHTCANARY0b7c41e9"
+OTHER = "agent-ba9876543210"
+
+
+def everything_under(home: Path) -> list[tuple[Path, bytes]]:
+    return [(p, p.read_bytes()) for p in sorted(home.rglob("*")) if p.is_file()]
+
+
+@needs_opa
+def test_the_canary_never_lands_in_plaintext(tmp_path, monkeypatch):
+    lab = tmp_path / "lab.yaml"
+    lab.write_bytes((ROOT / "examples" / "scope" / "lab.yaml").read_bytes())
+    private, public = tmp_path / "op.key", tmp_path / "op.pub"
+    scope.generate_key(private, public)
+    scope.sign(lab, private)
+    verified = scope.verify(lab, public)
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend(names={"juice-shop.lab.test": "172.18.0.2"}))
+    fake.answers["nmap.service_scan"] = lambda r: (
+        b'<nmaprun><host><address addr="172.18.0.2" addrtype="ipv4"/><ports><port protocol="tcp" portid="3000">'
+        b'<state state="open"/><service name="http" product="' + CANARY + b'"/></port></ports></host></nmaprun>')
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test",
+            "inputs": {"port_profile": "top100"}}
+    result = run.execute(call, verified, public)
+    assert result.status == "done", result.reasons
+    # No file under KNIGHT_HOME holds the canary, though the tool's output and the record that parsed it both do.
+    held = [str(p.relative_to(records.home())) for p, data in everything_under(records.home()) if CANARY in data]
+    assert held == []
+    assert CANARY in sealed.evidence_bytes("lab-001", result.evidence_sha256)
+    assert CANARY in sealed.raw(result.record)
+
+
+def test_two_engagements_with_one_output_keep_two_objects():
+    sealed.key(ENGAGEMENT)
+    sealed.key(OTHER)
+    assert run.store_evidence(ENGAGEMENT, NMAP) == run.store_evidence(OTHER, NMAP) == hashlib.sha256(NMAP).hexdigest()
+    # The same output again in one engagement is kept once.
+    run.store_evidence(ENGAGEMENT, NMAP)
+    objects = sorted(p for p in records.home().rglob("*") if p.is_file() and p.parent.name == "evidence")
+    assert [p.parent.parent.name for p in objects] == sorted([f"{ENGAGEMENT}.noindex", f"{OTHER}.noindex"])
+    # Each is sealed to its own engagement: neither holds the output, and the names differ, keyed per engagement.
+    assert all(NMAP not in p.read_bytes() for p in objects)
+    assert objects[0].name != objects[1].name
+    assert not (records.home() / "evidence").exists()
+    assert sealed.evidence_bytes(ENGAGEMENT, hashlib.sha256(NMAP).hexdigest()) == NMAP
+
+
+def test_run_records_live_under_their_engagement():
+    written = []
+    for engagement in (ENGAGEMENT, OTHER):
+        sealed.key(engagement)
+        call = {"engagement": engagement, "run_id": "r-1", "lane": "scout", "tool": "nmap", "target": "host.example.com"}
+        written.append(run.write_record(run.Result("refused", call, reasons=["a reason"]), {}))
+    assert [p.parent for p in written] == [records.engagement_dir(e) / "runs" / "r-1" for e in (ENGAGEMENT, OTHER)]
+    assert not (records.home() / "runs").exists()
+    assert all(b"a reason" not in p.read_bytes() for p in written)
+    assert [sealed.body(p)["reasons"] for p in written] == [["a reason"], ["a reason"]]
+
+
+def write_web_and_osint(engagement: str) -> dict[str, Path]:
+    """A finished scan, a finished crawl with a page, and an OSINT facts record, each with its chain entry."""
+    sealed.key(engagement)
+    scan = run.Result("done", {"engagement": engagement, "run_id": "r1", "lane": "scout", "tool": "nmap", "profile": "service-scan",
+                               "target": "host.example.com", "resolved_address": "192.0.2.10"})
+    scan.evidence_sha256 = run.store_evidence(engagement, NMAP)
+    scan.assets = [{"target": "host.example.com", **a} for a in parse.parse("nmap_xml_v1", NMAP)]
+    page = {"target": "host.example.com", "path": "/", "status": 200, "url": "http://host.example.com:80/"}
+    crawl = run.Result("done", {"engagement": engagement, "run_id": "r1", "lane": "web", "tool": "katana", "profile": "crawl",
+                                "target": "host.example.com", "resolved_address": "192.0.2.10",
+                                "inputs": {"scheme": "http", "port": 80}})
+    crawl.evidence_sha256 = run.store_evidence(engagement, b"http://host.example.com:80/\n")
+    crawl.pages = [page]
+    facts = json.dumps({"engagement": engagement, "run_id": "r1", "source": "crtsh", "facts": [], "people": {}}).encode()
+    path, digest = records.write_osint_record(engagement, "20990101T000000000000Z-crtsh.json", facts)
+    run.store_evidence(engagement, facts)
+    audit.append(engagement, osint.FACTS, {"run_id": "r1", "source": "crtsh", "record": path.name, "record_sha256": digest,
+                                           "evidence_sha256": digest})
+    return {"scan": run.write_record(scan, {}), "crawl": run.write_record(crawl, {}), "facts": path}
+
+
+def test_every_reader_decrypts_then_checks_the_plaintext_hash():
+    written = write_web_and_osint(ENGAGEMENT)
+    # Nothing on disk is plaintext JSON, and every reader still reads it.
+    assert all(not p.read_bytes().startswith(b"{") for p in written.values())
+    built = graph.build(ENGAGEMENT)
+    assert "service:host.example.com@192.0.2.10:80/tcp" in {n["id"] for n in built["nodes"]}
+    assert findings.collect(ENGAGEMENT) == []
+    assert [p["path"] for p in run.pages(ENGAGEMENT, "r1")] == ["/"]
+    assert [a["port"] for a in run.assets(ENGAGEMENT, "r1")] == [80]
+    assert [r["source"] for r in osint.records(ENGAGEMENT)] == ["crtsh"]
+    # A record that opens under the engagement's key but holds other bytes than the chain hashed is refused by each.
+    body = sealed.body(written["scan"])
+    body["call"]["target"] = "other.example.com"
+    sealed.write(written["scan"], json.dumps(body))
+    for read in (lambda: graph.build(ENGAGEMENT), lambda: findings.collect(ENGAGEMENT), lambda: run.pages(ENGAGEMENT, "r1"),
+                 lambda: run.assets(ENGAGEMENT, "r1")):
+        with pytest.raises(Exception, match="does not match the hash in the audit chain; it was changed after the call"):
+            read()
+    sealed.write(written["facts"], b"{}")
+    with pytest.raises(osint.OsintError, match="does not match the hash audit entry"):
+        osint.records(ENGAGEMENT)
+
+
+def test_a_reader_without_the_key_refuses_cleanly():
+    write_web_and_osint(ENGAGEMENT)
+    records.forget()
+    keystore.FileCustody.path().unlink()
+    for read in (lambda: graph.build(ENGAGEMENT), lambda: findings.collect(ENGAGEMENT), lambda: run.assets(ENGAGEMENT, "r1"),
+                 lambda: osint.records(ENGAGEMENT)):
+        with pytest.raises(Exception, match=f"^the evidence key for {ENGAGEMENT} is unavailable: .*no key encryption key"):
+            read()
+    # The chain alone still reads, and a reader that opens nothing needs no key.
+    assert records.counted(ENGAGEMENT)[0] is not None
+    with pytest.raises(records.RecordError, match=f"the evidence key for {ENGAGEMENT} is unavailable"):
+        records.open(ENGAGEMENT).evidence_digest({"evidence_sha256": hashlib.sha256(NMAP).hexdigest()}, "r.json")
+
+
+def test_an_unmigrated_engagement_is_refused_with_the_migrate_command():
+    # A chain written before sealing: a call entry naming a plaintext record, and no evidence key.
+    raw = json.dumps({"call": {"engagement": ENGAGEMENT, "run_id": "r1", "target": "host.example.com"}, "evidence_sha256": None}).encode()
+    folder = records.home() / "runs" / "r1"
+    folder.mkdir(parents=True)
+    (folder / "old.json").write_bytes(raw)
+    audit.append(ENGAGEMENT, "call", {"status": "done", "run_id": "r1", "target": "host.example.com", "evidence_sha256": None,
+                                      "record": "old.json", "record_sha256": hashlib.sha256(raw).hexdigest()})
+    with pytest.raises(graph.GraphError, match=f"knight evidence migrate {ENGAGEMENT}"):
+        graph.build(ENGAGEMENT)
+    # Nor does a run make a key beside it: its writers would seal to a key the old records never had.
+    with pytest.raises(keystore.KeystoreError, match=f"knight evidence migrate {ENGAGEMENT}"):
+        keystore.ensure(ENGAGEMENT, scope={})
+    assert not records.engagement_dir(ENGAGEMENT).exists()

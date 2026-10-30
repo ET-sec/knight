@@ -30,6 +30,7 @@ from opabin import needs_opa
 
 import fakebackend
 import fakedns as f
+import sealed
 # tests/test_decision.py reads World, R1 and R2 from here too.
 from fakedns import R1, R2, World
 from knight import addresses, audit, authorize, cli, credential, daemons, doh, gate, run, scope
@@ -2182,7 +2183,10 @@ def lab(tmp_path, monkeypatch):
     on_the_clock(monkeypatch, lambda: f.NOW)
     sc = lab_letter()
     path, pub = write_scope(tmp_path, sc)
-    return scope.verify(path, pub), pub, sc
+    verified = scope.verify(path, pub)
+    # A letter mode scope refuses file custody, so its key is made under passphrase custody before the first run.
+    sealed.key("eng-1", verified)
+    return verified, pub, sc
 
 
 CALL = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test", "inputs": {"port_profile": "top100"}}

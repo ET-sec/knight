@@ -60,9 +60,12 @@ for one call, failing closed at every step:
 6. Write the facts as a record the audit chain vouches for. `knight osint
    list` reads only such records. Names and address ranges are candidates.
 
-Keys and raw replies live under `$KNIGHT_HOME/osint/<engagement>/`. The
-planned `knight engagement close` destroys them; until it exists, deleting
-that folder is the purge.
+Facts records are sealed to the engagement's key (records.py), and the
+lookup reads the writer card for it before its start (keystore.ensure); a
+lookup that cannot have one is refused `infra_fatal`. Keys and raw replies
+live under the engagement's folder, `records.osint_dir`. The planned
+`knight engagement close` destroys them; until it exists, deleting that
+folder is the purge.
 """
 
 from __future__ import annotations
@@ -90,7 +93,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, reconcile, run, tools
+from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, keystore, osint_parse, parse, paths, profile, reconcile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -875,6 +878,14 @@ def _execute(
     refused, _ = run.rootless_refusal(prof, ident, allow_rootful=False)
     if refused:
         return refuse([refused], cls=failure.POLICY)
+    # The facts record and the evidence are sealed to the engagement's key, so the writer card comes before the start;
+    # a lookup that cannot have one is refused infra_fatal, which renewal never counts (keystore.ensure).
+    try:
+        keystore.ensure(call["engagement"], scope=verified_scope)
+    except audit.LockTimeout as exc:
+        return refuse([str(exc)], "failed", cls=exc.failure_class)
+    except keystore.KeystoreError as exc:
+        return refuse([str(exc)], cls=failure.INFRA_FATAL)
 
     marks: dict[str, bool] = {}
 
@@ -1101,7 +1112,7 @@ def _keep_facts(call: dict[str, Any], scope: dict[str, Any], envs: list[dict[str
     }
     raw = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
     path, record_sha256 = record_store.write_osint_record(engagement, f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{call['tool']}.json", raw)
-    evidence = record_store.store_evidence(raw)
+    evidence = record_store.store_evidence(engagement, raw)
     candidates = sum(f["candidate"] for f in facts)
     audit.append(engagement, FACTS, {
         "run_id": call["run_id"], "source": call["tool"], "subject_kind": kind, "subject": call["subject"],
@@ -1127,9 +1138,9 @@ def _redirect_base(location: str | None) -> str | None:
 
 
 def records(engagement: str) -> list[dict[str, Any]]:
-    """Every facts record the audit chain vouches for, read and checked by records.vouched_osint."""
+    """Every facts record the audit chain vouches for, opened and checked by records.Reader.vouched_osint."""
     try:
-        return record_store.vouched_osint(engagement)
+        return record_store.open(engagement).vouched_osint()
     except record_store.RecordError as exc:
         raise OsintError(str(exc)) from exc
 

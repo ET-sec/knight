@@ -13,7 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from knight import graph, parse, profile, run
+import sealed
+from knight import graph, parse, profile, records, run
 
 from test_graph import FIXTURE, TARGET, body_from, home, nmap, plant, port, record  # noqa: F401  (home is a fixture)
 
@@ -34,12 +35,13 @@ def lines(*pages: dict) -> bytes:
 
 def crawl(data: bytes, scheme: str = "http", port: int | None = 3000, target: str = TARGET, run_id: str = "r1", resolved: str | None = ADDRESS, lane: str = "web"):
     """Write a finished crawl the way `knight run` does, with its audit chain entry."""
+    sealed.key("lab-001")
     inputs = {"scheme": scheme, "max_pages": 50} | ({"port": port} if port is not None else {})
     call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": "scrapling", "profile": "fetch", "target": target, "inputs": inputs}
     if resolved is not None:
         call["resolved_address"] = resolved
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.pages = [{"target": target, **p} for p in parse.scrapling_crawl_v1(data)]
     return run.write_record(result, {})
 
@@ -68,7 +70,7 @@ def test_a_crawl_becomes_a_web_app_with_its_pages(home):
     g = graph.build("lab-001")
     paths = ["/", "/ftp", "/login", "/rest/user/login?email=&next=%2F"]
     assert kinds(g) == [("vantage", "vantage"), ("host", f"host:{TARGET}"), ("web_app", APP)] + [("page", page_id(p)) for p in paths]
-    evidence = run.store_evidence(SHOP)
+    evidence = run.store_evidence("lab-001", SHOP)
     app = g["nodes"][2]
     assert app == {
         "id": APP, "kind": "web_app", "host": f"host:{TARGET}", "address": ADDRESS, "port": 3000, "scheme": "http", "pages_not_kept": 0,
@@ -85,7 +87,7 @@ def test_a_crawl_becomes_a_web_app_with_its_pages(home):
     edges = [(e["from"], e["kind"], e["to"]) for e in g["edges"]]
     assert edges[:2] == [(f"host:{TARGET}", "exposes", APP), ("vantage", "reaches", APP)]
     assert edges[2:] == [(APP, "contains", n["id"]) for n in g["nodes"][3:]]
-    assert g["sources"] == [hashlib.sha256(json.dumps(body_from(next((run.knight_home() / "runs" / "r1").glob("*.json"))), indent=2, sort_keys=True).encode() + b"\n").hexdigest()]
+    assert g["sources"] == [hashlib.sha256(json.dumps(body_from(next((records.run_dir("lab-001", "r1")).glob("*.json"))), indent=2, sort_keys=True).encode() + b"\n").hexdigest()]
 
 
 def test_a_scan_and_a_crawl_of_one_port_are_joined_by_a_serves_edge(home):
@@ -96,7 +98,7 @@ def test_a_scan_and_a_crawl_of_one_port_are_joined_by_a_serves_edge(home):
     serves = [e for e in g["edges"] if e["kind"] == "serves"]
     assert [(e["from"], e["to"]) for e in serves] == [(service, APP)]
     # Both observations stand behind the edge.
-    assert serves[0]["evidence"] == sorted({run.store_evidence(FIXTURE.read_bytes()), run.store_evidence(SHOP)})
+    assert serves[0]["evidence"] == sorted({run.store_evidence("lab-001", FIXTURE.read_bytes()), run.store_evidence("lab-001", SHOP)})
     host = next(n for n in g["nodes"] if n["kind"] == "host")
     assert host["addresses"] == [ADDRESS] and len(host["evidence"]) == 2
 
@@ -109,7 +111,7 @@ def test_a_crawl_of_another_port_is_not_joined_to_the_scanned_service(home):
 
 def test_a_crawl_with_no_inputs_is_the_profiles_default_origin(home):
     crawl(lines({"path": "/"}), port=None)
-    path = next((run.knight_home() / "runs" / "r1").glob("*.json"))
+    path = next((records.run_dir("lab-001", "r1")).glob("*.json"))
     body = body_from(path)
     body["call"]["inputs"] = {}
     plant(body, name="defaults.json")
@@ -134,7 +136,7 @@ def test_a_later_crawl_replaces_a_pages_fields_and_keeps_both_evidence_hashes(ho
     g = graph.build("lab-001")
     home_page = next(n for n in g["nodes"] if n["id"] == page_id("/"))
     assert home_page["title"] == "New"
-    assert home_page["evidence"] == sorted({run.store_evidence(first), run.store_evidence(second)})
+    assert home_page["evidence"] == sorted({run.store_evidence("lab-001", first), run.store_evidence("lab-001", second)})
     assert len([n for n in g["nodes"] if n["kind"] == "page"]) == 2
 
 
@@ -258,7 +260,7 @@ def test_a_crawl_record_that_breaks_the_parsers_shape_stops_the_build(home, muta
 
 def test_changed_crawl_evidence_stops_the_build(home):
     crawl(SHOP)
-    (run.knight_home() / "evidence" / run.store_evidence(SHOP)).write_bytes(b"changed")
+    sealed.evidence_file("lab-001", run.store_evidence("lab-001", SHOP)).write_bytes(b"changed")
     with pytest.raises(graph.GraphError, match="no longer matches its hash"):
         graph.build("lab-001")
 
@@ -266,11 +268,12 @@ def test_changed_crawl_evidence_stops_the_build(home):
 def test_a_planted_crawl_record_the_chain_does_not_name_is_never_read(home):
     body = body_from(crawl(SHOP))
     before = graph.build("lab-001")
-    (run.knight_home() / "runs" / "r1" / "planted.json").write_text(json.dumps(dict(body, pages=[dict(body["pages"][0], path="/planted")])))
+    sealed.write(records.run_dir("lab-001", "r1") / "planted.json", json.dumps(dict(body, pages=[dict(body["pages"][0], path="/planted")])))
     assert graph.build("lab-001") == before
 
 
 def test_a_failed_or_refused_crawl_adds_nothing(home):
+    sealed.key("lab-001")
     for status in ("failed", "refused"):
         result = run.Result(status=status, call={"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "inputs": {"scheme": "http", "port": 3000}})
         result.pages = [{"target": TARGET, "path": "/", "status": 200}]
@@ -313,6 +316,7 @@ def test_cli_prints_each_apps_pages_under_it(home, capsys):
 
 def failed_crawl(port: int = 3000, scheme: str = "http", target: str = TARGET, run_id: str = "rf", lane: str = "web", tool: str = "scrapling", failure: str | None = "tool_exit"):
     """Write a crawl that failed, as `knight run` writes one: no pages, the reason, and what kind of failure it was."""
+    sealed.key("lab-001")
     call = {"engagement": "lab-001", "run_id": run_id, "lane": lane, "tool": tool, "profile": "fetch", "target": target, "resolved_address": ADDRESS, "inputs": {"scheme": scheme, "port": port, "max_pages": 50}}
     result = run.Result(status="failed", call=call, reasons=["tool exited with 137 (killed: usually its memory limit, or output over the cap)"])
     return run.write_record(result, {} if failure is None else {"failure": failure})
@@ -340,7 +344,7 @@ def test_failed_calls_outside_the_web_lane_are_not_listed(home):
 
 def test_a_failed_crawl_record_the_chain_does_not_vouch_for_stops_the_build(home):
     path = failed_crawl()
-    path.write_text(path.read_text().replace("3000", "3001"))
+    sealed.write(path, sealed.text(path).replace("3000", "3001"))
     with pytest.raises(graph.GraphError, match="does not match the hash"):
         graph.build("lab-001")
 

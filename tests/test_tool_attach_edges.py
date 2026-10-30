@@ -11,7 +11,8 @@ import yaml
 from opabin import needs_opa
 
 import dockerargv
-from knight import approval, audit, binding, cli, daemons, images, parse, profile, run, tools
+import sealed
+from knight import approval, audit, binding, cli, daemons, images, parse, profile, run, tools, records
 from knight.gate import repo_root
 from test_binding import read_from
 from test_run import SCAN, FakeDocker, _approve, docker, exploit_profile, home, moved_after_the_gate, only_docker, verified  # noqa: F401 - fixtures
@@ -181,7 +182,8 @@ def test_tools_build_failure_is_a_refusal(monkeypatch, capsys):
 def write_done(run_id, status, pages, engagement="lab-001"):
     """A crawl written as run.execute writes one: its evidence kept, its record written and named in the chain."""
     call = dict(CRAWL, run_id=run_id, engagement=engagement)
-    result = run.Result(status, call, evidence_sha256=run.store_evidence(jsonl(page())), pages=pages)
+    sealed.key(engagement)
+    result = run.Result(status, call, evidence_sha256=run.store_evidence(engagement, jsonl(page())), pages=pages)
     return run.write_record(result, {})
 
 
@@ -212,7 +214,7 @@ def test_pages_output_is_escaped(home, capsys):
 
 def test_a_planted_done_record_never_appears_in_knight_pages(home, capsys):
     write_done("r", "done", [pg("a", "/x")])
-    (home / "runs" / "r" / "20990101T000000000000Z-scrapling-done.json").write_text(json.dumps({"pages": [pg("a", "/planted")]}))
+    sealed.write(records.run_dir("lab-001", "r") / "20990101T000000000000Z-scrapling-done.json", json.dumps({"pages": [pg("a", "/planted")]}))
     assert [p["path"] for p in run.pages("lab-001", "r")] == ["/x"]
     assert cli.main(["pages", "lab-001", "r"]) == 0
     assert "/planted" not in capsys.readouterr().out
@@ -281,7 +283,7 @@ def test_the_image_is_built_once_per_call_and_a_refusal_names_the_build(verified
 
     monkeypatch.setattr(run.images, "ensure", broken)
     result = run.execute(dict(CRAWL), verified[0], verified[2])
-    assert json.loads(result.record.read_text())["image"] == "build:crawler"
+    assert sealed.body(result.record)["image"] == "build:crawler"
 
 
 REAL_ENSURE = images.ensure
@@ -407,7 +409,7 @@ def test_a_failing_resolver_build_refuses_before_any_claim_or_container(verified
     result = run.execute(dict(CRAWL), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["cannot build nmap: no network"]
     assert docker.calls == [] and docker.guards == [] and claims == []
-    assert json.loads(result.record.read_text())["image"] == "build:crawler"
+    assert sealed.body(result.record)["image"] == "build:crawler"
 
 
 def test_a_call_to_an_address_builds_no_resolver(verified, home, docker, allow_all, monkeypatch):

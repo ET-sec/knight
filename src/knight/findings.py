@@ -272,7 +272,8 @@ def _read(engagement: str, upto: int | None = None) -> tuple[dict[str, dict[str,
     # The finished replay calls the chain vouches for, by sequence number, each with its entry data and record.
     replays: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     try:
-        head, vouched = records.vouched_records(engagement, upto)
+        reader = records.open(engagement)
+        head, vouched = reader.vouched_records(upto)
         for entry, data, body in vouched:
             if (data.get("lane"), data.get("tool"), data.get("profile")) == REPLAY_CALL:
                 replays[entry["seq"]] = (data, body)
@@ -287,7 +288,7 @@ def _read(engagement: str, upto: int | None = None) -> tuple[dict[str, dict[str,
                 continue
             # A record written before loot.py carries the values; the same scrub moves them to the store at read time (LOOT-01).
             alerts, _ = loot.scrub(engagement, data["run_id"], call["tool"], alerts, loot.FIELDS[ALERT_PARSERS[call["tool"]]])
-            evidence = records.evidence_digest(body, name)
+            evidence = reader.evidence_digest(body, name)
             scheme, port = _origin(body, name)
             target = records.canonical_target(call["target"])
             approved = call.get("resolved_address")
@@ -317,7 +318,7 @@ def _read(engagement: str, upto: int | None = None) -> tuple[dict[str, dict[str,
                     continue
                 found[f["id"]] = f
         # Every source is merged in before a verdict is read, so a dropped finding seen again stays dropped with the source.
-        life = _verdicts(found, replays, _entries(engagement, head))
+        life = _verdicts(reader, found, replays, _entries(engagement, head))
     except (records.RecordError, loot.LootError) as exc:
         raise FindingError(str(exc)) from exc
     # Checked once every source is merged in, so a finding that grew past what the schema allows is caught too.
@@ -338,7 +339,7 @@ def _entries(engagement: str, head: dict[str, Any] | None) -> list[dict[str, Any
     return entries
 
 
-def _verdicts(found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+def _verdicts(reader: records.Reader, found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], entries: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Walk the chain once: list the entries that name each finding, check every verdict, and move each finding by TRANSITIONS."""
     life: dict[str, list[dict[str, Any]]] = {fid: [] for fid in found}
     rows = {(row[0], row[1]): row for row in TRANSITIONS}
@@ -371,7 +372,7 @@ def _verdicts(found: dict[str, dict[str, Any]], replays: dict[int, tuple[dict[st
         if f is None:
             raise FindingError(f"audit entry {entry['seq']} is a {kind} verdict for {fid!r}, which no record the audit chain vouches for reported")
         life[f["id"]].append(entry)
-        held = _judged_again(f, entry, replays, by_seq)
+        held = _judged_again(reader, f, entry, replays, by_seq)
         row = rows.get((f["status"], kind))
         if row is not None and held is not None and data["by"]["kind"] == row[3]:
             f["status"] = row[2]
@@ -484,7 +485,7 @@ def reject(
         raise FindingError(str(exc)) from exc
 
 
-def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+def _judged_again(reader: records.Reader, f: dict[str, Any], entry: dict[str, Any], replays: dict[int, tuple[dict[str, Any], dict[str, Any]]], by_seq: dict[int, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """The reproduce and verification blocks a verdict entry gives once it holds; FindingError says why it does not.
 
     None for an inconclusive verdict on a call that did not finish, which
@@ -529,7 +530,7 @@ def _judged_again(f: dict[str, Any], entry: dict[str, Any], replays: dict[int, t
     for key in ("run_id", "record", "record_sha256", "evidence_sha256"):
         if data.get(key) != cdata.get(key):
             raise FindingError(f"{where} names a {key} that does not match its replay entry {ref}")
-    evidence = records.evidence_digest(body, cdata["record"])
+    evidence = reader.evidence_digest(body, cdata["record"])
     # Sources reported after the verdict are a later scan seeing the finding again; they do not unsettle the verdict.
     earlier = [s["chain_seq"] for s in f["sources"] if s["chain_seq"] < seq]
     if earlier and ref <= max(earlier):

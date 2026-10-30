@@ -11,6 +11,7 @@ import yaml
 from opabin import needs_opa
 
 import livelab
+import sealed
 from knight import audit, binding, cli, decision, gate, graph, parse, paths, plan, profile, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,8 +57,9 @@ def scan(port_profile: str | None = "top100", target: str = TARGET, output: byte
     reported = parse.parse("nmap_xml_v1", data)
     # The address the gate approved is the one the scan reports, as in a real run.
     call["resolved_address"] = reported[0]["address"] if reported else "172.18.0.2"
+    sealed.key("lab-001")
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": target, **a} for a in reported]
     run.write_record(result, {})
 
@@ -66,8 +68,9 @@ def sweep(port_profile: str = "top100", ports=(3000,), target: str = TARGET, run
     """Record a finished naabu sweep that found these open ports."""
     call = {"engagement": "lab-001", "run_id": run_id, "lane": "scout", "tool": "naabu", "target": target, "inputs": {"port_profile": port_profile}, "resolved_address": address}
     data = "".join(json.dumps({"ip": address, "port": p, "protocol": "tcp"}) + "\n" for p in ports).encode()
+    sealed.key("lab-001")
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": target, **a} for a in parse.parse("naabu_json_v1", data)]
     run.write_record(result, {})
 
@@ -78,8 +81,9 @@ def listed(ports, output: bytes | None = None, target: str = TARGET, run_id: str
     data = output if output is not None else FIXTURE.read_bytes()
     reported = parse.parse("nmap_xml_v1", data)
     call["resolved_address"] = reported[0]["address"] if reported else "172.18.0.2"
+    sealed.key("lab-001")
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": target, **a} for a in reported]
     run.write_record(result, {})
 
@@ -93,8 +97,9 @@ def crawled(scheme: str = "http", port: int = 3000, target: str = TARGET, run_id
     call = {"engagement": "lab-001", "run_id": run_id, "lane": "web", "tool": "scrapling", "profile": "fetch", "target": target, "resolved_address": "172.18.0.2"}
     call["inputs"] = inputs if inputs is not None else {"scheme": scheme, "port": port, "max_pages": 50}
     data = b'{"kind": "page", "path": "/", "status": 200}\n{"kind": "summary", "pages": 1}\n'
+    sealed.key("lab-001")
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.pages = [{"target": target, **p} for p in parse.scrapling_crawl_v1(data)]
     run.write_record(result, {})
 
@@ -159,6 +164,7 @@ def test_a_scan_that_found_nothing_is_not_proposed_again(home, tmp_path, keys):
 
 @needs_opa
 def test_other_lanes_tools_and_targets_do_not_count_as_a_scan(home, tmp_path, keys):
+    sealed.key("lab-001")
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "nmap", "target": TARGET}), {})
     run.write_record(run.Result(status="done", call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "zap", "target": TARGET}), {})
     scan("top100", target="other.lab.test", output=b"<nmaprun></nmaprun>")
@@ -168,6 +174,7 @@ def test_other_lanes_tools_and_targets_do_not_count_as_a_scan(home, tmp_path, ke
 @needs_opa
 def test_refused_and_failed_calls_do_not_count_as_a_scan(home, tmp_path, keys):
     for status in ("refused", "failed"):
+        sealed.key("lab-001")
         run.write_record(run.Result(status=status, call={"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": TARGET, "inputs": {"port_profile": "top100"}}), {})
     assert keys_of(plan.make("lab-001", signed(tmp_path, keys), keys[1])) == [f"scout/naabu/top100/{TARGET}"]
 
@@ -481,7 +488,7 @@ def test_no_fact_entries_never_make_a_plan_stale(home, tmp_path, keys, kind):
     chained = plan.against_chain(doc)
     assert chained["problems"] == [] and chained["behind"] == 0
     (line,) = chained["newer"]
-    assert line.startswith(f"entry 1: {kind} ")
+    assert line.startswith(f"entry 2: {kind} ")
     if kind not in ("plan", *plan.ADVISOR_ENTRIES):
         assert line.endswith("(changes no fact)")
 
@@ -1034,7 +1041,7 @@ def test_a_chain_head_that_is_not_in_this_chain_is_caught(made):
     doc, _ = made
     bad = copy.deepcopy(doc)
     bad["recorded"]["chain_head"] = dict(bad["recorded"]["chain_head"], hash="0" * 64)
-    assert plan.against_chain(bad)["problems"] == ["audit chain entry 0 is not the one the plan was built from"]
+    assert plan.against_chain(bad)["problems"] == ["audit chain entry 1 is not the one the plan was built from"]
     bad["recorded"]["chain_head"] = {"seq": 99, "hash": "0" * 64}
     assert plan.against_chain(bad)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs: audit chain for 'lab-001' has no entry 99")
     bad["recorded"]["chain_head"] = {"seq": "0"}
@@ -1170,7 +1177,7 @@ def test_a_stale_plan_reproduces_and_says_it_is_stale(home, tmp_path, keys, caps
     assert cli.main(["plan", "--check", str(record), "--pub", str(keys[1])]) == 3
     out = capsys.readouterr().out
     assert "stale: the audit chain has 1 entries newer than this plan; run knight plan again" in out
-    assert f"  entry 1: call done scout nmap {TARGET}" in out
+    assert f"  entry 2: call done scout nmap {TARGET}" in out
     assert plan.against_chain(json.loads(record.read_text()))["behind"] == 1
 
 
@@ -1186,7 +1193,7 @@ def test_a_current_plan_is_not_called_stale(home, tmp_path, keys, capsys):
 def test_a_plan_made_before_any_call_still_reads_the_chain(home, tmp_path, keys):
     doc = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     scan("top100")
-    assert plan.against_chain(doc) == {"problems": [], "behind": 1, "newer": [f"entry 0: call done scout nmap {TARGET}"]}
+    assert plan.against_chain(doc) == {"problems": [], "behind": 1, "newer": ["entry 0: evidence_key (changes no fact)", f"entry 1: call done scout nmap {TARGET}"]}
     audit.chain_path("lab-001").write_text("[]\n")
     assert plan.against_chain(doc)["problems"][0].startswith("the audit chain cannot vouch for the plan's inputs")
 
@@ -1496,9 +1503,9 @@ def test_newer_lists_exactly_the_entries_after_the_head_with_halt_reasons(home, 
     audit.halt("lab-001", "client asked to pause", "operator-1")
     audit.append("lab-001", "note", {})
     assert plan.against_chain(doc)["newer"] == [
-        f"entry 1: call done scout nmap {TARGET}",
-        "entry 2: halt client asked to pause",
-        "entry 3: note",
+        f"entry 2: call done scout nmap {TARGET}",
+        "entry 3: halt client asked to pause",
+        "entry 4: note",
     ]
 
 

@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT / "tests" / "injection"))
 import yaml  # noqa: E402
 
 import mutate  # noqa: E402  the injection suite's corpus loader and nmap escaping
-from knight import advisor, graph, parse, plan, run, schema  # noqa: E402
+from knight import advisor, graph, keystore, parse, plan, run, schema  # noqa: E402
 
 NMAP_FIXTURE = ROOT / "tests" / "fixtures" / "nmap" / "juice-shop.xml"
 NAABU_FIXTURE = ROOT / "tests" / "fixtures" / "naabu" / "connect-scan.jsonl"
@@ -151,7 +151,8 @@ def record(engagement: str, target: str, tool: str, inputs: dict[str, Any], pars
     """A finished call, written the way `knight run` writes one: evidence, run record and audit chain entry."""
     call = {"engagement": engagement, "run_id": "eval", "lane": "scout", "tool": tool, "target": target, "inputs": inputs, "resolved_address": address}
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    keystore.ensure(engagement, scope={})
+    result.evidence_sha256 = run.store_evidence(engagement, data)
     result.assets = [{"target": target, **a} for a in parse.parse(parser, data)]
     run.write_record(result, {})
 
@@ -164,6 +165,8 @@ def recorded(engagement: str, scope_doc: dict[str, Any], calls: list[tuple[Any, 
     before = os.environ.get("KNIGHT_HOME")
     with tempfile.TemporaryDirectory(prefix="knight-eval-") as home:
         os.environ["KNIGHT_HOME"] = home
+        # A home of its own, thrown away after: its key encryption key may sit beside its records.
+        Path(home, "knight.toml").write_text('[evidence]\ncustody = "file"\n')
         try:
             for call in calls:
                 record(engagement, *call)

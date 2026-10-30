@@ -57,7 +57,17 @@ a test that needs answers passes a fakedns World's fetch, and a test of the
 HTTPS client itself asks for `real_https` and talks to a TLS server on this
 machine. Only the tests in tests/test_doh_live.py, run with
 KNIGHT_LIVE_DNS=1, reach the real client, each through its own skipif
-marker. `knight.doh.https_at`, which dials one address for an owner's served
+marker. `knight.doh.https_at`, which dials one address for an owner's served Records and evidence are sealed to the engagement's key (records.py), and
+an engagement's key needs its custody kind. Knight's default is passphrase
+custody, which asks the operator; a test has no terminal, so a home whose
+knight.toml names no `[evidence] custody` gets file custody instead, a
+key encryption key under the test's own home. A test that writes a custody
+kind to knight.toml gets that kind, passphrase custody answering with
+TEST_PASSPHRASE rather than a prompt, and a test of the default itself asks
+for `real_configured`. A letter mode scope refuses file custody, so
+tests/sealed.py makes a letter mode engagement's key under passphrase
+custody, as the operator would before its first run. The unwrapped keys records.py keeps for the process
+are forgotten after every test.
 file, fails every test the same way, live DNS tests included, unless the
 test asks for `real_https`.
 
@@ -86,7 +96,7 @@ from pathlib import Path
 
 import pytest
 
-from knight import anchor, audit, container, daemons, doh, guard, mode, opa, providers
+from knight import anchor, audit, container, daemons, doh, guard, keystore, mode, opa, providers, records
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import livelab  # noqa: E402
@@ -94,6 +104,8 @@ import livelab  # noqa: E402
 REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_SWEEP = audit.sweep
 REAL_DROP_ALL = guard.drop_all
+REAL_CONFIGURED = keystore.configured
+TEST_PASSPHRASE = b"knight test passphrase"
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
 REAL_IDENTITY = container.Docker.identity
@@ -195,6 +207,26 @@ def _no_resolver_reached(request, monkeypatch):
     if live_dns_test(request.node):
         return
     monkeypatch.setattr(doh, "https", _unstubbed("doh", "https", what="a DNS over HTTPS resolver", hint="pass a fakedns World's fetch, or ask for real_https to test the client against a local TLS server"))
+
+
+def _file_custody_by_default(ask=None):
+    path = records.home() / "knight.toml"
+    if not (path.exists() and "custody" in path.read_text(encoding="utf-8")):
+        return keystore.FileCustody()
+    custody = REAL_CONFIGURED(ask)
+    return keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE) if custody.kind == "passphrase" else custody
+
+
+@pytest.fixture(autouse=True)
+def _test_custody(monkeypatch):
+    monkeypatch.setattr(keystore, "configured", _file_custody_by_default)
+    yield
+    records.forget()
+
+
+@pytest.fixture
+def real_configured(monkeypatch):
+    monkeypatch.setattr(keystore, "configured", REAL_CONFIGURED)
 
 
 @pytest.fixture

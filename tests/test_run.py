@@ -25,6 +25,7 @@ import dockercli
 import dockerinfo
 import fakebackend
 import livelab
+import sealed
 from fakedns import R1, R2, World
 from test_binding import read_from, set_entry
 from flushes import Flushes
@@ -290,7 +291,7 @@ def test_a_zap_run_writes_handles_and_the_evidence_hash_still_matches_the_chain(
     docker.stdout = ZAP_SESSION_VALUES.read_bytes()
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     alerts = json.dumps(record["alerts"])
     assert "KNIGHTCANARY" not in alerts
     # Five of the six secrets sit in free text (evidence or attack) and carry full handles; the sixth sits in a path alone.
@@ -298,11 +299,11 @@ def test_a_zap_run_writes_handles_and_the_evidence_hash_still_matches_the_chain(
     # the disclosure param is the bare value, which no detector finds in that field's own text, so it names the fixed kind.
     assert len(re.findall(r"\{loot:[a-z_]+:L-[0-9a-f]{12}\}", alerts)) == 5
     assert len(re.findall(r"\{loot:url_secret\}", alerts)) == 4 and len(re.findall(r"\{loot:secret\}", alerts)) == 1
-    raw = (home / "evidence" / result.evidence_sha256).read_bytes()
+    raw = sealed.evidence_bytes("lab-001", result.evidence_sha256)
     assert raw == ZAP_SESSION_VALUES.read_bytes() and b"KNIGHTCANARYSESSION0001" in raw
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256 == hashlib.sha256(raw).hexdigest()
-    assert entry["data"]["record_sha256"] == hashlib.sha256(result.record.read_bytes()).hexdigest()
+    assert entry["data"]["record_sha256"] == hashlib.sha256(sealed.raw(result.record)).hexdigest()
     store = home / "loot" / "lab-001"
     assert store.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in store.iterdir())
@@ -322,7 +323,7 @@ def test_a_zap_run_fails_when_the_loot_store_refuses_a_secret(verified, home, do
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "failed" and result.alerts is None
     assert result.reasons == ["the loot store refused a secret the output carried: no room"]
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["failure"] == "harness" and "KNIGHTCANARY" not in json.dumps(record)
 
 
@@ -378,7 +379,7 @@ def test_a_replay_call_takes_its_request_from_a_chain_vouched_finding(verified, 
     assert result.call["replay_of"] == named
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "v1"][-1]
     assert entry["data"]["replay_of"] == named and entry["data"]["status"] == "done"
-    assert json.loads(result.record.read_text())["call"]["replay_of"] == named
+    assert json.loads(sealed.text(result.record))["call"]["replay_of"] == named
     # A call to any other tool keeps its entry's shape: no replay_of field at all.
     zap = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert "replay_of" not in zap["data"]
@@ -392,7 +393,7 @@ def test_a_replay_whose_tool_wrote_another_request_fails_and_keeps_no_reply(veri
     result = replay(verified, docker, ftp["id"])
     assert result.status == "failed" and result.responses is None
     assert result.reasons == ["the replay tool wrote a request other than the one built for this call (send 1, 2, 3); nothing from it is used"]
-    assert json.loads(result.record.read_text())["failure"] == "parser"
+    assert json.loads(sealed.text(result.record))["failure"] == "parser"
 
 
 @needs_opa
@@ -400,9 +401,7 @@ def test_a_replay_of_a_finding_the_chain_does_not_vouch_for_is_refused(verified,
     zap_findings(verified, docker, monkeypatch)
     # A record the chain does not name, written where the run records live, with an alert at a path of its own.
     planted = parse.zap_json_v1(zap_report(("GET", "/planted")))[0]
-    folder = home / "runs" / "z9"
-    folder.mkdir(parents=True)
-    (folder / "20990101T000000000000Z-zap-done.json").write_text(json.dumps({"call": dict(ZAP_SCAN, run_id="z9"), "alerts": [planted]}))
+    sealed.write(records.run_dir("lab-001", "z9") / "20990101T000000000000Z-zap-done.json", json.dumps({"call": dict(ZAP_SCAN, run_id="z9"), "alerts": [planted]}))
     fid = findings.finding_id("lab-001", "juice-shop.lab.test", planted)
     before = len(docker.calls)
     result = replay(verified, docker, fid)
@@ -717,7 +716,8 @@ def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monke
     body = zap_report(("GET", "/a"), ("GET", "/b"))
     monkeypatch.setattr(run.images, "ensure", lambda folder, root=None, **_: f"knight-{folder}:test")
     docker.stdout = body
-    vouched_zap = run.Result("done", dict(ZAP_SCAN), evidence_sha256=run.store_evidence(body), alerts=[{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(body)])
+    sealed.key("lab-001")
+    vouched_zap = run.Result("done", dict(ZAP_SCAN), evidence_sha256=run.store_evidence("lab-001", body), alerts=[{"target": ZAP_SCAN["target"], **a} for a in parse.zap_json_v1(body)])
     run.write_record(vouched_zap, {"origin": {"scheme": "http", "port": 3000}})
     a, b = sorted(findings.collect("lab-001"), key=lambda f: f["location"]["path"])
     first, second = replay(verified, docker, a["id"], dry_run=True), replay(verified, docker, b["id"], dry_run=True)
@@ -750,10 +750,10 @@ def test_an_in_scope_scan_runs_hardened_and_keeps_its_output(verified, home, doc
     assert tool_cmd[tool_cmd.index("--entrypoint") + 1] == "/usr/bin/nmap"
     assert tool_cmd[-1] == "172.18.0.2"
     assert "juice-shop.lab.test" not in tool_cmd
-    evidence = home / "evidence" / result.evidence_sha256
-    assert evidence.read_bytes() == NMAP_XML
+    evidence = sealed.evidence_file("lab-001", result.evidence_sha256)
+    assert sealed.evidence_bytes("lab-001", result.evidence_sha256) == NMAP_XML
     assert evidence.stat().st_mode & 0o077 == 0
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["call"]["resolved_address"] == "172.18.0.2"
     assert record["image"] == "knight-nmap:test"
     # The record names the image that resolved the name as well as the one that scanned, since both are local builds.
@@ -789,8 +789,9 @@ def test_cli_assets(verified, home, docker, capsys):
 
 def vouched_call(engagement, run_id, output=NMAP_XML, **fields):
     """A finished call written as run.execute writes one: its evidence kept, its record written and named in the chain."""
+    sealed.key(engagement)
     call = dict(SCAN, engagement=engagement, run_id=run_id)
-    result = run.Result("done", call, evidence_sha256=run.store_evidence(output), **fields)
+    result = run.Result("done", call, evidence_sha256=run.store_evidence(engagement, output), **fields)
     return run.write_record(result, {})
 
 
@@ -804,7 +805,7 @@ def port(number, address="172.18.0.2"):
 
 def test_a_planted_done_record_never_appears_in_knight_assets(home, capsys):
     vouched_call("lab-001", "r1", assets=[port(3000)])
-    (home / "runs" / "r1" / "20990101T000000000000Z-nmap-done.json").write_text(json.dumps({"assets": [port(4444)]}))
+    sealed.write(records.run_dir("lab-001", "r1") / "20990101T000000000000Z-nmap-done.json", json.dumps({"assets": [port(4444)]}))
     assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
     assert cli.main(["assets", "lab-001", "r1"]) == 0
     assert "4444" not in capsys.readouterr().out
@@ -812,7 +813,7 @@ def test_a_planted_done_record_never_appears_in_knight_assets(home, capsys):
 
 def test_knight_assets_refuses_a_record_changed_after_the_call(home, capsys):
     path = vouched_call("lab-001", "r1", assets=[port(3000)])
-    path.write_text(path.read_text().replace("3000", "4444"))
+    sealed.write(path, sealed.text(path).replace("3000", "4444"))
     assert cli.main(["assets", "lab-001", "r1"]) == 2
     captured = capsys.readouterr()
     assert "does not match the hash in the audit chain" in captured.err and "4444" not in captured.out
@@ -830,7 +831,7 @@ def numbers(kind, items):
 @pytest.mark.parametrize("kind", ["assets", "pages"])
 def test_knight_assets_refuses_a_record_whose_evidence_is_gone(home, capsys, kind):
     vouched_call("lab-001", "r1", **{kind: [listed(kind, 3000)]})
-    for kept in (home / "evidence").glob("*"):
+    for kept in (records.engagement_dir("lab-001") / "evidence").glob("*"):
         kept.unlink()
     assert cli.main([kind, "lab-001", "r1"]) == 2
     assert "is missing" in capsys.readouterr().err
@@ -852,11 +853,11 @@ def test_a_bad_record_in_another_run_never_stops_the_run_named(home, damage):
     vouched_call("lab-001", "r1", assets=[port(3000)], pages=[page])
     other = vouched_call("lab-001", "r2", output=NMAP_XML + b" ", assets=[port(8080)], pages=[dict(page, path="/other")])
     if damage == "changed":
-        other.write_text(other.read_text().replace("8080", "4444"))
+        sealed.write(other, sealed.text(other).replace("8080", "4444"))
     elif damage == "record gone":
         other.unlink()
     else:
-        records.evidence_path(json.loads(other.read_text())["evidence_sha256"]).unlink()
+        sealed.evidence_file("lab-001", sealed.body(other)["evidence_sha256"]).unlink()
     assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
     assert [p["path"] for p in run.pages("lab-001", "r1")] == ["/"]
     for kind in ("assets", "pages"):
@@ -872,7 +873,7 @@ def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
                       "people": {"people_by_category": {}}}).encode()
     name = "20990101T000000000000Z-crtsh.json"
     _, digest = records.write_osint_record("lab-001", name, raw)
-    assert records.store_evidence(raw) == digest
+    assert records.store_evidence("lab-001", raw) == digest
     audit.append("lab-001", osint.FACTS, {"run_id": "r1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com",
                                           "record": name, "record_sha256": digest, "evidence_sha256": digest, "facts": 1,
                                           "candidates": 1, "people": 0})
@@ -880,7 +881,7 @@ def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
     # The audit module lists its own folder to refuse an id that differs only by case; no record folder is listed,
     # by any route: Path.glob, Path.iterdir and glob.glob on Python 3.12 reach os.scandir or os.listdir, and
     # os.walk reaches os.scandir.
-    folders = (home / "runs", home / "evidence", home / "osint")
+    folders = (records.engagement_dir("lab-001"),)
 
     def watched(path) -> None:
         if isinstance(path, int):
@@ -899,7 +900,7 @@ def test_pages_and_assets_never_list_a_folder(home, monkeypatch, capsys):
                         (os, "scandir"), (os, "listdir"), (os, "walk")):
         monkeypatch.setattr(owner, attr, guarded(getattr(owner, attr)))
     with pytest.raises(AssertionError, match="listed"):
-        os.listdir(home / "osint")
+        os.listdir(records.osint_dir("lab-001"))
     assert [a["port"] for a in run.assets("lab-001", "r1")] == [3000]
     assert [p["path"] for p in run.pages("lab-001", "r1")] == ["/"]
     assert [f["value"] for f in osint.records("lab-001")[0]["facts"]] == ["listed.example.com"]
@@ -934,7 +935,7 @@ def test_an_out_of_scope_call_is_refused_before_any_lookup(verified, home, docke
     assert result.status == "refused"
     assert 'target "keycloak.lab.test" is not in scope' in result.reasons
     assert docker.calls == []
-    assert json.loads(result.record.read_text())["status"] == "refused"
+    assert json.loads(sealed.text(result.record))["status"] == "refused"
 
 
 @needs_opa
@@ -964,7 +965,7 @@ def test_targets_outside_the_lab_run_on_the_egress_network_behind_a_guard(tmp_pa
     result = run.execute(dict(SCAN, target="10.20.0.5"), s, tmp_path / "unused.pub")
     assert result.status == "done", result.reasons
     assert docker.guards[0][:2] == ("10.20.0.5", "knight-egress")
-    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5", "port": None}
+    assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-egress", "allowed": "10.20.0.5", "port": None}
 
 
 @needs_opa
@@ -976,7 +977,7 @@ def test_output_that_names_another_address_is_not_used(verified, home, docker, r
     assert result.status == "failed"
     assert result.assets is None
     assert f"names {reported.decode()}, an address the gate did not approve" in result.reasons[0]
-    assert json.loads(result.record.read_text())["assets"] is None
+    assert json.loads(sealed.text(result.record))["assets"] is None
 
 
 def test_same_address_reads_mapped_and_written_forms():
@@ -1050,9 +1051,9 @@ def test_a_refused_call_whose_tool_is_not_a_plain_file_name_is_still_recorded_an
     # The profile loader refuses the name, and the refusal still gets a run record in its run folder and a chain entry.
     result = run.execute(dict(SCAN, tool=tool), verified[0], verified[2])
     assert result.status == "refused"
-    assert result.record.parent == records.run_dir("r1")
+    assert result.record.parent == records.run_dir("lab-001", "r1")
     assert records.RECORD_NAME.fullmatch(result.record.name)
-    assert json.loads(result.record.read_text())["call"]["tool"] == tool
+    assert json.loads(sealed.text(result.record))["call"]["tool"] == tool
     entry = records.chain("lab-001")[-1]
     assert entry["kind"] == "call" and entry["data"]["status"] == "refused"
     assert entry["data"]["tool"] == tool
@@ -1112,7 +1113,7 @@ def test_oversized_output_is_discarded(verified, home, docker, monkeypatch):
     monkeypatch.setattr(run.container, "MAX_OUTPUT", 10)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
-    assert not (home / "evidence").exists()
+    assert not (records.engagement_dir("lab-001") / "evidence").exists()
 
 
 @needs_opa
@@ -1170,7 +1171,7 @@ def test_rootful_runtime_refuses_exploit_work(verified, home, docker, exploit_pr
     assert "rootless runtime" in result.reasons[0]
     over = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed, allow_rootful=True)
     assert over.status == "done"
-    assert json.loads(over.record.read_text())["rootful_override"] is True
+    assert json.loads(sealed.text(over.record))["rootful_override"] is True
     assert any(e["data"].get("rootful_override") is True for e in audit.read("lab-001") if e["kind"] == "call")
 
 
@@ -1298,7 +1299,7 @@ def test_real_scan_of_the_lab_finds_juice_shop(verified, home):
     _, public, scope_doc = livelab.signed(home.parent, eng)
     result = run.execute(dict(SCAN, engagement=eng), scope_doc, public)
     assert result.status == "done", result.reasons
-    xml = (home / "evidence" / result.evidence_sha256).read_text()
+    xml = sealed.evidence_bytes(eng, result.evidence_sha256).decode()
     assert 'portid="3000"' in xml and 'state="open"' in xml
     assert any(a["port"] == 3000 and a["state"] == "open" for a in result.assets)
 
@@ -1313,11 +1314,11 @@ def test_every_outcome_lands_in_the_audit_chain(verified, home, docker):
     run.execute(dict(SCAN), verified[0], verified[2])
     run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     entries = audit.read("lab-001")
-    # The call that ran recorded its start first; the refused one never started.
-    assert [e["kind"] for e in entries] == ["call_started", "call", "call"]
-    assert [e["data"]["status"] for e in entries[1:]] == ["done", "refused"]
-    assert entries[2]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
-    assert audit.verify(audit.chain_path("lab-001")) == 3
+    # The engagement's key comes first; the call that ran recorded its start next; the refused one never started.
+    assert [e["kind"] for e in entries] == ["evidence_key", "call_started", "call", "call"]
+    assert [e["data"]["status"] for e in entries[2:]] == ["done", "refused"]
+    assert entries[3]["data"]["reasons"] == ['target "keycloak.lab.test" is not in scope']
+    assert audit.verify(audit.chain_path("lab-001")) == 4
 
 
 @needs_opa
@@ -1597,7 +1598,7 @@ def test_assets_keep_what_nmap_identified_when_a_later_sweep_finds_the_port_agai
 
 
 def _failure(result):
-    return json.loads(result.record.read_text()).get("failure")
+    return json.loads(sealed.text(result.record)).get("failure")
 
 
 @needs_opa
@@ -1705,7 +1706,7 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
     assert [r.status for r in results] == ["done", "failed", "refused"]
     parity.check("run", {
         "results": [{"status": r.status, "reasons": r.reasons, "argv": r.argv, "evidence_sha256": r.evidence_sha256, "exit_code": r.exit_code, "record": r.record.name} for r in results],
-        "records": [r.record.read_text() for r in results],
+        "records": [sealed.text(r.record) for r in results],
         "docker": docker.calls,
         "guards": guards.events,
         "chain": audit.chain_path("lab-001").read_text(),
@@ -1726,7 +1727,7 @@ def test_one_call_makes_the_guard_image_ready_once_for_its_lookup_and_its_tool(v
     assert ensured == ["image"]
     # Both guards carry the call they guard: its id, attempt and hard deadline, when each drops all traffic,
     # and the call's budget to cut each docker command to.
-    call = {"call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1, "deadline": _hard()}
+    call = {"call_id": json.loads(sealed.text(result.record))["call_id"], "attempt": 1, "deadline": _hard()}
     steps = [s.pop("step") for s in started]
     assert callable(steps[0]) and steps[0] == steps[1]
     assert started == [
@@ -1775,7 +1776,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
     # Both specs name the call they run for, as its run record does.
-    call_id = json.loads(result.record.read_text())["call_id"]
+    call_id = json.loads(sealed.text(result.record))["call_id"]
     hard = _hard()
     assert box.runs == [
         ("nmap", "img-nmap", container.Isolation(
@@ -1788,7 +1789,7 @@ def test_a_call_reaches_its_containers_only_through_the_backend(verified, home, 
             deadline=hard, until=hard + timedelta(seconds=120),
         ), profile.load("scout", "nmap").timeout_seconds),
     ]
-    assert json.loads(result.record.read_text())["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
+    assert json.loads(sealed.text(result.record))["egress"] == {"network": "knight-lab", "allowed": "172.18.0.2", "port": None}
 
 
 # --- Every docker command names its daemon ------------------------------------
@@ -1836,7 +1837,7 @@ def test_a_call_whose_daemon_cannot_be_named_is_refused_with_a_record(verified, 
     monkeypatch.setattr(daemons, "lanes", broken)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["knight.toml [docker] holds unknown keys ['host']; it takes ['context']"]
-    assert json.loads(result.record.read_text())["reasons"] == result.reasons
+    assert json.loads(sealed.text(result.record))["reasons"] == result.reasons
     assert docker.calls == [] and docker.guards == []
 
 
@@ -1858,18 +1859,29 @@ def test_a_stopped_docker_daemon_refuses_the_call_as_infrastructure_and_the_run_
 def test_a_chain_lock_timeout_refuses_the_call_as_infrastructure_and_never_counts(verified, home, monkeypatch):
     # Slice 1.6: a chain read that ran out of time waiting for the lock was refused as `policy`, as if the chain did
     # not verify, so the next renewal counted it. The refusal now carries the LockTimeout's own class.
-    real, failed = audit.entries, []
+    real, reads = audit.entries, []
 
-    def locked_once(engagement):
-        if not failed:
-            failed.append(engagement)
-            raise audit.LockTimeout(f"the audit chain of {engagement!r} was still locked by another writer after 60 seconds")
-        return real(engagement)
+    def locked_at(n):
+        def locked(engagement):
+            reads.append(engagement)
+            if len(reads) == n:
+                raise audit.LockTimeout(f"the audit chain of {engagement!r} was still locked by another writer after 60 seconds")
+            return real(engagement)
+        return locked
 
-    monkeypatch.setattr(audit, "entries", locked_once)
+    # Slice 2.1: the writer card is read first, so a lock that runs out there refuses the call before any entry.
+    sealed.key("lab-001")
+    monkeypatch.setattr(audit, "entries", locked_at(1))
     result = run.execute(dict(SCAN), verified[0], verified[2])
     monkeypatch.setattr(audit, "entries", real)
-    assert failed == ["lab-001"] and result.status == "refused" and "still locked" in result.reasons[0]
+    assert result.status == "refused" and "still locked" in result.reasons[0] and result.failure_class == "infra_transient"
+    assert [e["kind"] for e in audit.read("lab-001")] == ["evidence_key"]
+    # A lock that runs out on the chain read after it refuses the call with a record and an entry.
+    reads.clear()
+    monkeypatch.setattr(audit, "entries", locked_at(2))
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    monkeypatch.setattr(audit, "entries", real)
+    assert result.status == "refused" and "still locked" in result.reasons[0]
     entry = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"][-1]
     assert (result.failure_class, entry["failure_class"]) == ("infra_transient", "infra_transient")
     assert credential.refused_since(audit.entries("lab-001"), {"r1"}, -1) == 0
@@ -1900,7 +1912,7 @@ def test_a_chain_lock_timeout_at_the_commit_refuses_the_planned_call_with_its_pl
     entry = _calls()[-1]
     assert entry["failure_class"] == "infra_transient"
     # The plan the call named, with no plan entry: the commit that would have claimed the rank was never written.
-    assert json.loads(result.record.read_text())["plan"] == {"sha256": doc["sha256"], "rank": 1}
+    assert json.loads(sealed.text(result.record))["plan"] == {"sha256": doc["sha256"], "rank": 1}
     assert _claims() == [] and _spends() == []
 
 
@@ -1920,12 +1932,12 @@ def test_every_call_records_the_daemon_it_ran_on(verified, home, docker):
     # them, and a daemon recreated behind the same socket (knight-re is, once per engagement) read as the same one.
     done = run.execute(dict(SCAN), verified[0], verified[2])
     assert done.status == "done", done.reasons
-    assert json.loads(done.record.read_text()).get("daemon") == DAEMON
+    assert json.loads(sealed.text(done.record)).get("daemon") == DAEMON
     assert _calls()[-1].get("daemon") == DAEMON
     # A call refused before its daemon was asked names none, in its record and in its chain entry alike.
     refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     assert refused.status == "refused"
-    assert json.loads(refused.record.read_text()).get("daemon", "missing") is None
+    assert json.loads(sealed.text(refused.record)).get("daemon", "missing") is None
     assert _calls()[-1].get("daemon", "missing") is None
 
 
@@ -1939,7 +1951,7 @@ def test_a_run_record_and_its_evidence_are_flushed_before_the_chain_entry(verifi
     done = run.execute(dict(SCAN), verified[0], verified[2])
     assert done.status == "done", done.reasons
     entry = next(i for i, _ in flushes.of(chain) if flushes.calls[i][2])
-    evidence = records.evidence_path(done.evidence_sha256)
+    evidence = sealed.evidence_file("lab-001", done.evidence_sha256)
     for path in (evidence, evidence.parent, done.record, done.record.parent):
         mine = flushes.of(path)
         assert mine, f"{path.relative_to(home)} was never flushed"
@@ -1968,7 +1980,7 @@ def test_a_daemon_that_does_not_answer_refuses_the_call_before_any_claim_or_spen
     assert not ledger.is_spent(signed["nonce"])
     ledger.close()
     assert info.argvs == [dockerinfo.ARGV] and docker.calls == [] and docker.guards == []
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["reasons"] == result.reasons and record["daemon"] is None
 
 
@@ -1989,7 +2001,7 @@ def test_the_rootless_check_asks_the_daemon_the_call_runs_on(verified, home, doc
     over = run.execute(dict(SCAN), verified[0], verified[2], approval_doc=signed)
     assert over.status == "done", over.reasons
     assert rootless.argvs == [dockerinfo.ARGV]
-    assert json.loads(over.record.read_text())["daemon"] == {**DAEMON, "id": dockerinfo.ENGINE_ID}
+    assert json.loads(sealed.text(over.record))["daemon"] == {**DAEMON, "id": dockerinfo.ENGINE_ID}
 
 
 @pytest.mark.parametrize(("tool_class", "rootless", "allow_rootful", "expected"), [
@@ -2030,11 +2042,13 @@ def test_the_lab_lookup_is_the_first_container_and_the_commit_comes_after_the_gu
     fake.on_tool = tail("tool")
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "done", result.reasons
-    # The name lookup is the call's first container, with no chain entry before it, nor before the tool's guard.
+    # The name lookup is the call's first container, with no chain entry before it but the engagement's key, nor
+    # before the tool's guard.
     assert fake.runs[0].resolving
-    assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"] == []
+    assert [e["kind"] for e in seen["lookup guard up"]] == ["evidence_key"]
+    assert seen["lookup guard up"] == seen["lookup tool"] == seen["guard up"]
     assert [e["kind"] for e in seen["tool"]] == ["call_started"]
-    call_id = json.loads(result.record.read_text())["call_id"]
+    call_id = json.loads(sealed.text(result.record))["call_id"]
     data = seen["tool"][0]["data"]
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", data["deadline"]), data
     assert data == {
@@ -2050,13 +2064,13 @@ def test_every_call_links_its_record_to_the_start_the_chain_holds(verified, home
     done = run.execute(dict(SCAN), verified[0], verified[2])
     assert done.status == "done", done.reasons
     entries = audit.read("lab-001")
-    assert json.loads(done.record.read_text()).get("start_entry") == entries[-1]["data"].get("start_entry") == 0
-    assert entries[0]["kind"] == "call_started" and entries[0]["data"]["daemon"] == DAEMON
+    assert json.loads(sealed.text(done.record)).get("start_entry") == entries[-1]["data"].get("start_entry") == 1
+    assert entries[1]["kind"] == "call_started" and entries[1]["data"]["daemon"] == DAEMON
     assert audit.open_starts(audit.read("lab-001")) == []
     # A call refused before it started names no start, in its record and in its chain entry alike.
     refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     assert refused.status == "refused"
-    assert json.loads(refused.record.read_text()).get("start_entry", "missing") is None
+    assert json.loads(sealed.text(refused.record)).get("start_entry", "missing") is None
     assert _calls()[-1].get("start_entry", "missing") is None
 
 
@@ -2287,7 +2301,7 @@ def test_a_second_outcome_for_one_commit_is_refused(verified, home, docker):
     assert result.status == "done", result.reasons
     entries = audit.read("lab-001")
     start, outcome = entries[-1]["data"]["start_entry"], entries[-1]["seq"]
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     with pytest.raises(audit.AuditError, match=rf"the call started at entry {start} already has its outcome at entry {outcome}"):
         run.write_record(result, {"start_entry": start, "daemon": record["daemon"], "call_id": record.get("call_id")})
     assert audit.read("lab-001") == entries
@@ -2304,12 +2318,12 @@ def test_every_entry_of_an_attempt_names_its_call_id(verified, home, docker):
     assert start["kind"] == audit.CALL_STARTED and outcome["kind"] == "call"
     call_id = outcome["data"]["call_id"]
     assert CALL_ID.fullmatch(call_id)
-    assert start["data"]["call_id"] == call_id == json.loads(done.record.read_text())["call_id"]
+    assert start["data"]["call_id"] == call_id == json.loads(sealed.text(done.record))["call_id"]
     refused = run.execute(dict(SCAN, target="keycloak.lab.test"), verified[0], verified[2])
     assert refused.status == "refused"
     other = _calls()[-1]
     assert CALL_ID.fullmatch(other["call_id"]) and other["call_id"] != call_id and other["start_entry"] is None
-    assert json.loads(refused.record.read_text())["call_id"] == other["call_id"]
+    assert json.loads(sealed.text(refused.record))["call_id"] == other["call_id"]
 
 
 # --- The commit refuses at the last moment, and a stop after it keeps the tool from starting ---------
@@ -2851,7 +2865,7 @@ def test_the_name_lookup_runs_behind_a_guard_open_only_to_the_lab_resolver(verif
     tool_guard = docker.guards[0][2]
     assert docker.guard_events == [("start", name), ("stop", name), ("start", tool_guard), ("stop", tool_guard)]
     # The record says where the name was looked up: Docker's resolver on the internal lab network, on port 53.
-    assert json.loads(result.record.read_text())["resolve"] == LAB_RESOLVE
+    assert json.loads(sealed.text(result.record))["resolve"] == LAB_RESOLVE
 
 
 @needs_opa
@@ -2898,7 +2912,7 @@ def test_a_resolve_guard_that_does_not_come_up_refuses_the_call_with_a_record(ve
     monkeypatch.setattr(run.guard, "start", broken)
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == ["egress guard did not report ready"]
-    assert json.loads(result.record.read_text())["reasons"] == result.reasons
+    assert json.loads(sealed.text(result.record))["reasons"] == result.reasons
     assert docker.calls == [] and docker.guards == []
 
 
@@ -3010,8 +3024,8 @@ def test_a_resolve_guard_whose_daemon_hangs_refuses_the_call_with_a_record(verif
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "refused" and result.reasons == [f"egress guard did not report ready: docker exec did not finish in {run.guard.READY_PROBE_SECONDS} seconds"]
     entries = audit.read("lab-001")
-    assert [e["kind"] for e in entries] == ["call"]
-    assert json.loads(result.record.read_text())["start_entry"] is None and entries[-1]["data"]["start_entry"] is None
+    assert [e["kind"] for e in entries] == ["evidence_key", "call"]
+    assert json.loads(sealed.text(result.record))["start_entry"] is None and entries[-1]["data"]["start_entry"] is None
 
 
 def test_a_daemon_that_fails_network_inspect_refuses_a_lab_address_rather_than_send_it_to_egress(verified, home, docker, monkeypatch):
@@ -3073,7 +3087,7 @@ def test_a_timeout_kill_nobody_confirmed_keeps_the_start_open_for_the_next_halt(
     (tool,) = fake.tools
     assert result.status == "failed" and _failure(result) == "knight_timeout"
     assert result.reasons == [f"tool did not finish in {timeout} seconds and Knight could not confirm its kill: {STALLED}; its container {tool.name} may still run"]
-    assert json.loads(result.record.read_text())["unstopped"] is True and _calls()[-1]["unstopped"] is True
+    assert json.loads(sealed.text(result.record))["unstopped"] is True and _calls()[-1]["unstopped"] is True
     start = _calls()[-1]["start_entry"]
     assert _open_starts() == [start] and tool.tool_box.state == "running"
     # The daemon stops answering; the next halt cannot reach the work recorded there, and says so.
@@ -3143,7 +3157,7 @@ def test_a_clean_scan_keeps_its_output_when_the_guard_removal_is_unconfirmed(ver
     why = f"egress guard {tool.guard_box.name} may not have been removed: {RM_STALLED}"
     assert result.status == "done" and result.reasons == [] and result.failure_class is None
     assert result.evidence_sha256 is not None and result.assets
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["unstopped"] is True and record["cleanup"] == why and record["evidence_sha256"] == result.evidence_sha256
     entry = _calls()[-1]
     assert entry["status"] == "done" and entry["unstopped"] is True and entry["cleanup"] == why and "failure_class" not in entry
@@ -3173,7 +3187,7 @@ def test_a_lookup_stopped_before_it_ran_whose_guard_cannot_be_removed_is_a_refus
     assert result.status == "refused" and result.reasons == [f"{LANE_STOP}; egress guard {lookup.guard_box.name} may not have been removed: {RM_STALLED}"]
     entry = _calls()[-1]
     assert entry["lane_stopped"] is True and entry.get("unstopped") is True and lookup.tool_box is None and fake.tools == []
-    assert json.loads(result.record.read_text())["unstopped"] is True
+    assert json.loads(sealed.text(result.record))["unstopped"] is True
     # The lookup comes before the call's commit, so it wrote no start; the halt sweeps the lanes daemon.
     assert entry["start_entry"] is None and _open_starts() == []
 
@@ -3209,12 +3223,15 @@ def test_a_chain_broken_during_a_call_refuses_its_record_cleanly_and_keeps_the_e
     fake.answers = {"nmap.service_scan": lambda r: NMAP_XML}
     _break_tail_while_the_tool_runs(fake)
     assert _cli_run(verified, tmp_path) == 2
-    (record,) = (home / "runs" / "r1").glob("*-done.json")
+    (record,) = records.run_dir("lab-001", "r1").glob("*-done.json")
     err = capsys.readouterr().err
     assert "was changed after it was written" in err and str(record) in err
-    assert (home / "evidence" / json.loads(record.read_text())["evidence_sha256"]).read_bytes() == NMAP_XML
     assert json.loads(audit.chain_path("lab-001").read_text().splitlines()[-1])["kind"] == audit.CALL_STARTED
     assert "may still run" not in err and not audit.halted("lab-001")
+    # The call sealed with the writer card it read at its start; with the edit undone, the evidence opens.
+    chain = audit.chain_path("lab-001")
+    chain.write_text(chain.read_text().replace('"tool": "naabu"', '"tool": "nmap"'))
+    assert sealed.evidence_bytes("lab-001", hashlib.sha256(NMAP_XML).hexdigest()) == NMAP_XML
 
 
 @needs_opa
@@ -3228,7 +3245,7 @@ def test_a_broken_tail_after_an_unstopped_call_names_the_container_and_the_halt_
     _break_tail_while_the_tool_runs(fake)
     assert _cli_run(verified, tmp_path) == 2
     (tool,) = fake.tools
-    (record,) = (home / "runs" / "r1").glob("*-failed.json")
+    (record,) = records.run_dir("lab-001", "r1").glob("*-failed.json")
     err = capsys.readouterr().err
     assert str(record) in err and tool.name in err and fake.daemon.host in err
     assert "knight halt lab-001 --reason 'a call may still run'" in err
@@ -3298,7 +3315,7 @@ def test_a_name_off_the_lab_resolves_over_dns_over_https_and_starts_no_container
     (tool,) = docker.calls
     assert "-sL" not in tool and tool[-1] == "203.0.113.7"
     assert docker.guards[0][:2] == ("203.0.113.7", "knight-egress") and docker.resolve_guards == []
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     resolved = record["resolve"]
     assert (resolved["via"], resolved["network"], resolved["name"], resolved["address"], resolved["dnssec"]) == ("doh", "knight-egress", NAME, "203.0.113.7", "validated")
     assert resolved["resolvers"] == [R1, R2] and set(resolved["answers"]) == {R1, R2} and "refused" not in resolved
@@ -3348,7 +3365,7 @@ def test_a_name_off_the_lab_the_resolvers_cannot_agree_on_is_refused_with_every_
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "refused" and result.gate_refused is False
     assert docker.calls == [] and docker.guard_events == []
-    resolved = json.loads(result.record.read_text())["resolve"]
+    resolved = json.loads(sealed.text(result.record))["resolve"]
     assert resolved["answers"][R1]["A"]["addresses"] == ["203.0.113.7"] and resolved["answers"][R2]["A"]["addresses"] == ["203.0.113.8"]
     assert resolved["refused"] == result.reasons[0] and resolved["address"] is None and resolved["lookups"]
 
@@ -3370,7 +3387,7 @@ def test_a_halt_during_a_lookup_off_the_lab_stops_it_before_the_next_query(home,
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world.prover())
     assert result.status == "refused" and result.reasons == ["engagement halted by kill switch before the tool started"]
     assert world.queries() == 2 and docker.calls == [] and docker.guard_events == []
-    resolved = json.loads(result.record.read_text())["resolve"]
+    resolved = json.loads(sealed.text(result.record))["resolve"]
     assert len(resolved["lookups"]) == 2 and resolved["refused"] == result.reasons[0]
 
 
@@ -3384,7 +3401,7 @@ def test_a_run_stop_during_a_lookup_marks_the_record_run_stopped(home, docker, q
     assert result.status == "refused" and result.reasons == [stop]
     assert world.queries() == 1 and docker.calls == []
     assert _calls()[-1]["run_stopped"] is True
-    resolved = json.loads(result.record.read_text())["resolve"]
+    resolved = json.loads(sealed.text(result.record))["resolve"]
     assert len(resolved["lookups"]) == 1 and resolved["refused"] == stop
 
 
@@ -3414,7 +3431,7 @@ def test_a_call_to_a_name_off_the_lab_builds_no_list_scan_image(home, docker, qu
     crawl = dict(OFF_LAB, lane="web", tool="scrapling", profile="fetch", inputs={"scheme": "http", "port": 80, "max_pages": 50})
     result = run.execute(crawl, off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert ensured == ["crawler"], result.reasons
-    assert "resolve_image" not in json.loads(result.record.read_text())
+    assert "resolve_image" not in json.loads(sealed.text(result.record))
 
 
 def test_the_resolve_step_never_runs_a_container_for_a_name_off_the_lab():
@@ -3454,7 +3471,7 @@ def test_one_call_makes_the_guard_image_ready_once_and_leaves_the_egress_network
     assert ensured == ["image"]
     assert callable(started[0].pop("step"))
     assert started == [{
-        "port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(result.record.read_text())["call_id"], "attempt": 1,
+        "port": None, "image": "knight-guard:test", "daemon": daemons.lanes(), "resolve": False, "call_id": json.loads(sealed.text(result.record))["call_id"], "attempt": 1,
         "deadline": _hard(), "until": _hard() + timedelta(seconds=120),
     }]
 
@@ -3495,7 +3512,7 @@ def test_a_name_off_the_lab_reaches_only_the_tool_through_the_backend(home, quie
     monkeypatch.setattr(container, "backend", lambda daemon=None: box)
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "done", result.reasons
-    call_id = json.loads(result.record.read_text())["call_id"]
+    call_id = json.loads(sealed.text(result.record))["call_id"]
     hard = _hard()
     isolation = container.Isolation(
         "knight-egress", "r1", "lab-001", "scout", allowed="203.0.113.7", guard_image="guard-img", call_id=call_id, attempt=1, deadline=hard, until=hard + timedelta(seconds=120),
@@ -3516,7 +3533,7 @@ def test_an_ipv6_literal_off_the_lab_is_refused_before_the_claim_as_untested(hom
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
-    assert _calls()[-1]["family_untested"] is True and json.loads(result.record.read_text())["family_untested"] is True
+    assert _calls()[-1]["family_untested"] is True and json.loads(sealed.text(result.record))["family_untested"] is True
     assert cred._refused_since_renewal() == 0
 
 
@@ -3590,7 +3607,7 @@ def test_the_untested_mark_reaches_the_audit_entry(home, docker, quiet_host):
     result = run.execute(dict(OFF_LAB), off_lab_scope("2001:db8::/32"), Path("unused.pub"), prover=world_of("2001:db8::7").prover())
     assert result.status == "refused" and result.reasons == [f"{NAME!r} has only IPv6 addresses (AAAA) in public DNS (2001:db8::7); {UNTESTED}, so its IPv6 family is recorded untested"]
     assert _calls()[-1]["family_untested"] is True
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["family_untested"] is True and record["resolve"]["families"]["6"]["agreed"] == ["2001:db8::7"]
     assert cred._refused_since_renewal() == 0 and docker.calls == []
 
@@ -3686,6 +3703,7 @@ def test_a_call_killed_by_a_stale_proof_is_halted_with_that_cause(tmp_path, home
     sc = lab_letter()
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
+    sealed.key(verified["engagement"], verified)
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     on_the_clock(monkeypatch, lambda: world.clock[0])
     outage: set[str] = set()
@@ -3852,7 +3870,7 @@ def test_a_tool_killed_at_the_window_end_is_halted_window_closed(verified, home,
     assert result.reasons[0].endswith("; this call's container was killed" if confirmed else "may still run")
     entry = _calls()[-1]
     assert entry["status"] == "halted" and entry["cause"] == "window_closed" and entry["failure_class"] == "policy"
-    assert "failure" not in json.loads(result.record.read_text())
+    assert "failure" not in json.loads(sealed.text(result.record))
     assert entry.get("unstopped", False) is (not confirmed)
     (tool,) = fake.tools
     assert tool.tool_box.state == ("killed" if confirmed else "running")
@@ -3953,7 +3971,7 @@ def test_a_screen_that_raises_refuses_the_call_with_its_lookup_record(home, dock
     result = run.execute(dict(OFF_LAB), off_lab_scope(), Path("unused.pub"), prover=world_of("203.0.113.7").prover())
     assert result.status == "refused"
     assert result.reasons == [f"cannot screen the answers for {NAME!r}: AddressError: address 'fe80::1%x.example.test' carries an IPv6 zone, which is free text; refused"]
-    resolved = json.loads(result.record.read_text())["resolve"]
+    resolved = json.loads(sealed.text(result.record))["resolve"]
     assert resolved["address"] == "203.0.113.7" and resolved["lookups"]
     assert _calls()[-1]["status"] == "refused" and docker.calls == [] and docker.guard_events == []
 
@@ -4058,7 +4076,7 @@ def test_the_run_loop_refuses_the_unspecified_address_off_the_lab_before_the_cla
     assert docker.calls == [] and docker.guard_events == []
     kinds = [e["kind"] for e in audit.read("lab-001")]
     assert _claims() == [] and "call_started" not in kinds
-    assert "family_untested" not in _calls()[-1] and "family_untested" not in json.loads(result.record.read_text())
+    assert "family_untested" not in _calls()[-1] and "family_untested" not in json.loads(sealed.text(result.record))
     assert cred._refused_since_renewal() == 1
 
 
@@ -4091,7 +4109,7 @@ def test_a_lab_name_never_reaches_a_dns_over_https_resolver(verified, home, dock
     world = World()
     result = run.execute(dict(SCAN), verified[0], verified[2], prover=world.prover())
     assert result.status == "done", result.reasons
-    assert world.queries() == 0 and json.loads(result.record.read_text())["resolve"] == LAB_RESOLVE
+    assert world.queries() == 0 and json.loads(sealed.text(result.record))["resolve"] == LAB_RESOLVE
 
 
 # --- A suffix list that cannot be read --------------------------------------------
@@ -4114,7 +4132,7 @@ def test_a_suffix_list_that_cannot_be_read_refuses_a_call_off_the_lab_with_a_rec
     why = f"cannot read {str(path)!r}: " if broken == "missing" else f"{path} differs from the release Knight pins"
     assert result.status == "refused" and result.reasons[0].startswith(f"cannot look up {NAME!r}: {why}")
     assert world.queries() == 0 and docker.calls == [] and docker.guard_events == []
-    record = json.loads(result.record.read_text())
+    record = json.loads(sealed.text(result.record))
     assert record["status"] == "refused" and "resolve" not in record
     assert _calls()[-1]["status"] == "refused"
 
@@ -4128,7 +4146,27 @@ def test_a_loot_store_that_cannot_be_written_fails_the_call_and_records_it(verif
     (home / "loot").write_text("not a folder\n")
     result = run.execute(dict(ZAP_SCAN), verified[0], verified[2])
     assert result.status == "failed" and "loot store" in result.reasons[0], result.reasons
-    record = json.loads(result.record.read_text())
-    assert record["failure"] == "harness" and "KNIGHTCANARY" not in result.record.read_text()
+    record = json.loads(sealed.text(result.record))
+    assert record["failure"] == "harness" and "KNIGHTCANARY" not in sealed.text(result.record)
     entry = [e for e in audit.entries("lab-001") if e["kind"] == "call" and e["data"]["run_id"] == "z1"][-1]
     assert entry["data"]["evidence_sha256"] == result.evidence_sha256
+
+
+# --- A call seals what it writes, so it needs its engagement's writer card before its first entry -------
+# Each test below failed before its fix: a call wrote plaintext and needed no key.
+
+
+def test_a_call_with_no_writer_card_is_refused_infra_fatal_before_any_entry(verified, home, docker):
+    # Passphrase custody makes no key inside a run, which never asks for one; the call is refused, unrecorded and uncounted.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "refused" and result.failure_class == "infra_fatal"
+    assert "has no evidence key" in result.reasons[0] and "knight evidence migrate lab-001" in result.reasons[0]
+    assert result.record is None and docker.calls == []
+    assert audit.read("lab-001") == []
+    # File custody makes the key at the first call, once, and anchors it before the call's own entries.
+    (home / "knight.toml").write_text('[evidence]\ncustody = "file"\n')
+    run.execute(dict(SCAN, tool="no-such-tool"), verified[0], verified[2])
+    run.execute(dict(SCAN, tool="no-such-tool"), verified[0], verified[2])
+    assert [e["kind"] for e in audit.read("lab-001")] == ["evidence_key", "call", "call"]

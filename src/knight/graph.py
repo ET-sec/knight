@@ -246,6 +246,7 @@ def build(engagement: str, upto: int | None = None) -> dict[str, Any]:
 def _build(engagement: str, upto: int | None) -> dict[str, Any]:
     """build's work: records and evidence come through records.py, whose RecordError build turns into a GraphError."""
     head, entries = records.counted(engagement, upto)
+    reader = records.open(engagement)
     hosts: dict[str, dict[str, Any]] = {}
     services: dict[str, dict[str, Any]] = {}
     apps: dict[str, dict[str, Any]] = {}
@@ -259,7 +260,7 @@ def _build(engagement: str, upto: int | None) -> dict[str, Any]:
             # A crawl that failed: the job, how often and why, so the selector can stop proposing an origin that keeps
             # failing. Only the target's doing counts: the tool's own exit and output the parser refused. Docker's own
             # exits, Knight's output cap, a kill at Knight's timeout and a harness error do not.
-            body = records.read_record(engagement, data)
+            body = reader.read_record(data)
             cause = body.get("failure")
             if cause not in COUNTED_FAILURES:
                 continue
@@ -270,12 +271,12 @@ def _build(engagement: str, upto: int | None) -> dict[str, Any]:
             continue
         if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") != "done":
             continue
-        body = records.read_record(engagement, data)
+        body = reader.read_record(data)
         name = data["record"]
         job = _done_job(body["call"], name)
         done[_hash(job)] = job
         if body.get("pages") is not None:
-            _web(body, job, name, hosts, apps, pages)
+            _web(reader, body, job, name, hosts, apps, pages)
             if body["pages"]:
                 sources.append(data["record_sha256"])
         assets = body.get("assets")
@@ -285,7 +286,7 @@ def _build(engagement: str, upto: int | None) -> dict[str, Any]:
             raise GraphError(f"record {name} holds assets that are not a list")
         if not assets:
             continue
-        evidence = records.evidence_digest(body, name)
+        evidence = reader.evidence_digest(body, name)
         sources.append(data["record_sha256"])
         target = canonical_target(body["call"]["target"])
         approved = body["call"].get("resolved_address")
@@ -357,7 +358,7 @@ def _technologies(app_pages: list[dict[str, Any]]) -> list[dict[str, str]]:
     return [{"header": h, "value": v, "basis": "inferred"} for h, v in sorted(seen)[:MAX_TECHNOLOGIES]]
 
 
-def _web(body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, Any], apps: dict[str, Any], pages: dict[str, Any]) -> None:
+def _web(reader: records.Reader, body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, Any], apps: dict[str, Any], pages: dict[str, Any]) -> None:
     """A finished crawl's pages as a web app node and page nodes. Raises GraphError on any record it cannot trust."""
     found = body["pages"]
     if not isinstance(found, list) or len(found) > parse.MAX_PAGES:
@@ -369,7 +370,7 @@ def _web(body: dict[str, Any], job: dict[str, Any], name: str, hosts: dict[str, 
     where = origin(job["inputs"])
     if where is None:
         raise GraphError(f"record {name} is a crawl whose inputs name no scheme from {list(SCHEMES)} and port")
-    evidence = records.evidence_digest(body, name)
+    evidence = reader.evidence_digest(body, name)
     approved = body["call"].get("resolved_address")
     address = _ip(approved) if isinstance(approved, str) else None
     if address is None:

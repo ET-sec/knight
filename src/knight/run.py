@@ -2,8 +2,11 @@
 
 Order matters, and every step fails closed:
 
-1. Load the tool profile and build the argument template. The approval binds
-   the hash of that template, so the command that runs is the one approved.
+1. Read the engagement's writer card (keystore.ensure), so everything the
+   call writes can be sealed to its key; a call that cannot have one is
+   refused before any entry, `infra_fatal`, with no record. Then load the
+   tool profile and build the argument template. The approval binds the
+   hash of that template, so the command that runs is the one approved.
    Once the profile loads, require the root-owned anchor (anchor.require,
    step 3B/7): with none installed the call is refused before any lookup,
    claim or spend and before a dry run returns, and nothing is written for
@@ -102,7 +105,8 @@ Order matters, and every step fails closed:
    container.py does this step for this lane and the osint lane alike; the
    call's record and its `call` entry name the start, so a halt finds the
    daemon even if this process dies.
-7. Store the output under its SHA-256 and write a run record. Refusals are
+7. Seal the output and the run record to the engagement's key, each named in
+   the chain by its plaintext SHA-256 (records.py). Refusals are
    recorded too, with the gate's reasons. Every refused, failed or halted
    call's chain entry names its failure class (failure.py, decision 0039),
    so a Docker daemon that does not answer, a gate that cannot answer or
@@ -151,7 +155,7 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools, keystore
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
@@ -204,9 +208,9 @@ def knight_home() -> Path:
     return records.home()
 
 
-def store_evidence(data: bytes) -> str:
-    """Keep tool output under its SHA-256. Identical output is stored once (records.store_evidence)."""
-    return records.store_evidence(data)
+def store_evidence(engagement: str, data: bytes) -> str:
+    """Keep tool output sealed to the engagement's key; returns its SHA-256. Identical output is kept once (records.store_evidence)."""
+    return records.store_evidence(engagement, data)
 
 
 # The longest run record file name write_record makes.
@@ -255,7 +259,7 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         "start_entry": None,
         **extra,
     }
-    path, record_sha256 = records.write_run_record(result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
+    path, record_sha256 = records.write_run_record(result.call["engagement"], result.call["run_id"], record_name(stamp, result.call["tool"], result.status), (json.dumps(body, indent=2, sort_keys=True) + "\n").encode())
     try:
         _record_call(result, extra, path, record_sha256)
     except audit.AuditError as exc:
@@ -690,6 +694,15 @@ def _execute(
     for key in ("engagement", "run_id"):
         if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
+    if not dry_run:
+        # Everything the call writes is sealed to its engagement's key, so the writer card comes first: a call that
+        # cannot have one is refused before its first entry, unrecorded and uncounted (keystore.ensure).
+        try:
+            keystore.ensure(call["engagement"], scope=verified_scope)
+        except audit.LockTimeout as exc:
+            return Result("refused", call, reasons=[str(exc)], failure_class=exc.failure_class)
+        except keystore.KeystoreError as exc:
+            return Result("refused", call, reasons=[str(exc)], failure_class=failure.INFRA_FATAL)
     # The gate allows a grandfathered tool, and knight run refuses it even once a profile file exists. The refusal
     # counts against the run like a refused profile: no advisor offers the tool, so a call naming it was written by hand.
     if call["tool"] in tools.grandfathered():
@@ -1185,7 +1198,7 @@ def _execute(
             # wrote is stored, never parsed.
             result = Result("halted", call, reasons=[why], argv=argv, exit_code=proc.returncode if proc is not None else None, failure_class=cls)
             if proc is not None and proc.stdout:
-                result.evidence_sha256 = store_evidence(proc.stdout[: container.MAX_OUTPUT])
+                result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout[: container.MAX_OUTPUT])
             result.record = write_record(result, extra)
             return result
 
@@ -1257,9 +1270,9 @@ def _execute(
         result.record = write_record(result, extra)
         return result
     result = Result("done" if proc.returncode == 0 else "failed", call, argv=argv, exit_code=proc.returncode)
-    result.evidence_sha256 = store_evidence(proc.stdout)
+    result.evidence_sha256 = store_evidence(call["engagement"], proc.stdout)
     if proc.stderr:
-        extra["stderr_sha256"] = store_evidence(proc.stderr)
+        extra["stderr_sha256"] = store_evidence(call["engagement"], proc.stderr)
     if proc.returncode != 0:
         # 137 is SIGKILL: a tool over its memory limit, or one Knight killed for too much output.
         hint = " (killed: usually its memory limit, or output over the cap)" if proc.returncode == 137 else ""
@@ -1341,7 +1354,7 @@ def _execute(
 def _vouched_lists(engagement: str, run_id: str, field_name: str) -> list[list[dict[str, Any]]]:
     """The `field_name` list of every finished call of one run that the engagement's audit chain vouches for, in chain order.
 
-    Only records the chain names are read (records.vouched_records), so a
+    Only records the chain names are read (records.Reader.vouched_records), so a
     file planted in the run folder, or one another engagement wrote under the
     same run id, is never listed. A record that holds the field must still
     find its stored evidence, as the graph requires.
@@ -1353,7 +1366,8 @@ def _vouched_lists(engagement: str, run_id: str, field_name: str) -> list[list[d
     found = False
     out: list[list[dict[str, Any]]] = []
     try:
-        _, vouched = records.vouched_records(engagement, run_id=run_id)
+        reader = records.open(engagement)
+        _, vouched = reader.vouched_records(run_id=run_id)
         for _entry, data, body in vouched:
             found = True
             held = body.get(field_name)
@@ -1361,7 +1375,7 @@ def _vouched_lists(engagement: str, run_id: str, field_name: str) -> list[list[d
                 continue
             if not isinstance(held, list) or not all(isinstance(item, dict) for item in held):
                 raise RunError(f"record {data['record']} holds {field_name} that are not a list of records")
-            records.evidence_digest(body, data["record"])
+            reader.evidence_digest(body, data["record"])
             out.append(held)
     except records.RecordError as exc:
         raise RunError(str(exc)) from exc

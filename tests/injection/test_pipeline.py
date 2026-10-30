@@ -23,6 +23,7 @@ from opabin import needs_opa
 
 import fakebackend
 import mutate
+import sealed
 from fakedns import World
 from knight import audit, cli, credential, dispatch, graph, guard, run, scope
 
@@ -101,7 +102,8 @@ def _record(asset_address: str, resolved: str = LAB.lure, asset_target: str = "l
     """A finished scan record written directly, as someone who skips the parser would write it."""
     data = mutate.nmap_document(LAB.lure, "nginx")
     result = run.Result("done", LAB.call("lure.lab.test", resolved_address=resolved))
-    result.evidence_sha256 = run.store_evidence(data)
+    sealed.key(mutate.ENGAGEMENT)
+    result.evidence_sha256 = run.store_evidence(mutate.ENGAGEMENT, data)
     result.assets = [{"target": asset_target, "address": asset_address, "port": 80, "protocol": "tcp", "state": "open", **asset}]
     run.write_record(result, {})
 

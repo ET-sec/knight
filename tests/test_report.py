@@ -15,6 +15,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+import sealed
 import yaml
 from markdown_it import MarkdownIt
 from opabin import needs_opa
@@ -98,8 +99,9 @@ def plant_osint() -> dict:
               "facts": [{"kind": "name", "value": "www.example.com", "candidate": True, "provenance": {"source": "crtsh"}}],
               "people": {"people_by_category": {}}}
     raw = json.dumps(record).encode()
+    sealed.key(ENGAGEMENT)
     _, digest = records.write_osint_record(ENGAGEMENT, "20261020T000000000000Z-crtsh.json", raw)
-    run.store_evidence(raw)
+    run.store_evidence(ENGAGEMENT, raw)
     return audit.append(ENGAGEMENT, records.OSINT_FACTS, {
         "run_id": "o1", "source": "crtsh", "subject_kind": "domain", "subject": "example.com", "record": "20261020T000000000000Z-crtsh.json",
         "record_sha256": digest, "evidence_sha256": digest, "facts": 1, "candidates": 1, "people": 0})
@@ -129,9 +131,11 @@ def test_the_full_tier_renders_from_the_chain_and_records_alone(home, tmp_path, 
     # Building and rendering write nothing to the chain; only the command records what it wrote.
     assert audit.entries(ENGAGEMENT) == before
     fresh = tmp_path / "fresh"
-    for folder in ("audit", "runs", "evidence", "osint"):
+    for folder in ("audit", "engagements"):
         shutil.copytree(home / folder, fresh / folder)
+    shutil.copy2(home / "kek.file", fresh / "kek.file")
     monkeypatch.setenv("KNIGHT_HOME", str(fresh))
+    records.forget()
     assert rendered(signed) == first
     assert b"`example.com`" in first and b"F-" in first
 
@@ -218,7 +222,8 @@ def test_hostile_alert_text_renders_inert(home, signed):
     # KN-AGT-20, the_report_renders_no_target_link: text a target wrote becomes no link, image or HTML.
     hostile = json.loads(HOSTILE.read_text())
     raw = ZAP_JUICE_SHOP.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     alerts[0].update(hostile)
     run.write_record(run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}})
@@ -321,6 +326,7 @@ def seqs_of(raw: bytes, cid: str) -> set[int]:
 def refused_call(target="juice-shop.lab.test", reasons=("refused for the test",), failure_class=None, run_id="rx", lane="web", tool="zap", profile="baseline"):
     """A refused call's record and chain entry, as the run loop writes them; its entry."""
     call = {"engagement": ENGAGEMENT, "run_id": run_id, "lane": lane, "tool": tool, "profile": profile, "target": target}
+    sealed.key(ENGAGEMENT)
     run.write_record(run.Result("refused", call, reasons=list(reasons), failure_class=failure_class), {})
     return last_call()
 
@@ -402,6 +408,7 @@ def test_a_halt_and_a_lane_stop_are_listed_under_stops(home, signed, idle_daemon
 def test_a_call_with_no_profile_reads_empty_in_methodology_and_cleanup(home, signed):
     # A scout call records `profile: null`; sections 3 and 9 show no profile, as section 10 does, and never the word None.
     scout = {k: v for k, v in SCAN.items() if k not in ("profile", "inputs")}
+    sealed.key(ENGAGEMENT)
     run.write_record(run.Result("done", {**scout, "run_id": "n1", "lane": "scout", "tool": "nmap", "resolved_address": APPROVED}, assets=[]), {})
     assert last_call()["data"].get("profile") is None
     raw = rendered(signed)
@@ -495,7 +502,8 @@ def scan_session_values(run_id="s1", engagement=ENGAGEMENT):
     """A ZAP baseline whose alerts carry session values (1.1b's fixture), written as a record from before loot existed, so
     findings.collect scrubs it at read time; the record names the image it ran from."""
     raw = SESSION_VALUES.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(engagement)
+    ev = run.store_evidence(engagement, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     call = {**SCAN, "engagement": engagement, "run_id": run_id, "resolved_address": APPROVED}
     run.write_record(run.Result("done", call, evidence_sha256=ev, alerts=alerts), {"origin": {"scheme": "http", "port": 3000}, "image": IMAGE})

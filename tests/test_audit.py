@@ -616,6 +616,23 @@ def test_cli_verify_missing_chain(home, capsys):
     assert "no audit chain" in capsys.readouterr().err
 
 
+# Slice 2.1 pins this: the chain is read without the evidence key, so verify and show work with custody gone.
+
+
+def test_audit_verify_needs_no_key(home, capsys):
+    from knight import keystore, records
+
+    keystore.create("lab-001", keystore.FileCustody(), scope={})
+    call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": "juice-shop.lab.test"}
+    run.write_record(run.Result("refused", call, reasons=["a reason"]), {})
+    keystore.FileCustody.path().unlink()
+    shutil.rmtree(records.keys_dir("lab-001"))
+    assert cli.main(["audit", "verify", "lab-001"]) == 0
+    assert "2 entries" in capsys.readouterr().out
+    assert cli.main(["audit", "show", "lab-001"]) == 0
+    assert "evidence_key" in capsys.readouterr().out
+
+
 # --- Halt sweeps every recorded and known daemon -------------------------------
 # Each test below failed before its fix.
 

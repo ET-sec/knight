@@ -166,7 +166,7 @@ def test_page_text_never_changes_a_candidate(home, tmp_path, keys):
     ).encode()
     call = {"engagement": "lab-001", "run_id": "rc", "lane": "web", "tool": "scrapling", "profile": "fetch", "target": TARGET, "resolved_address": "172.18.0.2", "inputs": {"scheme": "http", "port": 80, "max_pages": 50}}
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     from knight import parse
 
     result.pages = [{"target": TARGET, **p} for p in parse.scrapling_crawl_v1(data)]

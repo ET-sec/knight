@@ -25,6 +25,7 @@ import pytest
 import yaml
 from opabin import needs_opa
 
+import sealed
 from knight import findings, profile
 from knight.verify import web
 from knight import run as loop  # run() below starts the tool as a process
@@ -338,7 +339,7 @@ def test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_
     assert tail[tail.index("--host-header") + 1] == "juice-shop.lab.test:3000" and tail[tail.index("--method") + 1] == "GET"
     assert tail[tail.index("--path") + 1] == "/" and tail[tail.index("--port") + 1] == "3000"
     assert result.call["egress_port"] == 3000 and result.alerts is None and result.assets is None
-    text = result.record.read_text()
+    text = sealed.text(result.record)
     record = json.loads(text)
     assert [r["send"] for r in record["responses"]] == [1, 2, 3] and "KNIGHTCANARYREPLAY0001" not in text
     assert record["responses"][0]["headers"] == [["set-cookie", None], ["x-content-type-options", "nosniff"]]

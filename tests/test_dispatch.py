@@ -10,6 +10,7 @@ import pytest
 
 import dockercli
 import livelab
+import sealed
 from knight import audit, cli, container, dispatch, osint, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -661,6 +662,8 @@ def test_an_exception_that_escapes_a_call_is_recorded_as_infrastructure(monkeypa
 
     monkeypatch.setattr(run, "execute", broken)
     monkeypatch.setattr(osint, "execute", broken)
+    # The record of the refusal is sealed, so the engagement has its key, as after its first call.
+    sealed.key("lab-001")
     c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
     results = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
     assert results[0].status == "refused" and results[0].reasons == ["RuntimeError: the lane fell over"]
@@ -870,6 +873,7 @@ def test_a_chain_lock_timeout_that_escapes_a_call_is_recorded_infra_transient(mo
 
     monkeypatch.setattr(run, "execute", locked)
     monkeypatch.setattr(osint, "execute", locked)
+    sealed.key("lab-001")
     c = lookup(1) if lane == "osint" else dict(call("juice-shop.lab.test", 1))
     (result,) = dispatch.execute_many([c], OSINT_SCOPE, Path("x"), workers=1)
     assert result.status == "refused" and result.failure_class == "infra_transient"

@@ -143,3 +143,19 @@ def test_a_container_start_whose_verb_is_not_a_literal_is_still_read(tmp_path):
     )
     errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/fine.py": fine}, check="check_container_logs")
     assert errors == [f"src/knight/stray.py:{line}: {LOGS}" for line in (2, 3, 4)]
+
+
+# --- Each engagement's sealed store and its keys are evidence folders too ----------------------------
+# Each test below failed before its fix: EVIDENCE_FOLDERS named neither folder.
+
+
+def test_a_path_into_engagements_outside_records_is_refused(tmp_path):
+    body = (
+        "from pathlib import Path\n"
+        "\n"
+        "home = Path('h')\n"
+        "a = home / 'engagements' / 'e.noindex'\n"
+        "b = home.joinpath('e', 'keys')\n"
+    )
+    errors = checked(tmp_path, {"src/knight/stray.py": body, "src/knight/records.py": body})
+    assert errors == [f"src/knight/stray.py:{line}: {WHY}" for line in (4, 5)]

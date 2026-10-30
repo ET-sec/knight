@@ -21,8 +21,9 @@ engagement's evidence can be shredded at close.
 
 The writer card (`writer.json`) holds the evidence public key, the suite writers seal with, and the name, token and
 loot handle keys. It holds nothing that opens evidence, so runs and OSINT lookups read only the card: they never
-unwrap the root and never ask for a passphrase (owner decision A, encrypt-only). Read commands unwrap the root
-through custody (`unwrapped`).
+unwrap the root and never ask for a passphrase (owner decision A, encrypt-only). Before its first entry a call asks
+`ensure` for the card, which makes the key there only under file custody. Read commands unwrap the root through
+custody (`unwrapped`).
 
 Making a key appends one `evidence_key` entry (`KEY`) to the engagement's audit chain with the public key's SHA-256,
 the card's SHA-256, the suite and the custody kind. `writer_card` refuses a card that does not match that entry, and
@@ -44,6 +45,7 @@ import resource
 import secrets
 import stat
 import sys
+import tempfile
 import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -115,6 +117,31 @@ def _read_private(path: Path) -> bytes:
             return fh.read()
     finally:
         os.close(fd)
+
+
+def _create_whole(path: Path, data: bytes) -> None:
+    """Make `path` an owner-only file holding `data`, unless another writer made it first.
+
+    The bytes go to a new file beside it, which is then linked in under the name. A link never replaces a file, so the
+    first writer wins, and a reader that finds the name finds every byte: two calls starting at once never read a
+    key encryption key half written."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            paths.flush(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    paths.fsync_dir(path.parent)
 
 
 def _hex(doc: dict[str, Any], field: str, length: int, what: str) -> bytes:
@@ -259,10 +286,7 @@ class FileCustody(Custody):
         path = self.path()
         if create and not path.exists():
             paths.private_dir(path.parent)
-            try:
-                paths.write_private(path, secrets.token_bytes(32))
-            except FileExistsError:
-                pass
+            _create_whole(path, secrets.token_bytes(32))
         try:
             kek = _read_private(path)
         except FileNotFoundError as exc:
@@ -491,7 +515,11 @@ def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: i
 def writer_card(engagement: str) -> WriterCard:
     """The engagement's writer card, once it matches the `evidence_key` entry in the verified chain. Never unwraps."""
     _check_id(engagement)
-    anchor = _anchor(_entries(engagement), engagement)
+    return _writer_card(engagement, _entries(engagement))
+
+
+def _writer_card(engagement: str, entries: list[dict[str, Any]]) -> WriterCard:
+    anchor = _anchor(entries, engagement)
     path = records.keys_dir(engagement) / CARD
     try:
         card = _decode_card(_read_private(path), path)
@@ -502,6 +530,66 @@ def writer_card(engagement: str) -> WriterCard:
         raise KeystoreError(f"the writer card {path} does not match the evidence key its audit chain names; a card "
                             "that may be planted is refused")
     return card
+
+
+# The writer card ensure last read for each engagement in this process, by $KNIGHT_HOME and engagement. An engagement
+# has one key for good, so a call seals with the card it was handed at its start, even when the chain breaks under it.
+_ENSURED: dict[tuple[str, str], WriterCard] = {}
+
+
+def ensured(engagement: str) -> WriterCard:
+    """The writer card ensure handed out for the engagement in this process, or else writer_card's."""
+    held = _ENSURED.get((str(records.home()), engagement))
+    return held if held is not None else writer_card(engagement)
+
+
+def forget() -> None:
+    """Drop every writer card ensure handed out, so the next writer reads the card again."""
+    _ENSURED.clear()
+
+
+def ensure(engagement: str, *, scope: dict[str, Any]) -> WriterCard:
+    """The writer card a run or a lookup seals with, its key made first under file custody when the engagement has none.
+
+    The card is kept for the process (`ensured`), so what the call writes is sealed with it.
+    """
+    card = _ensure(engagement, scope)
+    _ENSURED[(str(records.home()), engagement)] = card
+    return card
+
+
+def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
+    """ensure's work.
+
+    Asked before a call's first entry, so a refusal leaves nothing in the chain. A run never asks for a passphrase, so
+    under passphrase custody an engagement with no key is refused and pointed at `knight evidence migrate`, which
+    makes one with the operator there. An engagement whose chain names records written before it had a key is refused
+    the same way, under either kind: a key made beside them would leave them unsealed. `scope` is the call's
+    verified scope, which `create` reads for its authorization mode. A chain lock that runs out raises audit.LockTimeout.
+    """
+    _check_id(engagement)
+    try:
+        entries = audit.entries(engagement)
+    except audit.LockTimeout:
+        # Knight's own lock: the caller classes it as infrastructure, never as a chain that does not verify.
+        raise
+    except audit.AuditError as exc:
+        raise KeystoreError(f"the audit chain of {engagement} does not verify: {exc}") from exc
+    if any(entry.get("kind") == KEY for entry in entries):
+        return _writer_card(engagement, entries)
+    if records.unmigrated(entries):
+        raise KeystoreError(records.migrate_refusal(engagement))
+    custody = configured()
+    if custody.kind != FileCustody.kind:
+        raise KeystoreError(f"engagement {engagement} has no evidence key, and {custody.kind} custody makes one only with "
+                            f"the operator there, never inside a run; run: knight evidence migrate {engagement}")
+    try:
+        return create(engagement, custody, scope=scope)
+    except KeystoreError:
+        # Another call of the same engagement may have made the key between the read above and the chain's lock.
+        if any(entry.get("kind") == KEY for entry in _entries(engagement)):
+            return writer_card(engagement)
+        raise
 
 
 @dataclass(frozen=True)

@@ -157,7 +157,7 @@ def verify(
     _head, entries = records.counted(engagement)
     by_record = {e["data"]["record"]: e for e in entries
                  if e.get("kind") == "call" and isinstance(e.get("data"), dict) and e["data"].get("run_id") == run_id and isinstance(e["data"].get("record"), str)}
-    _head, vouched = records.vouched_records(engagement, statuses=("done", "failed"), run_id=run_id)
+    _head, vouched = records.open(engagement).vouched_records(statuses=("done", "failed"), run_id=run_id)
     bodies = {data["record"]: body for _entry, data, body in vouched}
     for group, result in zip(groups, results, strict=True):
         report.results.append(result)

@@ -1,37 +1,60 @@
-"""Records the audit chain vouches for: the one module that names Knight's evidence folders, writes records and reads them back.
+"""Records the audit chain vouches for: the one module that names Knight's evidence folders, seals records and reads them back.
 
-Every evidence folder under $KNIGHT_HOME is named here and nowhere else:
-`evidence/` (tool output kept under its SHA-256), `runs/<run_id>/` (run
-records), `osint/<engagement>/` with its `records/` and `raw/` folders,
-`loot/<engagement>/` (the secrets loot.py moved out of run records, under
-their handles), and `reports/<engagement>/` (the reports `knight report
-render` wrote). The writers (`store_evidence`, `write_run_record`,
-`write_osint_record`, `keep_sealed`, `write_report`, and loot.py through
-`loot_dir`) are the only code that puts files there, and the readers below
-are the only code that reads them, with two exceptions. loot.py reads and
-writes its own files under `loot_dir`, the engagement's `handle.key` and one
-file per handle, itself, and `findings.collect` reaches them through
-`loot.scrub`. report.py is the second: `report.lint` and `report.sign` read
-a report file by the path the operator gives, which may be under
-`reports/`. A change to how these folders are read, such as decryption, has
-to cover loot.py and those two report readers too.
+Every evidence folder under $KNIGHT_HOME is named here and nowhere else. Each
+engagement keeps one folder, `engagements/<engagement>.noindex/` (the suffix
+keeps Spotlight out of it), holding `keys/` (its wrapped root and writer card,
+which keystore.py writes and reads), `evidence/` (tool output, one sealed
+object per output under a name keyed by the engagement's name key),
+`runs/<run_id>/` (sealed run records) and `osint/`, with `records/` (sealed
+facts records) and `raw/` (raw replies, still encrypted under the AES key
+osint.py keeps beside them). Two folders stay outside it: `loot/<engagement>/`
+(the secrets loot.py moved out of run records, under their handles) and
+`reports/<engagement>/` (the reports `knight report render` wrote).
+
+Writers hold only the engagement's writer card (keystore.writer_card), so a
+process that writes evidence can never read it back: each object is sealed to
+the engagement's public key (evidence.py). A writer refuses an engagement that
+has no key; a run and a lookup ask keystore.ensure for one before their first
+entry. Every writer returns the SHA-256 of the plaintext, so `evidence_sha256`,
+`record` and `record_sha256` in the chain keep their meaning.
+
+The writers (`store_evidence`, `write_run_record`, `write_osint_record`,
+`keep_sealed`, `write_report`, and loot.py through `loot_dir`) are the only
+code that puts files there, and the reader `open` gives is the only code that
+reads them, with two exceptions. loot.py reads and writes its own files under
+`loot_dir`, the engagement's `handle.key` and one file per handle, itself, and
+`findings.collect` reaches them through `loot.scrub`. report.py is the second:
+`report.lint` and `report.sign` read a report file by the path the operator
+gives, which may be under `reports/`. A change to how these folders are read
+has to cover loot.py and those two report readers too.
+
+`open(engagement)` returns a Reader. The first time it opens an object it
+unwraps the engagement's root through custody (keystore.unwrapped), once per
+process, so a passphrase is asked at most once per command; a reader that
+opens nothing asks for nothing. Each object is decrypted, then its plaintext
+checked against the hash the verified chain holds. Without the key the reader
+raises RecordError naming the evidence key as unavailable. An engagement whose
+chain names records written before it had a key, and holds no
+`evidence_migrated` entry, is refused with the command that seals them,
+`knight evidence migrate`: nothing reads the plaintext layout.
 
 The engagement's audit chain is the index. It is read once and verified,
 and every finished call in it names its run record and that record's
-SHA-256. `vouched_records` reads exactly the records the chain names: a
-record the chain does not name is never read, and a record whose bytes no
-longer match its hash, whose shape is wrong, or that disagrees with its
+SHA-256. `Reader.vouched_records` reads exactly the records the chain names:
+a record the chain does not name is never read, and a record whose plaintext
+no longer matches its hash, whose shape is wrong, or that disagrees with its
 chain entry (engagement, run, target or evidence hash) stops the reader.
-`evidence_digest` checks a record's stored evidence the same way, and
-`vouched_osint` does the same for OSINT facts records. Editing or planting a
-record alone therefore cannot add, change or hide a fact. Someone who can
-also rewrite or truncate the chain can, until the chain head is anchored
-outside the machine (docs/threat-model.md 4.7, Gap).
+`Reader.evidence_digest` checks a record's stored evidence the same way, and
+`Reader.vouched_osint` does the same for OSINT facts records. Editing or
+planting a record alone therefore cannot add, change or hide a fact. Someone
+who can also rewrite or truncate the chain can, until the chain head is
+anchored outside the machine (docs/threat-model.md 4.7, Gap). The chain itself
+(`chain`, `counted`) needs no key, so `knight audit verify` and `knight audit
+show` work without one.
 
 The attack graph, `knight findings`, `knight pages`, `knight assets`,
-`knight osint list` and the report read through this module.
+`knight osint list`, the verifier and the report read through this module.
 """
-
 from __future__ import annotations
 
 import hashlib
@@ -42,7 +65,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from knight import approval, audit, paths
+from knight import approval, audit, evidence, keystore, paths
 
 RECORD_NAME = re.compile(r"[A-Za-z0-9_.-]{1,200}\.json")
 # The name report.write gives a rendered report: the head it is pinned at, its tier and the start of its SHA-256.
@@ -52,6 +75,10 @@ OSINT_RECORD_NAME = re.compile(r"[0-9TZ]+-[a-z0-9_-]+\.json")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # The audit chain kind of an OSINT facts entry (osint.FACTS).
 OSINT_FACTS = "osint_facts"
+# The audit chain kind `knight evidence migrate` appends once it has sealed an engagement's plaintext records.
+MIGRATED = "evidence_migrated"
+# The kind each sealed object names in its header (evidence.Header): tool output, a run record, a facts record.
+EVIDENCE, RUN, FACTS = "evidence", "run", "facts"
 
 
 class RecordError(Exception):
@@ -66,25 +93,23 @@ def home() -> Path:
     return approval.default_ledger().parent
 
 
-def evidence_path(digest: str) -> Path:
-    """Where the evidence stored under `digest` lives. Only a SHA-256 in lower-case hexadecimal names one."""
-    if not SHA256.fullmatch(digest):
+def evidence_path(engagement: str, name_key: bytes, digest: str) -> Path:
+    """Where the engagement keeps the evidence whose plaintext SHA-256 is `digest`: a name keyed by its name key."""
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
         raise RecordError(f"evidence name {digest!r} is not a SHA-256 in lower-case hexadecimal")
-    return home() / "evidence" / digest
+    return engagement_dir(engagement) / "evidence" / evidence.name(name_key, EVIDENCE, digest)
 
 
-def run_dir(run_id: str) -> Path:
-    """The folder that holds one run's records."""
-    if not paths.safe_id(run_id):
+def run_dir(engagement: str, run_id: str) -> Path:
+    """The folder that holds one run's records in one engagement."""
+    if not isinstance(run_id, str) or not paths.safe_id(run_id):
         raise RecordError(f"run id {run_id!r} cannot name a directory")
-    return home() / "runs" / run_id
+    return engagement_dir(engagement) / "runs" / run_id
 
 
 def osint_dir(engagement: str) -> Path:
     """The folder that holds one engagement's OSINT records, raw replies and keys."""
-    if not paths.safe_id(engagement):
-        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
-    return home() / "osint" / engagement
+    return engagement_dir(engagement) / "osint"
 
 
 def loot_dir(engagement: str) -> Path:
@@ -103,7 +128,7 @@ def report_dir(engagement: str) -> Path:
 
 def engagement_dir(engagement: str) -> Path:
     """The folder that holds one engagement's sealed store and keys. The `.noindex` suffix keeps Spotlight out of it."""
-    if not paths.safe_id(engagement):
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
         raise RecordError(f"engagement id {engagement!r} cannot name a folder")
     return home() / "engagements" / f"{engagement}.noindex"
 
@@ -116,31 +141,48 @@ def keys_dir(engagement: str) -> Path:
 # --- writers ----------------------------------------------------------------------
 
 
-def store_evidence(data: bytes) -> str:
-    """Keep tool output under its SHA-256, owner-only. Identical output is stored once."""
+def _card(engagement: str) -> keystore.WriterCard:
+    try:
+        return keystore.ensured(engagement)
+    except keystore.KeystoreError as exc:
+        raise RecordError(f"nothing can be sealed for engagement {engagement!r}: {exc}") from exc
+
+
+def _seal(card: keystore.WriterCard, kind: str, data: bytes) -> bytes:
+    return evidence.seal(card.public_key, evidence.Header(card.engagement, kind), data, suite=card.suite)
+
+
+def store_evidence(engagement: str, data: bytes) -> str:
+    """Keep tool output sealed to the engagement's key, owner-only; returns its plaintext SHA-256. Identical output is kept once per engagement."""
     digest = hashlib.sha256(data).hexdigest()
-    paths.private_dir(home() / "evidence")
-    path = evidence_path(digest)
+    card = _card(engagement)
+    path = evidence_path(engagement, card.name_key, digest)
+    paths.private_dir(path.parent)
     if not path.exists():
-        paths.write_private(path, data)
+        try:
+            paths.write_private(path, _seal(card, EVIDENCE, data))
+        except FileExistsError:
+            pass
     return digest
 
 
-def write_run_record(run_id: str, name: str, raw: bytes) -> tuple[Path, str]:
-    """Write a new run record owner-only; returns its path and the SHA-256 of the bytes written, hashed in memory."""
+def write_run_record(engagement: str, run_id: str, name: str, raw: bytes) -> tuple[Path, str]:
+    """Write a new run record sealed and owner-only; returns its path and the SHA-256 of its plaintext, hashed in memory."""
     if not RECORD_NAME.fullmatch(name):
         raise RecordError(f"run record name {name!r} is not a plain file name")
-    path = paths.private_dir(run_dir(run_id)) / name
-    paths.write_private(path, raw)
+    card = _card(engagement)
+    path = paths.private_dir(run_dir(engagement, run_id)) / name
+    paths.write_private(path, _seal(card, RUN, raw))
     return path, hashlib.sha256(raw).hexdigest()
 
 
 def write_osint_record(engagement: str, name: str, raw: bytes) -> tuple[Path, str]:
-    """Write a new OSINT facts record owner-only; returns its path and the SHA-256 of the bytes written."""
+    """Write a new OSINT facts record sealed and owner-only; returns its path and the SHA-256 of its plaintext."""
     if not OSINT_RECORD_NAME.fullmatch(name):
         raise RecordError(f"OSINT record name {name!r} is not a time stamp and a source")
+    card = _card(engagement)
     path = paths.private_dir(osint_dir(engagement) / "records") / name
-    paths.write_private(path, raw)
+    paths.write_private(path, _seal(card, FACTS, raw))
     return path, hashlib.sha256(raw).hexdigest()
 
 
@@ -218,37 +260,6 @@ def chain(engagement: str) -> list[dict[str, Any]]:
         raise RecordError(f"audit chain for {engagement!r} is broken: {exc}") from exc
 
 
-def read_record(engagement: str, data: dict[str, Any]) -> dict[str, Any]:
-    """The run record one chain entry names, checked against that entry."""
-    name = data.get("record")
-    if not isinstance(name, str) or not RECORD_NAME.fullmatch(name):
-        raise RecordError(f"audit chain names a record that is not a plain file name: {name!r}")
-    run_id = data.get("run_id")
-    if not isinstance(run_id, str) or not paths.safe_id(run_id):
-        raise RecordError(f"audit chain names a run id that cannot name a directory: {run_id!r}")
-    path = run_dir(run_id) / name
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise RecordError(f"record {name} named in the audit chain is missing") from exc
-    if hashlib.sha256(raw).hexdigest() != data.get("record_sha256"):
-        raise RecordError(f"record {name} does not match the hash in the audit chain; it was changed after the call")
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError) as exc:
-        raise RecordError(f"record {name} is not a JSON document") from exc
-    if not isinstance(body, dict):
-        raise RecordError(f"record {name} has no call with a target")
-    call = body.get("call")
-    if not isinstance(call, dict) or not isinstance(call.get("target"), str):
-        raise RecordError(f"record {name} has no call with a target")
-    if call.get("engagement") != engagement or call.get("run_id") != run_id:
-        raise RecordError(f"record {name} belongs to another engagement or run")
-    if call["target"] != data.get("target") or body.get("evidence_sha256") != data.get("evidence_sha256"):
-        raise RecordError(f"record {name} does not match its audit chain entry")
-    return body
-
-
 Vouched = Iterator[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]
 
 
@@ -270,90 +281,204 @@ def counted(engagement: str, upto: int | None = None) -> tuple[dict[str, Any] | 
     return head, entries
 
 
-def vouched_records(engagement: str, upto: int | None = None, statuses: tuple[str, ...] = ("done",), run_id: str | None = None) -> tuple[dict[str, Any] | None, Vouched]:
-    """The chain head counted and the (chain entry, entry data, record body) of every call in `statuses` the chain vouches for.
+def unmigrated(entries: list[dict[str, Any]]) -> bool:
+    """True when the chain names a record written before the engagement had its evidence key, and no migration sealed it.
 
-    By default only finished calls (`done`), the graph's rule for facts and
-    jobs done. A reader that tracks failures, as the graph does for crawls,
-    asks for `("done", "failed")` and reads each failed record's `failure`
-    field (run.FAILURES) itself.
-
-    Both come from one read of the chain (`counted`), so a reader that
-    records the head (the graph does, as `chain_head`) names exactly the
-    entries it read. With `upto`, only entries up to and including that
-    sequence number count. With `run_id`, only that run's calls count, and
-    the run is matched on the chain entry before any record is read. Records
-    are read as the iterator is consumed.
+    Such a record is a plaintext file in the layout before sealing; `knight evidence migrate` seals it and appends
+    `evidence_migrated`.
     """
-    if not statuses or not set(statuses) <= set(STATUSES):
-        raise RecordError(f"statuses must name call outcomes from {list(STATUSES)}")
-    head, entries = counted(engagement, upto)
-
-    def records() -> Vouched:
-        for entry in entries:
-            data = entry.get("data")
-            if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") not in statuses:
-                continue
-            if run_id is not None and data.get("run_id") != run_id:
-                continue
-            yield entry, data, read_record(engagement, data)
-
-    return head, records()
-
-
-def vouched_osint(engagement: str, upto: int | None = None) -> list[dict[str, Any]]:
-    """Every OSINT facts record the audit chain vouches for, as `{"seq", **record}`, in chain order.
-
-    A record is read only when a facts entry names it, and is refused when
-    its bytes no longer match the hash the entry holds, when it is not a JSON
-    mapping, when its engagement, run or source disagrees with the entry, or
-    when the entry's evidence hash is not the record's own. Fields are not
-    allowlisted: a record keeps every field osint._keep_facts writes. With
-    `upto`, only entries up to and including that sequence number count, as
-    in `counted`.
-    """
-    out = []
-    _head, entries = counted(engagement, upto)
+    if any(entry.get("kind") == MIGRATED for entry in entries):
+        return False
     for entry in entries:
-        if entry.get("kind") != OSINT_FACTS:
-            continue
-        seq, data = entry.get("seq"), entry.get("data")
-        name = data.get("record") if isinstance(data, dict) else None
-        if not isinstance(data, dict) or not isinstance(name, str) or not OSINT_RECORD_NAME.fullmatch(name):
-            raise RecordError(f"audit entry {seq} names no usable record")
-        path = osint_dir(engagement) / "records" / name
+        if entry.get("kind") == keystore.KEY:
+            return False
+        data = entry.get("data")
+        if entry.get("kind") in ("call", OSINT_FACTS) and isinstance(data, dict) and data.get("record") is not None:
+            return True
+    return False
+
+
+def migrate_refusal(engagement: str) -> str:
+    """Why an engagement whose chain names plaintext records is refused, with the command that seals them."""
+    return (f"engagement {engagement} holds records written before its evidence was sealed; run: knight evidence migrate "
+            f"{engagement}")
+
+
+# The private key and name key of each engagement a reader unwrapped in this process, by $KNIGHT_HOME and engagement.
+_UNWRAPPED: dict[tuple[str, str], tuple[evidence.PrivateKey, bytes]] = {}
+
+
+def forget() -> None:
+    """Drop every key a reader unwrapped and every writer card handed out in this process, so the next use reads them again."""
+    _UNWRAPPED.clear()
+    keystore.forget()
+
+
+def open(engagement: str, custody: keystore.Custody | None = None) -> Reader:
+    """The one reader of `engagement`'s sealed records and evidence.
+
+    `custody` unwraps the root; by default the kind knight.toml names, asking for a passphrase on the terminal. Nothing
+    is unwrapped until the first object is opened.
+    """
+    if not isinstance(engagement, str) or not paths.safe_id(engagement):
+        raise RecordError(f"engagement id {engagement!r} cannot name a folder")
+    return Reader(engagement, custody)
+
+
+class Reader:
+    """Opens an engagement's sealed objects, then checks each against the hash its verified audit chain holds."""
+
+    def __init__(self, engagement: str, custody: keystore.Custody | None = None) -> None:
+        self.engagement = engagement
+        self._custody = custody
+
+    def _keys(self) -> tuple[evidence.PrivateKey, bytes]:
+        held = _UNWRAPPED.get((str(home()), self.engagement))
+        if held is not None:
+            return held
+        if unmigrated(chain(self.engagement)):
+            raise RecordError(migrate_refusal(self.engagement))
+        prefix = f"the evidence key for {self.engagement} is unavailable"
         try:
-            raw = path.read_bytes()
+            custody = self._custody or keystore.configured(keystore.passphrase_prompt())
+            with keystore.unwrapped(self.engagement, custody) as keys:
+                held = (keys.private_key, keys.card.name_key)
+        except keystore.KeystoreError as exc:
+            message = str(exc)
+            raise RecordError(message if message.startswith(prefix) else f"{prefix}: {message}") from exc
+        _UNWRAPPED[(str(home()), self.engagement)] = held
+        return held
+
+    def _open(self, blob: bytes, kind: str, sha256: Any) -> bytes:
+        """The plaintext of `blob`, sealed for this engagement as `kind`, once it hashes to `sha256`. EvidenceError otherwise."""
+        private, _ = self._keys()
+        return evidence.open_(private, blob, evidence.Header(self.engagement, kind), sha256)
+
+    def read_record(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The run record one chain entry names, opened and checked against that entry."""
+        name = data.get("record")
+        if not isinstance(name, str) or not RECORD_NAME.fullmatch(name):
+            raise RecordError(f"audit chain names a record that is not a plain file name: {name!r}")
+        run_id = data.get("run_id")
+        if not isinstance(run_id, str) or not paths.safe_id(run_id):
+            raise RecordError(f"audit chain names a run id that cannot name a directory: {run_id!r}")
+        # The key first: an engagement whose records predate sealing is refused with the migrate command.
+        self._keys()
+        path = run_dir(self.engagement, run_id) / name
+        try:
+            blob = path.read_bytes()
         except OSError as exc:
-            raise RecordError(f"record {name} named by audit entry {seq} cannot be read: {exc}") from exc
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != data.get("record_sha256"):
-            raise RecordError(f"record {name} does not match the hash audit entry {seq} holds; it was changed after it was written")
-        if data.get("evidence_sha256") != digest:
-            raise RecordError(f"record {name} does not match its audit chain entry: entry {seq} names evidence that is not the record")
+            raise RecordError(f"record {name} named in the audit chain is missing") from exc
+        try:
+            raw = self._open(blob, RUN, data.get("record_sha256"))
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"record {name} does not match the hash in the audit chain; it was changed after the call, "
+                              f"or it was not sealed for this engagement ({exc})") from exc
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError) as exc:
-            raise RecordError(f"record {name} named by audit entry {seq} is not a JSON document") from exc
+            raise RecordError(f"record {name} is not a JSON document") from exc
         if not isinstance(body, dict):
-            raise RecordError(f"record {name} named by audit entry {seq} is not a JSON mapping")
-        if body.get("engagement") != engagement:
-            raise RecordError(f"record {name} named by audit entry {seq} belongs to another engagement")
-        if body.get("run_id") != data.get("run_id") or body.get("source") != data.get("source"):
-            raise RecordError(f"record {name} does not match its audit chain entry {seq}: its run or source differs")
-        out.append({"seq": seq, **body})
-    return out
+            raise RecordError(f"record {name} has no call with a target")
+        call = body.get("call")
+        if not isinstance(call, dict) or not isinstance(call.get("target"), str):
+            raise RecordError(f"record {name} has no call with a target")
+        if call.get("engagement") != self.engagement or call.get("run_id") != run_id:
+            raise RecordError(f"record {name} belongs to another engagement or run")
+        if call["target"] != data.get("target") or body.get("evidence_sha256") != data.get("evidence_sha256"):
+            raise RecordError(f"record {name} does not match its audit chain entry")
+        return body
 
+    def vouched_records(self, upto: int | None = None, statuses: tuple[str, ...] = ("done",), run_id: str | None = None) -> tuple[dict[str, Any] | None, Vouched]:
+        """The chain head counted and the (chain entry, entry data, record body) of every call in `statuses` the chain vouches for.
 
-def evidence_digest(body: dict[str, Any], name: str) -> str:
-    """The record's evidence hash, once the stored evidence is found and still matches it."""
-    digest = body.get("evidence_sha256")
-    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
-        raise RecordError(f"record {name} has a bad evidence hash: {digest!r} is not a SHA-256 in lower-case hexadecimal, so it names no evidence hash Knight can check")
-    try:
-        data = evidence_path(digest).read_bytes()
-    except OSError as exc:
-        raise RecordError(f"evidence {digest} cited by record {name} is missing") from exc
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise RecordError(f"evidence {digest} cited by record {name} no longer matches its hash")
-    return digest
+        By default only finished calls (`done`), the graph's rule for facts and
+        jobs done. A reader that tracks failures, as the graph does for crawls,
+        asks for `("done", "failed")` and reads each failed record's `failure`
+        field (run.FAILURES) itself.
+
+        Both come from one read of the chain (`counted`), so a reader that
+        records the head (the graph does, as `chain_head`) names exactly the
+        entries it read. With `upto`, only entries up to and including that
+        sequence number count. With `run_id`, only that run's calls count, and
+        the run is matched on the chain entry before any record is read. Records
+        are opened as the iterator is consumed.
+        """
+        if not statuses or not set(statuses) <= set(STATUSES):
+            raise RecordError(f"statuses must name call outcomes from {list(STATUSES)}")
+        head, entries = counted(self.engagement, upto)
+
+        def records() -> Vouched:
+            for entry in entries:
+                data = entry.get("data")
+                if entry.get("kind") != "call" or not isinstance(data, dict) or data.get("status") not in statuses:
+                    continue
+                if run_id is not None and data.get("run_id") != run_id:
+                    continue
+                yield entry, data, self.read_record(data)
+
+        return head, records()
+
+    def vouched_osint(self, upto: int | None = None) -> list[dict[str, Any]]:
+        """Every OSINT facts record the audit chain vouches for, as `{"seq", **record}`, in chain order.
+
+        A record is read only when a facts entry names it, and is refused when
+        its plaintext no longer matches the hash the entry holds, when it is not
+        a JSON mapping, when its engagement, run or source disagrees with the
+        entry, or when the entry's evidence hash is not the record's own. Fields
+        are not allowlisted: a record keeps every field osint._keep_facts writes.
+        With `upto`, only entries up to and including that sequence number
+        count, as in `counted`.
+        """
+        out = []
+        _head, entries = counted(self.engagement, upto)
+        for entry in entries:
+            if entry.get("kind") != OSINT_FACTS:
+                continue
+            seq, data = entry.get("seq"), entry.get("data")
+            name = data.get("record") if isinstance(data, dict) else None
+            if not isinstance(data, dict) or not isinstance(name, str) or not OSINT_RECORD_NAME.fullmatch(name):
+                raise RecordError(f"audit entry {seq} names no usable record")
+            self._keys()
+            path = osint_dir(self.engagement) / "records" / name
+            try:
+                blob = path.read_bytes()
+            except OSError as exc:
+                raise RecordError(f"record {name} named by audit entry {seq} cannot be read: {exc}") from exc
+            digest = data.get("record_sha256")
+            try:
+                raw = self._open(blob, FACTS, digest)
+            except evidence.EvidenceError as exc:
+                raise RecordError(f"record {name} does not match the hash audit entry {seq} holds; it was changed after it "
+                                  f"was written, or it was not sealed for this engagement ({exc})") from exc
+            if data.get("evidence_sha256") != digest:
+                raise RecordError(f"record {name} does not match its audit chain entry: entry {seq} names evidence that is not the record")
+            try:
+                body = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                raise RecordError(f"record {name} named by audit entry {seq} is not a JSON document") from exc
+            if not isinstance(body, dict):
+                raise RecordError(f"record {name} named by audit entry {seq} is not a JSON mapping")
+            if body.get("engagement") != self.engagement:
+                raise RecordError(f"record {name} named by audit entry {seq} belongs to another engagement")
+            if body.get("run_id") != data.get("run_id") or body.get("source") != data.get("source"):
+                raise RecordError(f"record {name} does not match its audit chain entry {seq}: its run or source differs")
+            out.append({"seq": seq, **body})
+        return out
+
+    def evidence_digest(self, body: dict[str, Any], name: str) -> str:
+        """The record's evidence hash, once the stored evidence is found, opens, and still matches it."""
+        digest = body.get("evidence_sha256")
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            raise RecordError(f"record {name} has a bad evidence hash: {digest!r} is not a SHA-256 in lower-case hexadecimal, so it names no evidence hash Knight can check")
+        _, name_key = self._keys()
+        try:
+            blob = evidence_path(self.engagement, name_key, digest).read_bytes()
+        except OSError as exc:
+            raise RecordError(f"evidence {digest} cited by record {name} is missing") from exc
+        try:
+            self._open(blob, EVIDENCE, digest)
+        except evidence.EvidenceError as exc:
+            raise RecordError(f"evidence {digest} cited by record {name} no longer matches its hash, or was not sealed for "
+                              f"this engagement ({exc})") from exc
+        return digest

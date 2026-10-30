@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+import sealed
 import childenv
 from opabin import needs_opa
 
@@ -50,8 +51,9 @@ def sweep(ports=(3000, 8080), target=TARGET, address="172.18.0.2"):
     """A finished naabu top100 sweep that found these open ports."""
     call = {"engagement": "lab-001", "run_id": "r1", "lane": "scout", "tool": "naabu", "target": target, "inputs": {"port_profile": "top100"}, "resolved_address": address}
     data = "".join(json.dumps({"ip": address, "port": p, "protocol": "tcp"}) + "\n" for p in ports).encode()
+    sealed.key("lab-001")
     result = run.Result(status="done", call=call)
-    result.evidence_sha256 = run.store_evidence(data)
+    result.evidence_sha256 = run.store_evidence("lab-001", data)
     result.assets = [{"target": target, **a} for a in parse.parse("naabu_json_v1", data)]
     run.write_record(result, {})
 
@@ -117,7 +119,7 @@ def test_with_the_advisor_off_a_plan_is_what_it_was_before_the_advisor(tmp_path,
     sweep()
     off = plan.make("lab-001", signed(tmp_path, keys), keys[1])
     assert "advisor" not in off["recorded"] and off["advisor"] == "off" and off["recorded"]["advisor_proposals"] == []
-    assert [e["kind"] for e in audit.read("lab-001")] == ["call"]
+    assert [e["kind"] for e in audit.read("lab-001")] == ["evidence_key", "call"]
 
 
 # --- Gemma through Ollama: the primary path -----------------------------------------
@@ -787,6 +789,7 @@ def test_the_estimate_says_a_scope_that_refuses_the_provider_gets_no_calls(tmp_p
 def model_clients_after(code):
     """Run `code` in a fresh Python and list the advisor modules it loaded."""
     script = code + "\nimport sys\nprint(sorted(m for m in sys.modules if m in ('knight.advisor', 'knight.consult', 'knight.providers')))"
+    sealed.file_custody()
     env = childenv.child_env(os.environ["KNIGHT_HOME"])
     done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, check=False)
     assert done.returncode == 0, done.stderr

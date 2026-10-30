@@ -494,7 +494,7 @@ def test_crash_point_4_death_before_the_outcome_entry_is_abandoned(verified, fak
 
     _dies(child, 19)
     start = _entries()[-1]
-    assert start["kind"] == audit.CALL_STARTED and any(records.run_dir("r1").iterdir())
+    assert start["kind"] == audit.CALL_STARTED and any(records.run_dir(ENGAGEMENT, "r1").iterdir())
     code, out, _ = _reconcile(capsys)
     assert code == 0, out
     last = _entries()[-1]

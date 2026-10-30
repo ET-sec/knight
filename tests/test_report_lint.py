@@ -16,6 +16,7 @@ import re
 from pathlib import Path
 
 import pytest
+import sealed
 import yaml
 
 from knight import cli, decision, findings, parse, records, run, scope
@@ -115,11 +116,11 @@ def test_one_flipped_evidence_byte_fails(home, tmp_path, signed, capsys):
     assert lint(kept, signed) == []
     digest = verified_csp_source()
     (seq,) = [e["seq"] for e in records.chain(ENGAGEMENT) if e["kind"] == "call" and e["data"].get("record") is not None
-              and records.read_record(ENGAGEMENT, e["data"]).get("evidence_sha256") == digest]
+              and records.open(ENGAGEMENT).read_record(e["data"]).get("evidence_sha256") == digest]
     flip(digest)
     problems = lint(kept, signed)
     # Rule 3 fails too, since the render reads the same evidence; rule 4 names the entry and the claim resting on it.
-    rule4 = re.compile(rf"audit entry {seq}, which claim c[0-9]+ rests on: evidence {digest} cited by record \S+ no longer matches its hash")
+    rule4 = re.compile(rf"audit entry {seq}, which claim c[0-9]+ rests on: evidence {digest} cited by record \S+ no longer matches its hash, or was not sealed for this engagement \(.+\)")
     assert [p for p in problems if rule4.fullmatch(p)], problems
     capsys.readouterr()
     assert cli.main(["report", "lint", str(kept), "--engagement", ENGAGEMENT, "--scope", str(path), "--pub", str(pub), "--notes", str(NOTES)]) == 1
@@ -127,12 +128,10 @@ def test_one_flipped_evidence_byte_fails(home, tmp_path, signed, capsys):
 
 
 def flip(digest: str) -> None:
-    """Flip one bit in the middle of the stored evidence file `digest` names."""
-    stored = records.evidence_path(digest)
-    stored.chmod(0o600)
-    body = bytearray(stored.read_bytes())
+    """Flip one bit in the middle of the evidence `digest` names and seal it again, so it opens and its hash differs."""
+    body = bytearray(sealed.evidence_bytes(ENGAGEMENT, digest))
     body[len(body) // 2] ^= 0x01
-    stored.write_bytes(bytes(body))
+    sealed.write_evidence(ENGAGEMENT, digest, bytes(body))
 
 
 def test_a_flipped_byte_only_the_evidence_index_rests_on_fails_rule_4(home, signed):
@@ -149,7 +148,7 @@ def test_a_flipped_byte_only_the_evidence_index_rests_on_fails_rule_4(home, sign
     flip(digest)
     problems = lint(kept, signed)
     assert len(problems) == 1, problems
-    assert re.fullmatch(rf"audit entry {rep['seq']}, which claim c[0-9]+ rests on: evidence {digest} cited by record {rep['data']['record']} no longer matches its hash",
+    assert re.fullmatch(rf"audit entry {rep['seq']}, which claim c[0-9]+ rests on: evidence {digest} cited by record {rep['data']['record']} no longer matches its hash, or was not sealed for this engagement \(.+\)",
                         problems[0]), problems
 
 
@@ -160,8 +159,7 @@ def test_an_edited_osint_record_fails_rule_4(home, signed):
     assert lint(kept, signed) == []
     (entry,) = [e for e in records.chain(ENGAGEMENT) if e["kind"] == records.OSINT_FACTS]
     stored = records.osint_dir(ENGAGEMENT) / "records" / entry["data"]["record"]
-    stored.chmod(0o600)
-    stored.write_bytes(stored.read_bytes().replace(b"www.example.com", b"www.example.org"))
+    sealed.write(stored, sealed.raw(stored).replace(b"www.example.com", b"www.example.org"))
     problems = lint(kept, signed)
     assert [p for p in problems if re.fullmatch(rf"audit entry {entry['seq']}, which claim c[0-9]+ rests on: .+", p)], problems
 
@@ -326,7 +324,8 @@ def test_lint_signed_fails_a_file_no_signature_names(home, tmp_path, keys, signe
 def scan_with_evidence(evidence: str, run_id: str = "e1") -> None:
     """A ZAP baseline of Juice Shop whose first alert kept `evidence` as its excerpt, written as the run loop writes one."""
     raw = ZAP_JUICE_SHOP.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     alerts[0] = {**alerts[0], "evidence": evidence}
     res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
@@ -356,7 +355,8 @@ def test_a_short_excerpt_inside_a_hash_is_not_a_leak(home, signed):
 def scan_with_alert(run_id: str = "q1", **changed) -> None:
     """A ZAP baseline that reported one alert, the recording's first with `changed` fields, as the run loop writes it."""
     raw = ZAP_JUICE_SHOP.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
     first = {"target": SCAN["target"], **parse.zap_json_v1(raw)[0], **changed}
     res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=[first])
     run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
@@ -583,7 +583,8 @@ def test_a_finding_id_a_target_wrote_puts_no_finding_into_section_4(home, tmp_pa
 
     planted = "F-0123456789abcdef01234567"
     raw = ZAP_JUICE_SHOP.read_bytes()
-    ev = run.store_evidence(raw)
+    sealed.key(ENGAGEMENT)
+    ev = run.store_evidence(ENGAGEMENT, raw)
     alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
     alerts = [{**a, "evidence": f"see {planted}", "alert": f"see {planted}"} if a["plugin_id"] == 10038 and a["path"] == "/" else a
               for a in alerts]
