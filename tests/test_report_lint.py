@@ -17,8 +17,8 @@ from pathlib import Path
 
 import yaml
 
-from knight import cli, findings, records, scope
-from test_findings import ENGAGEMENT, scan
+from knight import cli, decision, findings, parse, records, run, scope
+from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, scan
 from test_report import NOTES, keys, plant_osint, proof, refused_call, section, signed, verified_csp  # noqa: F401 - keys and signed are fixtures
 from test_run import home  # noqa: F401 - fixture
 
@@ -257,3 +257,33 @@ def test_lint_signed_fails_a_file_no_signature_names(home, tmp_path, keys, signe
     problems = report().lint(full, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True)
     assert any("signature does not verify" in p for p in problems)
     assert any("section 4" in p and "signed" in p for p in problems)
+
+
+def scan_with_evidence(evidence: str, run_id: str = "e1") -> None:
+    """A ZAP baseline of Juice Shop whose first alert kept `evidence` as its excerpt, written as the run loop writes one."""
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    ev = run.store_evidence(raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    alerts[0] = {**alerts[0], "evidence": evidence}
+    res = run.Result("done", {**SCAN, "run_id": run_id, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+
+
+def test_a_short_excerpt_inside_a_hash_is_not_a_leak(home, signed):
+    # ZAP keeps very short evidence for some rules, such as a word from a comment. Two characters of the scope's SHA-256,
+    # which the sanitized tier shows, are no excerpt text in that tier: a short excerpt counts only as a whole value.
+    scope_sha = decision.scope_sha256(scope.verify(*signed))
+    short = scope_sha[10:12]
+    scan_with_evidence(short)
+    full, clean = models(signed)
+    assert any(f.get("evidence_excerpt") == short for f in findings.collect(ENGAGEMENT))
+    raw = report().render(clean, "sanitized")
+    assert f"`{scope_sha}`" in section(raw, 2)
+    kept = recorded(clean, "sanitized", raw)
+    assert lint(kept, signed) == []
+    # The same short excerpt standing as a whole value of its own is still found.
+    lines = lines_of(raw)
+    n = next(i for i, line in enumerate(lines) if line.startswith("- ") and "Scope SHA" in line)
+    lines[n] = lines[n].replace(" <!--claim:", f", `{short}` <!--claim:", 1)
+    problems = lint(recorded(clean, "sanitized", "\n".join(lines).encode("utf-8")), signed)
+    assert f"line {n + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack" in problems

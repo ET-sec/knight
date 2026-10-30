@@ -109,7 +109,8 @@ the scope cannot be read. The rules:
    holds a host, address, path or parameter name of the full model (the
    token table `sanitize` replaces from), no line holds a loot handle or a
    link to a host that is not a handle, and no line holds the text of a
-   scanner's evidence excerpt or attack.
+   scanner's evidence excerpt or attack, found whole: one shorter than
+   `MIN_EXCERPT` only as a whole code span.
 8. With `--signed`: a `report_signed` entry names the file's SHA-256 for
    its tier, and every one that does carries a statement naming this
    report whose signature verifies with the operator's public key, a
@@ -1556,9 +1557,22 @@ def _leaks(model: Model, engagement: str, lines: list[str], marks: list[int], fi
         held = [line] if marks[i] == PROSE else _split(line)[0]
         if pattern is not None and any(pattern.search(HANDLE.sub(" ", KIND_ONLY.sub(" ", t))) for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds a host, address, path or parameter name the full tier holds")
-        if any(x in t for x in excerpts for t in held):
+        if any(_holds_excerpt(t, x) for x in excerpts for t in held):
             problems.append(f"line {i + 1}: the sanitized tier holds text from a scanner's evidence excerpt or attack")
     return problems
+
+
+# An excerpt shorter than this, such as a word ZAP kept from a comment, counts in rule 7 only as a whole code span: as a
+# piece of text it would turn up inside hashes, handles and Knight's own words.
+MIN_EXCERPT = 8
+
+
+def _holds_excerpt(text: str, excerpt: str) -> bool:
+    """True when `text` holds `excerpt` whole: a short excerpt only as all of it, a longer one where it does not run on
+    into a letter or digit on either side (`_bounded`)."""
+    if len(excerpt) < MIN_EXCERPT:
+        return text == excerpt
+    return re.search(_bounded(excerpt), text) is not None
 
 
 # --- signing ----------------------------------------------------------------------
