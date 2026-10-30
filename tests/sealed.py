@@ -18,8 +18,8 @@ from knight import audit, evidence, keystore, paths, records
 
 
 def key(engagement: str, scope: dict[str, Any] | None = None) -> keystore.WriterCard:
-    """The engagement's writer card, its key made first when it has none."""
-    scope = scope or {}
+    """The engagement's writer card, its key made first when it has none. `scope` defaults to one naming the engagement."""
+    scope = {"engagement": engagement, **(scope or {})}
     if not any(entry.get("kind") == keystore.KEY for entry in audit.read(engagement)):
         if (scope.get("authorization") or {}).get("mode") == "letter":
             settings = records.home() / "knight.toml"

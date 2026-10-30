@@ -151,7 +151,7 @@ def record(engagement: str, target: str, tool: str, inputs: dict[str, Any], pars
     """A finished call, written the way `knight run` writes one: evidence, run record and audit chain entry."""
     call = {"engagement": engagement, "run_id": "eval", "lane": "scout", "tool": tool, "target": target, "inputs": inputs, "resolved_address": address}
     result = run.Result(status="done", call=call)
-    keystore.ensure(engagement, scope={})
+    keystore.ensure(engagement, scope={"engagement": engagement})
     result.evidence_sha256 = run.store_evidence(engagement, data)
     result.assets = [{"target": target, **a} for a in parse.parse(parser, data)]
     run.write_record(result, {})

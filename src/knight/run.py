@@ -749,6 +749,12 @@ def _execute(
         if not paths.safe_id(call[key]):
             raise RunError(f"call {key} {call[key]!r} must be letters, digits, dot, dash or underscore")
     if not dry_run:
+        # A call for an engagement its scope does not name is refused here, before any key of that engagement is read
+        # or made, for the reason the gate gives it: every call of that engagement fails it, so it is run-wide. Nothing
+        # is recorded, since that engagement's chain is not this scope's to write.
+        mismatch = keystore.scope_refusal(call["engagement"], verified_scope)
+        if mismatch:
+            return Result("refused", call, reasons=[mismatch], run_wide=True, failure_class=failure.POLICY)
         # Everything the call writes is sealed to its engagement's key, so the writer card comes first: a call that
         # cannot have one is refused before its first entry, unrecorded and uncounted (keystore.ensure).
         try:

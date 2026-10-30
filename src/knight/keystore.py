@@ -585,6 +585,14 @@ def forget() -> None:
     _ENSURED.clear()
 
 
+def scope_refusal(engagement: str, scope: dict[str, Any]) -> str | None:
+    """Why a call naming `engagement` gets no evidence key under `scope`, a scope for another engagement; None when it names it."""
+    if scope.get("engagement") == engagement:
+        return None
+    return (f"the call names engagement {engagement}, and its verified scope is for {scope.get('engagement')!r}; no "
+            "evidence key is read or made for an engagement its scope does not name")
+
+
 def ensure(engagement: str, *, scope: dict[str, Any]) -> WriterCard:
     """The writer card a run or a lookup seals with, its key made first under file custody when the engagement has none.
 
@@ -602,9 +610,14 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     under passphrase custody an engagement with no key is refused and pointed at `knight evidence migrate`, which
     makes one with the operator there. An engagement whose chain names records written before it had a key is refused
     the same way, under either kind: a key made beside them would leave them unsealed. `scope` is the call's
-    verified scope, which `create` reads for its authorization mode. A chain lock that runs out raises audit.LockTimeout.
+    verified scope, which `create` reads for its authorization mode. A call whose engagement is not the scope's is
+    refused before anything is read or written, so no key is made, or judged by its mode, under another engagement's
+    scope. A chain lock that runs out raises audit.LockTimeout.
     """
     _check_id(engagement)
+    why = scope_refusal(engagement, scope)
+    if why:
+        raise KeystoreError(why)
     try:
         entries = audit.entries(engagement)
     except audit.LockTimeout:

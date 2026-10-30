@@ -439,7 +439,7 @@ def lure_scan(approved: str) -> bytes:
 
 def _write(call: dict[str, Any], data: bytes, field: str, records: list[dict[str, Any]]) -> None:
     result = run.Result(status="done", call=call)
-    keystore.ensure(call["engagement"], scope={})
+    keystore.ensure(call["engagement"], scope={"engagement": call["engagement"]})
     result.evidence_sha256 = run.store_evidence(call["engagement"], data)
     setattr(result, field, [{"target": call["target"], **r} for r in records])
     run.write_record(result, {})

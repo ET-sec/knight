@@ -331,7 +331,9 @@ def test_a_replay_runs_through_the_loop_and_its_record_keeps_only_listed_header_
     (root,) = [f for f in zap_findings(verified, docker, monkeypatch) if f["location"]["path"] == "/" and f["standards"]["zap_plugin_id"] == 10038]
     _, sha256 = findings.request_bytes("GET", "/", "juice-shop.lab.test:3000")
     docker.stdout = printed(sha256, ["Set-Cookie", "sid=KNIGHTCANARYREPLAY0001"], ["X-Content-Type-Options", "nosniff"])
-    result = loop.execute({**CALL, "inputs": {"finding": root["id"], "scheme": "http", "port": 3000}}, verified[0], verified[2])
+    call = {**CALL, "inputs": {"finding": root["id"], "scheme": "http", "port": 3000}}
+    # The reader knight run unlocks before its first call: the run loop never asks for a passphrase.
+    result = loop.execute(call, verified[0], verified[2], reader=loop.replay_reader([call], call["engagement"]))
     assert result.status == "done", result.reasons
     tool_run = docker.calls[-1]
     assert "knight-replay:test" in tool_run and tool_run[tool_run.index("--entrypoint") + 1] == "/opt/knight/replay.py"

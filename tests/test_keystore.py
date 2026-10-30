@@ -243,3 +243,15 @@ def test_two_calls_making_the_key_encryption_key_at_once_read_the_same_whole_key
     second_done.set()
     first.join(10)
     assert got["first"] == got["second"] and isinstance(got["second"], bytes) and len(got["second"]) == 32
+
+
+def test_ensure_refuses_an_engagement_its_scope_does_not_name() -> None:
+    # Failed before its fix: ensure made a key for the call's engagement before the gate compared it
+    # with the scope's, judged by the other scope's authorization mode, and anchored it in a chain the gate then refused.
+    with pytest.raises(keystore.KeystoreError, match=f"names engagement {OTHER}, and its verified scope is for {ENGAGEMENT!r}"):
+        keystore.ensure(OTHER, scope={"engagement": ENGAGEMENT, **SELF_OWNED})
+    assert not records.engagement_dir(OTHER).exists()
+    assert audit.read(OTHER) == []
+    # The scope's own engagement gets its key.
+    card = keystore.ensure(ENGAGEMENT, scope={"engagement": ENGAGEMENT, **SELF_OWNED})
+    assert kinds(ENGAGEMENT) == [keystore.KEY] and card == keystore.writer_card(ENGAGEMENT)

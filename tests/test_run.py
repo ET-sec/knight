@@ -432,6 +432,17 @@ def test_a_replay_call_under_passphrase_custody_never_asks_inside_the_run(verifi
     assert stranger.status == "refused" and stranger.failure_class == failure.INFRA_FATAL
 
 
+def test_a_call_for_an_engagement_its_scope_does_not_name_makes_no_key_and_writes_nothing(verified, home, docker):
+    # Failed before its fix: keystore.ensure made the other engagement's key under file custody, judged
+    # by this scope's mode, and anchored it in that engagement's chain before the gate refused the call.
+    result = run.execute(dict(SCAN, engagement="lab-002"), verified[0], verified[2])
+    assert result.status == "refused" and result.run_wide and result.failure_class == failure.POLICY
+    assert result.reasons == ["the call names engagement lab-002, and its verified scope is for 'lab-001'; no evidence key is read or "
+                              "made for an engagement its scope does not name"]
+    assert not records.engagement_dir("lab-002").exists() and audit.read("lab-002") == []
+    assert docker.calls == []
+
+
 @needs_opa
 def test_a_replay_of_a_finding_the_chain_does_not_vouch_for_is_refused(verified, home, docker, monkeypatch):
     zap_findings(verified, docker, monkeypatch)

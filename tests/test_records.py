@@ -300,7 +300,7 @@ def test_an_unmigrated_engagement_is_refused_with_the_migrate_command():
         graph.build(ENGAGEMENT)
     # Nor does a run make a key beside it: its writers would seal to a key the old records never had.
     with pytest.raises(keystore.KeystoreError, match=f"knight evidence migrate {ENGAGEMENT}"):
-        keystore.ensure(ENGAGEMENT, scope={})
+        keystore.ensure(ENGAGEMENT, scope={"engagement": ENGAGEMENT})
     assert not records.engagement_dir(ENGAGEMENT).exists()
 
 
