@@ -38,9 +38,10 @@ time it drops all traffic, as on a halt, and exits, and `--rm` removes it.
 A tool left running in its namespace by a harness that died, or by a kill
 its daemon did not confirm, so has no path out from that time on, whether
 or not anything removes it. That drop is the safety argument for releasing
-such a call's slot five minutes after its hard deadline
-while the in-image wrapper that would kill the tool itself is
-not built; tests/test_guard.py has the live test the release waits on. The
+such a call's slot five minutes after its hard deadline while the in-image
+wrapper that would kill the tool itself is not built (the release stays
+off, `DEADLINE_RELEASE` in src/knight/reconcile.py, until the live guard
+test in tests/test_guard.py passes on the lab job; see LIMITATIONS.md). The
 deadline is read against the wall clock each time, so a sleep of the host
 does not stretch it, as it would one long relative sleep. A guard started
 for no call waits for good as before; an osint fetcher's guard is started
