@@ -4,7 +4,10 @@ Each engagement gets 32 random bytes, its root. Every key the engagement needs i
 HKDF-SHA256 (salt `knight/<engagement>`, one `info` per use, `USES`): the ML-KEM-768 seed and the X25519 private key
 that make the evidence key pair (evidence.py), the name key for keyed file names, the token key for OSINT person
 tokens, the loot handle key, and two uses kept for later (`payload`, `alias`). Deleting the one wrapped root
-therefore shreds every key of the engagement.
+therefore destroys the evidence private key, so nothing sealed opens again. The name, token and loot handle keys
+also sit in clear on the writer card, and a migrated engagement's carried token and loot handle keys sit in its
+old plaintext key files too; those are gone only once close has run its writer card row and its plaintext
+layout row.
 
 The root is kept only wrapped, under a custody kind (KEY-01):
 
