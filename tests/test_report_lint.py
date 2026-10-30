@@ -721,3 +721,63 @@ def test_a_report_missing_its_last_lines_fails_the_line_count(home, signed):
     problems = lint(kept, signed)
     assert [p for p in problems if re.fullmatch(r"the report holds ([0-9]+) lines outside the tester's prose, and rendered again at audit chain entry [0-9]+ it holds ([0-9]+)", p)
             and int(p.split(" holds ")[1].split()[0]) + 3 == int(p.rsplit(" holds ", 1)[1])], problems
+
+
+def forged(signed, tmp_path, upto, header=None, **entry) -> tuple[Path, dict]:
+    """A full tier at audit chain entry `upto` (the head when None) kept at a path of its own, with its header line starting `header[0]` edited from `header[1]` to
+    `header[2]`, and a `report_rendered` entry naming its bytes with the fields in `entry` changed; the file and the
+    entry. No real entry names these bytes, so lint reads the forged one."""
+    import hashlib
+
+    from knight import audit
+
+    r = report()
+    full = r.build(ENGAGEMENT, scope.verify(*signed), upto, r.load_notes(NOTES))
+    lines = lines_of(r.render(full, "full"))
+    if header is not None:
+        start, old, new = header
+        n = next(i for i, line in enumerate(lines) if line.startswith(start))
+        lines[n] = lines[n].replace(old, new, 1)
+    raw = "\n".join(lines).encode("utf-8")
+    path = tmp_path / "forged.md"
+    path.write_bytes(raw)
+    data = {"tier": "full", "at": {"seq": full.head["seq"], "hash": full.head["hash"]}, "sha256": hashlib.sha256(raw).hexdigest(),
+            "renderer": r.RENDERER, "notes_sha256": full.notes_sha256, "scope_sha256": full.scope_sha256, "by_design_sha256": r.BY_DESIGN_SHA256,
+            "catalog_sha256": full.catalog_sha256, "criteria_sha256": full.criteria_sha256, **entry}
+    return path, audit.append(ENGAGEMENT, "report_rendered", data)
+
+
+def test_a_head_hash_or_entry_the_chain_does_not_hold_fails_rule_2(home, tmp_path, signed):
+    # Rule 2: the head the report is pinned at is in the chain with the hash the report_rendered entry records. Each
+    # failure stops lint there, since nothing after it can be checked against that head.
+    lab()
+    full, _clean = models(signed)
+    seq, real = full.head["seq"], full.head["hash"]
+    path, _entry = forged(signed, tmp_path, seq, ("As of audit chain entry", real, "0" * 64), at={"seq": seq, "hash": "0" * 64})
+    assert lint(path, signed) == [f"the report is pinned at audit chain entry {seq} with a hash the chain does not hold there"]
+    path, _entry = forged(signed, tmp_path, seq, ("As of audit chain entry", f"entry {seq}\\,", "entry 999\\,"), at={"seq": 999, "hash": real})
+    assert lint(path, signed) == ["the report is pinned at audit chain entry 999, which the chain does not hold"]
+
+
+def test_a_renderer_or_tier_this_version_does_not_render_fails_rule_1(home, tmp_path, signed):
+    # Rule 1: lint renders again only with a renderer and a tier this version holds, and stops when the entry names
+    # another, or names no head.
+    lab()
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "knight.report/1", "knight.report/2"), renderer="knight.report/2")
+    assert lint(path, signed) == ["the report was rendered by 'knight.report/2', which this version of Knight does not render (knight.report/1)"]
+    path, _entry = forged(signed, tmp_path, None, ("Tier", "full", "summary"), tier="summary")
+    assert lint(path, signed) == ["the report names no tier this version renders (full, sanitized)"]
+    path, entry = forged(signed, tmp_path, None, at=None)
+    assert lint(path, signed) == [f"the header's at is not the one the report_rendered entry at audit chain entry {entry['seq']} records",
+                                  "the report names no audit chain entry it is pinned at"]
+
+
+def test_a_header_naming_another_head_than_its_entry_fails(home, tmp_path, signed):
+    lab()
+    full, _clean = models(signed)
+    seq = full.head["seq"]
+    earlier = next(e for e in report().records.chain(ENGAGEMENT) if e["seq"] == seq - 1)
+    path, entry = forged(signed, tmp_path, seq, ("As of audit chain entry", f"entry {seq}\\, hash `{full.head['hash']}`",
+                                                      f"entry {seq - 1}\\, hash `{earlier['hash']}`"))
+    problems = lint(path, signed)
+    assert f"the header's at is not the one the report_rendered entry at audit chain entry {entry['seq']} records" in problems
