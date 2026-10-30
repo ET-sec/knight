@@ -163,7 +163,8 @@ def resolvers(path: Path | None = None) -> Check:
     It sends no query: the resolver list under `[authorization]` in knight.toml (or `path`) must read, at least two on
     hosts of their own and each one Knight ships, the bundled root-anchors.xml must match its pin and hold a trust anchor valid now, and the bundled
     public_suffix_list.dat must read. Any one broken refuses every name off the lab in every authorization mode
-    (decision 0023), and the owner's proof in letter mode.
+    (decision 0023), and the owner's proof in letter mode, and in internal mode outside the private ranges and the
+    administrator's list.
     """
     try:
         urls = authorize.resolvers(path)

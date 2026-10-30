@@ -24,12 +24,14 @@ Order matters, and every step fails closed:
    the spend ledger names; a chain that does not verify refuses too. A batch
    approval over a signed plan (batch.py) is expanded here into the
    approval for this one call, with a nonce of its own.
-3. In letter mode, check the owner's proof for the target (authorize.py):
-   a DNS record, a file on the host, or an attestation for an address. The
-   result goes into the verified scope for the gate, and every lookup into
-   the audit chain. A run reuses an answer for recheck_minutes (five by default). After resolution, in
-   letter mode, the address needs its owner's proof too: an attested range for a private address, and
-   proof tied to the address for a public one.
+3. In letter mode, and in internal mode outside the private ranges and the
+   administrator's list, check the owner's proof for the target
+   (authorize.py): a DNS record, a file on the host, or an attestation for a
+   private range. The result goes into the verified scope for the gate, and
+   every lookup into the audit chain. A run reuses an answer for
+   recheck_minutes (five by default). After resolution, in the same modes,
+   the address needs its owner's proof too: an attested range for a private
+   address, and proof tied to the address for a public one.
    Ask the gate about the call by name, before any lookup of the target.
    From then on the target has one spelling (addresses.canonical): an
    IPv4-mapped address is its IPv4 address and a trailing dot is gone.
