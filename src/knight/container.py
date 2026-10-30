@@ -51,8 +51,9 @@ confirm removed is marked `unstopped`. A tool that finished keeps its
 output when its guard's removal is not confirmed: the outcome is marked
 `unstopped` and its `cleanup` says why the guard may still stand, so the
 caller records and parses the output beside that mark. No record says a
-container stopped when nobody confirmed it, and the chain keeps the call's
-start open for the next halt.
+container stopped when nobody confirmed it, and the chain keeps a committed
+call's start open until the next halt reaches its daemon or knight reconcile
+confirms the kill and writes a `slot_release`.
 
 Once per call, after its images and before any container, the caller asks the
 backend who its daemon is: the name and socket Knight reaches it by, the id

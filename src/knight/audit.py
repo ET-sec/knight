@@ -71,7 +71,9 @@ the name, socket and id of its daemon, before its tool starts (an osint
 query before its first container; a lab name's lookup runs on the lanes
 daemon before the start), and its `call` or `osint_query` entry
 closes it, unless that entry says a container
-of the call may still run (`unstopped`). The halt reads the chain only once
+of the call may still run (`unstopped`): that start stays open until a halt
+reaches its daemon or knight reconcile confirms the kill and writes a
+`slot_release`. The halt reads the chain only once
 the halt file exists: a call that writes its start later finds the file
 before its tool starts, and the second sweep reads the chain again for a
 start that landed meanwhile. A chain that does not verify still names

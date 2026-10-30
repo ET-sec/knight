@@ -154,18 +154,20 @@ def claims(entries: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
 
 
 def open_claims(entries: list[dict[str, Any]], sha256: str | None = None) -> list[dict[str, Any]]:
-    """Claims whose job may still be running: no call has finished them and no halt has reached them since.
+    """Claims whose job may still be running: no call has finished them, no halt has reached them since, and knight
+    reconcile has not settled them, by an `abandoned` outcome with the kill confirmed or by a `slot_release`.
 
     A claim inside a call start closes when a `call` entry names that start as its `start_entry`; a `plan_claim`
     entry, the older shape, when a `call` entry names its plan entry and rank. A call entry that says a container of the call may still run
     (`unstopped`) leaves its claim open, as it leaves its call start open
     (audit.open_starts), so planning stays refused until a halt reaches
-    that daemon or a `slot_release` names the start that holds the claim
-    (knight reconcile, once the kill is confirmed). A halt kills every container of the engagement on each
+    that daemon or knight reconcile confirms the kill and writes a
+    `slot_release` naming the start that holds the claim. A halt kills every container of the engagement on each
     daemon it reaches, so it closes the claims whose recorded daemon id it reached,
     and every claim when it or the claim predates daemon records (audit.py).
     A claim on a daemon the halt did not reach stays open, so planning stays
-    refused until a later halt reaches it; one whose daemon was replaced
+    refused until a later halt reaches it or knight reconcile, once it
+    confirms the kill, abandons the call or writes a `slot_release`; one whose daemon was replaced
     closes once a `halt_incomplete` reports it. With `sha256`, only claims of
     that plan hash. Claims are read in both shapes (`claims`).
     """

@@ -1123,7 +1123,8 @@ def _execute(
             extra["egress"] = egress
             unstopped = isinstance(exc, container.UnstoppedError)
             if unstopped:
-                # The tool or its guard may still run: the start stays open until a halt reaches the daemon.
+                # The tool or its guard may still run: a committed start stays open until a halt reaches the daemon or
+                # knight reconcile confirms the kill and writes a `slot_release`.
                 extra["unstopped"] = True
             if exc.window_cut and window_bound:
                 # The tool ran into the window end and was killed there: the window stopped it, as a halt would. A cut at
