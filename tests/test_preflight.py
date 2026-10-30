@@ -5,7 +5,7 @@ import gitrepo
 import pytest
 from opabin import needs_opa
 
-from knight import binding, cli, gate, plan, scope
+from knight import binding, cli, gate, plan, scope, tools
 from test_plan import TARGET, home, keys, signed  # noqa: F401 - fixtures
 
 pytestmark = needs_opa
@@ -90,6 +90,9 @@ def lab_with_effect(tmp_path, monkeypatch):
     gitrepo.init(root)
     gitrepo.stage(root, *gate.RULE_FILES, "scripts/tracked.py")
     monkeypatch.setattr(gate, "repo_root", lambda: root)
+    # The harness reads the catalog once per call and hands those bytes to the gate (binding.read_catalog), so the
+    # copy has to be the catalog the hash reads as well.
+    monkeypatch.setattr(tools, "repo_root", lambda: root)
 
 
 def test_a_rank_waiting_for_a_signature_is_plan_bookkeeping_and_a_forged_one_is_not(home, tmp_path, keys, capsys, monkeypatch):
