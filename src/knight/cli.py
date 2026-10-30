@@ -1216,7 +1216,8 @@ def build_parser() -> argparse.ArgumentParser:
     rrender.add_argument("-o", "--out", metavar="DIR", help="also write a copy into this folder")
     rrender.set_defaults(func=_report_render)
     rlint = report_sub.add_parser("lint", help="check a report against the audit chain: render it again and compare, resolve every claim and hash its "
-                                  "evidence again, and check the sanitized tier for leaks; exit 1 with problems, 2 when the report, chain or records cannot be read")
+                                  "evidence again, and check the sanitized tier for leaks; exit 1 with problems, a record or evidence file that "
+                                  "cannot be read among them; 2 when the report, the chain, the notes file or the scope cannot be read")
     rlint.add_argument("file")
     rlint.add_argument("--engagement", required=True)
     rlint.add_argument("--scope", required=True)
