@@ -9,6 +9,7 @@ the security.txt check's) follows the World's, so no test expires.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import ipaddress
 import json
@@ -1781,6 +1782,25 @@ def test_each_proof_method_writes_its_strength():
     assert strengths == {"app.example.test": "validated", "unsigned.test": "unsigned", LEGACY: "validated_legacy", "files.example.test": "well_known", "10.20.0.0/24": "attested_private"}
     assert prover.proof(sc, LEGACY)["dnssec"] == "validated"
 
+
+def test_resolvers_that_disagree_about_sha1_on_the_chain_refuse(monkeypatch):
+    # One resolver that strips the SHA-1 signatures from a zone signed with two algorithms reports it
+    # validated with no SHA-1 on the chain. Taking the first answer would let it lift validated_legacy to validated.
+    sc = letter(targets=(LEGACY,))
+    world = World({rec(LEGACY): [value(sc)]}, extra_zones=[f.Zone(f"{LEGACY}.", algorithm=dns.dnssec.Algorithm.RSASHA1)])
+    assert world.prover().proof(sc, LEGACY)["strength"] == "validated_legacy"
+    real = authorize.Prover._validators
+
+    def validators(self, *args, **kwargs):
+        out = real(self, *args, **kwargs)
+        txt = out[R2].txt
+        out[R2].txt = lambda name: dataclasses.replace(txt(name), legacy=False)
+        return out
+
+    monkeypatch.setattr(authorize.Prover, "_validators", validators)
+    proof = world.prover().proof(sc, LEGACY)
+    assert proof["verified"] is False
+    assert f"resolvers disagree about {rec(LEGACY)}: {R1} says validated with SHA-1 " in proof["reason"] and f"; {R2} says validated [" in proof["reason"]
 
 def test_each_address_proof_writes_its_strength():
     # A validated reverse zone and the file served from the address are tied to it; an unsigned reverse zone is as
