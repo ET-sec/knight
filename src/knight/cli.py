@@ -36,7 +36,7 @@ from typing import Any
 
 import getpass
 
-from knight import __version__, anchor, approval, audit, authorize, batch, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
+from knight import __version__, anchor, approval, audit, authorize, batch, binding, daemons, decision, dispatch, doctor, estimate, failure, findings, gate, graph, guard, images, imagescan, lab, notes, opa, osint, parse, passkey, paths, plan, profile, ranges, reconcile, records, report, run, scope, tools, verifier
 from knight.output import terminal as t
 from knight.verify import VerifyError
 
@@ -439,6 +439,11 @@ def _check(args: argparse.Namespace) -> int:
     # The egress port is the harness's to read from the profile, as `knight run` does.
     call.pop("egress_port", None)
     call |= profile.egress_fields(call.get("lane"), call.get("tool"), call.get("profile"), call.get("inputs"))
+    # exec_sha256 and the other fields only the harness may set (run.EXEC_FIELDS) are dropped too, and the hash comes
+    # from the same binding call knight run makes.
+    for key in run.EXEC_FIELDS:
+        call.pop(key, None)
+    call |= _exec_fields(call)
     if args.approval:
         signed = approval.load_json(Path(args.approval), "approval")
         call["approval"] = approval.verify(signed, call, verified.get("operator"), Path(args.pub), verified)
@@ -472,6 +477,18 @@ def _check(args: argparse.Namespace) -> int:
     for reason in decision.reasons:
         print(f"  - {t(reason)}")
     return 2
+
+
+def _exec_fields(call: dict[str, Any]) -> dict[str, Any]:
+    """`{"exec_sha256": h}` for a call knight run would hash (run._execute); `{}` for an OSINT lookup, which carries none,
+    and for a call the hash cannot read (no profile file, bad inputs), which the gate then judges without one."""
+    lane, tool, prof, inputs = call.get("lane"), call.get("tool"), call.get("profile") or None, call.get("inputs") or {}
+    if lane == "osint" or not isinstance(lane, str) or not isinstance(tool, str) or not isinstance(prof, str | None) or not isinstance(inputs, dict):
+        return {}
+    try:
+        return {"exec_sha256": binding.exec_sha256(lane, tool, prof, inputs)}
+    except binding.BindingError:
+        return {}
 
 
 def _load_calls(path: Path) -> list[dict]:

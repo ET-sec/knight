@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from opabin import needs_opa
 
-from knight import approval, audit, cli, scope
+from knight import approval, audit, binding, cli, scope
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples" / "scope" / "lab.yaml"
 
@@ -189,6 +189,29 @@ def files(tmp_path, lab, keys):
 
 def check(lab, keys, call, *extra):
     return cli.main(["gate", "check", "--scope", str(lab), "--pub", str(keys[1]), "--call", str(call), *extra])
+
+
+ZAP_CALL = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "zap", "profile": "baseline", "target": "juice-shop.lab.test",
+            "inputs": {"scheme": "http", "port": 3000, "spider_minutes": 1, "max_depth": 3}}
+FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", "effective_class": "free", "artifact_proofs": [{"sha256": "0" * 64}]}
+
+
+def test_check_strips_and_sets_exec_sha256(lab, keys, tmp_path, monkeypatch, capsys):
+    # Slice 3.4/2: knight gate check hands the gate the harness's exec_sha256, as knight run does, and drops a call
+    # file's value for every field only the harness may set.
+    asked = []
+    monkeypatch.setattr(cli.gate, "ask", lambda call, s: asked.append(dict(call)) or cli.gate.Decision(True, []))
+    call = tmp_path / "zap.json"
+    call.write_text(json.dumps(dict(ZAP_CALL, subject_kind="host", **FORGED)))
+    assert check(lab, keys, call) == 0
+    (seen,) = asked
+    assert seen["exec_sha256"] == binding.exec_sha256("web", "zap", "baseline", ZAP_CALL["inputs"])
+    assert not {"isolation", "network_mode", "effective_class", "artifact_proofs"} & seen.keys()
+    assert seen["subject_kind"] == "host" and seen["egress_port"] == 3000
+    # A call the hash cannot read (no profile file for it) loses the file's value and gets none, so the gate judges it without one.
+    call.write_text(json.dumps(dict(CALL, **FORGED)))
+    assert check(lab, keys, call) == 0
+    assert not {"exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs"} & asked[1].keys()
 
 
 @needs_opa

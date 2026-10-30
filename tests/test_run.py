@@ -27,7 +27,7 @@ import fakebackend
 import livelab
 from fakedns import R1, R2, World
 from flushes import Flushes
-from knight import approval, audit, authorize, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope
+from knight import approval, audit, authorize, binding, cli, container, credential, daemons, doctor, failure, findings, guard, osint, parse, parsers, profile, records, run, scope
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples" / "scope" / "lab.yaml"
@@ -520,6 +520,46 @@ def test_a_caller_cannot_set_replay_of(verified, home, docker, monkeypatch):
     # A call that replays nothing loses a caller's replay_of too, so the gate and the chain never read one.
     scan = run.execute(dict(ZAP_SCAN, run_id="z2", replay_of=forged), verified[0], verified[2], dry_run=True)
     assert "replay_of" not in scan.call
+
+
+# Slice 3.4/2: the harness sets exec_sha256 and drops a caller's value for every field only it may set.
+FORGED = {"exec_sha256": "f" * 64, "isolation": "none", "network_mode": "host", "effective_class": "free", "artifact_proofs": [{"sha256": "0" * 64}]}
+
+
+def test_a_caller_value_for_exec_sha256_isolation_or_artifact_proofs_is_replaced(verified, home, docker, monkeypatch):
+    asked = []
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: asked.append(dict(call)) or run.gate.Decision(False, ["recorded"]))
+    want = binding.exec_sha256("web", "zap", "baseline", ZAP_SCAN["inputs"])
+    result = run.execute(dict(ZAP_SCAN, subject_kind="host", **FORGED), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["recorded"]
+    (seen,) = asked
+    assert seen["exec_sha256"] == want
+    assert not {"isolation", "network_mode", "effective_class", "artifact_proofs"} & seen.keys()
+    # subject_kind is the caller's, since an OSINT call carries it.
+    assert seen["subject_kind"] == "host"
+    # The run record says what ran, refused or not.
+    record = json.loads(result.record.read_text())
+    assert record["exec_sha256"] == want and record["call"]["exec_sha256"] == want
+    # The dry run that batch signing and knight approve --call read carries the harness's hash too.
+    dry = run.execute(dict(ZAP_SCAN, **FORGED), verified[0], verified[2], dry_run=True)
+    assert dry.status == "dry_run" and dry.call["exec_sha256"] == want
+    assert not {"isolation", "network_mode", "effective_class", "artifact_proofs"} & dry.call.keys()
+    # A call with no catalog profile gets its own hash.
+    scan = run.execute(dict(SCAN, **FORGED), verified[0], verified[2], dry_run=True)
+    assert scan.call["exec_sha256"] == binding.exec_sha256("scout", "nmap", None, SCAN["inputs"]) != want
+
+
+def test_a_call_the_hash_cannot_read_is_refused_before_the_gate(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: pytest.fail("a call with no exec_sha256 never reaches the gate"))
+
+    def unreadable(*args, **kwargs):
+        raise binding.BindingError("cannot read the catalog: drill")
+
+    monkeypatch.setattr(run.binding, "exec_sha256", unreadable)
+    result = run.execute(dict(SCAN, exec_sha256="f" * 64), verified[0], verified[2])
+    assert result.status == "refused" and result.reasons == ["cannot read the catalog: drill"]
+    assert "exec_sha256" not in result.call and docker.calls == []
+    assert json.loads(result.record.read_text())["status"] == "refused"
 
 
 def test_the_argument_hash_binds_the_replayed_path(verified, home, docker, monkeypatch):
@@ -1487,6 +1527,10 @@ def test_what_a_run_call_leaves_behind_is_unchanged(verified, home, docker, real
 
     # The credential's clock too, which the window and the call's hard deadline are read by.
     parity.freeze(monkeypatch, run, audit, credential)
+    # The records carry exec_sha256. It is held still like the image tags above, so an edit to the nmap
+    # folder, its profile or the catalog never reads as a change in what a call leaves behind; tests/test_binding.py
+    # checks its value.
+    monkeypatch.setattr(run.binding, "exec_sha256", lambda *args, **kwargs: "e" * 64)
     fake = run.subprocess.run
 
     def answer(cmd, **kwargs):

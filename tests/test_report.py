@@ -962,6 +962,9 @@ def test_the_golden_lab_reports_match(home, tmp_path, keys, signed, docker, monk
     # 06-build-review 6.3's exit, unit half: the recorded golden report is committed, and the report rendered from the
     # lab's recorded output under a held clock is byte equal to it in both tiers, signs and lints as signed.
     held_clock(monkeypatch)
+    # Each run record carries exec_sha256, held still here so an edit to a tool's build folder, profile
+    # or catalog entry never moves the golden reports; tests/test_binding.py checks its value.
+    monkeypatch.setattr(run.binding, "exec_sha256", lambda *args, **kwargs: "e" * 64)
     lab_engagement(signed, docker, monkeypatch)
     found = findings.collect(ENGAGEMENT)
     assert {f["status"] for f in found} == {"verified", "candidate"}

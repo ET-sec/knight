@@ -151,12 +151,16 @@ from typing import Any
 
 import ipaddress
 
-from knight import addresses, anchor, approval, audit, authorize, batch, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
+from knight import addresses, anchor, approval, audit, authorize, batch, binding, commit, container, credential, daemons, decision, failure, findings, gate, guard, images, lab, loot, parse, parsers, passkey, paths, profile, reconcile, records, tools
 # The IPv6 forms that carry an IPv4 address live with the other address facts; kept here under their old names.
 from knight.addresses import CARRYING, carried_ipv4  # noqa: F401
 from knight.container import RunError
 
 REQUIRED = ("engagement", "run_id", "lane", "tool", "target")
+# What the call runs, as only the harness may say it (binding.py): a caller's value is discarded, here and by knight
+# gate check, and the harness sets exec_sha256. subject_kind stays the caller's for now, since an OSINT call
+# carries it.
+EXEC_FIELDS = ("exec_sha256", "isolation", "network_mode", "effective_class", "artifact_proofs")
 GATED_CLASSES = {"exploit", "capture"}
 # What a failed call's record says failed (its `failure` field). Only the first two are the target's doing: the
 # tool's own exit, and output the parser refused. The graph counts only those against an origin (graph.py).
@@ -664,7 +668,7 @@ def _execute(
         raise RunError(f"per_target {per_target!r} must be a whole number from 1")
     attempt = 1
     # Fields only the harness may set; a caller's value is discarded.
-    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of")}
+    call = {k: v for k, v in call.items() if k not in ("approval", "resolved_address", "planned", "egress_port", "replay_of", *EXEC_FIELDS)}
     try:
         # The plan reference is the harness's business; the gate never sees it.
         ref = decision.plan_ref(call)
@@ -731,9 +735,17 @@ def _execute(
     if call.get("args_sha256") not in (None, digest):
         raise RunError("call args_sha256 does not match the profile's arguments for these inputs")
     call["args_sha256"] = digest
+    try:
+        # Set before the dry run returns, so batch signing and knight approve --call read it, and before the gate.
+        call["exec_sha256"] = binding.exec_sha256(call["lane"], call["tool"], call.get("profile"), inputs)
+    except binding.BindingError as exc:
+        result = Result("refused", call, reasons=[str(exc)], argv=template, failure_class=failure.POLICY)
+        if not dry_run:
+            result.record = write_record(result, {"plan": ref, "call_id": call_id})
+        return result
     if egress_port is not None:
         call["egress_port"] = egress_port
-    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "plan": ref, "call_id": call_id}
+    extra: dict[str, Any] = {"image": prof.data.get("image") or f"build:{prof.data.get('build')}", "profile_id": prof.data.get("id"), "exec_sha256": call["exec_sha256"], "plan": ref, "call_id": call_id}
     if dry_run:
         return Result("dry_run", call, argv=template)
     # An unbuilt edition refuses here too, not only in cli.main, so a library caller that runs a call the gate allows with
