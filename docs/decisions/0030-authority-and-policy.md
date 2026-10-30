@@ -1,0 +1,47 @@
+# 0030: The owner's proof opens call classes by its strength
+
+Status: accepted, 2026-10-30. Supersedes in part [decision 0014](0014-proof-of-authorization.md), items 1 and 9. Slice 3A step 5 is built: the strength of each proof and the gate rule below. Later steps of slice 3A add the rest of the authority controls (07 AUTHZ-05 to AUTHZ-07) to this record. Code: `src/knight/authorize.py`, `src/knight/doh.py`, `policy/gate.rego`; tests: `tests/test_authorize.py`, `tests/test_doh.py`, `policy/gate_strength_test.rego`.
+
+Acronyms: architecture decision record (ADR), Domain Name System (DNS), DNS Security Extensions (DNSSEC), text record (TXT), Secure Hash Algorithm 1 (SHA-1), Rivest-Shamir-Adleman (RSA), Open Policy Agent (OPA), Hypertext Transfer Protocol Secure (HTTPS).
+
+## Context
+
+Under decision 0014 every owner's proof that held opened every class of call. A record in an unsigned zone, which anyone who can answer for the zone on the path to every configured resolver can forge, opened exploit and capture calls as a record validated from the root did. So did a zone still signed with SHA-1, whose signatures are no longer a strong check, and the file on one host, which Knight fetches from one vantage point. Item 1 asked for "a verified proof" and item 9 let an attestation stand for an address; neither said how much a proof should open.
+
+07 AUTHZ-05 says gated work needs validated or address-bound proof. Recon and scan calls only look; analyze, verify, exploit and capture calls act on what they find or reach deeper, so they need a proof an attacker on the network path cannot forge.
+
+## Decision
+
+1. **Every proof that holds carries a strength**, written by the harness beside `verified` or `attested` in `authorization.domain_proofs` and `authorization.address_proofs`. A proof that does not hold carries none.
+
+   | `strength` | Written when | Opens |
+   |---|---|---|
+   | `validated` | a TXT record in a zone Knight validated from the root, with no SHA-1 signature on the chain | every class |
+   | `address_bound` | a record in the address's reverse zone validated the same way, or the file served from the address for one host (still limited to web calls that name the host) | every class |
+   | `attested_private` | an attestation of a private, loopback, link local or carrier shared range | every class |
+   | `validated_legacy` | a validated record, forward or reverse, whose chain holds an RSASHA1 or RSASHA1NSEC3SHA1 signature | recon and scan |
+   | `unsigned` | a record, forward or reverse, in an unsigned zone that every resolver agrees on | recon and scan |
+   | `well_known` | the file on one host at `/.well-known/knight-authorization.txt` | recon and scan |
+   | none | an old harness or a direct OPA caller | recon and scan |
+
+   A strength the gate does not know opens no class.
+2. **SHA-1 is found by the validator.** `doh.Validator` marks a zone that signed an answer it checked with algorithm 5 or 7 using one of its own keys, and an answer is legacy when any zone from the root down to the one holding it is marked. A DS record with a SHA-1 digest is already unusable, so only signature algorithms count. Resolvers that disagree about it disagree about the answer, and the proof is refused.
+3. **The gate opens a call's class by the strength** (`proof_class_ok` in `policy/gate.rego`): a letter mode target is proven only by an entry whose proof holds and opens the call's class, and the same rule applies to the proof of the address a call reaches. The lists sit in the gate (`strong_proofs`, `weak_proofs`, `weak_classes`) and in `authorize.py` (`STRONG`, `WEAK`, `WEAK_CLASSES`), and a test holds them equal.
+4. **The refusal says why**: "the owner's proof for X is unsigned, which opens recon and scan only; this call is exploit class". It counts toward the injection pause as any refusal a target could steer, since a target could point Knight at an entry whose proof is weaker.
+5. **`knight authorize check` prints the strength** of each proof that holds and what it opens.
+
+## Alternatives considered
+
+**Keep one tier.** Simplest, and an unsigned zone keeps opening exploit calls on the word of whoever answers DNS on the way.
+
+**Refuse weak proofs outright.** Safer, and it would stop many owners from being tested at all: most zones are unsigned, and some hosts can only serve a file. Recon and scan calls on a weak proof keep those engagements possible.
+
+**Treat SHA-1 zones as strong.** Most validators still accept RSASHA1 (RFC 8624 keeps validation of it), so Knight validates them too; it marks them so the owner learns why exploit calls are refused.
+
+## Consequences
+
+- An owner with an unsigned zone or only a host file gets recon and scan. To open more, they sign the zone with a current algorithm, publish the record in a validated reverse zone, or serve the file from the address.
+- A proof written before this change has no strength and reads as the weakest, so a scope checked by an older harness opens only recon and scan until it is checked again.
+- Fixtures in the policy tests carry a strength wherever they meant a full proof.
+
+## Notes

@@ -18,7 +18,10 @@ record, ever decides where a zone starts.
 `Validator.txt` (the owner's record) and `Validator.addresses` (a target
 name's A or AAAA records, decision 0023) answer one of three ways:
 
-- the record is there and its signatures chain to the root (`validated`)
+- the record is there and its signatures chain to the root (`validated`);
+  `legacy` is true when a zone on that chain signed with SHA-1 (RSASHA1 or
+  RSASHA1NSEC3SHA1), which RFC 8624 still lets a validator accept and
+  Knight's gate treats as a weak proof (decision 0030)
 - the record is there and the walk proved its zone unsigned (`unsigned`)
 - the record is not there (`found` is false); in a signed zone only with a
   signed denial (NSEC or NSEC3) that proves it, wildcard included
@@ -334,6 +337,7 @@ class Answer:
     found: bool
     strings: list[str] = field(default_factory=list)
     dnssec: str = "not_applicable"
+    legacy: bool = False    # validated, through a zone that signed with SHA-1 (RSASHA1 or RSASHA1NSEC3SHA1)
 
 
 @dataclass
@@ -380,6 +384,8 @@ class Validator:
         self._steps: dict[dns.name.Name, tuple[str, dns.rdataset.Rdataset | None]] = {}
         # name -> {address type: "alias" or "data"}, what each address walk found there, for the rule across types.
         self._held: dict[dns.name.Name, dict[dns.rdatatype.RdataType, str]] = {}
+        # Zones that signed a record set Knight checked with a SHA-1 algorithm, with a key of their own.
+        self._sha1: set[dns.name.Name] = set()
 
     @staticmethod
     def _find(section: list[dns.rrset.RRset], name: dns.name.Name, rdtype: dns.rdatatype.RdataType, covers: dns.rdatatype.RdataType = dns.rdatatype.NONE) -> dns.rrset.RRset | None:
@@ -414,6 +420,14 @@ class Validator:
             dns.dnssec.validate(rrset, sigs, {signer: candidates}, now=self._now, policy=POLICY)
         except (dns.dnssec.ValidationFailure, dns.dnssec.UnsupportedAlgorithm) as exc:
             raise DnsError(f"the signature on {shown} does not validate: {exc}") from exc
+        # A SHA-1 signature that a key of the zone could have made marks the zone, whichever signature validated: a
+        # forged one would carry it. One no key of the zone matches was never tried, so a resolver cannot add one.
+        if any(s.algorithm in _SHA1 and shared[(s.algorithm, s.key_tag)] for s in sigs):
+            self._sha1.add(signer)
+
+    def _legacy(self, zone: dns.name.Name) -> bool:
+        """Whether a zone on the chain from the root to `zone`, `zone` included, signed with SHA-1."""
+        return any(zone.is_subdomain(z) for z in self._sha1)
 
     def _root_keys(self) -> dns.rdataset.Rdataset:
         if self._root is None:
@@ -531,7 +545,7 @@ class Validator:
         # A wildcard would answer for every token; the record must sit at its own name.
         _not_wild(name, sigs)
         self._check(txt, sigs, zone, keys)
-        return Answer(True, _strings(txt), "validated")
+        return Answer(True, _strings(txt), "validated", self._legacy(zone))
 
     def addresses(self, name: dns.name.Name, rdtype: dns.rdatatype.RdataType, hop_check: Callable[[dns.name.Name], str | None] | None = None) -> Addresses:
         """`name`'s A or AAAA records, with the DNSSEC result, following CNAMEs when the validator was built to.
@@ -656,6 +670,9 @@ class Validator:
         if chain.cover(WILD.concatenate(encloser)) is None:
             raise DnsError(f"nothing proves there is no wildcard at {_shown(WILD.concatenate(encloser))}")
 
+
+# The signature algorithms that hash with SHA-1: still validated (RFC 8624), and marked legacy on an answer.
+_SHA1 = {dns.dnssec.Algorithm.RSASHA1, dns.dnssec.Algorithm.RSASHA1NSEC3SHA1}
 
 _SUPPORTED = {
     dns.dnssec.Algorithm.RSASHA1,

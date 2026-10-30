@@ -40,12 +40,14 @@ R1, R2 = "https://r1.test/dns-query", "https://r2.test/dns-query"
 
 # Generating keys is the slow part; zones of the same name and algorithm reuse them across tests.
 _KEYS: dict[tuple[str, int, int], object] = {}
+# The RSA algorithms a zone may sign with: RSASHA1 and RSASHA1NSEC3SHA1 play a zone still signed with SHA-1.
+RSA = {dns.dnssec.Algorithm.RSASHA1, dns.dnssec.Algorithm.RSASHA1NSEC3SHA1, dns.dnssec.Algorithm.RSASHA256, dns.dnssec.Algorithm.RSASHA512}
 
 
 def _key(origin: str, algorithm: int, flags: int):
     found = _KEYS.get((origin, algorithm, flags))
     if found is None:
-        found = rsa.generate_private_key(65537, 2048) if algorithm == dns.dnssec.Algorithm.RSASHA256 else ed25519.Ed25519PrivateKey.generate()
+        found = rsa.generate_private_key(65537, 2048) if algorithm in RSA else ed25519.Ed25519PrivateKey.generate()
         _KEYS[(origin, algorithm, flags)] = found
     return found
 

@@ -103,6 +103,58 @@ def test_an_rsa_signed_zone_validates():
     owner.add(REC.to_text(), "TXT", '"x"')
     v, _ = validator(h.finish())
     assert v.txt(REC).dnssec == "validated"
+    assert v.txt(REC).legacy is False
+
+
+# --- 3A/5: a zone signed with SHA-1 validates and is marked legacy (decision 0030) ------------------------
+# Each test below failed before Answer carried `legacy`, but for the last, which passed before and pins the other side.
+
+SHA1 = (dns.dnssec.Algorithm.RSASHA1, dns.dnssec.Algorithm.RSASHA1NSEC3SHA1)
+
+
+def sha1_hierarchy(algorithm: int, where: str) -> f.Hierarchy:
+    """Root, `test.` and `example.test.`, with the zone `where` names signed with `algorithm` and the rest with Ed25519."""
+    h = f.Hierarchy()
+    nsec3 = algorithm == dns.dnssec.Algorithm.RSASHA1NSEC3SHA1
+    root = h.add(f.Zone("."))
+    tld = h.add(f.Zone("test.", algorithm=algorithm, nsec3=nsec3) if where == "tld" else f.Zone("test."))
+    owner = h.add(f.Zone("example.test.", algorithm=algorithm, nsec3=nsec3) if where == "owner" else f.Zone("example.test."))
+    root.delegate(tld)
+    tld.delegate(owner)
+    owner.add(REC.to_text(), "TXT", '"x"')
+    return h.finish()
+
+
+@pytest.mark.parametrize("algorithm", SHA1)
+@pytest.mark.parametrize("where", ["owner", "tld"])
+def test_a_sha1_signed_zone_is_marked_legacy(algorithm, where):
+    # A SHA-1 signature anywhere on the chain from the root to the record, in the record's own zone or above it.
+    v, _ = validator(sha1_hierarchy(algorithm, where))
+    assert v.txt(REC) == doh.Answer(True, ["x"], "validated", legacy=True)
+
+
+def test_a_sha1_zone_off_the_chain_leaves_the_answer_unmarked():
+    # A sibling zone signed with SHA-1, asked first, says nothing about this record's chain.
+    h = f.standard()
+    other = h.add(f.Zone("old.test.", algorithm=dns.dnssec.Algorithm.RSASHA1))
+    h.zones[f.N("test.")].delegate(other)
+    other.add("_tok._knight-authorization.old.test.", "TXT", '"y"')
+    h.zones[f.N("example.test.")].add(REC.to_text(), "TXT", '"x"')
+    v, _ = validator(h.finish())
+    assert v.txt(f.N("_tok._knight-authorization.old.test.")).legacy is True
+    assert v.txt(REC) == doh.Answer(True, ["x"], "validated")
+
+
+def test_a_sha1_signature_with_no_key_of_its_zone_marks_nothing():
+    # Pins the other side: a resolver that adds a SHA-1 signature no key of the zone made cannot mark a record legacy: only the zone's
+    # own Ed25519 signature is checked, and it validates.
+    def extra(resp: dns.message.Message) -> None:
+        sigs = next(r for r in resp.answer if r.rdtype == dns.rdatatype.RRSIG)
+        forged = sigs[0].replace(algorithm=dns.dnssec.Algorithm.RSASHA1, key_tag=(sigs[0].key_tag + 1) % 65536)
+        sigs.add(forged)
+
+    v, _ = validator(build(), tamper=when(REC.to_text(), "TXT", extra))
+    assert v.txt(REC) == doh.Answer(True, ["v=knight1 example"], "validated")
 
 
 def test_keys_are_fetched_once_per_zone():

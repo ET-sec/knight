@@ -265,13 +265,21 @@ nonempty(v) if {
 # or carrier shared range, which no registry holds and the internet does not
 # route; a registry match on a public range is supporting evidence and never
 # proves it (OQ2). internal mode records a proof when present and never needs one.
+# A proof that holds opens the call's class only when its strength does
+# (proof_class_ok, below).
 owner_proven if auth.mode != "letter"
 
 owner_proven if {
 	auth.mode == "letter"
 	some e in data.scope.targets
 	matches(e)
-	proof_holds_for(e, proof_for(e))
+	entry_proven(e)
+}
+
+entry_proven(e) if {
+	p := proof_for(e)
+	proof_holds_for(e, p)
+	proof_class_ok(p)
 }
 
 proof_holds_for(_, p) if p.verified == true
@@ -284,6 +292,32 @@ proof_holds_for(e, p) if {
 # The ranges an attestation may prove on the operator's word alone, in the
 # order of authorize.ATTEST_ONLY; tests/test_authorize.py holds the two equal.
 attest_only_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7"]
+
+# The harness writes a strength beside each proof that holds, and the gate
+# opens classes by it (decision 0030, 07 AUTHZ-05). A zone validated from the
+# root with no SHA-1 signature on the chain, a proof tied to the address and a
+# private range's attestation open every class. A zone signed with SHA-1, an
+# unsigned zone and the file on one host open recon and scan only. A proof
+# with no strength, from an old harness or a direct OPA caller, reads as the
+# weakest, and a strength the gate does not know opens nothing. The lists
+# equal authorize.STRONG, WEAK and WEAK_CLASSES (tests/test_authorize.py).
+strong_proofs := ["validated", "address_bound", "attested_private"]
+
+weak_proofs := ["validated_legacy", "unsigned", "well_known"]
+
+weak_classes := ["recon", "scan"]
+
+proof_class_ok(p) if p.strength in strong_proofs
+
+proof_class_ok(p) if {
+	p.strength in weak_proofs
+	call_class in weak_classes
+}
+
+proof_class_ok(p) if {
+	not "strength" in object.keys(p)
+	call_class in weak_classes
+}
 
 attest_only_entry(e) if {
 	n := net_of(canonical(e))
@@ -314,20 +348,25 @@ proof_for(e) := p if {
 # address for one name) opens only a web call to one port that names that
 # host, since other tenants can share the address. A call asked about by name
 # alone, before resolution, has no address yet; the harness always asks again
-# with it before the tool starts.
+# with it before the tool starts. A proof that holds opens the call's class
+# only when its strength does, as for a scope entry.
 address_owner_ok if auth.mode != "letter"
 
 address_owner_ok if not "resolved_address" in object.keys(input)
 
 address_owner_ok if {
 	auth.mode == "letter"
-	attest_only_address(resolved_address)
-	address_proof(resolved_address).attested == true
+	p := address_proof(resolved_address)
+	address_proof_holds(p)
+	proof_class_ok(p)
 }
 
-address_owner_ok if {
-	auth.mode == "letter"
-	p := address_proof(resolved_address)
+address_proof_holds(p) if {
+	attest_only_address(resolved_address)
+	p.attested == true
+}
+
+address_proof_holds(p) if {
 	p.verified == true
 	address_scope_ok(p)
 }
@@ -854,6 +893,9 @@ deny contains msg if {
 address_reason := r if {
 	r := address_proof(resolved_address).reason
 	is_string(r)
+} else := class_reason(resolved_address, p) if {
+	p := address_proof(resolved_address)
+	address_proof_holds(p)
 } else := sprintf("a token served from the address opens web calls that name %q only", [address_proof(resolved_address).host]) if {
 	p := address_proof(resolved_address)
 	p.verified == true
@@ -865,9 +907,26 @@ address_reason := r if {
 } else := "Knight has not checked it"
 
 owner_reason := concat("; ", sort(reasons)) if {
-	reasons := {r | some e in data.scope.targets; matches(e); r := proof_for(e).reason; is_string(r)}
+	failed := {r | some e in data.scope.targets; matches(e); r := proof_for(e).reason; is_string(r)}
+	weak := {r | some e in data.scope.targets; matches(e); p := proof_for(e); proof_holds_for(e, p); r := class_reason(canonical(e), p)}
+	reasons := failed | weak
 	count(reasons) > 0
 } else := "Knight has not checked it"
+
+# Why a proof that holds does not open this call's class, naming the strength
+# and the class. Only asked when owner_proven or address_owner_ok failed, so a
+# proof that opens the class gives no reason here.
+class_reason(name, p) := sprintf("the owner's proof for %q is %s, which opens recon and scan only; this call is %s", [name, p.strength, call_class_text]) if {
+	p.strength in weak_proofs
+} else := sprintf("the owner's proof for %q names no strength, which reads as the weakest and opens recon and scan only; this call is %s", [name, call_class_text]) if {
+	not "strength" in object.keys(p)
+} else := sprintf("the owner's proof for %q has the strength %s, which Knight does not know, so it opens no class", [name, json.marshal(p.strength)]) if {
+	not p.strength in strong_proofs
+}
+
+default call_class_text := "of no class in the catalog"
+
+call_class_text := sprintf("%s class", [call_class])
 
 deny contains "internal mode needs an approver and a ticket" if {
 	auth.mode == "internal"

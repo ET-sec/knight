@@ -14,11 +14,12 @@ after_expiry := 1792195200000000000
 after_window := 1793577600000000000
 
 # The harness's owner proofs for every target the tests put in scope (decision 0014).
-proofs := {t: {"verified": true, "method": "dns"} | some t in ["juice-shop", "keycloak", "10.20.0.0/24", "tunnel", "dvwa", "cafe", "2001:db8::/64"]}
+proofs := {t: {"verified": true, "method": "dns", "strength": "validated"} | some t in ["juice-shop", "keycloak", "10.20.0.0/24", "tunnel", "dvwa", "cafe", "2001:db8::/64"]}
 
 # The harness's address proofs for the resolved addresses the tests send in letter mode: an attested
-# private range for 10.20.0.5, and for the public 203.0.113.10 a proof Knight verified and bound to it.
-address_proofs := {"10.20.0.5": {"attested": true}, "203.0.113.10": {"verified": true, "method": "reverse_zone", "bound": "address"}}
+# private range for 10.20.0.5, and for the public 203.0.113.10 a proof Knight verified and bound to it, each with the
+# strength that opens every class (decision 0030).
+address_proofs := {"10.20.0.5": {"attested": true, "strength": "attested_private"}, "203.0.113.10": {"verified": true, "method": "reverse_zone", "bound": "address", "strength": "address_bound"}}
 
 scope := {
 	"engagement": "lab-001",

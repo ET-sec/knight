@@ -309,11 +309,11 @@
         },
         "domain_proofs": {
           "type": "object",
-          "description": "Set by the harness after it checks the owner's proof for each target (decision 0014). Leave it out of scope files; a value written here is discarded."
+          "description": "Set by the harness after it checks the owner's proof for each target (decision 0014). A proof that holds carries a strength (validated, validated_legacy, unsigned, well_known, address_bound or attested_private), and the gate opens call classes by it (decision 0030). Leave it out of scope files; a value written here is discarded."
         },
         "address_proofs": {
           "type": "object",
-          "description": "Set by the harness for the address a letter mode call will reach: whether it sits in an attested range the registry agrees with. Leave it out of scope files; a value written here is discarded."
+          "description": "Set by the harness for the address a letter mode call will reach: whether it sits in an attested private range or has the owner's proof tied to it, with the proof's strength, by which the gate opens call classes (decision 0030). Leave it out of scope files; a value written here is discarded."
         },
         "mode": { "type": "string", "enum": ["letter", "internal", "self_owned"] },
         "token": {

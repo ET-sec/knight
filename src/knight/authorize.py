@@ -44,6 +44,18 @@ way only the owner can:
   and name that owner), and keeps a match as `supporting` evidence only: it
   never proves a public address (decision 0014, OQ2).
 
+Each proof that holds carries a `strength`, and the gate opens call classes
+by it (decision 0030, 07 AUTHZ-05). A DNS record in a zone validated from
+the root with no SHA-1 signature on the chain is `validated`; a record in
+the reverse zone validated the same way, and the file served from the
+address, are `address_bound`; a private range's attestation is
+`attested_private`. Each of these opens every class. A record whose chain
+holds a SHA-1 signature (RSASHA1 or RSASHA1NSEC3SHA1) is
+`validated_legacy`, a record in an unsigned zone, forward or reverse, is
+`unsigned`, and the file on one host is `well_known`: each opens recon and
+scan calls only. A proof the gate sees with no strength reads as the
+weakest.
+
 A name proves nothing about the address it points to, so in `letter` mode
 the address Knight connects to (the lowest address every resolver returned
 for the name) needs its owner's proof too (`authorization.address_proofs`),
@@ -197,6 +209,11 @@ REVERSE_PARENT = {4: 24, 6: 48}
 # Prover memory and audit entries key an address's own proof as `address:<address>`, apart from a scope entry.
 ADDRESS_KEY = "address:"
 REVERSE_CHECKED = "Knight checked the reverse zone: "
+# What a proof that holds opens, by its strength (decision 0030): the gate's strong_proofs, weak_proofs and
+# weak_classes, which tests/test_authorize.py holds equal to these.
+STRONG = ("validated", "address_bound", "attested_private")
+WEAK = ("validated_legacy", "unsigned", "well_known")
+WEAK_CLASSES = ("recon", "scan")
 # A file served from an address for one host is remembered as `address:<address>|<host>`.
 SERVED_SEPARATOR = "|"
 SERVED_CHECKED = "Knight fetched the file served from it: "
@@ -483,6 +500,20 @@ def match_record(strings: list[str], expect: str, now: datetime) -> tuple[str | 
     return latest.strftime(STAMP), None
 
 
+def opens(strength: Any) -> str:
+    """What a proof of `strength` opens, in the gate's words; a strength the harness did not write reads as the weakest."""
+    if strength in STRONG:
+        return "opens every class"
+    return f"opens {' and '.join(WEAK_CLASSES)} only; analyze, verify, exploit and capture calls need a stronger proof"
+
+
+def _record_strength(answer: doh.Answer, strong: str) -> str:
+    """A DNS record's strength: `strong` from a zone validated with no SHA-1 signature on its chain, else the weak one."""
+    if answer.dnssec != "validated":
+        return "unsigned"
+    return "validated_legacy" if answer.legacy else strong
+
+
 def holds(proof: dict[str, Any]) -> bool:
     """A proof the gate accepts: verified by Knight, or attested by a person for a private, loopback, link local or
     carrier shared range. The harness never marks a public range attested; a registry match on one is `supporting`."""
@@ -644,7 +675,7 @@ class Prover:
         for entry in ranges:
             proof = self.proof(scope, entry)
             if holds(proof):
-                return {"attested": True, "range": entry}
+                return {"attested": True, "range": entry, "strength": "attested_private"}
             unknown = unknown and proof.get("unknown") is True
             reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
         # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
@@ -1051,7 +1082,8 @@ class Prover:
         given = {u: a for u, a in answers.items() if not isinstance(a, str)}
 
         def shown(a: doh.Answer) -> str:
-            return f"{a.dnssec} {a.strings}" if a.found else "no record"
+            # A chain signed with SHA-1 is weaker, so resolvers that differ about it disagree as about the DNSSEC result.
+            return f"{a.dnssec}{' with SHA-1' if a.legacy else ''} {a.strings}" if a.found else "no record"
 
         if len({shown(a) for a in given.values()}) > 1:
             raise AuthorizationError(f"resolvers disagree about {name}: " + "; ".join(f"{u} says {shown(a)}" for u, a in given.items()))
@@ -1119,7 +1151,8 @@ class Prover:
         token = self._token(scope)
         validators = self._validators(now, lookups)
         domain, name, answer, expires = self._owner_record(scope, token, candidates(entry), now, validators, "at ")
-        result = {"verified": True, "method": "dns", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
+        result = {"verified": True, "method": "dns", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec,
+                  "strength": _record_strength(answer, "validated"), "expires": expires}
         result["cosignature"] = self._cosignature(scope, token, domain, now, lookups, validators)
         return result
 
@@ -1138,7 +1171,10 @@ class Prover:
         token = self._token(scope)
         validators = self._validators(now, lookups)
         _, name, answer, expires = self._owner_record(scope, token, names, now, validators, "in the reverse DNS zone at ")
-        return {"verified": True, "method": "reverse_zone", "bound": "address", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec, "expires": expires}
+        # Tied to the address only where the zone is validated without SHA-1; an unsigned reverse zone is as weak as
+        # an unsigned forward one (decision 0030).
+        return {"verified": True, "method": "reverse_zone", "bound": "address", "name": name, "resolvers": self._resolver_list(), "dnssec": answer.dnssec,
+                "strength": _record_strength(answer, "address_bound"), "expires": expires}
 
     def _address_reverse(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         return self._reverse_zone(scope, entry.removeprefix(ADDRESS_KEY), now, lookups)
@@ -1147,7 +1183,7 @@ class Prover:
         url = f"https://{_canonical(entry)}{WELL_KNOWN_PATH}"
         expires = self._owner_file(scope, url, lambda: self._fetcher()(url, None, {"accept": "text/plain"}), now, lookups, {})
         # One vantage point and no DNSSEC: weaker than the DNS record, and the record says so.
-        return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "expires": expires}
+        return {"verified": True, "method": "well_known", "name": url, "resolvers": [], "dnssec": "not_applicable", "strength": "well_known", "expires": expires}
 
     def _served(self, scope: dict[str, Any], entry: str, now: datetime, lookups: list[dict[str, Any]]) -> dict[str, Any]:
         """The scope's file fetched from one address for one host listed under well_known (OQ2): bound to that host.
@@ -1161,7 +1197,8 @@ class Prover:
         url = f"https://{host}{WELL_KNOWN_PATH}"
         expires = self._owner_file(scope, f"{url} from {address}", lambda: self._fetcher_at()(address, host, WELL_KNOWN_PATH, {"accept": "text/plain"}),
                                    now, lookups, {"name": url, "address": address})
-        return {"verified": True, "method": "served", "bound": "host", "host": host, "name": f"{url} from {address}", "resolvers": [], "dnssec": "not_applicable", "expires": expires}
+        return {"verified": True, "method": "served", "bound": "host", "host": host, "name": f"{url} from {address}", "resolvers": [], "dnssec": "not_applicable",
+                "strength": "address_bound", "expires": expires}
 
     def _owner_file(self, scope: dict[str, Any], shown: str, get: Callable[[], tuple[int, dict[str, str], bytes]], now: datetime,
                     lookups: list[dict[str, Any]], lookup: dict[str, Any]) -> str:
@@ -1227,7 +1264,7 @@ class Prover:
         base = {"verified": False, "method": "attested", "resolvers": [], "dnssec": "not_applicable", "attested_owner": att.get("owner"), "cloud_account": att.get("cloud_account")}
         if _attest_only(net):
             # No registry holds private, loopback, link-local or carrier shared addresses, so the attestation is all there is.
-            return {**base, "attested": True, "registry": "none: a private, loopback, link-local or carrier shared range"}
+            return {**base, "attested": True, "strength": "attested_private", "registry": "none: a private, loopback, link-local or carrier shared range"}
         owner = rdap_owner(self._fetcher(), str(net.network_address), lookups)
         if not any(net.version == block.version and net.subnet_of(block) for block in owner["blocks"]):
             shown = ", ".join(str(b) for b in owner["blocks"]) or "no address range"

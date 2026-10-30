@@ -640,6 +640,9 @@ def _authorize_check(args: argparse.Namespace) -> int:
             co = p.get("cosignature") or {}
             if co.get("status") != "absent" and co:
                 print(f"  client co-signature: {t(co.get('status'))}{': ' + t(co.get('reason')) if co.get('reason') else ''}")
+        if authorize.holds(p):
+            # The gate opens call classes by the proof's strength (decision 0030).
+            print(f"  strength {t(p.get('strength'))}: {authorize.opens(p.get('strength'))}")
         if not authorize.is_address(entry):
             contact = authorize.security_txt(authorize.doh.https, entry, datetime.now(UTC))
             audit.append(verified["engagement"], "contact_check", {"entry": entry, **contact})

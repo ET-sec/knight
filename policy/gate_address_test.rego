@@ -19,7 +19,7 @@ name := "shop.example.test"
 
 public := "203.0.113.10"
 
-domain_proofs := object.union(g.proofs, {name: {"verified": true, "method": "dns"}, "203.0.113.0/24": {"verified": true, "method": "reverse_zone"}})
+domain_proofs := object.union(g.proofs, {name: {"verified": true, "method": "dns", "strength": "validated"}, "203.0.113.0/24": {"verified": true, "method": "reverse_zone", "strength": "address_bound"}})
 
 with_address_proofs(p) := object.union(object.remove(g.scope, ["authorization", "targets"]), {
 	"targets": ["juice-shop", "keycloak", "10.20.0.0/24", name, "203.0.113.0/24", "100.64.0.0/24"],

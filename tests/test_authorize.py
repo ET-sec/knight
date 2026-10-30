@@ -1116,7 +1116,7 @@ def test_an_address_outside_every_attested_range_is_refused_with_advice():
 def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_named(monkeypatch):
     sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}, {"range": "not a range", "owner": "x", "statement": "s"}])
     prover = World().prover()
-    assert prover.attach_address(sc, "10.20.0.9")["authorization"]["address_proofs"]["10.20.0.9"] == {"attested": True, "range": "10.20.0.0/24"}
+    assert prover.attach_address(sc, "10.20.0.9")["authorization"]["address_proofs"]["10.20.0.9"] == {"attested": True, "range": "10.20.0.0/24", "strength": "attested_private"}
     wide = letter(attested=[{"range": "10.0.0.0/15", "owner": "Client", "statement": "s"}])
     got = World().prover().attach_address(wide, "10.0.0.9")["authorization"]["address_proofs"]["10.0.0.9"]
     assert not got["attested"] and got["reason"].startswith("10.0.0.0/15: 10.0.0.0/15 is wider than /16")
@@ -1601,6 +1601,59 @@ def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_pat
     scan = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": HOST, "resolved_address": ADDR, "inputs": {"port_profile": "top100"}}
     decision = gate.ask(scan, attached)
     assert not decision.allow and any(f'opens web calls that name "{HOST}" only' in r for r in decision.reasons), decision.reasons
+
+
+# --- 3A/5: every proof carries a strength, and the gate opens classes by it (decision 0030) --------------------
+# Each test below failed before the harness wrote a strength.
+
+LEGACY = "legacy.test"
+
+
+def test_each_proof_method_writes_its_strength():
+    # A validated zone, an unsigned one and one signed with SHA-1; the file on one host; a private range's attestation.
+    targets = ("app.example.test", "unsigned.test", LEGACY, "files.example.test", "10.20.0.0/24")
+    sc = letter(targets=targets, well_known=["files.example.test"], attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
+    records = {rec(t): [value(sc)] for t in ("app.example.test", "unsigned.test", LEGACY)}
+    world = World(records, pages={"https://files.example.test/.well-known/knight-authorization.txt": (200, {}, (value(sc) + "\n").encode())},
+                  extra_zones=[f.Zone(f"{LEGACY}.", algorithm=dns.dnssec.Algorithm.RSASHA1)])
+    prover = world.prover()
+    strengths = {t: prover.proof(sc, t)["strength"] for t in targets}
+    assert strengths == {"app.example.test": "validated", "unsigned.test": "unsigned", LEGACY: "validated_legacy", "files.example.test": "well_known", "10.20.0.0/24": "attested_private"}
+    assert prover.proof(sc, LEGACY)["dnssec"] == "validated"
+
+
+def test_each_address_proof_writes_its_strength():
+    # A validated reverse zone and the file served from the address are tied to it; an unsigned reverse zone is as
+    # weak as an unsigned forward one; a private address stands on its range's attestation.
+    sc = letter(targets=(HOST, "10.20.0.0/24"), well_known=[HOST], attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
+    assert address_proof(reverse_world({rec(PTR): [value(sc)]}), sc)["strength"] == "address_bound"
+    assert address_proof(reverse_world({rec(PTR): [value(sc)]}, signed=False), sc)["strength"] == "unsigned"
+    assert address_proof(reverse_world(served=served(sc)), sc)["strength"] == "address_bound"
+    assert address_proof(World(), sc, "10.20.0.5") == {"attested": True, "range": "10.20.0.0/24", "strength": "attested_private"}
+
+
+def test_a_failed_proof_carries_no_strength():
+    # Pins the other side: a strength says what a holding proof opens, so a refused one never carries one.
+    sc = letter()
+    assert "strength" not in proofs_for(World(), sc)["app.example.test"]
+
+
+def test_the_strength_lists_equal_the_gates():
+    assert sorted(authorize.STRONG) == sorted(gate_list("strong_proofs"))
+    assert sorted(authorize.WEAK) == sorted(gate_list("weak_proofs"))
+    assert sorted(authorize.WEAK_CLASSES) == sorted(gate_list("weak_classes"))
+
+
+def test_cli_check_says_what_each_proof_opens(tmp_path, capsys, world_cli):
+    sc = letter(targets=("app.example.test", "unsigned.test", "10.20.0.0/24"), attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
+    path, pub = write_scope(tmp_path, sc)
+    world_cli(World({rec("app.example.test"): [value(sc)], rec("unsigned.test"): [value(sc)]}))
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    out = capsys.readouterr().out
+    assert "app.example.test: verified by Knight (dns, DNSSEC validated)" in out
+    assert "  strength validated: opens every class" in out
+    assert "  strength unsigned: opens recon and scan only; analyze, verify, exploit and capture calls need a stronger proof" in out
+    assert "  strength attested_private: opens every class" in out
 
 
 # --- client co-signature -----------------------------------------------------------------
@@ -2158,7 +2211,7 @@ def test_loopback_attestation_survives_the_carrying_list():
     sc = letter(targets=("::1/128",), attested=[{"range": "::1/128", "owner": "Client", "statement": "s"}])
     world = World()
     assert proofs_for(world, sc, "::1")["::1/128"]["attested"]
-    assert world.prover().attach_address(sc, "::1")["authorization"]["address_proofs"]["::1"] == {"attested": True, "range": "::1/128"}
+    assert world.prover().attach_address(sc, "::1")["authorization"]["address_proofs"]["::1"] == {"attested": True, "range": "::1/128", "strength": "attested_private"}
 
 
 # --- Target names off the lab, looked up in both families (decision 0023) ---------------
