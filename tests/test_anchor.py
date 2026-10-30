@@ -1577,6 +1577,40 @@ def test_a_lookup_knight_run_starts_needs_the_anchor_too(tmp_path, monkeypatch, 
     assert any(f"no anchor at {anchor.anchor_path()}" in why for why in result.reasons)
 
 
+@pytest.mark.parametrize("admin", [True, False])
+def test_a_lookup_under_admin_mode_says_so_in_its_start(tmp_path, monkeypatch, owner_and_agent, enforced, admin):
+    # Failed before the fix for admin mode on: dispatch read the anchor for each lookup and dropped what it
+    # read, and osint.execute wrote its call_started with no anchor_admin, so a lookup knight run started under the
+    # waiver did not say so in the chain. With admin mode off the entry keeps the shape it had.
+    import base64
+    import json
+
+    import fakebackend
+    from knight import dispatch, osint
+
+    owner, _ = owner_and_agent
+    verified = scope.verify(_owner_scope(tmp_path, owner), owner[1])
+    found = anchor.Anchor(path=anchor.REAL_PATH, state=paths.home(), operator_keys=(anchor.fingerprint_file(owner[1]),), admin=admin)
+    anchorfix.install(tmp_path, monkeypatch, anchor.render(found))
+    body = (ROOT / "tests" / "fixtures" / "osint" / "crtsh_example.json").read_bytes()
+    reply = {"question": "certificates for %.example.com", "method": "GET", "path": "/", "started": "2026-10-16T00:00:00.000000Z",
+             "status": 200, "request_bytes": 120, "response_bytes": len(body), "body_b64": base64.b64encode(body).decode()}
+    fake = fakebackend.install(monkeypatch, fakebackend.FakeBackend())
+    fake.answers = {"crtsh.names": lambda r: (json.dumps(reply) + "\n").encode()}
+    # Only the anchor is under test: the gate says yes, and the name resolves to a public address with no lookup.
+    monkeypatch.setattr(osint.gate, "ask", lambda c, s: osint.gate.Decision(True, []))
+    real = osint.execute
+    monkeypatch.setattr(osint, "execute", lambda c, s, **kw: real(c, s, resolver=lambda host: "2606:2800:220:1::1", sleep=lambda seconds: None, **kw))
+    (result,) = dispatch.execute_many([dict(LOOKUP)], verified, owner[1], workers=1)
+    assert result.status == "done", result.reasons
+    (start,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == audit.CALL_STARTED]
+    assert start["lane"] == "osint"
+    if admin:
+        assert start["anchor_admin"] is True and start["anchor_sha256"] == anchor.load().sha256
+    else:
+        assert "anchor_admin" not in start and "anchor_sha256" not in start
+
+
 def test_knight_run_calls_with_no_anchor_records_nothing(tmp_path, monkeypatch, owner_and_agent, enforced, capsys):
     # Failed before the fix: knight run --calls on a host with no anchor refused each call inside the pool,
     # where every refusal wrote a run record or a query and an infra_fatal entry in the chain. The run now asks the

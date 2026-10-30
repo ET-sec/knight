@@ -90,7 +90,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from knight import audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, reconcile, run, tools
+from knight import anchor, audit, authorize, commit, container, credential, daemons, failure, gate, guard, images, osint_parse, parse, paths, profile, reconcile, run, tools
 # Imported under another name: `records` below is this module's own public reader.
 from knight import records as record_store
 
@@ -699,8 +699,14 @@ def execute(
     via: str | None = None,
     redirects: int = 1,
     public_key: Path | None = None,
+    pinned: anchor.Anchor | None = None,
 ) -> Result:
     """Check and run one osint call, record every query, and keep what it found as candidate facts.
+
+    `pinned` is the root-owned anchor as the caller read it: dispatch.py `execute_many` passes its read for each
+    lookup knight run starts. When its admin mode is on (decision B10), the lookup's call_started entry carries
+    `anchor_admin` and `anchor_sha256`, in the form commit.py `entry_data` gives a call's commit, so a lookup run
+    under admin mode says so in the chain. Otherwise the entry keeps the shape it had. `knight osint run` passes none.
 
     The lookup's call id is minted first, so its start, its containers' names and labels and every query it records
     name it, and its lease (reconcile.lease) is held from there until it returns, so knight reconcile leaves the
@@ -710,9 +716,11 @@ def execute(
     call_id = secrets.token_hex(16)
     engagement = call.get("engagement") if isinstance(call, dict) else None
     if not isinstance(engagement, str) or not paths.safe_id(engagement):
-        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id)
+        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
+                        pinned=pinned)
     with reconcile.lease(engagement, call_id):
-        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id)
+        return _execute(call, verified_scope, lane_stopped=lane_stopped, run_stopped=run_stopped, resolver=resolver, sleep=sleep, now=now, via=via, redirects=redirects, public_key=public_key, call_id=call_id,
+                        pinned=pinned)
 
 
 def _execute(
@@ -728,6 +736,7 @@ def _execute(
     redirects: int,
     public_key: Path | None,
     call_id: str,
+    pinned: anchor.Anchor | None = None,
 ) -> Result:
     """Check and run one osint call under the call id `call_id` (execute), record every query, and keep what it found.
 
@@ -917,6 +926,8 @@ def _execute(
         started = audit.append(call["engagement"], audit.CALL_STARTED, {
             "call_id": call_id, "run_id": call["run_id"], "lane": LANE, "tool": call["tool"], "plan": None, "daemon": call["daemon"],
             "address": call["destination_address"], "deadline": hard.strftime(commit.DEADLINE_FORMAT),
+            # Only under admin mode, so every other start keeps its shape (commit.py entry_data).
+            **({"anchor_admin": True, "anchor_sha256": pinned.sha256} if pinned is not None and pinned.admin else {}),
         })
         call["start_entry"] = started["seq"]
         # One construction site for every source and every redirect hop, so each guard opens 443 and nothing else. The

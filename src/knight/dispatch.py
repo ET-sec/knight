@@ -242,9 +242,10 @@ def execute_many(
                 try:
                     # Decision B2: every call knight run starts needs the anchor, a lookup too. Every osint source is
                     # recon class (catalog, check_repo and gate). knight osint run never comes here, and stays free.
-                    anchor.require("recon")
+                    # The lookup is held to this read: under admin mode its start says so, as a call's commit does.
+                    pinned = anchor.require("recon")
                     # The run's stops, asked by the lane before it resolves, after its rate wait and around its guard.
-                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key)
+                    return osint.execute(_lookup(call), verified_scope, lane_stopped=check, run_stopped=run_stopped, public_key=public_key, pinned=pinned)
                 except Exception as exc:  # noqa: BLE001 - one bad call must not stop the batch
                     return raised(call, exc)
             if batch_doc is not None and approval_doc is not None:
