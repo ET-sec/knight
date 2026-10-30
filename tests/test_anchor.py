@@ -1581,18 +1581,24 @@ def test_the_agent_rounds_repro_is_refused_end_to_end(tmp_path, monkeypatch, own
 
     _pin(tmp_path, monkeypatch, owner[1])
     pinned_home = paths.home()
+    # Each step names its own reason, so a step refused by some later check (no OPA on this host, say) fails here.
+    own = tmp_path / "own.db"
     steps = {
-        "the agent's key cannot sign": ["scope", "sign", str(_lab(tmp_path, "fresh.yaml")), "--key", str(agent[0])],
-        "its earlier scope does not verify": ["scope", "verify", str(theirs), "--pub", str(agent[1])],
-        "its dry run under that scope is refused": ["run", "--scope", str(theirs), "--pub", str(agent[1]), "--call", str(call), "--dry-run"],
-        "a ledger of its own is refused": ["run", "--scope", str(mine), "--pub", str(owner[1]), "--call", str(call), "--ledger", str(tmp_path / "own.db")],
+        "the agent's key cannot sign": (["scope", "sign", str(_lab(tmp_path, "fresh.yaml")), "--key", str(agent[0])], [PINNED]),
+        "its earlier scope does not verify": (["scope", "verify", str(theirs), "--pub", str(agent[1])], [PINNED]),
+        "its dry run under the owner's scope is refused": (["run", "--scope", str(mine), "--pub", str(agent[1]), "--call", str(call), "--dry-run"], [PINNED]),
+        "a ledger of its own is refused": (["run", "--scope", str(mine), "--pub", str(owner[1]), "--call", str(call), "--ledger", str(own)],
+                                           ["is not the ledger the anchor pins", str(own)]),
     }
-    for step, argv in steps.items():
+    for step, (argv, reasons) in steps.items():
         assert cli.main(argv) == 2, step
-        assert "refuse:" in capsys.readouterr().err, step
+        err = capsys.readouterr().err
+        assert "refuse:" in err, step
+        for reason in reasons:
+            assert reason in err, (step, err)
     monkeypatch.setenv("KNIGHT_HOME", str(tmp_path / "fresh-home"))
     assert cli.main(dry) == 2, "the owner's key in a fresh home"
-    assert "refuse:" in capsys.readouterr().err
+    assert "is not the state folder the anchor pins" in capsys.readouterr().err
 
     monkeypatch.setenv("KNIGHT_HOME", str(pinned_home))
     assert cli.main(dry) == 0, capsys.readouterr().err
