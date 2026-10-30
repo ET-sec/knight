@@ -1652,11 +1652,11 @@ def test_cli_record_says_the_well_known_file_served_from_the_address_proves_it_f
 def test_a_served_file_opens_a_web_call_naming_the_host_and_never_a_scan(tmp_path, monkeypatch):
     # The served half of OQ2 end to end: the gate opens a one port web call that names the host and refuses a scan by
     # address, saying why. The scope names the address too, since 203.0.113.0/24 is documentation space the gate opens
-    # only when a target covers it.
+    # only when a target covers it. The host serves the file under its own name as well, which proves the name.
     sc = letter(targets=("app.example.test", ADDR), well_known=[HOST])
     path, pub = write_scope(tmp_path, sc)
     verified = scope.verify(path, pub)
-    world = reverse_world(served=served(sc))
+    world = reverse_world(served=served(sc), pages={SERVED_URL: (200, {}, (value(sc) + "\n").encode())})
     on_the_clock(monkeypatch, lambda: world.clock[0])
     prover = world.prover()
     attached = prover.attach_address(prover.attach(verified, HOST), ADDR, host=HOST)
