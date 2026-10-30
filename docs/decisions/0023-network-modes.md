@@ -85,3 +85,7 @@ This covers `knight run` target names. OSINT source endpoints ([decision 0018](0
 3. A resolver error, the budget or a stop on either record type refuses the call. The owner kept this default after hearing the trade-off: refusing costs IPv4 availability for names whose servers mishandle AAAA queries (RFC 4074), and proceeding would send the IPv4 call without its AAAA decoy tripwires.
 
 The other questions behind items 4 to 14 were built on the defaults proposed with this record, which the items state; the owner has not ruled on them one by one.
+
+## Notes
+
+- Note, 2026-10-29: slice 1.7 moved a planned call's claim into the call's commit, the one `call_started` entry that holds the claim, the approval spend and the start, written after the lookup, the address gate and the guard. Item 12's "before the plan claim" now reads "before the commit": a refused lookup still spends no planned job, and it writes no start. Item 14 stands, and the commit point caches nothing: no lookup answer is kept between calls or between the steps of one call. When the requeue in Step 4 tries a call again, the new attempt reuses the lookup its call recorded, within that answer's time to live, in place of asking the resolvers again; until then no code reads a recorded lookup twice.

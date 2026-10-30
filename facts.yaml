@@ -186,6 +186,32 @@ facts:
     untagged:
       - 'up to (\d+) at once and for at most'
 
+  # The commit point and reconcile
+  call_budget_seconds:
+    # A call's budget from its images being ready to its commit.
+    source: {python: src/knight/commit.py, name: CALL_BUDGET_SECONDS}
+    untagged:
+      - 'has (\d+) seconds from the moment its images are ready'
+      - '\b(\d+) second budget before (?:its|the) commit'
+  tool_grace_seconds:
+    # The hard deadline: the commit plus the profile's timeout plus this grace, or the window end.
+    source: {python: src/knight/commit.py, name: TOOL_GRACE_SECONDS}
+    untagged:
+      - 'timeout plus (\d+) seconds'
+  guard_margin_seconds:
+    # A call's guard drops all traffic and exits this long after the latest its call can end.
+    source: {python: src/knight/commit.py, name: GUARD_GRACE_SECONDS}
+    untagged:
+      - '\b(\d+) seconds after (?:the|its) (?:hard )?deadline'
+      - '\b(\d+) seconds after the latest'
+      - '`--until` (\d+) seconds after'
+  release_margin_minutes:
+    # How long after a call's hard deadline reconcile may release a slot no daemon confirmed (switched off).
+    source: {python: src/knight/reconcile.py, name: RELEASE_MARGIN_SECONDS, divide_by: 60}
+    format: word
+    untagged:
+      - '\b(\w+) minutes after (?:a|the|its|the call.s) hard deadline'
+
   # Crawler
   crawler_output_cap_mb:
     source: {python: crawler/crawl.py, name: MAX_OUTPUT, divide_by: 1048576}
