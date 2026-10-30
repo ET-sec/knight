@@ -305,6 +305,16 @@ def test_approve_call_refuses_a_call_that_does_not_run(lab, keys, tmp_path, caps
     assert not out.exists()
 
 
+def test_approve_call_refuses_a_profile_with_no_file(lab, keys, tmp_path, capsys):
+    # ZAP's active profile is exploit class in the catalog and has no profile file, so the dry run has nothing to hash.
+    active = {"engagement": "lab-001", "run_id": "r1", "lane": "web", "tool": "zap", "profile": "active", "target": "juice-shop.lab.test"}
+    call, out = tmp_path / "call.json", tmp_path / "approval.json"
+    call.write_text(json.dumps(active))
+    assert cli.main(["approve", "--scope", str(lab), "--key", str(keys[0]), "--call", str(call), "--out", str(out)]) == 2
+    assert "the call does not run" in capsys.readouterr().err
+    assert not out.exists()
+
+
 @needs_opa
 def test_cli_exploit_call_needs_the_approval(lab, keys, files, tmp_path, capsys):
     call, signed = files

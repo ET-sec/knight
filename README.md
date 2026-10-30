@@ -76,7 +76,7 @@ knight gate check --scope /tmp/lab.yaml --pub /tmp/operator.pub --call /tmp/ok.j
 
 `knight opa install` downloads the OPA release the gate runs, 1.21.2<!--fact:opa_version-->, from its GitHub release, and keeps it owner-only in `$KNIGHT_HOME/bin` (`~/.knight/bin` by default) once its SHA-256 matches the one Knight pins for your platform; `--from FILE` installs a copy you already have, under the same check. Knight never runs an `opa` from your path, and every gate call checks the installed binary again first. The last command prints `allow` (`/tmp/ok.json` is the call from the gate demo above). Change any value in `/tmp/lab.yaml` and it refuses, because the signature no longer matches. `knight` sets `signature_verified` only after the signature checks out, and ignores any value written in the file. Running a tool takes `knight run`, shown below.
 
-An exploit class call also needs an approval for that exact call. With `/tmp/exploit.json` holding a Metasploit `check` call from the `infra` lane against `juice-shop.lab.test`, with its `args_sha256`:
+An exploit class call also needs an approval for that exact call. `knight approve --call` runs the call dry the way `knight run` will and signs its `args_sha256` together with the `exec_sha256` the dry run sets, so it refuses any call the harness cannot run: a tool on the catalog's grandfather list, such as Metasploit until milestone M6, and a profile with no file, such as ZAP's `active`. No exploit class profile has a file yet, so `/tmp/exploit.json` below is a placeholder for a call to the first one that does:
 
 ```sh
 knight approve --scope /tmp/lab.yaml --key /tmp/operator.key --call /tmp/exploit.json --out /tmp/approval.json
@@ -98,7 +98,7 @@ knight anchor init --pub /tmp/operator.pub --scope /tmp/lab.yaml
 knight anchor check
 ```
 
-To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, which is what `knight approve` signs for exploit class tools:
+To scan the lab once it is up, write a call and run it. `--dry-run` prints the call with its argument hash, `args_sha256`, and its execution hash, `exec_sha256`, the two hashes `knight approve` signs for exploit class tools:
 
 ```sh
 echo '{"engagement":"lab-001","run_id":"r1","lane":"scout","tool":"nmap","target":"juice-shop.lab.test","inputs":{"port_profile":"top100"}}' > /tmp/scan.json

@@ -16,7 +16,7 @@ The build review ([06-build-review.md](../research/06-build-review.md), the ADR 
 
 2. **Only the harness sets it.** `run._execute` computes it after the argument hash and before both the dry run's return and the gate, and the run record carries it. A caller's `exec_sha256`, `isolation`, `network_mode`, `effective_class` and `artifact_proofs` are dropped first (`run.EXEC_FIELDS`), and `knight gate check` drops and sets the same fields, so the gate never judges a value the caller chose. A call the hash cannot read is refused before the gate. OSINT calls need no approval and carry no hash.
 
-3. **Per-call approvals bind it.** `exec_sha256` joins `approval.BOUND` and `approval.REQUIRED`, so the signature covers it and verify compares it with the call. The gate's `signed` rule needs it non-empty and equal to the call's. `knight approve --call` fills it from a dry run of the call and refuses a call file whose value differs.
+3. **Per-call approvals bind it.** `exec_sha256` joins `approval.BOUND` and `approval.REQUIRED`, so the signature covers it and verify compares it with the call. The gate's `signed` rule needs it non-empty and equal to the call's. `knight approve --call` fills it from a dry run of the call and refuses a call file whose value differs. Since the hash comes from that dry run, `knight approve --call` also refuses a call the harness would refuse to run: a grandfathered tool, and a profile with no file.
 
 4. **Batches are `knight-batch-approval/2`.** Each item binds the `exec_sha256` a dry run of its call sets, and each expanded per-call approval carries it. Format 1 is refused with "sign the plan again with knight approve --plan".
 
