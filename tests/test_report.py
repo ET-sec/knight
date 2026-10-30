@@ -19,7 +19,7 @@ import yaml
 from markdown_it import MarkdownIt
 from opabin import needs_opa
 
-from knight import audit, cli, credential, decision, findings, parse, records, run, scope
+from knight import audit, cli, credential, decision, findings, parse, passkey, records, run, scope
 from knight.verify import web as verify_web
 from test_findings import APPROVED, ENGAGEMENT, SCAN, ZAP_JUICE_SHOP, csp_at_root, last_call, replay, scan, verdict
 from test_run import docker, home  # noqa: F401 - fixtures
@@ -643,7 +643,11 @@ def test_sign_records_report_signed_with_both_hashes_and_the_set(home, tmp_path,
     keyed = importlib.import_module("knight.report").keyed_id
     assert said["verified"] == [keyed(ENGAGEMENT, f["id"])] and said["dropped"] == [keyed(ENGAGEMENT, others[0]["id"])]
     assert said["candidates"] == [keyed(ENGAGEMENT, i) for i in sorted(g["id"] for g in others[1:])]
-    assert said["not_tested_sha256"] == hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest()
+    # The not tested list is pinned by the sanitized tier's section 7. Both tiers come from one model, so it pins the same
+    # list, and the signature file beside the sanitized tier holds no digest a reader could confirm a guessed host with.
+    assert said["not_tested_sha256"] == hashlib.sha256(section(clean.read_bytes(), 7).encode("utf-8")).hexdigest()
+    assert section(clean.read_bytes(), 7) != section(full.read_bytes(), 7)
+    assert hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest() not in sig_of(clean).read_text()
     assert said["notes_sha256"] == hashlib.sha256(NOTES.read_bytes()).hexdigest()
     assert said["tester"] == {"name": "Avery Example", "organization": "Example Testing Ltd"} and said["operator"] == "operator-1"
     scope._public_key(pub).verify(bytes.fromhex(data["signature"]), data["statement"].encode())
@@ -787,6 +791,30 @@ def test_lint_signed_refuses_a_statement_signed_for_another_report(home, tmp_pat
         assert (f"the report_signed entry at audit chain entry {replayed['seq']} signed a statement that names another engagement, head, "
                 "renderer, notes file or tier than this report") in problems, kept.name
         assert not any("does not verify" in p for p in problems)
+
+
+def test_lint_signed_refuses_a_statement_naming_another_not_tested_list(home, tmp_path, keys, signed):
+    # Rule 8 computes the SHA-256 of the sanitized tier's section 7 again, from the file or from the model, and holds the
+    # signed statement to it. A statement the operator's key signed over the full tier's section 7 does not pass.
+    import base64
+
+    path, pub = signed
+    verified_csp()
+    refused_call(target="offscope.lab.test", run_id="off", reasons=('target "offscope.lab.test" is not in scope',))
+    full, clean = render_both(path, pub, tmp_path / "out")
+    assert cli.main(sign_args(path, keys, full, clean)) == 0
+    (first,) = signatures()
+    said = json.loads(first["data"]["statement"])
+    said["not_tested_sha256"] = hashlib.sha256(section(full.read_bytes(), 7).encode("utf-8")).hexdigest()
+    statement = json.dumps(said, sort_keys=True, separators=(",", ":"))
+    signature = scope._private_key(keys[0]).sign(statement.encode())
+    signer = {"kind": "ed25519", "signature_sha256": passkey.digest_json({"ed25519": base64.b64encode(signature).decode("ascii")})}
+    forged = audit.append(ENGAGEMENT, "report_signed", {**first["data"], "statement": statement, "signature": signature.hex(), "signer": signer})
+    report = importlib.import_module("knight.report")
+    for kept in (full, clean):
+        problems = report.lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True)
+        assert problems == [f"the report_signed entry at audit chain entry {forged['seq']} signed another not tested list than section 7 "
+                            "of the sanitized tier holds"], kept.name
 
 
 def test_sign_follows_the_scope_signer_policy(home, tmp_path, keys, monkeypatch, capsys):

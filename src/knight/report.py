@@ -1591,7 +1591,13 @@ def lint(path: Path, engagement: str, *, pub: Path, scope: Path, notes: Path, si
         held = _section_ids(lines, marks, first, body_end, 4)
         if tier == "full":
             held = [keyed_id(engagement, fid) for fid in held]
-        problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified)
+        not_tested = _not_tested_sha256(lines) if tier == "sanitized" else None
+        if tier == "full" and model is not None:
+            try:
+                not_tested = _not_tested_sha256(render(sanitize(model, engagement), "sanitized").decode("utf-8").split("\n"))
+            except ReportError as exc:
+                problems.append(f"the sanitized tier cannot be rendered again at audit chain entry {seq}: {exc}")
+        problems += _signatures(engagement, chain, tier, sha, recorded, held, Path(pub), verified, not_tested)
     if model is None:
         return problems
 
@@ -1846,10 +1852,11 @@ def _rejections(entries: list[dict[str, Any]], pub: Path, verified_scope: dict[s
 
 
 def _signatures(engagement: str, chain: list[dict[str, Any]], tier: str, sha: str, recorded: dict[str, Any], held: list[str], pub: Path,
-                verified_scope: dict[str, Any]) -> list[str]:
+                verified_scope: dict[str, Any], not_tested: str | None) -> list[str]:
     """Rule 8: a `report_signed` entry names this file's SHA-256 for its tier; each one that does carries a statement
-    the operator's key signed, naming this report, by a signer the scope's policy takes, and the set it signed as
-    verified is the set section 4 holds."""
+    the operator's key signed, naming this report, by a signer the scope's policy takes, the set it signed as verified
+    is the set section 4 holds, and the not tested list it signed is section 7 of the sanitized tier (`not_tested`,
+    None when it cannot be read again)."""
     named = [e for e in chain if e.get("kind") == SIGNED and isinstance(e.get("data"), dict) and isinstance(e["data"].get("tiers"), dict)
              and e["data"]["tiers"].get(tier) == sha]
     if not named:
@@ -1881,7 +1888,18 @@ def _signatures(engagement: str, chain: list[dict[str, Any]], tier: str, sha: st
         if not isinstance(listed, list) or sorted(map(str, listed)) != sorted(held):
             problems.append(f"{where} signed {len(listed) if isinstance(listed, list) else 'no'} findings as verified, and section 4 holds {len(held)}: "
                             "the signed set is not the one section 4 holds")
+        if not_tested is not None and said.get("not_tested_sha256") != not_tested:
+            problems.append(f"{where} signed another not tested list than section 7 of the sanitized tier holds")
     return problems
+
+
+def _not_tested_sha256(lines: list[str]) -> str | None:
+    """The SHA-256 of section 7 of the sanitized tier's lines, its heading to the line before the next section; None when
+    it holds none. Both tiers come from one model, so it pins the same not tested list as the full tier, and the signature
+    file a recipient of the sanitized tier gets holds no digest of text that tier hides."""
+    marks, first, body_end = _body(lines)
+    span = _section_span(lines, marks, first, body_end, 7)
+    return None if span is None else hashlib.sha256("\n".join(lines[span[0]:span[1]]).encode("utf-8")).hexdigest()
 
 
 def _plain(line: str) -> str:
@@ -1899,8 +1917,8 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     of one render, pinned at one head with one notes file and scope. The
     statement, canonical JSON, names the engagement, the head, the renderer,
     both tiers' SHA-256, the keyed ids of the findings verified at the head
-    (the set section 4 holds), dropped and still candidates, the SHA-256 of the full tier's
-    section 7 (the not tested list), the notes file's SHA-256, the tester's
+    (the set section 4 holds), dropped and still candidates, the SHA-256 of the sanitized tier's
+    section 7 (the not tested list, `_not_tested_sha256`), the notes file's SHA-256, the tester's
     name and organization from it, the operator and the time. `show` gets
     what is signed, line by line, before anything is signed. The statement
     is signed as `audit.acknowledge` signs: the operator's key file, and when
@@ -1961,7 +1979,9 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
     span = _section_span(lines, marks, first, body_end, 7)
     if span is None:
         raise ReportError(f"{full} holds no section 7, the list of what was not tested")
-    not_tested = lines[span[0]:span[1]]
+    not_tested = _not_tested_sha256(raws["sanitized"].decode("utf-8").split("\n"))
+    if not_tested is None:
+        raise ReportError(f"{sanitized} holds no section 7, the list of what was not tested")
     tester = loaded.data["tester"]
     tiers = {tier: hashlib.sha256(raw).hexdigest() for tier, raw in raws.items()}
     said = {
@@ -1972,7 +1992,7 @@ def sign(engagement: str, full: Path, sanitized: Path, *, notes: Path, scope: Pa
         "verified": [keyed_id(engagement, str(f["id"])) for f in verified],
         "dropped": [keyed_id(engagement, fid) for fid in dropped],
         "candidates": [keyed_id(engagement, fid) for fid in candidates],
-        "not_tested_sha256": hashlib.sha256("\n".join(not_tested).encode("utf-8")).hexdigest(),
+        "not_tested_sha256": not_tested,
         "notes_sha256": loaded.sha256,
         "tester": {"name": tester["name"], "organization": tester["organization"]},
         "operator": operator,
