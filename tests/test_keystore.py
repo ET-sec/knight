@@ -9,6 +9,7 @@ made fresh in each test; the canary is synthetic.
 import hashlib
 import json
 import os
+import re
 import resource
 import threading
 
@@ -317,3 +318,23 @@ def test_a_store_tmutil_could_not_exclude_is_named_in_the_key_entry(tmp_path, mo
     (entry,) = [e for e in audit.entries(ENGAGEMENT) if e["kind"] == keystore.KEY]
     assert entry["data"]["not_excluded"] == [f"{records.engagements_dir()}: tmutil exited 1: tmutil said no",
                                              f"{keystore.FileCustody.path()}: tmutil exited 1: tmutil said no"]
+
+
+def test_a_key_made_under_file_custody_is_refused_for_a_later_letter_mode_scope() -> None:
+    # Failed before its fix: file custody was refused for a letter mode scope only when the key was
+    # made, so a letter mode scope signed later for the same engagement kept sealing and reading under kek.file.
+    from knight import migrate
+
+    own, letter = {"engagement": ENGAGEMENT, **SELF_OWNED}, {"engagement": ENGAGEMENT, **LETTER}
+    card = keystore.ensure(ENGAGEMENT, scope=own)
+    records.forget()
+    said = (f"the evidence key of {ENGAGEMENT} was made under file custody, which is refused for a letter mode scope: "
+            "its key encryption key sits on the same disk as the evidence; a key never changes custody, so do the "
+            "client work under a new engagement id with [evidence] custody = \"passphrase\" in knight.toml")
+    with pytest.raises(keystore.KeystoreError, match=f"^{re.escape(said)}$"):
+        keystore.ensure(ENGAGEMENT, scope=letter)
+    with pytest.raises(keystore.KeystoreError, match=re.escape(said)):
+        migrate.migrate(ENGAGEMENT, keystore.FileCustody(), scope=letter)
+    assert kinds(ENGAGEMENT) == [keystore.KEY]
+    # The scope the key was made under still gets its card.
+    assert keystore.ensure(ENGAGEMENT, scope=own) == card

@@ -13,7 +13,9 @@ The root is kept only wrapped, under a custody kind (KEY-01):
   prompt on the terminal or a file descriptor a script names (`passphrase_prompt`, `passphrase_fd`); nothing caches
   it between commands.
 - `file`: a random key encryption key in `$KNIGHT_HOME/kek.file`, for tests and CI and for scopes the operator owns.
-  It is refused for a letter mode scope, since the key that unwraps sits on the same disk as the store.
+  It is refused for a letter mode scope, since the key that unwraps sits on the same disk as the store: when a key
+  is made, and at each later call or migration under a letter mode scope of an engagement keyed under it
+  (`letter_refusal`).
 
 Both can destroy the root by deleting its wrapped file. Copies of that file in backups made before the store was
 excluded from them are out of reach; close says so. A kind that cannot destroy refuses to make a key, so every
@@ -531,6 +533,21 @@ def _letter(scope: dict[str, Any]) -> bool:
     return isinstance(auth, dict) and auth.get("mode") == "letter"
 
 
+def letter_refusal(engagement: str, entries: list[dict[str, Any]], scope: dict[str, Any]) -> str | None:
+    """Why a key the chain says was made under file custody is refused for `scope`, a letter mode scope; else None.
+
+    File custody is refused for a letter mode scope when a key is made (`create`), and a key keeps its custody kind for
+    good, so a letter mode scope signed later for an engagement keyed under file custody is refused at every use.
+    """
+    if not _letter(scope) or not any(entry.get("kind") == KEY for entry in entries):
+        return None
+    if custody_of(entries).kind != FileCustody.kind:
+        return None
+    return (f"the evidence key of {engagement} was made under file custody, which is refused for a letter mode scope: its "
+            "key encryption key sits on the same disk as the evidence; a key never changes custody, so do the client "
+            "work under a new engagement id with [evidence] custody = \"passphrase\" in knight.toml")
+
+
 def create(engagement: str, custody: Custody, *, scope: dict[str, Any], suite: int = evidence.HYBRID,
            carried: dict[str, bytes] | None = None) -> WriterCard:
     """Make `engagement`'s root, keep it wrapped under `custody`, write its writer card and anchor both in its chain.
@@ -677,6 +694,9 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     if records.unmigrated(entries, engagement):
         raise KeystoreError(records.migrate_refusal(engagement))
     if any(entry.get("kind") == KEY for entry in entries):
+        refused = letter_refusal(engagement, entries, scope)
+        if refused:
+            raise KeystoreError(refused)
         return _writer_card(engagement, entries)
     custody = configured()
     if custody.kind != FileCustody.kind:
@@ -686,8 +706,12 @@ def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
         return create(engagement, custody, scope=scope)
     except KeystoreError:
         # Another call of the same engagement may have made the key between the read above and the chain's lock.
-        if any(entry.get("kind") == KEY for entry in _entries(engagement)):
-            return writer_card(engagement)
+        again = _entries(engagement)
+        if any(entry.get("kind") == KEY for entry in again):
+            refused = letter_refusal(engagement, again, scope)
+            if refused:
+                raise KeystoreError(refused) from None
+            return _writer_card(engagement, again)
         raise
 
 

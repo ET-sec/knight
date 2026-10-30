@@ -90,7 +90,11 @@ def _card(engagement: str, custody: keystore.Custody, scope: dict[str, Any], ent
         else:
             out.made_key, out.carried = True, sorted(carried)
             return card
-    anchor = next(entry for entry in _entries(engagement) if entry.get("kind") == keystore.KEY)
+    entries = _entries(engagement)
+    refused = keystore.letter_refusal(engagement, entries, scope)
+    if refused:
+        raise keystore.KeystoreError(refused)
+    anchor = next(entry for entry in entries if entry.get("kind") == keystore.KEY)
     held = anchor.get("data", {}).get("carried")
     out.carried = sorted(held) if isinstance(held, list) else []
     return keystore.writer_card(engagement)
