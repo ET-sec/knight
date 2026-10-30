@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-10-13
 
-Acronyms: JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques and Common Knowledge (ATT&CK), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE).
+Acronyms: JSON binary storage type in Postgres (JSONB), structured query language (SQL), MITRE Adversarial Tactics, Techniques and Common Knowledge (ATT&CK), Common Weakness Enumeration (CWE), Common Vulnerabilities and Exposures (CVE), open source intelligence (OSINT).
 
 ## Context
 
