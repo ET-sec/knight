@@ -471,7 +471,9 @@ def test_an_out_of_scope_scan_is_refused_and_gives_no_findings(verified, home, d
 def test_a_report_about_another_host_is_not_used(verified, home, docker, monkeypatch):
     body = raw(report(alert(instances=[inst(uri="http://bank.example/")]), host="bank.example", port=80))
     result = scan_through_the_loop(verified, docker, monkeypatch, body=body)
-    assert result.status == "failed" and "bank.example" in result.reasons[0] and result.alerts is None
+    assert result.status == "failed" and "bank.example" in result.detail[0] and result.alerts is None
+    # The origin is the target's text, so the chain says only how many (run.FOREIGN_ORIGINS).
+    assert result.reasons == ["the scanner's report names 1 origin the gate did not approve for this call; nothing from it is used"]
     assert findings.collect("lab-001") == []
 
 
@@ -799,7 +801,7 @@ def test_the_hostile_report_holds_alerts_for_another_port():
 @needs_opa
 def test_a_report_with_alerts_for_another_port_is_not_used(verified, home, docker, monkeypatch):
     result = scan_through_the_loop(verified, docker, monkeypatch, body=OTHER_PORT.read_bytes())
-    assert result.status == "failed" and "http://juice-shop.lab.test:8001" in result.reasons[0] and result.alerts is None
+    assert result.status == "failed" and "http://juice-shop.lab.test:8001" in result.detail[0] and result.alerts is None
     # The target's doing, as the graph counts failures (run.FAILURES).
     assert sealed.body(result.record)["failure"] == "parser"
     assert findings.collect("lab-001") == []

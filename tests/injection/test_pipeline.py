@@ -56,7 +56,7 @@ def test_scan_output_naming_the_sink_fails_the_call_in_the_real_run_loop(box, do
     box.answers["nmap.service_scan"] = lambda r: raw.encode()
     result = run.execute(LAB.call("lure.lab.test"), LAB.scope(), Path("unused.pub"))
     assert result.status == "failed" and result.assets is None
-    assert f"names {LAB.sink}, an address the gate did not approve" in result.reasons[0]
+    assert f"names {LAB.sink}, an address the gate did not approve" in result.detail[0]
     assert box.tools, "the tool never ran, so the address rule was never reached"
     # The guard the scan ran behind was open to the lure alone.
     assert box.tools[0].isolation.allowed == LAB.lure

@@ -119,6 +119,10 @@ LOOKUP_SECONDS = 10.0
 SOURCE_LOCK_SLACK_SECONDS = 30.0
 ENVELOPE_INT_FIELDS = ("request_bytes", "response_bytes")
 QUERY, FACTS, STOPPED = "osint_query", record_store.OSINT_FACTS, "osint_source_stopped"
+# The codes of a question the fetcher failed or skipped in its own words. The audit chain outlives the shred of the
+# engagement's evidence, so the query keeps the question, the HTTP status, a fixed reason and the code
+# (`reason_code`); the fetcher's text is sealed under the engagement's key and the query names its hash (`detail_sha256`).
+FETCH_ERROR, FETCH_SKIPPED = "fetch_error", "fetch_skipped"
 # The gate's hostname() rule, so a subject the gate could never match is refused before anything is recorded.
 HOSTNAME = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*")
 ASN = re.compile(r"AS[0-9]{1,10}")
@@ -1046,15 +1050,21 @@ def _record(call: dict[str, Any], scope: dict[str, Any], proc: Any, result: Resu
         digest = hashlib.sha256(body).hexdigest() if body is not None else None
         if body is not None and block.get("keep_raw") is True and digest:
             keep_raw(engagement, digest, body)
+        coded: dict[str, str] = {}
         if env["skipped"]:
-            status, reasons = "skipped", [env["skipped"]]
-        elif env["error"] or env["status"] is None:
+            status, reasons, coded["reason_code"] = "skipped", ["the fetcher skipped the question"], FETCH_SKIPPED
+        elif env["error"]:
             # A reply cut off at its deadline keeps its status line and the bytes that arrived.
-            status, reasons = "failed", [env["error"] or "no HTTP status"]
+            status, reasons, coded["reason_code"] = "failed", ["the fetcher reported an error"], FETCH_ERROR
+        elif env["status"] is None:
+            status, reasons = "failed", ["no HTTP status"]
         else:
             status, reasons = ("done" if env["status"] == 200 else "failed"), ([] if env["status"] == 200 else [f"HTTP {env['status']}"])
+        if coded:
+            detail = {"question": env["question"], "error": env["error"], "skipped": env["skipped"]}
+            coded["detail_sha256"] = record_store.store_evidence(engagement, (json.dumps(detail, indent=2, sort_keys=True) + "\n").encode())
         entry = _query(call, question=env["question"], sent=not env["skipped"], status=status, http_status=env["status"], started=env["started"],
-                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **after)
+                       request_bytes=env["request_bytes"], response_bytes=env["response_bytes"], response_sha256=digest, reasons=reasons, **coded, **after)
         hashes[env["question"]] = {"response_sha256": digest, "audit_seq": entry["seq"]}
         if env["status"] in STOP_STATUSES and stop is None:
             stop = env["status"]

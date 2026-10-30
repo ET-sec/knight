@@ -174,6 +174,10 @@ DOCKER_EXITS = (125, 126, 127)
 # How long a lab name lookup's list scan may take, cut to what is left of the call's budget (commit.Deadline).
 LOOKUP_SECONDS = 60
 ADDRESS = re.compile(r'<address addr="([0-9a-fA-F.:]+)" addrtype="ipv[46]"')
+# The codes of a failure whose full text quotes what the tool wrote. The audit chain outlives the shred of the
+# engagement's evidence, so its `call` entry keeps a fixed reason and the code (`reason_code`), and the full text goes
+# only into the sealed run record (`detail`).
+PARSER_REFUSED, FOREIGN_ADDRESSES, FOREIGN_ORIGINS = "parser_refused", "foreign_addresses", "foreign_origins"
 
 
 class NotResolvedError(RunError):
@@ -202,6 +206,10 @@ class Result:
     alerts: list[dict[str, Any]] | None = None
     # What a replay got back, one record per send (parse.replay_v1).
     responses: list[dict[str, Any]] | None = None
+    # A failure whose full text quotes the tool's output: that text, kept only in the sealed run record, and its code
+    # (FOREIGN_ADDRESSES and the rest), which the chain entry carries beside the fixed reason in `reasons`.
+    detail: list[str] | None = None
+    reason_code: str | None = None
 
 
 def knight_home() -> Path:
@@ -253,6 +261,8 @@ def write_record(result: Result, extra: dict[str, Any], may_run: list[str] | Non
         **({"alerts": result.alerts} if result.alerts is not None else {}),
         # Only a replay adds its replies, likewise.
         **({"responses": result.responses} if result.responses is not None else {}),
+        # Only a failure whose full text quotes the tool's output keeps that text, here and never in the chain.
+        **({"detail": result.detail} if result.detail else {}),
         # The daemon the call asked before its claim, or None for a call refused before that.
         "daemon": None,
         # The chain entry of the call's commit, written once its guard is up and before its tool, or None for a call refused before that.
@@ -378,6 +388,8 @@ def _record_call(result: Result, extra: dict[str, Any], path: Path, record_sha25
             **({"cause": extra["cause"]} if extra.get("cause") else {}),
             # Only a call that did not run or did not finish carries it, so every `done` entry keeps its shape.
             **({"failure_class": result.failure_class} if result.failure_class else {}),
+            # Only a failure whose full text stays in the sealed run record carries its code beside the fixed reason.
+            **({"reason_code": result.reason_code} if result.reason_code else {}),
         },
         # A call that committed takes one outcome: a second `call` entry naming its start is refused.
         check=one_outcome(start) if type(start) is int else None,
@@ -410,6 +422,11 @@ def foreign_origins(records: list[dict[str, Any]], target: str, approved: str, o
         if not host_ok or (r.get("scheme"), r.get("port")) != (origin.get("scheme"), origin.get("port")):
             out.add(f"{r.get('scheme')}://{r.get('host')}:{r.get('port')}")
     return sorted(out)
+
+
+def counted(n: int, one: str, many: str) -> str:
+    """`n` and the noun for it: "1 address", "2 addresses"."""
+    return f"{n} {one if n == 1 else many}"
 
 
 def replayed_otherwise(records: list[dict[str, Any]], expected: str | None) -> list[int]:
@@ -1301,7 +1318,8 @@ def _execute(
             result.failure_class = failure.INFRA_FATAL
         except parse.ParseError as exc:
             result.status = "failed"
-            result.reasons = [f"parser refused the output: {exc}"]
+            # The parser's message can quote the output, such as the root tag it did not expect.
+            result.reasons, result.detail, result.reason_code = ["parser refused the output"], [f"parser refused the output: {exc}"], PARSER_REFUSED
             extra["failure"] = "parser"
             result.failure_class = failure.TARGET_CAUSED
         except loot.LootError as exc:
@@ -1326,7 +1344,9 @@ def _execute(
                     result.status = "failed"
                     extra["failure"] = "parser"
                     result.failure_class = failure.TARGET_CAUSED
-                    result.reasons = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
+                    result.reasons = [f"the scanner's report names {counted(len(others), 'origin', 'origins')} the gate did not approve for this call; nothing from it is used"]
+                    result.detail = [f"the scanner's report names {', '.join(others[:3])}, an origin the gate did not approve for this call; nothing from it is used"]
+                    result.reason_code = FOREIGN_ORIGINS
                 else:
                     result.alerts = named
             elif entry.record_field == "responses":
@@ -1344,7 +1364,9 @@ def _execute(
                 result.status = "failed"
                 extra["failure"] = "parser"
                 result.failure_class = failure.TARGET_CAUSED
-                result.reasons = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
+                result.reasons = [f"the tool's output names {counted(len(foreign), 'address', 'addresses')} the gate did not approve for this call; nothing from it is used"]
+                result.detail = [f"the tool's output names {', '.join(foreign[:3])}, an address the gate did not approve for this call; nothing from it is used"]
+                result.reason_code = FOREIGN_ADDRESSES
             else:
                 result.assets = named
     result.record = write_record(result, extra)

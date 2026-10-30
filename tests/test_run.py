@@ -773,6 +773,44 @@ def test_output_the_parser_refuses_fails_the_call(verified, home, docker):
     assert result.assets is None
 
 
+# Slice 2.1 (each failed before its fix): the audit chain outlives the shred of an engagement's evidence, so no text
+# the tool wrote reaches it. The chain holds a fixed reason and its code; the full text is in the sealed run record.
+def test_a_parser_refusal_writes_no_output_text_to_the_chain(verified, home, docker, monkeypatch, capsys):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    # The nmap parser's message quotes the root tag of the output it refuses.
+    docker.stdout = b"<KNIGHTCANARY21SEALME/>"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.failure_class == "target_caused"
+    assert "KNIGHTCANARY21SEALME" not in audit.chain_path("lab-001").read_text()
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == ["parser refused the output"] and entry["reason_code"] == "parser_refused"
+    assert result.reasons == entry["reasons"]
+    record = json.loads(sealed.text(result.record))
+    assert record["reasons"] == entry["reasons"] and record["failure"] == "parser"
+    assert len(record["detail"]) == 1 and "KNIGHTCANARY21SEALME" in record["detail"][0]
+    # knight audit attempts reads the chain alone, and says where the full text is.
+    assert cli.main(["audit", "attempts", "lab-001"]) == 0
+    out = capsys.readouterr().out
+    assert "parser refused the output" in out and "detail in the sealed run record" in out and "KNIGHTCANARY21SEALME" not in out
+
+
+def test_foreign_addresses_stay_in_the_sealed_record(verified, home, docker, monkeypatch):
+    monkeypatch.setattr(run.gate, "ask", lambda call, s: run.gate.Decision(True, []))
+    # The gate approved 172.18.0.2; the output speaks for two other addresses.
+    host = NMAP_XML.removeprefix(b"<nmaprun>").removesuffix(b"</nmaprun>")
+    docker.stdout = b"<nmaprun>" + host.replace(b"172.18.0.2", b"172.18.0.9") + host.replace(b"172.18.0.2", b"172.18.0.7") + b"</nmaprun>"
+    result = run.execute(dict(SCAN), verified[0], verified[2])
+    assert result.status == "failed" and result.assets is None and result.failure_class == "target_caused"
+    chain = audit.chain_path("lab-001").read_text()
+    assert "172.18.0.9" not in chain and "172.18.0.7" not in chain
+    (entry,) = [e["data"] for e in audit.read("lab-001") if e["kind"] == "call"]
+    assert entry["reasons"] == ["the tool's output names 2 addresses the gate did not approve for this call; nothing from it is used"]
+    assert entry["reason_code"] == "foreign_addresses"
+    record = json.loads(sealed.text(result.record))
+    assert record["reasons"] == entry["reasons"]
+    assert record["detail"] == ["the tool's output names 172.18.0.7, 172.18.0.9, an address the gate did not approve for this call; nothing from it is used"]
+
+
 def test_assets_for_an_unknown_engagement(home):
     with pytest.raises(run.RunError, match="no audit chain for 'nope'"):
         run.assets("nope", "r1")
@@ -976,7 +1014,7 @@ def test_output_that_names_another_address_is_not_used(verified, home, docker, r
     result = run.execute(dict(SCAN), verified[0], verified[2])
     assert result.status == "failed"
     assert result.assets is None
-    assert f"names {reported.decode()}, an address the gate did not approve" in result.reasons[0]
+    assert f"names {reported.decode()}, an address the gate did not approve" in result.detail[0]
     assert json.loads(sealed.text(result.record))["assets"] is None
 
 

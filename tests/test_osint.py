@@ -707,6 +707,35 @@ def test_skipped_and_failed_questions_are_recorded(signed, box):
     assert entries(osint.QUERY)[3]["sent"] is False
 
 
+def test_a_fetch_error_text_stays_in_the_sealed_record(signed, box, monkeypatch):
+    # Failed before its fix: the fetcher's error and skip text went into the query's reasons, and the
+    # audit chain outlives the shred. The chain keeps the question, the HTTP status, a fixed reason and its code; the
+    # text is sealed under the engagement's key, named by the query.
+    monkeypatch.setattr(gate, "ask", lambda call, scope, root=None: gate.Decision(True, []))
+    answers = dns_answers()
+    box.outputs = [
+        envelope("MX example.com", answers["MX example.com"])
+        + envelope("TXT example.com", None, status=None, error="OSError: KNIGHTCANARY21FETCH")
+        + envelope("TXT _dmarc.example.com", b"", status=429)
+        + (json.dumps({"question": "TXT _mta-sts.example.com", "skipped": "KNIGHTCANARY21SKIP"}) + "\n").encode()
+    ]
+    result = go(box, call(tool="mail_posture"), verified(signed))
+    assert result.status == "done"
+    assert "KNIGHTCANARY21" not in chain_text()
+    q = entries(osint.QUERY)
+    assert [(e["question"], e["http_status"], e["reasons"], e.get("reason_code")) for e in q] == [
+        ("MX example.com", 200, [], None),
+        ("TXT example.com", None, ["the fetcher reported an error"], "fetch_error"),
+        ("TXT _dmarc.example.com", 429, ["HTTP 429"], None),
+        ("TXT _mta-sts.example.com", None, ["the fetcher skipped the question"], "fetch_skipped"),
+    ]
+    assert [("detail_sha256" in e) for e in q] == [False, True, False, True]
+    assert [json.loads(sealed.evidence_bytes("lab-001", e["detail_sha256"])) for e in q if "detail_sha256" in e] == [
+        {"question": "TXT example.com", "error": "OSError: KNIGHTCANARY21FETCH", "skipped": None},
+        {"question": "TXT _mta-sts.example.com", "error": None, "skipped": "KNIGHTCANARY21SKIP"},
+    ]
+
+
 @needs_opa
 def test_hostile_fetcher_output_is_refused(signed, box):
     box.outputs = [b"not json\n"]
