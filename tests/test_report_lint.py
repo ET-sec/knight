@@ -504,6 +504,34 @@ def test_a_candidate_id_in_tester_prose_in_section_4_is_not_a_finding_there(home
     assert cli.main(args) == 0
 
 
+def test_a_finding_id_a_target_wrote_puts_no_finding_into_section_4(home, tmp_path, keys, signed, capsys):
+    # Section 4's set is read from its finding headings only. A target that writes an id-shaped string into the evidence
+    # excerpt ZAP keeps (full tier) or into the alert's title (both tiers, keyed in the sanitized one) adds no finding.
+    from test_findings import csp_at_root, replay, verdict
+    from test_report import render_both, sign_args
+
+    planted = "F-0123456789abcdef01234567"
+    raw = ZAP_JUICE_SHOP.read_bytes()
+    ev = run.store_evidence(raw)
+    alerts = [{"target": SCAN["target"], **a} for a in parse.zap_json_v1(raw)]
+    alerts = [{**a, "evidence": f"see {planted}", "alert": f"see {planted}"} if a["plugin_id"] == 10038 and a["path"] == "/" else a
+              for a in alerts]
+    res = run.Result("done", {**SCAN, "resolved_address": APPROVED}, evidence_sha256=ev, alerts=alerts)
+    run.write_record(res, {"origin": {"scheme": "http", "port": 3000}})
+    f = csp_at_root()
+    verdict("finding_replayed", f, replay(f, "10038-positive.jsonl"))
+    path, pub = signed
+    full, clean = render_both(path, pub, tmp_path / "out")
+    assert planted in section(full.read_bytes(), 4)
+    assert report().keyed_id(ENGAGEMENT, planted) in section(clean.read_bytes(), 4)
+    for kept in (full, clean):
+        assert lint(kept, signed) == [], kept.name
+    capsys.readouterr()
+    assert cli.main(sign_args(path, keys, full, clean)) == 0, capsys.readouterr()
+    for kept in (full, clean):
+        assert report().lint(kept, ENGAGEMENT, scope=path, pub=pub, notes=NOTES, signed=True) == [], kept.name
+
+
 def test_an_excerpt_or_attack_put_into_the_sanitized_tier_fails(home, signed):
     # Rule 7: the full tier alone holds what a scanner kept from the target's reply and the attack it sent.
     lab()

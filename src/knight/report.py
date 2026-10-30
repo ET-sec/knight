@@ -1692,13 +1692,24 @@ def _section_span(lines: list[str], marks: list[int], first: int, body_end: int,
     return start, end
 
 
+FINDING_HEADING = "### " + markdown_text("Finding ")
+
+
 def _section_ids(lines: list[str], marks: list[int], first: int, body_end: int, n: int) -> list[str]:
-    """The finding ids section `n` of a rendered report names on its own lines, in order, each once. The tester's prose
-    inside it may name another finding, and that puts no finding into the section."""
+    """The finding ids the finding headings of section `n` of a rendered report name, in order, each once: the first code
+    span of each heading. Other lines of the section hold values a target wrote, such as an evidence excerpt, a title or
+    a URL, and the tester's prose may name another finding; none of them puts a finding into the section."""
     span = _section_span(lines, marks, first, body_end, n)
     if span is None:
         return []
-    return list(dict.fromkeys(FINDING_ID.findall("\n".join(lines[i] for i in range(*span) if marks[i] == BODY))))
+    ids = []
+    for i in range(*span):
+        if marks[i] != BODY or not lines[i].startswith(FINDING_HEADING):
+            continue
+        spans = _split(lines[i][len(FINDING_HEADING):])[0]
+        if spans and FINDING_ID.fullmatch(spans[0]):
+            ids.append(spans[0])
+    return list(dict.fromkeys(ids))
 
 
 def _body(lines: list[str]) -> tuple[list[int], int, int]:
