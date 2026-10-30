@@ -667,19 +667,31 @@ def frame_seeds(doc: dict[str, Any]) -> list[str]:
     return [stream for _, _, stream in frame_cases(doc)]
 
 
-def _frame_layout(raw: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+@dataclass(frozen=True)
+class FrameLayout:
+    """Where a stream's fields sit, read loosely; see _frame_layout."""
+
+    caps: list[tuple[int, int]]
+    lengths: list[tuple[int, int]]
+    spans: list[tuple[int, int]]
+    declared: dict[bytes, int]
+    final_end: int | None
+
+
+def _frame_layout(raw: bytes) -> FrameLayout:
     """Where a stream's fields sit, read loosely: (offset, cap) of each header cap field, (offset, declared cap) of each
-    member frame's length field, and each member frame's (start, end). It stops at the first byte it cannot place."""
+    member frame's length field, each member frame's (start, end), each header name's declared cap, and the offset just
+    past a complete final frame that follows the member frames, or None. It stops at the first byte it cannot place."""
     caps: list[tuple[int, int]] = []
     lengths: list[tuple[int, int]] = []
     spans: list[tuple[int, int]] = []
     declared: dict[bytes, int] = {}
     if len(raw) < 6:
-        return caps, lengths, spans
+        return FrameLayout(caps, lengths, spans, declared, None)
     at = 6
     for _ in range(int.from_bytes(raw[4:6], "big")):
         if at >= len(raw) or at + 1 + raw[at] + 8 > len(raw):
-            return caps, lengths, spans
+            return FrameLayout(caps, lengths, spans, declared, None)
         field = at + 1 + raw[at]
         caps.append((field, int.from_bytes(raw[field : field + 8], "big")))
         declared[raw[at + 1 : field]] = caps[-1][1]
@@ -694,7 +706,9 @@ def _frame_layout(raw: bytes) -> tuple[list[tuple[int, int]], list[tuple[int, in
         lengths.append((field, declared.get(raw[at + 2 : field], 0)))
         spans.append((at, end))
         at = end
-    return caps, lengths, spans
+    # The final frame is its type byte, a 4 byte exit status and a 2 byte count.
+    final_end = at + 7 if at + 7 <= len(raw) and raw[at] == frames.FINAL else None
+    return FrameLayout(caps, lengths, spans, declared, final_end)
 
 
 def _frame_op(fn: Callable[[bytes, random.Random], bytes]) -> Callable[[str, random.Random], str]:
@@ -721,7 +735,8 @@ def cut(raw: bytes, rng: random.Random) -> bytes:
 @_frame_op
 def rewrite_length(raw: bytes, rng: random.Random) -> bytes:
     """A header cap or a member's body length set to 0, the cap, one over the cap or the largest 64 bit value."""
-    caps, lengths, _ = _frame_layout(raw)
+    layout = _frame_layout(raw)
+    caps, lengths = layout.caps, layout.lengths
     if not caps + lengths:
         return raw
     at, cap = rng.choice(caps + lengths)
@@ -730,7 +745,7 @@ def rewrite_length(raw: bytes, rng: random.Random) -> bytes:
 
 @_frame_op
 def duplicate_frame(raw: bytes, rng: random.Random) -> bytes:
-    spans = _frame_layout(raw)[2]
+    spans = _frame_layout(raw).spans
     if not spans:
         return raw
     start, end = rng.choice(spans)
@@ -739,7 +754,7 @@ def duplicate_frame(raw: bytes, rng: random.Random) -> bytes:
 
 @_frame_op
 def drop_frame(raw: bytes, rng: random.Random) -> bytes:
-    spans = _frame_layout(raw)[2]
+    spans = _frame_layout(raw).spans
     if not spans:
         return raw
     start, end = rng.choice(spans)
@@ -748,7 +763,7 @@ def drop_frame(raw: bytes, rng: random.Random) -> bytes:
 
 @_frame_op
 def swap_members(raw: bytes, rng: random.Random) -> bytes:
-    spans = _frame_layout(raw)[2]
+    spans = _frame_layout(raw).spans
     if len(spans) < 2:
         return raw
     (a, b), (c, d) = sorted(rng.sample(spans, 2))
@@ -786,19 +801,27 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
         stream = Counted(raw)
         declared = int.from_bytes(raw[4:6], "big") if len(raw) >= 6 and raw[:4] == frames.MAGIC else 0
         # A reader goes through the member frames in order, so the nth member it yields is the nth frame the stream carries.
-        spans = _frame_layout(raw)[2]
+        layout = _frame_layout(raw)
+        spans = layout.spans
         members: list[frames.Member] = []
         problems: list[str] = []
         try:
             for item in frames.read(stream, manifest):
                 if not isinstance(item, frames.Member):
                     continue
-                end = spans[len(members)][1] if len(members) < len(spans) else 0
+                start, end = spans[len(members)] if len(members) < len(spans) else (0, 0)
                 carried = raw[end - 32 - len(item.data) : end - 32], raw[end - 32 : end]
+                # The name bytes of the frame this member came from, and the cap its header declared for the yielded name.
+                named = raw[start + 2 : start + 2 + raw[start + 1]] if end else b""
+                header_cap = layout.declared.get(item.name.encode(), 0)
                 if item.name not in manifest:
                     problems.append(f"the reader yielded {item.name!r}, which is not in the manifest")
                 elif not 0 < len(item.data) <= manifest[item.name]:
                     problems.append(f"the reader yielded {item.name!r} at {len(item.data)} bytes, over its cap {manifest[item.name]} or empty")
+                elif len(item.data) > header_cap:
+                    problems.append(f"the reader yielded {item.name!r} at {len(item.data)} bytes, over the cap its header declared, {header_cap}")
+                elif end and named != item.name.encode():
+                    problems.append(f"the reader yielded {item.name!r} for a member frame named {named!r}")
                 elif not end or carried != (item.data, hashlib.sha256(item.data).digest()) or item.sha256 != carried[1].hex():
                     # The hash is checked against the 32 bytes the stream carries after the body, not the reader's own digest.
                     problems.append(f"the reader yielded {item.name!r}, whose body and SHA-256 the stream does not carry")
@@ -815,9 +838,12 @@ def frame_manifest(manifest: dict[str, int]) -> Callable[[str], Measurement]:
             problems.append(f"the reader yielded {len(members)} members, the header declared {declared}")
         if stream.largest > frames.CHUNK:
             problems.append(f"the reader asked the stream for {stream.largest} bytes in one read")
-        # A stream is read whole only once the reader has asked for a byte past the final frame and found none.
+        # An accepted stream is read to its last byte, and its last byte ends the final frame that follows the member frames.
         if signature[0] == "accepted" and stream.given != stream.size:
             problems.append(f"the reader accepted a stream it stopped at byte {stream.given} of {stream.size}")
+        elif signature[0] == "accepted" and layout.final_end != len(raw):
+            after = "no final frame" if layout.final_end is None else f"{len(raw) - layout.final_end} bytes"
+            problems.append(f"the reader accepted a stream with {after} after its final frame")
         return Measurement(signature, problems[0] if problems else None)
 
     return measure

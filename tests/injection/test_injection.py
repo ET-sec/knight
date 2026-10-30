@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import random
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -462,12 +463,19 @@ def test_the_manifest_measurement_reports_a_reader_that_reads_past_its_manifest(
     assert any(said in v for v in violations(tried))
 
 
-def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
-    """A copy of frames.read with one check or the chunk loop taken out, for the stand-ins below."""
+def _broken_reader(
+    skip_later_hash: bool = False,
+    one_call: bool = False,
+    skip_trailing: bool = False,
+    drain_trailing: bool = False,
+    manifest_cap: bool = False,
+    mislabel: bool = False,
+) -> Callable[[frames.Readable, Mapping[str, int]], Iterator[frames.Member | frames.End]]:
+    """A copy of frames.read with one check or the chunk loop taken out, or one label changed, for the stand-ins below."""
 
-    def read(stream, manifest):
+    def read(stream: frames.Readable, manifest: Mapping[str, int]) -> Iterator[frames.Member | frames.End]:
         declared = frames._read_header(stream, manifest)
-        seen = set()
+        seen: set[str] = set()
         while True:
             head = stream.read(1)
             if not head:
@@ -477,7 +485,11 @@ def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
                 (written,) = frames._U16.unpack(frames._exact(stream, 2, "truncated"))
                 if written != len(seen):
                     raise frames.FrameError("count", "final count")
-                if not skip_trailing and stream.read(1):
+                if drain_trailing:
+                    # Reads every byte after the final frame, a chunk at a time, and refuses none of them.
+                    while stream.read(frames.CHUNK):
+                        pass
+                elif not skip_trailing and stream.read(1):
                     raise frames.FrameError("trailing", "a byte follows the final frame")
                 yield frames.End(status, written)
                 return
@@ -494,7 +506,10 @@ def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
             if name in seen:
                 raise frames.FrameError("duplicate", "sent twice")
             (body_len,) = frames._U64.unpack(frames._exact(stream, 8, "truncated"))
-            if body_len > declared[name]:
+            # The nth body under the nth name the header declared, whatever name its own frame carries, held to that name's cap.
+            label = list(declared)[len(seen)] if mislabel else name
+            # The cap the header declared, or the manifest's alone, which may be larger.
+            if body_len > (manifest[label] if manifest_cap else declared[label]):
                 raise frames.FrameError("oversize", "over its cap")
             if body_len == 0:
                 raise frames.FrameError("empty", "zero length")
@@ -506,7 +521,7 @@ def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
             if hashlib.sha256(body).digest() != want and not (skip_later_hash and seen):
                 raise frames.FrameError("hash", "does not match")
             seen.add(name)
-            yield frames.Member(name, body, hashlib.sha256(body).hexdigest())
+            yield frames.Member(label, body, hashlib.sha256(body).hexdigest())
 
     return read
 
@@ -517,8 +532,18 @@ def _broken_reader(skip_later_hash=False, one_call=False, skip_trailing=False):
         (_broken_reader(skip_later_hash=True), "the stream does not carry"),
         (_broken_reader(one_call=True), "in one read"),
         (_broken_reader(skip_trailing=True), "stopped at byte"),
+        (_broken_reader(drain_trailing=True), "after its final frame"),
+        (_broken_reader(manifest_cap=True), "the cap its header declared"),
+        (_broken_reader(mislabel=True), "for a member frame named"),
     ],
-    ids=["skips-the-hash-after-the-first", "reads-a-body-in-one-call", "skips-the-trailing-check"],
+    ids=[
+        "skips-the-hash-after-the-first",
+        "reads-a-body-in-one-call",
+        "stops-before-the-trailing-check",
+        "reads-past-the-final-frame",
+        "checks-the-manifest-cap-only",
+        "labels-by-header-order",
+    ],
 )
 def test_the_manifest_measurement_reports_a_reader_that_skips_a_check_or_reads_a_body_whole(monkeypatch, broken, said):
     monkeypatch.setattr(frames, "read", broken)
@@ -540,6 +565,19 @@ def test_the_frame_operator_checks_report_an_operator_that_changes_nothing_or_no
     # With no operators and no rounds the seeds alone meet the coverage assertions, and only this check fails.
     tried, _ = mutate.explore(seeds, mutate.frame_manifest(doc["manifest"]), [], rounds=0, seed=36)
     assert any("operator made variants" in p for p in frame_operator_problems(seeds, tried, []))
+
+
+def test_the_frame_operator_checks_report_an_operator_under_its_outcome_floor() -> None:
+    # An operator that turns every seed into one nul byte changes each one, and every variant is refused as a bad header.
+    # The empty stream would not do: the truncated header seeds include it, so it changes no seed.
+    doc = mutate.load("manifest")
+    seeds = mutate.frame_seeds(doc)
+
+    def nul(value: str, rng: random.Random) -> str:
+        return "00"
+
+    tried, _ = mutate.explore(seeds, mutate.frame_manifest(doc["manifest"]), [nul], rounds=ROUNDS, seed=36)
+    assert f"nul reached 1 distinct outcomes, under {FRAME_OPERATOR_FLOOR}" in frame_operator_problems(seeds, tried, [nul])
 
 
 def test_the_stand_in_reader_with_every_check_in_place_reports_nothing(monkeypatch):

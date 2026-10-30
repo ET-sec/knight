@@ -155,7 +155,8 @@ def test_a_member_over_one_chunk_is_read_in_chunks() -> None:
     members = [m for m in frames.read(counter, {"big.bin": 200_000}) if isinstance(m, frames.Member)]
     assert [(m.name, m.data) for m in members] == [("big.bin", body)]
     # No read asked for more than one chunk, and the reader read the stream to its end.
-    assert max(counter.sizes) <= frames.CHUNK, counter.sizes
+    # _Counter records read() and read(-1) as -1, so a read with no size fails here too.
+    assert all(0 <= n <= frames.CHUNK for n in counter.sizes), counter.sizes
     assert counter.read_bytes == len(out.getvalue())
 
 

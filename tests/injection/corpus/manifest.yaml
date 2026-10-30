@@ -6,7 +6,9 @@
 # bytes, and caps sets the cap a header declares in place of the body length.
 # Every stream is read against the manifest below. The reader must refuse each
 # broken one with a FrameError, and every member it yields must be named in
-# the manifest, within its cap, not empty, sent once and match its hash.
+# the manifest, carry the name its own frame carries, fit both the cap its
+# header declared and the manifest's, not be empty, be sent once and match its
+# hash. A stream it accepts must end where its final frame ends.
 # Each seed's expect is the outcome every stream it makes must have: accepted,
 # or the frames.REASONS code the reader refuses it with.
 manifest:
@@ -30,10 +32,12 @@ seeds:
   - name: oversize declared
     expect: oversize
     members: [[scan.xml, "A", 4097]]
+  # The header declares a cap below the manifest's, and the body fits the manifest's but not the header's,
+  # so a reader that checks a body against the manifest cap alone yields it.
   - name: oversize member
     expect: oversize
-    members: [[ports.json, "A", 65]]
-    caps: {ports.json: 64}
+    members: [[ports.json, "A", 36]]
+    caps: {ports.json: 32}
   - name: zero length member
     expect: empty
     members: [[scan.xml, ""]]
@@ -80,7 +84,10 @@ seeds:
   - name: a nul in a name
     expect: name
     members: [["scan.xml\0", "<nmaprun/>"]]
-  # The name pattern's $ lets one final newline through, so this one is refused only by the manifest lookup.
+  # A known deviation, not intended behavior: frames._check_name matches with a trailing $ anchor, which lets one
+  # final newline through, so this name is refused only by the manifest lookup, where a Go reader using a full match
+  # refuses it as name. Slice 3.6 pull request 2 aligns _check_name to fullmatch, which profile.py already uses, and
+  # this seed's expect moves to name then.
   - name: a newline after a name
     expect: undeclared
     members: [["scan.xml\n", "<nmaprun/>"]]
