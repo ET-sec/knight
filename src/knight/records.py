@@ -8,10 +8,13 @@ their handles), and `reports/<engagement>/` (the reports `knight report
 render` wrote). The writers (`store_evidence`, `write_run_record`,
 `write_osint_record`, `keep_sealed`, `write_report`, and loot.py through
 `loot_dir`) are the only code that puts files there, and the readers below
-are the only code that reads them, with one exception: loot.py reads and writes its own files
-under `loot_dir`, the engagement's `handle.key` and one file per handle,
-itself, and `findings.collect` reaches them through `loot.scrub`. A change
-to how these folders are read, such as decryption, has to cover loot.py too.
+are the only code that reads them, with two exceptions. loot.py reads and
+writes its own files under `loot_dir`, the engagement's `handle.key` and one
+file per handle, itself, and `findings.collect` reaches them through
+`loot.scrub`. report.py is the second: `report.lint` and `report.sign` read
+a report file by the path the operator gives, which may be under
+`reports/`. A change to how these folders are read, such as decryption, has
+to cover loot.py and those two report readers too.
 
 The engagement's audit chain is the index. It is read once and verified,
 and every finished call in it names its run record and that record's
