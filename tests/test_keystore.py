@@ -15,6 +15,7 @@ import threading
 import pytest
 from cryptography.hazmat.primitives.asymmetric import mlkem, x25519
 
+import conftest
 from knight import audit, decision, evidence, keystore, paths, records
 
 ENGAGEMENT = "keystore-unit-001"
@@ -210,7 +211,7 @@ def test_a_passphrase_is_read_from_a_file_descriptor() -> None:
 def test_a_passphrase_prompt_needs_a_terminal(monkeypatch) -> None:
     monkeypatch.setattr(keystore.sys.stdin, "isatty", lambda: False, raising=False)
     with pytest.raises(keystore.KeystoreError, match="--passphrase-fd"):
-        keystore.passphrase_prompt()(False)
+        conftest.REAL_PASSPHRASE_PROMPT()(False)
 
 
 def test_two_calls_making_the_key_encryption_key_at_once_read_the_same_whole_key(monkeypatch) -> None:

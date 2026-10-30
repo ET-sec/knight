@@ -7,6 +7,7 @@ what it was asked, and nothing reaches the real one.
 """
 
 import hashlib
+import os
 import stat
 from pathlib import Path
 
@@ -235,3 +236,23 @@ def test_an_engagement_with_nothing_to_seal_gets_its_key_and_no_entry(home, tmp_
     assert migrated(tmp_path, keys) == 0
     assert kinds() == [keystore.KEY]
     assert "nothing to seal" in capsys.readouterr().out
+
+
+def test_migrate_reads_the_passphrase_from_the_descriptor_it_is_given(home, tmp_path, keys):
+    # Failed before its fix: the test custody stand-in answered passphrase custody with the test
+    # passphrase and dropped the --passphrase-fd source, so the descriptor was never read and no test showed it was.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text('[evidence]\ncustody = "passphrase"\n')
+    nmap_scan()
+    read, write = os.pipe()
+    os.write(write, b"a passphrase on a pipe\n")
+    os.close(write)
+    code = cli.main(["evidence", "migrate", ENGAGEMENT, "--scope", str(signed(tmp_path, keys)), "--pub", str(keys[1]),
+                     "--passphrase-fd", str(read)])
+    records.forget()
+    assert code == 0
+    with keystore.unwrapped(ENGAGEMENT, keystore.PassphraseCustody(lambda new: b"a passphrase on a pipe")) as unwrapped:
+        assert unwrapped.card == keystore.writer_card(ENGAGEMENT)
+    with pytest.raises(keystore.KeystoreError, match="the passphrase does not open it"):
+        with keystore.unwrapped(ENGAGEMENT, keystore.PassphraseCustody(lambda new: b"knight test passphrase")):
+            pass

@@ -11,6 +11,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import conftest
 import fakebackend
 import pytest
 import sealed
@@ -300,3 +301,40 @@ def test_an_unmigrated_engagement_is_refused_with_the_migrate_command():
     with pytest.raises(keystore.KeystoreError, match=f"knight evidence migrate {ENGAGEMENT}"):
         keystore.ensure(ENGAGEMENT, scope={})
     assert not records.engagement_dir(ENGAGEMENT).exists()
+
+
+# --- The passphrase source a reader is given -----------------------------------------------------
+
+
+def one_record(engagement: str = ENGAGEMENT) -> None:
+    """One finished nmap call of `engagement`, its record and output sealed under the key it already has."""
+    call = {"engagement": engagement, "run_id": "r1", "lane": "scout", "tool": "nmap", "profile": "service-scan",
+            "target": "host.example.com", "resolved_address": "192.0.2.10"}
+    result = run.Result(status="done", call=call)
+    result.evidence_sha256 = run.store_evidence(engagement, NMAP)
+    result.assets = [{"target": "host.example.com", **a} for a in parse.parse("nmap_xml_v1", NMAP)]
+    run.write_record(result, {})
+
+
+def custody_named(kind: str) -> None:
+    settings = records.home() / "knight.toml"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(f'[evidence]\ncustody = "{kind}"\n')
+
+
+def test_a_read_command_under_passphrase_custody_asks_the_prompt_once(monkeypatch):
+    # Failed before its fix: the test custody stand-in answered every passphrase kind itself and dropped the source
+    # the reader passed, so nothing showed a reader asks the person at all.
+    custody_named("passphrase")
+    keystore.create(ENGAGEMENT, keystore.PassphraseCustody(lambda new: conftest.TEST_PASSPHRASE), scope={})
+    one_record()
+    records.forget()
+    asked = []
+
+    def prompt():
+        return lambda new: asked.append(new) or conftest.TEST_PASSPHRASE
+
+    monkeypatch.setattr(keystore, "passphrase_prompt", prompt)
+    graph.build(ENGAGEMENT)
+    graph.build(ENGAGEMENT)
+    assert asked == [False]

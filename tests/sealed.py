@@ -25,7 +25,7 @@ def key(engagement: str, scope: dict[str, Any] | None = None) -> keystore.Writer
             settings = records.home() / "knight.toml"
             settings.parent.mkdir(parents=True, exist_ok=True)
             settings.write_text('[evidence]\ncustody = "passphrase"\n')
-        keystore.create(engagement, keystore.configured(), scope=scope)
+        keystore.create(engagement, keystore.configured(keystore.passphrase_prompt()), scope=scope)
     return keystore.ensure(engagement, scope=scope)
 
 
@@ -63,7 +63,7 @@ def _where(path: Path) -> tuple[str, str, str]:
 
 
 def _private(engagement: str) -> evidence.PrivateKey:
-    with keystore.unwrapped(engagement, keystore.configured()) as keys:
+    with keystore.unwrapped(engagement, keystore.configured(keystore.passphrase_prompt())) as keys:
         return keys.private_key
 
 

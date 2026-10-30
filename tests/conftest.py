@@ -62,9 +62,13 @@ an engagement's key needs its custody kind. Knight's default is passphrase
 custody, which asks the operator; a test has no terminal, so a home whose
 knight.toml names no `[evidence] custody` gets file custody instead, a
 key encryption key under the test's own home. A test that writes a custody
-kind to knight.toml gets that kind, passphrase custody answering with
-TEST_PASSPHRASE rather than a prompt, and a test of the default itself asks
-for `real_configured`. A letter mode scope refuses file custody, so
+kind to knight.toml gets that kind, built from the passphrase source its
+caller passes, as Knight builds it. The terminal prompt
+(keystore.passphrase_prompt) answers TEST_PASSPHRASE, so a caller that asks
+the person gets the test passphrase and a caller that names a file
+descriptor gets what that descriptor holds; REAL_PASSPHRASE_PROMPT is the
+real prompt, for its own test. A test of the default kind asks for
+`real_configured`. A letter mode scope refuses file custody, so
 tests/sealed.py makes a letter mode engagement's key under passphrase
 custody, as the operator would before its first run. The unwrapped keys records.py keeps for the process
 are forgotten after every test.
@@ -105,6 +109,7 @@ REAL_STOP_CONTAINERS = audit.stop_containers
 REAL_SWEEP = audit.sweep
 REAL_DROP_ALL = guard.drop_all
 REAL_CONFIGURED = keystore.configured
+REAL_PASSPHRASE_PROMPT = keystore.passphrase_prompt
 TEST_PASSPHRASE = b"knight test passphrase"
 REAL_LANES = daemons.lanes
 REAL_KNIGHT_RE = daemons.knight_re
@@ -213,13 +218,18 @@ def _file_custody_by_default(ask=None):
     path = records.home() / "knight.toml"
     if not (path.exists() and "custody" in path.read_text(encoding="utf-8")):
         return keystore.FileCustody()
-    custody = REAL_CONFIGURED(ask)
-    return keystore.PassphraseCustody(lambda new: TEST_PASSPHRASE) if custody.kind == "passphrase" else custody
+    return REAL_CONFIGURED(ask)
+
+
+def _test_prompt() -> keystore.Ask:
+    """The terminal prompt as a test answers it: TEST_PASSPHRASE, with no terminal asked."""
+    return lambda new: TEST_PASSPHRASE
 
 
 @pytest.fixture(autouse=True)
 def _test_custody(monkeypatch):
     monkeypatch.setattr(keystore, "configured", _file_custody_by_default)
+    monkeypatch.setattr(keystore, "passphrase_prompt", _test_prompt)
     yield
     records.forget()
 
