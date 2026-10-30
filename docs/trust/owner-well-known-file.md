@@ -20,7 +20,7 @@ Knight downloads the file over HTTPS, refuses redirects, requires a valid certif
 
 ## Modes and default
 
-Used instead of the DNS record for each host listed under `authorization.well_known`, in `letter` mode.
+Used for each host listed under `authorization.well_known`, in `letter` mode and in `internal` mode outside the free ranges ([decision 0030](../decisions/0030-authority-and-policy.md)). Knight looks for the host's own DNS record first; when that record holds, it proves the name with its zone's strength, and the file is read only when it does not. The same file, served from a public address for this host, also proves that address for web calls that name the host on port 443 ([owner-address-proof.md](owner-address-proof.md)).
 
 ## What leaves the machine
 
@@ -29,7 +29,7 @@ One HTTPS request to that host for that one file.
 ## What it stops, and what it does not
 
 - It covers only that exact host. It says nothing about the parent domain or other subdomains, where a DNS record at the parent can cover subdomains the scope lists.
-- Knight fetches it from one network location, where DNS gets several independent resolvers that must agree. So it is the weaker of the two, and the proof records `method: well_known`.
+- Knight fetches it from one network location, where DNS gets several independent resolvers that must agree. So it is the weaker of the two: the proof records `method: well_known` and strength `well_known`, which opens recon and scan calls only.
 - Removing the file revokes the proof, the same way deleting the DNS record does.
 
 ## Sources

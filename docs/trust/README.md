@@ -2,7 +2,7 @@
 
 Status: partly built. The key file and passkeys sign today, and the owner's proof checks a target's owner today. Every other method on these pages is a design in [decision 0015](../decisions/0015-pluggable-signers.md), accepted and not yet built, or a method considered and not planned. Each page says which.
 
-Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), architecture decision record (ADR), Amazon Web Services (AWS), Public-Key Cryptography Standards (PKCS), Secure Shell (SSH), personal identification number (PIN), Fast Identity Online 2 (FIDO2).
+Acronyms: multi-factor authentication (MFA), Web Authentication (WebAuthn), Personal Identity Verification (PIV), Common Access Card (CAC), Trusted Platform Module (TPM), key management service (KMS), hardware security module (HSM), identity provider (IdP), OpenID Connect (OIDC), Client Initiated Backchannel Authentication (CIBA), Security Assertion Markup Language (SAML), mutual Transport Layer Security (mTLS), Domain Name System (DNS), text record (TXT), Registration Data Access Protocol (RDAP), Secure Hash Algorithm 1 (SHA-1), architecture decision record (ADR), Amazon Web Services (AWS), Public-Key Cryptography Standards (PKCS), Secure Shell (SSH), personal identification number (PIN), Fast Identity Online 2 (FIDO2).
 
 Before Knight runs anything against a target, it needs an answer to three questions. Different organizations answer them with different tools, so these pages describe every option Knight supports or plans to support, what each one proves, and what it does not.
 
@@ -10,7 +10,7 @@ Before Knight runs anything against a target, it needs an answer to three questi
 |---|----------|-----------------|-------|
 | 1 | **Who may approve this work, and did they sign this exact document?** | An approval signer: a key file, a passkey, a key service or a hardware-bound key | [Approval signers](#1-approval-signers) |
 | 2 | **Who is the person or machine asking?** | Sign-in for team and enterprise mode: single sign-on and short-lived machine certificates | [operator-sign-in.md](operator-sign-in.md) |
-| 3 | **Did the target's owner agree to this test?** | The owner's proof: a DNS record, a file on the owner's web server, an optional co-signature, a registry check for bare addresses, a contact check | [The owner's proof](#3-the-owners-proof) |
+| 3 | **Did the target's owner agree to this test?** | The owner's proof: a DNS record, a file on the owner's web server, a proof for each address a call reaches, an optional co-signature, a contact check | [The owner's proof](#3-the-owners-proof) |
 
 The first two are about the tester's side. The third is about the client's side. Today Knight checks questions 1 and 3; question 2 applies in team and enterprise mode, which are designed and not built yet. See [scope.md](../scope.md) for which authorization mode needs which owner's proof.
 
@@ -70,10 +70,11 @@ Solo mode has one operator on one machine and no sign-in. Team and enterprise mo
 
 | Method | Plain words | Status | Required |
 |--------|-------------|--------|----------|
-| [DNS record](owner-dns-record.md) | The owner adds one TXT record that names this exact scope | Built | Yes in `letter` mode, for each domain target, unless the next row is used |
-| [File on the owner's web server](owner-well-known-file.md) | The owner uploads a small text file to one host | Built | Instead of the DNS record, for one named host |
+| [DNS record](owner-dns-record.md) | The owner adds one TXT record that names this exact scope | Built | Yes in `letter` mode, and in `internal` mode outside the free ranges, for each domain target, unless the next row is used; opens every class in a zone validated from the root, recon and scan only in an unsigned zone or one held through SHA-1 |
+| [File on the owner's web server](owner-well-known-file.md) | The owner uploads a small text file to one host | Built | Instead of the DNS record, for one named host; opens recon and scan only |
+| [Public address proof](owner-address-proof.md) | A record in the address's reverse DNS zone, or the file served from the address | Built | Yes in `letter` mode, and in `internal` mode outside the free ranges, for each public address a call reaches, bare or behind a hostname |
 | [Co-signature](owner-co-signature.md) | The owner signs the scope with their own SSH key | Built | Never; recommended for technical clients |
-| [Attested addresses](owner-attested-addresses.md) | The registry's owner record for an address, plus the operator's statement | Built | Yes in `letter` mode for bare addresses and for the address behind each hostname |
+| [Attested addresses](owner-attested-addresses.md) | The operator's statement that the letter names a private range's owner; on a public range, a registry match kept as supporting evidence only | Built | Yes in `letter` mode for each private, loopback, link local or carrier shared address a call reaches |
 | [Contact check](owner-contact-check.md) | Knight reads the owner's `security.txt` and prints a message to send | Built | Never; recorded when found |
 
 How each one is checked, re-checked and revoked is in [scope.md](../scope.md) and [decision 0014](../decisions/0014-proof-of-authorization.md). Authority to approve a test stays a human check: a named officer signs the letter, and someone confirms it through a public phone number.

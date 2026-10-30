@@ -2,7 +2,7 @@
 
 Status: built, [decision 0014](../decisions/0014-proof-of-authorization.md). The exact record format, check timing and revocation are in [scope.md](../scope.md) and the decision's as-built section; this page explains the idea.
 
-Acronyms: Domain Name System (DNS), text record (TXT), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), Automatic Certificate Management Environment (ACME), Secure Hash Algorithm 256 (SHA-256), certificate authority (CA).
+Acronyms: Domain Name System (DNS), text record (TXT), DNS Security Extensions (DNSSEC), DNS over HTTPS (DoH), Hypertext Transfer Protocol Secure (HTTPS), Automatic Certificate Management Environment (ACME), Secure Hash Algorithm 256 (SHA-256), Secure Hash Algorithm 1 (SHA-1), Delegation Signer (DS), certificate authority (CA).
 
 ## What it is
 
@@ -20,7 +20,9 @@ Automatically. The harness asks independent DoH resolvers (Cloudflare and Google
 
 ## Modes and default
 
-Required in `letter` mode for each domain target (or the [file on the web server](owner-well-known-file.md) for a single host). Optional and recorded in `internal` mode. Not used in `self_owned` mode.
+Required in `letter` mode for each domain target (or the [file on the web server](owner-well-known-file.md) for a single host). In `internal` mode, required for a target or resolved address outside the free ranges (the private ranges and the administrator's ranges) and not needed inside them ([decision 0030](../decisions/0030-authority-and-policy.md)). Not used in `self_owned` mode.
+
+A record in a zone validated from the root opens every class of call. A record in an unsigned zone, or in one whose chain holds a SHA-1 signature or a SHA-1-only DS link, opens recon and scan calls only. For a host the scope lists under `well_known`, Knight looks for this record first, and the file is read only when the record gives no proof.
 
 ## What leaves the machine
 
@@ -30,7 +32,7 @@ DNS queries for the record's name, sent to the resolvers in `config/knight.toml`
 
 - It stops an operator from testing a public domain without the owner publishing a record for that exact scope.
 - It does not prove the person who added it has authority to approve a test. That check stays human.
-- It does not cover the server a name points to; the [attested addresses](owner-attested-addresses.md) cover that.
+- It does not cover the server a name points to; the [public address proof](owner-address-proof.md) and, for a private range, the [attested addresses](owner-attested-addresses.md) cover that.
 - Limits in [LIMITATIONS.md](../../LIMITATIONS.md): an attacker who controls every resolver's answers can replay an old signed answer until its signature expires, so the record's own expiry should be short.
 
 ## Sources
