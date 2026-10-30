@@ -34,7 +34,7 @@ CI jobs referred to below are in [.github/workflows/ci.yml](../.github/workflows
 | Each lane can call only the tools listed for it in `catalog/tools.yaml` | auto | `policy` job |
 | Tools marked `proposed` or `retired` are refused | auto | `policy` job |
 | Risk class comes from the catalog, by tool profile where the tool has profiles, never from the caller; a missing or unknown profile is refused | auto | `policy` job |
-| Exploit and capture class calls need an approval bound to engagement, run, lane, tool, profile, target and argument hash, signed by the scope's operator and unexpired | auto | `policy` job tests the binding |
+| Exploit and capture class calls need an approval bound to engagement, run, lane, tool, profile, target, argument hash and `exec_sha256`, signed by the scope's operator and unexpired | auto | `policy` job tests the binding |
 | The scope's signature is checked before the gate sees it, and a flag written in the file is ignored | auto | policy job, command tests (`tests/test_scope.py`) |
 | The approval's signature is checked before the gate sees it | auto | `tests/test_approval.py` in the CI command tests: `knight gate check` verifies the ed25519 signature, the operator, every bound field and the expiry, then sets `signature_verified`; the gate only reads the flag |
 | A standing approval in the scope covers only its exact lane, tool, profile and target | auto | `policy` job |

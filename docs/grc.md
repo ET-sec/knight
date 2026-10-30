@@ -99,7 +99,7 @@ Risk class decides what needs a person. Recon, scan, analyze and verify class ca
 
 | Approval | Lifetime | Use |
 |----------|----------|-----|
-| Per-call approval (`knight approve`) | 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most; a longer expiry is refused even when the signature is valid | Signed over the exact engagement, run, lane, tool, profile, target and argument hash, with a one-time nonce. Single use; a new step needs a new signature |
+| Per-call approval (`knight approve`) | 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most; a longer expiry is refused even when the signature is valid | Signed over the exact engagement, run, lane, tool, profile, target, argument hash and `exec_sha256` (the hash of what the call runs), with a one-time nonce. Single use; a new step needs a new signature |
 | Standing approval | The engagement window | Listed in the signed scope for one lane, tool, optional profile and target. Counts only at autonomy level `standing` or `autonomous`, only for planned calls, and never for a never-auto effect the scope does not allow by name. Renewed only by signing a new scope |
 | Batch approval (`knight approve --plan`) | 10<!--fact:approval_ttl_default--> minutes by default, 30<!--fact:approval_ttl_max--> at most | Built and tested (`tests/test_batch.py`): one signature over chosen ranks of a recorded, current plan, expanded by the harness into one approval per call with its own nonce. Each rank runs once; the batch is void when the plan is recorded again or the run id differs |
 
