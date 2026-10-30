@@ -577,6 +577,27 @@ def test_admin_mode_is_never_read_from_the_environment_or_the_operators_file(tmp
     assert not any(a.dest == "admin" and a.default is not False for a in _init_parser()._actions)
 
 
+def test_admin_mode_is_read_from_the_anchor_alone_when_the_passkey_rules_ask(tmp_path, monkeypatch, owner_and_agent):
+    # The read side of the test above. With an anchor installed and its admin mode off, no
+    # environment variable and no line in $KNIGHT_HOME/knight.toml turns the waiver on: the settings say admin mode is
+    # off, approvals need a passkey, and an approval the key file alone signed is refused under a gated scope.
+    owner, _ = owner_and_agent
+    _pin(tmp_path, monkeypatch, owner[1])
+    home = paths.home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "knight.toml").write_text("admin = true\nanchor_admin = true\n\n[anchor]\nadmin = true\n", encoding="utf-8")
+    for name in ("KNIGHT_ADMIN", "KNIGHT_ANCHOR_ADMIN", "KNIGHT_ADMIN_MODE"):
+        monkeypatch.setenv(name, "1")
+    current = passkey.settings()
+    assert current.anchored is True and current.anchor_admin is False
+    assert passkey.approvals_need_passkey(current) is True
+    gated = scope.load(_owner_scope(tmp_path, owner))
+    gated["approval_signers"] = ["ed25519"]
+    signed = approval.sign(dict(CALL), "operator-1", owner[0])
+    with pytest.raises(approval.ApprovalError, match="needs a passkey signature"):
+        approval.verify(signed, dict(CALL), "operator-1", owner[1], gated)
+
+
 def _init_parser():
     parser = cli.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, __import__("argparse")._SubParsersAction))
