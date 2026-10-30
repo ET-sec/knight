@@ -129,7 +129,7 @@ def test_decision_0021_records_approval_2_and_0013_notes_it():
 def test_limitations_says_what_sealed_evidence_leaves_open():
     """No row says evidence is plaintext or that slice 2.1 will seal it; the rows say what sealing leaves."""
     rows = _gap_rows()
-    for gap, effect, closed in rows:
+    for gap, _effect, closed in rows:
         assert gap != "Evidence is plaintext at rest", "the plaintext evidence row is still there"
         assert "slice 2.1 encrypts" not in closed.lower(), f"{gap!r} still waits for slice 2.1: {closed!r}"
     # The sealed store's own row: what the writer card allows, the passphrase on every read, keys in memory, and

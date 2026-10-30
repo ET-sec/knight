@@ -23,6 +23,8 @@ Unchanged facts give the same plan hash, so the same plan can be recorded
 more than once; a claim is checked against its newest record. The claim is
 refused when:
 
+- the engagement's chain holds `engagement_closed` (audit.closed_refusal),
+  checked first;
 - the plan is not recorded in this engagement's chain, or records of it
   disagree;
 - the plan has no candidate at that rank;

@@ -652,7 +652,8 @@ def ensure(engagement: str, *, scope: dict[str, Any]) -> WriterCard:
 def _ensure(engagement: str, scope: dict[str, Any]) -> WriterCard:
     """ensure's work.
 
-    Asked before a call's first entry, so a refusal leaves nothing in the chain. A run never asks for a passphrase, so
+    Asked before a call's first entry. A run's call refused here is not recorded; an OSINT lookup refused here is
+    recorded as one refused `osint_query` entry, as every refused lookup is (osint.py). A run never asks for a passphrase, so
     under passphrase custody an engagement with no key is refused and pointed at `knight evidence migrate`, which
     makes one with the operator there. An engagement whose chain names records written before it had a key is refused
     the same way, under either kind: a key made beside them would leave them unsealed. `scope` is the call's
