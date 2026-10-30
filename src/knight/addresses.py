@@ -12,7 +12,8 @@ name's answers each need to know about an address:
   and special-use rows an answer needs a scope range inside (`special_row`).
 
 The lists copy the gate's own in policy/gate.rego: CARRYING is its
-`translated_ranges` and NON_GLOBAL_V4 and NON_GLOBAL_V6 its `special_ranges`.
+`translated_ranges`, ATTEST_ONLY its `attest_only_ranges`, and NON_GLOBAL_V4
+and NON_GLOBAL_V6 its `special_ranges`.
 tests/test_authorize.py holds each copy equal to the gate's, so the harness
 and the gate never read an address two ways.
 
@@ -43,6 +44,10 @@ def _nets(*texts: str) -> tuple[Network, ...]:
 # IPv6 forms that carry an IPv4 address, exactly the gate's translated_ranges: NAT64, the local NAT64 prefix, 6to4,
 # Teredo and IPv4-compatible. The gate refuses each as a target and as a resolved address.
 CARRYING = _nets("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "::/96")
+# The only ranges an attestation may prove on the operator's word alone, exactly the gate's attest_only_ranges: no
+# registry holds their owners, and none of them is routed on the internet. 100.64.0.0/10 is carrier shared space
+# (RFC 6598). A public address needs proof tied to it (decision 0014, OQ2).
+ATTEST_ONLY = _nets("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")
 # The gate's carve-out from them: the unspecified and loopback addresses carry no IPv4 address.
 CARVE_OUT = ipaddress.ip_network("::/127")
 MAPPED = ipaddress.ip_network("::ffff:0:0/96")

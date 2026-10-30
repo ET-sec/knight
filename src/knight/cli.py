@@ -461,7 +461,7 @@ def _check(args: argparse.Namespace) -> int:
     prover = authorize.Prover(Path(args.scope))
     verified = prover.attach(verified, call.get("target"))
     if isinstance(call.get("resolved_address"), str):
-        verified = prover.attach_address(verified, call["resolved_address"])
+        verified = prover.attach_address(verified, call["resolved_address"], call.get("target"))
     decision = gate.ask(call, verified)
     if decision.allow:
         print("allow")
@@ -584,7 +584,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
     print(f"authorization summary SHA-256: {authorize.summary_sha256(sc)}")
     for entry in sc.get("targets") or []:
         if authorize.is_address(entry):
-            print(f"\n{t(entry)}: an address has no DNS record to check. Attest its registered owner under authorization.attested; Knight looks it up over RDAP.")
+            print(f"\n{t(entry)}: an address has no DNS record to check. For a private, loopback, link local or carrier shared range, attest it under authorization.attested. A public range needs proof tied to its addresses; an attestation of it, which Knight looks up over RDAP, is kept as supporting evidence only.")
         elif authorize._canonical(entry) in well_known:
             print(f"\n{t(entry)}: the owner serves this one line at https://{t(authorize._canonical(entry))}/.well-known/knight-authorization.txt")
             print(f"  {value}")
@@ -593,7 +593,7 @@ def _authorize_record(args: argparse.Namespace) -> int:
             print(f"  name:  {authorize.record_name(token, authorize._canonical(entry))}")
             print(f"  value: {value}")
     if auth.get("mode") == "letter":
-        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) must also sit in a range listed under authorization.attested, so attest every range the names' addresses use; for a cloud host, attest the provider's range with the client's account.")
+        print("\nIn letter mode the address Knight connects to for each of these names (the lowest address every resolver returned for it) needs its owner's proof too: attest each private range the names' addresses use under authorization.attested. A public address needs proof tied to it, a record in its reverse DNS zone or this record served from it.")
     if args.summary_out:
         Path(args.summary_out).write_bytes(authorize.summary_bytes(sc))
         print(f"\nwrote the summary to {args.summary_out}. Optional co-signature: the client runs")
@@ -618,9 +618,8 @@ def _authorize_check(args: argparse.Namespace) -> int:
             failed += 1
             print(f"{t(entry)}: NOT accepted ({t(p['method'])}): {t(p.get('reason'))}")
         elif p["method"] == "attested":
-            rdap = p.get("rdap") or {}
-            seen = f"RDAP lists {t(rdap.get('name'))} ({t(', '.join(rdap.get('entities') or []))})" if rdap else t(p.get("registry"))
-            print(f"{t(entry)}: attested by a person, and the registry agrees; {seen}")
+            # Only a private, loopback, link local or carrier shared range holds on an attestation; no registry holds it.
+            print(f"{t(entry)}: attested by a person, which stands alone for this range (registry {t(p.get('registry'))})")
         else:
             print(f"{t(entry)}: verified by Knight ({t(p['method'])}, DNSSEC {t(p['dnssec'])}) at {t(p['name'])} until {t(p['expires'])}")
             co = p.get("cosignature") or {}

@@ -71,9 +71,9 @@ test_an_address_in_no_attested_range_counts if {
 }
 
 # 203.0.113.10 is a documentation address, so a target entry inside its block must cover it too.
-test_an_attested_address_is_never_run_wide_for_its_range if {
+test_a_proven_address_is_never_run_wide_for_its_range if {
 	call := object.union(recon, {"resolved_address": "203.0.113.10"})
-	s := object.union(letter_address({"attested": true, "range": "203.0.113.0/24", "range_failed": true}), {"targets": ["juice-shop", "keycloak", "10.20.0.0/24", "203.0.113.0/24"]})
+	s := object.union(letter_address({"verified": true, "bound": "address", "range_failed": true}), {"targets": ["juice-shop", "keycloak", "10.20.0.0/24", "203.0.113.0/24"]})
 	allowed_with(call, s)
 	not run_wide_with(call, s, noon)
 }

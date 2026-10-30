@@ -256,25 +256,46 @@ nonempty(v) if {
 
 # In letter mode the target's owner must have agreed to this exact scope
 # (decision 0014). The harness checks the owner's DNS record, a file on the
-# host or, for an address, the operator's attestation against the registry,
-# and writes the result under `authorization.domain_proofs`, keyed by the
-# scope entry. A value the scope file held is discarded first, as with
-# `signature_verified`, so only the harness can vouch for a proof. A proof
-# holds when Knight verified it (`verified`) or when a person attested it and
-# the registry agreed (`attested`), for an entry the target falls under.
-# internal mode records a proof when present and never needs one.
+# host or, for an address, the operator's attestation, and writes the result
+# under `authorization.domain_proofs`, keyed by the scope entry. A value the
+# scope file held is discarded first, as with `signature_verified`, so only
+# the harness can vouch for a proof. A proof holds when Knight verified it
+# (`verified`), for an entry the target falls under. A person's attestation
+# (`attested`) holds only for an entry inside a private, loopback, link local
+# or carrier shared range, which no registry holds and the internet does not
+# route; a registry match on a public range is supporting evidence and never
+# proves it (OQ2). internal mode records a proof when present and never needs one.
 owner_proven if auth.mode != "letter"
 
 owner_proven if {
 	auth.mode == "letter"
 	some e in data.scope.targets
 	matches(e)
-	proof_holds(proof_for(e))
+	proof_holds_for(e, proof_for(e))
 }
 
-proof_holds(p) if p.verified == true
+proof_holds_for(_, p) if p.verified == true
 
-proof_holds(p) if p.attested == true
+proof_holds_for(e, p) if {
+	p.attested == true
+	attest_only_entry(e)
+}
+
+# The ranges an attestation may prove on the operator's word alone, in the
+# order of authorize.ATTEST_ONLY; tests/test_authorize.py holds the two equal.
+attest_only_ranges := ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7"]
+
+attest_only_entry(e) if {
+	n := net_of(canonical(e))
+	some r in attest_only_ranges
+	net.cidr_contains(r, n)
+}
+
+attest_only_address(a) if {
+	is_ip(a)
+	some r in attest_only_ranges
+	net.cidr_contains(r, a)
+}
 
 proof_for(e) := p if {
 	proofs := object.get(auth, "domain_proofs", {})
@@ -284,18 +305,42 @@ proof_for(e) := p if {
 }
 
 # A name's owner can point it at any address, someone else's included, so
-# in letter mode the address a call will reach must sit in a range the
-# operator attested and the registry agrees with. The harness writes that
-# under `authorization.address_proofs`, keyed by the address. A call asked
-# about by name alone, before resolution, has no address yet; the harness
-# always asks again with it before the tool starts.
+# in letter mode the address a call will reach needs its owner's proof too.
+# The harness writes it under `authorization.address_proofs`, keyed by the
+# address. A private, loopback, link local or carrier shared address stands
+# on an attested range. Any other address needs a proof Knight verified and
+# bound to it: `bound` "address" (a record in the address's reverse zone)
+# opens any call to it, and `bound` "host" (the scope's record served from the
+# address for one name) opens only a web call to one port that names that
+# host, since other tenants can share the address. A call asked about by name
+# alone, before resolution, has no address yet; the harness always asks again
+# with it before the tool starts.
 address_owner_ok if auth.mode != "letter"
 
 address_owner_ok if not "resolved_address" in object.keys(input)
 
 address_owner_ok if {
 	auth.mode == "letter"
+	attest_only_address(resolved_address)
 	address_proof(resolved_address).attested == true
+}
+
+address_owner_ok if {
+	auth.mode == "letter"
+	p := address_proof(resolved_address)
+	p.verified == true
+	address_scope_ok(p)
+}
+
+address_scope_ok(p) if p.bound == "address"
+
+address_scope_ok(p) if {
+	p.bound == "host"
+	input.lane == "web"
+	one_port_profile
+	not is_ip(target)
+	is_string(p.host)
+	canonical(p.host) == target
 }
 
 address_proof(a) := p if {
@@ -803,12 +848,20 @@ deny contains msg if {
 	auth.mode == "letter"
 	"resolved_address" in object.keys(input)
 	not address_owner_ok
-	msg := sprintf("letter mode needs the address %q to sit in an attested range: %s", [input.resolved_address, address_reason])
+	msg := sprintf("letter mode needs the address %q proven by its owner: %s", [input.resolved_address, address_reason])
 }
 
 address_reason := r if {
 	r := address_proof(resolved_address).reason
 	is_string(r)
+} else := sprintf("a token served from the address opens web calls that name %q only", [address_proof(resolved_address).host]) if {
+	p := address_proof(resolved_address)
+	p.verified == true
+	p.bound == "host"
+	is_string(p.host)
+} else := "an attestation proves only a private, loopback, link local or carrier shared address; a public address needs proof tied to it, a record in its reverse DNS zone or the scope's record served from it" if {
+	address_proof(resolved_address).attested == true
+	not attest_only_address(resolved_address)
 } else := "Knight has not checked it"
 
 owner_reason := concat("; ", sort(reasons)) if {
@@ -1000,7 +1053,7 @@ run_wide if {
 
 some_entry_proven if {
 	some e in data.scope.targets
-	proof_holds(proof_for(e))
+	proof_holds_for(e, proof_for(e))
 }
 
 # An address inside an attested range whose own proof does not hold (a
@@ -1009,7 +1062,7 @@ some_entry_proven if {
 run_wide if {
 	auth.mode == "letter"
 	address_proof(resolved_address).range_failed == true
-	not address_proof(resolved_address).attested == true
+	not address_owner_ok
 }
 
 run_wide if not scope_lists_sound

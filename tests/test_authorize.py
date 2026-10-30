@@ -941,10 +941,11 @@ def test_an_attested_range_is_checked_against_the_registry():
     sc = attested()
     world = World(pages={RDAP: (200, {}, rdap_doc())})
     proof = proofs_for(world, sc, "203.0.113.5")["203.0.113.0/28"]
-    # A person attested it and the registry agreed: never marked verified (QC L2).
-    assert proof["attested"] is True and proof["verified"] is False and proof["method"] == "attested"
-    assert proof["cloud_account"] == "acct-1" and proof["registry_blocks"] == ["203.0.113.0/24"]
-    assert proof["rdap"]["entities"] == ["Example Hosting Inc."] and proof["attested_owner"] == "Example Hosting"
+    # A person attested it and the registry agreed: never marked verified, and for a public range kept as
+    # supporting evidence only.
+    assert proof["attested"] is False and proof["verified"] is False and proof["method"] == "attested"
+    assert proof["cloud_account"] == "acct-1" and proof["supporting"]["registry_blocks"] == ["203.0.113.0/24"]
+    assert proof["supporting"]["rdap"]["entities"] == ["Example Hosting Inc."] and proof["attested_owner"] == "Example Hosting"
 
 
 @pytest.mark.parametrize(
@@ -973,7 +974,7 @@ def test_attestation_refusals(sc, pages, reason):
 def test_a_cidr0_block_from_the_registry_covers_the_range():
     doc = rdap_doc(start=None, cidrs=[{"v4prefix": "203.0.113.0", "length": 26}, {"junk": 1}, "junk"])
     proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(), "203.0.113.5")["203.0.113.0/28"]
-    assert proof["attested"] and proof["registry_blocks"] == ["203.0.113.0/26"]
+    assert proof["supporting"]["registry_blocks"] == ["203.0.113.0/26"]
 
 
 def test_the_owner_is_matched_as_whole_words_ignoring_case_and_spacing():
@@ -1000,7 +1001,7 @@ def test_a_handle_or_an_admin_contact_is_not_the_owner():
     ]}).encode()
     for owner, ok in (("Some Admin Person", False), ("203-0-113", False), ("Example Hosting", True)):
         proof = proofs_for(World(pages={RDAP: (200, {}, doc)}), attested(owner), "203.0.113.5")["203.0.113.0/28"]
-        assert authorize.holds(proof) is ok, owner
+        assert ("supporting" in proof) is ok and not authorize.holds(proof), owner
 
 
 def test_a_range_wider_than_the_letter_mode_cap_is_refused():
@@ -1057,7 +1058,7 @@ def test_a_registry_redirect_to_another_registry_is_followed():
     ripe = "https://rdap.db.ripe.net/ip/203.0.113.0"
     pages = {RDAP: (303, {"location": ripe}, b""), ripe: (200, {}, rdap_doc())}
     proof = proofs_for(World(pages=pages), attested(), "203.0.113.5")["203.0.113.0/28"]
-    assert proof["attested"] and proof["name"] == ripe
+    assert proof["supporting"]["name"] == ripe
 
 
 def test_an_address_no_registry_lists_is_refused():
@@ -1072,7 +1073,7 @@ def test_an_address_no_registry_lists_is_refused():
 def test_an_address_outside_every_attested_range_is_refused_with_advice():
     sc = letter(attested=[{"range": "10.20.0.0/24", "owner": "Client", "statement": "s"}])
     out = World().prover().attach_address(sc, "10.30.0.1")["authorization"]["address_proofs"]
-    assert out == {"10.30.0.1": {"attested": False, "reason": "the address 10.30.0.1 is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client's account)"}}
+    assert out == {"10.30.0.1": {"attested": False, "reason": "the address 10.30.0.1 is in no attested range; attest the private range that hosts it under authorization.attested"}}
 
 
 def test_an_address_in_an_attested_range_is_accepted_and_a_failing_range_is_named(monkeypatch):
@@ -1091,6 +1092,81 @@ def test_a_registry_outage_marks_the_range_failed_and_no_range_does_not():
     assert down["attested"] is False and down["range_failed"] is True
     none = World().prover().attach_address(attested(), "198.51.100.7")["authorization"]["address_proofs"]["198.51.100.7"]
     assert none["attested"] is False and "range_failed" not in none
+
+
+# --- a public address needs proof tied to it (OQ2, 07 AUTHZ-05) -----------------------------
+# Each test below failed before its fix.
+
+PUBLIC_REASON = (
+    "the address 203.0.113.3 is public, and an attestation proves only a private, loopback, link local or carrier "
+    "shared address; a public address needs proof tied to it: a TXT record holding the scope's record value in its "
+    "reverse DNS zone, or that record served over HTTPS from it for shop.example.test. "
+    "The registry match on 203.0.113.0/28 is kept as supporting evidence"
+)
+
+
+def test_a_public_attested_range_is_supporting_evidence_only():
+    # The registry agreeing with the operator about a provider's range said nothing about the client's own host in it.
+    proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested(), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["attested"] is False and proof["verified"] is False and not authorize.holds(proof)
+    assert proof["supporting"] == {"name": RDAP, "rdap": proof["supporting"]["rdap"], "registry_blocks": ["203.0.113.0/24"]}
+    assert proof["supporting"]["rdap"]["entities"] == ["Example Hosting Inc."] and "registry_blocks" not in proof
+    assert proof["reason"] == (
+        "203.0.113.0/28 is a public range: RDAP lists EXAMPLE-NET, Example Hosting Inc. as its owner, which supports the "
+        "attestation and proves nothing alone; a public address needs proof tied to it, a record in its reverse DNS zone "
+        "or the scope's record served from it"
+    )
+
+
+def test_an_attested_public_range_never_proves_its_address():
+    got = World(pages={RDAP: (200, {}, rdap_doc())}).prover().attach_address(attested(), "203.0.113.3", host="Shop.Example.Test.")
+    proof = got["authorization"]["address_proofs"]["203.0.113.3"]
+    assert proof["attested"] is False and "verified" not in proof
+    # Counted: the address failed for want of its own proof, which the range's proof can never give.
+    assert "range_failed" not in proof and "unknown" not in proof
+    assert [s["range"] for s in proof["supporting"]] == ["203.0.113.0/28"] and proof["supporting"][0]["registry_blocks"] == ["203.0.113.0/24"]
+    assert proof["reason"] == PUBLIC_REASON
+
+
+def test_a_public_address_in_no_attested_range_is_told_what_to_publish():
+    got = World().prover().attach_address(letter(), "198.51.100.7", host="203.0.113.9")["authorization"]["address_proofs"]["198.51.100.7"]
+    assert got == {"attested": False, "reason": (
+        "the address 198.51.100.7 is public, and an attestation proves only a private, loopback, link local or carrier "
+        "shared address; a public address needs proof tied to it: a TXT record holding the scope's record value in its "
+        "reverse DNS zone, or that record served over HTTPS from it for the host a call names"
+    )}
+
+
+def test_a_platform_owner_is_named_in_the_refusal():
+    # RDAP naming someone else is how a site on a hosting platform shows; testing it needs the platform's permission.
+    proof = proofs_for(World(pages={RDAP: (200, {}, rdap_doc())}), attested("Client Shop"), "203.0.113.5")["203.0.113.0/28"]
+    assert proof["reason"].startswith(
+        "the attestation for 203.0.113.0/28 names 'Client Shop', but RDAP lists EXAMPLE-NET, Example Hosting Inc.; "
+        "if that is a platform the client's host runs on, testing it needs that platform's permission. Otherwise give "
+        "the registered owner's whole name"
+    )
+
+
+def test_the_attest_only_list_equals_the_gates():
+    assert [str(n) for n in addresses.ATTEST_ONLY] == gate_list("attest_only_ranges")
+    assert authorize.ATTEST_ONLY is addresses.ATTEST_ONLY
+
+
+@needs_opa
+def test_an_attested_range_alone_never_authorizes(tmp_path, monkeypatch):
+    # 07 AUTHZ-05: a provider's range, attested with the registry's agreement, opened every address in it.
+    sc = letter(targets=("app.example.test", "203.0.113.0/28"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
+    path, pub = write_scope(tmp_path, sc)
+    verified = scope.verify(path, pub)
+    world = World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc())})
+    on_the_clock(monkeypatch, lambda: world.clock[0])
+    prover = world.prover()
+    for target in ("app.example.test", "203.0.113.5"):
+        call = {"engagement": "eng-1", "run_id": "r1", "lane": "scout", "tool": "nmap", "target": target, "resolved_address": "203.0.113.5", "inputs": {"port_profile": "top100"}}
+        checked = prover.attach_address(prover.attach(verified, target), "203.0.113.5", host=target)
+        decision = gate.ask(call, checked)
+        assert not decision.allow, target
+        assert any(r.startswith('letter mode needs the address "203.0.113.5" proven by its owner: the address 203.0.113.5 is public') for r in decision.reasons), decision.reasons
 
 
 def test_address_proofs_only_in_letter_mode_and_never_from_the_file():
@@ -1336,13 +1412,16 @@ def world_cli(monkeypatch):
 
 
 def test_cli_check_reports_what_knight_verified_and_what_a_person_attested(tmp_path, capsys, world_cli):
-    sc = letter(targets=("app.example.test", "203.0.113.0/28"), attested=[{"range": "203.0.113.0/28", "owner": "Example Hosting", "statement": "s"}])
+    ranges = [{"range": r, "owner": "Example Hosting", "statement": "s"} for r in ("203.0.113.0/28", "10.20.0.0/24")]
+    sc = letter(targets=("app.example.test", "203.0.113.0/28", "10.20.0.0/24"), attested=ranges)
     path, pub = write_scope(tmp_path, sc)
     world_cli(World({rec("app.example.test"): [value(sc)]}, pages={RDAP: (200, {}, rdap_doc()), SEC: (200, PLAIN, b"Contact: mailto:s@example.test\nExpires: 2027-01-01T00:00:00Z\n")}))
-    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 0
+    # The public range's attestation is supporting evidence only, so letter mode does not accept it (OQ2).
+    assert cli.main(["authorize", "check", str(path), "--pub", str(pub)]) == 2
     out = capsys.readouterr().out
     assert "app.example.test: verified by Knight (dns, DNSSEC validated)" in out
-    assert "203.0.113.0/28: attested by a person, and the registry agrees; RDAP lists EXAMPLE-NET (Example Hosting Inc.)" in out
+    assert "203.0.113.0/28: NOT accepted (attested): 203.0.113.0/28 is a public range: RDAP lists EXAMPLE-NET, Example Hosting Inc. as its owner" in out
+    assert "10.20.0.0/24: attested by a person, which stands alone for this range (registry none: a private, loopback, link-local or carrier shared range)" in out
     assert "security.txt (current) contacts: mailto:s@example.test" in out
     assert "Knight sends nothing" in out
     assert [e for e in audit.read("eng-1") if e["kind"] == "contact_check"][0]["data"]["found"]
@@ -1440,7 +1519,7 @@ def test_a_proven_name_pointing_at_an_unattested_address_is_refused(lab):
     world = World({rec("lab.test"): [value(sc)]}, extra_zones=(LAB,))
     result = run.execute(dict(CALL), bare, pub, prover=world.prover())
     assert result.status == "refused"
-    assert result.reasons == ['letter mode needs the address "172.18.0.2" to sit in an attested range: the address 172.18.0.2 is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client\'s account)']
+    assert result.reasons == ['letter mode needs the address "172.18.0.2" proven by its owner: the address 172.18.0.2 is in no attested range; attest the private range that hosts it under authorization.attested']
 
 
 @needs_opa

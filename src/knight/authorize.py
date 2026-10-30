@@ -19,19 +19,19 @@ way only the owner can:
 - **A file on one host.** For a host listed under `authorization.well_known`,
   the same value at `https://<host>/.well-known/knight-authorization.txt`,
   over HTTPS with a valid certificate. It covers that host only.
-- **An attestation, for an address.** An IP address or range has no DNS
-  record to check. The scope must carry the operator's attestation naming
-  the registered owner, Knight looks the range up over RDAP, and the
-  attested range must sit inside the registry's block and name that owner.
-  A result is marked `attested`, a statement by a person that the registry
-  agrees with; `verified` stays for proofs Knight checks itself.
+- **An attestation, for a private address.** A private, loopback, link
+  local or carrier shared range has no registry owner, so the operator's
+  attestation stands alone for it, marked `attested`; `verified` stays for
+  proofs Knight checks itself. For a public range Knight still looks the
+  attestation up over RDAP (the range must sit inside the registry's block
+  and name that owner), and keeps a match as `supporting` evidence only: it
+  never proves a public address (decision 0014, OQ2).
 
 A name proves nothing about the address it points to, so in `letter` mode
 the address Knight connects to (the lowest address every resolver returned
-for the name) must also sit in an attested range
-(`authorization.address_proofs`), or the gate refuses the call. The zone
-decides which of its addresses is lowest, so attest every range the name's
-addresses use.
+for the name) needs its owner's proof too (`authorization.address_proofs`),
+or the gate refuses the call: an attested range for a private address, and
+proof tied to the address for a public one.
 
 The harness writes each result into the verified scope as
 `authorization.domain_proofs.<entry>`, after discarding any value the file
@@ -161,12 +161,11 @@ OWNER_MIN_LENGTH = 3
 OWNER_STOPWORDS = frozenset(
     "inc llc ltd corp co company net network networks technologies services communications cloud hosting limited gmbh sa ag bv plc group holdings".split()
 )
-# The only ranges an attestation may cover on the operator's word alone: no registry holds their owners,
-# and none of them is routed on the internet. 100.64.0.0/10 is carrier shared space (RFC 6598).
-ATTEST_ONLY = tuple(
-    ipaddress.ip_network(n)
-    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "::1/128", "fe80::/10", "fc00::/7")
-)
+# The only ranges an attestation may prove on the operator's word alone (addresses.py has the list and why).
+ATTEST_ONLY = addresses.ATTEST_ONLY
+# What a public address needs instead, said the same way by the gate's refusal and the harness's reasons.
+ATTEST_LIMIT = "an attestation proves only a private, loopback, link local or carrier shared address"
+PUBLIC_PROOF = "a public address needs proof tied to it"
 # Ranges that carry or translate another address, so their owner says nothing about the host behind them: the
 # gate's own list (NAT64, the local NAT64 prefix, 6to4, Teredo, IPv4-compatible) and IPv4-mapped. Letter mode refuses
 # them as ranges and as addresses, but for `::` and `::1`, which carry nothing (_translated).
@@ -404,7 +403,8 @@ def match_record(strings: list[str], expect: str, now: datetime) -> tuple[str | 
 
 
 def holds(proof: dict[str, Any]) -> bool:
-    """A proof the gate accepts: verified by Knight, or attested by a person and agreed by the registry."""
+    """A proof the gate accepts: verified by Knight, or attested by a person for a private, loopback, link local or
+    carrier shared range. The harness never marks a public range attested; a registry match on one is `supporting`."""
     return proof.get("verified") is True or proof.get("attested") is True
 
 
@@ -519,11 +519,13 @@ class Prover:
         auth["domain_proofs"] = proofs
         return out
 
-    def attach_address(self, scope: dict[str, Any], address: str) -> dict[str, Any]:
+    def attach_address(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:
         """The scope with `authorization.address_proofs` for the address a call will reach. Never raises.
 
-        A name's owner can point it at any address, so in letter mode the address must also sit in a range
-        the operator attested and the registry agrees with; otherwise the gate refuses the call.
+        A name's owner can point it at any address, so in letter mode the address needs its owner's proof too:
+        an attested range for a private, loopback, link local or carrier shared address, and proof tied to the
+        address for any other; otherwise the gate refuses the call. `host` is the name the call targets, which a
+        refusal names.
         """
         out = copy.deepcopy(scope)
         auth = out.get("authorization")
@@ -532,10 +534,10 @@ class Prover:
         auth.pop("address_proofs", None)
         if not self.required(scope):
             return out
-        auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address)}
+        auth["address_proofs"] = {_canonical(address): self.address_proof(scope, address, host)}
         return out
 
-    def address_proof(self, scope: dict[str, Any], address: str) -> dict[str, Any]:
+    def address_proof(self, scope: dict[str, Any], address: str, host: Any = None) -> dict[str, Any]:
         try:
             ip = ipaddress.ip_address(_canonical(address))
         except ValueError:
@@ -549,17 +551,32 @@ class Prover:
                     ranges.append(att["range"])
             except ValueError:
                 continue
+        private = _attest_only(ipaddress.ip_network(ip))
+        if not ranges and private:
+            return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the private range that hosts it under authorization.attested"}
+        # A public address stands on no attestation (decision 0014, OQ2): it needs proof tied to it.
+        name = _canonical(host) if isinstance(host, str) and host.isascii() and not is_address(host) else ""
+        public = (f"the address {ip} is public, and {ATTEST_LIMIT}; {PUBLIC_PROOF}: a TXT record holding the scope's record value in its "
+                  f"reverse DNS zone, or that record served over HTTPS from it for {name or 'the host a call names'}")
         if not ranges:
-            return {"attested": False, "reason": f"the address {ip} is in no attested range; attest the range that hosts it under authorization.attested (for a cloud host, the provider as owner and the client's account)"}
+            return {"attested": False, "reason": public}
         reasons = []
+        supporting = []
         unknown = True
         for entry in ranges:
             proof = self.proof(scope, entry)
             # A range that stands on the operator's word covers only an address inside the attest-only list.
-            if holds(proof) and (proof.get("rdap") or _attest_only(ipaddress.ip_network(ip))):
+            if holds(proof) and private:
                 return {"attested": True, "range": entry}
+            if isinstance(proof.get("supporting"), dict):
+                supporting.append({"range": entry, **proof["supporting"]})
+                continue
             unknown = unknown and proof.get("unknown") is True
             reasons.append(f"{entry}: {proof.get('reason') or 'covers this address only with a registry record'}")
+        if supporting:
+            # The registry agrees with the operator about the range, which is evidence about who holds it and never
+            # the owner's agreement to this scope. The refusal counts: the address lacks its own proof.
+            return {"attested": False, "supporting": supporting, "reason": f"{public}. The registry match on {', '.join(s['range'] for s in supporting)} is kept as supporting evidence"}
         # The address sits in attested ranges whose own proof does not hold (a registry outage, an owner mismatch):
         # every address in them fails alike, so the gate reports it as the run's problem, never the target's. When
         # Knight could not check any of them, the proof is unknown (only_unknown).
@@ -1009,8 +1026,14 @@ class Prover:
         # The network's name and its registrant's, never handles or contacts, which are boilerplate or someone else.
         names = [n for n in (owner.get("name"), *owner.get("entities", [])) if n]
         if not owner_matches(str(att.get("owner", "")), names):
-            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}; give the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters")
-        return {**base, "attested": True, "name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
+            # A site on a hosting platform shows here: the registry names the platform, never its customer.
+            platform = "; if that is a platform the client's host runs on, testing it needs that platform's permission. Otherwise give" if names else "; give"
+            raise AuthorizationError(f"the attestation for {entry} names {att.get('owner')!r}, but RDAP lists {', '.join(names) or 'no owner'}{platform} the registered owner's whole name, or whole words of it beyond generic ones such as Inc or Net, at least {OWNER_MIN_LENGTH} characters")
+        # The registry agrees with the operator, and that still proves nothing about a public range: anyone can name
+        # a provider's block and its owner. It is kept as supporting evidence; the address needs its own proof.
+        supporting = {"name": owner.get("url"), "rdap": {k: v for k, v in owner.items() if k != "blocks"}, "registry_blocks": [str(b) for b in owner["blocks"]]}
+        return {**base, "attested": False, "supporting": supporting,
+                "reason": f"{entry} is a public range: RDAP lists {', '.join(names)} as its owner, which supports the attestation and proves nothing alone; {PUBLIC_PROOF}, a record in its reverse DNS zone or the scope's record served from it"}
 
     def _cosignature(self, scope: dict[str, Any], token: str, domain: str, now: datetime, lookups: list[dict[str, Any]], validators: dict[str, doh.Validator]) -> dict[str, Any]:
         """Verify the client's OpenSSH signature over the summary, if one sits next to the scope. Recorded, never required.

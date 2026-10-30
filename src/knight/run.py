@@ -28,7 +28,8 @@ Order matters, and every step fails closed:
    a DNS record, a file on the host, or an attestation for an address. The
    result goes into the verified scope for the gate, and every lookup into
    the audit chain. A run reuses an answer for recheck_minutes (five by default). After resolution, in
-   letter mode, the address must also sit in an attested range.
+   letter mode, the address needs its owner's proof too: an attested range for a private address, and
+   proof tied to the address for a public one.
    Ask the gate about the call by name, before any lookup of the target.
    From then on the target has one spelling (addresses.canonical): an
    IPv4-mapped address is its IPv4 address and a trailing dot is gone.
@@ -1036,8 +1037,8 @@ def _execute(
             # the call's budget running out before its commit.
             return refuse([str(exc)], stop_class() if stop_said else failure.INFRA_TRANSIENT)
         call["resolved_address"] = address
-        # A name's owner can point it anywhere, so in letter mode the address needs its own attested range.
-        verified_scope = prover.attach_address(verified_scope, address)
+        # A name's owner can point it anywhere, so in letter mode the address needs its owner's proof too.
+        verified_scope = prover.attach_address(verified_scope, address, call.get("target"))
         verdict = gate.ask(call, verified_scope)
         if not verdict.allow:
             return refuse_gate(verdict)

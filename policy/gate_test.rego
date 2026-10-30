@@ -16,8 +16,9 @@ after_window := 1793577600000000000
 # The harness's owner proofs for every target the tests put in scope (decision 0014).
 proofs := {t: {"verified": true, "method": "dns"} | some t in ["juice-shop", "keycloak", "10.20.0.0/24", "tunnel", "dvwa", "cafe", "2001:db8::/64"]}
 
-# The harness's address proofs for the resolved addresses the tests send in letter mode.
-address_proofs := {a: {"attested": true} | some a in ["10.20.0.5", "203.0.113.10"]}
+# The harness's address proofs for the resolved addresses the tests send in letter mode: an attested
+# private range for 10.20.0.5, and for the public 203.0.113.10 a proof Knight verified and bound to it.
+address_proofs := {"10.20.0.5": {"attested": true}, "203.0.113.10": {"verified": true, "method": "reverse_zone", "bound": "address"}}
 
 scope := {
 	"engagement": "lab-001",
@@ -694,7 +695,7 @@ test_resolved_address_must_be_an_ip if {
 }
 
 # 203.0.113.10 is a documentation address, so a target entry inside its block must cover it too.
-test_letter_mode_allows_a_public_resolved_address_in_an_attested_range if {
+test_letter_mode_allows_a_public_resolved_address_with_a_bound_proof if {
 	allowed_with(resolved("203.0.113.10"), object.union(scope, {"targets": ["juice-shop", "203.0.113.0/24"]}))
 }
 
@@ -757,7 +758,7 @@ test_a_special_block_answer_is_refused if {
 		not allowed_with(resolved(a), with_auth(internal_auth))
 		reasons_with(resolved(a), with_auth(internal_auth)) == {special_msg(a, row)}
 	}
-	# 203.0.113.10 is attested in letter mode; the documentation block still needs a target inside it.
+	# 203.0.113.10 is proven in letter mode; the documentation block still needs a target inside it.
 	not allowed(resolved("203.0.113.10"))
 	reasons(resolved("203.0.113.10")) == {special_msg("203.0.113.10", "203.0.113.0/24")}
 }
